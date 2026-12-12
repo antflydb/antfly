@@ -302,6 +302,9 @@ pub const Primitives = struct {
     /// on another node (cross-group delivery).
     propose_fn: *const fn (ptr: *anyopaque, alloc: Allocator, group_id: u64, table_name: []const u8, command: command_mod.Command, remote: bool) anyerror!void,
     is_leader_fn: *const fn (ptr: *anyopaque, group_id: u64) bool,
+    artifact_inputs_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
+    row_evidence_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
+    inherited_rows_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
     /// Every group of a table.
     groups_fn: *const fn (ptr: *anyopaque, alloc: Allocator, table_name: []const u8) anyerror![]const u64,
     /// The group owning `key` in `table_name`.
@@ -425,6 +428,16 @@ pub const Host = struct {
                 return alloc.dupe(u8, "");
             },
             .is_leader => return alloc.dupe(u8, if (p.is_leader_fn(p.ptr, group_id)) "1" else "0"),
+            .artifact_inputs_ready, .row_evidence_ready, .inherited_rows_ready => {
+                const check = switch (op) {
+                    .artifact_inputs_ready => p.artifact_inputs_ready_fn,
+                    .row_evidence_ready => p.row_evidence_ready_fn,
+                    .inherited_rows_ready => p.inherited_rows_ready_fn,
+                    else => unreachable,
+                };
+                const ready = if (check) |f| try f(p.ptr, group_id) else false;
+                return alloc.dupe(u8, if (ready) "1" else "0");
+            },
             .deliver => {
                 // One call carries a batch of notices for one dependent table
                 // (`notices`, at most one inbox command's worth) or a single
@@ -481,10 +494,13 @@ pub const Host = struct {
                 const read = try std.json.Stringify.valueAlloc(a, .{ .mode = "context_read", .context = .{ .op = "edges", .key = body.node, .graph_index = body.graph_index, .edge_types = body.edge_types, .direction = body.direction, .limit = body.limit, .include_generated = body.include_generated } }, .{});
                 return self.groupRead(alloc, a, name, body.node, read);
             },
-            .artifacts => {
+            .artifacts, .artifact_inputs, .artifact_input_row_evidence => {
                 const body = try std.json.parseFromSliceLeaky(struct { table: []const u8, key: []const u8, names: []const []const u8 }, a, request, .{ .allocate = .alloc_always });
                 const name = try self.tableName(a, body.table, table_name);
-                const read = try std.json.Stringify.valueAlloc(a, .{ .mode = "context_read", .context = .{ .op = "artifacts", .key = body.key, .names = body.names } }, .{});
+                const read = try std.json.Stringify.valueAlloc(a, .{
+                    .mode = "context_read",
+                    .context = .{ .op = @tagName(op), .key = body.key, .names = body.names },
+                }, .{});
                 return self.groupRead(alloc, a, name, body.key, read);
             },
             .request => {
@@ -588,7 +604,7 @@ fn hydrateRows(p: Primitives, alloc: Allocator, a: Allocator, table: []const u8,
         for (batch, hydrated.rows) |key, doc| {
             // Deleted between the scan and the read: no longer a member.
             const value = doc orelse continue;
-            try rows.append(a, .{ .key = try a.dupe(u8, key), .value = try a.dupe(u8, value) });
+            try rows.append(a, .{ .key = try a.dupe(u8, key), .value = try a.dupe(u8, value), .primary_image = true });
         }
     }
     return rows.items;

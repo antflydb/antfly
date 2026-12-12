@@ -19,13 +19,14 @@ const h = @import("handles.zig");
 const api = @import("db.zig");
 const std = h.std;
 const catalog = @import("../storage/lite/embedded_catalog.zig");
+const protected = @import("protected_tables.zig");
 pub const catalog_key = catalog.key;
 const Record = catalog.Record;
-const Catalog = catalog.Catalog;
 pub const Table = struct {
     name: []u8,
     id: u64,
     namespace: []u8,
+    directory_key_owner: [64]u8 = undefined,
     db: h.db_mod.DB,
     owned_query_embedder: @FieldType(h.db_mod.DB, "resolution_embedder") = null,
 };
@@ -56,8 +57,9 @@ fn openTable(handle: *h.Handle, name: []const u8, id: u64) !*Table {
     // Any C API caller's thread can open a table; its stack is not ours.
     // Opens are rare (tables stay open), so each gets its own thread rather
     // than queueing behind the owner's runtime opens.
-    const opened = try @import("lite_connection.zig").callOnOpenStack(null, h.db_mod.DB.open, .{ alloc, path, options });
-    table.* = .{ .name = owned_name, .id = id, .namespace = namespace, .db = opened };
+    table.* = .{ .name = owned_name, .id = id, .namespace = namespace, .db = undefined };
+    if (handle.directory_keys) |keys| options.primary_backend.lsm.directory_key = keys.table(id, &table.directory_key_owner);
+    table.db = try @import("lite_connection.zig").callOnOpenStack(null, h.db_mod.DB.open, .{ alloc, path, options });
     table.db.local_execution.row_policy_table_name = table.name;
     errdefer {
         table.db.close();
@@ -87,12 +89,28 @@ fn destroy(handle: *h.Handle, table: *Table) void {
 }
 
 pub fn closeAll(handle: *h.Handle) void {
+    var owners = handle.protected_owners.valueIterator();
+    while (owners.next()) |owner| owner.close();
+    handle.protected_owners.deinit(handle.alloc);
+    handle.protected_owners = .empty;
     var iterator = handle.embedded_tables.valueIterator();
     while (iterator.next()) |table| destroy(handle, table.*);
     handle.embedded_tables.deinit(handle.alloc);
     handle.embedded_tables = .empty;
     handle.embedded_table_errors.deinit(handle.alloc);
     handle.embedded_table_errors = .empty;
+    clearCatalogRecords(handle);
+}
+
+fn clearCatalogRecords(handle: *h.Handle) void {
+    var pending = handle.pending_enrollments.valueIterator();
+    while (pending.next()) |record| record.deinit();
+    handle.pending_enrollments.deinit(handle.alloc);
+    handle.pending_enrollments = .empty;
+    var records = handle.protected_records.valueIterator();
+    while (records.next()) |record| record.deinit();
+    handle.protected_records.deinit(handle.alloc);
+    handle.protected_records = .empty;
     var names = handle.embedded_table_records.keyIterator();
     while (names.next()) |name| handle.alloc.free(name.*);
     handle.embedded_table_records.deinit(handle.alloc);
@@ -113,15 +131,20 @@ pub fn loadCatalog(handle: *h.Handle) !void {
         },
         else => return err,
     };
-    const parsed = try std.json.parseFromSlice(Catalog, handle.alloc, bytes, .{ .ignore_unknown_fields = true });
+    const parsed = try catalog.decode(handle.alloc, bytes);
     defer parsed.deinit();
-    errdefer {
-        var names = handle.embedded_table_records.keyIterator();
-        while (names.next()) |name| handle.alloc.free(name.*);
-        handle.embedded_table_records.deinit(handle.alloc);
-        handle.embedded_table_records = .empty;
+    errdefer clearCatalogRecords(handle);
+    for (parsed.value.reservations) |reservation| {
+        const owned = try reservation.clone(handle.alloc);
+        errdefer owned.deinit();
+        try handle.pending_enrollments.putNoClobber(handle.alloc, owned.value.protection.policy.table, owned);
     }
     for (parsed.value.tables) |record| {
+        if (record.protection) |policy| {
+            const owned = try policy.clone(handle.alloc);
+            errdefer owned.deinit();
+            try handle.protected_records.putNoClobber(handle.alloc, record.id, owned);
+        }
         const name = try handle.alloc.dupe(u8, record.name);
         errdefer handle.alloc.free(name);
         try handle.embedded_table_records.putNoClobber(handle.alloc, name, record.id);
@@ -134,8 +157,18 @@ pub fn loadCatalog(handle: *h.Handle) !void {
 /// and point access do not require unrelated tables to be healthy.
 pub fn load(handle: *h.Handle) !void {
     try loadCatalog(handle);
-    var names = handle.embedded_table_records.keyIterator();
-    while (names.next()) |name| _ = try get(handle, name.*);
+    if (handle.protected_records.count() != 0 or handle.pending_enrollments.count() != 0) return error.Forbidden;
+    try loadOrdinary(handle);
+}
+
+/// Protected schemas cannot own outgoing foreign keys, resolver bindings, or
+/// references into generic table storage. Load every possible ordinary owner.
+pub fn loadOrdinary(handle: *h.Handle) !void {
+    try loadCatalog(handle);
+    var entries = handle.embedded_table_records.iterator();
+    while (entries.next()) |entry| {
+        if (!handle.protected_records.contains(entry.value_ptr.*)) _ = try get(handle, entry.key_ptr.*);
+    }
     handle.embedded_tables_discovered = true;
 }
 
@@ -155,10 +188,12 @@ pub fn loadAvailable(handle: *h.Handle) !void {
     handle.embedded_tables_discovered = false;
     try loadCatalog(handle);
     handle.embedded_table_errors.clearRetainingCapacity();
-    var names = handle.embedded_table_records.keyIterator();
-    while (names.next()) |name| {
-        _ = get(handle, name.*) catch |err| {
-            try handle.embedded_table_errors.put(handle.alloc, name.*, @errorName(err));
+    var entries = handle.embedded_table_records.iterator();
+    while (entries.next()) |entry| {
+        if (handle.protected_records.contains(entry.value_ptr.*)) continue;
+        const name = entry.key_ptr.*;
+        _ = get(handle, name) catch |err| {
+            try handle.embedded_table_errors.put(handle.alloc, name, @errorName(err));
             continue;
         };
     }
@@ -173,14 +208,23 @@ fn persist(handle: *h.Handle) !void {
     var iterator = handle.embedded_table_records.iterator();
     for (records) |*record| {
         const table = iterator.next().?;
-        record.* = .{ .name = table.key_ptr.*, .id = table.value_ptr.* };
+        record.* = .{ .name = table.key_ptr.*, .id = table.value_ptr.*, .protection = if (handle.protected_records.get(table.value_ptr.*)) |policy| policy.value else null };
     }
     std.mem.sort(Record, records, {}, struct {
         fn less(_: void, a: Record, b: Record) bool {
             return std.mem.lessThan(u8, a.name, b.name);
         }
     }.less);
-    const bytes = try std.json.Stringify.valueAlloc(handle.alloc, Catalog{ .next_id = handle.embedded_next_table_id, .tables = records }, .{});
+    const reservations = try handle.alloc.alloc(catalog.Reservation, handle.pending_enrollments.count());
+    defer handle.alloc.free(reservations);
+    var pending = handle.pending_enrollments.valueIterator();
+    for (reservations) |*reserved| reserved.* = pending.next().?.value;
+    std.mem.sort(catalog.Reservation, reservations, {}, struct {
+        fn less(_: void, left: catalog.Reservation, right: catalog.Reservation) bool {
+            return left.protection.policy.table_id < right.protection.policy.table_id;
+        }
+    }.less);
+    const bytes = try catalog.encode(handle.alloc, .{ .next_id = handle.embedded_next_table_id, .tables = records, .reservations = reservations });
     defer handle.alloc.free(bytes);
     var write = try handle.db.core.store.beginWriteTxn();
     errdefer write.abort();
@@ -247,8 +291,9 @@ fn getUnrecovered(handle: *h.Handle, name: []const u8) !*h.db_mod.DB {
     if (std.mem.eql(u8, name, "default")) return &handle.db;
     handle.embedded_table_open_mutex.lockUncancelable(h.handleLockIo());
     defer handle.embedded_table_open_mutex.unlock(h.handleLockIo());
-    if (handle.embedded_tables.get(name)) |table| return &table.db;
     const id = handle.embedded_table_records.get(name) orelse return error.UndefinedTable;
+    if (handle.protected_records.contains(id)) return error.Forbidden;
+    if (handle.embedded_tables.get(name)) |table| return &table.db;
     const table = openTable(handle, name, id) catch |err| {
         const owned_name = handle.embedded_table_records.getKey(name).?;
         try handle.embedded_table_errors.put(handle.alloc, owned_name, @errorName(err));
@@ -266,13 +311,25 @@ pub fn create(handle: *h.Handle, name: []const u8, schema: []const u8, if_not_ex
     try requireDatabase(handle);
     if (!h.liteOpenModeCanWrite(handle.open_mode)) return error.SqlReadOnlyTransaction;
     if (name.len == 0 or name.len > 1024 or std.mem.indexOfScalar(u8, name, 0) != null or !std.unicode.utf8ValidateSlice(name)) return error.InvalidSqlParameters;
+    var enrollment = std.heap.ArenaAllocator.init(handle.alloc);
+    defer enrollment.deinit();
     try loadCatalog(handle);
+    const declaration = try protected.declaration(enrollment.allocator(), handle, name, handle.embedded_next_table_id, schema);
+    if (handle.pending_enrollments.get(name)) |pending| {
+        if (!pending.value.matches(declaration orelse return error.TableAlreadyExists)) return error.TableAlreadyExists;
+        return finishProtected(handle, pending.value);
+    }
     if (std.mem.eql(u8, name, "default") or handle.embedded_table_records.contains(name)) {
         if (if_not_exists) {
+            if (declaration != null) return error.TableAlreadyExists;
             _ = try get(handle, name);
             return;
         }
         return error.TableAlreadyExists;
+    }
+    if (declaration) |description| {
+        try createProtected(handle, description);
+        return;
     }
     var parsed_schema = try h.tables_api.parseValidatedTableSchema(handle.alloc, schema);
     defer parsed_schema.deinit(handle.alloc);
@@ -310,10 +367,256 @@ pub fn create(handle: *h.Handle, name: []const u8, schema: []const u8, if_not_ex
     } else try persist(handle);
 }
 
+fn createProtected(handle: *h.Handle, description: catalog.Protection) !void {
+    const reservation = try protected.reserve(handle, description);
+    {
+        const owned = try reservation.clone(handle.alloc);
+        errdefer owned.deinit();
+        try handle.pending_enrollments.putNoClobber(handle.alloc, owned.value.protection.policy.table, owned);
+        errdefer _ = handle.pending_enrollments.remove(description.policy.table);
+        handle.embedded_next_table_id = std.math.add(u64, description.policy.table_id, 1) catch return error.SqlProgramLimitExceeded;
+        errdefer handle.embedded_next_table_id = description.policy.table_id;
+        // The name, both identities and exact policy become durable together.
+        // Pending names stay outside the map used to list and open tables.
+        try persist(handle);
+    }
+    return finishProtected(handle, reservation);
+}
+
+fn finishProtected(handle: *h.Handle, reservation: catalog.Reservation) !void {
+    const description = reservation.protection;
+    const id = description.policy.table_id;
+    const record: Record = .{ .id = id, .name = description.policy.table, .protection = description };
+    const owner = try protected.mountNamed(handle, record, .{ .provision = .{ .reservation = reservation.reservation } });
+    errdefer owner.close();
+    var confirmed = description;
+    const secret = handle.protected_authority.?.secret;
+    const receipt = switch (owner) {
+        inline else => |table| try table.signedEnrollment(secret),
+    };
+    try reservation.reservation.confirm(receipt);
+    confirmed.enrolled_file_id = receipt.file_id;
+    confirmed.enrollment_tag = receipt.tag;
+    try handle.protected_authority.?.verifyCatalogEnrollment(confirmed);
+    const owned = try confirmed.clone(handle.alloc);
+    errdefer owned.deinit();
+    const name = try handle.alloc.dupe(u8, record.name);
+    errdefer handle.alloc.free(name);
+    try handle.protected_owners.putNoClobber(handle.alloc, id, owner);
+    errdefer _ = handle.protected_owners.remove(id);
+    try handle.protected_records.putNoClobber(handle.alloc, id, owned);
+    errdefer _ = handle.protected_records.remove(id);
+    try handle.embedded_table_records.putNoClobber(handle.alloc, name, id);
+    errdefer _ = handle.embedded_table_records.remove(name);
+    const pending = handle.pending_enrollments.fetchRemove(name).?;
+    errdefer handle.pending_enrollments.putAssumeCapacity(pending.key, pending.value);
+    try persist(handle);
+    pending.value.deinit();
+}
+
+/// Called with the root handle guard. Protected owners cannot escape through
+/// the raw DB handle used by generic SQL, maintenance and logical backup.
+pub fn getProtected(handle: *h.Handle, name: []const u8) !protected.Owner {
+    try requireDatabase(handle);
+    if (handle.open_mode == .status_only) return error.Forbidden;
+    try loadCatalog(handle);
+    const id = handle.embedded_table_records.get(name) orelse return error.UndefinedTable;
+    const record = handle.protected_records.get(id) orelse return error.InvalidProtectedFieldPolicy;
+    if (handle.protected_owners.get(id)) |owner| return owner;
+    const owner = try protected.mountNamed(handle, .{ .id = id, .name = name, .protection = record.value }, .open);
+    errdefer owner.close();
+    try handle.protected_owners.putNoClobber(handle.alloc, id, owner);
+    return owner;
+}
+
+pub fn getWritableProtected(handle: *h.Handle, name: []const u8) !protected.Owner {
+    const owner = try getProtected(handle, name);
+    const id = handle.embedded_table_records.get(name).?;
+    try handle.protected_records.get(id).?.value.requireStable();
+    return owner;
+}
+
+/// Replace the descriptor only after its catalog commit. An uncertain outcome
+/// invalidates the root handle and forces a cold catalog read.
+pub fn replaceProtection(handle: *h.Handle, id: u64, next: catalog.Protection) !void {
+    const record = handle.protected_records.getPtr(id).?;
+    const replacement = try next.clone(handle.alloc);
+    errdefer replacement.deinit();
+    const previous = record.*;
+    record.* = replacement;
+    errdefer record.* = previous;
+    try persist(handle);
+    previous.deinit();
+}
+
+pub const RotationScope = enum { file, field };
+
+/// Include the authenticated predecessor in the same catalog write that
+/// publishes the successor. The caller owns the temporary allocations.
+pub fn rememberRetiredGeneration(a: std.mem.Allocator, previous: catalog.Protection, next: *catalog.Protection, owner: protected.Owner, secret: []const u8) !void {
+    if (next.file_rotation == null) return error.InvalidEmbeddedTableCatalog;
+    try next.appendRetiredFile(a, previous.retired_generations, .{
+        .version = previous.activeFileVersion(),
+        .keys = switch (owner) {
+            inline else => |t| try t.generationKeyDependencies(a, secret),
+        },
+    }, secret);
+}
+
+/// The caller holds the root mutation guard. The destination stays private
+/// until its wrapping key has been checked on a cold open and the catalog
+/// transaction has committed. Retain the predecessor for pinned readers.
+pub fn rewrapProtected(handle: *h.Handle, name: []const u8, secret: []const u8, scope: RotationScope, key_id: []const u8, cancel: bool) !bool {
+    if (!h.liteOpenModeCanWrite(handle.open_mode)) return error.ReadOnly;
+    const authority = handle.protected_authority orelse return error.Forbidden;
+    try @import("../storage/lite/protected_documents.zig").requireOperator(authority.secret, secret);
+    if (scope == .field) {
+        if (cancel) return error.InvalidArgument;
+        const owner = try getWritableProtected(handle, name);
+        var wrapping = authority.field orelse return error.ProtectedFieldKeyRequired;
+        wrapping.wrapping_key_id = key_id;
+        try wrapping.validate();
+        return switch (owner) {
+            inline else => |t| t.rewrapFieldKeyTo(secret, wrapping.provider(), key_id),
+        };
+    }
+    const owner = try getProtected(handle, name);
+    const id = handle.embedded_table_records.get(name).?;
+    const record = handle.protected_records.getPtr(id).?;
+    try authority.verifyCatalogEnrollment(record.value);
+    if (record.value.field_rekey) |other| if (other.rows_copied == null) return error.FileBusy;
+    const io = authority.io.io();
+    var wrapping = authority.disk;
+    wrapping.wrapping_key_id = key_id;
+    var scratch = std.heap.ArenaAllocator.init(handle.alloc);
+    defer scratch.deinit();
+    if (record.value.file_rewrap) |pending| {
+        if (!std.mem.eql(u8, pending.successor.wrapping_key_id, key_id)) return error.FileBusy;
+        if (pending.published) {
+            if (cancel) return error.InvalidArgument;
+            try finishFileRewrap(handle, id, record.value, owner, secret, pending);
+            return true;
+        }
+    } else {
+        if (cancel) return false;
+        const already = switch (owner) {
+            inline else => |t| try t.fileUsesWrappingKey(secret, key_id),
+        };
+        if (already) return false;
+        try wrapping.validate();
+        var version: [16]u8 = undefined;
+        try io.randomSecure(&version);
+        if (std.mem.allEqual(u8, &version, 0)) return error.InvalidArgument;
+        const keys = switch (owner) {
+            inline else => |t| try t.generationKeyDependencies(scratch.allocator(), secret),
+        };
+        var plan: catalog.FileRewrap = .{
+            .source_version = record.value.activeFileVersion(),
+            .file_id = keys.file_id,
+            .successor = .{ .version = version, .wrapping_key_id = key_id },
+        };
+        plan.tag = try plan.authenticate(handle.alloc, record.value.policy.id, secret);
+        var admitted = record.value;
+        admitted.file_rewrap = plan;
+        admitted.enrolled_file_id = keys.file_id;
+        try replaceProtection(handle, id, admitted);
+    }
+    var job = record.value.file_rewrap.?;
+    if (cancel) {
+        var candidate = record.value;
+        candidate.file_rotation = job.successor;
+        const path = try protected.pathAlloc(handle.alloc, handle.embedded_path.?, .{ .id = id, .name = name, .protection = candidate });
+        defer handle.alloc.free(path);
+        var cleared = record.value;
+        cleared.file_rewrap = null;
+        if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |_| {
+            var keys = switch (owner) {
+                inline else => |table| try table.generationKeyDependencies(scratch.allocator(), secret),
+            };
+            keys.file_wrapping_key_id = job.successor.wrapping_key_id;
+            keys.file_envelope_sha256 = null;
+            try cleared.appendRetiredFile(scratch.allocator(), record.value.retired_generations, .{
+                .version = job.successor.version,
+                .keys = keys,
+                .cancelled_rewrap = true,
+            }, secret);
+        } else |err| {
+            if (err != error.FileNotFound) return err;
+            try @import("antfly_runtime_fs").fs_paths.syncDirPortable(io, std.fs.path.dirname(path).?);
+        }
+        try fileRewrapFence(owner, secret, job.successor.version, .release);
+        try replaceProtection(handle, id, cleared);
+        return true;
+    }
+    try wrapping.validate();
+    if (!job.source_fenced) {
+        try fileRewrapFence(owner, secret, job.successor.version, .install);
+        job.source_fenced = true;
+        job.tag = try job.authenticate(handle.alloc, record.value.policy.id, secret);
+        var fenced = record.value;
+        fenced.file_rewrap = job;
+        try replaceProtection(handle, id, fenced);
+        job = record.value.file_rewrap.?;
+    }
+    try fileRewrapFence(owner, secret, job.successor.version, .verify);
+    const previous = record.value;
+    var next = previous;
+    next.file_rotation = job.successor;
+    next.file_rewrap = null;
+    try rememberRetiredGeneration(scratch.allocator(), previous, &next, owner, secret);
+    const destination: Record = .{ .id = id, .name = name, .protection = next };
+    const path = try protected.pathAlloc(handle.alloc, handle.embedded_path.?, destination);
+    defer handle.alloc.free(path);
+    if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |existing| {
+        if (existing.kind != .file) return error.SourceFileChanged;
+        // The previous attempt could have stopped after the rename.
+        try @import("antfly_runtime_fs").fs_paths.syncDirPortable(io, std.fs.path.dirname(path).?);
+    } else |err| {
+        if (err != error.FileNotFound) return err;
+        switch (owner) {
+            inline else => |t| _ = try t.copyRewrappedFile(secret, path, wrapping.provider(), key_id),
+        }
+    }
+    const opened = try protected.mountNamed(handle, destination, .open);
+    var published = false;
+    errdefer if (!published) opened.close();
+    try fileRewrapFence(opened, secret, job.successor.version, .verify);
+    job.published = true;
+    job.tag = try job.authenticate(handle.alloc, next.policy.id, secret);
+    next.file_rewrap = job;
+    try replaceProtection(handle, id, next);
+    handle.protected_owners.getPtr(id).?.* = opened;
+    published = true;
+    owner.close();
+    try finishFileRewrap(handle, id, record.value, opened, secret, record.value.file_rewrap.?);
+    return true;
+}
+
+fn fileRewrapFence(owner: protected.Owner, secret: []const u8, version: [16]u8, mode: @import("../storage/lite/protected_documents.zig").Table.FenceMode) !void {
+    switch (owner) {
+        inline else => |table| try table.fieldRekeyFence(secret, version, mode),
+    }
+}
+
+fn finishFileRewrap(handle: *h.Handle, id: u64, record: catalog.Protection, owner: protected.Owner, secret: []const u8, job: catalog.FileRewrap) !void {
+    const wrapped = switch (owner) {
+        inline else => |table| try table.fileUsesWrappingKey(secret, job.successor.wrapping_key_id),
+    };
+    if (!wrapped) return error.SourceFileChanged;
+    try fileRewrapFence(owner, secret, job.successor.version, .release);
+    var cleared = record;
+    cleared.file_rewrap = null;
+    try replaceProtection(handle, id, cleared);
+}
+
 /// An admitted initial publication owns this reserved namespace even before
 /// its logical table becomes visible in the durable catalog.
 pub fn recoverCreate(handle: *h.Handle, name: []const u8, id: u64) !void {
-    try load(handle);
+    try loadOrdinary(handle);
+    if (handle.protected_records.contains(id) or handle.pending_enrollments.contains(name)) return error.Forbidden;
+    var pending = handle.pending_enrollments.valueIterator();
+    while (pending.next()) |entry| if (entry.value.protection.policy.table_id == id) return error.Forbidden;
+    if (handle.embedded_table_records.get(name)) |current| if (handle.protected_records.contains(current)) return error.Forbidden;
     if (handle.embedded_tables.get(name)) |existing| {
         if (existing.id != id) return error.IdentityNamespaceMismatch;
         return;
@@ -336,7 +639,9 @@ pub fn drop(handle: *h.Handle, name: []const u8, if_exists: bool) !void {
     try api.requireEmbeddedCatalogOwnership(handle);
     try requireDatabase(handle);
     if (!h.liteOpenModeCanWrite(handle.open_mode)) return error.SqlReadOnlyTransaction;
-    try load(handle);
+    try loadCatalog(handle);
+    if (handle.embedded_table_records.get(name)) |id| if (handle.protected_records.contains(id)) return error.Forbidden;
+    try loadOrdinary(handle);
     const table = handle.embedded_tables.get(name) orelse {
         if (if_exists) return;
         return error.UndefinedTable;
@@ -518,6 +823,7 @@ pub fn antfly_db_open_table(ptr: ?*anyopaque, name: h.capi.Slice, out: *?*anyopa
 }
 
 comptime {
+    _ = @import("protected_api.zig");
     @import("exports.zig").publish(@This(), &.{
         "antfly_db_create_table_json",
         "antfly_db_drop_table",

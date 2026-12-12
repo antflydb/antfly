@@ -1,0 +1,387 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Trusted embedded operator mount. Logical enrollment persists only public
+//! policy metadata. Both key providers and the signing secret belong to this
+//! process and are released with its root database handle.
+const h = @import("handles.zig");
+const std = h.std;
+const A = std.mem.Allocator;
+const values = @import("../storage/lite/protected_documents.zig");
+const catalog = @import("../storage/lite/embedded_catalog.zig");
+
+pub const Options = struct {
+    database: []const u8,
+    issuer: []const u8,
+    file_keyring: []const u8,
+    file_cipher: ?values.definition.FileCipherOption = null,
+    field_keyring: ?[]const u8 = null,
+    auth_revision: u64,
+    catalog_epoch: u64,
+};
+pub const Mount = struct {
+    arena: std.heap.ArenaAllocator,
+    io: std.Io.Threaded,
+    options: Options,
+    secret: []u8,
+    disk: values.Keyring,
+    field: ?values.Keyring,
+    revision: std.atomic.Value(u64),
+    epoch: std.atomic.Value(u64),
+
+    pub fn init(a: A, json: []const u8, secret: []const u8) !*Mount {
+        if (json.len > 64 * 1024 or secret.len < 32 or secret.len > 4096) return error.InvalidArgument;
+        const self = try a.create(Mount);
+        errdefer a.destroy(self);
+        self.arena = .init(a);
+        errdefer self.arena.deinit();
+        const owned = self.arena.allocator();
+        const opts = try std.json.parseFromSliceLeaky(Options, owned, json, .{ .allocate = .alloc_always });
+        if (opts.auth_revision == 0 or opts.catalog_epoch == 0 or opts.issuer.len == 0 or opts.issuer.len > 256 or
+            opts.file_keyring.len == 0 or (opts.field_keyring != null and opts.field_keyring.?.len == 0)) return error.InvalidArgument;
+        try @import("../common/secret_contract.zig").validateName(opts.database);
+        self.options = opts;
+        self.secret = try owned.dupe(u8, secret);
+        self.io = .init(a, .{});
+        self.disk = .{ .alloc = a, .io = self.io.io(), .path = opts.file_keyring };
+        self.field = if (opts.field_keyring) |path| .{ .alloc = a, .io = self.io.io(), .path = path } else null;
+        self.revision = .init(opts.auth_revision);
+        self.epoch = .init(opts.catalog_epoch);
+        return self;
+    }
+
+    pub fn deinit(self: *Mount) void {
+        const a = self.disk.alloc;
+        std.crypto.secureZero(u8, self.secret);
+        self.io.deinit();
+        self.arena.deinit();
+        a.destroy(self);
+    }
+
+    pub fn verifyCatalogEnrollment(self: *Mount, desc: catalog.Protection) !void {
+        if (!std.mem.eql(u8, desc.issuer, self.options.issuer) or !std.mem.eql(u8, desc.policy.database, self.options.database)) return error.Forbidden;
+        if (desc.policy.proof_binding) |binding| {
+            var name: [64]u8 = undefined;
+            const physical = try std.fmt.bufPrint(&name, catalog.namespace_format, .{desc.policy.table_id});
+            if (!std.mem.eql(u8, binding.namespace, "public") or !std.mem.eql(u8, binding.physical_name, physical)) return error.Forbidden;
+        }
+        if (desc.field_rekey) |job| {
+            const expected = try job.authenticate(self.disk.alloc, desc.policy.id, self.secret);
+            if (!std.crypto.timing_safe.eql([32]u8, expected, job.tag)) return error.Forbidden;
+        }
+        if (desc.file_rewrap) |job| {
+            const expected = try job.authenticate(self.disk.alloc, desc.policy.id, self.secret);
+            if (!std.crypto.timing_safe.eql([32]u8, expected, job.tag)) return error.Forbidden;
+        }
+        if (desc.retired_generations) |history| {
+            const expected = try history.authenticate(self.disk.alloc, desc.policy, desc.activeFileVersion(), self.secret);
+            if (!std.crypto.timing_safe.eql([32]u8, expected, history.tag)) return error.Forbidden;
+        }
+        if (desc.enrollment_tag) |tag| {
+            const receipt: values.EnrollmentReceipt = .{ .tag = tag, .file_id = desc.enrolled_file_id orelse return error.InvalidEmbeddedTableCatalog };
+            try receipt.verify(self.disk.alloc, desc.policy, desc.issuer, desc.relational_schema, self.secret);
+        }
+    }
+
+    pub fn config(self: *Mount, desc: catalog.Protection) !values.Config {
+        try self.verifyCatalogEnrollment(desc);
+        return .{
+            .policy = desc.policy,
+            .issuer = desc.issuer,
+            .signing_secret = self.secret,
+            .auth_revision = &self.revision,
+            .sql_catalog_epoch = &self.epoch,
+            .file_keys = self.disk.provider(),
+            .file_cipher = desc.file_cipher,
+            .enrolled_file_id = desc.enrolled_file_id,
+            .enrollment = if (desc.enrollment_tag) |tag| .{ .confirmed = tag } else .legacy,
+            .file_wrapping_key_id = if (desc.file_rotation) |v| v.wrapping_key_id else null,
+            .field_keys = if (self.field) |*k| k.provider() else null,
+        };
+    }
+};
+
+pub const Owner = union(enum) {
+    document: *values.Table,
+    relational: *values.ColumnTable,
+
+    pub fn close(self: Owner) void {
+        switch (self) {
+            inline else => |t| t.close(),
+        }
+    }
+};
+
+pub fn pathAlloc(a: A, base: []const u8, record: catalog.Record) ![]u8 {
+    const version = if (record.protection.?.file_rotation) |v| v.version else null;
+    return generationPath(a, base, record.id, version);
+}
+
+const GenerationVersion = [16]u8;
+const unsuffixed_generation: GenerationVersion = @splat(0);
+const GenerationPresence = enum { missing, file, unexpected_type };
+const GenerationRole = enum { active, retired, pending, cancelled, untracked };
+const GenerationEntry = struct {
+    version: ?[]const u8,
+    role: GenerationRole,
+    presence: GenerationPresence,
+};
+
+fn generationPath(a: A, base: []const u8, id: u64, version: ?GenerationVersion) ![]u8 {
+    if (version) |suffix| return std.fmt.allocPrint(a, "{s}/embedded/tables/{d}-{x}.aflite", .{ base, id, &suffix });
+    return std.fmt.allocPrint(a, "{s}/embedded/tables/{d}.aflite", .{ base, id });
+}
+
+pub fn decodeGenerationVersion(hex: []const u8) !?GenerationVersion {
+    if (hex.len == 0) return null;
+    if (hex.len != 32) return error.InvalidArgument;
+    for (hex) |c| {
+        if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidArgument;
+    }
+    var version: GenerationVersion = undefined;
+    _ = try std.fmt.hexToBytes(&version, hex);
+    if (std.mem.eql(u8, &version, &unsuffixed_generation)) return error.InvalidArgument;
+    return version;
+}
+
+fn generationVersion(stem: []const u8, name: []const u8) ?GenerationVersion {
+    const suffix = ".aflite";
+    if (!std.mem.startsWith(u8, name, stem) or !std.mem.endsWith(u8, name, suffix)) return null;
+    if (name.len == stem.len + suffix.len) return unsuffixed_generation;
+    if (name.len != stem.len + 1 + 32 + suffix.len or name[stem.len] != '-') return null;
+    const hex = name[stem.len + 1 ..][0..32];
+    return decodeGenerationVersion(hex) catch null;
+}
+
+/// Verify the exact retired path and the dependency record signed at cutover.
+/// Historical files can use either authenticated enrollment layout.
+pub fn verifyRetiredGeneration(handle: *h.Handle, id: u64, protection: catalog.Protection, version: ?GenerationVersion, secret: []const u8) !void {
+    const authority = handle.protected_authority orelse return error.Forbidden;
+    const cfg = try authority.config(protection);
+    const retired = try findRetiredGeneration(protection, version);
+    const path = try generationPath(handle.alloc, handle.embedded_path orelse return error.InvalidArgument, id, version);
+    defer handle.alloc.free(path);
+    _ = try verifiedRetiredPath(handle.alloc, authority.io.io(), path, cfg, protection.relational_schema, retired, secret);
+}
+
+fn findRetiredGeneration(protection: catalog.Protection, version: ?GenerationVersion) !catalog.RetiredGeneration {
+    const history = protection.retired_generations orelse return error.FileNotFound;
+    for (history.files) |file| {
+        if (std.meta.eql(file.version, version)) return file;
+    }
+    return error.FileNotFound;
+}
+
+pub fn reclaimRetiredGeneration(handle: *h.Handle, id: u64, protection: catalog.Protection, version: ?GenerationVersion, digest: ?[32]u8, secret: []const u8) !bool {
+    const retired = try findRetiredGeneration(protection, version);
+    if (retired.cancelled_rewrap) {
+        if (digest != null) return error.InvalidArgument;
+    } else {
+        const recorded = retired.keys.file_envelope_sha256 orelse return error.InvalidProtectedFieldPolicy;
+        const submitted = digest orelse return error.InvalidArgument;
+        if (!std.crypto.timing_safe.eql([32]u8, recorded, submitted)) return error.SourceFileChanged;
+    }
+    return reclaimAuthorizedGeneration(handle, id, protection, retired, secret);
+}
+
+pub fn reclaimCancelledRekey(handle: *h.Handle, id: u64, protection: catalog.Protection, generation: catalog.RetiredGeneration, secret: []const u8) !bool {
+    const retired = try findRetiredGeneration(protection, generation.version);
+    if (retired.cancelled_rekey == null or !std.meta.eql(retired.cancelled_rekey, generation.cancelled_rekey))
+        return error.InvalidProtectedFieldPolicy;
+    return reclaimAuthorizedGeneration(handle, id, protection, retired, secret);
+}
+
+fn reclaimAuthorizedGeneration(handle: *h.Handle, id: u64, protection: catalog.Protection, file: catalog.RetiredGeneration, secret: []const u8) !bool {
+    const authority = handle.protected_authority orelse return error.Forbidden;
+    const cfg = try authority.config(protection);
+    const a = handle.alloc;
+    const io = authority.io.io();
+    const path = try generationPath(a, handle.embedded_path orelse return error.InvalidArgument, id, file.version);
+    defer a.free(path);
+    // An interrupted unlink can leave the file absent before its parent is
+    // synced. Establish durability on retry while retaining the signed record.
+    if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |_| {} else |err| {
+        if (err != error.FileNotFound) return err;
+        try @import("antfly_runtime_fs").fs_paths.syncDirPortable(io, std.fs.path.dirname(path).?);
+        return false;
+    }
+    const verified = try verifiedRetiredPath(a, io, path, cfg, protection.relational_schema, file, secret);
+    try native.reclaimRetiredDataFile(a, io, path, verified);
+    return true;
+}
+
+const native = @import("../storage/lite/native.zig");
+
+fn verifiedRetiredPath(a: A, io: std.Io, path: []const u8, base: values.Config, schema: ?[]const u8, file: catalog.RetiredGeneration, secret: []const u8) !std.Io.File.Stat {
+    const initial = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+    if (initial.kind != .file) return error.SourceFileChanged;
+    const keys = file.keys;
+    var cfg = base;
+    cfg.enrolled_file_id = keys.file_id;
+    cfg.file_cipher = keys.file_cipher;
+    cfg.file_wrapping_key_id = keys.file_wrapping_key_id;
+    const receipt = try values.EnrollmentReceipt.expectedForEmbedded(a, cfg.policy, cfg.issuer, schema, secret, keys.file_id);
+    cfg.enrollment = .{ .confirmed = receipt.tag };
+    const owner = openRecordedFile(a, io, path, cfg, schema) catch |err| switch (err) {
+        error.InvalidProtectedFieldPolicy => legacy: {
+            if (file.cancelled_rekey != null) return err;
+            cfg.enrollment = .legacy;
+            break :legacy try openRecordedFile(a, io, path, cfg, schema);
+        },
+        else => return err,
+    };
+    defer owner.close();
+    const opened = switch (owner) {
+        inline else => |table| verified: {
+            const stat = try table.verifyGenerationKeyDependencies(secret, keys);
+            if (file.cancelled_rewrap) try table.fieldRekeyFence(secret, file.version orelse return error.InvalidProtectedFieldPolicy, .verify);
+            break :verified stat;
+        },
+    };
+    const observed = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+    if (!native.sameRetiredFile(initial, opened) or !native.sameRetiredFile(opened, observed)) return error.SourceFileChanged;
+    return observed;
+}
+
+fn openRecordedFile(a: A, io: std.Io, path: []const u8, cfg: values.Config, schema: ?[]const u8) !Owner {
+    if (schema) |definition| return .{ .relational = try values.ColumnTable.open(a, io, path, cfg, definition, true) };
+    return .{ .document = try values.Table.open(a, io, path, cfg, true) };
+}
+const ObservedGenerations = std.AutoHashMapUnmanaged(GenerationVersion, GenerationPresence);
+
+fn generationEntry(a: A, seen: *ObservedGenerations, version: GenerationVersion, role: GenerationRole) !GenerationEntry {
+    return .{
+        .version = if (std.mem.eql(u8, &version, &unsuffixed_generation)) null else try std.fmt.allocPrint(a, "{x}", .{&version}),
+        .role = role,
+        .presence = if (seen.fetchRemove(version)) |observed| observed.value else .missing,
+    };
+}
+
+/// Reconcile the writer's catalog with directory entry types. No historical
+/// wrapping key, file open or filesystem mutation is needed for this report.
+pub fn inventoryGenerations(handle: *h.Handle, id: u64, protection: catalog.Protection) ![]u8 {
+    const authority = handle.protected_authority orelse return error.Forbidden;
+    try authority.verifyCatalogEnrollment(protection);
+    var arena = std.heap.ArenaAllocator.init(handle.alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = authority.io.io();
+    const base = handle.embedded_path orelse return error.InvalidArgument;
+    const path = try std.fs.path.join(a, &.{ base, "embedded", "tables" });
+    var stem_buffer: [20]u8 = undefined;
+    const stem = try std.fmt.bufPrint(&stem_buffer, "{d}", .{id});
+    var seen: ObservedGenerations = .empty;
+    if (std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false })) |dir| {
+        defer dir.close(io);
+        var entries = dir.iterate();
+        while (try entries.next(io)) |entry| {
+            const version = generationVersion(stem, entry.name) orelse continue;
+            try seen.put(a, version, if (entry.kind == .file) .file else .unexpected_type);
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    var files: std.ArrayList(GenerationEntry) = .empty;
+    const active = if (protection.file_rotation) |rotation| rotation.version else unsuffixed_generation;
+    try files.append(a, try generationEntry(a, &seen, active, .active));
+    if (protection.retired_generations) |history| {
+        for (history.files) |retired|
+            try files.append(a, try generationEntry(a, &seen, retired.version orelse unsuffixed_generation, if (retired.cancelled_rekey != null or retired.cancelled_rewrap) .cancelled else .retired));
+    }
+    if (protection.field_rekey) |job| {
+        if (job.rows_copied == null) try files.append(a, try generationEntry(a, &seen, job.successor.file_id, .pending));
+    }
+    if (protection.file_rewrap) |job| {
+        if (!job.published) try files.append(a, try generationEntry(a, &seen, job.successor.version, .pending));
+    }
+    const tracked = files.items.len;
+    var extra = seen.iterator();
+    while (extra.next()) |entry| try files.append(a, .{
+        .version = if (std.mem.eql(u8, entry.key_ptr, &unsuffixed_generation)) null else try std.fmt.allocPrint(a, "{x}", .{entry.key_ptr}),
+        .role = .untracked,
+        .presence = entry.value_ptr.*,
+    });
+    std.mem.sort(GenerationEntry, files.items[tracked..], {}, struct {
+        fn less(_: void, lhs: GenerationEntry, rhs: GenerationEntry) bool {
+            return std.mem.lessThan(u8, lhs.version orelse "", rhs.version orelse "");
+        }
+    }.less);
+    return std.json.Stringify.valueAlloc(std.heap.c_allocator, .{ .table_id = id, .file_generations = files.items }, .{});
+}
+
+pub fn reserve(handle: *h.Handle, protection: catalog.Protection) !catalog.Reservation {
+    const authority = handle.protected_authority orelse return error.Forbidden;
+    const cfg = try authority.config(protection);
+    const io = authority.io.io();
+    try values.validateEnrollment(handle.alloc, io, cfg, protection.relational_schema);
+    return .{ .protection = protection, .reservation = try values.EnrollmentReservation.create(handle.alloc, io, cfg.policy, cfg.issuer, protection.relational_schema, cfg.signing_secret) };
+}
+
+const Provision = struct {
+    reservation: values.EnrollmentReservation,
+    // Borrowed by the provisioned owner until it closes.
+    wrappers: ?struct { file: *values.Keyring, field: *values.Keyring } = null,
+};
+
+pub fn mountNamed(handle: *h.Handle, record: catalog.Record, mode: union(enum) { provision: Provision, open }) !Owner {
+    if (handle.owned_lite_backend != null) return error.UnsupportedSqlExecution;
+    const authority = handle.protected_authority orelse return error.Forbidden;
+    const protection = record.protection orelse return error.InvalidEmbeddedTableCatalog;
+    var cfg = try authority.config(protection);
+    const io = authority.io.io();
+    const path = try pathAlloc(handle.alloc, handle.embedded_path orelse return error.InvalidArgument, record);
+    defer handle.alloc.free(path);
+    if (mode == .provision) {
+        cfg.enrollment = .{ .reserved = mode.provision.reservation };
+        if (mode.provision.wrappers) |wrappers| {
+            cfg.file_keys = wrappers.file.provider();
+            cfg.field_keys = wrappers.field.provider();
+        }
+        if (protection.field_rekey) |job| cfg.provision_field_wrapping_key_id = job.field_key_id;
+        const dir = std.fs.path.dirname(path).?;
+        const embedded = std.fs.path.dirname(dir).?;
+        const fs = @import("antfly_runtime_fs").fs_paths;
+        try std.Io.Dir.cwd().createDirPath(io, dir);
+        try fs.syncDirPortable(io, embedded);
+        try fs.syncDirPortable(io, handle.embedded_path.?);
+        if (protection.relational_schema) |schema| return .{ .relational = try values.ColumnTable.provision(handle.alloc, io, path, cfg, schema) };
+        return .{ .document = try values.Table.provision(handle.alloc, io, path, cfg) };
+    }
+    const readonly = !h.liteOpenModeCanWrite(handle.open_mode);
+    if (protection.relational_schema) |schema| return .{ .relational = try values.ColumnTable.open(handle.alloc, io, path, cfg, schema, readonly) };
+    return .{ .document = try values.Table.open(handle.alloc, io, path, cfg, readonly) };
+}
+
+/// Explicit storage-mode discriminants make older schema validators reject
+/// this request before they can create an ordinary unprotected table.
+pub fn declaration(a: A, handle: *h.Handle, name: []const u8, id: u64, bytes: []const u8) !?catalog.Protection {
+    var input = (try values.definition.Input.parse(a, bytes)) orelse return null;
+    if (handle.owned_lite_backend != null) return error.UnsupportedSqlExecution;
+    const authority = handle.protected_authority orelse return error.Forbidden;
+    const decl = try input.declaration(a);
+    if (decl.grants.initial_wrapping_keys != null) return error.InvalidProtectedFieldPolicy;
+    const file_cipher = decl.grants.file_cipher orelse authority.options.file_cipher;
+    var policy_id: [16]u8 = undefined;
+    try authority.io.io().randomSecure(&policy_id);
+    const generation = authority.epoch.load(.acquire);
+    const policy: values.Policy = .{ .id = policy_id, .proof_binding = .{ .namespace = "public", .physical_name = try catalog.namespaceAlloc(a, id) }, .table = name, .table_id = id, .database = authority.options.database, .field = decl.grants.field, .fields = decl.grants.fields, .generation = 1, .catalog_epoch = generation, .read_role = decl.grants.read_role, .write_role = decl.grants.write_role, .decrypt_role = decl.grants.decrypt_role, .decrypt_roles = decl.grants.decrypt_roles, .index_read_roles = decl.grants.index_read_roles };
+    return .{
+        .issuer = authority.options.issuer,
+        .policy = policy,
+        .relational_schema = decl.relational_schema,
+        .file_cipher = if (file_cipher) |cipher| cipher.suite() else null,
+    };
+}

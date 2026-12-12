@@ -122,6 +122,22 @@ pub const ReplicationLog = struct {
         return context.total;
     }
 
+    pub fn requireNoPendingArtifactJournal(self: *ReplicationLog, alloc: Allocator, from_lsn: u64, to_lsn: u64) !void {
+        const Context = struct {
+            alloc: Allocator,
+            to_lsn: u64,
+
+            fn visit(context: *@This(), entry: wal_mod.WalEntry) !wal_mod.WAL.ScanAction {
+                if (entry.lsn > context.to_lsn) return .stop;
+                if (try journalVersion(context.alloc, try decodeAt(entry.lsn, entry.data)) != 0)
+                    return error.PendingArtifactJournal;
+                return .@"continue";
+            }
+        };
+        var context: Context = .{ .alloc = alloc, .to_lsn = to_lsn };
+        try self.wal.iterateFromStreamingWithContext(from_lsn, &context, Context.visit);
+    }
+
     pub fn retainedAgeNs(self: *ReplicationLog, from_lsn: u64, to_lsn: u64) !u64 {
         if (from_lsn == 0 or to_lsn < from_lsn) return 0;
         var context = RetainedAgeContext{ .to_lsn = to_lsn };
@@ -138,6 +154,17 @@ pub const ReplicationLog = struct {
         try self.wal.truncateAfter(keep_lsn);
     }
 };
+
+pub fn journalVersion(alloc: Allocator, record: replication_record.RecordView) !u32 {
+    if (record.kind != .batch_mutation or record.payload_codec != .json) return 0;
+    const replication_effects = @import("antfly_local_sources").storage_db_replication_effects;
+    const version = replication_effects.batchMutationEnvelopeVersion(alloc, record.payload) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        // Full record validation remains the responsibility of the decoder.
+        else => return 0,
+    };
+    return if (version >= replication_effects.first_artifact_journal_format) version else 0;
+}
 
 fn decodeAt(lsn: u64, data: []const u8) !replication_record.RecordView {
     const decoded = try replication_record.decode(data);

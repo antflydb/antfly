@@ -50,6 +50,7 @@ pub const Participant = struct {
         role: enum { source, authority, source_and_authority },
         domains: []const [32]u8 = &.{},
         publication_upload: ?local.storage_db_artifact_publication_transport.DagSeal = null,
+        standby_journal: bool = false,
 
         pub fn jsonStringify(self: DagParticipant, writer: anytype) !void {
             try writer.beginObject();
@@ -60,6 +61,10 @@ pub const Participant = struct {
             if (self.publication_upload) |upload| {
                 try writer.objectField("publication_upload");
                 try writer.write(upload);
+            }
+            if (self.standby_journal) {
+                try writer.objectField("standby_journal");
+                try writer.write(true);
             }
             try writer.endObject();
         }
@@ -102,7 +107,8 @@ pub const Participant = struct {
         if (self.route.route.execution == .native_local and self.route.native_participant == null) return error.InvalidCatalogMutation;
         if (self.dag) |dag| {
             if (self.route.route.execution == .native_local or self.publication_capture != null or
-                dag.domains.len > 64 or dag.votesAsAuthority() != (dag.domains.len != 0))
+                dag.domains.len > 64 or dag.votesAsAuthority() != (dag.domains.len != 0) or
+                (dag.standby_journal and dag.publication_upload == null))
                 return error.InvalidCatalogMutation;
             if (dag.publication_upload) |seal| {
                 const upload = seal.upload;
@@ -263,6 +269,16 @@ pub const Identity = struct {
         if (self.catalog_participant != null) return protocol.sql_catalog_completion_version;
         return decoderFloor(self.requiresConnectionDecoder(), self.lock_scope != null, self.lock_scope != null and self.kind == .named, self.notification_plan != null);
     }
+    pub fn minimumParticipantDecoderVersion(self: Identity, participants: []const Participant) u16 {
+        const protocol = @import("../metadata/topology_protocol.zig");
+        const minimum = self.minimumDecoderVersion();
+        for (participants) |participant| {
+            const dag = participant.dag orelse continue;
+            if (dag.standby_journal) return @max(minimum, protocol.graph_publication_journal_version);
+        }
+        return minimum;
+    }
+
     pub fn preparedLockLease(self: Identity, a: A, group: u64) !local.storage_pessimistic_lock_ledger.Lease {
         if (self.kind != .named or self.lock_scope == null or self.session == null) return error.InvalidCatalogMutation;
         var incarnation: [16]u8 = undefined;
@@ -927,6 +943,15 @@ pub const Record = struct {
             result |= @as(u64, 1) << @intCast(index);
         };
         return result;
+    }
+
+    pub fn journalsGeneratedDagUpload(self: Record) bool {
+        if (self.identity.kind != .graph_commit) return false;
+        for (self.participants) |participant| {
+            const dag = participant.dag orelse continue;
+            if (dag.standby_journal and dag.publication_upload != null) return true;
+        }
+        return false;
     }
 
     fn hasGeneratedDagUpload(self: Record) bool {
@@ -2785,6 +2810,11 @@ test "SQL prepared native retirement preserves undecided identity and separates 
     std.mem.writeInt(u64, namespace[8..16], permanent.route.group_id, .big);
     std.mem.writeInt(u64, namespace[16..24], permanent.route.range_id, .big);
     generated_part.dag.?.publication_upload = .{ .upload = .{ .namespace = namespace, .digest = @splat(12), .root = @splat(13), .created_index = 7 }, .source_binding_digest = @splat(14) };
+    const protocol = @import("../metadata/topology_protocol.zig");
+    try std.testing.expectEqual(protocol.graph_external_commit_version, graph.minimumParticipantDecoderVersion(&.{generated_part}));
+    const legacy_generated_bytes = try std.json.Stringify.valueAlloc(a, generated_part, .{});
+    try std.testing.expect(std.mem.indexOf(u8, legacy_generated_bytes, "standby_journal") == null);
+    generated_part.dag.?.standby_journal = true;
     const generated_bytes = try std.json.Stringify.valueAlloc(a, generated_part, .{});
     const generated_decoded = try std.json.parseFromSliceLeaky(Participant, a, generated_bytes, .{});
     try std.testing.expectEqualDeep(generated_part.dag.?.publication_upload, generated_decoded.dag.?.publication_upload);
@@ -2794,6 +2824,16 @@ test "SQL prepared native retirement preserves undecided identity and separates 
     try std.testing.expectError(error.InvalidCatalogRecord, generated_record.validate(a));
     generated_record.identity.txn_id = generated_decoded.dag.?.publication_upload.?.upload.transactionId();
     try generated_record.validate(a);
+    try std.testing.expect(generated_record.journalsGeneratedDagUpload());
+    try std.testing.expectEqual(protocol.graph_publication_journal_version, generated_record.identity.minimumParticipantDecoderVersion(generated_record.participants));
+    var altered_part = generated_decoded;
+    altered_part.dag.?.standby_journal = false;
+    var altered_record = generated_record;
+    altered_record.participants = &.{altered_part};
+    try std.testing.expectError(error.InvalidCatalogRecord, altered_record.validate(a));
+    altered_part.dag.?.standby_journal = true;
+    altered_part.dag.?.publication_upload = null;
+    try std.testing.expectError(error.InvalidCatalogMutation, altered_part.validate(epoch));
     generated_record.phase = .preparing;
     generated_record.was_prepared = false;
     generated_record.votes = 0;

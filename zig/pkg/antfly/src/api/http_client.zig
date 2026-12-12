@@ -1178,7 +1178,11 @@ pub const ApiHttpClient = struct {
             422 => return @import("restore_source_errors.zig").decodeOwnerFailure(self.alloc, response.body),
             413 => return error.InvalidBackupRequest,
             408, 504 => return error.Timeout,
-            404, 503 => return error.RestoreValidationPending,
+            503 => return if (std.mem.eql(u8, response.body, @import("restore_source_errors.zig").owner_key_unavailable_response))
+                error.NativeBackupRestoreKeyringUnavailable
+            else
+                error.RestoreValidationPending,
+            404 => return error.RestoreValidationPending,
             else => return error.UnexpectedHttpStatus,
         }
         const parsed = try std.json.parseFromSlice(@import("restore_owner.zig").Response, self.alloc, response.body, .{});
@@ -2006,7 +2010,8 @@ pub const ApiHttpClient = struct {
         });
         defer resp.deinit(self.alloc);
         switch (resp.status) {
-            200 => try requirePrivacyAck(resp, try privacyVersionFromBody(self.alloc, body)),
+            200 => try requireQueryScopeAcks(self.alloc, resp, body),
+            403 => return error.Forbidden,
             400 => return remotePreflightError(resp.body),
             408 => return error.Timeout,
             409 => return remoteGroupConflictError(resp.body),
@@ -2081,7 +2086,8 @@ pub const ApiHttpClient = struct {
         });
         defer resp.deinit(self.alloc);
         switch (resp.status) {
-            200 => try requirePrivacyAck(resp, try privacyVersionFromBody(self.alloc, body)),
+            200 => try requireQueryScopeAcks(self.alloc, resp, body),
+            403 => return error.Forbidden,
             408 => return error.Timeout,
             400 => return remotePreflightError(resp.body),
             404 => return remotePreflightError(resp.body),
@@ -2345,7 +2351,8 @@ pub const ApiHttpClient = struct {
         });
         defer resp.deinit(self.alloc);
         switch (resp.status) {
-            200 => try requirePrivacyAck(resp, try privacyVersionFromBody(self.alloc, body)),
+            200 => try requireQueryScopeAcks(self.alloc, resp, body),
+            403 => return error.Forbidden,
             408 => return error.Timeout,
             409 => return remoteGroupConflictError(resp.body),
             503 => return remoteStorageReadUnavailableError(resp.body),
@@ -5286,6 +5293,7 @@ pub const ApiHttpClient = struct {
             401, 403 => error.Forbidden,
             408 => error.Canceled,
             409 => error.OnlineMergeReceiptMismatch,
+            426 => error.TableTopologyProtocolUpgradeRequired,
             504 => error.Timeout,
             503 => error.GroupLeaderUnavailable,
             else => error.UnexpectedHttpStatus,
@@ -6347,6 +6355,37 @@ fn remoteStorageReadUnavailableError(body: []const u8) anyerror {
 }
 
 const privacy_ack_header = "X-Antfly-Privacy-Fence";
+pub const context_audience_ack_header = "X-Antfly-Context-Audience";
+
+pub fn contextAudienceDigest(a: std.mem.Allocator, audience: db_mod.types.RecordedContextAudience) ![64]u8 {
+    const encoded = try std.json.Stringify.valueAlloc(a, audience, .{});
+    defer a.free(encoded);
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(encoded, &hash, .{});
+    return std.fmt.bytesToHex(hash, .lower);
+}
+
+pub fn contextAudienceDigestFromBody(a: std.mem.Allocator, body: []const u8) !?[64]u8 {
+    const field = db_mod.types.RecordedContextAudience.wire_field;
+    if (std.mem.indexOf(u8, body, field) == null and std.mem.indexOfScalar(u8, body, '\\') == null) return null;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const query = parsed.value.object.get("query_request") orelse parsed.value;
+    if (query != .object) return null;
+    const value = query.object.get(field) orelse return null;
+    var audience = try std.json.parseFromValue(db_mod.types.RecordedContextAudience, a, value, .{});
+    defer audience.deinit();
+    try audience.value.validate();
+    return try contextAudienceDigest(a, audience.value);
+}
+
+fn requireQueryScopeAcks(a: std.mem.Allocator, resp: http_common.HttpResponse, body: []const u8) !void {
+    try requirePrivacyAck(resp, try privacyVersionFromBody(a, body));
+    const expected = (try contextAudienceDigestFromBody(a, body)) orelse return;
+    const actual = resp.header(context_audience_ack_header) orelse return error.StorageReadTemporarilyUnavailable;
+    if (!std.mem.eql(u8, actual, &expected)) return error.StorageReadTemporarilyUnavailable;
+}
 
 pub fn privacyVersionFromBody(a: std.mem.Allocator, body: ?[]const u8) !?[64]u8 {
     const bytes = body orelse return null;
@@ -6580,6 +6619,8 @@ fn consumerTests() type {
             executor.body = "";
             executor.status = 503;
             try std.testing.expectError(error.RestoreValidationPending, client.fetchRestoreOwner("http://owner", 22, "docs", request, .{}));
+            executor.body = @import("restore_source_errors.zig").owner_key_unavailable_response;
+            try std.testing.expectError(error.NativeBackupRestoreKeyringUnavailable, client.fetchRestoreOwner("http://owner", 22, "docs", request, .{}));
             executor.status = 408;
             try std.testing.expectError(error.Timeout, client.fetchRestoreOwner("http://owner", 22, "docs", request, .{}));
             executor.status = 409;

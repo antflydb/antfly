@@ -1,0 +1,819 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+const std = @import("std");
+const fs_paths = @import("antfly_runtime_fs").fs_paths;
+const codec = @import("../storage/encrypted_backup.zig");
+const backup_codec = @import("../storage/backup_codec.zig");
+const Keyring = @import("secret_keyring.zig").Keyring;
+const Allocator = std.mem.Allocator;
+const Dir = std.Io.Dir;
+
+pub const Cipher = codec.Cipher;
+
+pub const default_input_limit = 64 * 1024 * 1024 * 1024;
+
+pub const Verification = struct {
+    archive: codec.Verification,
+    size_bytes: u64,
+    sha256: [64]u8,
+};
+
+fn verifySourcePath(io: std.Io, path: []const u8, initial: std.Io.File.Stat) !void {
+    // Backup rotation can replace the name while an open reader still has a
+    // complete authenticated old inode. Bind evidence to the selected path.
+    const current = Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return error.SourceFileChanged,
+        else => return err,
+    };
+    if (!@import("../api/backups.zig").localArtifactStatsEqual(initial, current)) return error.SourceFileChanged;
+}
+
+pub fn verify(alloc: Allocator, io: std.Io, path: []const u8, keyring: []const u8, max_input: u64, max_expanded: u64) !Verification {
+    var source = try Dir.cwd().openFile(io, path, .{});
+    defer source.close(io);
+    const stat = try source.stat(io);
+    if (stat.kind != .file) return error.InvalidBackupRequest;
+    if (stat.size > max_input) return error.BackupInputLimitExceeded;
+    var rb: [8192]u8 = undefined;
+    var reader = source.reader(io, &rb);
+    var lb: [8192]u8 = undefined;
+    var limited = reader.interface.limited(.limited64(stat.size), &lb);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    var hb: [8192]u8 = undefined;
+    var hashed = limited.interface.hashed(&hash, &hb);
+    var ring: Keyring = .{ .alloc = alloc, .io = io, .path = keyring };
+    const archive = try codec.verify(alloc, ring.provider(), &hashed.reader, max_expanded);
+    errdefer archive.deinit(alloc);
+    var extra: [1]u8 = undefined;
+    if (limited.remaining != .nothing or try reader.interface.readSliceShort(&extra) != 0) return error.SourceFileChanged;
+    try verifySourcePath(io, path, stat);
+    return .{ .archive = archive, .size_bytes = stat.size, .sha256 = std.fmt.bytesToHex(hash.finalResult(), .lower) };
+}
+
+pub fn verifyDirectoryKey(alloc: Allocator, io: std.Io, path: []const u8, owner: []const u8, keyring_path: []const u8) ![]u8 {
+    const directory = @import("directory_key.zig");
+    const file = try Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const initial = try file.stat(io);
+    if (initial.kind != .file or initial.size > directory.max_envelope_bytes) return error.InvalidDirectoryKeyEnvelope;
+    const bytes = try alloc.alloc(u8, @intCast(initial.size));
+    defer alloc.free(bytes);
+    if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.SourceFileChanged;
+    var keys: Keyring = .{ .alloc = alloc, .io = io, .path = keyring_path };
+    const json = try directory.verifyRetainedEnvelopeJson(alloc, .{ .io = io, .provider = keys.provider(), .owner = owner }, bytes);
+    errdefer alloc.free(json);
+    try verifySourcePath(io, path, initial);
+    return json;
+}
+
+const directory_wal = @import("../storage/lsm_backend/wal.zig");
+pub const IndexLsmScope = @import("../storage/lsm_backend/wal_cipher.zig").IndexLsmScope;
+pub const DirectoryWalSegment = struct {
+    path: []const u8,
+    envelope: []const u8,
+    owner: []const u8,
+    keyring: []const u8,
+    lane: directory_wal.Lane,
+    segment: u64,
+    lsm_scope: ?IndexLsmScope = null,
+    index_name: ?[]const u8 = null,
+};
+
+fn retainedIndexLsm(parent: *const directory_wal.Protection, scope: IndexLsmScope, index_name: ?[]const u8) !directory_wal.Protection {
+    return scope.deriveEnrolled(parent, index_name orelse return error.InvalidArgument);
+}
+
+const DirectoryArtifact = struct {
+    file: std.Io.File,
+    file_stat: std.Io.File.Stat,
+    envelope_stat: std.Io.File.Stat,
+    envelope_bytes: []u8,
+    protection: directory_wal.Protection,
+    envelope_sha256: [64]u8,
+    wrapping_key_id: []const u8,
+
+    fn open(alloc: Allocator, io: std.Io, request: anytype, max_input: u64) !DirectoryArtifact {
+        const directory = @import("directory_key.zig");
+        const envelope = try Dir.cwd().openFile(io, request.envelope, .{ .follow_symlinks = false, .allow_directory = false });
+        defer envelope.close(io);
+        const key_stat = try envelope.stat(io);
+        if (key_stat.kind != .file or key_stat.size > directory.max_envelope_bytes) return error.InvalidDirectoryKeyEnvelope;
+        const file = try Dir.cwd().openFile(io, request.path, .{ .follow_symlinks = false, .allow_directory = false });
+        errdefer file.close(io);
+        const initial = try file.stat(io);
+        if (initial.kind != .file) return error.InvalidBackupRequest;
+        if (key_stat.size > max_input or initial.size > max_input - key_stat.size) return error.BackupInputLimitExceeded;
+        const bytes = try alloc.alloc(u8, @intCast(key_stat.size));
+        errdefer alloc.free(bytes);
+        if (try envelope.readPositionalAll(io, bytes, 0) != bytes.len) return error.SourceFileChanged;
+        var keys: Keyring = .{ .alloc = alloc, .io = io, .path = request.keyring };
+        var material = try directory.open(alloc, .{ .io = io, .provider = keys.provider(), .owner = request.owner }, bytes);
+        defer material.deinit();
+        const key_id = (try @import("secret_record.zig").decode(bytes)).key_id;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        return .{
+            .file = file,
+            .file_stat = initial,
+            .envelope_stat = key_stat,
+            .envelope_bytes = bytes,
+            .protection = directory_wal.Protection.initForManaged(io, &material),
+            .envelope_sha256 = std.fmt.bytesToHex(digest, .lower),
+            .wrapping_key_id = key_id,
+        };
+    }
+
+    fn deinit(self: *DirectoryArtifact, alloc: Allocator, io: std.Io) void {
+        self.file.close(io);
+        self.protection.deinit();
+        alloc.free(self.envelope_bytes);
+    }
+
+    fn recheck(self: *const DirectoryArtifact, io: std.Io, request: anytype) !void {
+        try verifySourcePath(io, request.path, self.file_stat);
+        try verifySourcePath(io, request.envelope, self.envelope_stat);
+    }
+
+    fn selectLsm(self: *DirectoryArtifact, scope: ?IndexLsmScope, index_name: ?[]const u8) !void {
+        const level = scope orelse {
+            if (index_name != null) return error.InvalidArgument;
+            return;
+        };
+        const derived = try retainedIndexLsm(&self.protection, level, index_name);
+        self.protection.deinit();
+        self.protection = derived;
+    }
+};
+
+pub fn verifyDirectoryWalSegment(alloc: Allocator, io: std.Io, request: DirectoryWalSegment, max_input: u64) ![]u8 {
+    var artifact = try DirectoryArtifact.open(alloc, io, request, max_input);
+    defer artifact.deinit(alloc, io);
+    try artifact.selectLsm(request.lsm_scope, request.index_name);
+    var buffer: [64 * 1024]u8 = undefined;
+    var input = artifact.file.reader(io, &buffer);
+    const verified = try directory_wal.verifyRetainedSegment(alloc, &input.interface, artifact.file_stat.size, &artifact.protection, request.lane, request.segment);
+    try artifact.recheck(io, request);
+    return std.json.Stringify.valueAlloc(alloc, .{
+        .format = "directory_wal_segment",
+        .lane = @tagName(request.lane),
+        .segment = request.segment,
+        .lsm_scope = request.lsm_scope,
+        .index_name = request.index_name,
+        .size_bytes = artifact.file_stat.size,
+        .sha256 = std.fmt.bytesToHex(verified.sha256, .lower),
+        .envelope_sha256 = artifact.envelope_sha256,
+        .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
+        .wrapping_key_id = artifact.wrapping_key_id,
+        .aes256_gcm_records = verified.aes256_gcm_records,
+        .xchacha20_poly1305_records = verified.xchacha20_poly1305_records,
+    }, .{ .emit_null_optional_fields = false });
+}
+
+pub const DirectoryIndexWal = struct {
+    pub const Kind = enum { exact_vector, source_vector, hbc_posting };
+    path: []const u8,
+    envelope: []const u8,
+    owner: []const u8,
+    keyring: []const u8,
+    kind: Kind,
+    generation: u64,
+    committed_bytes: usize,
+    index_name: ?[]const u8 = null,
+};
+
+fn retainedVectorOwner(parent: *const directory_wal.Protection, kind: DirectoryIndexWal.Kind, index_name: ?[]const u8) !directory_wal.Protection {
+    if (index_name != null) return error.InvalidArgument;
+    return switch (kind) {
+        .exact_vector => if (parent.index_format.includes(.vector_wal)) parent.* else error.LsmDirectoryIndexProtectionRequired,
+        .source_vector => parent.deriveSourceVectors() orelse error.LsmDirectoryIndexProtectionRequired,
+        .hbc_posting => unreachable,
+    };
+}
+
+pub fn verifyDirectoryIndexWal(alloc: Allocator, io: std.Io, request: DirectoryIndexWal, max_input: u64) ![]u8 {
+    if (request.generation == 0 or request.committed_bytes == 0) return error.InvalidArgument;
+    var artifact = try DirectoryArtifact.open(alloc, io, request, max_input);
+    defer artifact.deinit(alloc, io);
+    const frames = @import("../storage/protected_vector_wal.zig");
+    const verified = switch (request.kind) {
+        .exact_vector, .source_vector => block: {
+            var owner = try retainedVectorOwner(&artifact.protection, request.kind, request.index_name);
+            defer owner.deinit();
+            var scope = frames.vectorScope(&owner);
+            defer scope.deinit();
+            break :block try frames.verifyScoped(alloc, &scope, artifact.file, artifact.file_stat.size, request.generation, request.committed_bytes, frames.frame_magic);
+        },
+        .hbc_posting => block: {
+            const name = request.index_name orelse return error.InvalidArgument;
+            if (name.len == 0) return error.InvalidArgument;
+            var scope = @import("../storage/protected_posting_segment.zig").Scope.init(&artifact.protection, name).walOwner() orelse return error.LsmDirectoryIndexProtectionRequired;
+            defer scope.deinit();
+            break :block try frames.verifyScoped(alloc, &scope, artifact.file, artifact.file_stat.size, request.generation, request.committed_bytes, frames.posting_frame_magic);
+        },
+    };
+    try artifact.recheck(io, request);
+    return std.json.Stringify.valueAlloc(alloc, .{
+        .format = "directory_index_wal",
+        .kind = request.kind,
+        .generation = request.generation,
+        .committed_bytes = request.committed_bytes,
+        .index_name = request.index_name,
+        .size_bytes = artifact.file_stat.size,
+        .sha256 = std.fmt.bytesToHex(verified.sha256, .lower),
+        .envelope_sha256 = artifact.envelope_sha256,
+        .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
+        .wrapping_key_id = artifact.wrapping_key_id,
+        .aes256_gcm_records = verified.aes256_gcm_records,
+        .xchacha20_poly1305_records = verified.xchacha20_poly1305_records,
+    }, .{ .emit_null_optional_fields = false });
+}
+
+pub const DirectoryIndexControl = struct {
+    path: []const u8,
+    envelope: []const u8,
+    owner: []const u8,
+    keyring: []const u8,
+    kind: DirectoryIndexWal.Kind,
+    index_name: ?[]const u8 = null,
+};
+
+pub fn verifyDirectoryIndexControl(alloc: Allocator, io: std.Io, request: DirectoryIndexControl, max_input: u64) ![]u8 {
+    var artifact = try DirectoryArtifact.open(alloc, io, request, max_input);
+    defer artifact.deinit(alloc, io);
+    const frames = @import("../storage/protected_vector_wal.zig");
+    const vectorindex = @import("antfly_vectorindex");
+    const posting = vectorindex.posting_wal.Checkpoint;
+    const limit = switch (request.kind) {
+        .exact_vector, .source_vector => frames.max_vector_manifest_bytes,
+        .hbc_posting => posting.encoded_len,
+    };
+    if (artifact.file_stat.size > limit + frames.manifest_overhead) return error.BackupInputLimitExceeded;
+    const wire = try alloc.alloc(u8, @intCast(artifact.file_stat.size));
+    defer alloc.free(wire);
+    defer std.crypto.secureZero(u8, wire);
+    if (try artifact.file.readPositionalAll(io, wire, 0) != wire.len) return error.SourceFileChanged;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
+    const Extent = struct { generation: u64, committed_bytes: u64 };
+    const Segment = struct { generation: u64, shard: ?u32 = null, logical_bytes: ?u64 = null, admission_checksum: ?u32 = null, segment_checksum: ?u32 = null };
+    var active: Extent = undefined;
+    var sealed: [@max(posting.max_sealed_wals, vectorindex.vector_block_manifest.wal_extents.max_extents)]Extent = undefined;
+    var sealed_count: usize = 0;
+    var segments: []Segment = &.{};
+    defer alloc.free(segments);
+    const suite = switch (request.kind) {
+        .exact_vector, .source_vector => block: {
+            var owner = try retainedVectorOwner(&artifact.protection, request.kind, request.index_name);
+            defer owner.deinit();
+            const verified = try frames.inspectManifest(&owner, wire);
+            var decoded = try vectorindex.vector_block_manifest.decodeAlloc(alloc, verified.payload);
+            defer decoded.deinit(alloc);
+            const manifest = &decoded.manifest;
+            active = .{ .generation = manifest.wal_generation, .committed_bytes = manifest.wal_committed_bytes - try manifest.sealed_wals.bytes() };
+            for (manifest.sealed_wals.slice()) |extent| {
+                sealed[sealed_count] = .{ .generation = extent.generation, .committed_bytes = extent.committed_bytes };
+                sealed_count += 1;
+            }
+            segments = try alloc.alloc(Segment, manifest.segments.len);
+            for (manifest.segments, segments) |descriptor, *segment| {
+                segment.* = .{ .generation = descriptor.generation, .shard = descriptor.shard_id, .logical_bytes = descriptor.bytes, .admission_checksum = descriptor.admission_checksum };
+            }
+            break :block verified.suite;
+        },
+        .hbc_posting => block: {
+            const name = request.index_name orelse return error.InvalidArgument;
+            if (name.len == 0) return error.InvalidArgument;
+            var owner = @import("../storage/protected_posting_segment.zig").Scope.init(&artifact.protection, name).walOwner() orelse return error.LsmDirectoryIndexProtectionRequired;
+            defer owner.deinit();
+            var scope = frames.postingControlScope(&owner);
+            defer scope.deinit();
+            const verified = try frames.inspectControl(&scope, wire, frames.posting_manifest_magic);
+            const control = try posting.decode(verified.payload);
+            if (control.wal_generation == 0) return error.InvalidPostingCheckpoint;
+            active = .{ .generation = control.wal_generation, .committed_bytes = control.wal_committed_bytes - control.sealedWalBytes() };
+            for (control.sealed_wals[0..control.sealed_wal_count]) |extent| {
+                sealed[sealed_count] = .{ .generation = extent.generation, .committed_bytes = extent.committed_bytes };
+                sealed_count += 1;
+            }
+            segments = try alloc.alloc(Segment, control.segmentCount());
+            for (segments, 0..) |*segment, index| {
+                const descriptor = control.segment(index);
+                segment.* = .{ .generation = descriptor.generation };
+                if (descriptor.admission_checksum != 0) {
+                    segment.admission_checksum = descriptor.admission_checksum;
+                } else {
+                    segment.segment_checksum = descriptor.checksum;
+                }
+            }
+            break :block verified.suite;
+        },
+    };
+    try artifact.recheck(io, request);
+    return std.json.Stringify.valueAlloc(alloc, .{
+        .format = "directory_index_control",
+        .kind = request.kind,
+        .index_name = request.index_name,
+        .control_cipher = suite.name(),
+        .active_extent = active,
+        .sealed_extents = sealed[0..sealed_count],
+        .segments = segments,
+        .size_bytes = artifact.file_stat.size,
+        .sha256 = std.fmt.bytesToHex(digest, .lower),
+        .envelope_sha256 = artifact.envelope_sha256,
+        .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
+        .wrapping_key_id = artifact.wrapping_key_id,
+    }, .{ .emit_null_optional_fields = false });
+}
+
+pub const DirectorySourceControl = struct {
+    pub const Name = @import("../storage/source_vector_control.zig").Name;
+    path: []const u8,
+    envelope: []const u8,
+    owner: []const u8,
+    keyring: []const u8,
+    control_name: Name,
+};
+
+pub fn verifyDirectorySourceControl(alloc: Allocator, io: std.Io, request: DirectorySourceControl, max_input: u64) ![]u8 {
+    var artifact = try DirectoryArtifact.open(alloc, io, request, max_input);
+    defer artifact.deinit(alloc, io);
+    const max_wire = request.control_name.maxPayloadBytes() + @import("../storage/protected_vector_wal.zig").manifest_overhead;
+    if (artifact.file_stat.size > max_wire) return error.BackupInputLimitExceeded;
+    var source = artifact.protection.deriveSourceVectors() orelse return error.LsmDirectoryIndexProtectionRequired;
+    defer source.deinit();
+    const wire = try alloc.alloc(u8, @intCast(artifact.file_stat.size));
+    defer alloc.free(wire);
+    defer std.crypto.secureZero(u8, wire);
+    if (try artifact.file.readPositionalAll(io, wire, 0) != wire.len) return error.SourceFileChanged;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
+    const name = @tagName(request.control_name);
+    const verified = try @import("../storage/source_vector_control.zig").inspect(&source, name, wire);
+    try artifact.recheck(io, request);
+    return std.json.Stringify.valueAlloc(alloc, .{
+        .format = "directory_source_control",
+        .control_name = name,
+        .control_cipher = verified.suite.name(),
+        .size_bytes = artifact.file_stat.size,
+        .sha256 = std.fmt.bytesToHex(digest, .lower),
+        .envelope_sha256 = artifact.envelope_sha256,
+        .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
+        .wrapping_key_id = artifact.wrapping_key_id,
+    }, .{});
+}
+
+pub const DirectoryManifestArtifact = struct {
+    pub const Kind = enum { journal, checkpoint };
+    path: []const u8,
+    envelope: []const u8,
+    owner: []const u8,
+    keyring: []const u8,
+    kind: Kind,
+    manifest_id: u64,
+    sequence: u64,
+    lsm_scope: ?IndexLsmScope = null,
+    index_name: ?[]const u8 = null,
+};
+
+pub fn verifyDirectoryManifestArtifact(alloc: Allocator, io: std.Io, request: DirectoryManifestArtifact, max_input: u64) ![]u8 {
+    const manifest_set = @import("../storage/lsm_backend/manifest_set.zig");
+    var artifact = try DirectoryArtifact.open(alloc, io, request, max_input);
+    defer artifact.deinit(alloc, io);
+    try artifact.selectLsm(request.lsm_scope, request.index_name);
+    var buffer: [64 * 1024]u8 = undefined;
+    var input = artifact.file.reader(io, &buffer);
+    const size = artifact.file_stat.size;
+    const evidence: manifest_set.CipherVerification = switch (request.kind) {
+        .journal => try manifest_set.verifyJournalCiphertext(&input.interface, size, &artifact.protection, request.manifest_id, request.sequence),
+        .checkpoint => try manifest_set.verifyCheckpointCiphertext(
+            alloc,
+            @import("../segment_source.zig").Source.borrowedFileReader(&input, size),
+            &artifact.protection,
+            request.manifest_id,
+            request.sequence,
+        ),
+    };
+    try artifact.recheck(io, request);
+    return std.json.Stringify.valueAlloc(alloc, .{
+        .format = "directory_manifest_artifact",
+        .kind = @tagName(request.kind),
+        .manifest_id = request.manifest_id,
+        .sequence = request.sequence,
+        .lsm_scope = request.lsm_scope,
+        .index_name = request.index_name,
+        .size_bytes = size,
+        .sha256 = std.fmt.bytesToHex(evidence.sha256, .lower),
+        .envelope_sha256 = artifact.envelope_sha256,
+        .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
+        .wrapping_key_id = artifact.wrapping_key_id,
+        .aes256_gcm_frames = evidence.aes256_gcm_frames,
+        .chacha20_poly1305_frames = evidence.chacha20_poly1305_frames,
+    }, .{ .emit_null_optional_fields = false });
+}
+
+pub const DirectoryIndexArtifact = struct {
+    pub const Kind = enum {
+        text_segment,
+        leann_graph,
+        exact_vector_block,
+        source_vector_block,
+        hbc_posting_segment,
+        lsm_run,
+
+        pub fn usesShard(self: Kind) bool {
+            return self == .exact_vector_block or self == .source_vector_block;
+        }
+    };
+    path: []const u8,
+    envelope: []const u8,
+    owner: []const u8,
+    keyring: []const u8,
+    kind: Kind,
+    artifact_id: u64,
+    index_name: ?[]const u8 = null,
+    shard: ?u32 = null,
+    lsm_scope: ?IndexLsmScope = null,
+};
+
+fn indexProtection(request: DirectoryIndexArtifact, parent: *const directory_wal.Protection) !@import("../storage/lsm_backend/run_cipher.zig").Protection {
+    if (request.kind == .lsm_run) {
+        if (request.shard != null) return error.InvalidArgument;
+        var derived = try retainedIndexLsm(parent, request.lsm_scope orelse return error.InvalidArgument, request.index_name);
+        defer derived.deinit();
+        return derived.runs.?;
+    }
+    if (request.lsm_scope != null) return error.InvalidArgument;
+    const expected_format: @import("directory_key.zig").IndexFormat = switch (request.kind) {
+        .text_segment => .text,
+        .leann_graph => .leann,
+        .exact_vector_block => .vector_blocks,
+        .source_vector_block => .source_vectors,
+        .hbc_posting_segment => .posting_segments,
+        .lsm_run => unreachable,
+    };
+    if (!parent.index_format.includes(expected_format)) return error.LsmDirectoryIndexProtectionRequired;
+    if (request.kind.usesShard()) {
+        const shard = request.shard orelse return error.InvalidArgument;
+        if (request.index_name != null) return error.InvalidArgument;
+        var source = if (request.kind == .source_vector_block) parent.deriveSourceVectors() else null;
+        defer if (source) |*owner| owner.deinit();
+        var scope = @import("../storage/protected_vector_block.zig").shardScope(if (source) |*owner| owner else parent, shard);
+        defer scope.deinit();
+        return scope.runs.?;
+    }
+    const name = request.index_name orelse return error.InvalidArgument;
+    if (name.len == 0 or request.shard != null) return error.InvalidArgument;
+    return switch (request.kind) {
+        .text_segment => block: {
+            const text = @import("../storage/protected_text_segment.zig");
+            var scope = text.directoryMainScope(parent, name);
+            defer scope.deinit();
+            break :block text.directorySegmentProtection(&scope);
+        },
+        .leann_graph => if (request.artifact_id <= 1)
+            @import("../storage/leann_store.zig").directoryGraphProtection(parent, parent.io, name)
+        else
+            error.InvalidArgument,
+        .hbc_posting_segment => @import("../storage/protected_posting_segment.zig").Scope.init(parent, name).derive(),
+        .exact_vector_block, .source_vector_block, .lsm_run => unreachable,
+    };
+}
+
+pub fn verifyDirectoryIndexArtifact(alloc: Allocator, io: std.Io, request: DirectoryIndexArtifact, max_input: u64) ![]u8 {
+    const sorted_run = @import("../storage/lsm_backend/run_cipher.zig");
+    var artifact = try DirectoryArtifact.open(alloc, io, request, max_input);
+    defer artifact.deinit(alloc, io);
+    var protection = try indexProtection(request, &artifact.protection);
+    defer protection.deinit();
+    var buffer: [64 * 1024]u8 = undefined;
+    var input = artifact.file.reader(io, &buffer);
+    const size = artifact.file_stat.size;
+    const source = @import("../segment_source.zig").Source.borrowedFileReader(&input, size);
+    const vectorindex = @import("antfly_vectorindex");
+    var admission_checksum: ?u32 = null;
+    const checksum_start: ?u64 = switch (request.kind) {
+        .exact_vector_block, .source_vector_block, .hbc_posting_segment => block: {
+            var reader = try sorted_run.Reader.open(source, &protection, request.artifact_id);
+            defer reader.deinit();
+            if (request.kind == .hbc_posting_segment) break :block try vectorindex.posting_segment.Reader.readAdmissionOffset(&reader);
+            admission_checksum = try vectorindex.vector_block.Reader.readAdmissionChecksum(&reader, request.artifact_id, request.shard.?);
+            break :block null;
+        },
+        else => null,
+    };
+    const scan = try alloc.alloc(u8, sorted_run.batch_bytes);
+    defer alloc.free(scan);
+    const verified = try sorted_run.Reader.verifyCiphertextAndChecksums(source, &protection, request.artifact_id, scan, checksum_start);
+    if (verified.checksums) |checksums| admission_checksum = checksums.tail;
+    try artifact.recheck(io, request);
+    return std.json.Stringify.valueAlloc(alloc, .{
+        .format = "directory_index_artifact",
+        .kind = @tagName(request.kind),
+        .artifact_id = request.artifact_id,
+        .index_name = request.index_name,
+        .shard = request.shard,
+        .lsm_scope = request.lsm_scope,
+        .size_bytes = size,
+        .logical_bytes = verified.logical_bytes,
+        .admission_checksum = admission_checksum,
+        .segment_checksum = if (verified.checksums) |checksums| checksums.entire else null,
+        .sha256 = std.fmt.bytesToHex(verified.sha256, .lower),
+        .envelope_sha256 = artifact.envelope_sha256,
+        .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
+        .wrapping_key_id = artifact.wrapping_key_id,
+        .index_cipher = switch (verified.suite) {
+            .aes_256_gcm => "aes256-gcm",
+            .chacha20_poly1305 => "chacha20-poly1305",
+        },
+    }, .{ .emit_null_optional_fields = false });
+}
+
+fn randomName(alloc: Allocator, io: std.Io, base: []const u8, label: []const u8) ![]u8 {
+    var random: [16]u8 = undefined;
+    try io.randomSecure(&random);
+    return std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ base, label, std.fmt.bytesToHex(random, .lower) });
+}
+
+pub fn encrypt(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8) !void {
+    return encryptWithCipher(alloc, io, input, output, keyring_path, null);
+}
+
+pub fn encryptWithCipher(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, cipher: ?Cipher) !void {
+    const cwd = Dir.cwd();
+    const companion_path = try std.fmt.allocPrint(alloc, "{s}.manifest.json", .{input});
+    defer alloc.free(companion_path);
+    const manifest: ?[]u8 = cwd.readFileAlloc(io, companion_path, alloc, .limited(codec.max_manifest_bytes)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (manifest) |bytes| {
+        std.crypto.secureZero(u8, bytes);
+        alloc.free(bytes);
+    };
+    if (manifest) |bytes| if (bytes.len == 0) return error.InvalidBackupManifest;
+    try encryptArchiveWithCipher(alloc, io, input, output, keyring_path, manifest orelse "", null, cipher);
+}
+
+pub const Integrity = struct { size: u64, sha256: []const u8 };
+
+pub fn encryptArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, manifest: []const u8, expected: ?Integrity) !void {
+    return encryptArchiveWithCipher(alloc, io, input, output, keyring_path, manifest, expected, null);
+}
+
+pub fn encryptArchiveWithCipher(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, manifest: []const u8, expected: ?Integrity, cipher: ?Cipher) !void {
+    try writeArchive(alloc, io, input, output, keyring_path, .{ .encrypt = .{ .manifest = manifest, .expected = expected, .cipher = cipher } });
+}
+
+pub fn rewrap(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, old_keyring: []const u8, new_keyring: []const u8) !void {
+    try writeArchive(alloc, io, input, output, old_keyring, .{ .rewrap = new_keyring });
+}
+
+pub fn rekey(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, old_keyring: []const u8, new_keyring: []const u8) !void {
+    return rekeyWithCipher(alloc, io, input, output, old_keyring, new_keyring, null);
+}
+
+pub fn rekeyWithCipher(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, old_keyring: []const u8, new_keyring: []const u8, cipher: ?Cipher) !void {
+    try writeArchive(alloc, io, input, output, old_keyring, .{ .rekey = .{ .new_keyring = new_keyring, .cipher = cipher } });
+}
+
+const Operation = union(enum) {
+    encrypt: struct { manifest: []const u8, expected: ?Integrity, cipher: ?Cipher },
+    rewrap: []const u8,
+    rekey: struct { new_keyring: []const u8, cipher: ?Cipher },
+};
+
+fn writeArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, operation: Operation) !void {
+    const cwd = Dir.cwd();
+    var source = try cwd.openFile(io, input, .{});
+    defer source.close(io);
+    const stat = try source.stat(io);
+    if (stat.kind != .file) return error.InvalidBackupRequest;
+    if (stat.size > default_input_limit) return error.BackupInputLimitExceeded;
+    var read_buf: [8192]u8 = undefined;
+    var reader = source.reader(io, &read_buf);
+    if (operation == .encrypt) {
+        if (!backup_codec.isAfbFormat(try reader.interface.peek(8))) return error.InvalidMagic;
+        if (operation.encrypt.expected) |identity| if (identity.size != stat.size) return error.BackupArtifactIntegrityMismatch;
+    }
+    var staged = try StagedOutput.create(alloc, io, output);
+    defer staged.deinit(alloc, io);
+    var write_buf: [8192]u8 = undefined;
+    var writer = staged.file.writer(io, &write_buf);
+    var ring: Keyring = .{ .alloc = alloc, .io = io, .path = keyring_path };
+    var limit_buf: [8192]u8 = undefined;
+    var limited = reader.interface.limited(.limited64(stat.size), &limit_buf);
+    var extra: [1]u8 = undefined;
+    switch (operation) {
+        .rewrap => |new_path| {
+            var new: Keyring = .{ .alloc = alloc, .io = io, .path = new_path };
+            try codec.rewrap(alloc, io, ring.provider(), new.provider(), &limited.interface, &writer.interface, default_input_limit);
+        },
+        .rekey => |options| {
+            var new: Keyring = .{ .alloc = alloc, .io = io, .path = options.new_keyring };
+            try codec.rekeyWithCipher(alloc, io, ring.provider(), new.provider(), &limited.interface, &writer.interface, default_input_limit, options.cipher);
+        },
+        .encrypt => |options| if (options.expected) |identity| {
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            var hash_buffer: [8192]u8 = undefined;
+            var hashed = limited.interface.hashed(&hash, &hash_buffer);
+            try codec.sealWithCipher(alloc, io, ring.provider(), options.cipher, options.manifest, &hashed.reader, &writer.interface);
+            var digest: [32]u8 = undefined;
+            hash.final(&digest);
+            if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), identity.sha256)) return error.BackupArtifactIntegrityMismatch;
+        } else try codec.sealWithCipher(alloc, io, ring.provider(), options.cipher, options.manifest, &limited.interface, &writer.interface),
+    }
+    if (limited.remaining != .nothing or try reader.interface.readSliceShort(&extra) != 0) return error.SourceFileChanged;
+    try writer.end();
+    try verifySourcePath(io, input, stat);
+    try staged.publish(io);
+}
+
+pub const StagedOutput = struct {
+    path: []const u8,
+    destination: []const u8,
+    file: std.Io.File,
+    state: enum { writing, closed, published } = .writing,
+
+    pub fn create(alloc: Allocator, io: std.Io, destination: []const u8) !StagedOutput {
+        if (std.fs.path.dirname(destination)) |parent| try fs_paths.createDirPathPortable(io, parent);
+        const path = try randomName(alloc, io, destination, ".partial-");
+        errdefer alloc.free(path);
+        const file = try Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+        return .{ .path = path, .destination = destination, .file = file };
+    }
+
+    pub fn publish(self: *StagedOutput, io: std.Io) !void {
+        try self.file.sync(io);
+        self.file.close(io);
+        self.state = .closed;
+        try publishTemporaryFileNoReplace(io, self.path, self.destination);
+        self.state = .published;
+    }
+
+    pub fn deinit(self: *StagedOutput, alloc: Allocator, io: std.Io) void {
+        if (self.state == .writing) self.file.close(io);
+        if (self.state != .published) deleteFile(io, self.path) catch {};
+        alloc.free(self.path);
+        self.* = undefined;
+    }
+};
+
+pub const Input = struct {
+    path: []const u8,
+    directory: ?[]const u8 = null,
+
+    pub fn deinit(self: Input, alloc: Allocator, io: std.Io) void {
+        if (self.directory) |dir| {
+            Dir.cwd().deleteTree(io, dir) catch |err| std.log.err("cannot remove decrypted backup staging directory {s}: {s}", .{ dir, @errorName(err) });
+            alloc.free(self.path);
+            alloc.free(dir);
+        }
+    }
+};
+
+/// Decrypt only into an operator-controlled directory on a protected volume.
+/// No inspector or restore job gets the staged path until the terminal frame
+/// and physical EOF have authenticated, including when the archive is empty.
+pub fn prepare(alloc: Allocator, io: std.Io, input: []const u8, keyring_path: ?[]const u8, staging_dir: []const u8, max_input: u64, max_expanded: u64) !Input {
+    const cwd = Dir.cwd();
+    var source = try cwd.openFile(io, input, .{});
+    defer source.close(io);
+    const stat = try source.stat(io);
+    if (stat.kind != .file) return error.InvalidBackupRequest;
+    if (stat.size > max_input) return error.BackupInputLimitExceeded;
+    var prefix: [codec.magic.len]u8 = undefined;
+    const size = try source.readPositionalAll(io, &prefix, 0);
+    if (size != prefix.len or !std.mem.eql(u8, &prefix, codec.magic)) {
+        if (keyring_path != null or std.mem.endsWith(u8, input, ".afe")) return error.InvalidEncryptedBackup;
+        return .{ .path = input };
+    }
+    const key_path = keyring_path orelse return error.BackupKeyRequired;
+    const base = try std.fs.path.join(alloc, &.{ staging_dir, ".antfly-restore-" });
+    defer alloc.free(base);
+    const tmp = try randomName(alloc, io, base, "");
+    errdefer alloc.free(tmp);
+    try cwd.createDir(io, tmp, .fromMode(0o700));
+    errdefer cwd.deleteTree(io, tmp) catch |err| std.log.err("cannot remove decrypted backup staging directory {s}: {s}", .{ tmp, @errorName(err) });
+    const basename = std.fs.path.basename(input);
+    const stem = if (std.mem.endsWith(u8, basename, ".afe")) basename[0 .. basename.len - 4] else basename;
+    const path = try std.fmt.allocPrint(alloc, "{s}/{s}.afb", .{ tmp, stem });
+    errdefer alloc.free(path);
+    var file = try cwd.createFile(io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    var rb: [8192]u8 = undefined;
+    var wb: [8192]u8 = undefined;
+    defer std.crypto.secureZero(u8, &wb);
+    var reader = source.reader(io, &rb);
+    var limit_buf: [8192]u8 = undefined;
+    var limited = reader.interface.limited(.limited64(stat.size), &limit_buf);
+    var extra: [1]u8 = undefined;
+    var writer = file.writer(io, &wb);
+    var ring: Keyring = .{ .alloc = alloc, .io = io, .path = key_path };
+    var manifest = try codec.open(alloc, ring.provider(), &limited.interface, &writer.interface, max_expanded);
+    defer manifest.deinit(alloc);
+    if (limited.remaining != .nothing or try reader.interface.readSliceShort(&extra) != 0) return error.SourceFileChanged;
+    try writer.end();
+    if (manifest.bytes.len != 0) {
+        const companion = try std.fmt.allocPrint(alloc, "{s}.manifest.json", .{path});
+        defer alloc.free(companion);
+        var sidecar = try cwd.createFile(io, companion, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+        defer sidecar.close(io);
+        try sidecar.writePositionalAll(io, manifest.bytes, 0);
+    }
+    try verifySourcePath(io, input, stat);
+    return .{ .path = path, .directory = tmp };
+}
+
+/// Atomically publishes a fully synced temporary file without ever replacing
+/// an existing user artifact. Linking is the commit point: it is one metadata
+/// operation, fails if `output_path` already exists, and keeps the completed
+/// inode reachable if cleanup of the temporary name is interrupted.
+pub fn publishTemporaryFileNoReplace(io: std.Io, temporary_path: []const u8, output_path: []const u8) !void {
+    std.Io.Dir.hardLink(.cwd(), temporary_path, .cwd(), output_path, io, .{}) catch |err| switch (err) {
+        error.PathAlreadyExists => return error.PathAlreadyExists,
+        else => return err,
+    };
+    try fs_paths.syncDirPortable(io, std.fs.path.dirname(output_path) orelse ".");
+    try deleteFile(io, temporary_path);
+    try fs_paths.syncDirPortable(io, std.fs.path.dirname(output_path) orelse ".");
+}
+
+pub fn deleteFile(io: std.Io, path: []const u8) !void {
+    if (std.fs.path.isAbsolute(path))
+        try std.Io.Dir.deleteFileAbsolute(io, path)
+    else
+        try std.Io.Dir.cwd().deleteFile(io, path);
+}
+
+test "retained archive verification rejects replacement during key lookup" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const keyring = try tmp.dir.realPathFileAlloc(io, "keyring", alloc);
+    defer alloc.free(keyring);
+    try tmp.dir.writeFile(io, .{ .sub_path = "input", .data = &backup_codec.magic });
+    const input = try tmp.dir.realPathFileAlloc(io, "input", alloc);
+    defer alloc.free(input);
+    const path = try std.fmt.allocPrint(alloc, "{s}.afe", .{input});
+    defer alloc.free(path);
+    try encrypt(alloc, io, input, path, keyring);
+    const expected = try verify(alloc, io, path, keyring, 4096, 4096);
+    defer expected.archive.deinit(alloc);
+    // Even a byte-for-byte copy represents another inventory generation.
+    const copy = try Dir.cwd().readFileAlloc(io, path, alloc, .limited(4096));
+    defer alloc.free(copy);
+    try tmp.dir.writeFile(io, .{ .sub_path = "replacement", .data = copy });
+
+    const Swap = struct {
+        threadlocal var directory: ?Dir = null;
+        fn open(raw: ?*anyopaque, dir: Dir, file: []const u8, opts: Dir.OpenFileOptions) std.Io.File.OpenError!std.Io.File {
+            if (directory) |root| if (std.mem.eql(u8, std.fs.path.basename(file), "keyring")) {
+                root.rename("replacement", root, "input.afe", std.testing.io) catch unreachable;
+                directory = null;
+            };
+            return std.testing.io.vtable.dirOpenFile(raw, dir, file, opts);
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.dirOpenFile = Swap.open;
+    const hooked: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    Swap.directory = tmp.dir;
+    defer Swap.directory = null;
+    try std.testing.expectError(error.SourceFileChanged, verify(alloc, hooked, path, keyring, 4096, 4096));
+    try std.testing.expect(Swap.directory == null);
+    const output = try std.fmt.allocPrint(alloc, "{s}.rotated", .{path});
+    defer alloc.free(output);
+    const scratch = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(scratch);
+    for ([_]enum { rewrap_key, rekey_data, restore }{ .rewrap_key, .rekey_data, .restore }) |operation| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "replacement", .data = copy });
+        Swap.directory = tmp.dir;
+        switch (operation) {
+            .rewrap_key => try std.testing.expectError(error.SourceFileChanged, rewrap(alloc, hooked, path, output, keyring, keyring)),
+            .rekey_data => try std.testing.expectError(error.SourceFileChanged, rekey(alloc, hooked, path, output, keyring, keyring)),
+            .restore => try std.testing.expectError(error.SourceFileChanged, prepare(alloc, hooked, path, keyring, scratch, 4096, 4096)),
+        }
+        try std.testing.expect(Swap.directory == null);
+        try std.testing.expectError(error.FileNotFound, Dir.cwd().access(io, output, .{}));
+    }
+    const current = try verify(alloc, io, path, keyring, 4096, 4096);
+    defer current.archive.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, &expected.sha256, &current.sha256);
+}

@@ -56,10 +56,104 @@ fn snapshotRecord(source: Source) backups.ShardSnapshot {
     };
 }
 
+fn restoreSpoolKey(target: *db.DB, scope: staging.Scope, owner: *[64]u8) ?@import("antfly_local_sources").common_directory_key.Managed {
+    const primary = target.core.primary_store_owner.lsmBackend() orelse return null;
+    const mounted = primary.directoryKeyForRead() orelse return null;
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("antfly/restore-portable-decoder/v1\x00");
+    hash.update(&scope.digest());
+    hash.update(mounted.owner);
+    owner.* = std.fmt.bytesToHex(hash.finalResult(), .lower);
+    return .{
+        .io = mounted.io,
+        .provider = mounted.provider,
+        .owner = owner,
+        .wal_cipher = mounted.wal_cipher,
+        .required_wal_cipher = mounted.required_wal_cipher,
+    };
+}
+
+fn restoreFilePresent(alloc: std.mem.Allocator, io: std.Io, path: []const u8, name: []const u8) !bool {
+    const file = try std.fs.path.join(alloc, &.{ path, name });
+    defer alloc.free(file);
+    _ = std.Io.Dir.cwd().statFile(io, file, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
+fn openSourceDecoder(alloc: std.mem.Allocator, env: Environment, target: *db.DB, input: Request, path: []const u8, directory_owner: *?[]u8) !db.DB {
+    const work_root = try std.fmt.allocPrint(alloc, "{s}.materializing", .{env.cache_path});
+    defer alloc.free(work_root);
+    const materialization = @import("../api/restore_materialization.zig");
+    var artifact = input.source.?.artifact;
+    var scoped_owner: [64]u8 = undefined;
+    const protection = restoreSpoolKey(target, input.scope, &scoped_owner);
+    const legacy_pin = if (artifact.format == .native and artifact.native_manifest_size_bytes == 0)
+        try materialization.readLocalNativePin(alloc, env.io, work_root, input.scope, protection)
+    else
+        null;
+    if (legacy_pin) |*pin| {
+        artifact = pin.apply(artifact);
+    } else if (artifact.format == .native and artifact.native_manifest_size_bytes == 0 and
+        try restoreFilePresent(alloc, env.io, path, materialization.retained_native_manifest))
+    {
+        return error.InvalidRestoreSourceCheckpoint;
+    }
+    var manifest = try materialization.loadRetainedNativeManifest(alloc, env.io, path, work_root, artifact);
+    defer if (manifest) |*value| value.deinit();
+    directory_owner.* = if (manifest) |*value|
+        try materialization.nativeDirectoryOwner(alloc, env.io, path, value.value())
+    else
+        null;
+    errdefer if (directory_owner.*) |owner| {
+        alloc.free(owner);
+        directory_owner.* = null;
+    };
+    var opts: db.OpenOptions = .{
+        .backend_runtime = env.runtime,
+        .resource_manager = target.core.index_manager.resource_manager,
+        .identity_namespace = input.scope.source_namespace,
+        .prefer_existing_identity_namespace = false,
+        .open_mode = .query_readonly,
+        .primary_only_readonly = true,
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    };
+    const archived_primary = directory_owner.* != null;
+    const logical_key = artifact.format == .native and !archived_primary and
+        try restoreFilePresent(alloc, env.io, path, @import("antfly_local_sources").common_directory_key.basename);
+    if (artifact.format == .portable or logical_key) {
+        if (protection) |key| {
+            directory_owner.* = try alloc.dupe(u8, key.owner);
+            opts.primary_backend.lsm.directory_key = key;
+            opts.primary_backend.lsm.directory_key.?.owner = directory_owner.*.?;
+        } else if (logical_key) return error.LsmDirectoryKeyRequired;
+    } else if (directory_owner.*) |owner| {
+        const primary = target.core.primary_store_owner.lsmBackend() orelse return error.NativeBackupRestoreKeyringUnavailable;
+        const mounted = primary.directoryKeyForRead() orelse return error.NativeBackupRestoreKeyringUnavailable;
+        // Use the mounted provider's retained keys with the verified source
+        // owner. The target's owner identity and its write policy stay local.
+        opts.primary_backend.lsm.directory_key = .{ .io = mounted.io, .provider = mounted.provider, .owner = owner };
+    }
+    const vector_spool = @import("../api/restore_vector_spool.zig");
+    const vectors = if (try restoreFilePresent(alloc, env.io, path, vector_spool.basename ++ "/" ++ vector_spool.marker_name))
+        try vector_spool.View.open(alloc, env.io, path, null, &manifest, input.scope, protection orelse return error.LsmDirectoryKeyRequired)
+    else
+        null;
+    defer if (vectors) |view| view.release();
+    if (vectors) |view| opts.restore_source_vector_storage = view.storage();
+    return db.DB.open(alloc, path, opts) catch |err| {
+        if (archived_primary and err == error.Unavailable) return error.NativeBackupRestoreKeyringUnavailable;
+        return err;
+    };
+}
+
 /// Build a source decoder once per scope, using the existing generation
 /// staging/publish protocol. Replays open the same immutable decoder; they do
 /// not download or hash the corpus for each 128-row import page.
-fn ensureSource(alloc: std.mem.Allocator, env: Environment, input: Request, owner_range: db.types.ByteRange, context: operation.RequestContext, source_next_offset: *u64, program: ?*const @import("antfly_local_sources").storage_db_relational_rewrite_program.ProgramSet) !bool {
+fn ensureSource(alloc: std.mem.Allocator, env: Environment, target: *db.DB, input: Request, owner_range: db.types.ByteRange, context: operation.RequestContext, source_next_offset: *u64, program: ?*const @import("antfly_local_sources").storage_db_relational_rewrite_program.ProgramSet) !bool {
     const source = input.source.?;
     source_next_offset.* = if (source.peer_descriptor) |descriptor| descriptor.total_bytes else 0;
     const marker = try std.fmt.allocPrint(alloc, "{s}/restore-source.scope", .{env.cache_path});
@@ -107,15 +201,19 @@ fn ensureSource(alloc: std.mem.Allocator, env: Environment, input: Request, owne
     if (source.artifact.format == .portable and (source.artifact.cohort_seal != null or source.artifact.rewrite != null or source.artifact.repository_schema_digest != null)) {
         const work_path = try std.fmt.allocPrint(alloc, "{s}.materializing", .{env.cache_path});
         defer alloc.free(work_path);
+        var portable_owner: [64]u8 = undefined;
+        const protection = restoreSpoolKey(target, input.scope, &portable_owner);
         const complete = if (source.peer_descriptor != null) peer: {
-            const result = try @import("../api/restore_peer_materialization.zig").step(alloc, env.io, source, input.scope, owner_range, work_path, input.source_chunk, context.cancellation, env.source_byte_budget);
+            const result = try @import("../api/restore_peer_materialization.zig").step(alloc, env.io, source, input.scope, owner_range, work_path, input.source_chunk, protection, context.cancellation, env.source_byte_budget);
             source_next_offset.* = result.next_offset;
             break :peer result.complete;
-        } else try materialization.stepPortableWithBudget(alloc, env.io, &optional_location.?, source.artifact, input.scope, owner_range, work_path, context.cancellation, env.source_byte_budget);
+        } else try materialization.stepPortableWithBudget(alloc, env.io, &optional_location.?, source.artifact, input.scope, owner_range, work_path, protection, context.cancellation, env.source_byte_budget);
         if (!complete) return false;
         const files = try std.fmt.allocPrint(alloc, "{s}/files", .{work_path});
         defer alloc.free(files);
-        var decoder = try db.DB.open(alloc, files, .{ .backend_runtime = env.runtime, .identity_namespace = input.scope.source_namespace, .prefer_existing_identity_namespace = false, .primary_backend = .{ .lsm = .{} }, .open_mode = .query_readonly, .primary_only_readonly = true, .start_index_workers = false, .start_optional_runtimes = false });
+        var directory_owner: ?[]u8 = null;
+        defer if (directory_owner) |owner| alloc.free(owner);
+        var decoder = try openSourceDecoder(alloc, env, target, input, files, &directory_owner);
         {
             defer decoder.close();
             try requireRepositorySchema(alloc, &decoder, source.artifact);
@@ -139,15 +237,32 @@ fn ensureSource(alloc: std.mem.Allocator, env: Environment, input: Request, owne
         return true;
     }
     const location = &optional_location.?;
-    if (source.artifact.format == .native and source.artifact.native_manifest_size_bytes != 0) {
-        const work_path = try std.fmt.allocPrint(alloc, "{s}.materializing", .{env.cache_path});
-        defer alloc.free(work_path);
-        var manifest = (try materialization.stepWithBudget(alloc, env.io, location, source.artifact, input.scope, work_path, context.cancellation, env.source_byte_budget)) orelse return false;
+    var progress_owner: [64]u8 = undefined;
+    const protection = restoreSpoolKey(target, input.scope, &progress_owner);
+    const legacy_pin = pin: {
+        if (source.artifact.format != .native or source.artifact.native_manifest_size_bytes != 0 or
+            std.mem.allEqual(u8, &input.scope.source_descriptor_digest, 0)) break :pin null;
+        const key = protection orelse break :pin null;
+        const digest = std.fmt.bytesToHex(source.artifact.artifact_sha256, .lower);
+        var shard = snapshotRecord(source);
+        shard.artifact_sha256 = &digest;
+        break :pin try materialization.pinLegacyNativeForOwner(alloc, env.io, location, &shard, source.artifact, completed_work, input.scope, key, context.cancellation);
+    };
+    if (source.artifact.format == .native and (source.artifact.native_manifest_size_bytes != 0 or legacy_pin != null)) {
+        const work_path = completed_work;
+        const pin = if (legacy_pin) |*verified| verified else null;
+        var manifest = (try materialization.stepWithBudget(alloc, env.io, location, source.artifact, pin, input.scope, work_path, protection, context.cancellation, env.source_byte_budget)) orelse return false;
         defer manifest.deinit();
+        if (native_backup.isLogical(manifest.value())) {
+            const selected = if (pin) |verified| verified.apply(source.artifact) else source.artifact;
+            return materializePinnedNativeLogical(alloc, env, &transition, input, selected, location, owner_range, work_path, protection, manifest.value(), context);
+        }
         const files = try std.fmt.allocPrint(alloc, "{s}/files", .{work_path});
         defer alloc.free(files);
         if (!try materialization.hasScope(alloc, env.io, files, input.scope)) {
-            var decoder = try db.DB.open(alloc, files, .{ .backend_runtime = env.runtime, .identity_namespace = input.scope.source_namespace, .prefer_existing_identity_namespace = false, .primary_backend = .{ .lsm = .{} }, .open_mode = .query_readonly, .primary_only_readonly = true, .start_index_workers = false, .start_optional_runtimes = false });
+            var directory_owner: ?[]u8 = null;
+            defer if (directory_owner) |owner| alloc.free(owner);
+            var decoder = try openSourceDecoder(alloc, env, target, input, files, &directory_owner);
             {
                 defer decoder.close();
                 try requireRepositorySchema(alloc, &decoder, source.artifact);
@@ -168,10 +283,34 @@ fn ensureSource(alloc: std.mem.Allocator, env: Environment, input: Request, owne
         if (try candidate.publish() != .durable) return error.RestoreSourceDurabilityUncertain;
         return true;
     }
+    if (source.artifact.format == .portable) {
+        if (protection) |key| {
+            try @import("antfly_runtime_fs").fs_paths.createDirPathPortable(env.io, completed_work);
+            var spool = try @import("../api/restore_spool.zig").Spool.open(alloc, env.io, completed_work, source.artifact.artifact_size_bytes, key);
+            defer spool.deinit();
+            if (!try materialization.stepPortableDownload(alloc, env.io, location, source.artifact, input.scope, completed_work, &spool, context.cancellation, env.source_byte_budget)) return false;
+            var reader = spool.reader();
+            try publishSinglePassDecoder(alloc, env, &transition, input.scope, key, .{
+                .format = .portable,
+                .source_path = "",
+                .portable_reader = &reader,
+                .expected_namespace = input.scope.source_namespace,
+                .owner_range = owner_range,
+                .cancellation = context.cancellation,
+            }, null, context);
+            return true;
+        }
+    }
     const artifact_path = try std.fmt.allocPrint(alloc, "{s}.artifact", .{env.cache_path});
     defer alloc.free(artifact_path);
     var artifact_transition = try generation.beginProcessExclusiveWithRuntimeAndIo(artifact_path, env.runtime, env.io);
     defer artifact_transition.deinit();
+    if (source.artifact.format == .native) {
+        if (protection) |key| {
+            if (try materializeProtectedNativeLogical(alloc, env, &transition, &artifact_transition, input, location, owner_range, key, context))
+                return true;
+        }
+    }
     var artifact = try artifact_transition.beginStaging();
     defer artifact.deinit();
     // A generation is always a directory. Portable artifacts are files inside
@@ -192,17 +331,14 @@ fn ensureSource(alloc: std.mem.Allocator, env: Environment, input: Request, owne
     if (source.artifact.cohort_seal) |seal| {
         if (source.artifact.format == .native) _ = try @import("antfly_local_sources").storage_db_native_backup_seal.exportedBytes(alloc, env.io, artifact.path(), seal);
     }
-    try context.ensureActive();
-    var candidate = try transition.beginStaging();
-    defer candidate.deinit();
-    const opts: db.OpenOptions = .{
-        .backend_runtime = env.runtime,
-        .identity_namespace = input.scope.source_namespace,
-        .start_index_workers = false,
-        .start_optional_runtimes = false,
-        .staged_generation = &candidate,
-    };
-    try db.DB.materializeRestoreSourceDecoder(&candidate, alloc, env.io, candidate.path(), opts, .{
+    const decoder_protection = if (source.artifact.format == .native) protected: {
+        const key = protection orelse break :protected null;
+        // Unmanifested native snapshots import a logical store. Their
+        // decoder starts in an empty generation suitable for enrollment.
+        if (try restoreFilePresent(alloc, env.io, source_path, native_backup.manifest_file_name)) break :protected null;
+        break :protected key;
+    } else null;
+    try publishSinglePassDecoder(alloc, env, &transition, input.scope, decoder_protection, .{
         .format = switch (source.artifact.format) {
             .native => .native,
             .portable => .portable,
@@ -212,16 +348,147 @@ fn ensureSource(alloc: std.mem.Allocator, env: Environment, input: Request, owne
         .owner_range = owner_range,
         .cohort_seal = source.artifact.cohort_seal,
         .cancellation = context.cancellation,
-    });
+    }, null, context);
+    return true;
+}
+
+fn materializePinnedNativeLogical(alloc: std.mem.Allocator, env: Environment, transition: *generation.ExclusiveTransition, input: Request, artifact: metadata_staging.SourceArtifact, location: *backups.BackupLocation, owner_range: db.types.ByteRange, root: []const u8, protection: ?@import("antfly_local_sources").common_directory_key.Managed, manifest: *const native_backup.Manifest, context: operation.RequestContext) !bool {
+    const logical = @import("../api/restore_native_logical.zig");
+    const store_artifact = logical.findArtifact(manifest, "store.bin") orelse return error.InvalidNativeBackupManifest;
+    var store = (try logical.stepPinnedPart(alloc, env.io, location, artifact.snapshot_path, store_artifact, input.scope, root, protection, context.cancellation, env.source_byte_budget)) orelse return false;
+    defer store.deinit();
+    var journal = if (logical.findArtifact(manifest, "change-journal.bin")) |journal_artifact|
+        (try logical.stepPinnedPart(alloc, env.io, location, artifact.snapshot_path, journal_artifact, input.scope, root, protection, context.cancellation, env.source_byte_budget)) orelse return false
+    else
+        null;
+    defer if (journal) |*part| part.deinit();
+
+    const seal = @import("antfly_local_sources").storage_db_native_backup_seal;
+    const receipt = if (artifact.cohort_seal != null) bytes: {
+        const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ artifact.snapshot_path, seal.export_receipt_name });
+        defer alloc.free(path);
+        break :bytes try backups.readFileFromLocationUsingIoLimited(alloc, env.io, location, path, seal.max_export_receipt_bytes);
+    } else null;
+    defer if (receipt) |bytes| alloc.free(bytes);
+    const materialization = @import("../api/restore_materialization.zig");
+    const retained_manifest = try materialization.readPinnedNativeManifest(alloc, env.io, root, artifact);
+    defer alloc.free(retained_manifest);
+    const vector_tree = if (native_backup.hasSourceVectors(manifest))
+        try std.fs.path.join(alloc, &.{ root, "files", @import("../api/restore_vector_spool.zig").basename })
+    else
+        null;
+    defer if (vector_tree) |path| alloc.free(path);
+    var store_reader = store.reader();
+    var journal_reader = if (journal) |*part| part.reader() else null;
+    try publishSinglePassDecoder(alloc, env, transition, input.scope, protection, .{
+        .format = .native,
+        .source_path = "",
+        .native_logical = .{
+            .store = &store_reader,
+            .journal = if (journal_reader) |*reader| reader else null,
+            .cohort_receipt = receipt,
+            .manifest = manifest,
+            .repository_schema_digest = artifact.repository_schema_digest,
+        },
+        .expected_namespace = input.scope.source_namespace,
+        .owner_range = owner_range,
+        .cohort_seal = artifact.cohort_seal,
+        .cancellation = context.cancellation,
+    }, .{ .manifest = retained_manifest, .vector_tree = vector_tree }, context);
+    return true;
+}
+
+fn materializeProtectedNativeLogical(alloc: std.mem.Allocator, env: Environment, transition: *generation.ExclusiveTransition, artifact_transition: *generation.ExclusiveTransition, input: Request, location: *backups.BackupLocation, owner_range: db.types.ByteRange, key: @import("antfly_local_sources").common_directory_key.Managed, context: operation.RequestContext) !bool {
+    const local = @import("antfly_local_sources");
+    var scratch = try artifact_transition.beginStaging();
+    defer scratch.deinit();
+    const tail = try alloc.create([@import("../api/restore_spool.zig").block_bytes]u8);
+    defer alloc.destroy(tail);
+    const source = input.source.?;
+    const vector_spool = @import("../api/restore_vector_spool.zig");
+    const vector_root = try std.fs.path.join(alloc, &.{ scratch.path(), vector_spool.basename });
+    defer alloc.free(vector_root);
+    var inputs: @import("../api/restore_native_logical.zig").Inputs = .{
+        .alloc = alloc,
+        .io = env.io,
+        .path = scratch.path(),
+        .key = key,
+        .tail = tail,
+        .capture_receipt = source.artifact.cohort_seal != null,
+        .vectors = .{ .alloc = alloc, .io = env.io, .root = vector_root, .scope = input.scope, .key = key },
+    };
+    defer inputs.deinit();
+    const digest = std.fmt.bytesToHex(source.artifact.artifact_sha256, .lower);
+    var shard = snapshotRecord(source);
+    shard.artifact_sha256 = &digest;
+    try local.api_local_backups.verifyNativeTreeStreaming(alloc, env.io, location, &shard, inputs.sink(), context.cancellation);
+    if (inputs.has_native_manifest) return false;
+    const vectors = try inputs.finishVectors();
+    var store = if (inputs.store) |*part| try part.reader() else return error.BackupArtifactMissing;
+    var journal = if (inputs.journal) |*part| try part.reader() else null;
+    try publishSinglePassDecoder(alloc, env, transition, input.scope, key, .{
+        .format = .native,
+        .source_path = "",
+        .native_logical = .{
+            .store = &store,
+            .journal = if (journal) |*reader| reader else null,
+            .descriptor = inputs.descriptor.data(),
+            .cohort_receipt = inputs.cohort_receipt.data(),
+            .repository_schema_digest = source.artifact.repository_schema_digest,
+        },
+        .expected_namespace = input.scope.source_namespace,
+        .owner_range = owner_range,
+        .cohort_seal = source.artifact.cohort_seal,
+        .cancellation = context.cancellation,
+    }, if (vectors) |path| .{ .vector_tree = path } else null, context);
+    return true;
+}
+
+const NativeDecoderFiles = struct {
+    manifest: ?[]const u8 = null,
+    vector_tree: ?[]const u8,
+};
+
+fn publishSinglePassDecoder(alloc: std.mem.Allocator, env: Environment, transition: *generation.ExclusiveTransition, scope: staging.Scope, protection: ?@import("antfly_local_sources").common_directory_key.Managed, plan: db.DB.RestoreSourceDecoderPlan, native_files: ?NativeDecoderFiles, context: operation.RequestContext) !void {
+    try context.ensureActive();
+    var candidate = try transition.beginStaging();
+    defer candidate.deinit();
+    var opts: db.OpenOptions = .{
+        .backend_runtime = env.runtime,
+        .identity_namespace = scope.source_namespace,
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .staged_generation = &candidate,
+    };
+    opts.primary_backend.lsm.directory_key = protection;
+    const vectors = if (native_files) |files| open: {
+        const tree = files.vector_tree orelse break :open null;
+        const key = protection orelse return error.LsmDirectoryKeyRequired;
+        var manifest: ?native_backup.LoadedManifest = if (files.manifest) |raw| try native_backup.parseManifestBytes(alloc, raw) else null;
+        defer if (manifest) |*loaded| loaded.deinit();
+        const vector_spool = @import("../api/restore_vector_spool.zig");
+        break :open try vector_spool.View.open(alloc, env.io, candidate.path(), tree, &manifest, scope, key);
+    } else null;
+    defer if (vectors) |view| view.release();
+    if (vectors) |view| opts.restore_source_vector_storage = view.storage();
+    try db.DB.materializeRestoreSourceDecoder(&candidate, alloc, env.io, candidate.path(), opts, plan);
+    // Initialize the protected primary before attaching the immutable vector files.
+    if (vectors) |view| try view.linkInto(candidate.path(), plan.cancellation);
+
+    if (native_files) |files| if (files.manifest) |raw| {
+        const record = @import("../api/restore_materialization.zig").retained_native_manifest;
+        const manifest_path = try std.fs.path.join(alloc, &.{ candidate.path(), record });
+        defer alloc.free(manifest_path);
+        _ = try native_backup.writeFileDurable(env.io, manifest_path, raw);
+    };
 
     const candidate_marker = try std.fmt.allocPrint(alloc, "{s}/restore-source.scope", .{candidate.path()});
     defer alloc.free(candidate_marker);
-    _ = try native_backup.writeFileDurable(env.io, candidate_marker, &input.scope.digest());
+    _ = try native_backup.writeFileDurable(env.io, candidate_marker, &scope.digest());
     try candidate.seal();
     try context.ensureActive();
     const result = try candidate.publish();
     if (result != .durable) return error.RestoreSourceDurabilityUncertain;
-    return true;
 }
 
 /// Reclaim corpus files through the existing durable retired-generation GC.
@@ -470,9 +737,11 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
             var page_pinned = false;
             defer if (page_pinned) cache.unpin(env.io);
             var one_shot_decoder: ?*db.DB = null;
+            var one_shot_directory_owner: ?[]u8 = null;
             defer if (one_shot_decoder) |decoder| {
                 decoder.close();
                 target.alloc.destroy(decoder);
+                if (one_shot_directory_owner) |owner| target.alloc.free(owner);
             };
             var page = page: {
                 try cache.mutex.lock(env.io);
@@ -480,25 +749,28 @@ pub fn executeResident(alloc: std.mem.Allocator, target: *db.DB, env: Environmen
                 cache.expireLocked(env.io);
                 if (cache.getLocked(cache_key) == null) {
                     cache.clearLocked();
-                    if (!try ensureSource(alloc, env, input, target.core.byteRange(), context, &source_next_offset, program)) return .{ .phase = before.value.phase, .rows = before.value.rows, .receipt = before.value.receipt(), .population = before.value.population, .rewrite = before.value.rewrite, .source_next_offset = source_next_offset };
+                    if (!try ensureSource(alloc, env, target, input, target.core.byteRange(), context, &source_next_offset, program)) return .{ .phase = before.value.phase, .rows = before.value.rows, .receipt = before.value.receipt(), .population = before.value.population, .rewrite = before.value.rewrite, .source_next_offset = source_next_offset };
                     // The owner cache outlives this request arena. Both the
                     // wrapper and its LSM allocations belong to the resident
                     // target allocator, including one-shot fallback cleanup.
                     const decoder = try target.alloc.create(db.DB);
                     var opened = false;
                     var transferred = false;
+                    var directory_owner: ?[]u8 = null;
                     defer if (!transferred) {
                         if (opened) decoder.close();
                         target.alloc.destroy(decoder);
+                        if (directory_owner) |owner| target.alloc.free(owner);
                     };
-                    decoder.* = try db.DB.open(target.alloc, env.cache_path, .{ .backend_runtime = env.runtime, .resource_manager = target.core.index_manager.resource_manager, .identity_namespace = input.scope.source_namespace, .open_mode = .query_readonly, .primary_only_readonly = true, .start_index_workers = false, .start_optional_runtimes = false });
+                    decoder.* = try openSourceDecoder(target.alloc, env, target, input, env.cache_path, &directory_owner);
                     opened = true;
-                    if (!try cache.installLocked(target.alloc, env.io, env.runtime, target.core.index_manager.resource_manager, cache_key, decoder, target.stable_address)) {
+                    if (!try cache.installLocked(target.alloc, env.io, env.runtime, target.core.index_manager.resource_manager, cache_key, decoder, directory_owner, target.stable_address)) {
                         // No idle timer on this stable owner: preserve bounded
                         // lease lifetime by using the verified decoder once.
                         // Keep it alive through Raft proposal: prepared batch
                         // values may still refer to source-owned buffers.
                         one_shot_decoder = decoder;
+                        one_shot_directory_owner = directory_owner;
                         transferred = true;
                         break :page if (program) |compiled| try target.prepareRewriteStagingPage(alloc, input.scope, decoder, input.max_rows, context.cancellation, compiled) else try target.prepareRestoreStagingPage(alloc, input.scope, decoder, input.max_rows, context.cancellation);
                     }
@@ -696,11 +968,322 @@ test "restore owner verified decoder is reused across pages and terminal cleanup
 }
 
 test "restore owner independent repository snapshot resumes without a synthetic cohort seal and preserves source identity and schema" {
-    try testVerifiedDecoderOrigin(true, true);
+    try testVerifiedDecoderOrigin(true, true, false, .bounded);
 }
 
 test "restore owner verified decoder portable resumes and preserves vector projections" {
     try testVerifiedDecoder(true);
+}
+
+test "restore owner verified decoder restores bound lineage from a sealed cohort archive" {
+    try testRestoreCohortLineage(false);
+}
+
+test "restore owner verified decoder restores query lineage through ordered standby replay" {
+    try testRestoreCohortLineage(true);
+}
+
+fn testRestoreCohortLineage(comptime query: bool) !void {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const local = @import("antfly_local_sources");
+    const lineage = local.storage_db_enrichment_context_dependency_store;
+    const contexts = local.storage_db_enrichment_context_sources;
+    const source_namespace: local.storage_db_doc_identity.Namespace = .{ .table_id = 11, .shard_id = 101, .range_id = 101 };
+    const target_namespace: local.storage_db_doc_identity.Namespace = .{ .table_id = 12, .shard_id = 102, .range_id = 102 };
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try dir.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const source_path = try std.fmt.allocPrint(alloc, "{s}/source", .{root});
+    defer alloc.free(source_path);
+    const target_path = try std.fmt.allocPrint(alloc, "{s}/target", .{root});
+    defer alloc.free(target_path);
+    const standby_path = try std.fmt.allocPrint(alloc, "{s}/standby", .{root});
+    defer alloc.free(standby_path);
+    const log_path = try std.fmt.allocPrintSentinel(alloc, "{s}/log", .{root}, 0);
+    defer alloc.free(log_path);
+    const slots_path = try std.fmt.allocPrintSentinel(alloc, "{s}/slots", .{root}, 0);
+    defer alloc.free(slots_path);
+    const decoder_path = try std.fmt.allocPrint(alloc, "{s}/decoder", .{root});
+    defer alloc.free(decoder_path);
+    const source_file_path = try std.fmt.allocPrint(alloc, "{s}/source.afb", .{root});
+    defer alloc.free(source_file_path);
+    const location = try std.fmt.allocPrint(alloc, "file://{s}", .{root});
+    defer alloc.free(location);
+
+    var runtime = try db.background_runtime.BackendRuntime.init(alloc, .{ .backend = .manual, .filesystem_io = io });
+    defer runtime.deinit();
+    const target_options: db.OpenOptions = .{ .backend_runtime = &runtime, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false, .identity_namespace = target_namespace };
+    var source_options = target_options;
+    source_options.identity_namespace = source_namespace;
+    var source = try db.DB.open(alloc, source_path, source_options);
+    defer source.close();
+    var target = try db.DB.open(alloc, target_path, target_options);
+    defer target.close();
+    var standby = try db.DB.open(alloc, standby_path, target_options);
+    defer standby.close();
+
+    const declaration_json = if (query)
+        \\{"tone":{"query":{"table":"docs","filter_query":{"field":"voice","term":{"$source":"/wanted_voice"}}},"fields":["voice"]}}
+    else
+        \\{"tone":{"document":{"key_from":"/tone"},"fields":["voice"]}}
+    ;
+    var declaration = try contexts.parsePublicJson(alloc, declaration_json, "");
+    defer declaration.deinit();
+    if (query) @constCast(&declaration.sources[0]).table_id = "srv:11";
+    const canonical = try declaration.canonicalJsonAlloc(alloc);
+    defer alloc.free(canonical);
+    var target_declaration = try contexts.parseStoredJson(alloc, canonical);
+    defer target_declaration.deinit();
+    if (query) @constCast(&target_declaration.sources[0]).table_id = "srv:12";
+    const target_canonical = try target_declaration.canonicalJsonAlloc(alloc);
+    defer alloc.free(target_canonical);
+    const producer: db.types.EnrichmentConfig = .{
+        .name = "brief",
+        .kind = .asset,
+        .field = "body",
+        .content_type = "text/plain",
+        .producer_json =
+        \\{"type":"generator","config":{"provider":"antfly","model":"test-generator"}}
+        ,
+        .context_sources_json = canonical,
+    };
+    try source.addEnrichment(producer);
+    var target_producer = producer;
+    target_producer.context_sources_json = target_canonical;
+    try target.addEnrichment(target_producer);
+    try standby.addEnrichment(target_producer);
+
+    const tone =
+        \\{"voice":"warm"}
+    ;
+    const content =
+        \\{"tone":"tone:1","wanted_voice":"warm"}
+    ;
+    try source.batch(.{ .writes = &.{
+        .{ .key = "tone:1", .value = tone },
+        .{ .key = "article:1", .value = content },
+        .{ .key = "article:2", .value = content },
+    } });
+    if (query) try source.batch(.{ .writes = &.{.{ .key = "tone:2", .value = tone }} });
+    const members = [_]contexts.ConsumedInput{
+        .{ .key = "tone:1", .projection = tone },
+        .{ .key = "tone:2", .projection = tone },
+    };
+    const output = "retained cohort output";
+    const output_digest = std.crypto.hash.sha2.Sha256;
+    var digest: [output_digest.digest_length]u8 = undefined;
+    output_digest.hash(output, &digest, .{});
+    for ([_][]const u8{ "article:1", "article:2" }) |doc| {
+        const document = try std.json.parseFromSlice(std.json.Value, alloc, content, .{});
+        defer document.deinit();
+        var bound = try contexts.bindForKeyAlloc(alloc, &declaration, doc, document.value);
+        defer bound.deinit();
+        var query_inputs: [members.len]lineage.ManifestInput = undefined;
+        for (members, &query_inputs) |member, *input| input.* = .{
+            .source = "tone",
+            .table_id = "srv:11",
+            .key = member.key,
+            .revision = member.revision(),
+            .row_digest = lineage.sourceRowDigest(tone),
+        };
+        const query_record = lineage.ManifestQuery{
+            .source = "tone",
+            .table_id = "srv:11",
+            .query_identity = bound.items[0].query_identity,
+            .member_count = members.len,
+            .membership = lineage.membershipDigest(&members),
+        };
+        var plan = lineage.Plan.init(alloc);
+        defer plan.deinit();
+        {
+            var read = try source.core.store.beginReadTxn();
+            defer read.abort();
+            var reader: lineage.TxnReader(@TypeOf(read)) = .{ .txn = &read };
+            const capture = try lineage.planRegister(alloc, reader.reader(), &plan, doc, producer.name, &.{}, declaration.digest());
+            _ = try lineage.planPublish(alloc, reader.reader(), &plan, doc, producer.name, .{
+                .capture = capture,
+                .tuples = &.{},
+                .input_fingerprint = @splat(4),
+                .frontier = "{\"srv:11\":\"archive cut\"}",
+                .output_digest = digest,
+                .record_publication_audience = true,
+                .inputs = if (query) &query_inputs else query_inputs[0..1],
+                .queries = if (query) &.{query_record} else &.{},
+            });
+        }
+        const output_key = try local.storage_internal_keys.artifactNamedPrefixAlloc(alloc, doc, "asset", producer.name);
+        defer alloc.free(output_key);
+        try plan.put(output_key, output);
+        const writes = try alloc.alloc(local.storage_docstore.KVPair, plan.puts.items.len);
+        defer alloc.free(writes);
+        for (writes, plan.puts.items) |*write, put| write.* = .{ .key = put.key, .value = put.value };
+        try source.core.store.putBatch(writes, plan.deletes.items);
+    }
+
+    // The fixture materialized the complete producer output and its lineage
+    // above. Record the drained replay position before the real cohort seal.
+    try local.storage_db_enrichment_enrichment_state.saveAppliedSequence(
+        source.core.store,
+        local.storage_db_enrichment_enrichment_runtime.scope_name,
+        source.core.nextDerivedSequence(),
+    );
+    const identity = try source.relationalTopologyIdentity();
+    const fence: local.storage_db_relational_integrity_topology.Fence = .{
+        .role = .backup_snapshot,
+        .transition_id = 901,
+        .attempt = 1,
+        .peer_group_id = 101,
+        .owner_group_id = 101,
+        .admission_epoch = identity.next_epoch,
+        .namespace = identity.namespace,
+        .catalog_digest = identity.catalog_digest,
+    };
+    try source.applyRelationalTopologyControl(.{ .fence = fence, .action = .begin }, null);
+    const seal = try source.sealBackupCohort("lineage-cut", fence, .none);
+    try source.applyRelationalTopologyControl(.{ .fence = fence, .action = .release }, null);
+    {
+        const file = try dir.dir.createFile(io, "source.afb", .{});
+        defer file.close(io);
+        var buffer: [64 * 1024]u8 = undefined;
+        var writer = file.writer(io, &buffer);
+        try source.exportBackupCohortPortable(seal, &writer.interface, .{}, .none);
+        try writer.interface.flush();
+        try file.sync(io);
+    }
+    var integrity = try backups.artifactIntegrityAlloc(alloc, io, .portable, source_file_path);
+    defer integrity.deinit(alloc);
+    var artifact_digest: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&artifact_digest, integrity.sha256);
+    const artifact: metadata_staging.SourceArtifact = .{
+        .target_group_id = 102,
+        .source_namespace = source_namespace,
+        .format = .portable,
+        .snapshot_path = "source.afb",
+        .artifact_size_bytes = integrity.size_bytes,
+        .artifact_sha256 = artifact_digest,
+        .cohort_seal = seal,
+    };
+    const schema = try local.storage_schema.serializeSchema(alloc, target.core.schema orelse .{});
+    defer alloc.free(schema);
+    const scope: staging.Scope = .{
+        .plan_id = @splat(1),
+        .plan_digest = @splat(2),
+        .source_namespace = source_namespace,
+        .target_namespace = target_namespace,
+        .source_artifact_digest = artifact_digest,
+        .source_descriptor_digest = try artifact.digest(alloc),
+        .target_schema_digest = staging.digest(schema),
+        .preserve_artifacts = true,
+        .audience_bindings = &.{.{ .source_table = 11, .target_table = 12 }},
+    };
+    const Apply = struct {
+        target: *db.DB,
+        index: u64 = 0,
+        lineage_pages: usize = 0,
+        fn propose(ptr: *anyopaque, request: db.types.BatchRequest, context: operation.RequestContext) !void {
+            try context.ensureActive();
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (request.restore_staging.?.carriesArtifactLineage()) self.lineage_pages += 1;
+            self.index += 1;
+            var batch = request;
+            var progress = (try self.target.restoreStagingStatus(std.testing.allocator)) orelse return error.TestUnexpectedResult;
+            defer progress.deinit();
+            batch.restore_staging_scope = progress.value.scope.digest();
+            try @import("server_db_adapter.zig").applyOrdered(self.target, batch, .{ .index = self.index, .term = 1 });
+        }
+    };
+    var apply: Apply = .{ .target = &target };
+    const env: Environment = .{
+        .io = io,
+        .runtime = &runtime,
+        .location_options = .{ .filesystem_io = io },
+        .cache_path = decoder_path,
+        .proposer = .{ .ptr = &apply, .propose = Apply.propose },
+    };
+    try target.reserveRestoreStagingScoped(alloc, scope);
+    try standby.reserveRestoreStagingScoped(alloc, scope);
+    const primary_mod = @import("../replication/hot_standby/primary.zig");
+    var journal = try primary_mod.Primary.open(alloc, log_path, slots_path, .{
+        .cluster_id = 1,
+        .timeline_id = 1,
+        .epoch = 1,
+        .table_id = target_namespace.table_id,
+        .shard_id = target_namespace.shard_id,
+    }, .{});
+    defer {
+        target.local_execution.replication_async_batch_mirror = null;
+        journal.close();
+    }
+    target.local_execution.replication_async_batch_mirror = @import("hot_standby/db_commit.zig").bindMirror(&journal, .{});
+    _ = try executeResident(alloc, &target, env, .{ .scope = scope, .action = .begin }, .{});
+    for (0..256) |_| {
+        const page = try executeResident(alloc, &target, env, .{
+            .scope = scope,
+            .action = .import_page,
+            .source = .{ .location = location, .artifact = artifact },
+            .max_rows = 1,
+        }, .{});
+        if (page.phase == .imported) break;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 2), apply.lineage_pages);
+
+    const validated = try executeResident(alloc, &target, env, .{ .scope = scope, .action = .validate }, .{});
+    try std.testing.expectEqual(staging.Phase.validated, validated.phase);
+    const published = try executeResident(alloc, &target, env, .{ .scope = scope, .action = .publish }, .{});
+    try std.testing.expectEqual(staging.Phase.published, published.phase);
+    const effects = local.storage_db_replication_effects;
+    const ingress = local.storage_db_replication_ingress;
+    var replayed_lineage_pages: usize = 0;
+    var replayed_audience_pages: usize = 0;
+    for (1..journal.lastLsn() + 1) |lsn| {
+        var entry = (try journal.log.entryAt(alloc, lsn)) orelse return error.TestUnexpectedResult;
+        defer entry.deinit(alloc);
+        var decoded = try effects.decodeBatchMutationRequest(alloc, entry.record);
+        defer decoded.deinit();
+        const control = decoded.value.request.restore_staging orelse return error.TestUnexpectedResult;
+        if (control.carriesArtifactJournalPage()) {
+            const query_page = query and control.carriesArtifactLineage();
+            try std.testing.expectEqual(query_page, control.restoresQueryLineage());
+            try std.testing.expectEqual(if (query_page) effects.ordered_restore_query_lineage_version else effects.ordered_restore_artifact_page_version, decoded.value.schema_version);
+            try std.testing.expect(decoded.value.ordinary_raft_entry != null);
+            if (control.carriesArtifactLineage()) replayed_lineage_pages += 1;
+            if (control.carriesArtifactAudiences()) replayed_audience_pages += 1;
+        }
+        try ingress.applyRecord(&standby, entry.record);
+        try ingress.applyRecord(&standby, entry.record);
+    }
+    try std.testing.expectEqual(apply.lineage_pages, replayed_lineage_pages);
+    try std.testing.expect(replayed_audience_pages != 0);
+    var standby_progress = (try standby.restoreStagingStatus(alloc)) orelse return error.TestUnexpectedResult;
+    defer standby_progress.deinit();
+    try std.testing.expectEqual(published.phase, standby_progress.value.phase);
+    try std.testing.expectEqual(published.receipt, standby_progress.value.receipt());
+    for ([_]*db.DB{ &target, &standby }) |owner| for ([_][]const u8{ "article:1", "article:2" }) |doc| {
+        var restored = (try owner.readContextArtifactPublication(alloc, doc, producer.name)) orelse return error.TestUnexpectedResult;
+        defer restored.deinit(alloc);
+        try std.testing.expectEqualStrings(output, restored.payload);
+        try std.testing.expect(std.mem.indexOf(u8, restored.manifest, "srv:12") != null);
+        try std.testing.expect(std.mem.indexOf(u8, restored.manifest, "srv:11") == null);
+        try std.testing.expect(std.mem.indexOf(u8, restored.manifest, "archive cut") == null);
+        if (query) {
+            var parsed = try lineage.decodeManifestAlloc(alloc, restored.manifest);
+            defer parsed.deinit();
+            try std.testing.expectEqual(@as(usize, 2), parsed.value().object.get("inputs").?.array.items.len);
+            const restored_query = parsed.value().object.get("queries").?.array.items[0].object;
+            try std.testing.expectEqualStrings("srv:12", restored_query.get("table_id").?.string);
+            try std.testing.expectEqual(lineage.membershipDigest(&members), lineage.parseRevision(restored_query.get("membership").?.string).?);
+            const document = try std.json.parseFromSlice(std.json.Value, alloc, content, .{});
+            defer document.deinit();
+            var binding = try contexts.bindForKeyAlloc(alloc, &target_declaration, doc, document.value);
+            defer binding.deinit();
+            try std.testing.expectEqual(binding.items[0].query_identity, lineage.parseRevision(restored_query.get("query_identity").?.string).?);
+        }
+        const passive = try lineage.archivedLineageKeyAlloc(alloc, doc, producer.name);
+        defer alloc.free(passive);
+        try std.testing.expectError(error.NotFound, owner.core.store.get(alloc, passive));
+    };
 }
 
 test "restore owner verified decoder portable range binding is immutable and durable" {
@@ -749,7 +1332,20 @@ test "restore owner verified decoder peer rewrite certificate chunks survive reo
     const source_ns: @import("antfly_local_sources").storage_db_doc_identity_namespace.Namespace = .{ .table_id = 11, .shard_id = 12, .range_id = 12 };
     const target_ns: @import("antfly_local_sources").storage_db_doc_identity_namespace.Namespace = .{ .table_id = 21, .shard_id = 22, .range_id = 22 };
     const source_options: db.OpenOptions = .{ .backend_runtime = &runtime, .identity_namespace = source_ns, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false };
-    const target_options: db.OpenOptions = .{ .backend_runtime = &runtime, .identity_namespace = target_ns, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false };
+    const keyring_path = try std.fs.path.join(a, &.{ root, "peer-keys.json" });
+    {
+        const file = try std.Io.Dir.cwd().createFile(std.testing.io, keyring_path, .{ .permissions = .fromMode(0o600) });
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, "{\"active\":\"peer\",\"keys\":[{\"id\":\"peer\",\"key\":\"1234123412341234123412341234123412341234123412341234123412341234\"}]}");
+    }
+    var keys: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = alloc, .io = std.testing.io, .path = keyring_path };
+    const target_options: db.OpenOptions = .{
+        .backend_runtime = &runtime,
+        .identity_namespace = target_ns,
+        .primary_backend = .{ .lsm = .{ .directory_key = .{ .io = std.testing.io, .provider = keys.provider(), .owner = "peer-target" } } },
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+    };
     var source = try db.DB.open(alloc, source_path, source_options);
     defer source.close();
     const schema_json = "{\"version\":1,\"storage_mode\":\"document\"}";
@@ -863,12 +1459,82 @@ test "restore owner verified decoder peer rewrite certificate chunks survive reo
         chunk_count += 1;
     }
     request.source_chunk = null;
+    const raw_path = try std.fmt.allocPrint(a, "{s}.materializing/source.afb", .{cache_path});
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, raw_path, .{}));
+    const protected_path = try std.fmt.allocPrint(a, "{s}.materializing/source.afb.enc", .{cache_path});
+    const protected_bytes = try native_backup.readFileAlloc(alloc, std.testing.io, protected_path, 16 * 1024 * 1024);
+    defer alloc.free(protected_bytes);
+    try std.testing.expect(protected_bytes.len > descriptor.total_bytes);
+    protected_bytes[0] ^= 1;
+    _ = try native_backup.writeFileDurable(std.testing.io, protected_path, protected_bytes);
+    try std.testing.expectError(error.SourceSnapshotCorrupt, executeResident(alloc, &target, env, request, .{}));
+    protected_bytes[0] ^= 1;
+    _ = try native_backup.writeFileDurable(std.testing.io, protected_path, protected_bytes);
+    _ = try executeResident(alloc, &target, env, request, .{});
+    const verifier_path = try std.fmt.allocPrint(a, "{s}.materializing/source.verify", .{cache_path});
+    const verifier_bytes = try native_backup.readFileAlloc(alloc, std.testing.io, verifier_path, 32 * 1024);
+    defer alloc.free(verifier_bytes);
+    try std.testing.expect(!std.mem.startsWith(u8, verifier_bytes, "ASV1"));
+    verifier_bytes[0] ^= 1;
+    _ = try native_backup.writeFileDurable(std.testing.io, verifier_path, verifier_bytes);
+    try std.testing.expectError(error.SourceSnapshotCorrupt, executeResident(alloc, &target, env, request, .{}));
+    verifier_bytes[0] ^= 1;
+    _ = try native_backup.writeFileDurable(std.testing.io, verifier_path, verifier_bytes);
+
+    const work_root = try std.fmt.allocPrint(a, "{s}.materializing", .{cache_path});
+    const index_path = try std.fs.path.join(a, &.{ work_root, "source.verify.index" });
+    const spool_mod = @import("../api/restore_spool.zig");
+    const cursor_domain = "antfly/restore/spool/peer-verifier/v1";
+    const blobs: u64 = downgraded: {
+        var cursor_owner: [64]u8 = undefined;
+        var spool = try spool_mod.Spool.open(a, env.io, work_root, descriptor.total_bytes, restoreSpoolKey(&target, scope, &cursor_owner));
+        defer spool.deinit();
+        const cursor = try a.alloc(u8, verifier_bytes.len - spool_mod.overhead);
+        try spool.cipher.?.openAt(cursor_domain, 0, &scope.digest(), verifier_bytes, cursor);
+        const parsed_cursor = try std.json.parseFromSliceLeaky(std.json.Value, a, cursor, .{});
+        const version = std.mem.indexOf(u8, cursor, "\"version\":3") orelse return error.TestUnexpectedResult;
+        cursor[version + "\"version\":".len] = '2';
+        try spool.cipher.?.sealAt(env.io, cursor_domain, 0, &scope.digest(), cursor, verifier_bytes);
+        break :downgraded @intCast(parsed_cursor.object.get("blobs").?.integer);
+    };
+    _ = try native_backup.writeFileDurable(env.io, verifier_path, verifier_bytes);
+    _ = try native_backup.writeFileDurable(env.io, index_path, "old plaintext verifier index");
+    _ = try executeResident(alloc, &target, env, request, .{});
+    const rebuilt_cursor = try native_backup.readFileAlloc(a, env.io, verifier_path, 32 * 1024);
+
+    {
+        const index = try std.Io.Dir.cwd().openFile(env.io, index_path, .{ .mode = .read_write });
+        defer index.close(env.io);
+        var first: [1]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 1), try index.readPositionalAll(env.io, &first, 0));
+        try index.writePositionalAll(env.io, &.{first[0] ^ 1}, 0);
+        for (0..64) |_| {
+            _ = executeResident(alloc, &target, env, request, .{}) catch |err| {
+                try std.testing.expectEqual(error.SourceSnapshotCorrupt, err);
+                break;
+            };
+        } else return error.TestUnexpectedResult;
+        try index.writePositionalAll(env.io, &first, 0);
+        _ = try native_backup.writeFileDurable(env.io, verifier_path, rebuilt_cursor);
+
+        // Simulate an interrupted write before the footer cursor advances.
+        // The initialized blob records span 40 payload and 40 tag/nonce
+        // bytes each; the first unacknowledged locator follows them.
+        try index.writePositionalAll(env.io, &.{ 0x88, 0x42 }, blobs * (40 + spool_mod.overhead));
+    }
     test_fail_after_source_stage_rename = true;
     var saw_publication_crash = false;
     for (0..1000) |_| {
         response = executeResident(alloc, &target, env, request, .{}) catch |err| {
             if (err != error.InjectedSourceStageRenameFailure) return err;
             saw_publication_crash = true;
+            const stage_path = try @import("../api/restore_materialization.zig").stagePath(a, cache_path, scope);
+            const key = @import("antfly_local_sources").common_directory_key;
+            const key_path = try std.fs.path.join(a, &.{ stage_path, key.basename });
+            const envelope = try native_backup.readFileAlloc(a, std.testing.io, key_path, key.max_envelope_bytes);
+            var scratch_owner: [64]u8 = undefined;
+            var material = try key.open(a, restoreSpoolKey(&target, scope, &scratch_owner).?, envelope);
+            material.deinit();
             target.close();
             target_open = false;
             target = try db.DB.open(alloc, target_path, target_options);
@@ -900,19 +1566,106 @@ test "restore owner verified decoder peer rewrite certificate chunks survive reo
 }
 
 fn requireRepositorySchema(alloc: std.mem.Allocator, decoder: *db.DB, artifact: @import("../metadata/restore_staging.zig").SourceArtifact) !void {
-    const expected = artifact.repository_schema_digest orelse return;
-    const schema = (try decoder.getSchemaJson(alloc)) orelse return error.RestoreSourceProofMissing;
-    defer alloc.free(schema);
-    var actual: [32]u8 = undefined;
-    std.crypto.hash.Blake3.hash(schema, &actual, .{});
-    if (!std.mem.eql(u8, &actual, &expected)) return error.BackupIntegrityFailure;
+    if (artifact.repository_schema_digest) |expected| try decoder.requireRestoreRepositorySchema(alloc, expected);
+}
+
+test "restore owner verified decoder authenticates an encrypted native checkpoint across reopen" {
+    try testVerifiedDecoderOrigin(false, false, true, .bounded);
+}
+
+test "restore owner verified decoder protects portable staging across reopen" {
+    try testVerifiedDecoderOrigin(true, false, true, .bounded);
 }
 
 fn testVerifiedDecoder(comptime portable: bool) !void {
-    return testVerifiedDecoderOrigin(portable, false);
+    return testVerifiedDecoderOrigin(portable, false, false, .bounded);
 }
 
-fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool) !void {
+test "restore owner verified decoder protects a legacy portable archive and rejects a damaged spool before publication" {
+    try testVerifiedDecoderOrigin(true, false, true, .single_pass);
+}
+
+test "restore owner verified decoder imports a legacy native logical snapshot into an encrypted decoder" {
+    try testVerifiedDecoderOrigin(false, false, true, .single_pass);
+}
+
+test "restore owner verified decoder imports a sealed legacy native logical snapshot into an encrypted decoder" {
+    try testVerifiedDecoderOrigin(false, false, true, .sealed_logical);
+}
+
+test "restore owner verified decoder rejects a different seal inside a verified legacy native tree" {
+    try testVerifiedDecoderOrigin(false, false, true, .logical_wrong_receipt);
+}
+
+test "restore owner verified decoder requires the seal receipt for a legacy native tree" {
+    try testVerifiedDecoderOrigin(false, false, true, .logical_missing_receipt);
+}
+
+test "restore owner verified decoder resumes an encrypted pinned native logical repository restore" {
+    try testVerifiedDecoderOrigin(false, true, true, .pinned_logical);
+}
+
+test "restore owner verified decoder resumes a pinned native logical repository restore without a keyring" {
+    try testVerifiedDecoderOrigin(false, true, false, .pinned_logical);
+}
+
+test "restore owner verified decoder upgrades an in-flight legacy checkpoint with encrypted source vectors" {
+    try testVerifiedDecoderOrigin(false, false, true, .legacy_native_vectors);
+}
+
+test "restore owner verified decoder stages legacy plaintext source-vector blocks as ciphertext" {
+    try testVerifiedDecoderOrigin(false, false, true, .legacy_plain_vectors);
+}
+
+test "restore owner verified decoder stages vectors from a pinned logical archive as ciphertext" {
+    try testVerifiedDecoderOrigin(false, true, true, .pinned_logical_vectors);
+}
+
+test "restore owner verified decoder resumes an in-flight legacy logical archive with external vectors" {
+    try testVerifiedDecoderOrigin(false, true, true, .legacy_logical_vectors);
+}
+
+test "restore owner verified decoder seals external vectors from an unmanifested logical archive" {
+    try testVerifiedDecoderOrigin(false, false, true, .sealed_unmanifested_vectors);
+}
+
+const DecoderOriginTestMode = enum { bounded, single_pass, sealed_logical, logical_wrong_receipt, logical_missing_receipt, pinned_logical, legacy_native_vectors, legacy_plain_vectors, pinned_logical_vectors, legacy_logical_vectors, sealed_unmanifested_vectors };
+
+/// Old logical archives can retain source-vector references in their raw KV records.
+fn writeLegacyLogicalReferenceFixture(source: *db.DB, alloc: std.mem.Allocator, root: []const u8) !u64 {
+    const io = std.testing.io;
+    const path = try std.fs.path.join(alloc, &.{ root, "store.bin" });
+    defer alloc.free(path);
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var writer = file.writer(io, &buffer);
+    try writer.interface.writeAll("AFSTKV02");
+    var snapshot = try source.core.store.beginReadTxn();
+    defer snapshot.abort();
+    var cursor = try snapshot.openPhysicalCursorAdapter();
+    defer cursor.close();
+    var entry = try cursor.first();
+    while (entry) |row| : (entry = try cursor.next()) {
+        try writer.interface.writeInt(u64, row.key.len, .little);
+        try writer.interface.writeInt(u64, row.value.len, .little);
+        try writer.interface.writeAll(row.key);
+        try writer.interface.writeAll(row.value);
+    }
+    try writer.end();
+    try file.sync(io);
+    return (try file.stat(io)).size;
+}
+
+fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool, comptime encrypted: bool, comptime mode: DecoderOriginTestMode) !void {
+    const legacy_native_vectors = mode == .legacy_native_vectors or mode == .legacy_plain_vectors;
+    const single_pass = mode != .bounded and !legacy_native_vectors;
+    const logical_vectors = mode == .pinned_logical_vectors or mode == .legacy_logical_vectors;
+    const pinned_logical = mode == .pinned_logical or logical_vectors;
+    const unmanifested_vectors = mode == .sealed_unmanifested_vectors;
+    const external_vectors = legacy_native_vectors or logical_vectors or unmanifested_vectors;
+    const explicit_manifest = !portable and (!single_pass or pinned_logical) and !legacy_native_vectors and mode != .legacy_logical_vectors;
+    const native_sealed = mode == .sealed_logical or mode == .logical_wrong_receipt or mode == .logical_missing_receipt or unmanifested_vectors;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -928,7 +1681,26 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool)
     defer runtime.deinit();
     const source_namespace: @import("antfly_local_sources").storage_db_doc_identity.Namespace = .{ .table_id = 11, .shard_id = 101, .range_id = 101 };
     const target_namespace: @import("antfly_local_sources").storage_db_doc_identity.Namespace = .{ .table_id = 12, .shard_id = 102, .range_id = 102 };
-    var source = try db.DB.open(alloc, source_path, .{ .backend_runtime = &runtime, .identity_namespace = source_namespace, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false });
+    const keyring_path = try std.fs.path.join(alloc, &.{ root, "keys.json" });
+    defer alloc.free(keyring_path);
+    const Keyring = @import("antfly_local_sources").common_secret_keyring.Keyring;
+    var source_keys: Keyring = .{ .alloc = alloc, .io = std.testing.io, .path = keyring_path, .wrapping_key_id = "archive" };
+    var target_keys: Keyring = .{ .alloc = alloc, .io = std.testing.io, .path = keyring_path };
+    const target_entry = "{\"id\":\"destination\",\"key\":\"" ++ "3131313131313131313131313131313131313131313131313131313131313131" ++ "\"}";
+    const archive_entry = "{\"id\":\"archive\",\"key\":\"" ++ "2323232323232323232323232323232323232323232323232323232323232323" ++ "\"}";
+    const keyring = "{\"active\":\"destination\",\"keys\":[" ++ target_entry ++ "," ++ archive_entry ++ "]}";
+    if (encrypted) {
+        const file = try std.Io.Dir.cwd().createFile(std.testing.io, keyring_path, .{ .permissions = .fromMode(0o600) });
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, keyring);
+    }
+    var source_options: db.OpenOptions = .{ .backend_runtime = &runtime, .identity_namespace = source_namespace, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false };
+    if (encrypted) source_options.primary_backend.lsm.directory_key = .{ .io = std.testing.io, .provider = source_keys.provider(), .owner = "archive-primary" };
+    if (external_vectors) {
+        if (mode == .legacy_native_vectors) source_options.primary_backend.lsm.directory_key.?.index_format = .source_vectors;
+        source_options.table_storage = .{ .dense_embeddings = .vector_store };
+    }
+    var source = try db.DB.open(alloc, source_path, source_options);
     defer source.close();
     const row_schema =
         \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"v":{"type":"integer"},"embedding":{"type":"array","items":{"type":"number"}}},"additionalProperties":false}}}}
@@ -937,7 +1709,27 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool)
     try source.setSchemaJson(alloc, row_schema);
     try source.addIndex(dense_index);
     try source.batch(.{ .sync_level = .full_index, .writes = &.{ .{ .key = "a", .value = "{\"v\":1,\"embedding\":[1,0]}" }, .{ .key = "b", .value = "{\"v\":2,\"embedding\":[0,1]}" }, .{ .key = "c", .value = "{\"v\":3,\"embedding\":[1,1]}" } } });
-    const seal: ?@import("antfly_local_sources").storage_db_native_backup_seal.Handle = if (repository) null else seal: {
+    const local = @import("antfly_local_sources");
+    const embedding_key: ?[]u8 = if (external_vectors) try local.storage_internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "b", "backup-only") else null;
+    defer if (embedding_key) |key| alloc.free(key);
+    const vector = [_]f32{ 0.17754, 0.29681, 0.89347 };
+    if (embedding_key) |key| {
+        const encoded = try local.storage_db_enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, 17, &vector);
+        defer alloc.free(encoded);
+        try source.core.store.put(key, encoded);
+        try source.sync(true);
+        const payloads = source.local_execution.source_vectors.load(.acquire).?;
+        try payloads.checkpoint();
+        try std.testing.expect((payloads.opened.store.directoryScope() != null) == (mode == .legacy_native_vectors));
+    }
+    const logical_sentinel = "plaintext from the unmanifested logical source";
+    if (!portable and single_pass) try source.core.store.put("\x00\x00__metadata__:restore-test-sentinel", logical_sentinel);
+    const audience = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
+    if (repository) {
+        try source.core.store.put(audience.publication_audience_prefix ++ "own\x00\x00srv:11", "");
+        try source.core.store.put(audience.publication_audience_prefix ++ "external\x00\x00srv:12", "");
+    }
+    const seal: ?@import("antfly_local_sources").storage_db_native_backup_seal.Handle = if (repository or (single_pass and !native_sealed)) null else seal: {
         const source_identity = try source.relationalTopologyIdentity();
         const source_fence: @import("antfly_local_sources").storage_db_relational_integrity_topology.Fence = .{ .role = .backup_snapshot, .transition_id = 900, .attempt = 1, .peer_group_id = 101, .owner_group_id = 101, .admission_epoch = source_identity.next_epoch, .namespace = source_identity.namespace, .catalog_digest = source_identity.catalog_digest };
         try source.applyRelationalTopologyControl(.{ .fence = source_fence, .action = .begin }, null);
@@ -952,15 +1744,76 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool)
         defer file.close(std.testing.io);
         var buffer: [64 * 1024]u8 = undefined;
         var writer = file.writer(std.testing.io, &buffer);
-        if (repository) try @import("antfly_local_sources").storage_portable_backup.exportPortableToWriter(alloc, source.core.store, &writer.interface) else try source.exportBackupCohortPortable(seal.?, &writer.interface, .{}, .none);
+        if (repository or single_pass) try @import("antfly_local_sources").storage_portable_backup.exportPortableToWriter(alloc, source.core.store, &writer.interface) else try source.exportBackupCohortPortable(seal.?, &writer.interface, .{}, .none);
         try writer.interface.flush();
         try file.sync(std.testing.io);
+    } else if (single_pass) {
+        try @import("antfly_runtime_fs").fs_paths.createDirPathPortable(std.testing.io, artifact_path);
+        const store_bytes = if (mode == .legacy_logical_vectors or unmanifested_vectors)
+            try writeLegacyLogicalReferenceFixture(&source, alloc, artifact_path)
+        else bytes: {
+            var logical = try source.core.pinPortableSnapshot();
+            defer logical.deinit();
+            break :bytes try logical.materialize(alloc, std.testing.io, artifact_path, .none);
+        };
+        const vector_bytes = if (logical_vectors or unmanifested_vectors) bytes: {
+            const path = try std.fs.path.join(alloc, &.{ artifact_path, "source-vectors" });
+            defer alloc.free(path);
+            var remaining: u64 = 64 * 1024 * 1024;
+            break :bytes try source.local_execution.source_vectors.load(.acquire).?.sealQuerySnapshot(std.testing.io, path, &remaining, .none);
+        } else 0;
+        const descriptor_bytes = if (pinned_logical) bytes: {
+            var txn = try source.core.store.beginReadTxn();
+            defer txn.abort();
+            const origin = try native_backup.Origin.capture(&txn, 101, source_namespace);
+            break :bytes try native_backup.finalizeCaptureGenerationWithCancellation(alloc, std.testing.io, artifact_path, 0, &.{}, .{
+                .artifact_format = "antfly-kv-stream",
+                .artifact_version = 2,
+                .source_backend = "lsm",
+                .origin = origin,
+            }, .none);
+        } else try @import("antfly_local_sources").storage_db_core.writeLogicalSnapshotManifest(alloc, std.testing.io, artifact_path);
+        if (native_sealed and mode != .logical_missing_receipt) {
+            var archived_seal = seal.?;
+            if (mode == .logical_wrong_receipt) archived_seal.digest[0] ^= 1;
+            try @import("antfly_local_sources").storage_db_native_backup_seal.recordExport(alloc, std.testing.io, artifact_path, archived_seal, store_bytes + descriptor_bytes + vector_bytes);
+        }
+        const store_path = try std.fs.path.join(alloc, &.{ artifact_path, "store.bin" });
+        defer alloc.free(store_path);
+        const archived = try native_backup.readFileAlloc(alloc, std.testing.io, store_path, 1024 * 1024);
+        defer alloc.free(archived);
+        try std.testing.expect(std.mem.indexOf(u8, archived, logical_sentinel) != null);
+        if (logical_vectors or unmanifested_vectors) {
+            const has_reference = std.mem.indexOf(u8, archived, local.storage_artifact_payload.magic) != null;
+            const has_inline = std.mem.indexOf(u8, archived, std.mem.sliceAsBytes(&vector)) != null;
+            try std.testing.expectEqual(mode == .legacy_logical_vectors or unmanifested_vectors, has_reference);
+            try std.testing.expectEqual(mode == .pinned_logical_vectors, has_inline);
+        }
     } else _ = try source.exportBackupCohort(seal.?, "source-image", .none);
+    if (mode == .legacy_plain_vectors) {
+        const archive_vectors = try std.fs.path.join(alloc, &.{ artifact_path, "source-vectors" });
+        defer alloc.free(archive_vectors);
+        var dir = try std.Io.Dir.cwd().openDir(std.testing.io, archive_vectors, .{ .iterate = true });
+        defer dir.close(std.testing.io);
+        var walker = try dir.walk(alloc);
+        defer walker.deinit();
+        var has_plaintext = false;
+        while (try walker.next(std.testing.io)) |entry| {
+            if (entry.kind != .file) continue;
+            const path = try std.fs.path.join(alloc, &.{ archive_vectors, entry.path });
+            defer alloc.free(path);
+            const bytes = try native_backup.readFileAlloc(alloc, std.testing.io, path, 1024 * 1024);
+            defer alloc.free(bytes);
+            if (std.mem.indexOf(u8, bytes, std.mem.sliceAsBytes(&vector)) != null) has_plaintext = true;
+        }
+        try std.testing.expect(has_plaintext);
+    }
     var integrity = try backups.artifactIntegrityAlloc(alloc, std.testing.io, if (portable) .portable else .native, artifact_path);
     defer integrity.deinit(alloc);
     var artifact_digest: [32]u8 = undefined;
     _ = try std.fmt.hexToBytes(&artifact_digest, integrity.sha256);
-    const target_options: db.OpenOptions = .{ .backend_runtime = &runtime, .identity_namespace = target_namespace, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false };
+    var target_options: db.OpenOptions = .{ .backend_runtime = &runtime, .identity_namespace = target_namespace, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false };
+    if (encrypted) target_options.primary_backend.lsm.directory_key = .{ .io = std.testing.io, .provider = target_keys.provider(), .owner = "destination-primary" };
     var target = try db.DB.open(alloc, target_path, target_options);
     var target_open = true;
     defer if (target_open) target.close();
@@ -968,7 +1821,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool)
     try target.addIndex(dense_index);
     const schema = try @import("antfly_local_sources").storage_schema.serializeSchema(alloc, target.core.schema orelse .{});
     defer alloc.free(schema);
-    var scope: staging.Scope = .{ .plan_id = @splat(1), .plan_digest = @splat(2), .source_artifact_digest = artifact_digest, .source_namespace = source_namespace, .target_namespace = target_namespace, .target_schema_digest = staging.digest(schema) };
+    var scope: staging.Scope = .{ .plan_id = @splat(1), .plan_digest = @splat(2), .source_artifact_digest = artifact_digest, .source_namespace = source_namespace, .target_namespace = target_namespace, .target_schema_digest = staging.digest(schema), .preserve_artifacts = repository };
     const Apply = struct {
         target: *db.DB,
         index: u64 = 0,
@@ -977,7 +1830,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool)
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.index += 1;
             if (self.index == 2) {
-                // The prepared first row is in flight. A concurrent pressure
+                // The first prepared page is in flight. A concurrent pressure
                 // callback must not close its source generation until this
                 // proposal returns and the page pin is released.
                 try std.testing.expectEqual(@as(u32, 1), self.target.restore_decoder_cache.active_pages);
@@ -1002,14 +1855,20 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool)
         std.crypto.hash.Blake3.hash(row_schema, &source_schema_digest, .{});
         artifact.repository_schema_digest = source_schema_digest;
     }
-    if (!portable) {
-        var manifest_integrity = try backups.nativeGenerationManifestIntegrityAllocWithCancellation(alloc, std.testing.io, artifact_path, .none);
+    if (explicit_manifest) {
+        var manifest_integrity = if (mode == .pinned_logical) captured: {
+            var location: backups.BackupLocation = .{ .file = root };
+            var shard = snapshotRecord(.{ .artifact = artifact, .location = "" });
+            shard.artifact_sha256 = integrity.sha256;
+            const local_backups = @import("antfly_local_sources").api_local_backups;
+            break :captured (try local_backups.verifiedLegacyNativeCheckpointIdentity(alloc, env.io, &location, &shard, true, .none)) orelse return error.TestUnexpectedResult;
+        } else try backups.nativeGenerationManifestIntegrityAllocWithCancellation(alloc, std.testing.io, artifact_path, .none);
         defer manifest_integrity.deinit(alloc);
         artifact.native_manifest_size_bytes = manifest_integrity.size_bytes;
         artifact.native_manifest_sha256 = try alloc.dupe(u8, manifest_integrity.sha256);
     }
-    defer if (!portable) alloc.free(artifact.native_manifest_sha256);
-    if (repository) {
+    defer if (explicit_manifest) alloc.free(artifact.native_manifest_sha256);
+    if (repository and portable) {
         // The repository checksum is genuinely valid. Mutate only each
         // claimed source identity and require the real archive decoder to
         // reject it before the unpublished source can acquire a durable mark.
@@ -1037,56 +1896,210 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool)
     defer alloc.free(location_uri);
     const source_request: Source = .{ .location = location_uri, .artifact = artifact };
     _ = try executeResident(alloc, &target, env, .{ .scope = scope, .action = .begin }, .{});
-    var bounded_env = env;
-    bounded_env.source_byte_budget = 1;
-    const pending = try executeResident(alloc, &target, bounded_env, .{ .scope = scope, .action = .import_page, .source = source_request, .max_rows = 1 }, .{});
-    try std.testing.expectEqual(staging.Phase.importing, pending.phase);
-    try std.testing.expectEqual(@as(u64, 0), pending.rows);
-    // Both the source-copy SHA prefix and native owner admission survive a
-    // worker/root restart without repeating the remote prefix transfer.
-    target.close();
-    target_open = false;
-    target = try db.DB.open(alloc, target_path, target_options);
-    target_open = true;
-    const checkpoint_path = try std.fmt.allocPrint(alloc, "{s}.materializing/progress", .{cache_path});
-    defer alloc.free(checkpoint_path);
-    const checkpoint = try native_backup.readFileAlloc(alloc, std.testing.io, checkpoint_path, 4096);
-    defer alloc.free(checkpoint);
-    checkpoint[checkpoint.len - 1] ^= 1;
-    _ = try native_backup.writeFileDurable(std.testing.io, checkpoint_path, checkpoint);
-    try std.testing.expectError(error.InvalidRestoreSourceCheckpoint, executeResident(alloc, &target, env, .{ .scope = scope, .action = .import_page, .source = source_request }, .{}));
-    checkpoint[checkpoint.len - 1] ^= 1;
-    _ = try native_backup.writeFileDurable(std.testing.io, checkpoint_path, checkpoint);
+    if (mode == .logical_wrong_receipt or mode == .logical_missing_receipt) {
+        const expected = if (mode == .logical_wrong_receipt) error.BackupSealMismatch else error.FileNotFound;
+        try std.testing.expectError(expected, executeResident(alloc, &target, env, .{
+            .scope = scope,
+            .action = .import_page,
+            .source = source_request,
+        }, .{}));
+        try std.testing.expect(!try restoreFilePresent(alloc, env.io, cache_path, "restore-source.scope"));
+        return;
+    }
+    const work_root = try std.fmt.allocPrint(alloc, "{s}.materializing", .{cache_path});
+    defer alloc.free(work_root);
+    if (encrypted and !portable and !single_pass) {
+        try @import("antfly_runtime_fs").fs_paths.createDirPathPortable(std.testing.io, work_root);
+        // Simulate an interrupted predecessor. Its unkeyed cursor cannot
+        // certify a byte prefix for the protected owner after upgrading.
+        for ([_][]const u8{ "progress", "progress.next" }) |name| {
+            const path = try std.fs.path.join(alloc, &.{ work_root, name });
+            defer alloc.free(path);
+            _ = try native_backup.writeFileDurable(std.testing.io, path, "predecessor native progress");
+        }
+    }
+    if (mode == .legacy_plain_vectors) {
+        const old = try std.fs.path.join(alloc, &.{ work_root, "files", "source-vectors" });
+        defer alloc.free(old);
+        try @import("antfly_runtime_fs").fs_paths.createDirPathPortable(env.io, old);
+        const path = try std.fs.path.join(alloc, &.{ old, "CURRENT" });
+        defer alloc.free(path);
+        _ = try native_backup.writeFileDurable(env.io, path, std.mem.sliceAsBytes(&vector));
+    }
+    if (!portable and single_pass and !pinned_logical) {
+        const store_path = try std.fs.path.join(alloc, &.{ artifact_path, "store.bin" });
+        defer alloc.free(store_path);
+        const file = try std.Io.Dir.cwd().openFile(std.testing.io, store_path, .{ .mode = .read_write });
+        defer file.close(std.testing.io);
+        var first_byte: [1]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 1), try file.readPositionalAll(std.testing.io, &first_byte, 0));
+        try file.writePositionalAll(std.testing.io, &.{first_byte[0] ^ 1}, 0);
+        const request: Request = .{ .scope = scope, .action = .import_page, .source = source_request, .max_rows = 1 };
+        try std.testing.expectError(error.BackupArtifactIntegrityMismatch, executeResident(alloc, &target, env, request, .{}));
+        try std.testing.expect(!try restoreFilePresent(alloc, env.io, cache_path, "restore-source.scope"));
+        try file.writePositionalAll(std.testing.io, &first_byte, 0);
+    }
+    if (logical_vectors) {
+        const request: Request = .{ .scope = scope, .action = .import_page, .source = source_request, .max_rows = 1 };
+        var bounded = env;
+        bounded.source_byte_budget = 1;
+        try std.testing.expectEqual(@as(u64, 0), (try executeResident(alloc, &target, bounded, request, .{})).rows);
+        try std.testing.expect(!try restoreFilePresent(alloc, env.io, work_root, "files/source-vectors/CURRENT"));
+        const vector_spool = @import("../api/restore_vector_spool.zig");
+        try std.testing.expect(try restoreFilePresent(alloc, env.io, work_root, "files/" ++ vector_spool.basename ++ "/" ++ vector_spool.marker_name));
+        if (mode == .legacy_logical_vectors)
+            try std.testing.expect(try restoreFilePresent(alloc, env.io, work_root, "legacy-manifest/identity.enc"));
+        target.close();
+        target_open = false;
+        target = try db.DB.open(alloc, target_path, target_options);
+        target_open = true;
+    } else if (pinned_logical) {
+        const request: Request = .{ .scope = scope, .action = .import_page, .source = source_request, .max_rows = 1 };
+        var bounded = env;
+        bounded.source_byte_budget = 1;
+        try std.testing.expectEqual(@as(u64, 0), (try executeResident(alloc, &target, bounded, request, .{})).rows);
+        try std.testing.expect(!try restoreFilePresent(alloc, env.io, work_root, "files/store.bin"));
+        const input_file = if (encrypted) "logical-inputs/store.bin/source.afb.enc" else "logical-inputs/store.bin/source.afb";
+        try std.testing.expect(try restoreFilePresent(alloc, env.io, work_root, input_file));
+        try std.testing.expect(!try restoreFilePresent(alloc, env.io, cache_path, "restore-source.scope"));
+        target.close();
+        target_open = false;
+        target = try db.DB.open(alloc, target_path, target_options);
+        target_open = true;
+        try std.testing.expectEqual(@as(u64, 0), (try executeResident(alloc, &target, env, request, .{})).rows);
+        if (encrypted) {
+            const path = try std.fs.path.join(alloc, &.{ work_root, input_file });
+            defer alloc.free(path);
+            const spool = try std.Io.Dir.cwd().openFile(std.testing.io, path, .{ .mode = .read_write });
+            defer spool.close(std.testing.io);
+            var first_byte: [1]u8 = undefined;
+            try std.testing.expectEqual(@as(usize, 1), try spool.readPositionalAll(std.testing.io, &first_byte, 0));
+            try spool.writePositionalAll(std.testing.io, &.{first_byte[0] ^ 1}, 0);
+            try std.testing.expectError(error.SourceSnapshotCorrupt, executeResident(alloc, &target, env, request, .{}));
+            try std.testing.expect(!try restoreFilePresent(alloc, env.io, cache_path, "restore-source.scope"));
+            try spool.writePositionalAll(std.testing.io, &first_byte, 0);
+        }
+    }
+    if (portable or !single_pass) {
+        var bounded_env = env;
+        bounded_env.source_byte_budget = 1;
+        const pending = try executeResident(alloc, &target, bounded_env, .{ .scope = scope, .action = .import_page, .source = source_request, .max_rows = 1 }, .{});
+        try std.testing.expectEqual(staging.Phase.importing, pending.phase);
+        try std.testing.expectEqual(@as(u64, 0), pending.rows);
+        // Both the source-copy SHA prefix and native owner admission survive a
+        // worker/root restart without repeating the remote prefix transfer.
+        target.close();
+        target_open = false;
+        target = try db.DB.open(alloc, target_path, target_options);
+        target_open = true;
+        if (legacy_native_vectors) {
+            const proof_path = try std.fs.path.join(alloc, &.{ work_root, "legacy-manifest", "identity.enc" });
+            defer alloc.free(proof_path);
+            const proof = try native_backup.readFileAlloc(alloc, env.io, proof_path, 128);
+            defer alloc.free(proof);
+            proof[proof.len - 1] ^= 1;
+            _ = try native_backup.writeFileDurable(env.io, proof_path, proof);
+            try std.testing.expectError(error.InvalidRestoreSourceCheckpoint, executeResident(alloc, &target, bounded_env, .{ .scope = scope, .action = .import_page, .source = source_request }, .{}));
+            proof[proof.len - 1] ^= 1;
+            _ = try native_backup.writeFileDurable(env.io, proof_path, proof);
+        }
+        const materialization = @import("../api/restore_materialization.zig");
+        const progress_name = if (legacy_native_vectors) materialization.native_vector_progress_name else if (encrypted and !portable) materialization.native_protected_progress_name else "progress";
+        const checkpoint_path = try std.fs.path.join(alloc, &.{ work_root, progress_name });
+        defer alloc.free(checkpoint_path);
+        const checkpoint = try native_backup.readFileAlloc(alloc, std.testing.io, checkpoint_path, 4096);
+        defer alloc.free(checkpoint);
+        if (encrypted) {
+            try std.testing.expect(std.mem.indexOf(u8, checkpoint, "hash_tail") == null);
+            const excluded: []const []const u8 = if (portable) &.{"source.afb"} else &.{ "progress", "progress.next" };
+            for (excluded) |name| {
+                const path = try std.fs.path.join(alloc, &.{ work_root, name });
+                defer alloc.free(path);
+                try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, path, .{}));
+            }
+        }
+        checkpoint[checkpoint.len - 1] ^= 1;
+        _ = try native_backup.writeFileDurable(std.testing.io, checkpoint_path, checkpoint);
+        try std.testing.expectError(error.InvalidRestoreSourceCheckpoint, executeResident(alloc, &target, env, .{ .scope = scope, .action = .import_page, .source = source_request }, .{}));
+        checkpoint[checkpoint.len - 1] ^= 1;
+        _ = try native_backup.writeFileDurable(std.testing.io, checkpoint_path, checkpoint);
+    }
     var canceled = std.atomic.Value(bool).init(true);
     try std.testing.expectError(error.Canceled, executeResident(alloc, &target, env, .{ .scope = scope, .action = .import_page, .source = source_request }, .{ .cancellation = .fromAtomic(&canceled) }));
     var changed_proof = source_request;
     changed_proof.artifact.artifact_sha256[0] ^= 1;
     try std.testing.expectError(error.RestoreStagingScopeChanged, executeResident(alloc, &target, env, .{ .scope = scope, .action = .import_page, .source = changed_proof }, .{}));
-    test_fail_after_source_stage_rename = true;
-    defer test_fail_after_source_stage_rename = false;
-    for (0..200) |_| {
-        const pending_source = executeResident(alloc, &target, env, .{ .scope = scope, .action = .import_page, .source = source_request, .max_rows = 1 }, .{}) catch |err| {
-            try std.testing.expectEqual(error.InjectedSourceStageRenameFailure, err);
-            break;
-        };
-        try std.testing.expectEqual(@as(u64, 0), pending_source.rows);
-    } else return error.SourceMaterializationDidNotConverge;
-    // Restart/retry after the directory move no longer needs the repository,
-    // the verified file copy loop, or a corpus-wide metadata installation pass.
     var staged_source = source_request;
-    staged_source.location = "/does-not-exist/restore-owner-test";
-    test_fail_after_source_publication = true;
-    defer test_fail_after_source_publication = false;
-    try std.testing.expectError(error.InjectedSourcePublicationFailure, executeResident(alloc, &target, env, .{ .scope = scope, .action = .import_page, .source = staged_source, .max_rows = 1 }, .{}));
+    if (single_pass and portable) {
+        const request: Request = .{ .scope = scope, .action = .import_page, .source = source_request, .max_rows = 1 };
+        try std.testing.expectEqual(@as(u64, 0), (try executeResident(alloc, &target, env, request, .{})).rows);
+        const spool_path = try std.fmt.allocPrint(alloc, "{s}.materializing/source.afb.enc", .{cache_path});
+        defer alloc.free(spool_path);
+        const spool = try std.Io.Dir.cwd().openFile(std.testing.io, spool_path, .{ .mode = .read_write });
+        defer spool.close(std.testing.io);
+        var first_byte: [1]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 1), try spool.readPositionalAll(std.testing.io, &first_byte, 0));
+        try spool.writePositionalAll(std.testing.io, &.{first_byte[0] ^ 1}, 0);
+        try std.testing.expectError(error.SourceSnapshotCorrupt, executeResident(alloc, &target, env, request, .{}));
+        const marker = try std.fmt.allocPrint(alloc, "{s}/restore-source.scope", .{cache_path});
+        defer alloc.free(marker);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, marker, .{}));
+        try spool.writePositionalAll(std.testing.io, &first_byte, 0);
+    } else if (!single_pass) {
+        test_fail_after_source_stage_rename = true;
+        defer test_fail_after_source_stage_rename = false;
+        for (0..200) |_| {
+            const pending_source = executeResident(alloc, &target, env, .{ .scope = scope, .action = .import_page, .source = source_request, .max_rows = 1 }, .{}) catch |err| {
+                try std.testing.expectEqual(error.InjectedSourceStageRenameFailure, err);
+                break;
+            };
+            try std.testing.expectEqual(@as(u64, 0), pending_source.rows);
+        } else return error.SourceMaterializationDidNotConverge;
+        // Restart/retry after the directory move no longer needs the repository,
+        // the verified file copy loop, or a corpus-wide metadata installation pass.
+        staged_source.location = "/does-not-exist/restore-owner-test";
+        test_fail_after_source_publication = true;
+        defer test_fail_after_source_publication = false;
+        try std.testing.expectError(error.InjectedSourcePublicationFailure, executeResident(alloc, &target, env, .{ .scope = scope, .action = .import_page, .source = staged_source, .max_rows = 1 }, .{}));
+    }
     const first = blk: {
         var request_arena = std.heap.ArenaAllocator.init(alloc);
         defer request_arena.deinit();
-        break :blk try executeResident(request_arena.allocator(), &target, env, .{ .scope = scope, .action = .import_page, .source = staged_source, .max_rows = 1 }, .{});
+        // A vector generation can contain many separate shard blocks. Bounded
+        // downloads may need a turn for each file before row import can start.
+        for (0..if (logical_vectors) 200 else 16) |_| {
+            const page = try executeResident(request_arena.allocator(), &target, env, .{ .scope = scope, .action = .import_page, .source = staged_source, .max_rows = 1 }, .{});
+            if (page.rows != 0) break :blk page;
+        }
+        return error.TestUnexpectedResult;
     };
     // The request arena is gone before the next cached page; only the
     // resident target allocator may own the decoder and its cache key.
     try std.testing.expectEqual(@as(u64, 1), first.rows);
     const pinned_decoder = target.restore_decoder_cache.decoder orelse return error.TestUnexpectedResult;
+    if (embedding_key) |key| {
+        const recovered = try pinned_decoder.core.store.get(alloc, key);
+        defer alloc.free(recovered);
+        const values = try local.storage_db_enrichment_artifact_codec.decodeDenseEmbeddingAlloc(alloc, recovered);
+        defer alloc.free(values);
+        try std.testing.expectEqualSlices(f32, &vector, values);
+        try std.testing.expect(!try restoreFilePresent(alloc, env.io, cache_path, "source-vectors/CURRENT"));
+        const vector_spool = @import("../api/restore_vector_spool.zig");
+        const staged_vectors = try std.fs.path.join(alloc, &.{ cache_path, vector_spool.basename });
+        defer alloc.free(staged_vectors);
+        var dir = try std.Io.Dir.cwd().openDir(env.io, staged_vectors, .{ .iterate = true });
+        defer dir.close(env.io);
+        var walker = try dir.walk(alloc);
+        defer walker.deinit();
+        while (try walker.next(env.io)) |entry| {
+            if (entry.kind != .file) continue;
+            const file = try std.fs.path.join(alloc, &.{ staged_vectors, entry.path });
+            defer alloc.free(file);
+            const bytes = try native_backup.readFileAlloc(alloc, env.io, file, 1024 * 1024);
+            defer alloc.free(bytes);
+            try std.testing.expect(std.mem.indexOf(u8, bytes, std.mem.sliceAsBytes(&vector)) == null);
+        }
+    }
     try std.testing.expect(try generation.hasPublishedGenerationReadWithIo(cache_path, std.testing.io));
     var changed_descriptor = scope;
     changed_descriptor.source_descriptor_digest[0] ^= 1;
@@ -1106,7 +2119,80 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool)
     target = try db.DB.open(alloc, target_path, target_options);
     target_open = true;
     try std.testing.expect(target.restore_decoder_cache.decoder == null);
-    for (0..5) |_| {
+    if (encrypted and (portable or single_pass)) {
+        const key = @import("antfly_local_sources").common_directory_key;
+        const envelope_path = try std.fs.path.join(alloc, &.{ cache_path, key.basename });
+        defer alloc.free(envelope_path);
+        const envelope = try native_backup.readFileAlloc(alloc, std.testing.io, envelope_path, key.max_envelope_bytes);
+        defer alloc.free(envelope);
+        var scratch_owner: [64]u8 = undefined;
+        const expected = restoreSpoolKey(&target, scope, &scratch_owner) orelse return error.TestUnexpectedResult;
+        var material = try key.open(alloc, expected, envelope);
+        defer material.deinit();
+        var other_scope = scope;
+        other_scope.plan_id[0] ^= 1;
+        var other_owner: [64]u8 = undefined;
+        try std.testing.expectError(error.CorruptInput, key.open(alloc, restoreSpoolKey(&target, other_scope, &other_owner).?, envelope));
+        var files = try std.Io.Dir.cwd().openDir(std.testing.io, cache_path, .{ .iterate = true });
+        defer files.close(std.testing.io);
+        var walker = try files.walk(alloc);
+        defer walker.deinit();
+        while (try walker.next(std.testing.io)) |entry| {
+            if (entry.kind != .file) continue;
+            const path = try std.fs.path.join(alloc, &.{ cache_path, entry.path });
+            defer alloc.free(path);
+            const contents = try native_backup.readFileAlloc(alloc, std.testing.io, path, 1024 * 1024);
+            defer alloc.free(contents);
+            if (!portable and single_pass)
+                try std.testing.expect(std.mem.indexOf(u8, contents, logical_sentinel) == null);
+            try std.testing.expect(std.mem.indexOf(u8, contents, "{\"v\":1,\"embedding\":[1,0]}") == null);
+        }
+        const resume_request: Request = .{ .scope = scope, .action = .import_page, .source = unavailable, .max_rows = 1 };
+        envelope[envelope.len - 1] ^= 1;
+        _ = try native_backup.writeFileDurable(std.testing.io, envelope_path, envelope);
+        try std.testing.expectError(error.CorruptInput, executeResident(alloc, &target, env, resume_request, .{}));
+        envelope[envelope.len - 1] ^= 1;
+        _ = try native_backup.writeFileDurable(std.testing.io, envelope_path, envelope);
+    }
+    if (external_vectors) {
+        const resume_request: Request = .{ .scope = scope, .action = .import_page, .source = unavailable, .max_rows = 1 };
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash("source-vectors/CURRENT", &digest, .{});
+        const vector_spool = @import("../api/restore_vector_spool.zig");
+        const path = if (unmanifested_vectors)
+            try std.fs.path.join(alloc, &.{ cache_path, vector_spool.basename, vector_spool.inventory_name })
+        else
+            try std.fs.path.join(alloc, &.{ cache_path, vector_spool.basename, &std.fmt.bytesToHex(digest, .lower), "body.enc" });
+        defer alloc.free(path);
+        const bytes = try native_backup.readFileAlloc(alloc, env.io, path, 1024 * 1024);
+        defer alloc.free(bytes);
+        bytes[bytes.len - 1] ^= 1;
+        _ = try native_backup.writeFileDurable(env.io, path, bytes);
+        const expected = if (unmanifested_vectors) error.InvalidRestoreSourceCheckpoint else error.SourceSnapshotCorrupt;
+        try std.testing.expectError(expected, executeResident(alloc, &target, env, resume_request, .{}));
+        bytes[bytes.len - 1] ^= 1;
+        _ = try native_backup.writeFileDurable(env.io, path, bytes);
+    }
+    if (encrypted and !portable and !single_pass) {
+        const resume_request: Request = .{ .scope = scope, .action = .import_page, .source = unavailable, .max_rows = 1 };
+        for ([_][]const u8{ "restore-source.native-manifest", @import("antfly_local_sources").common_directory_key.basename }) |name| {
+            const path = try std.fs.path.join(alloc, &.{ cache_path, name });
+            defer alloc.free(path);
+            const bytes = try native_backup.readFileAlloc(alloc, std.testing.io, path, native_backup.max_manifest_bytes);
+            defer alloc.free(bytes);
+            bytes[bytes.len - 1] ^= 1;
+            _ = try native_backup.writeFileDurable(std.testing.io, path, bytes);
+            try std.testing.expectError(error.BackupArtifactIntegrityMismatch, executeResident(alloc, &target, env, resume_request, .{}));
+            bytes[bytes.len - 1] ^= 1;
+            _ = try native_backup.writeFileDurable(std.testing.io, path, bytes);
+        }
+        _ = try native_backup.writeFileDurable(std.testing.io, keyring_path, "{\"active\":\"destination\",\"keys\":[" ++ target_entry ++ "]}");
+        try std.testing.expectError(error.NativeBackupRestoreKeyringUnavailable, executeResident(alloc, &target, env, resume_request, .{}));
+        _ = try native_backup.writeFileDurable(std.testing.io, keyring_path, keyring);
+    }
+    // Repository restores publish retained artifacts and projection records
+    // on separate pages after the last primary row.
+    for (0..if (logical_vectors) 200 else 5) |_| {
         last = try executeResident(alloc, &target, env, .{ .scope = scope, .action = .import_page, .source = unavailable, .max_rows = 1 }, .{});
         if (last.phase == .imported) break;
     }
@@ -1142,6 +2228,14 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool)
     defer nearest.deinit();
     try std.testing.expectEqual(@as(usize, 1), nearest.hits.len);
     try std.testing.expectEqualStrings("b", nearest.hits[0].id);
+    if (repository) {
+        var snapshot = try target.core.store.beginReadTxn();
+        defer snapshot.abort();
+        var txn_reader: audience.TxnReader(@TypeOf(snapshot)) = .{ .txn = &snapshot };
+        try audience.requirePublicationAudience(alloc, txn_reader.reader(), &.{"own"}, &.{"srv:12"});
+        try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(alloc, txn_reader.reader(), &.{"own"}, &.{"srv:11"}));
+        try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(alloc, txn_reader.reader(), &.{"external"}, &.{"srv:12"}));
+    }
 }
 
 test "restore owner SQL population commits bounded typed rows and completion through native replay and reopen" {

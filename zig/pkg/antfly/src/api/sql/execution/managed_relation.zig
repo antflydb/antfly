@@ -1,0 +1,761 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! SQL binding and point operations through the enrolled relational owner.
+const std = @import("std");
+const local = @import("antfly_local_sources");
+const catalog = local.sql_catalog;
+const domain = local.system_catalog_domain;
+const Adapter = @import("execution.zig").Adapter;
+const A = std.mem.Allocator;
+const PointRouteRequest = @import("../../../metadata/managed_table_birth.zig").PointRouteRequest;
+const ManagedOperation = local.storage_managed_operation;
+const protected = local.storage_lite_protected_documents;
+const row_log = @import("../../../data/managed_row_log.zig");
+
+/// Direct projections in a top-level point SELECT can request plaintext.
+/// Public scalar filters can narrow that read through the same row snapshot.
+pub fn configurePlaintextRead(root: *Adapter, statement: local.sql_ast.Statement) void {
+    const projections = plaintextProjections(statement);
+    root.managed_plaintext_projections = projections;
+    root.managed_plaintext_predicate = if (projections.len != 0) statement.select.predicate else null;
+}
+
+fn plaintextProjections(statement: local.sql_ast.Statement) []const local.sql_ast.Projection {
+    if (statement != .select) return &.{};
+    const select = statement.select;
+    if (select.table == null or select.source != null or select.ctes.len != 0 or select.distinct != null or
+        select.set_operation != null or select.values_arms.len != 0 or select.windows.len != 0 or
+        select.count_all or select.group_by.len != 0 or select.having != null or select.order_by.len != 0 or
+        select.locking != null or select.limit != null or select.offset != null) return &.{};
+    if (pointReadPredicate(select.predicate orelse return &.{}, 32) != .point) return &.{};
+    for (select.columns) |column| {
+        if (column.field.len == 0 or column.wildcard or column.expression != null) return &.{};
+    }
+    return select.columns;
+}
+
+const PointPredicate = enum { point, filter, unsupported };
+
+fn pointReadPredicate(predicate: *const local.sql_ast.Predicate, budget: usize) PointPredicate {
+    if (budget == 0) return .unsupported;
+    return switch (predicate.*) {
+        .comparison => if (exactKey(predicate)) .point else .filter,
+        .is_null => .filter,
+        .conjunction => |both| block: {
+            const left = pointReadPredicate(both.left, budget - 1);
+            const right = pointReadPredicate(both.right, budget - 1);
+            if (left == .unsupported or right == .unsupported) break :block .unsupported;
+            break :block if (left == .point or right == .point) .point else .filter;
+        },
+        else => .unsupported,
+    };
+}
+
+fn unqualified(field: []const u8) []const u8 {
+    const at = std.mem.lastIndexOfScalar(u8, field, 0) orelse return field;
+    return field[at + 1 ..];
+}
+
+fn requirePublicPointPredicate(predicate: *const local.sql_ast.Predicate, protected_names: []const []const u8) !void {
+    switch (predicate.*) {
+        inline .comparison, .is_null => |condition| {
+            if (columnOrdinal(protected_names, unqualified(condition.field)) != null) return error.Forbidden;
+        },
+        .conjunction => |both| {
+            try requirePublicPointPredicate(both.left, protected_names);
+            try requirePublicPointPredicate(both.right, protected_names);
+        },
+        else => return error.Forbidden,
+    }
+}
+
+pub const PointWrite = ManagedOperation.Ticket.Action;
+const api = @import("../../http_server.zig").ApiHttpServer;
+
+pub const TrackedExecution = struct {
+    ticket: api.ManagedOperationTicketInput,
+    row_key: []const u8,
+};
+
+pub const TrackedParameters = union(enum) {
+    json: []const std.json.Value,
+    prepared: struct {
+        values: []const std.json.Value,
+        descriptors: []const local.sql_scalar.Type,
+    },
+    typed: struct {
+        values: []const local.sql_scalar.Datum,
+        types: []const @import("../../../pgwire/backend.zig").Type,
+    },
+
+    fn len(self: TrackedParameters) usize {
+        return switch (self) {
+            .json => |values| values.len,
+            inline .prepared, .typed => |frame| frame.values.len,
+        };
+    }
+
+    fn key(self: TrackedParameters, ordinal: usize) ![]const u8 {
+        switch (self) {
+            .typed => |frame| {
+                const value = try frame.values[ordinal].demand();
+                if (frame.types[ordinal] == .string and !value.sql_null and value.value == .string)
+                    return value.value.string;
+            },
+            else => {
+                const values = if (self == .prepared) self.prepared.values else self.json;
+                const value = values[ordinal];
+                if (value == .string) return value.string;
+            },
+        }
+        return error.InvalidSqlParameters;
+    }
+};
+
+fn exactKey(predicate: ?*const local.sql_ast.Predicate) bool {
+    const comparison = switch ((predicate orelse return false).*) {
+        .comparison => |comparison| comparison,
+        else => return false,
+    };
+    return comparison.op == .eq and std.mem.eql(u8, comparison.field, "_id") and
+        (comparison.value == .string or comparison.value == .parameter);
+}
+
+fn constantAssignment(expression: *const local.sql_ast.Scalar) bool {
+    return switch (expression.*) {
+        .literal => true,
+        .cast => |cast| constantAssignment(cast.operand),
+        else => false,
+    };
+}
+
+pub fn pointWrite(statement: local.sql_ast.Statement) ?PointWrite {
+    switch (statement) {
+        .delete => |delete| return if (delete.source == null and delete.returning == null and delete.ctes.len == 0 and exactKey(delete.predicate)) .delete else null,
+        .update => |update| {
+            if (update.source != null or update.returning != null or update.ctes.len != 0 or !exactKey(update.predicate)) return null;
+            for (update.assignments) |assignment| {
+                if (assignment.use_default or assignment.capture_ordinal != null or assignment.capture_expression != null or assignment.deferred_scalar) return null;
+                if (assignment.expression) |expression| if (!constantAssignment(expression)) return null;
+            }
+            return .update;
+        },
+        .insert => {},
+        else => return null,
+    }
+    const insert = statement.insert;
+    if (insert.source != null or insert.rows.len != 1 or insert.conflict != null or insert.returning != null or
+        insert.overriding != .none or insert.implicit_columns) return null;
+    var has_key = false;
+    for (insert.columns, 0..) |column, i| {
+        if (insert.isDefault(0, i)) return null;
+        has_key = has_key or std.mem.eql(u8, column, "_id");
+    }
+    return if (has_key) .insert else null;
+}
+
+pub const TrackedWrite = struct {
+    binding: catalog.Table,
+    lookup: PointRouteRequest,
+    row_key: []const u8,
+    action: PointWrite,
+    intent_digest: [32]u8,
+
+    pub fn prepare(self: TrackedWrite, root: *Adapter, a: A) !ManagedOperation.Ticket.Encoded {
+        const identity = if (root.identity.*) |*value| value else return error.Forbidden;
+        return root.server.prepareManagedRelationalOperation(a, identity, self.lookup, self.binding.id, self.binding.physical_name, self.binding.managed_relational.?, self.action, self.intent_digest, root.context);
+    }
+
+    pub fn observe(self: TrackedWrite, root: *Adapter, a: A, token: []const u8) !ManagedOperation.QualifiedObservation {
+        const identity = if (root.identity.*) |*value| value else return error.Forbidden;
+        return root.server.readManagedRelationalOperation(a, identity, self.lookup, self.binding.id, self.binding.physical_name, self.binding.managed_relational.?, self.action, .{
+            .token = token,
+            .intent_digest = self.intent_digest,
+        }, root.context);
+    }
+
+    /// Recover an earlier result before the executor sees a changed preimage.
+    /// Only an operation still inside its retained window can enter execution.
+    pub fn admit(self: TrackedWrite, root: *Adapter, a: A, token: []const u8) !?ManagedOperation.Observation {
+        root.managed_operation = null;
+        const result = try self.observe(root, a, token);
+        switch (result.observation) {
+            .unknown => root.managed_operation = .{
+                .ticket = .{ .token = token, .intent_digest = self.intent_digest },
+                .row_key = self.row_key,
+            },
+            .expired => return error.ManagedOperationIdExpired,
+            .intent_conflict => return error.ManagedOperationIdConflict,
+            .committed => return result.observation,
+        }
+        return null;
+    }
+
+    pub fn resultCount(receipt: ManagedOperation.Observation) !u64 {
+        if (receipt != .committed) return error.InvalidManagedReadResult;
+        return switch (receipt.committed.outcome) {
+            .applied => 1,
+            .no_match => 0,
+            .duplicate_key => error.UniqueConstraintViolation,
+            .version_conflict => error.VersionConflict,
+            .value_too_large => error.SqlProgramLimitExceeded,
+            .operation_id_conflict, .operation_id_expired => error.InvalidManagedReadResult,
+        };
+    }
+};
+
+/// Preparation and receipt lookup resolve the same managed relation and
+/// key without fetching a row or evaluating its mutation expressions.
+pub fn bindTrackedWrite(root: *Adapter, a: A, compiled: *const local.sql_compiler.Compiled, text: []const u8, parameters: TrackedParameters) !TrackedWrite {
+    if (root.session_id != null or root.active_transaction != null or root.staged != null or
+        (parameters == .prepared and root.connection_id != null) or
+        (parameters == .json and (root.connection_id != null or root.ddl_search_path != null)))
+        return error.UnsupportedSqlExecution;
+    if (parameters.len() != compiled.parameter_count) return error.InvalidSqlParameters;
+    if (parameters == .typed and parameters.typed.types.len != parameters.typed.values.len) return error.InvalidSqlParameters;
+    if (parameters == .prepared and parameters.prepared.descriptors.len != parameters.prepared.values.len)
+        return error.InvalidSqlParameters;
+    const action = pointWrite(compiled.statement) orelse return error.UnsupportedSqlExecution;
+    const name, const value = switch (compiled.statement) {
+        .insert => |insert| blk: {
+            if (insert.expressions.len != 0) for (insert.expressions[0]) |cell| {
+                if (cell) |expression| if (!constantAssignment(expression)) return error.UnsupportedSqlExecution;
+            };
+            for (insert.columns, insert.rows[0], 0..) |column, cell, i| {
+                if (!std.mem.eql(u8, column, "_id")) continue;
+                if (insert.expressions.len != 0 and insert.expressions[0][i] != null) return error.UnsupportedSqlExecution;
+                break :blk .{ insert.table, cell };
+            }
+            return error.UnsupportedSqlExecution;
+        },
+        .update => |update| .{ update.table, update.predicate.?.comparison.value },
+        .delete => |delete| .{ delete.table, delete.predicate.?.comparison.value },
+        else => unreachable,
+    };
+    const key = switch (value) {
+        .string => |key| key,
+        .parameter => |position| if (position != 0 and position <= parameters.len())
+            try parameters.key(position - 1)
+        else
+            return error.InvalidSqlParameters,
+        else => return error.UnsupportedSqlExecution,
+    };
+    const intent_digest = switch (parameters) {
+        .json => |values| try trackedJsonIntent(text, values, null),
+        .prepared => |frame| try trackedJsonIntent(text, frame.values, frame.descriptors),
+        .typed => |frame| try trackedTypedIntent(text, frame),
+    };
+    const key_hex = try PointRouteRequest.keyHexAlloc(a, key);
+    const previous = root.managed_point_write;
+    root.managed_point_write = action;
+    errdefer root.managed_point_write = previous;
+    const backend = root.backend();
+    const binding = try backend.vtable.resolve(backend.ptr, a, name, if (action == .insert) .write else .read_write);
+    if (binding.managed_relational == null) return error.UnsupportedSqlExecution;
+    const scope = binding.scope orelse return error.InvalidSqlBackendResponse;
+    return .{
+        .binding = binding,
+        .lookup = .{
+            .target = .{ .database = scope.database, .namespace = scope.namespace, .table = scope.name },
+            .key_hex = key_hex,
+        },
+        .row_key = key,
+        .action = action,
+        .intent_digest = intent_digest,
+    };
+}
+
+fn trackedJsonIntent(text: []const u8, parameters: []const std.json.Value, descriptors: ?[]const local.sql_scalar.Type) ![32]u8 {
+    var writer = std.Io.Writer.Hashing(std.crypto.hash.Blake3).initHasher(std.crypto.hash.Blake3.init(.{}), &.{});
+    var size: [8]u8 = undefined;
+    std.mem.writeInt(u64, &size, text.len, .big);
+    try writer.writer.writeAll(if (descriptors != null)
+        "antfly/managed-sql-intent/prepared-json/v1\x00"
+    else
+        "antfly/managed-sql-intent/json/v1\x00");
+    try writer.writer.writeAll(&size);
+    try writer.writer.writeAll(text);
+    var json: std.json.Stringify = .{ .writer = &writer.writer };
+    try json.beginArray();
+    if (descriptors) |types| try json.write(types);
+    for (parameters) |value| {
+        switch (value) {
+            .array, .object => return error.InvalidSqlParameters,
+            else => {},
+        }
+        try json.beginArray();
+        try json.write(@tagName(value));
+        try json.write(value);
+        try json.endArray();
+    }
+    try json.endArray();
+    var digest: [32]u8 = undefined;
+    writer.hasher.final(&digest);
+    return digest;
+}
+
+/// Use decoded pgwire types and values so text and binary representations of
+/// the same parameter have identical identity. BYTEA enters the hash as raw
+/// bytes, including empty values and embedded zeros.
+fn trackedTypedIntent(text: []const u8, frame: @FieldType(TrackedParameters, "typed")) ![32]u8 {
+    if (frame.values.len != frame.types.len) return error.InvalidSqlParameters;
+    var writer = std.Io.Writer.Hashing(std.crypto.hash.Blake3).initHasher(std.crypto.hash.Blake3.init(.{}), &.{});
+    try writer.writer.writeAll("antfly/managed-sql-intent/pgwire/v1\x00");
+    try writer.writer.writeInt(u64, text.len, .big);
+    try writer.writer.writeAll(text);
+    try writer.writer.writeInt(u64, frame.values.len, .big);
+    for (frame.values, frame.types) |param, kind| {
+        const value = try param.demand();
+        try value.validateCarrier();
+        if (value.missing) return error.InvalidSqlParameters;
+        try writer.writer.writeAll(@tagName(kind));
+        try writer.writer.writeByte(0);
+        try writer.writer.writeByte(@intFromBool(value.sql_null));
+        if (value.sql_null) continue;
+        if (kind != .bytea and (value.extension_kind != .none or value.numeric != null or value.array != null))
+            return error.InvalidSqlParameters;
+        switch (kind) {
+            .bytea, .string, .uuid => {
+                const bytes = if (kind == .bytea)
+                    value.bytes() orelse return error.InvalidSqlParameters
+                else if (value.value == .string)
+                    value.value.string
+                else
+                    return error.InvalidSqlParameters;
+                try writer.writer.writeInt(u64, bytes.len, .big);
+                try writer.writer.writeAll(bytes);
+            },
+            .integer => if (value.value == .integer)
+                try writer.writer.writeInt(i64, value.value.integer, .big)
+            else
+                return error.InvalidSqlParameters,
+            .boolean => if (value.value == .bool)
+                try writer.writer.writeByte(@intFromBool(value.value.bool))
+            else
+                return error.InvalidSqlParameters,
+            else => return error.InvalidSqlParameters,
+        }
+    }
+    var digest: [32]u8 = undefined;
+    writer.hasher.final(&digest);
+    return digest;
+}
+
+pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedTable, revision: u64, action: catalog.Action) !catalog.Table {
+    const definition = table.managed_relational orelse return error.InvalidSqlBackendResponse;
+    const authority = root.sql_authority orelse return error.Forbidden;
+    const operation = if (action == .read) null else root.managed_point_write orelse return error.UnsupportedSqlExecution;
+    const reading = operation != .insert;
+    if (reading) {
+        for (authority.roles) |role| {
+            if (std.mem.eql(u8, &role.instance, &definition.reader)) break;
+        } else return error.Forbidden;
+    }
+
+    const identity = root.identity.* orelse return error.Forbidden;
+    const manager = identity.live_user_manager orelse return error.Forbidden;
+    const user = identity.user_instance_id orelse return error.Forbidden;
+    if (identity.is_internal_service or identity.row_filter.len != 0 or manager != root.server.cfg.user_manager or
+        !authority.principal.eql(.{ .kind = .user, .instance = user })) return error.Forbidden;
+    const logical = try target.resourceNameAlloc(a);
+    defer a.free(logical);
+    const access = local.system_catalog_privileges.Access;
+    const required = if (operation) |write| switch (write) {
+        .insert => access.bit(.insert),
+        .update => access.bit(.update) | access.bit(.select),
+        .delete => access.bit(.delete) | access.bit(.select),
+    } else access.bit(.select);
+    if (!try manager.sqlCredentialPermits(identity.username, user, identity.credential_principal, logical, required))
+        return error.Forbidden;
+
+    const legacy_column = [1][]const u8{definition.protected_column};
+    const protected_names = definition.protected_columns orelse &legacy_column;
+    if (protected_names.len == 0 or protected_names.len > protected.definition.max_protected_fields)
+        return error.InvalidSqlBackendResponse;
+    // Residual SQL filters can also see projected values. Check the bound
+    // table's policy before making any private projection available to SQL.
+    if (action == .read) if (root.managed_plaintext_predicate) |predicate|
+        try requirePublicPointPredicate(predicate, protected_names);
+    const separate_roles = definition.column_decryptors;
+    if (separate_roles) |roles| {
+        if (definition.protected_columns == null or definition.decryptor != null or roles.len != protected_names.len)
+            return error.InvalidSqlBackendResponse;
+    }
+    var selected: std.StaticBitSet(protected.definition.max_protected_fields) = .empty;
+    if (action == .read) for (root.managed_plaintext_projections) |projection| {
+        const ordinal = columnOrdinal(protected_names, unqualified(projection.field)) orelse continue;
+        if (selected.isSet(ordinal)) continue;
+        const decryptor = if (separate_roles) |roles| roles[ordinal] else definition.decryptor orelse return error.Forbidden;
+        for (authority.roles) |role| {
+            if (std.mem.eql(u8, &role.instance, &decryptor)) break;
+        } else return error.Forbidden;
+        selected.set(ordinal);
+    };
+
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const schema = try protected.column_schema.parseColumns(scratch.allocator(), definition.schema_json, protected_names);
+    const writing = operation == .insert or operation == .update;
+    const visible_private = if (writing) schema.private_count else selected.count();
+    const columns = try a.alloc(catalog.Column, schema.columns.count() - schema.private_count + visible_private);
+    var i: usize = 0;
+    for (schema.columns.keys(), schema.columns.values()) |name, kind| {
+        const column_type: local.sql_ast.ColumnType = switch (kind) {
+            .keyword => .string,
+            .integer => .integer,
+            .boolean => .boolean,
+            .blob => kind: {
+                const ordinal = columnOrdinal(protected_names, name) orelse return error.InvalidSqlBackendResponse;
+                if (!writing and !selected.isSet(ordinal)) continue;
+                break :kind .bytea;
+            },
+        };
+        const field = try a.dupe(u8, name);
+        columns[i] = .{ .name = field, .path = field, .type = column_type, .nullable = false };
+        i += 1;
+    }
+    const named_columns: [][]const u8 = if (definition.protected_columns != null) try a.alloc([]const u8, protected_names.len) else &.{};
+    for (named_columns, protected_names[0..named_columns.len]) |*slot, name| slot.* = try a.dupe(u8, name);
+    const projections = try a.alloc([]const u8, selected.count());
+    var selected_iter = selected.iterator(.{});
+    var projection_index: usize = 0;
+    while (selected_iter.next()) |ordinal| : (projection_index += 1) {
+        projections[projection_index] = try a.dupe(u8, protected_names[ordinal]);
+    }
+    const binding: catalog.Table = .{
+        .managed_relational = definition.version,
+        .managed_private_projections = projections,
+        .managed_private_columns = named_columns,
+        .id = table.table_id,
+        .physical_name = table.name,
+        .schema_version = 1,
+        .schema_json = definition.schema_json,
+        .storage_mode = if (operation != null) .relational else .document,
+        .columns = columns,
+        .scope = .{ .database = target.database, .namespace = target.namespace, .name = target.table, .revision = revision },
+    };
+    try root.recordPreparedBinding(a, binding);
+    return binding;
+}
+
+fn columnOrdinal(names: []const []const u8, name: []const u8) ?usize {
+    for (names, 0..) |candidate, ordinal| {
+        if (std.mem.eql(u8, name, candidate)) return ordinal;
+    }
+    return null;
+}
+
+pub fn mutatePoint(root: *Adapter, a: A, table: catalog.Table, input: []const catalog.Mutation) !catalog.MutationOutcome {
+    const operation = root.managed_point_write orelse return error.UnsupportedSqlExecution;
+    if (root.session_id != null or root.active_transaction != null or root.staged != null or input.len > 1)
+        return error.UnsupportedSqlExecution;
+    if (input.len == 0) {
+        const tracked = root.managed_operation orelse return .committed;
+        return commitPoint(root, a, table, tracked.row_key, null, switch (operation) {
+            .insert => return error.InvalidSqlBackendResponse,
+            .update => .no_match_update,
+            .delete => .no_match_delete,
+        });
+    }
+    const mutation = input[0];
+    if ((mutation.expected_version == 0) != (operation == .insert) or mutation.unique_absence != (operation == .insert) or
+        (mutation.row == null) != (operation == .delete) or mutation.predicate_only or mutation.expected_content_digest != null or
+        mutation.expected_mutation_revision != null or mutation.conflict_guard != null or mutation.previous != null)
+        return error.UnsupportedSqlExecution;
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const temp = scratch.allocator();
+    var public: std.json.ObjectMap = .empty;
+    var legacy_base64: ?[]const u8 = null;
+    const private_names = table.managed_private_columns;
+    var private_values: [protected.definition.max_protected_fields]?[]const u8 = @splat(null);
+    var private_count: usize = 0;
+    if (mutation.row) |body| {
+        if (body != .object) return error.InvalidManagedRowCommand;
+        for (table.columns) |column| {
+            if (column.type == .bytea) {
+                const value = body.object.get(column.path) orelse continue;
+                if (value != .string) return error.InvalidManagedRowCommand;
+                if (private_names.len != 0) {
+                    const ordinal = columnOrdinal(private_names, column.path) orelse return error.InvalidManagedRowCommand;
+                    private_values[ordinal] = value.string;
+                } else legacy_base64 = value.string;
+                private_count += 1;
+            } else try public.put(temp, column.path, body.object.get(column.path) orelse return error.InvalidManagedRowCommand);
+        }
+        if (body.object.count() != public.count() + private_count) return error.InvalidManagedRowCommand;
+    }
+    if (operation == .insert and private_count != @max(@as(usize, 1), private_names.len)) return error.InvalidManagedRowCommand;
+    const framed_base64 = if (private_names.len != 0 and private_count != 0)
+        try encodePrivateColumns(temp, private_names, private_values[0..private_names.len])
+    else
+        null;
+    defer if (framed_base64) |bytes| std.crypto.secureZero(u8, bytes);
+    const private = if (framed_base64) |bytes| bytes else legacy_base64 orelse "";
+    const private_size = std.base64.standard.Decoder.calcSizeForSlice(private) catch return error.InvalidManagedRowCommand;
+    if (private_size > row_log.max_private_value) return error.SqlProgramLimitExceeded;
+    const condition: row_log.Condition = switch (operation) {
+        .insert => .absent,
+        .delete => .{ .version = mutation.expected_version },
+        .update => if (private_count == 0)
+            .{ .preserve_private = mutation.expected_version }
+        else if (private_names.len != 0)
+            .{ .replace_private_columns = mutation.expected_version }
+        else
+            .{ .version = mutation.expected_version },
+    };
+    return commitPoint(root, temp, table, mutation.key, if (mutation.row != null) .{
+        .json = try std.json.Stringify.valueAlloc(temp, std.json.Value{ .object = public }, .{}),
+        .private_base64 = @constCast(private),
+    } else null, condition);
+}
+
+fn encodePrivateColumns(a: A, names: []const []const u8, values: []const ?[]const u8) ![]u8 {
+    var selected: [protected.definition.max_protected_fields][]const u8 = undefined;
+    var decoded: [protected.definition.max_protected_fields][]const u8 = undefined;
+    var count: usize = 0;
+    var bytes_left: usize = row_log.max_private_value;
+    defer for (decoded[0..count]) |value| {
+        std.crypto.secureZero(u8, @constCast(value));
+        a.free(value);
+    };
+    const decoder = std.base64.standard.Decoder;
+    for (names, values) |name, maybe_value| {
+        const value = maybe_value orelse continue;
+        const size = decoder.calcSizeForSlice(value) catch return error.InvalidManagedRowCommand;
+        if (size > bytes_left) return error.SqlProgramLimitExceeded;
+        bytes_left -= size;
+        const buffer = try a.alloc(u8, size);
+        selected[count] = name;
+        decoded[count] = buffer;
+        count += 1;
+        decoder.decode(buffer, value) catch return error.InvalidManagedRowCommand;
+    }
+    const frame = protected.column_values.encode(a, selected[0..count], decoded[0..count]) catch |err|
+        return if (err == error.ProtectedFieldTooLarge) error.SqlProgramLimitExceeded else err;
+    defer {
+        std.crypto.secureZero(u8, frame);
+        a.free(frame);
+    }
+    const encoder = std.base64.standard.Encoder;
+    const encoded = try a.alloc(u8, encoder.calcSize(frame.len));
+    _ = encoder.encode(encoded, frame);
+    return encoded;
+}
+
+fn commitPoint(root: *Adapter, a: A, table: catalog.Table, key: []const u8, row: @FieldType(@import("../../managed_point_operations.zig").WriteRequest, "row"), condition: row_log.Condition) !catalog.MutationOutcome {
+    const identity = if (root.identity.*) |*value| value else return error.Forbidden;
+    const scope = table.scope orelse return error.InvalidSqlBackendResponse;
+    const version = table.managed_relational orelse return error.InvalidSqlBackendResponse;
+    const key_hex = try PointRouteRequest.keyHexAlloc(a, key);
+    defer a.free(key_hex);
+    const receipt = root.server.writeManagedRelationalPointWithOperation(a, identity, .{
+        .target = .{ .database = scope.database, .namespace = scope.namespace, .table = scope.name },
+        .key_hex = key_hex,
+    }, table.id, table.physical_name, version, row, condition, if (root.managed_operation) |tracked| tracked.ticket else null, root.context) catch |err| switch (err) {
+        error.ManagedWriteOutcomeUnknown => return error.SqlMutationOutcomeUnknown,
+        error.ManagedWriteTooLarge, error.ManagedPrivateValueTooLarge => return error.SqlProgramLimitExceeded,
+        else => return err,
+    };
+    root.managed_operation_affected = receipt.rows_affected;
+    return .committed;
+}
+
+const Point = struct {
+    alloc: A,
+    result: ?@import("../../managed_point_client.zig").OwnedRow,
+    key: []const u8,
+    columns: []const catalog.Column,
+    private_names: []const []const u8,
+    public_preimage: bool,
+    condition_arena: std.heap.ArenaAllocator,
+    conditions: []const PublicCondition,
+    cursor: catalog.Cursor,
+
+    const PublicCondition = struct {
+        column: []const u8,
+        op: catalog.Condition.Op,
+        operand: local.sql_scalar.Datum,
+
+        fn matches(self: PublicCondition, row: std.json.ObjectMap) !bool {
+            const cell = local.sql_scalar.Datum.fromJson(row.get(self.column) orelse return error.InvalidManagedReadResult);
+            switch (self.op) {
+                .is_null => return cell.sql_null,
+                .is_not_null => return !cell.sql_null,
+                else => {},
+            }
+            if (cell.sql_null or self.operand.sql_null) return false;
+            const order = try local.sql_scalar.compareDatums(cell, self.operand);
+            return switch (self.op) {
+                .eq => order == .eq,
+                .neq => order != .eq,
+                .lt => order == .lt,
+                .lte => order != .gt,
+                .gt => order == .gt,
+                .gte => order != .lt,
+                .is_null, .is_not_null => unreachable,
+            };
+        }
+    };
+
+    fn close(raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.result) |*result| result.deinit();
+        self.condition_arena.deinit();
+        self.alloc.free(self.key);
+        self.alloc.destroy(self);
+    }
+
+    fn closeCursor(_: *anyopaque) void {}
+
+    fn next(raw: *anyopaque, alloc: A, limit: u32) !catalog.Page {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (limit == 0 or self.result == null) return .{ .rows = &.{} };
+        const row = self.result.?.row;
+        var owned = std.heap.ArenaAllocator.init(alloc);
+        errdefer owned.deinit();
+        const a = owned.allocator();
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, a, row.json, .{ .allocate = .alloc_always });
+        const private = row.private_value;
+        var public_count: usize = 0;
+        for (self.columns) |column| {
+            if (column.type != .bytea) public_count += 1;
+        }
+        if (value != .object or value.object.count() != public_count) return error.InvalidManagedReadResult;
+        for (self.columns) |column| {
+            if (column.type == .bytea) {
+                if ((private == null and !self.public_preimage) or value.object.contains(column.path)) return error.InvalidManagedReadResult;
+                continue;
+            }
+            const stored = value.object.get(column.path) orelse return error.InvalidManagedReadResult;
+            const valid = switch (column.type) {
+                .string => stored == .string,
+                .integer => stored == .integer,
+                .boolean => stored == .bool,
+                else => unreachable,
+            };
+            if (!valid) return error.InvalidManagedReadResult;
+        }
+        for (self.conditions) |condition| {
+            if (!try condition.matches(value.object)) {
+                self.result.?.deinit();
+                self.result = null;
+                owned.deinit();
+                return .{ .rows = &.{} };
+            }
+        }
+        const rows = try a.alloc(catalog.Row, 1);
+        rows[0] = .{ .id = try a.dupe(u8, self.key), .version = row.version orelse return error.InvalidManagedReadResult, .value = value };
+        if (private) |bytes| {
+            var private_cells: [protected.definition.max_protected_fields]?[]const u8 = undefined;
+            if (self.private_names.len != 0)
+                protected.column_values.decodeSubset(bytes, self.private_names, private_cells[0..self.private_names.len]) catch return error.InvalidManagedReadResult;
+            const scalar = local.sql_scalar;
+            const values = try a.alloc(catalog.Row.Cell, self.columns.len);
+            const names = try a.alloc([]const u8, self.columns.len);
+            for (self.columns, values, names) |column, *cell, *name| {
+                name.* = try a.dupe(u8, column.path);
+                if (column.type == .bytea) {
+                    const binary = try a.create(scalar.ByteaValue);
+                    const cell_bytes = if (self.private_names.len != 0)
+                        private_cells[columnOrdinal(self.private_names, column.path) orelse return error.InvalidManagedReadResult] orelse return error.Forbidden
+                    else
+                        bytes;
+                    binary.* = .{ .bytes = try a.dupe(u8, cell_bytes) };
+                    cell.* = scalar.Datum.typedBytes(binary);
+                } else cell.* = scalar.Datum.fromJson(value.object.get(column.path).?);
+            }
+            rows[0].typed_cells = .{ .values = values, .layout = try catalog.Row.TypedLayout.init(a, names) };
+            rows[0].value = .null;
+        }
+        self.result.?.deinit();
+        self.result = null;
+        return .{ .rows = rows, .owned_arena = owned };
+    }
+};
+
+pub fn open(root: *Adapter, a: A, entry: catalog.StatementScan) !catalog.StatementRead {
+    if (root.active_transaction != null or root.staged != null or root.read_requirements.after_write != null or entry.table.read_authority != null)
+        return error.SqlStatementSnapshotRequired;
+    const request = entry.request;
+    const key = request.primary_key orelse return error.SqlStatementSnapshotRequired;
+    const mutation_preimage = request.include_primary_digest and entry.table.storage_mode == .relational and
+        (root.managed_point_write == .update or root.managed_point_write == .delete);
+    if ((request.conditions.len != 0 and root.managed_point_write != null) or request.index_equality != null or request.index_range != null or
+        request.search != null or request.graph != null or request.text_predicate != null or
+        (request.include_primary_digest and !mutation_preimage) or request.include_document or request.row_refs != null or
+        request.physical_selection != null or request.after != null or request.before != null)
+        return error.UnsupportedSqlExecution;
+    const identity = if (root.identity.*) |*value| value else return error.Forbidden;
+    const scope = entry.table.scope orelse return error.InvalidSqlBackendResponse;
+    const expected = entry.table.managed_relational orelse return error.InvalidSqlBackendResponse;
+    var condition_arena = std.heap.ArenaAllocator.init(a);
+    errdefer condition_arena.deinit();
+    const condition_alloc = condition_arena.allocator();
+    const conditions = try condition_alloc.alloc(Point.PublicCondition, request.conditions.len);
+    for (request.conditions, conditions) |condition, *bound| {
+        const column = for (entry.table.columns) |column| {
+            if (std.mem.eql(u8, column.path, condition.column)) break column;
+        } else return error.UnsupportedSqlExecution;
+        if (column.type == .bytea) return error.Forbidden;
+        bound.* = .{
+            .column = try condition_alloc.dupe(u8, column.path),
+            .op = condition.op,
+            .operand = try local.sql_operators.cloneDatum(condition_alloc, condition.datum()),
+        };
+    }
+    const wire = @import("../../../metadata/managed_table_birth.zig").PointRouteRequest;
+    const key_hex = try wire.keyHexAlloc(a, key);
+    defer a.free(key_hex);
+    const owned_key = try a.dupe(u8, key);
+    errdefer a.free(owned_key);
+    const point = try a.create(Point);
+    errdefer a.destroy(point);
+    const lookup: wire = .{
+        .target = .{ .database = scope.database, .namespace = scope.namespace, .table = scope.name },
+        .key_hex = key_hex,
+    };
+    var projected: api.ManagedSqlDecryption.Fields = .empty;
+    for (entry.table.managed_private_projections) |name| {
+        // Legacy policies have one protected column and one shared role.
+        const ordinal = if (entry.table.managed_private_columns.len == 0) 0 else columnOrdinal(entry.table.managed_private_columns, name) orelse return error.InvalidSqlBackendResponse;
+        if (ordinal >= projected.capacity()) return error.InvalidSqlBackendResponse;
+        projected.set(ordinal);
+    }
+    const row = if (mutation_preimage) try root.server.readManagedRelationalPreimage(a, identity, lookup, entry.table.id, entry.table.physical_name, expected, if (root.managed_point_write == .update) .update else .delete, root.context) else try root.server.readManagedRelationalPoint(
+        a,
+        identity,
+        lookup,
+        entry.table.id,
+        entry.table.physical_name,
+        expected,
+        0,
+        if (projected.count() == 0) .none else .{ .selected = projected },
+        root.context,
+    );
+    point.* = .{
+        .alloc = a,
+        .result = row,
+        .key = owned_key,
+        .columns = entry.table.columns,
+        .private_names = entry.table.managed_private_columns,
+        .public_preimage = mutation_preimage and root.managed_point_write == .update,
+        .condition_arena = condition_arena,
+        .conditions = conditions,
+        .cursor = .{ .ptr = point, .next = Point.next, .close = Point.closeCursor, .order_satisfied = true },
+    };
+    return .{ .ptr = point, .cursors = @as(*const [1]catalog.Cursor, &point.cursor), .close = Point.close };
+}

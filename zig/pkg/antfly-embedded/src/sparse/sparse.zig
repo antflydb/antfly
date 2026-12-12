@@ -2441,6 +2441,7 @@ fn parseInvMetaKey(key: []const u8) ?u32 {
 // ============================================================================
 
 pub const SparseIndexOptions = struct {
+    directory_index: ?struct { parent: *const lsm_backend.WalProtection, index_name: []const u8 } = null,
     map_size: usize = 256 * 1024 * 1024,
     chunk_size: u32 = 1024,
     no_sync: bool = false,
@@ -2472,6 +2473,7 @@ pub const SparseBackend = enum {
 };
 
 pub const SparseIndex = struct {
+    directory_scope: ?*lsm_backend.WalProtection = null,
     construction_cancellation: ?CancellationToken = null,
 
     alloc: Allocator,
@@ -2676,7 +2678,16 @@ pub const SparseIndex = struct {
         self.store.abortBulkIngestSession();
     }
 
-    pub fn open(alloc: Allocator, path: [*:0]const u8, opts: SparseIndexOptions) !SparseIndex {
+    pub fn open(alloc: Allocator, path: [*:0]const u8, options: SparseIndexOptions) !SparseIndex {
+        var opts = options;
+        const scope: ?*lsm_backend.WalProtection = if (opts.directory_index) |owner| blk: {
+            if (opts.backend != .lsm or opts.lsm_options.wal_protection != null or opts.lsm_options.directory_key != null) return error.InvalidArgument;
+            const child = try alloc.create(lsm_backend.WalProtection);
+            child.* = lsm_backend.IndexLsmScope.sparse.derive(owner.parent, owner.index_name);
+            opts.lsm_options.wal_protection = child;
+            break :blk child;
+        } else null;
+        errdefer releaseDirectoryScope(alloc, scope);
         var opened = try openStore(alloc, path, opts);
         errdefer {
             opened.store.deinit();
@@ -2750,6 +2761,7 @@ pub const SparseIndex = struct {
 
         var result: SparseIndex = .{
             .alloc = alloc,
+            .directory_scope = scope,
             .store = opened.store,
             .owner = opened.owner,
             .chunk_size = opts.chunk_size,
@@ -2805,15 +2817,24 @@ pub const SparseIndex = struct {
         self.term_count = try Counter.read(&txn, meta_term_count, 0);
     }
 
+    fn releaseDirectoryScope(alloc: Allocator, owned: ?*lsm_backend.WalProtection) void {
+        if (owned) |scope| {
+            scope.deinit();
+            alloc.destroy(scope);
+        }
+    }
+
     pub fn close(self: *SparseIndex) void {
         self.store.deinit();
         self.owner.close(self.alloc);
+        releaseDirectoryScope(self.alloc, self.directory_scope);
         self.* = undefined;
     }
 
     pub fn abandonAfterCrash(self: *SparseIndex) void {
         self.store.deinit();
         self.owner.abandonAfterCrash(self.alloc);
+        releaseDirectoryScope(self.alloc, self.directory_scope);
         self.* = undefined;
     }
 
@@ -10650,4 +10671,67 @@ test "sparse index refreshes another writer's commits from the tip" {
     defer SparseIndex.freeResults(alloc, hits);
     try std.testing.expectEqual(@as(usize, 0), hits.len);
     try std.testing.expectEqual(@as(u64, 0), reader.doc_count);
+}
+
+test "encrypted sparse scratch scores spill to authenticated file blocks" {
+    if (comptime @import("builtin").os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(directory);
+    var scores = ScoreAccumulator{ .alloc = a, .options = .{ .io = io, .directory = directory, .encrypted_runs = true, .chunk_records = 512 }, .limit = 1 };
+    defer scores.deinit();
+    for (0..10000) |i| {
+        try scores.add(@intCast(i), 0.125);
+        try scores.add(@intCast(i), 0.25);
+    }
+    try scores.finish();
+    const run = scores.sort.?.run;
+    try std.testing.expect(run.cipher != null);
+    const wire_bytes = (try run.file.stat(io)).size;
+    const spool = @import("../storage/lite/artifact_spool.zig");
+    try std.testing.expect(wire_bytes >= spool.wireLength(spool.block_size));
+    try std.testing.expectEqual(spool.wireLength(run.persisted - run.persisted % spool.block_size), wire_bytes);
+    for (0..10000) |i| {
+        const scored = (try scores.next(null)).?;
+        try std.testing.expectEqual(@as(u32, @intCast(i)), scored.doc_num);
+        try std.testing.expectEqual(@as(f32, 0.375), scored.score);
+    }
+    try std.testing.expect((try scores.next(null)) == null);
+}
+
+test "enrolled sparse directory index binds its WAL runs and checkpoint to its name" {
+    if (comptime @import("builtin").os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var dir = try @import("../common/test_directory.zig").TestDirectory.init("enrolled-sparse-physical");
+    defer dir.cleanup();
+    var restored_dir = try @import("../common/test_directory.zig").TestDirectory.init("restored-sparse-physical");
+    defer restored_dir.cleanup();
+    const io = std.testing.io;
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(45), @splat(67));
+    defer parent.deinit();
+    const opts = SparseIndexOptions{ .backend = .lsm, .directory_index = .{ .parent = &parent, .index_name = "accessions" } };
+    {
+        var index = try SparseIndex.open(a, dir.path(), opts);
+        defer index.close();
+        try index.batchWithOptions(&.{.{ .doc_id = "enrolled-sparse-physical-patient", .vec = .{ .indices = &.{24}, .values = &.{3} } }}, &.{}, .{ .prefer_bulk_build = true, .assume_new_doc_ids = true });
+        try index.sync(true);
+        var checkpoint = try index.pinNativeCheckpoint();
+        defer checkpoint.deinit();
+        try std.testing.expect(try checkpoint.seal(io, restored_dir.path(), .none) > 0);
+    }
+    var wrong = opts;
+    wrong.directory_index.?.index_name = "other-index";
+    try std.testing.expectError(error.AuthenticationFailed, SparseIndex.open(a, dir.path(), wrong));
+    try std.testing.expectError(error.LsmWalKeyRequired, SparseIndex.open(a, dir.path(), .{ .backend = .lsm }));
+    for ([_][*:0]const u8{ dir.path(), restored_dir.path() }) |path| {
+        var reopened = try SparseIndex.open(a, path, opts);
+        defer reopened.close();
+        const hits = try reopened.search(a, &.{ .indices = &.{24}, .values = &.{1} }, 1);
+        defer SparseIndex.freeResults(a, hits);
+        try std.testing.expectEqual(@as(usize, 1), hits.len);
+        try std.testing.expectEqualStrings("enrolled-sparse-physical-patient", hits[0].doc_id);
+    }
 }

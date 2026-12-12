@@ -21,11 +21,12 @@ const segment = @import("../segment.zig");
 const Run = @import("../postings_run.zig").Run;
 const View = @import("../segment_source.zig").View;
 const A = std.mem.Allocator;
+const RunLocation = @import("../postings_run.zig").Location;
 pub const Spool = struct {
     const Term = struct { text: []const u8, count: u32 = 0 };
     a: A,
     io: ?std.Io,
-    directory: []const u8,
+    location: RunLocation,
     resources: ?*@import("../storage/resource_manager.zig").ResourceManager,
     max_memory_bytes: usize = 256 * 1024,
     run: ?*Run = null,
@@ -40,10 +41,10 @@ pub const Spool = struct {
     group_buffer_allocations: usize = 0,
     count: usize = 0,
     view: ?View = null,
-    pub fn init(a: A, io: ?std.Io, directory: []const u8, resources: ?*@import("../storage/resource_manager.zig").ResourceManager) Spool {
+    pub fn init(a: A, io: ?std.Io, location: RunLocation, resources: ?*@import("../storage/resource_manager.zig").ResourceManager) Spool {
         const work = @import("../sql/memory_budget.zig").reclaimingAllocator(a);
         const allowance = if (@import("../sql/memory_budget.zig").headroom(work)) |bytes| @min(4 * 1024 * 1024, bytes / 8) else 256 * 1024;
-        return .{ .a = work, .io = io, .directory = directory, .resources = resources, .max_memory_bytes = allowance, .memory = .init(work) };
+        return .{ .a = work, .io = io, .location = location, .resources = resources, .max_memory_bytes = allowance, .memory = .init(work) };
     }
     pub fn deinit(self: *Spool) void {
         self.ids.deinit(self.a);
@@ -66,7 +67,7 @@ pub const Spool = struct {
         // Keep a bounded compact prefix in memory, then move it once into the
         // admitted run. Small fields avoid file creation and page-cache reads.
         if (self.run == null and self.memory.out.items.len >= self.max_memory_bytes) if (self.io) |io| {
-            const run = try Run.createWithResources(self.a, io, self.directory, self.resources);
+            const run = try self.location.open(self.a, io, self.resources);
             errdefer run.deinit();
             var sink = run.sink();
             try sink.appendSlice(self.memory.out.items);
@@ -274,7 +275,7 @@ pub const Spool = struct {
                     group.last = at;
                 }
             } else {
-                const run = try Run.createWithResources(a, spool.io.?, spool.directory, spool.resources);
+                const run = try spool.location.open(a, spool.io.?, spool.resources);
                 self.grouped = run;
                 run.preferSequentialReads();
                 const bits: u6 = if (groups.len < 2) 0 else @intCast(@bitSizeOf(u32) - @clz(@as(u32, @intCast(groups.len - 1))));
@@ -417,7 +418,7 @@ pub const Spool = struct {
                 try output.appendSlice(records);
                 return;
             }
-            const temporary = try Run.createWithResources(self.a, self.spool.io.?, self.spool.directory, self.spool.resources);
+            const temporary = try self.spool.location.open(self.a, self.spool.io.?, self.spool.resources);
             defer {
                 self.spool.grouping_read_calls += readCalls(temporary);
                 temporary.deinit();
@@ -468,7 +469,7 @@ pub const Spool = struct {
 test "highlight source token spool crosses its memory bound and refunds failures" {
     const Check = struct {
         fn run(a: A, disk: bool) !void {
-            var spool = Spool.init(a, if (disk) std.testing.io else null, ".", null);
+            var spool = Spool.init(a, if (disk) std.testing.io else null, .{ .directory = ".", .encrypted = false }, null);
             defer spool.deinit();
             spool.max_memory_bytes = 128;
             var word: [32]u8 = undefined;
@@ -499,7 +500,7 @@ test "highlight normalized grouping preserves exact offsets and stable source or
     const offsets = @import("source_offsets.zig");
     const Check = struct {
         fn run(a: A, disk: bool, skew: bool) !void {
-            var spool = Spool.init(a, if (disk) std.testing.io else null, ".", null);
+            var spool = Spool.init(a, if (disk) std.testing.io else null, .{ .directory = ".", .encrypted = false }, null);
             defer spool.deinit();
             spool.max_memory_bytes = 16;
             spool.group_memory_records = 4;
@@ -550,7 +551,7 @@ test "highlight normalized disk grouping bounds workspace and physical reads for
     var budget: @import("../sql/memory_budget.zig") = .{ .backing = std.testing.allocator, .limit = 8 << 20 };
     defer std.debug.assert(budget.live == 0);
     const a = budget.allocator();
-    var spool = Spool.init(a, std.testing.io, ".", null);
+    var spool = Spool.init(a, std.testing.io, .{ .directory = ".", .encrypted = false }, null);
     defer spool.deinit();
     spool.max_memory_bytes = 128;
     const total = 32769;
@@ -588,7 +589,7 @@ test "highlight normalized disk grouping bounds workspace and physical reads for
 test "highlight normalized group reader reuses one bounded buffer across partial leases and backward seeks under faults" {
     const Check = struct {
         fn run(a: A) !void {
-            var spool = Spool.init(a, std.testing.io, ".", null);
+            var spool = Spool.init(a, std.testing.io, .{ .directory = ".", .encrypted = false }, null);
             defer spool.deinit();
             spool.max_memory_bytes = 16;
             spool.group_memory_records = 4;
@@ -634,7 +635,7 @@ test "highlight normalized group reader reuses one bounded buffer across partial
 
 test "highlight normalized group reader resets a failed read before a new lease without dropping records" {
     const a = std.testing.allocator;
-    var spool = Spool.init(a, std.testing.io, ".", null);
+    var spool = Spool.init(a, std.testing.io, .{ .directory = ".", .encrypted = false }, null);
     defer spool.deinit();
     spool.max_memory_bytes = 16;
     for (0..5001) |i| try spool.append(.{ .term = if (i == 5000) "z" else "alpha", .start_byte = @intCast(i * 8), .end_byte = @intCast(i * 8 + 4), .position = @intCast(i) });

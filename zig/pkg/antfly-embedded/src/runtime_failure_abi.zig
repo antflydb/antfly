@@ -17,7 +17,7 @@
 //! Keep this module free of storage, inference, and control-runtime imports.
 
 // Combined SQL and current main owner layouts require matching decoders.
-pub const abi_version: u32 = 94;
+pub const abi_version: u32 = 95;
 
 /// Stable semantic identities used for control flow across compiled runtime
 /// boundaries. Values are append-only. Distinct expected domain failures must
@@ -1107,6 +1107,22 @@ pub const Status = enum(u32) {
     stale_split_bootstrap = 1153,
     split_replication_sequence_gap = 1154,
     conflicting_split_transition = 1155,
+    lsm_directory_key_missing = 1156,
+    managed_apply_snapshot_protection_required = 1157,
+    invalid_checkpoint_activation = 1158,
+    invalid_checkpoint_verifier = 1159,
+    checkpoint_activation_changed = 1160,
+    checkpoint_policy_already_activated = 1161,
+    incomplete_checkpoint_activation = 1162,
+    invalid_checkpoint_proof_policy = 1163,
+    checkpoint_proof_downgrade = 1164,
+    native_primary_retired = 1165,
+    restore_job_fenced = 1166,
+    lsm_directory_key_required = 1167,
+    corrupt_input = 1168,
+    unavailable = 1169,
+    invalid_managed_apply_identity = 1170,
+    native_backup_restore_keyring_unavailable = 1171,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

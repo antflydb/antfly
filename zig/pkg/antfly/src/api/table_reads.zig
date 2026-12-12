@@ -2409,6 +2409,7 @@ fn encodeAlgebraicVectorWorkerRequestForSearchRequestAlloc(
     alloc: std.mem.Allocator,
     req: db_mod.types.SearchRequest,
 ) !?[]u8 {
+    if (req.recorded_context_audience != null) return null;
     const candidate = algebraicVectorWorkerCandidateForSearchRequest(alloc, req) orelse return null;
     const constraints = query_contract.nativeDocIdConstraintEnvelopeFromSearchRequest(req);
     var tensor_program = (try algebraic_planner.planVectorSearchTensorProgramAlloc(alloc, candidate.index_name, candidate.layout, constraints.hasConstraints())) orelse return null;
@@ -5656,6 +5657,7 @@ pub const ProvisionedTableReadSource = struct {
         }
 
         if (requiresDistributedGraphCoordinator(group_ids.len, req)) {
+            if (req.recorded_context_audience != null) return error.UnsupportedQueryRequest;
             const base_req = graphCoordinatorBaseRequest(req);
             // Several ranked lists fuse once, globally, before graph operations
             // read the result.
@@ -8465,6 +8467,7 @@ pub const HostedProvisionedTableReadSource = struct {
         }
 
         if (requiresDistributedGraphCoordinator(group_ids.len, req)) {
+            if (req.recorded_context_audience != null) return error.UnsupportedQueryRequest;
             const base_req = graphCoordinatorBaseRequest(req);
             // Several ranked lists fuse once, globally, before graph operations
             // read the result.
@@ -16469,6 +16472,7 @@ fn encodeExplicitTextStatsRequestForSearchRequest(
     items: []const OwnedTextStatsFieldRequest,
     req: db_mod.types.SearchRequest,
 ) ![]u8 {
+    if (req.recorded_context_audience != null) return error.UnsupportedQueryRequest;
     var out = std.ArrayListUnmanaged(u8).empty;
     defer out.deinit(alloc);
     try out.append(alloc, '{');
@@ -16517,6 +16521,7 @@ fn encodeBackgroundTextStatsRequestForSearchRequest(
     items: []const OwnedBackgroundTextStatsFieldRequest,
     req: db_mod.types.SearchRequest,
 ) ![]u8 {
+    if (req.recorded_context_audience != null) return error.UnsupportedQueryRequest;
     var out = std.ArrayListUnmanaged(u8).empty;
     defer out.deinit(alloc);
     try out.append(alloc, '{');

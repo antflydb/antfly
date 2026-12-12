@@ -2211,7 +2211,7 @@ const StorageRecorder = struct {
     }
 };
 
-const SimulationDescriptorFactory = struct {
+pub const SimulationDescriptorFactory = struct {
     alloc: std.mem.Allocator,
     store: *raft_engine.core.MemoryStorage,
     peers: []const raft_engine.core.types.NodeId,
@@ -2219,7 +2219,7 @@ const SimulationDescriptorFactory = struct {
     fetch_snapshot_id: ?[]const u8 = null,
     fetch_uri: ?[]const u8 = null,
 
-    fn iface(self: *@This()) host.ReplicaDescriptorFactory {
+    pub fn iface(self: *@This()) host.ReplicaDescriptorFactory {
         return .{
             .ptr = self,
             .vtable = &.{
@@ -2232,6 +2232,7 @@ const SimulationDescriptorFactory = struct {
     fn buildDescriptor(ptr: *anyopaque, record: catalog.ReplicaRecord) !raft_engine.runtime.ReplicaDescriptor {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         const peers = try self.alloc.dupe(raft_engine.core.types.NodeId, self.peers);
+        errdefer self.alloc.free(peers);
 
         const desc = raft_engine.runtime.ReplicaDescriptor{
             .group = .{
@@ -2254,6 +2255,7 @@ const SimulationDescriptorFactory = struct {
                 .persisted => .persisted,
                 .native_raft_return => return error.ReplicaAdmissionRejected,
                 .fetch_snapshot => blk: {
+                    if (record.snapshot_bootstrap) |pin| break :blk .{ .fetch_snapshot = try pin.toRuntime(self.alloc) };
                     const from = self.fetch_from orelse return error.MissingSnapshotBootstrap;
                     const snapshot_id = self.fetch_snapshot_id orelse return error.MissingSnapshotBootstrap;
                     const uri = self.fetch_uri orelse return error.MissingSnapshotBootstrap;
@@ -3497,6 +3499,199 @@ test "managed http host simulations elect and replicate over real HTTP" {
         }
     }
     try std.testing.expect(found_payload);
+}
+
+test "managed bootstrap placement checks the local storage owner before opening replica files" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const peer = @import("transport/managed_snapshot_peer.zig");
+    const id = peer.artifactId(@splat(1));
+    const uri = "http://127.0.0.1:18080/raft/v2/snapshot/fetch/".* ++ id;
+    const pin: catalog.ReplicaRecord = .{
+        .group_id = 3023,
+        .local_node_id = 2,
+        .replica_id = 2,
+        .bootstrap_mode = .fetch_snapshot,
+        .snapshot_bootstrap = .{ .from_node_id = 1, .term = 3, .snapshot_id = &id, .uri = &uri, .format = .chunked_manifest_v2 },
+    };
+    try peer.requireBootstrapStorage(pin, true);
+    var invalid = pin;
+    invalid.snapshot_bootstrap.?.from_node_id = 2;
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, peer.requireBootstrapStorage(invalid, true));
+    invalid = pin;
+    invalid.snapshot_bootstrap.?.uri = "https://donor/raft/v2/snapshot/fetch/other";
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, peer.requireBootstrapStorage(invalid, true));
+    invalid = pin;
+    invalid.snapshot_bootstrap.?.snapshot_id = "managed-79-truncated";
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, peer.requireBootstrapStorage(invalid, false));
+    invalid = pin;
+    invalid.snapshot_bootstrap.?.snapshot_id = "legacy-checkpoint";
+    try peer.requireBootstrapStorage(invalid, false);
+
+    for ([_]host.ReplicaStateBackend{ .wal, .file_image }) |backend| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(path);
+        const catalog_path = try std.fs.path.join(a, &.{ path, "catalog" });
+        defer a.free(catalog_path);
+        var base = raft_engine.core.MemoryStorage.init(a);
+        defer base.deinit();
+        var factory: SimulationDescriptorFactory = .{ .alloc = a, .store = &base, .peers = &.{ 1, 2 } };
+        var sim = try ManagedHostSimulation.init(a, .{ .host = .{ .host = .{ .local_node_id = 2, .replica_root_dir = path, .replica_catalog_path = catalog_path, .replica_state_backend = backend } } }, .{ .host = .{ .host = .{ .descriptor_factory = factory.iface() } } });
+        defer sim.deinit();
+        const service_host = sim.runtime.svc.host.host;
+        try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, service_host.ensureReplica(pin));
+        try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, service_host.prepareReplicaAdmissionValidation(pin));
+        try std.testing.expect(!service_host.hasReplica(pin.group_id));
+        try std.testing.expect(!service_host.deps.replica_catalog.?.containsReplica(pin.group_id));
+        var layout = try @import("storage/mod.zig").ReplicaPathLayout.initForLocalNode(a, path, pin.group_id, 2);
+        defer layout.deinit(a);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, layout.root_dir, .{}));
+    }
+}
+
+test "three voter encrypted Raft quorum commits over HTTP and cold reopens each replica" {
+    const local = @import("antfly_local_sources");
+    const physical = @import("../data/storage/raft_apply_store.zig");
+    const storage = @import("storage/mod.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const group: u64 = 3021;
+    const voters = [_]u64{ 1, 2, 3 };
+    const marker = "private-quorum-row-88c037";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const paths = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", paths);
+
+    const Node = struct {
+        directory: []const u8 = "",
+        owner: []const u8 = "",
+        keys: local.common_secret_keyring.Keyring = undefined,
+        cfg: physical.RaftApplyStoreConfig = undefined,
+        projection: ?physical.RaftApplyStore = null,
+        descriptor_store: raft_engine.core.MemoryStorage = undefined,
+        factory: SimulationDescriptorFactory = undefined,
+        sim: ?ManagedHttpHostSimulation = null,
+        started: bool = false,
+
+        fn close(self: *@This()) void {
+            if (self.sim) |*sim| {
+                if (self.started) sim.stop();
+                sim.deinit();
+                self.sim = null;
+            }
+            self.started = false;
+            if (self.projection) |*pstore| pstore.deinit();
+            self.projection = null;
+        }
+
+        fn expectEncryptedFiles(path: []const u8) !void {
+            const alloc = std.testing.allocator;
+            const file_io = std.testing.io;
+            var dir = try std.Io.Dir.cwd().openDir(file_io, path, .{ .iterate = true });
+            defer dir.close(file_io);
+            var walk = try dir.walk(alloc);
+            defer walk.deinit();
+            var saw_key = false;
+            while (try walk.next(file_io)) |entry| {
+                if (entry.kind != .file) continue;
+                if (std.mem.eql(u8, entry.basename, "directory.key")) saw_key = true;
+                const bytes = try dir.readFileAlloc(file_io, entry.path, alloc, .limited(16 * 1024 * 1024));
+                defer alloc.free(bytes);
+                try std.testing.expect(std.mem.indexOf(u8, bytes, marker) == null);
+            }
+            try std.testing.expect(saw_key);
+        }
+
+        fn hasRow(self: *@This()) !bool {
+            var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer scratch.deinit();
+            const rows = try self.projection.?.groupState(scratch.allocator(), group);
+            for (rows) |row| if (std.mem.eql(u8, row.key, "doc") and std.mem.eql(u8, row.value, marker)) return true;
+            return false;
+        }
+    };
+
+    var nodes: [3]Node = @splat(.{});
+    for (&nodes) |*node| node.descriptor_store = raft_engine.core.MemoryStorage.init(a);
+    defer for (&nodes) |*node| {
+        node.close();
+        node.descriptor_store.deinit();
+    };
+    for (&nodes, 0..) |*node, i| {
+        const name = try std.fmt.allocPrint(paths, "node-{d}", .{i + 1});
+        try tmp.dir.createDir(io, name, .default_dir);
+        node.directory = try std.fs.path.join(paths, &.{ root, name });
+        node.owner = try std.fmt.allocPrint(paths, "consensus/group-{d}/{s}", .{ group, name });
+        const key_path = try std.fs.path.join(paths, &.{ node.directory, "keyring" });
+        var secret: [64]u8 = @splat(@as(u8, 'a') + @as(u8, @intCast(i)));
+        const key_json = try std.fmt.allocPrint(paths, "{{\"active\":\"k\",\"keys\":[{{\"id\":\"k\",\"key\":\"{s}\"}}]}}", .{&secret});
+        defer std.crypto.secureZero(u8, &secret);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = key_path, .data = key_json });
+        node.keys = .{ .alloc = a, .io = io, .path = key_path };
+        node.cfg = .{ .root_dir = try std.fs.path.join(paths, &.{ node.directory, "projection" }), .managed_keys = .{ .node_scope = @splat(@intCast(i + 1)), .provider = node.keys.provider(), .io = io } };
+        node.projection = try physical.RaftApplyStore.init(a, node.cfg);
+        node.factory = .{ .alloc = a, .store = &node.descriptor_store, .peers = &voters };
+        node.sim = try ManagedHttpHostSimulation.init(a, .{ .async_transport = false, .host = .{
+            .http = .{ .host = .{ .local_node_id = i + 1, .replica_root_dir = node.directory, .replica_state_backend = .wal }, .transport = .{ .snapshot = .{ .root_dir = try std.fs.path.join(paths, &.{ node.directory, "artifacts" }) } } },
+            .wal_replica_state = .{ .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = node.owner, .keyring_path = key_path } }, .applied_watermark_persist_interval = 1 },
+        } }, .{ .host = .{ .http = .{ .host = .{ .descriptor_factory = node.factory.iface() } }, .data_snapshot_builder = node.projection.?.snapshotBuilder() } });
+    }
+
+    for (nodes[0..2], 0..) |*node, i| {
+        try node.sim.?.start();
+        node.started = true;
+        try node.sim.?.apply(.{ .upsert_replica_intent = .{ .record = .{ .group_id = group, .replica_id = i + 1, .local_node_id = i + 1 }, .peer_node_ids = &voters } });
+    }
+    for (nodes[0..2], 0..) |*node, i| {
+        const other = 1 - i;
+        try node.sim.?.apply(.{ .upsert_peer_route = .{ .group_id = group, .node_id = other + 1, .endpoints = &.{.{ .protocol = .http, .address = try nodes[other].sim.?.baseUri(paths), .metadata = "" }} } });
+        _ = try node.sim.?.stepOnce();
+    }
+    try nodes[0].sim.?.campaignGroup(group);
+    try std.testing.expectEqual(@as(?u64, 1), try waitForLeader(&nodes[0].sim.?, &nodes[1].sim.?, group, 256));
+    try nodes[0].sim.?.propose(group, "put:doc=" ++ marker);
+    for (0..256) |_| {
+        try stepHttpPair(&nodes[0].sim.?, &nodes[1].sim.?);
+        if (try nodes[0].hasRow() and try nodes[1].hasRow()) break;
+        try sleepForNanos(std.time.ns_per_ms);
+    }
+    try std.testing.expect(try nodes[0].hasRow() and try nodes[1].hasRow());
+    try std.testing.expect(!try nodes[2].hasRow());
+    try nodes[2].sim.?.start();
+    nodes[2].started = true;
+    try nodes[2].sim.?.apply(.{ .upsert_replica_intent = .{ .record = .{ .group_id = group, .replica_id = 3, .local_node_id = 3 }, .peer_node_ids = &voters } });
+    for (nodes[0..2], 0..) |*node, i| {
+        try node.sim.?.apply(.{ .upsert_peer_route = .{ .group_id = group, .node_id = 3, .endpoints = &.{.{ .protocol = .http, .address = try nodes[2].sim.?.baseUri(paths), .metadata = "" }} } });
+        try nodes[2].sim.?.apply(.{ .upsert_peer_route = .{ .group_id = group, .node_id = i + 1, .endpoints = &.{.{ .protocol = .http, .address = try node.sim.?.baseUri(paths), .metadata = "" }} } });
+    }
+    for (0..512) |_| {
+        for (&nodes) |*node| _ = try node.sim.?.stepOnce();
+        if (try nodes[2].hasRow()) break;
+        try sleepForNanos(std.time.ns_per_ms);
+    }
+    for (&nodes, 0..) |*node, i| {
+        try std.testing.expect(try node.hasRow());
+        const status = node.sim.?.raftStatus(group).?;
+        try std.testing.expectEqual(@as(usize, 3), status.conf_state.voters.len);
+        const committed = status.hard.commit_index;
+        try std.testing.expect(committed >= 2);
+        node.close();
+        node.projection = try physical.RaftApplyStore.init(a, node.cfg);
+        try std.testing.expect(try node.hasRow());
+        var layout = try storage.ReplicaPathLayout.initForLocalNode(a, node.directory, group, i + 1);
+        defer layout.deinit(a);
+        try Node.expectEncryptedFiles(layout.log_dir);
+        try Node.expectEncryptedFiles(node.cfg.root_dir);
+        var wal = try storage.WalReplicaState.init(a, layout, .{ .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = node.owner, .keyring_path = node.keys.path, .create_if_missing = false } } });
+        defer wal.deinit();
+        try std.testing.expect(wal.completedAppliedIndex() >= 2);
+        try std.testing.expect(wal.durable_hard_state.commit_index >= committed);
+    }
 }
 
 test "managed http host simulation can remove and rejoin from HTTP snapshot fetch" {

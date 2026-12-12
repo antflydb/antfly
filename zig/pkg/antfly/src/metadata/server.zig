@@ -163,6 +163,10 @@ pub const MetadataServer = struct {
     owned_admin_listener: ?*MetadataAdminHttpRuntime = null,
     restore_supervisor_owner_id: u64 = 0,
     restore_supervisor_stop: std.atomic.Value(bool) = .init(false),
+    managed_enrollment_busy: std.atomic.Value(bool) = .init(false),
+    managed_enrollment_sweep: @import("managed_table_coordinator.zig").Sweep = .{},
+    managed_enrollment_term: ?u64 = null,
+    managed_enrollment_error: ?anyerror = null,
     index_reconciliation: index_worker.Coordinator = .{},
     schema_reconciliation: @import("schema_validation/coordinator.zig").Coordinator = .{},
     index_supervisor_owner_id: u64 = 0,
@@ -660,7 +664,7 @@ pub const MetadataServer = struct {
                 });
             }
         };
-        if (self.owned_admin_mux != null) {
+        if (self.owned_admin_mux != null or self.managedEnrollmentEnabled()) {
             const runtime = try self.svc.ensureBackendRuntime();
             if (runtime.threaded_jobs != null and runtime.io() != null) {
                 self.restore_supervisor_stop.store(false, .release);
@@ -854,10 +858,20 @@ pub const MetadataServer = struct {
 
     fn restoreSupervisorRun(ptr: *anyopaque) !void {
         const self: *MetadataServer = @ptrCast(@alignCast(ptr));
-        const io = (try self.svc.ensureBackendRuntime()).io() orelse return error.AsyncRestoreUnavailable;
+        const runtime = try self.svc.ensureBackendRuntime();
+        const io = runtime.io() orelse return error.AsyncRestoreUnavailable;
+        var next_enrollment_ns: u64 = 0;
         var last_unexpected_error: ?anyerror = null;
         while (!self.restore_supervisor_stop.load(.acquire)) {
             const observed_progress = self.svc.restore_owner_progress_generation.load(.acquire);
+            const now = @import("antfly_platform").time.monotonicNs();
+            if (now >= next_enrollment_ns) {
+                next_enrollment_ns = now +| 500 * std.time.ns_per_ms;
+                self.scheduleManagedEnrollment(runtime.durable_jobs) catch |err| {
+                    if (!self.restore_supervisor_stop.load(.acquire) and !metadata_authority.isRetryableError(err))
+                        std.log.warn("metadata enrollment scheduling deferred err={s}", .{@errorName(err)});
+                };
+            }
             if (self.owned_public_http_server) |api| api.scheduleSessionMaintenance() catch |err| {
                 if (!metadata_authority.isRetryableError(err)) std.log.warn("metadata local session maintenance deferred err={s}", .{@errorName(err)});
             };
@@ -902,6 +916,83 @@ pub const MetadataServer = struct {
                 error.Canceled => return,
             };
         }
+    }
+
+    fn managedEnrollmentEnabled(self: *MetadataServer) bool {
+        const secret = self.svc.internal_service_secret orelse return false;
+        const issuer = self.svc.internal_service_issuer orelse return false;
+        return secret.len != 0 and issuer.len != 0;
+    }
+
+    fn scheduleManagedEnrollment(self: *MetadataServer, jobs: @import("antfly_local_sources").storage_background_runtime.DurableJobLane) !void {
+        if (self.restore_supervisor_stop.load(.acquire) or !self.managedEnrollmentEnabled()) return;
+        if (self.svc.localMetadataLeadershipTerm() == null) return;
+        if (self.managed_enrollment_busy.swap(true, .acq_rel)) return;
+        errdefer self.managed_enrollment_busy.store(false, .release);
+        try jobs.submit(.{
+            .owner_id = self.restore_supervisor_owner_id,
+            .class = .maintenance,
+            .ptr = self,
+            .run = runManagedEnrollment,
+            .deinit = finishManagedEnrollment,
+        });
+    }
+
+    fn runManagedEnrollment(ptr: *anyopaque) !void {
+        const self: *MetadataServer = @ptrCast(@alignCast(ptr));
+        self.managedEnrollmentQuantum() catch |err| {
+            if (metadata_authority.isRetryableError(err) or switch (err) {
+                error.CatalogPublicationProofPending,
+                error.CatalogGenerationChanged,
+                error.MetadataMutationOutcomeUnknown,
+                error.TableTopologyProtocolUpgradeRequired,
+                error.Canceled,
+                error.Cancelled,
+                error.DeadlineExceeded,
+                => true,
+                else => false,
+            }) return;
+            if (self.managed_enrollment_error == null or self.managed_enrollment_error.? != err)
+                std.log.warn("managed table enrollment deferred err={s}", .{@errorName(err)});
+            self.managed_enrollment_error = err;
+            return;
+        };
+        self.managed_enrollment_error = null;
+    }
+
+    fn managedEnrollmentQuantum(self: *MetadataServer) !void {
+        const svc = self.svc;
+        const term = svc.localMetadataLeadershipTerm() orelse return;
+        if (self.managed_enrollment_term == null or self.managed_enrollment_term.? != term) {
+            self.managed_enrollment_term = term;
+            self.managed_enrollment_sweep = .{};
+        }
+        const context: api_operation.RequestContext = .{
+            .setting_admin = true,
+            .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 15 * std.time.ns_per_s,
+            .cancellation = .fromAtomic(&self.restore_supervisor_stop),
+        };
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        // The local index only selects a candidate. Advance reads the
+        // reservation under ReadIndex before acting, so idle polls need no
+        // quorum round trip and a stale candidate cannot advance enrollment.
+        const bytes = (try store.nextManagedEnrollmentWorkJson(self.alloc, svc.metadata_group_id, self.managed_enrollment_sweep.after_table)) orelse {
+            _ = try self.managed_enrollment_sweep.begin(null);
+            return;
+        };
+        defer self.alloc.free(bytes);
+        const Work = @import("managed_table_birth.zig").EnrollmentWork;
+        if (bytes.len > Work.max_encoded_bytes) return error.InvalidCatalogRecord;
+        const parsed = try std.json.parseFromSlice(Work, self.alloc, bytes, .{});
+        defer parsed.deinit();
+        if (svc.localMetadataLeadershipTerm() != term) return error.NotLeader;
+        const request = (try self.managed_enrollment_sweep.begin(parsed.value)) orelse return;
+        _ = try service.advanceManagedTableProgress(svc, self.alloc, context, request);
+    }
+
+    fn finishManagedEnrollment(ptr: *anyopaque) void {
+        const self: *MetadataServer = @ptrCast(@alignCast(ptr));
+        self.managed_enrollment_busy.store(false, .release);
     }
 
     fn restoreSupervisorDeinit(_: *anyopaque) void {}
@@ -1247,25 +1338,45 @@ fn metadataRestoreJobPut(ptr: *anyopaque, key: []const u8, value: []const u8, le
     const committed = (try store.getRestoreJobRecord(svc.alloc, svc.metadata_group_id, key)) orelse
         return error.RestoreJobCommitNotApplied;
     defer svc.alloc.free(committed);
-    if (!std.mem.eql(u8, committed, value)) return error.RestoreJobCommitNotApplied;
+    if (!std.mem.eql(u8, committed, value)) {
+        if (try @import("../api/restore_job_inputs.zig").isCompletedNativeBackup(svc.alloc, committed))
+            return error.RestoreJobFenced;
+        return error.RestoreJobCommitNotApplied;
+    }
 }
 
 fn metadataRestoreJobCreate(ptr: *anyopaque, alloc: std.mem.Allocator, key: []const u8, value: []const u8, leadership_term: u64) ![]u8 {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
     const protocol = @import("topology_protocol.zig");
-    const required_version = if (try restore_jobs.requiresPinnedRestoreWorker(alloc, value)) protocol.pinned_restore_job_version else protocol.restore_job_admission_version;
+    const inputs = @import("../api/restore_job_inputs.zig");
+    const native = try inputs.nativeBackupVersion(alloc, value);
+    const required_version = if (native) |version|
+        if (version == inputs.signed_native_backup_job_version)
+            protocol.native_restore_manifest_required_version
+        else
+            protocol.native_primary_restore_verification_version
+    else if (try restore_jobs.requiresPinnedRestoreWorker(alloc, value))
+        protocol.pinned_restore_job_version
+    else
+        protocol.restore_job_admission_version;
+    if (native != null) try service.ensureDurableDecoderActivation(svc, .{}, required_version);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(.{}, required_version);
     svc.lockCatalogMutation();
     defer svc.unlockCatalogMutation();
     try svc.validateTableTopologyProtocolReadinessWithContext(.{}, readiness);
+    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    const unsigned_native = native == inputs.native_backup_job_version;
+    if (unsigned_native and try store.nativeRestoreManifestRequired(svc.metadata_group_id))
+        return (try store.getRestoreJobRecord(alloc, svc.metadata_group_id, key)) orelse error.NativeRestoreManifestRequired;
     // Absence is not an admission proof: an earlier proposal can still apply.
     // Both proposals use the same key and the Raft transaction claims it once.
     _ = try svc.proposeTransitionCommandAndWaitAppliedInTerm(
         .{ .create_restore_job = .{ .key = key, .value = value } },
         leadership_term,
     );
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    return (try store.getRestoreJobRecord(alloc, svc.metadata_group_id, key)) orelse error.RestoreJobCommitNotApplied;
+    if (try store.getRestoreJobRecord(alloc, svc.metadata_group_id, key)) |committed| return committed;
+    if (unsigned_native and try store.nativeRestoreManifestRequired(svc.metadata_group_id)) return error.NativeRestoreManifestRequired;
+    return error.RestoreJobCommitNotApplied;
 }
 
 fn metadataRestoreJobCreateWithStaging(ptr: *anyopaque, alloc: std.mem.Allocator, key: []const u8, value: []const u8, plan_json: []const u8, leadership_term: u64) ![]u8 {
@@ -2237,29 +2348,24 @@ test "metadata server can expose admin listener endpoints" {
     // A forged service header must not reach the decoder-activation probe.
     // This exercises the real host authentication middleware, not just the
     // contextual route's additional header-presence check.
-    const readiness_uri = try std.fmt.allocPrint(std.heap.page_allocator, "{s}{s}", .{ admin_base_uri, @import("http_routes.zig").Routes.internal_store_root_readiness });
-    defer std.heap.page_allocator.free(readiness_uri);
-    var rejected_readiness = try executor.executor().execute(std.heap.page_allocator, .{
-        .method = .POST,
-        .uri = readiness_uri,
-        .headers = &.{.{ .name = @import("../api/internal_service_auth.zig").header_name, .value = wrong_service_token }},
-        .body = "",
-        .content_type = "application/json",
-    });
-    defer rejected_readiness.deinit(std.heap.page_allocator);
-    try std.testing.expectEqual(@as(u16, 401), rejected_readiness.status);
-
-    const signing_readiness_uri = try std.fmt.allocPrint(std.heap.page_allocator, "{s}{s}", .{ admin_base_uri, @import("http_routes.zig").Routes.internal_store_root_signing_readiness });
-    defer std.heap.page_allocator.free(signing_readiness_uri);
-    var rejected_signing_readiness = try executor.executor().execute(std.heap.page_allocator, .{
-        .method = .POST,
-        .uri = signing_readiness_uri,
-        .headers = &.{.{ .name = @import("../api/internal_service_auth.zig").header_name, .value = wrong_service_token }},
-        .body = "",
-        .content_type = "application/json",
-    });
-    defer rejected_signing_readiness.deinit(std.heap.page_allocator);
-    try std.testing.expectEqual(@as(u16, 401), rejected_signing_readiness.status);
+    const readiness_routes = @import("http_routes.zig").Routes;
+    for ([_][]const u8{
+        readiness_routes.internal_store_root_readiness,
+        readiness_routes.internal_store_root_signing_readiness,
+        readiness_routes.internal_graph_publication_journal_readiness,
+    }) |route| {
+        const readiness_uri = try std.fmt.allocPrint(std.heap.page_allocator, "{s}{s}", .{ admin_base_uri, route });
+        defer std.heap.page_allocator.free(readiness_uri);
+        var rejected_readiness = try executor.executor().execute(std.heap.page_allocator, .{
+            .method = .POST,
+            .uri = readiness_uri,
+            .headers = &.{.{ .name = @import("../api/internal_service_auth.zig").header_name, .value = wrong_service_token }},
+            .body = "",
+            .content_type = "application/json",
+        });
+        defer rejected_readiness.deinit(std.heap.page_allocator);
+        try std.testing.expectEqual(@as(u16, 401), rejected_readiness.status);
+    }
 
     const healthz_uri = try std.fmt.allocPrint(std.heap.page_allocator, "{s}/healthz", .{admin_base_uri});
     defer std.heap.page_allocator.free(healthz_uri);

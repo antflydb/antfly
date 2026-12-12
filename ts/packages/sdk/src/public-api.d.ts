@@ -1105,7 +1105,7 @@ export interface paths {
         put?: never;
         /**
          * Execute a durable prepared SQL resource
-         * @description Uses the stored statement, namespace and immutable binding identities. Resource admission linearizes when its durable record is loaded; a later close or expiry does not cancel that already admitted execution. Mutation outcomes must be reconciled rather than replayed after ambiguous errors.
+         * @description Uses the stored statement, namespace and immutable binding identities. Resource admission linearizes when its durable record is loaded; a later close or expiry does not cancel that already admitted execution. Mutation outcomes with a managed write ticket can be observed or retried using the same ticket and bound parameters. Other ambiguous mutation outcomes require reconciliation before another submission.
          */
         post: operations["executePreparedSQL"];
         delete?: never;
@@ -8135,6 +8135,7 @@ export interface components {
         };
         SQLPreparedExecutionRequest: {
             read_requirements?: components["schemas"]["ReadRequirements"];
+            managed_write?: components["schemas"]["SQLManagedWriteRequest"];
             parameters?: unknown[];
             /** @default 128 */
             limit?: number;
@@ -8227,11 +8228,19 @@ export interface components {
             root_incarnation: string;
             /** @description Ed25519 public key in lowercase hex. */
             public_key: string;
+            /** @description Fingerprint of the ML-DSA-87 store-root verifier to enroll or observe. */
+            pq_key_id?: string;
+        };
+        StoreRootMldsa87Binding: {
+            public_key: string;
+            signature: string;
         };
         StoreRootEnrollmentRequest: {
             identity: components["schemas"]["StoreRootEnrollmentIdentity"];
             /** @description Ed25519 proof-of-possession signature in lowercase hex. */
             signature: string;
+            /** @description Proof from the new key, required when the identity specifies pq_key_id. */
+            mldsa87?: components["schemas"]["StoreRootMldsa87Binding"];
         };
         /**
          * @description Execute one SQL statement. Parameters are positional (`$1`, `$2`, ...),
@@ -8262,6 +8271,40 @@ export interface components {
             session_id?: string;
             /** @description Durable idle HTTP connection. Its scope and settings are inherited; active transaction IDs cannot be bypassed by omitting session_id. DISCARD ALL requires this identity and is rejected while a transaction is active or uncertain. */
             connection_id?: string;
+            managed_write?: components["schemas"]["SQLManagedWriteRequest"];
+        };
+        /**
+         * @description Optional receipt protocol for a single exact-key autocommit write
+         *     to an enrolled protected relational table. Use the same statement
+         *     text, positional scalar values and namespace on every request.
+         *     Omit session_id, connection_id and read_requirements.
+         */
+        SQLManagedWriteRequest: {
+            /**
+             * @description Prepare returns a ticket without executing SQL. Execute submits the write or returns its recorded result. Observe resolves the ticket without submitting the write.
+             * @enum {string}
+             */
+            action: "prepare" | "execute" | "observe";
+            /** @description Ticket returned by prepare. Required for execute and observe. Omit for prepare. */
+            ticket?: string;
+        };
+        SQLManagedWriteResult: {
+            /**
+             * @description An unknown receipt leaves open whether a submission may still commit.
+             * @enum {string}
+             */
+            state: "prepared" | "unknown" | "expired" | "intent_conflict" | "committed";
+            /** @description Ticket to retain before submitting the write. Present on preparation. */
+            ticket?: string;
+            /** @description Original committed Raft term as a decimal string. */
+            term?: string;
+            /** @description Original committed Raft index as a decimal string. */
+            index?: string;
+            /**
+             * @description Original terminal result when the state is committed.
+             * @enum {string}
+             */
+            outcome?: "applied" | "no_match" | "version_conflict" | "duplicate_key" | "value_too_large";
         };
         SQLNotification: {
             channel: string;
@@ -8336,6 +8379,7 @@ export interface components {
             /** @description SQL command completion tag. */
             command_tag: string;
             mutation_outcome?: components["schemas"]["SQLMutationOutcome"];
+            managed_write?: components["schemas"]["SQLManagedWriteResult"];
             ddl_receipt?: components["schemas"]["SQLDDLReceipt"];
             catalog_receipt?: components["schemas"]["SQLCatalogOperationReceipt"];
             /** @description Native transaction receipt for visibility or repair reconciliation; never replay a committed statement. */
@@ -8370,12 +8414,16 @@ export interface components {
             diagnostic?: string;
             /** @description Native staging job for an atomic schema rewrite or TRUNCATE generation barrier. table_id identifies the source generation. Poll the job; pending or admission_unknown is not completed DDL and must not be replayed. */
             restore_job_id?: string;
-            /** @description Durable retry identity for an admitted or uncertain schema rewrite. Retain it with restore_job_id when reconciling admission; do not replay the DDL. */
+            /** @description Durable retry identity for a schema rewrite or managed enrollment. For a schema rewrite, retain it with restore_job_id for status checks. For managed enrollment, reuse this value in the exact CREATE TABLE statement to resume the reservation. */
             idempotency_key?: string;
             /** @description Immutable FK-generation publication identity. Retain it when admission is unknown or activation remains pending; do not replay DDL. */
             fk_generation_publication_id?: string;
             index_publication_token?: components["schemas"]["IndexPublicationToken"];
             schema_validation_token?: components["schemas"]["SchemaValidationToken"];
+            /** @description Authenticated physical Lite file ID recorded when a managed table becomes ready. Stable snapshots and wrapping-key rotation preserve this ID. */
+            enrolled_file_id?: string;
+            /** @description Authenticated digest of the published distributed managed table installation across all enrolled shards and replicas. */
+            managed_installation_digest?: string;
         };
         /** @description Opaque immutable validation-only schema job identity. Retain it across timeouts or lost replies and observe its exact status without replaying DDL. It grants no authorization. */
         SchemaValidationToken: string;
@@ -10862,6 +10910,8 @@ export interface components {
              * @enum {string}
              */
             dense_embeddings?: "primary_lsm" | "vector_store";
+            /** @description Operator-configured key policy for an encrypted local document primary in default.public. Requires enrolled data stores and an active native primary protocol. Initial indexes must be empty or omitted. Retry an unconfirmed creation using the same table name and definition. */
+            primary_key_policy_id?: string;
         };
         CreateTableRequest: {
             /** @description Explicit tablespace policy for the new table, overriding namespace and database defaults. */
@@ -13048,6 +13098,8 @@ export interface components {
             destination_routine_id: string;
         };
         RestoreRequest: {
+            /** @description Restore an encrypted native document backup into a new table in default.public using this operator-configured destination key policy. The job pins the published backup generation and rejects a destination already reserved for a different restore. */
+            destination_primary_key_policy_id?: string;
             /**
              * @description Explicit immutable routine identity handoff for trigger attachments.
              *     Cross-catalog restores require a mapping for every referenced trigger
@@ -38376,6 +38428,14 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            /** @description Destination table administration permission required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             /** @description The backup contains durable destinations that cannot be bound to this credential type */
             422: {
@@ -38629,6 +38689,13 @@ export interface operations {
                  *     wait for publication before a stale lookup.
                  */
                 consistency?: "read_index" | "leader_lease" | "stale";
+                /**
+                 * @description Return protected fields from a published managed document table.
+                 *     Requires table read permission and the table's live reader and
+                 *     decrypt roles. If false or omitted, protected fields are redacted.
+                 *     Ordinary document tables reject true.
+                 */
+                decrypt?: boolean;
             };
             header?: never;
             path: {
@@ -38644,6 +38711,8 @@ export interface operations {
             /** @description Record found */
             200: {
                 headers: {
+                    /** @description Managed document responses use private, no-store. */
+                    "Cache-Control"?: string;
                     /**
                      * @description Version token for this document. Use this value in OCC transaction
                      *     read sets to detect concurrent modifications.
@@ -38659,6 +38728,13 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            /** @description Managed document read or decryption denied. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             404: components["responses"]["NotFound"];
             500: components["responses"]["InternalServerError"];
         };
@@ -41379,7 +41455,17 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            /** @description Destination table administration permission required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             500: components["responses"]["InternalServerError"];
+            503: components["responses"]["RestoreAdmissionUnavailable"];
         };
     };
     lookupNamespaceTableDocument: {
@@ -41398,6 +41484,13 @@ export interface operations {
                 artifact_view?: components["schemas"]["ArtifactView"];
                 /** @description Read consistency; defaults to read_index. */
                 consistency?: "read_index" | "stale";
+                /**
+                 * @description Return protected fields from a published managed document table.
+                 *     Requires table read permission and the table's live reader and
+                 *     decrypt roles. If false or omitted, protected fields are redacted.
+                 *     Ordinary document tables reject true.
+                 */
+                decrypt?: boolean;
             };
             header?: never;
             path: {
@@ -41417,6 +41510,8 @@ export interface operations {
             /** @description Record found */
             200: {
                 headers: {
+                    /** @description Managed document responses use private, no-store. */
+                    "Cache-Control"?: string;
                     /** @description Version token for this document. */
                     "X-Antfly-Version"?: string;
                     [name: string]: unknown;
@@ -41428,6 +41523,13 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            /** @description Managed document read or decryption denied. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             404: components["responses"]["NotFound"];
             500: components["responses"]["InternalServerError"];
             /** @description Catalog target cannot be delegated to legacy table storage unambiguously. */

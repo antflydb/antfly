@@ -1,0 +1,1387 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The local store signs an installed file only after its open native handle
+//! has authenticated both envelopes. Metadata compares the acknowledgment with
+//! its committed expectation and current enrolled placement.
+const std = @import("std");
+const local = @import("antfly_local_sources");
+const keys = local.common_config.primary_key_policy;
+const storage = local.storage_lite_protected_documents;
+const roots = @import("store_root_attestation.zig");
+const enrollment = @import("store_root_enrollment.zig");
+const birth = @import("managed_table_birth.zig");
+const replica_cohort = @import("managed_replica_cohort.zig");
+
+const RootProof = roots.ProofFor("antfly/managed-table/store-install/v1", "antfly/managed-table/accepted-install/v1");
+
+pub const report_source = "managed_lite";
+
+pub const Owner = union(enum) { document: *storage.Table, relational: *storage.ColumnTable };
+
+pub const Placement = struct {
+    identity: enrollment.Identity,
+    group: keys.SnapshotBinding,
+    replica_id: u64,
+    reporter_incarnation: u64,
+    root_generation: u64,
+
+    fn binding(self: Placement, a: std.mem.Allocator, observed_registration: []const u8, policy_id: [16]u8, policy_digest: [32]u8) ![32]u8 {
+        if (self.replica_id == 0 or self.reporter_incarnation == 0 or self.root_generation == 0) return error.StoreRootEnrollmentChanged;
+        const replica = try self.identity.managedTableReplica(a, observed_registration, self.group);
+        return replica.bindFile(self.group.namespace.table_id, policy_id, policy_digest);
+    }
+};
+
+pub const Acknowledgment = struct {
+    file: keys.ManagedFileProof,
+    root: RootProof,
+
+    /// Read the selected native file and field wrappers through their mounted
+    /// providers before using the enrolled local store's private signer.
+    pub fn fromOwner(a: std.mem.Allocator, owner: Owner, operator_secret: []const u8, current: Placement, observed_registration: []const u8, policy_id: [16]u8, policy_digest: [32]u8, expected: keys.ManagedFileExpectation, signing_root: local.storage_db_root_signing_identity.State) !Acknowledgment {
+        const binding_value = try current.binding(a, observed_registration, policy_id, policy_digest);
+        const receipt = switch (owner) {
+            inline else => |table| try table.signedEnrollment(operator_secret),
+        };
+        const file: keys.ManagedFileProof = .{ .file_id = receipt.file_id, .tag = receipt.tag };
+        try file.verify(.installed, operator_secret, binding_value);
+        try expected.confirm(binding_value, file);
+        const unsigned: RootProof = .{ .identity = current.identity, .reporter_incarnation = current.reporter_incarnation, .authority = .{ .raft = current.replica_id }, .root_generation = current.root_generation, .signature = undefined };
+        return .{ .file = file, .root = try unsigned.sign(signing_root, file.installedDigest()) };
+    }
+
+    /// Identify the signed installation evidence without exposing the
+    /// signature representation in the rotation journal.
+    pub fn rotationPredecessorDigest(self: Acknowledgment) [32]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/managed-table/rotation-predecessor/v1\x00");
+        hash.update(&self.file.installedDigest());
+        hash.update(&self.root.signature);
+        return hash.finalResult();
+    }
+
+    pub fn verify(self: Acknowledgment, a: std.mem.Allocator, current: Placement, observed_registration: []const u8, policy_id: [16]u8, policy_digest: [32]u8, expected: keys.ManagedFileExpectation) ![16]u8 {
+        if (current.root_generation == 0 or current.reporter_incarnation == 0 or current.replica_id == 0 or
+            !std.meta.eql(current.identity, self.root.identity) or self.root.authority != .raft or
+            self.root.native_pin != null or self.root.authority.raft != current.replica_id or
+            self.root.reporter_incarnation != current.reporter_incarnation or self.root.root_generation != current.root_generation)
+            return error.StoreRootEnrollmentChanged;
+        _ = try current.identity.confirmManagedTableFile(a, observed_registration, current.group, policy_id, policy_digest, expected, self.file);
+        try self.root.verify(self.file.installedDigest());
+        return self.file.file_id;
+    }
+};
+
+/// One immutable reservation per physical replica. The store keeps one receipt
+/// per slot, so retrying an acknowledgment does not grow the catalog.
+pub const Plan = struct {
+    identity: enrollment.Identity,
+    group: keys.SnapshotBinding,
+    replica_id: u64,
+    primary_policy: [16]u8,
+    policy_id: [16]u8,
+    policy_digest: [32]u8,
+    expected: keys.ManagedFileExpectation,
+    cohort_digest: ?[32]u8 = null,
+
+    pub fn jsonStringify(self: Plan, stream: anytype) @TypeOf(stream.*).Error!void {
+        try stream.beginObject();
+        inline for (@typeInfo(Plan).@"struct".field_names) |name| {
+            if (!std.mem.eql(u8, name, "cohort_digest") or self.cohort_digest != null) {
+                try stream.objectField(name);
+                try stream.write(@field(self, name));
+            }
+        }
+        try stream.endObject();
+    }
+
+    fn validate(self: Plan) !void {
+        try self.identity.validate();
+        try self.group.validate();
+        if (self.replica_id == 0 or std.mem.allEqual(u8, &self.primary_policy, 0) or
+            std.mem.allEqual(u8, &self.expected.file_id, 0) or std.mem.allEqual(u8, &self.expected.installed_digest, 0) or
+            !std.mem.eql(u8, &self.identity.metadata_incarnation, &self.group.metadata_incarnation)) return error.InvalidStoreRootEnrollment;
+        if (self.cohort_digest) |digest| if (std.mem.allEqual(u8, &digest, 0)) return error.InvalidStoreRootEnrollment;
+        const replica: keys.ManagedTableReplica = .{ .group = self.group, .store_enrollment = try self.identity.digest() };
+        const binding = try replica.bindFile(self.group.namespace.table_id, self.policy_id, self.policy_digest);
+        if (!std.crypto.timing_safe.eql([32]u8, binding, self.expected.owner_binding)) return error.InvalidStoreRootEnrollment;
+    }
+
+    fn requirePlacement(self: Plan, current: Placement, a: std.mem.Allocator, observed: []const u8) !void {
+        if (!std.meta.eql(self.identity, current.identity) or !std.meta.eql(self.group, current.group) or self.replica_id != current.replica_id)
+            return error.StoreRootEnrollmentChanged;
+        if (std.mem.allEqual(u8, &self.primary_policy, 0)) return error.Forbidden;
+        const replica = try current.identity.managedTableReplica(a, observed, current.group);
+        const binding_value = try replica.bindFile(self.group.namespace.table_id, self.policy_id, self.policy_digest);
+        if (!std.crypto.timing_safe.eql([32]u8, self.expected.owner_binding, binding_value) or std.mem.allEqual(u8, &self.expected.file_id, 0) or
+            std.mem.allEqual(u8, &self.expected.installed_digest, 0)) return error.Forbidden;
+    }
+
+    pub fn key(self: Plan, buffer: []u8) ![]const u8 {
+        return keyFor(buffer, self.group.metadata_group_id, self.group.namespace.table_id, self.group.group_id, self.identity.store_id);
+    }
+};
+
+pub fn keyFor(buffer: []u8, group: u64, table: u64, range: u64, store: u64) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "metadata:{x:0>16}:managed-table-file:{x:0>16}:{x:0>16}:{x:0>16}", .{ group, table, range, store });
+}
+
+pub const max_offer_bytes = 4096;
+
+pub const FileSlot = struct {
+    identity: enrollment.Identity,
+    replica_id: u64,
+};
+
+/// Coordinator and store must agree on the exact committed voter slot before
+/// the store derives a reservation proof using its local operator secret.
+pub const OfferRequest = struct {
+    scope: replica_cohort.Scope,
+    cohort_digest: [32]u8,
+    slot: FileSlot,
+
+    fn expectedId(self: OfferRequest) ![16]u8 {
+        const replica: keys.ManagedTableReplica = .{ .group = self.scope.range, .store_enrollment = try self.slot.identity.digest() };
+        const owner = try replica.bindFile(self.scope.range.namespace.table_id, self.scope.field_policy, self.scope.definition_digest);
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/managed-table/reserved-file-id/v1");
+        hash.update(&owner);
+        hash.update(&self.cohort_digest);
+        var result: [16]u8 = undefined;
+        hash.final(&result);
+        return result;
+    }
+
+    pub fn offer(self: OfferRequest, a: std.mem.Allocator, secret: []const u8, root: local.storage_db_root_signing_identity.State) !ReservationOffer {
+        const identity = self.slot.identity;
+        if (root.root_incarnation != identity.root_incarnation or !std.mem.eql(u8, &root.public_key, &identity.public_key))
+            return error.StoreRootEnrollmentChanged;
+        const replica: keys.ManagedTableReplica = .{ .group = self.scope.range, .store_enrollment = try identity.digest() };
+        const owner = try replica.bindFile(self.scope.range.namespace.table_id, self.scope.field_policy, self.scope.definition_digest);
+        const plan: Plan = .{
+            .identity = identity,
+            .replica_id = self.slot.replica_id,
+            .group = self.scope.range,
+            .primary_policy = self.scope.primary_policy,
+            .policy_id = self.scope.field_policy,
+            .policy_digest = self.scope.definition_digest,
+            .expected = try keys.ManagedFileExpectation.init(secret, owner, try self.expectedId()),
+            .cohort_digest = self.cohort_digest,
+        };
+        try plan.validate();
+        return .{ .plan = plan, .signature = try root.sign(&try ReservationOffer.digest(a, plan)) };
+    }
+};
+
+pub const ReservationOffer = struct {
+    plan: Plan,
+    signature: [64]u8,
+
+    fn digest(a: std.mem.Allocator, plan: Plan) ![32]u8 {
+        const encoded = try std.json.Stringify.valueAlloc(a, plan, .{});
+        defer a.free(encoded);
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/managed-table/file-reservation-offer/v1");
+        hash.update(encoded);
+        var result: [32]u8 = undefined;
+        hash.final(&result);
+        return result;
+    }
+
+    pub fn verify(self: ReservationOffer, a: std.mem.Allocator, expected: OfferRequest) !void {
+        const plan = self.plan;
+        try plan.validate();
+        if (!std.meta.eql(plan.group, expected.scope.range) or !std.meta.eql(plan.identity, expected.slot.identity) or
+            plan.replica_id != expected.slot.replica_id or !std.mem.eql(u8, &plan.primary_policy, &expected.scope.primary_policy) or
+            !std.mem.eql(u8, &plan.policy_id, &expected.scope.field_policy) or !std.mem.eql(u8, &plan.policy_digest, &expected.scope.definition_digest) or
+            !std.mem.eql(u8, &(plan.cohort_digest orelse return error.StoreRootEnrollmentChanged), &expected.cohort_digest) or
+            !std.mem.eql(u8, &plan.expected.file_id, &try expected.expectedId())) return error.StoreRootEnrollmentChanged;
+        local.storage_db_root_signing_identity.verify(plan.identity.public_key, &try digest(a, plan), self.signature) catch return error.Forbidden;
+    }
+};
+
+pub const ReservationWork = struct {
+    scope: replica_cohort.Scope,
+    cohort_digest: [32]u8,
+    missing: []const Destination,
+
+    pub const max_bytes = 512 * 1024;
+
+    pub const Destination = struct {
+        slot: FileSlot,
+        api_url: ?[]const u8,
+    };
+};
+
+pub const ReservationProgress = struct { reserved: usize, pending: usize };
+
+pub const OfferPort = struct {
+    ptr: *anyopaque,
+    offer_fn: *const fn (*anyopaque, std.mem.Allocator, OfferRequest, local.api_operation.RequestContext) anyerror!ReservationOffer,
+};
+
+pub const TicketPurpose = enum { provision, bootstrap, attest_cohort, offer_file };
+
+/// Store possession authorizes a read of the exact enrolled root's ticket.
+/// Replays are read-only and still have to match the current reporter.
+pub const TicketRequest = struct {
+    identity: enrollment.Identity,
+    metadata_group: u64,
+    range_group: u64,
+    reporter: u64,
+    signature: [64]u8 = @splat(0),
+    rotation_sequence: ?u64 = null,
+    rotation_recovery: bool = false,
+
+    pub fn jsonStringify(self: TicketRequest, stream: anytype) @TypeOf(stream.*).Error!void {
+        try stream.beginObject();
+        inline for (@typeInfo(TicketRequest).@"struct".field_names) |name| {
+            if ((!std.mem.eql(u8, name, "rotation_sequence") or self.rotation_sequence != null) and
+                (!std.mem.eql(u8, name, "rotation_recovery") or self.rotation_recovery))
+            {
+                try stream.objectField(name);
+                try stream.write(@field(self, name));
+            }
+        }
+        try stream.endObject();
+    }
+
+    fn digest(self: TicketRequest, purpose: TicketPurpose) ![32]u8 {
+        if (self.metadata_group == 0 or self.reporter == 0 or
+            !local.common_group_ids.isDataGroupId(self.range_group)) return error.StoreRootEnrollmentChanged;
+        if (self.rotation_sequence) |seq| if (purpose != .provision or seq == 0) return error.StoreRootEnrollmentChanged;
+        if (self.rotation_recovery and self.rotation_sequence == null) return error.StoreRootEnrollmentChanged;
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update(switch (purpose) {
+            .provision => if (self.rotation_recovery)
+                "antfly/managed-table/rotation-recovery-ticket/v1"
+            else if (self.rotation_sequence != null)
+                "antfly/managed-table/rotation-ticket/v1"
+            else
+                "antfly/managed-table/provision-ticket/v1",
+            .attest_cohort => "antfly/managed-table/replica-cohort-attestation/v1",
+            .offer_file => "antfly/managed-table/file-reservation-assignment/v1",
+            .bootstrap => "antfly/managed-table/raft-bootstrap-ticket/v1",
+        });
+        hash.update(&try self.identity.digest());
+        var ids: [24]u8 = undefined;
+        std.mem.writeInt(u64, ids[0..8], self.metadata_group, .big);
+        std.mem.writeInt(u64, ids[8..16], self.range_group, .big);
+        std.mem.writeInt(u64, ids[16..24], self.reporter, .big);
+        hash.update(&ids);
+        if (self.rotation_sequence) |seq| {
+            var encoded: [8]u8 = undefined;
+            std.mem.writeInt(u64, &encoded, seq, .big);
+            hash.update(&encoded);
+        }
+        var result: [32]u8 = undefined;
+        hash.final(&result);
+        return result;
+    }
+
+    pub fn sign(self: TicketRequest, root: local.storage_db_root_signing_identity.State, purpose: TicketPurpose) !TicketRequest {
+        if (root.root_incarnation != self.identity.root_incarnation or !std.mem.eql(u8, &root.public_key, &self.identity.public_key))
+            return error.StoreRootEnrollmentChanged;
+        var request = self;
+        request.signature = try root.sign(&try self.digest(purpose));
+        return request;
+    }
+
+    pub fn verify(self: TicketRequest, purpose: TicketPurpose) !void {
+        local.storage_db_root_signing_identity.verify(self.identity.public_key, &try self.digest(purpose), self.signature) catch return error.Forbidden;
+    }
+};
+
+pub const max_work_page_items = 64;
+
+pub const WorkRequest = struct {
+    identity: enrollment.Identity,
+    metadata_group: u64,
+    reporter: u64,
+    after_group: ?u64 = null,
+    limit: u16 = max_work_page_items,
+    signature: [64]u8 = @splat(0),
+
+    fn digest(self: WorkRequest) ![32]u8 {
+        if (self.metadata_group == 0 or self.reporter == 0 or self.limit == 0 or self.limit > max_work_page_items)
+            return error.StoreRootEnrollmentChanged;
+        if (self.after_group) |after| if (!local.common_group_ids.isDataGroupId(after)) return error.StoreRootEnrollmentChanged;
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/managed-table/provision-work/v1");
+        hash.update(&try self.identity.digest());
+        var numbers: [26]u8 = undefined;
+        std.mem.writeInt(u64, numbers[0..8], self.metadata_group, .big);
+        std.mem.writeInt(u64, numbers[8..16], self.reporter, .big);
+        std.mem.writeInt(u64, numbers[16..24], self.after_group orelse 0, .big);
+        std.mem.writeInt(u16, numbers[24..26], self.limit, .big);
+        hash.update(&numbers);
+        var result: [32]u8 = undefined;
+        hash.final(&result);
+        return result;
+    }
+
+    pub fn sign(self: WorkRequest, root: local.storage_db_root_signing_identity.State) !WorkRequest {
+        if (root.root_incarnation != self.identity.root_incarnation or !std.mem.eql(u8, &root.public_key, &self.identity.public_key))
+            return error.StoreRootEnrollmentChanged;
+        var request = self;
+        request.signature = try root.sign(&try self.digest());
+        return request;
+    }
+
+    pub fn verify(self: WorkRequest) !void {
+        local.storage_db_root_signing_identity.verify(self.identity.public_key, &try self.digest(), self.signature) catch return error.Forbidden;
+    }
+};
+
+pub const WorkItem = struct {
+    range_group: u64,
+    table_id: u64,
+    file_id: [16]u8,
+    installed_reporter: ?u64,
+    rotation_work: ?u64 = null,
+
+    pub fn jsonStringify(self: WorkItem, stream: anytype) @TypeOf(stream.*).Error!void {
+        if (self.rotation_work != null) return stream.write(.{
+            .range_group = self.range_group,
+            .table_id = self.table_id,
+            .file_id = self.file_id,
+            .installed_reporter = self.installed_reporter,
+            .rotation_work = self.rotation_work,
+        });
+        return stream.write(.{ .range_group = self.range_group, .table_id = self.table_id, .file_id = self.file_id, .installed_reporter = self.installed_reporter });
+    }
+};
+
+pub const WorkPage = struct {
+    items: []const WorkItem,
+    next_after: ?u64,
+
+    pub fn validate(self: WorkPage, request: WorkRequest) !void {
+        if (self.items.len > request.limit) return error.InvalidManagedFileWorkPage;
+        var after = request.after_group orelse 0;
+        for (self.items) |item| {
+            if (item.range_group <= after or !local.common_group_ids.isDataGroupId(item.range_group) or
+                item.table_id == 0 or std.mem.allEqual(u8, &item.file_id, 0) or (item.installed_reporter == 0 or item.rotation_work == 0))
+                return error.InvalidManagedFileWorkPage;
+            after = item.range_group;
+        }
+        if (self.next_after) |next| {
+            if (self.items.len == 0 or self.items.len != request.limit or next != after)
+                return error.InvalidManagedFileWorkPage;
+        }
+    }
+};
+
+const work_key_prefix = "\x00\x00__metadata_derived__:managed_file_work:v1:";
+
+pub fn isWorkKey(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, work_key_prefix);
+}
+
+pub fn workGroupPrefix(buf: []u8, group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, work_key_prefix ++ "{d}:", .{group});
+}
+
+pub fn workStorePrefix(buf: []u8, group: u64, store: u64, root: u128) ![]const u8 {
+    return std.fmt.bufPrint(buf, work_key_prefix ++ "{d}:{x:0>16}:{x:0>32}:", .{ group, store, root });
+}
+
+pub fn workKey(buf: []u8, group: u64, store: u64, root: u128, range: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, work_key_prefix ++ "{d}:{x:0>16}:{x:0>32}:{x:0>16}", .{ group, store, root, range });
+}
+
+pub fn indexWork(txn: anytype, entry: Entry) !void {
+    const plan = entry.plan;
+    if (plan.cohort_digest == null) return;
+    var buf: [160]u8 = undefined;
+    const key = try workKey(&buf, plan.group.metadata_group_id, plan.identity.store_id, plan.identity.root_incarnation, plan.group.group_id);
+    var value: [40]u8 = undefined;
+    std.mem.writeInt(u64, value[0..8], plan.group.namespace.table_id, .big);
+    value[8..24].* = plan.expected.file_id;
+    std.mem.writeInt(u64, value[24..32], if (entry.installed) |ack| ack.root.reporter_incarnation else 0, .big);
+    if (entry.liveRotationWork()) |sequence| {
+        std.mem.writeInt(u64, value[32..40], sequence, .big);
+        return txn.put(key, &value);
+    }
+    try txn.put(key, value[0..32]);
+}
+
+pub fn readWork(prefix_bytes: []const u8, key: []const u8, value: []const u8) !WorkItem {
+    if (!std.mem.startsWith(u8, key, prefix_bytes) or !validKeyId(key[prefix_bytes.len..]) or (value.len != 32 and value.len != 40))
+        return error.InvalidDerivedCatalogIndex;
+    const group = std.fmt.parseInt(u64, key[prefix_bytes.len..], 16) catch return error.InvalidDerivedCatalogIndex;
+    const table = std.mem.readInt(u64, value[0..8], .big);
+    const reporter = std.mem.readInt(u64, value[24..32], .big);
+    const work = if (value.len == 40) std.mem.readInt(u64, value[32..40], .big) else null;
+    if (work == 0) return error.InvalidDerivedCatalogIndex;
+    if (table == 0 or std.mem.allEqual(u8, value[8..24], 0) or !local.common_group_ids.isDataGroupId(group))
+        return error.InvalidDerivedCatalogIndex;
+    return .{
+        .range_group = group,
+        .table_id = table,
+        .file_id = value[8..24].*,
+        .installed_reporter = if (reporter == 0) null else reporter,
+        .rotation_work = work,
+    };
+}
+
+pub const max_ticket_bytes = 2 * birth.max_command_bytes;
+
+pub const Ticket = struct {
+    authority: birth.RangeAuthority,
+    entry: Entry,
+    reporter: u64,
+    rotation_pq_key_id: ?[32]u8 = null,
+
+    pub fn jsonStringify(self: Ticket, stream: anytype) @TypeOf(stream.*).Error!void {
+        if (self.rotation_pq_key_id) |id| return stream.write(.{ .authority = self.authority, .entry = self.entry, .reporter = self.reporter, .rotation_pq_key_id = id });
+        return stream.write(.{ .authority = self.authority, .entry = self.entry, .reporter = self.reporter });
+    }
+
+    pub fn validate(self: Ticket, a: std.mem.Allocator) !void {
+        const plan = self.entry.plan;
+        try self.authority.pending.validate(a);
+        try plan.validate();
+        try self.authority.requireInitialBounds(a);
+        if (self.reporter == 0 or plan.cohort_digest == null or !self.authority.pending.reserve_ranges or
+            !std.meta.eql(plan.group, self.authority.binding())) return error.StoreRootEnrollmentChanged;
+        try self.authority.pending.requireReplicaPolicy(a, plan.group.metadata_group_id, plan.group.metadata_incarnation, plan.group.namespace.table_id, plan.primary_policy, plan.policy_id, plan.policy_digest);
+        if (self.entry.installed) |ack| {
+            if (!std.meta.eql(ack.root.identity, plan.identity) or ack.root.authority != .raft or
+                ack.root.authority.raft != plan.replica_id or ack.root.native_pin != null) return error.StoreRootEnrollmentChanged;
+            try plan.expected.confirm(plan.expected.owner_binding, ack.file);
+            try ack.root.verify(ack.file.installedDigest());
+        }
+    }
+};
+
+pub const max_bootstrap_ticket_bytes = max_ticket_bytes + 2 * replica_cohort.max_bytes + 2048;
+
+pub const BootstrapTicket = struct {
+    file: Ticket,
+    /// Preserve the exact committed bytes for verification against the file
+    /// reservation's digest, even across JSON readers and catalog upgrades.
+    cohort_json: []const u8,
+
+    /// Authenticate the ordered cohort against the file commitment and
+    /// the original store request.
+    /// The file plan records the local slot. Its index in the cohort is
+    /// stable across reporter changes on the same enrolled root.
+    pub fn verifiedCohort(self: BootstrapTicket, a: std.mem.Allocator, request: TicketRequest) !std.json.Parsed(replica_cohort.Cohort) {
+        try request.verify(.bootstrap);
+        const plan = self.file.entry.plan;
+        if (self.file.reporter != request.reporter or plan.group.metadata_group_id != request.metadata_group or
+            plan.group.group_id != request.range_group or !std.meta.eql(plan.identity, request.identity))
+            return error.StoreRootEnrollmentChanged;
+        try self.file.validate(a);
+        try self.file.entry.validateRotation(a);
+        if (self.cohort_json.len == 0 or self.cohort_json.len > replica_cohort.max_bytes or
+            !std.crypto.timing_safe.eql([32]u8, replica_cohort.durableDigest(self.cohort_json), plan.cohort_digest.?))
+            return error.StoreRootEnrollmentChanged;
+        const parsed = try replica_cohort.checked(a, self.cohort_json);
+        errdefer parsed.deinit();
+        try parsed.value.requireAuthority(a, self.file.authority);
+        const replicas = parsed.value.replicas;
+        if (plan.replica_id > replicas.len or !std.meta.eql(replicas[@intCast(plan.replica_id - 1)].identity, request.identity))
+            return error.StoreRootEnrollmentChanged;
+        return parsed;
+    }
+
+    pub fn voterIds(self: BootstrapTicket, a: std.mem.Allocator, request: TicketRequest) ![]u64 {
+        const parsed = try self.verifiedCohort(a, request);
+        defer parsed.deinit();
+        return parsed.value.voterIds(a);
+    }
+};
+
+pub fn prefix(buffer: []u8, group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "metadata:{x:0>16}:managed-table-file:", .{group});
+}
+
+/// Match only canonical file-journal addresses in the metadata command log.
+pub fn isRecordKey(key: []const u8) bool {
+    const start = "metadata:";
+    const kind = ":managed-table-file:";
+    if (!std.mem.startsWith(u8, key, start) or key.len != start.len + 16 + kind.len + 16 * 3 + 2)
+        return false;
+    const group_end = start.len + 16;
+    if (!std.mem.eql(u8, key[group_end..][0..kind.len], kind)) return false;
+    if (!validKeyId(key[start.len..group_end])) return false;
+    var segments = std.mem.splitScalar(u8, key[group_end + kind.len ..], ':');
+    while (segments.next()) |id| if (!validKeyId(id)) return false;
+    return true;
+}
+
+fn validKeyId(id: []const u8) bool {
+    if (id.len != 16 or std.mem.allEqual(u8, id, '0')) return false;
+    for (id) |digit| if (!std.ascii.isDigit(digit) and (digit < 'a' or digit > 'f')) return false;
+    return true;
+}
+
+pub const RotationWrappingKeyRefs = struct {
+    file: [32]u8,
+    field: [32]u8,
+
+    pub fn init(file: []const u8, field: []const u8) !RotationWrappingKeyRefs {
+        const Keyring = local.common_secret_keyring.Keyring;
+        try local.common_secret_contract.validateName(file);
+        try local.common_secret_contract.validateName(field);
+        return .{ .file = Keyring.idFingerprint(file), .field = Keyring.idFingerprint(field) };
+    }
+
+    fn validate(self: RotationWrappingKeyRefs) !void {
+        if (std.mem.allEqual(u8, &self.file, 0) or std.mem.allEqual(u8, &self.field, 0))
+            return error.StoreRootEnrollmentChanged;
+    }
+};
+
+/// Authorize one exact retained checkpoint and set of successor wrappers
+/// for this installed replica. The reservation does not select a new primary.
+pub const Rotation = struct {
+    sequence: u64,
+    predecessor_sha256: [32]u8,
+    cut_term: u64,
+    cut_index: u64,
+    manifest_sha256: [32]u8,
+    wrapping_sha256: [32]u8,
+    resume_cutover: bool = false,
+    confirm_selection: bool = false,
+    previous_selected_sequence: ?u64 = null,
+    live: bool = false,
+    local_capture: bool = false,
+    wrapping_key_refs: ?RotationWrappingKeyRefs = null,
+
+    pub fn nativeJsonSkipField(self: Rotation, comptime field: []const u8) bool {
+        return (std.mem.eql(u8, field, "resume_cutover") and !self.resume_cutover) or
+            (std.mem.eql(u8, field, "confirm_selection") and !self.confirm_selection) or
+            (std.mem.eql(u8, field, "previous_selected_sequence") and self.previous_selected_sequence == null) or
+            (std.mem.eql(u8, field, "live") and !self.live) or
+            (std.mem.eql(u8, field, "local_capture") and !self.local_capture) or
+            (std.mem.eql(u8, field, "wrapping_key_refs") and self.wrapping_key_refs == null);
+    }
+
+    pub fn jsonStringify(self: Rotation, stream: anytype) @TypeOf(stream.*).Error!void {
+        try enrollment.writeFields(self, stream);
+    }
+
+    fn validate(self: Rotation, plan: Plan) !void {
+        if (self.local_capture and self.wrapping_key_refs == null) return error.StoreRootEnrollmentChanged;
+        if (self.wrapping_key_refs) |wrapping| {
+            if (!self.live) return error.StoreRootEnrollmentChanged;
+            try wrapping.validate();
+        }
+        if (self.previous_selected_sequence) |previous| {
+            if (!self.confirm_selection or previous == 0 or previous >= self.sequence) return error.StoreRootEnrollmentChanged;
+        }
+        if ((self.live and !self.confirm_selection) or (self.confirm_selection and !self.resume_cutover) or plan.cohort_digest == null or self.sequence == 0 or self.cut_term == 0 or self.cut_index == 0 or
+            std.mem.allEqual(u8, &self.predecessor_sha256, 0) or std.mem.allEqual(u8, &self.manifest_sha256, 0) or
+            std.mem.allEqual(u8, &self.wrapping_sha256, 0)) return error.StoreRootEnrollmentChanged;
+    }
+
+    pub fn requireLocalCapture(self: Rotation, sequence: u64, term: u64, index: u64, manifest_sha256: [32]u8) !void {
+        if (!self.local_capture or !self.live or !self.confirm_selection or !self.resume_cutover or
+            sequence == 0 or self.sequence != sequence or self.cut_term != term or self.cut_index != index or
+            !std.crypto.timing_safe.eql([32]u8, self.manifest_sha256, manifest_sha256) or
+            std.mem.allEqual(u8, &self.predecessor_sha256, 0) or std.mem.allEqual(u8, &self.wrapping_sha256, 0))
+            return error.InvalidManagedApplyIdentity;
+        const refs = self.wrapping_key_refs orelse return error.InvalidManagedApplyIdentity;
+        try refs.validate();
+        if (self.previous_selected_sequence) |previous| {
+            if (previous == 0 or previous >= sequence) return error.InvalidManagedApplyIdentity;
+        }
+    }
+
+    pub fn wrappingDigest(file_key_id: []const u8, field_key_id: []const u8) ![32]u8 {
+        return local.common_config.primary_key_policy.managedReplicaWrappingDigest(file_key_id, field_key_id);
+    }
+
+    pub fn requireWrappingKeys(self: Rotation, file_key_id: []const u8, field_key_id: []const u8) !void {
+        const digest = try wrappingDigest(file_key_id, field_key_id);
+        if (!std.crypto.timing_safe.eql([32]u8, digest, self.wrapping_sha256)) return error.Forbidden;
+        if (self.wrapping_key_refs) |expected| {
+            const actual = try RotationWrappingKeyRefs.init(file_key_id, field_key_id);
+            if (!std.crypto.timing_safe.eql([32]u8, actual.file, expected.file) or
+                !std.crypto.timing_safe.eql([32]u8, actual.field, expected.field))
+                return error.Forbidden;
+        }
+    }
+};
+
+pub const LocalRotationRequest = struct {
+    store_id: u64,
+    sequence: u64,
+    file_key_id: []const u8,
+    field_key_id: []const u8,
+
+    pub const max_bytes = 16 * 1024;
+
+    pub fn validate(self: LocalRotationRequest) !void {
+        if (self.store_id == 0 or self.sequence == 0) return error.InvalidArgument;
+        try local.common_secret_contract.validateName(self.file_key_id);
+        try local.common_secret_contract.validateName(self.field_key_id);
+    }
+};
+
+pub const LocalRotationCancellation = struct {
+    store_id: u64,
+    sequence: u64,
+
+    pub fn validate(self: LocalRotationCancellation) !void {
+        if (self.store_id == 0 or self.sequence == 0) return error.InvalidArgument;
+    }
+};
+
+pub const RotationCommand = struct { plan: Plan, rotation: Rotation };
+pub const RotationDecision = union(enum) {
+    pending: Rotation,
+    committed: Rotation,
+    cancelled: Rotation,
+    superseded,
+};
+const signing = local.storage_db_root_signing_identity;
+pub const RotationCutover = RotationProof("antfly/managed-table/rotation-cutover/v1", "antfly/managed-table/rotation-cutover/v2");
+pub const RotationSelection = RotationProof("antfly/managed-table/rotation-selection/v1", "antfly/managed-table/rotation-selection/v2");
+pub const RotationCancellation = RotationProof("antfly/managed-table/rotation-cancellation/v1", "antfly/managed-table/rotation-cancellation/v2");
+
+fn RotationProof(comptime legacy_domain: []const u8, comptime hybrid_domain: []const u8) type {
+    const HybridProof = @import("owner_root_attestation.zig").Proof(hybrid_domain);
+    return struct {
+        const Self = @This();
+
+        reporter: u64,
+        signature: ?[64]u8 = null,
+        hybrid: ?HybridProof = null,
+
+        pub fn nativeJsonSkipField(self: Self, comptime field: []const u8) bool {
+            return (std.mem.eql(u8, field, "signature") and self.signature == null) or
+                (std.mem.eql(u8, field, "hybrid") and self.hybrid == null);
+        }
+
+        pub fn jsonStringify(self: Self, stream: anytype) @TypeOf(stream.*).Error!void {
+            try enrollment.writeFields(self, stream);
+        }
+
+        fn digest(a: std.mem.Allocator, intent: RotationCommand, reporter: u64) ![32]u8 {
+            const encoded = try std.json.Stringify.valueAlloc(a, .{ .intent = intent, .reporter = reporter }, .{});
+            defer a.free(encoded);
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            hash.update(legacy_domain ++ "\x00");
+            hash.update(encoded);
+            return hash.finalResult();
+        }
+
+        pub fn sign(a: std.mem.Allocator, intent: RotationCommand, reporter: u64, root: local.storage_db_root_signing_identity.State) !Self {
+            try intent.plan.validate();
+            try intent.rotation.validate(intent.plan);
+            if (reporter == 0 or root.root_incarnation != intent.plan.identity.root_incarnation or
+                !std.mem.eql(u8, &root.public_key, &intent.plan.identity.public_key)) return error.StoreRootEnrollmentChanged;
+            return .{ .reporter = reporter, .signature = try root.sign(&try digest(a, intent, reporter)) };
+        }
+
+        pub fn signHybrid(a: std.mem.Allocator, intent: RotationCommand, reporter: u64, generation: u64, root: signing.State, pq: *const signing.PqIdentity) !Self {
+            try intent.plan.validate();
+            try intent.rotation.validate(intent.plan);
+            const logical = try digest(a, intent, reporter);
+            const unsigned: HybridProof = .{
+                .identity = intent.plan.identity.legacy(),
+                .reporter_incarnation = reporter,
+                .replica_id = intent.plan.replica_id,
+                .root_generation = generation,
+                .signature = undefined,
+            };
+            var proof = try unsigned.sign(root, logical);
+            try proof.countersign(pq, logical);
+            return .{ .reporter = reporter, .hybrid = proof };
+        }
+
+        fn verify(self: Self, a: std.mem.Allocator, intent: RotationCommand, reporter: u64, generation: u64, public: ?*const signing.PqPublicKey) !void {
+            if (self.reporter == 0 or self.reporter != reporter) return error.StoreRootEnrollmentChanged;
+            const logical = try digest(a, intent, reporter);
+            if (self.hybrid) |proof| {
+                if (self.signature != null or proof.mldsa87 == null or
+                    !std.meta.eql(proof.identity, intent.plan.identity.legacy()) or proof.reporter_incarnation != reporter or
+                    proof.replica_id != intent.plan.replica_id or proof.root_generation != generation) return error.Forbidden;
+                if (public) |verifier| {
+                    proof.verifyPq(verifier, logical) catch return error.Forbidden;
+                } else proof.verify(logical) catch return error.Forbidden;
+            } else {
+                if (public != null) return error.Forbidden;
+                signing.verify(intent.plan.identity.public_key, &logical, self.signature orelse return error.Forbidden) catch return error.Forbidden;
+            }
+        }
+
+        pub fn verifyHybrid(self: Self, a: std.mem.Allocator, intent: RotationCommand, reporter: u64, generation: u64, public: *const signing.PqPublicKey) !void {
+            try self.verify(a, intent, reporter, generation, public);
+        }
+    };
+}
+
+pub const RotationState = struct {
+    request: Rotation,
+    cancelled: bool = false,
+    cutover: ?RotationCutover = null,
+    cancel_recovery_requested: bool = false,
+    // A cancellation receipt and a successor selection are mutually exclusive.
+    completion: union(enum) {
+        none,
+        selected: RotationSelection,
+        cancel_recovered: RotationCancellation,
+    } = .none,
+
+    pub fn selectionDigest(self: RotationState, a: std.mem.Allocator) ![32]u8 {
+        if (self.completion != .selected) return error.StoreRootEnrollmentChanged;
+        const encoded = try std.json.Stringify.valueAlloc(a, self, .{});
+        defer a.free(encoded);
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/managed-table/selected-predecessor/v1\x00");
+        hash.update(encoded);
+        return hash.finalResult();
+    }
+
+    const Wire = struct {
+        request: Rotation,
+        cancelled: bool = false,
+        cutover: ?RotationCutover = null,
+        selected: ?RotationSelection = null,
+        cancel_recovery_requested: bool = false,
+        cancel_recovered: ?RotationCancellation = null,
+
+        fn decode(self: Wire) error{UnexpectedToken}!RotationState {
+            if (self.selected != null and self.cancel_recovered != null) return error.UnexpectedToken;
+            return .{
+                .request = self.request,
+                .cancelled = self.cancelled,
+                .cutover = self.cutover,
+                .cancel_recovery_requested = self.cancel_recovery_requested,
+                .completion = if (self.selected) |proof| .{ .selected = proof } else if (self.cancel_recovered) |proof| .{ .cancel_recovered = proof } else .none,
+            };
+        }
+    };
+
+    pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !RotationState {
+        return (try std.json.innerParse(Wire, a, source, options)).decode();
+    }
+
+    pub fn jsonParseFromValue(a: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) !RotationState {
+        return (try std.json.innerParseFromValue(Wire, a, value, options)).decode();
+    }
+
+    pub fn jsonStringify(self: RotationState, stream: anytype) @TypeOf(stream.*).Error!void {
+        switch (self.completion) {
+            .cancel_recovered => |proof| return stream.write(.{ .request = self.request, .cancelled = self.cancelled, .cancel_recovery_requested = self.cancel_recovery_requested, .cancel_recovered = proof }),
+            .selected => |proof| return stream.write(.{ .request = self.request, .cancelled = self.cancelled, .cutover = self.cutover, .selected = proof }),
+            .none => {},
+        }
+        if (self.cancel_recovery_requested) return stream.write(.{ .request = self.request, .cancelled = self.cancelled, .cancel_recovery_requested = true });
+        if (self.cutover) |cutover| return stream.write(.{ .request = self.request, .cancelled = self.cancelled, .cutover = cutover });
+        return stream.write(.{ .request = self.request, .cancelled = self.cancelled });
+    }
+};
+
+pub const Command = union(enum) {
+    reserve: Plan,
+    acknowledge: struct { plan: Plan, installed: Acknowledgment },
+    authorize_rotation: RotationCommand,
+    cancel_rotation: RotationCommand,
+    request_rotation_cancel_recovery: RotationCommand,
+    confirm_rotation_cancel_recovery: struct { intent: RotationCommand, proof: RotationCancellation },
+    commit_rotation: struct { intent: RotationCommand, proof: RotationCutover },
+    confirm_rotation_selection: struct { intent: RotationCommand, proof: RotationSelection },
+
+    pub fn rotationProtocolVersion(self: Command) ?u16 {
+        const protocol = @import("topology_protocol.zig");
+        if (self == .request_rotation_cancel_recovery or self == .confirm_rotation_cancel_recovery)
+            return protocol.managed_file_rotation_cancel_recovery_version;
+        if (self.rotationState()) |state| {
+            if (state.request.local_capture) return protocol.managed_file_local_rotation_version;
+            if (state.request.wrapping_key_refs != null) return protocol.managed_file_received_rotation_version;
+            if (state.request.live) return protocol.managed_file_live_rotation_version;
+        }
+        return switch (self) {
+            .authorize_rotation, .cancel_rotation => |intent| if (intent.rotation.previous_selected_sequence != null)
+                protocol.managed_file_successive_rotation_version
+            else if (intent.rotation.confirm_selection)
+                protocol.managed_file_rotation_selection_version
+            else if (intent.rotation.resume_cutover)
+                protocol.managed_file_rotation_resumable_version
+            else
+                protocol.managed_file_rotation_version,
+            .commit_rotation => |commit| if (commit.intent.rotation.previous_selected_sequence != null)
+                protocol.managed_file_successive_rotation_version
+            else if (commit.intent.rotation.confirm_selection)
+                protocol.managed_file_rotation_selection_version
+            else if (commit.intent.rotation.resume_cutover)
+                protocol.managed_file_rotation_resumable_version
+            else if (commit.proof.hybrid != null)
+                protocol.managed_file_rotation_cutover_pq_version
+            else
+                protocol.managed_file_rotation_cutover_version,
+            .confirm_rotation_selection => |ack| if (ack.intent.rotation.previous_selected_sequence != null)
+                protocol.managed_file_successive_rotation_version
+            else
+                protocol.managed_file_rotation_selection_version,
+            else => null,
+        };
+    }
+
+    pub fn requiresAdmin(self: Command) bool {
+        return self != .acknowledge and self != .commit_rotation and self != .confirm_rotation_selection and self != .confirm_rotation_cancel_recovery;
+    }
+
+    pub fn requiresLiveInstallation(self: Command) bool {
+        return (self == .authorize_rotation and self.authorize_rotation.rotation.previous_selected_sequence == null) or
+            (self == .commit_rotation and !self.commit_rotation.intent.rotation.resume_cutover);
+    }
+
+    pub fn plan(self: Command) Plan {
+        return switch (self) {
+            .reserve => |value| value,
+            .acknowledge => |ack| ack.plan,
+            .authorize_rotation, .cancel_rotation, .request_rotation_cancel_recovery => |rotation| rotation.plan,
+            .confirm_rotation_cancel_recovery => |ack| ack.intent.plan,
+            .commit_rotation => |commit| commit.intent.plan,
+            .confirm_rotation_selection => |ack| ack.intent.plan,
+        };
+    }
+
+    fn rotationState(self: Command) ?RotationState {
+        return switch (self) {
+            .authorize_rotation => |intent| .{ .request = intent.rotation },
+            .cancel_rotation => |intent| .{ .request = intent.rotation, .cancelled = true },
+            .request_rotation_cancel_recovery => |intent| .{ .request = intent.rotation, .cancelled = true, .cancel_recovery_requested = true },
+            .confirm_rotation_cancel_recovery => |ack| .{ .request = ack.intent.rotation, .cancelled = true, .cancel_recovery_requested = true, .completion = .{ .cancel_recovered = ack.proof } },
+            .commit_rotation => |commit| .{ .request = commit.intent.rotation, .cutover = commit.proof },
+            .confirm_rotation_selection => |ack| .{ .request = ack.intent.rotation, .completion = .{ .selected = ack.proof } },
+            else => null,
+        };
+    }
+};
+
+pub const Control = union(enum) { preflight: Command, observe: Command };
+pub const Status = struct { file_id: [16]u8, phase: enum { reserved, installed, rotation_authorized, rotation_cancelled, rotation_cancel_recovered, rotation_committed, rotation_selected } };
+
+pub const max_command_bytes = 16 * 1024;
+const max_record_bytes = 48 * 1024;
+
+pub fn validateCommand(a: std.mem.Allocator, bytes: []const u8) !void {
+    if (bytes.len == 0 or bytes.len > max_command_bytes) return error.CatalogCommandTooLarge;
+    const parsed = try std.json.parseFromSlice(Command, a, bytes, .{});
+    defer parsed.deinit();
+    const plan = parsed.value.plan();
+    try plan.validate();
+    if (parsed.value.rotationState()) |state| try state.request.validate(plan);
+}
+
+pub const Entry = struct {
+    plan: Plan,
+    installed: ?Acknowledgment,
+    rotation: ?RotationState = null,
+    previous_selection: ?RotationState = null,
+
+    pub fn jsonStringify(self: Entry, stream: anytype) @TypeOf(stream.*).Error!void {
+        if (self.previous_selection) |previous|
+            return stream.write(.{ .plan = self.plan, .installed = self.installed, .rotation = self.rotation, .previous_selection = previous });
+        if (self.rotation) |rotation| return stream.write(.{ .plan = self.plan, .installed = self.installed, .rotation = rotation });
+        return stream.write(.{ .plan = self.plan, .installed = self.installed });
+    }
+
+    fn validateRotation(self: Entry, a: std.mem.Allocator) !void {
+        const rotation = self.rotation orelse {
+            if (self.previous_selection != null) return error.StoreRootEnrollmentChanged;
+            return;
+        };
+        const installed = self.installed orelse return error.StoreRootEnrollmentChanged;
+        try self.verifyRotationState(a, rotation, null);
+        const predecessor = if (self.previous_selection) |previous| digest: {
+            try self.verifyRotationState(a, previous, null);
+            if (previous.completion != .selected or (previous.request.live and !rotation.request.live) or
+                rotation.request.previous_selected_sequence != previous.request.sequence or
+                rotation.request.cut_index < previous.request.cut_index or rotation.request.cut_term < previous.request.cut_term or
+                (rotation.request.cut_index == previous.request.cut_index and
+                    (rotation.request.cut_term != previous.request.cut_term or
+                        !std.crypto.timing_safe.eql([32]u8, rotation.request.manifest_sha256, previous.request.manifest_sha256))))
+                return error.StoreRootEnrollmentChanged;
+            if (previous.completion.selected.hybrid != null) {
+                if (rotation.cutover) |proof| if (proof.hybrid == null) return error.Forbidden;
+                if (rotation.completion == .selected and rotation.completion.selected.hybrid == null) return error.Forbidden;
+                if (rotation.completion == .cancel_recovered and rotation.completion.cancel_recovered.hybrid == null) return error.Forbidden;
+            }
+            break :digest try previous.selectionDigest(a);
+        } else digest: {
+            if (rotation.request.previous_selected_sequence != null) return error.StoreRootEnrollmentChanged;
+            break :digest installed.rotationPredecessorDigest();
+        };
+        if ((!rotation.cancelled or self.previous_selection != null) and
+            !std.crypto.timing_safe.eql([32]u8, rotation.request.predecessor_sha256, predecessor))
+            return error.StoreRootEnrollmentChanged;
+    }
+
+    fn verifyRotationState(self: Entry, a: std.mem.Allocator, rotation: RotationState, public: ?*const signing.PqPublicKey) !void {
+        try rotation.request.validate(self.plan);
+        const installed = self.installed orelse return error.StoreRootEnrollmentChanged;
+        if (rotation.cancel_recovery_requested and (!rotation.cancelled or !rotation.request.live))
+            return error.StoreRootEnrollmentChanged;
+        if (rotation.completion == .cancel_recovered) {
+            const proof = rotation.completion.cancel_recovered;
+            if (!rotation.cancel_recovery_requested) return error.StoreRootEnrollmentChanged;
+            try proof.verify(a, .{ .plan = self.plan, .rotation = rotation.request }, proof.reporter, installed.root.root_generation, if (proof.hybrid != null) public else null);
+        }
+        if (rotation.cutover) |proof| {
+            if (rotation.cancelled) return error.StoreRootEnrollmentChanged;
+            const reporter = if (rotation.request.resume_cutover) proof.reporter else installed.root.reporter_incarnation;
+            try proof.verify(a, .{ .plan = self.plan, .rotation = rotation.request }, reporter, installed.root.root_generation, if (proof.hybrid != null) public else null);
+        }
+        if (rotation.completion == .selected) {
+            const proof = rotation.completion.selected;
+            if (!rotation.request.confirm_selection or rotation.cutover == null or
+                (rotation.cutover.?.hybrid != null and proof.hybrid == null)) return error.StoreRootEnrollmentChanged;
+            try proof.verify(a, .{ .plan = self.plan, .rotation = rotation.request }, proof.reporter, installed.root.root_generation, if (proof.hybrid != null) public else null);
+        }
+    }
+
+    pub fn pendingRotation(self: Entry, a: std.mem.Allocator, sequence: u64) !Rotation {
+        return switch (try self.rotationDecision(a, sequence)) {
+            .pending, .committed => |rotation| rotation,
+            .cancelled, .superseded => error.StoreRootEnrollmentChanged,
+        };
+    }
+
+    pub fn rotationDecision(self: Entry, a: std.mem.Allocator, sequence: u64) !RotationDecision {
+        try self.validateRotation(a);
+        const state = self.rotation orelse return error.StoreRootEnrollmentChanged;
+        if (sequence == 0 or sequence > state.request.sequence) return error.StoreRootEnrollmentChanged;
+        if (sequence < state.request.sequence) {
+            if (self.previous_selection) |previous| {
+                if (sequence == previous.request.sequence) return .{ .committed = previous.request };
+                if (sequence < previous.request.sequence) return error.StoreRootEnrollmentChanged;
+            }
+            return .superseded;
+        }
+        if (state.cancelled) return .{ .cancelled = state.request };
+        if (state.cutover != null) return .{ .committed = state.request };
+        return .{ .pending = state.request };
+    }
+
+    pub fn committedRotation(self: Entry) ?Rotation {
+        return if (self.committedState()) |state| state.request else null;
+    }
+
+    fn committedState(self: Entry) ?RotationState {
+        if (self.rotation) |state| if (state.cutover != null) return state;
+        return self.previous_selection;
+    }
+
+    pub fn hasRotationCutover(self: Entry) bool {
+        return self.committedRotation() != null;
+    }
+
+    pub fn hasHybridRotationCutover(self: Entry) bool {
+        const state = self.rotation orelse return false;
+        const proof = state.cutover orelse return false;
+        return proof.hybrid != null;
+    }
+
+    pub fn hasHybridRotationSelection(self: Entry) bool {
+        const state = self.rotation orelse return false;
+        if (state.completion != .selected) return false;
+        const proof = state.completion.selected;
+        return proof.hybrid != null;
+    }
+
+    pub fn hasRotationSelection(self: Entry) bool {
+        const state = self.rotation orelse return false;
+        return state.completion == .selected;
+    }
+
+    /// Bind a local capture to the next exact reservation and authenticated
+    /// predecessor. Cut coordinates and the manifest are filled after capture.
+    pub fn localCaptureIntent(self: Entry, a: std.mem.Allocator, request: LocalRotationRequest) !Rotation {
+        try request.validate();
+        const installed = self.installed orelse return error.StoreRootEnrollmentChanged;
+        if (self.plan.identity.store_id != request.store_id) return error.StoreRootEnrollmentChanged;
+        const digest = try Rotation.wrappingDigest(request.file_key_id, request.field_key_id);
+        const refs = try RotationWrappingKeyRefs.init(request.file_key_id, request.field_key_id);
+        var predecessor = self.previous_selection;
+        if (self.rotation) |head| {
+            if (request.sequence == head.request.sequence and head.request.local_capture and !head.cancelled) {
+                try head.request.requireWrappingKeys(request.file_key_id, request.field_key_id);
+                return head.request;
+            }
+            if ((!head.cancelled and head.completion != .selected) or (head.cancel_recovery_requested and head.completion != .cancel_recovered) or head.request.sequence == std.math.maxInt(u64) or
+                request.sequence != head.request.sequence + 1) return error.StoreRootEnrollmentChanged;
+            if (head.completion == .selected) predecessor = head;
+        } else if (request.sequence != 1) return error.StoreRootEnrollmentChanged;
+        return .{
+            .sequence = request.sequence,
+            .predecessor_sha256 = if (predecessor) |selected| try selected.selectionDigest(a) else installed.rotationPredecessorDigest(),
+            .cut_index = 0,
+            .cut_term = 0,
+            .manifest_sha256 = @splat(0),
+            .wrapping_sha256 = digest,
+            .resume_cutover = true,
+            .confirm_selection = true,
+            .previous_selected_sequence = if (predecessor) |selected| selected.request.sequence else null,
+            .live = true,
+            .local_capture = true,
+            .wrapping_key_refs = refs,
+        };
+    }
+
+    pub fn hasLiveRotation(self: Entry) bool {
+        return if (self.rotation) |state| state.request.live else false;
+    }
+
+    pub fn pendingCancellationRecovery(self: Entry) ?Rotation {
+        const state = self.rotation orelse return null;
+        return if (state.cancel_recovery_requested and state.completion != .cancel_recovered) state.request else null;
+    }
+
+    pub fn liveRotationWork(self: Entry) ?u64 {
+        const state = self.rotation orelse return null;
+        if (self.pendingCancellationRecovery()) |intent| return intent.sequence;
+        return if (state.request.live and !state.cancelled and state.completion != .selected) state.request.sequence else null;
+    }
+
+    pub fn rotationProtocolVersion(self: Entry) ?u16 {
+        const state = self.rotation orelse return null;
+        const protocol = @import("topology_protocol.zig");
+        if (state.cancel_recovery_requested) return protocol.managed_file_rotation_cancel_recovery_version;
+        if (state.request.local_capture or (self.previous_selection != null and self.previous_selection.?.request.local_capture))
+            return protocol.managed_file_local_rotation_version;
+        if (state.request.wrapping_key_refs != null or (self.previous_selection != null and self.previous_selection.?.request.wrapping_key_refs != null))
+            return protocol.managed_file_received_rotation_version;
+        if (state.request.live or (self.previous_selection != null and self.previous_selection.?.request.live))
+            return protocol.managed_file_live_rotation_version;
+        if (state.request.previous_selected_sequence != null) return protocol.managed_file_successive_rotation_version;
+        if (state.request.confirm_selection) return protocol.managed_file_rotation_selection_version;
+        if (state.request.resume_cutover) return protocol.managed_file_rotation_resumable_version;
+        if (state.cutover) |proof| return if (proof.hybrid != null)
+            protocol.managed_file_rotation_cutover_pq_version
+        else
+            protocol.managed_file_rotation_cutover_version;
+        return protocol.managed_file_rotation_version;
+    }
+
+    pub fn hasHybridRotationProofs(self: Entry) bool {
+        if (self.hasHybridRotationCutover() or self.hasHybridRotationSelection()) return true;
+        if (self.rotation) |state| {
+            if (state.completion == .cancel_recovered and state.completion.cancel_recovered.hybrid != null) return true;
+        }
+        const previous = self.previous_selection orelse return false;
+        return previous.cutover.?.hybrid != null or previous.completion.selected.hybrid != null;
+    }
+
+    pub fn verifyHybridRotationProofs(self: Entry, a: std.mem.Allocator, public: *const signing.PqPublicKey) !void {
+        if (self.previous_selection) |previous| try self.verifyRotationState(a, previous, public);
+        if (self.rotation) |state| try self.verifyRotationState(a, state, public);
+    }
+
+    /// Snapshots may advance past retained proof history. They must preserve
+    /// the exact current commitment or prove an authenticated forward floor.
+    pub fn requireSnapshotRetainsRotation(self: Entry, prior: Entry) !void {
+        const old_head = prior.rotation orelse return;
+        const old_committed = prior.committedState();
+        if (!old_head.request.live and old_committed == null) return;
+        const new_head = self.rotation orelse return error.InvalidMetadataSnapshot;
+        if (!std.meta.eql(self.plan, prior.plan) or !std.meta.eql(self.installed, prior.installed) or
+            new_head.request.sequence < old_head.request.sequence or (old_head.request.live and !new_head.request.live))
+            return error.InvalidMetadataSnapshot;
+        if (new_head.request.sequence == old_head.request.sequence and
+            (!std.meta.eql(new_head.request, old_head.request) or (old_head.cancelled and !new_head.cancelled) or
+                (old_head.cancel_recovery_requested and !new_head.cancel_recovery_requested) or
+                (old_head.completion == .cancel_recovered and !std.meta.eql(old_head.completion, new_head.completion))))
+            return error.InvalidMetadataSnapshot;
+        const old = old_committed orelse return;
+        const next = self.committedState() orelse return error.InvalidMetadataSnapshot;
+        if (next.request.sequence < old.request.sequence) return error.InvalidMetadataSnapshot;
+        const retained = if (next.request.sequence == old.request.sequence) next else self.previous_selection orelse return error.InvalidMetadataSnapshot;
+        if (retained.request.sequence < old.request.sequence) return error.InvalidMetadataSnapshot;
+        if (retained.request.sequence == old.request.sequence) {
+            if (!std.meta.eql(retained.request, old.request) or !std.meta.eql(retained.cutover, old.cutover) or
+                (old.completion == .selected and !std.meta.eql(retained.completion, old.completion)))
+                return error.InvalidMetadataSnapshot;
+        } else if (retained.request.cut_index < old.request.cut_index or retained.request.cut_term < old.request.cut_term) {
+            return error.InvalidMetadataSnapshot;
+        }
+        // Fresh transitions on an enrolled root cannot downgrade either proof.
+        if (old.cutover.?.hybrid != null and (retained.cutover.?.hybrid == null or next.cutover.?.hybrid == null))
+            return error.InvalidMetadataSnapshot;
+        if (old.completion == .selected) {
+            if (old.completion.selected.hybrid != null and (retained.completion != .selected or retained.completion.selected.hybrid == null or
+                (next.request.sequence > old.request.sequence and next.cutover.?.hybrid == null)))
+                return error.InvalidMetadataSnapshot;
+        }
+    }
+
+    /// Only a pending reservation can be cancelled or committed. Only an
+    /// unchanged committed cutover can obtain a selection acknowledgment.
+    pub fn requireRotationTransition(self: Entry, previous: Entry) !void {
+        if (std.meta.eql(self.rotation, previous.rotation)) {
+            if (!std.meta.eql(self.previous_selection, previous.previous_selection)) return error.StoreRootEnrollmentChanged;
+            return;
+        }
+        var carried = previous.previous_selection;
+        const next = self.rotation orelse return error.StoreRootEnrollmentChanged;
+        if (next.completion == .cancel_recovered) {
+            var requested = next;
+            requested.completion = .none;
+            if (!requested.cancel_recovery_requested or !std.meta.eql(previous.rotation, @as(?RotationState, requested)))
+                return error.StoreRootEnrollmentChanged;
+        } else if (next.cancel_recovery_requested) {
+            const prior = previous.rotation orelse return error.StoreRootEnrollmentChanged;
+            if (prior.cutover != null or prior.cancel_recovery_requested or !std.meta.eql(prior.request, next.request))
+                return error.StoreRootEnrollmentChanged;
+        } else if (next.completion == .selected) {
+            var committed = next;
+            committed.completion = .none;
+            if (committed.cutover == null or !std.meta.eql(previous.rotation, @as(?RotationState, committed))) return error.StoreRootEnrollmentChanged;
+        } else if (next.cancelled or next.cutover != null) {
+            const prior = previous.rotation orelse return error.StoreRootEnrollmentChanged;
+            if (prior.cancelled or prior.cutover != null or !std.meta.eql(prior.request, next.request)) return error.StoreRootEnrollmentChanged;
+        } else {
+            if (previous.rotation) |prior| {
+                if ((!prior.cancelled and prior.completion != .selected) or (prior.cancel_recovery_requested and prior.completion != .cancel_recovered) or prior.request.sequence == std.math.maxInt(u64) or
+                    next.request.sequence != prior.request.sequence + 1)
+                    return error.StoreRootEnrollmentChanged;
+                if (prior.request.live and !next.request.live) return error.StoreRootEnrollmentChanged;
+                if (prior.completion == .selected) carried = prior;
+            } else if (next.request.sequence != 1) return error.StoreRootEnrollmentChanged;
+        }
+        if (!std.meta.eql(self.previous_selection, carried) or !std.meta.eql(self.installed, previous.installed))
+            return error.StoreRootEnrollmentChanged;
+    }
+};
+
+/// Restore validates the row address, exact reserved owner and any retained
+/// installed signature without relying on a live store or its key providers.
+pub fn validateStored(a: std.mem.Allocator, group: u64, address: []const u8, bytes: []const u8) !Entry {
+    if (bytes.len == 0 or bytes.len > max_record_bytes) return error.InvalidMetadataSnapshot;
+    const parsed = try std.json.parseFromSlice(Entry, a, bytes, .{});
+    defer parsed.deinit();
+    const entry = parsed.value;
+    try entry.plan.validate();
+    var buf: [192]u8 = undefined;
+    if (entry.plan.group.metadata_group_id != group or !std.mem.eql(u8, address, try entry.plan.key(&buf))) return error.InvalidMetadataSnapshot;
+    if (entry.installed) |ack| {
+        if (!std.meta.eql(ack.root.identity, entry.plan.identity) or ack.root.authority != .raft or ack.root.native_pin != null or
+            ack.root.authority.raft != entry.plan.replica_id) return error.InvalidMetadataSnapshot;
+        try entry.plan.expected.confirm(entry.plan.expected.owner_binding, ack.file);
+        try ack.root.verify(ack.file.installedDigest());
+    }
+    try entry.validateRotation(a);
+    return entry;
+}
+
+pub fn read(a: std.mem.Allocator, txn: anytype, plan: Plan) !?std.json.Parsed(Entry) {
+    var buf: [192]u8 = undefined;
+    const bytes = txn.get(try plan.key(&buf)) catch |err| switch (err) {
+        error.NotFound => return null,
+        else => return err,
+    };
+    const entry = try std.json.parseFromSlice(Entry, a, bytes, .{ .allocate = .alloc_always });
+    errdefer entry.deinit();
+    if (!std.meta.eql(entry.value.plan, plan)) return error.StoreRootEnrollmentChanged;
+    return entry;
+}
+
+/// Obtain the verified installed proof for an exact reservation and live
+/// placement without modifying the journal.
+pub fn requireInstalled(a: std.mem.Allocator, txn: anytype, plan: Plan, current: Placement, observed_registration: []const u8) !Acknowledgment {
+    try plan.requirePlacement(current, a, observed_registration);
+    const entry = (try read(a, txn, plan)) orelse return error.MetadataMutationOutcomeUnknown;
+    defer entry.deinit();
+    const installed = entry.value.installed orelse return error.MetadataMutationOutcomeUnknown;
+    _ = try installed.verify(a, current, observed_registration, plan.policy_id, plan.policy_digest, plan.expected);
+    return installed;
+}
+
+pub fn observeRotation(a: std.mem.Allocator, txn: anytype, command: Command, current: Placement, observed_registration: []const u8) !void {
+    const plan = command.plan();
+    const expected = command.rotationState().?;
+    if (command.requiresLiveInstallation()) {
+        _ = try requireInstalled(a, txn, plan, current, observed_registration);
+    } else try plan.requirePlacement(current, a, observed_registration);
+    const saved = (try read(a, txn, plan)) orelse return error.MetadataMutationOutcomeUnknown;
+    defer saved.deinit();
+    if (!matchesRotationCommand(saved.value, command, expected)) return error.MetadataMutationOutcomeUnknown;
+}
+
+fn matchesRotationCommand(saved: Entry, command: Command, expected: RotationState) bool {
+    var state = saved.rotation orelse return false;
+    switch (command) {
+        .commit_rotation => if (state.completion == .selected) {
+            state.completion = .none;
+        },
+        .confirm_rotation_selection => state.cutover = null,
+        .cancel_rotation => {
+            state.cancel_recovery_requested = false;
+            if (state.completion == .cancel_recovered) state.completion = .none;
+        },
+        .request_rotation_cancel_recovery => if (state.completion == .cancel_recovered) {
+            state.completion = .none;
+        },
+        else => {},
+    }
+    return std.meta.eql(state, expected);
+}
+
+/// Called within the metadata write transaction that resolved current placement
+/// and enrollment. Acknowledgment may only update an existing exact plan.
+pub fn apply(a: std.mem.Allocator, txn: anytype, command: Command, current: Placement, observed_registration: []const u8) !void {
+    const plan = command.plan();
+    try plan.requirePlacement(current, a, observed_registration);
+    var previous = try read(a, txn, plan);
+    defer if (previous) |*entry| entry.deinit();
+    var next: Entry = if (previous) |entry| entry.value else .{ .plan = plan, .installed = null };
+    switch (command) {
+        .reserve => if (previous != null) return,
+        .acknowledge => |ack| {
+            if (previous == null) return error.StoreRootEnrollmentChanged;
+            _ = try ack.installed.verify(a, current, observed_registration, plan.policy_id, plan.policy_digest, plan.expected);
+            if (std.meta.eql(next.installed, @as(?Acknowledgment, ack.installed))) return;
+            if (next.previous_selection != null or next.hasLiveRotation()) return error.StoreRootEnrollmentChanged;
+            if (next.rotation) |pending| if (!pending.cancelled) return error.StoreRootEnrollmentChanged;
+            next.installed = ack.installed;
+        },
+        .authorize_rotation, .cancel_rotation, .request_rotation_cancel_recovery, .confirm_rotation_cancel_recovery, .commit_rotation, .confirm_rotation_selection => {
+            const installed = next.installed orelse return error.StoreRootEnrollmentChanged;
+            if (command.requiresLiveInstallation())
+                _ = try installed.verify(a, current, observed_registration, plan.policy_id, plan.policy_digest, plan.expected);
+            var state = command.rotationState().?;
+            if (matchesRotationCommand(next, command, state)) return;
+            if (state.completion == .selected) {
+                const proof = state.completion.selected;
+                if (proof.reporter != current.reporter_incarnation) return error.StoreRootEnrollmentChanged;
+                const committed = next.rotation orelse return error.StoreRootEnrollmentChanged;
+                state.cutover = committed.cutover;
+            }
+            if (state.cutover) |proof| {
+                if (proof.reporter != current.reporter_incarnation) return error.StoreRootEnrollmentChanged;
+            }
+            if (state.completion == .cancel_recovered) {
+                const proof = state.completion.cancel_recovered;
+                if (proof.reporter != current.reporter_incarnation) return error.StoreRootEnrollmentChanged;
+            }
+            if (command == .authorize_rotation) {
+                if (next.rotation) |prior| if (prior.completion == .selected) {
+                    next.previous_selection = prior;
+                };
+            }
+            next.rotation = state;
+            try next.validateRotation(a);
+            try next.requireRotationTransition(previous.?.value);
+        },
+    }
+    const bytes = try std.json.Stringify.valueAlloc(a, next, .{});
+    defer a.free(bytes);
+    if (bytes.len > max_record_bytes) return error.CatalogCommandTooLarge;
+    var buf: [192]u8 = undefined;
+    try txn.put(try plan.key(&buf), bytes);
+}
+
+test "managed table file acknowledgment authenticates the physical owner and current registered replica" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    try tmp.dir.writeFile(io, .{ .sub_path = "disk.json", .data =
+        \\{"active":"disk","keys":[{"id":"disk","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "fields.json", .data =
+        \\{"active":"field","keys":[{"id":"field","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    var disk: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "disk.json", scratch) };
+    var fields: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "fields.json", scratch) };
+    const seed: [32]u8 = @splat(7);
+    const pubkey = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes();
+    const identity: enrollment.Identity = .{ .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .node_id = 3, .store_id = 5, .root_incarnation = 7, .public_key = pubkey };
+    const placement: Placement = .{ .identity = identity, .group = .{ .metadata_incarnation = identity.metadata_incarnation, .metadata_group_id = 1, .group_id = 11, .namespace = .{ .table_id = 7, .shard_id = 9, .range_id = 11 } }, .replica_id = 23, .reporter_incarnation = 1, .root_generation = 2 };
+    const owner_root: local.storage_db_root_signing_identity.State = .{ .root_incarnation = identity.root_incarnation, .seed = seed, .public_key = pubkey };
+    const observed = try std.json.Stringify.valueAlloc(scratch, identity, .{});
+    const replica = try identity.managedTableReplica(a, observed, placement.group);
+    const policy: storage.Policy = .{ .id = @splat(11), .database = "test", .table = "patients", .table_id = 7, .field = "notes", .generation = 1, .catalog_epoch = 4, .read_role = "reader", .write_role = "writer", .decrypt_role = "clinician", .proof_binding = .{ .namespace = "medical", .physical_name = "table:7" } };
+    const issuer = "test-issuer";
+    const secret = "11111111111111111111111111111111";
+    const digest = keys.managedTablePolicyDigest(try std.json.Stringify.valueAlloc(scratch, policy, .{}), issuer, null);
+    const reserved = try storage.EnrollmentReservation.createForOwner(a, io, policy, issuer, null, secret, replica);
+    const expected: keys.ManagedFileExpectation = .{ .owner_binding = try replica.bindFile(policy.table_id, policy.id, digest), .file_id = reserved.file_id, .installed_digest = reserved.installed_digest.? };
+    var auth: std.atomic.Value(u64) = .init(8);
+    const cfg: storage.Config = .{ .policy = policy, .issuer = issuer, .signing_secret = secret, .auth_revision = &auth, .file_keys = disk.provider(), .field_keys = fields.provider(), .replica = replica, .enrollment = .{ .reserved = reserved } };
+    const path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "replica.aflite" });
+    const table = try storage.Table.provision(a, io, path, cfg);
+    defer table.close();
+    const ack = try Acknowledgment.fromOwner(a, .{ .document = table }, secret, placement, observed, policy.id, digest, expected, owner_root);
+    try std.testing.expectEqual(reserved.file_id, try ack.verify(a, placement, observed, policy.id, digest, expected));
+    var obsolete = placement;
+    obsolete.replica_id += 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, ack.verify(a, obsolete, observed, policy.id, digest, expected));
+    obsolete = placement;
+    obsolete.root_generation += 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, ack.verify(a, obsolete, observed, policy.id, digest, expected));
+    var forged = ack;
+    forged.root.signature[0] ^= 1;
+    try std.testing.expectError(error.InvalidGenerationPublication, forged.verify(a, placement, observed, policy.id, digest, expected));
+    var changed = owner_root;
+    changed.root_incarnation += 1;
+    try std.testing.expectError(error.InvalidGenerationPublication, Acknowledgment.fromOwner(a, .{ .document = table }, secret, placement, observed, policy.id, digest, expected, changed));
+    const plan: Plan = .{ .identity = identity, .group = placement.group, .replica_id = placement.replica_id, .primary_policy = @splat(17), .policy_id = policy.id, .policy_digest = digest, .expected = expected };
+    const journal_path = try std.fs.path.joinZ(scratch, &.{ std.fs.path.dirname(disk.path).?, "metadata" });
+    {
+        var journal = try local.storage_docstore.DocStore.open(a, journal_path, .{});
+        defer journal.close();
+        var txn = try journal.beginWriteTxn();
+        errdefer txn.abort();
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, apply(a, &txn, .{ .acknowledge = .{ .plan = plan, .installed = ack } }, placement, observed));
+        try apply(a, &txn, .{ .reserve = plan }, placement, observed);
+        try apply(a, &txn, .{ .reserve = plan }, placement, observed);
+        try txn.commit();
+    }
+    {
+        var journal = try local.storage_docstore.DocStore.open(a, journal_path, .{});
+        defer journal.close();
+        var txn = try journal.beginWriteTxn();
+        errdefer txn.abort();
+        var other_plan = plan;
+        other_plan.expected.file_id[0] ^= 1;
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, apply(a, &txn, .{ .reserve = other_plan }, placement, observed));
+        const pending = (try read(a, &txn, plan)).?;
+        defer pending.deinit();
+        try std.testing.expect(pending.value.installed == null);
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, requireInstalled(a, &txn, plan, placement, observed));
+        try std.testing.expectError(error.InvalidGenerationPublication, apply(a, &txn, .{ .acknowledge = .{ .plan = plan, .installed = forged } }, placement, observed));
+        try apply(a, &txn, .{ .acknowledge = .{ .plan = plan, .installed = ack } }, placement, observed);
+        try apply(a, &txn, .{ .acknowledge = .{ .plan = plan, .installed = ack } }, placement, observed);
+        try txn.commit();
+    }
+    {
+        var journal = try local.storage_docstore.DocStore.open(a, journal_path, .{});
+        defer journal.close();
+        var txn = try journal.beginReadTxn();
+        defer txn.abort();
+        const restored = (try read(a, &txn, plan)).?;
+        defer restored.deinit();
+        try std.testing.expect(std.meta.eql(ack, restored.value.installed.?));
+        try std.testing.expect(std.meta.eql(ack, try requireInstalled(a, &txn, plan, placement, observed)));
+        var stale = placement;
+        stale.reporter_incarnation += 1;
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, requireInstalled(a, &txn, plan, stale, observed));
+    }
+    try tmp.dir.deleteFile(io, "fields.json");
+    try std.testing.expectError(error.Unavailable, Acknowledgment.fromOwner(a, .{ .document = table }, secret, placement, observed, policy.id, digest, expected, owner_root));
+}

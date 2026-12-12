@@ -1508,6 +1508,8 @@ components:
       properties:
         read_requirements:
           $ref: '#/components/schemas/ReadRequirements'
+        managed_write:
+          $ref: '#/components/schemas/SQLManagedWriteRequest'
         parameters:
           type: array
           maxItems: 1024
@@ -1696,6 +1698,17 @@ components:
           type: string
           pattern: '^[0-9a-f]{64}$'
           description: Ed25519 public key in lowercase hex.
+        pq_key_id:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Fingerprint of the ML-DSA-87 store-root verifier to enroll or observe.
+    StoreRootMldsa87Binding:
+      type: object
+      additionalProperties: false
+      required: [public_key, signature]
+      properties:
+        public_key: {type: string, minLength: 5184, maxLength: 5184, pattern: '^[0-9a-f]+$'}
+        signature: {type: string, minLength: 9254, maxLength: 9254, pattern: '^[0-9a-f]+$'}
     StoreRootEnrollmentRequest:
       type: object
       additionalProperties: false
@@ -1706,6 +1719,9 @@ components:
           type: string
           pattern: '^[0-9a-f]{128}$'
           description: Ed25519 proof-of-possession signature in lowercase hex.
+        mldsa87:
+          $ref: '#/components/schemas/StoreRootMldsa87Binding'
+          description: Proof from the new key, required when the identity specifies pq_key_id.
     SQLRequest:
       type: object
       additionalProperties: false
@@ -1754,6 +1770,51 @@ components:
           type: string
           pattern: '^[0-9a-fA-F]{32}$'
           description: Durable idle HTTP connection. Its scope and settings are inherited; active transaction IDs cannot be bypassed by omitting session_id. DISCARD ALL requires this identity and is rejected while a transaction is active or uncertain.
+        managed_write:
+          $ref: '#/components/schemas/SQLManagedWriteRequest'
+    SQLManagedWriteRequest:
+      type: object
+      additionalProperties: false
+      required: [action]
+      description: |
+        Optional receipt protocol for a single exact-key autocommit write
+        to an enrolled protected relational table. Use the same statement
+        text, positional scalar values and namespace on every request.
+        Omit session_id, connection_id and read_requirements.
+      properties:
+        action:
+          type: string
+          enum: [prepare, execute, observe]
+          description: Prepare returns a ticket without executing SQL. Execute submits the write or returns its recorded result. Observe resolves the ticket without submitting the write.
+        ticket:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{86}$'
+          description: Ticket returned by prepare. Required for execute and observe. Omit for prepare.
+    SQLManagedWriteResult:
+      type: object
+      additionalProperties: false
+      required: [state]
+      properties:
+        state:
+          type: string
+          enum: [prepared, unknown, expired, intent_conflict, committed]
+          description: An unknown receipt leaves open whether a submission may still commit.
+        ticket:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{86}$'
+          description: Ticket to retain before submitting the write. Present on preparation.
+        term:
+          type: string
+          pattern: '^[1-9][0-9]{0,19}$'
+          description: Original committed Raft term as a decimal string.
+        index:
+          type: string
+          pattern: '^[1-9][0-9]{0,19}$'
+          description: Original committed Raft index as a decimal string.
+        outcome:
+          type: string
+          enum: [applied, no_match, version_conflict, duplicate_key, value_too_large]
+          description: Original terminal result when the state is committed.
     SQLNotification:
       type: object
       additionalProperties: false
@@ -1880,6 +1941,8 @@ components:
           description: SQL command completion tag.
         mutation_outcome:
           $ref: "#/components/schemas/SQLMutationOutcome"
+        managed_write:
+          $ref: "#/components/schemas/SQLManagedWriteResult"
         ddl_receipt:
           $ref: "#/components/schemas/SQLDDLReceipt"
         catalog_receipt:
@@ -1934,7 +1997,7 @@ components:
           description: Native staging job for an atomic schema rewrite or TRUNCATE generation barrier. table_id identifies the source generation. Poll the job; pending or admission_unknown is not completed DDL and must not be replayed.
         idempotency_key:
           type: string
-          description: Durable retry identity for an admitted or uncertain schema rewrite. Retain it with restore_job_id when reconciling admission; do not replay the DDL.
+          description: Durable retry identity for a schema rewrite or managed enrollment. For a schema rewrite, retain it with restore_job_id for status checks. For managed enrollment, reuse this value in the exact CREATE TABLE statement to resume the reservation.
         fk_generation_publication_id:
           type: string
           pattern: "^[0-9a-f]{32}$"
@@ -1943,6 +2006,16 @@ components:
           $ref: "indexes.yaml#/components/schemas/IndexPublicationToken"
         schema_validation_token:
           $ref: "#/components/schemas/SchemaValidationToken"
+        enrolled_file_id:
+          type: string
+          pattern: "^[0-9a-f]{32}$"
+          description: Authenticated physical Lite file ID recorded when a managed table becomes ready. Stable snapshots and wrapping-key rotation preserve this ID.
+        managed_installation_digest:
+          type: string
+          minLength: 64
+          maxLength: 64
+          pattern: "^[0-9a-f]{64}$"
+          description: Authenticated digest of the published distributed managed table installation across all enrolled shards and replicas.
     SchemaValidationToken:
       type: string
       minLength: 182
@@ -5243,6 +5316,14 @@ components:
             Explicit ownership choice. vector_store requires a fresh local single-shard
             standalone table without HA or replication. An explicit empty storage
             object keeps primary_lsm; omit the storage object to use the deployment default.
+        primary_key_policy_id:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          description: >-
+            Operator-configured key policy for an encrypted local document primary
+            in default.public. Requires enrolled data stores and an active native
+            primary protocol. Initial indexes must be empty or omitted. Retry an
+            unconfirmed creation using the same table name and definition.
     CreateTableRequest:
       type: object
       properties:
@@ -8286,6 +8367,14 @@ components:
         - location
         - connection
       properties:
+        destination_primary_key_policy_id:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          description: >-
+            Restore an encrypted native document backup into a new table in
+            default.public using this operator-configured destination key
+            policy. The job pins the published backup generation and rejects
+            a destination already reserved for a different restore.
         routine_mappings:
           type: array
           maxItems: 256
@@ -16455,7 +16544,9 @@ paths:
         Uses the stored statement, namespace and immutable binding identities.
         Resource admission linearizes when its durable record is loaded; a later
         close or expiry does not cancel that already admitted execution. Mutation
-        outcomes must be reconciled rather than replayed after ambiguous errors.
+        outcomes with a managed write ticket can be observed or retried using
+        the same ticket and bound parameters. Other ambiguous mutation outcomes
+        require reconciliation before another submission.
       x-antfly-client-request-policy:
         max_retries: 0
         follow_redirects: false
@@ -17947,6 +18038,10 @@ paths:
                 $ref: "#/components/schemas/RestoreJob"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Destination table administration permission required
+        "404":
+          $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Conflict"
         "422":
@@ -18269,10 +18364,25 @@ paths:
               - leader_lease
               - stale
             default: read_index
+        - name: decrypt
+          in: query
+          required: false
+          description: |
+            Return protected fields from a published managed document table.
+            Requires table read permission and the table's live reader and
+            decrypt roles. If false or omitted, protected fields are redacted.
+            Ordinary document tables reject true.
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: Record found
           headers:
+            Cache-Control:
+              description: Managed document responses use private, no-store.
+              schema:
+                type: string
             X-Antfly-Version:
               description: |
                 Version token for this document. Use this value in OCC transaction
@@ -18287,6 +18397,8 @@ paths:
                 additionalProperties: true
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Managed document read or decryption denied.
         "404":
           $ref: "#/components/responses/NotFound" # If table or key not found
         "500":
@@ -21056,6 +21168,14 @@ paths:
                 $ref: "#/components/schemas/RestoreJob"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Destination table administration permission required
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "503":
+          $ref: "#/components/responses/RestoreAdmissionUnavailable"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -21120,10 +21240,25 @@ paths:
           schema:
             type: string
             enum: [read_index, stale]
+        - name: decrypt
+          in: query
+          required: false
+          description: |
+            Return protected fields from a published managed document table.
+            Requires table read permission and the table's live reader and
+            decrypt roles. If false or omitted, protected fields are redacted.
+            Ordinary document tables reject true.
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: Record found
           headers:
+            Cache-Control:
+              description: Managed document responses use private, no-store.
+              schema:
+                type: string
             X-Antfly-Version:
               description: Version token for this document.
               schema:
@@ -21135,6 +21270,8 @@ paths:
                 additionalProperties: true
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Managed document read or decryption denied.
         "404":
           $ref: "#/components/responses/NotFound"
         "500":

@@ -39,6 +39,12 @@ pub const Row = struct {
     key: []u8,
     /// JSON document.
     value: []u8,
+    /// The trusted reader obtained this entire value from primary storage.
+    primary_image: bool = false,
+
+    fn lineageDigest(self: Row, enabled: bool) ?store.Digest {
+        return if (enabled and self.primary_image) store.sourceRowDigest(self.value) else null;
+    }
 };
 
 pub const Page = struct {
@@ -56,6 +62,13 @@ pub const Page = struct {
     }
 };
 
+pub const CapturedArtifactInputs = struct {
+    values_json: []const u8,
+    inherited_source_table_ids: []const []const u8,
+    complete: bool,
+    inherited_rows: ?[]const store.BoundSourceRow = null,
+};
+
 pub const Reader = struct {
     ptr: *anyopaque,
     /// Immutable identity of the enrichment's own table ("" when the host has
@@ -71,6 +84,14 @@ pub const Reader = struct {
     /// `{"<artifact>": value|null}` (asset: parsed JSON or text; chunk:
     /// array of payloads; embedding: vector).
     artifacts_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror![]u8 = null,
+    /// Callers enable this only when the publication owner can retain the
+    /// inherited audience and the source owner can attest it.
+    artifact_inputs_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror!CapturedArtifactInputs = null,
+    artifact_inputs_ready_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator) anyerror!bool = null,
+    capture_document_rows: bool = false,
+    row_evidence_ready_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator) anyerror!bool = null,
+    artifact_input_row_evidence_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror!CapturedArtifactInputs = null,
+    inherited_rows_ready_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator) anyerror!bool = null,
     /// Storage-engine evaluation of lowered row filters (`{"row":...}` tree
     /// nodes). Required when a declaration has any.
     row_filter: ?ctx.RowFilter = null,
@@ -124,6 +145,9 @@ pub const Limits = struct {
     /// plus a floor. Exceeding it fails explicitly instead of truncating.
     scan_factor: u32 = 8,
     scan_floor: u32 = 1024,
+    /// Local publishers can always capture rows obtained from primary storage.
+    /// Replicated publishers use the negotiated reader capability.
+    capture_document_rows: bool = false,
 };
 
 pub const Resolution = struct {
@@ -134,6 +158,9 @@ pub const Resolution = struct {
     absent: []const store.ManifestInput,
     /// `{"<table_id>":"<position>",...}` sorted by table id.
     frontier: []const u8,
+    inherited_source_table_ids: []const []const u8,
+    inherited_audience_complete: bool,
+    inherited_rows: []const store.BoundSourceRow,
     /// Exact subscription set after reading: bound tuples plus nodes and
     /// members discovered while traversing, with residual values updated
     /// (top-N boundaries). Register before publishing.
@@ -292,15 +319,52 @@ pub fn queryEnvelopeAlloc(alloc: Allocator, bound: *const ctx.Bound) ![]u8 {
 /// Resolve every bound source and render the producer input. Errors:
 /// `RequiredContextMissing`, `ContextBudgetExceeded` (explicit refusal, never
 /// truncated output) and any host read error.
-pub fn resolveAlloc(alloc: Allocator, reader: Reader, bindings: *const ctx.Bindings, limits: Limits) !Resolution {
+pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Bindings, limits: Limits) !Resolution {
     var arena = std.heap.ArenaAllocator.init(alloc);
     errdefer arena.deinit();
     const a = arena.allocator();
+    var reader = host;
+    var capture_row_images = limits.capture_document_rows;
+    if (reader.row_evidence_ready_fn) |ready| {
+        for (bindings.items) |bound| {
+            const reads_primary = switch (bound.source.kind) {
+                .document => bound.key != null,
+                .graph => bound.start != null,
+                .query => !bound.unsatisfiable,
+                .search => !bound.unsatisfiable and bound.source.search.request.len != 0,
+            };
+            if (!reads_primary) continue;
+            capture_row_images = try ready(reader.ptr, a);
+            break;
+        }
+    }
+    if (reader.artifact_inputs_ready_fn) |ready| {
+        reader.artifact_inputs_fn = null;
+        for (bindings.items) |bound| {
+            const source = bound.source;
+            const reads_generated_edges = source.kind == .graph and source.graph.include_generated;
+            if (source.artifact_names.len == 0 and !reads_generated_edges) continue;
+            if (try ready(reader.ptr, a)) reader.artifact_inputs_fn = host.artifact_inputs_fn;
+            break;
+        }
+    }
+    if (reader.artifact_inputs_fn != null) {
+        if (reader.artifact_input_row_evidence_fn) |capture| {
+            if (reader.inherited_rows_ready_fn) |ready| {
+                for (bindings.items) |bound| {
+                    if (bound.source.artifact_names.len == 0) continue;
+                    if (try ready(reader.ptr, a)) reader.artifact_inputs_fn = capture;
+                    break;
+                }
+            }
+        }
+    }
     var resolved = try a.alloc(ctx.ResolvedSource, bindings.items.len);
     var inputs = std.ArrayListUnmanaged(store.ManifestInput).empty;
     var queries = std.ArrayListUnmanaged(store.ManifestQuery).empty;
     var absent = std.ArrayListUnmanaged(store.ManifestInput).empty;
     var frontiers = std.StringArrayHashMapUnmanaged([]const u8).empty;
+    var audience: InputAudience = .{};
     var tuples = std.ArrayListUnmanaged(ctx.SubscriptionTuple).empty;
     var snapshot = false;
     var refresh_interval_ms: u64 = 0;
@@ -334,17 +398,23 @@ pub fn resolveAlloc(alloc: Allocator, reader: Reader, bindings: *const ctx.Bindi
                     try absent.append(a, .{ .source = source_name, .table_id = table_identity, .key = key, .revision = @splat(0) });
                     continue;
                 };
-                const parsed = try logicalRow(a, reader, source, key, raw);
+                const parsed = try logicalRow(a, reader, source, key, raw, &audience);
                 const member = ctx.ConsumedInput{ .key = key, .projection = try ctx.projectAlloc(a, parsed, source.fields) };
                 const members = try a.alloc(ctx.ConsumedInput, 1);
                 members[0] = member;
                 resolved[i] = .{ .bound = bound, .members = members, .present = true };
-                try inputs.append(a, .{ .source = source_name, .table_id = table_identity, .key = key, .revision = member.revision() });
+                try inputs.append(a, .{
+                    .source = source_name,
+                    .table_id = table_identity,
+                    .key = key,
+                    .revision = member.revision(),
+                    .row_digest = if (capture_row_images) store.sourceRowDigest(raw) else null,
+                });
             },
             .query => {
                 var ordered = false;
-                const members = try resolveQuery(a, alloc, reader, bound, limits, &tuples, &ordered);
-                for (members) |m| try inputs.append(a, .{ .source = source_name, .table_id = table_identity, .key = m.key, .revision = m.revision() });
+                const members = try resolveQuery(a, alloc, reader, bound, limits, &tuples, &ordered, &audience, capture_row_images);
+                for (members) |m| try inputs.append(a, .{ .source = source_name, .table_id = table_identity, .key = m.key, .revision = m.revision(), .row_digest = m.row_digest });
                 try queries.append(a, .{
                     .source = source_name,
                     .table_id = table_identity,
@@ -356,8 +426,14 @@ pub fn resolveAlloc(alloc: Allocator, reader: Reader, bindings: *const ctx.Bindi
                 resolved[i] = .{ .bound = bound, .members = members, .ordered = ordered };
             },
             .graph => {
-                const members = try resolveGraph(a, alloc, reader, bound, &tuples);
-                for (members) |m| try inputs.append(a, .{ .source = source_name, .table_id = table_identity, .key = m.key, .revision = m.revision() });
+                const members = try resolveGraph(a, alloc, reader, bound, &tuples, &audience, capture_row_images);
+                for (members) |m| try inputs.append(a, .{
+                    .source = source_name,
+                    .table_id = table_identity,
+                    .key = m.key,
+                    .revision = m.revision(),
+                    .row_digest = m.row_digest,
+                });
                 try queries.append(a, .{
                     .source = source_name,
                     .table_id = table_identity,
@@ -369,8 +445,8 @@ pub fn resolveAlloc(alloc: Allocator, reader: Reader, bindings: *const ctx.Bindi
                 resolved[i] = .{ .bound = bound, .members = members, .ordered = true };
             },
             .search => {
-                const members = try resolveSearch(a, alloc, reader, bound);
-                for (members) |m| try inputs.append(a, .{ .source = source_name, .table_id = table_identity, .key = m.key, .revision = m.revision() });
+                const members = try resolveSearch(a, alloc, reader, bound, &audience, capture_row_images);
+                for (members) |m| try inputs.append(a, .{ .source = source_name, .table_id = table_identity, .key = m.key, .revision = m.revision(), .row_digest = m.row_digest });
                 try queries.append(a, .{
                     .source = source_name,
                     .table_id = table_identity,
@@ -384,7 +460,7 @@ pub fn resolveAlloc(alloc: Allocator, reader: Reader, bindings: *const ctx.Bindi
             },
         }
     }
-    const rendered = try ctx.renderAlloc(alloc, resolved);
+    var rendered = try ctx.renderAlloc(alloc, resolved);
     errdefer {
         var r = rendered;
         r.deinit(alloc);
@@ -407,6 +483,56 @@ pub fn resolveAlloc(alloc: Allocator, reader: Reader, bindings: *const ctx.Bindi
         try ctx.appendJsonString(a, &frontier, v);
     }
     try frontier.append(a, '}');
+    const inherited = audience.identities.keys();
+    std.mem.sort([]const u8, inherited, {}, struct {
+        fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+            return std.mem.lessThan(u8, lhs, rhs);
+        }
+    }.lessThan);
+    if (reader.artifact_inputs_fn != null and (inherited.len != 0 or !audience.complete)) {
+        // The generation digest must change even when a new source has
+        // reproduced exactly the same bytes. Otherwise reuse would keep
+        // the previous output's weaker publication audience.
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly-context-inherited-audience-v1\x00");
+        hash.update(&rendered.fingerprint);
+        hash.update(&.{@intFromBool(audience.complete)});
+        for (inherited) |identity| {
+            hash.update(identity);
+            hash.update(&.{0});
+        }
+        rendered.fingerprint = hash.finalResult();
+    }
+    if (capture_row_images) {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly-context-row-images-v1\x00");
+        hash.update(&rendered.fingerprint);
+        var captured = false;
+        for (inputs.items) |input| {
+            hash.update(&.{@intFromBool(input.row_digest != null)});
+            if (input.row_digest) |digest| {
+                hash.update(&digest);
+                captured = true;
+            }
+        }
+        if (captured) rendered.fingerprint = hash.finalResult();
+    }
+    const inherited_rows = audience.qualifiedRows();
+    if (inherited_rows.len != 0) {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly-context-inherited-rows-v1\x00");
+        hash.update(&rendered.fingerprint);
+        for (inherited_rows) |row| {
+            for ([_][]const u8{ row.table_id, row.key }) |part| {
+                var length: [8]u8 = undefined;
+                std.mem.writeInt(u64, &length, part.len, .little);
+                hash.update(&length);
+                hash.update(part);
+            }
+            hash.update(&row.row_digest);
+        }
+        rendered.fingerprint = hash.finalResult();
+    }
     return .{
         .arena = arena,
         .rendered = rendered,
@@ -414,6 +540,12 @@ pub fn resolveAlloc(alloc: Allocator, reader: Reader, bindings: *const ctx.Bindi
         .queries = queries.items,
         .absent = absent.items,
         .frontier = frontier.items,
+        .inherited_source_table_ids = if (reader.artifact_inputs_fn != null and !audience.complete)
+            try std.mem.concat(a, []const u8, &.{ inherited, &.{store.incomplete_inherited_audience} })
+        else
+            inherited,
+        .inherited_audience_complete = audience.complete,
+        .inherited_rows = inherited_rows,
         .tuples = blk: {
             ctx.sortUniqueTuples(&tuples);
             break :blk tuples.items;
@@ -423,13 +555,50 @@ pub fn resolveAlloc(alloc: Allocator, reader: Reader, bindings: *const ctx.Bindi
     };
 }
 
+const InputAudience = struct {
+    identities: std.StringArrayHashMapUnmanaged(void) = .empty,
+    complete: bool = true,
+    rows_complete: bool = true,
+    rows: std.ArrayListUnmanaged(store.BoundSourceRow) = .empty,
+    row_key_bytes: usize = 0,
+
+    fn qualifiedRows(self: *InputAudience) []const store.BoundSourceRow {
+        if (!self.complete or !self.rows_complete) return &.{};
+        return store.canonicalizeBoundSourceRows(self.rows.items) orelse &.{};
+    }
+
+    fn include(self: *InputAudience, a: Allocator, capture: CapturedArtifactInputs) !void {
+        self.complete = self.complete and capture.complete;
+        for (capture.inherited_source_table_ids) |id| {
+            if (store.parseServerTableIdentity(id) == null) return error.InvalidDependencyState;
+            if (!self.identities.contains(id)) try self.identities.put(a, try a.dupe(u8, id), {});
+        }
+        if (!self.complete or !self.rows_complete) return;
+        const rows = capture.inherited_rows orelse {
+            self.rows_complete = false;
+            return;
+        };
+        self.rows_complete = self.rows.items.len +| rows.len <= store.max_inherited_rows;
+        for (rows) |row| self.row_key_bytes +|= row.key.len;
+        self.rows_complete = self.rows_complete and self.row_key_bytes <= store.max_inherited_row_key_bytes;
+        if (self.rows_complete) try self.rows.appendSlice(a, rows);
+    }
+};
+
 /// Parse a row and, when the source reads generated artifacts, attach them
 /// under `_artifacts` so projections and predicates see one logical row.
-fn logicalRow(a: Allocator, reader: Reader, source: *const ctx.Source, key: []const u8, raw: []const u8) !std.json.Value {
+fn logicalRow(a: Allocator, reader: Reader, source: *const ctx.Source, key: []const u8, raw: []const u8, audience: *InputAudience) !std.json.Value {
     var row = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
     if (source.artifact_names.len == 0 or row != .object) return row;
-    const artifacts_fn = reader.artifacts_fn orelse return error.ContextArtifactsUnavailable;
-    const values = try artifacts_fn(reader.ptr, a, source.table_id, key, source.artifact_names);
+    const values = if (reader.artifact_inputs_fn) |capture_fn| captured: {
+        const capture = try capture_fn(reader.ptr, a, source.table_id, key, source.artifact_names);
+        try audience.include(a, capture);
+        break :captured capture.values_json;
+    } else legacy: {
+        audience.complete = false;
+        const artifacts_fn = reader.artifacts_fn orelse return error.ContextArtifactsUnavailable;
+        break :legacy try artifacts_fn(reader.ptr, a, source.table_id, key, source.artifact_names);
+    };
     try row.object.put(a, "_artifacts", try std.json.parseFromSliceLeaky(std.json.Value, a, values, .{}));
     return row;
 }
@@ -437,12 +606,13 @@ fn logicalRow(a: Allocator, reader: Reader, source: *const ctx.Source, key: []co
 const Candidate = struct {
     key: []const u8,
     row: std.json.Value,
+    row_digest: ?store.Digest,
 };
 
 /// Bounded candidate scan with exact verification. Unordered results larger
 /// than `max_documents` fail; ordered results keep the declared top-N and
 /// record its boundary in the dependent's subscription value.
-fn resolveQuery(a: Allocator, alloc: Allocator, reader: Reader, bound: *const ctx.Bound, limits: Limits, tuples: *std.ArrayListUnmanaged(ctx.SubscriptionTuple), ordered: *bool) ![]ctx.ConsumedInput {
+fn resolveQuery(a: Allocator, alloc: Allocator, reader: Reader, bound: *const ctx.Bound, limits: Limits, tuples: *std.ArrayListUnmanaged(ctx.SubscriptionTuple), ordered: *bool, audience: *InputAudience, capture_row_images: bool) ![]ctx.ConsumedInput {
     const source = bound.source;
     var matches = std.ArrayListUnmanaged(Candidate).empty;
     if (!bound.unsatisfiable) {
@@ -459,11 +629,11 @@ fn resolveQuery(a: Allocator, alloc: Allocator, reader: Reader, bound: *const ct
                 // Equality prefilter first: artifact reads only for candidates.
                 const plain = try std.json.parseFromSliceLeaky(std.json.Value, a, row.value, .{});
                 if (source.artifact_names.len == 0 and !try ctx.rowMatchesKeyed(a, bound, row.key, plain, reader.row_filter)) continue;
-                const parsed = if (source.artifact_names.len == 0) plain else try logicalRow(a, reader, source, row.key, row.value);
+                const parsed = if (source.artifact_names.len == 0) plain else try logicalRow(a, reader, source, row.key, row.value, audience);
                 if (source.artifact_names.len != 0 and !try ctx.rowMatchesKeyed(a, bound, row.key, parsed, reader.row_filter)) continue;
                 const key = try a.dupe(u8, row.key);
                 try seen.put(a, key, {});
-                try matches.append(a, .{ .key = key, .row = parsed });
+                try matches.append(a, .{ .key = key, .row = parsed, .row_digest = row.lineageDigest(capture_row_images) });
                 if (source.order_by == null and matches.items.len > source.max_documents) return error.ContextBudgetExceeded;
             }
             offset += @intCast(page.rows.len);
@@ -495,14 +665,14 @@ fn resolveQuery(a: Allocator, alloc: Allocator, reader: Reader, bound: *const ct
         // Snapshot sources register nothing.
         const ordered_tuples = if (source.isLive()) try ctx.orderedTuplesAlloc(a, bound, boundary, full and kept.len != 0) else &.{};
         for (ordered_tuples) |t| try tuples.append(a, .{ .spec = bound.spec, .tuple = t, .residual = residual });
-        for (kept) |m| try members.append(a, .{ .key = m.key, .projection = try ctx.projectAlloc(a, m.row, source.fields) });
+        for (kept) |m| try members.append(a, .{ .key = m.key, .projection = try ctx.projectAlloc(a, m.row, source.fields), .row_digest = m.row_digest });
     } else {
         std.mem.sort(Candidate, matches.items, {}, struct {
             fn lt(_: void, l: Candidate, r: Candidate) bool {
                 return std.mem.lessThan(u8, l.key, r.key);
             }
         }.lt);
-        for (matches.items) |m| try members.append(a, .{ .key = m.key, .projection = try ctx.projectAlloc(a, m.row, source.fields) });
+        for (matches.items) |m| try members.append(a, .{ .key = m.key, .projection = try ctx.projectAlloc(a, m.row, source.fields), .row_digest = m.row_digest });
     }
     return members.items;
 }
@@ -510,10 +680,11 @@ fn resolveQuery(a: Allocator, alloc: Allocator, reader: Reader, bound: *const ct
 /// Bounded breadth-first traversal over direct edges. Every node whose
 /// adjacency was read subscribes to its graph tuple; every reached member
 /// subscribes to its document tuple (so its projection and creation count).
-fn resolveGraph(a: Allocator, alloc: Allocator, reader: Reader, bound: *const ctx.Bound, tuples: *std.ArrayListUnmanaged(ctx.SubscriptionTuple)) ![]ctx.ConsumedInput {
+fn resolveGraph(a: Allocator, alloc: Allocator, reader: Reader, bound: *const ctx.Bound, tuples: *std.ArrayListUnmanaged(ctx.SubscriptionTuple), audience: *InputAudience, capture_row_images: bool) ![]ctx.ConsumedInput {
     const source = bound.source;
     const g = source.graph;
     const start = bound.start orelse return &.{};
+    if (g.include_generated) audience.complete = false;
     const edges_fn = reader.edges_fn orelse return error.ContextGraphUnavailable;
     const Visit = struct { key: []const u8, depth: u8, edge_type: []const u8, outgoing: bool };
     var visited = std.StringArrayHashMapUnmanaged(Visit).empty;
@@ -558,7 +729,7 @@ fn resolveGraph(a: Allocator, alloc: Allocator, reader: Reader, bound: *const ct
         // that starts matching (or a member that stops) invalidates too.
         if (source.isLive()) try tuples.append(a, .{ .spec = bound.spec, .tuple = ctx.documentTuple(bound.spec, v.key) });
         const raw = try reader.lookup_fn(reader.ptr, a, source.table_id, v.key);
-        const row: ?std.json.Value = if (raw) |doc| try logicalRow(a, reader, source, v.key, doc) else null;
+        const row: ?std.json.Value = if (raw) |doc| try logicalRow(a, reader, source, v.key, doc, audience) else null;
         if (filtered) {
             const candidate = row orelse continue;
             if (!try ctx.filterMatches(a, bound, v.key, candidate, reader.row_filter)) continue;
@@ -568,15 +739,21 @@ fn resolveGraph(a: Allocator, alloc: Allocator, reader: Reader, bound: *const ct
         try extra.print(a, "\"depth\":{d},\"edge_type\":", .{v.depth});
         try ctx.appendJsonString(a, &extra, v.edge_type);
         try extra.appendSlice(a, if (v.outgoing) ",\"direction\":\"out\"" else ",\"direction\":\"in\"");
-        try members.append(a, .{ .key = v.key, .projection = projection, .extra = extra.items });
+        try members.append(a, .{
+            .key = v.key,
+            .projection = projection,
+            .extra = extra.items,
+            .row_digest = if (capture_row_images and raw != null) store.sourceRowDigest(raw.?) else null,
+        });
     }
     return members.items;
 }
 
 /// Ranked snapshot retrieval in rank order.
-fn resolveSearch(a: Allocator, alloc: Allocator, reader: Reader, bound: *const ctx.Bound) ![]ctx.ConsumedInput {
+fn resolveSearch(a: Allocator, alloc: Allocator, reader: Reader, bound: *const ctx.Bound, audience: *InputAudience, capture_row_images: bool) ![]ctx.ConsumedInput {
     const source = bound.source;
     if (bound.unsatisfiable) return &.{};
+    audience.complete = false;
     const s = source.search;
     var page = if (s.request.len != 0) blk: {
         const request_fn = reader.request_fn orelse return error.ContextSearchUnavailable;
@@ -588,8 +765,13 @@ fn resolveSearch(a: Allocator, alloc: Allocator, reader: Reader, bound: *const c
     defer page.deinit(alloc);
     var members = std.ArrayListUnmanaged(ctx.ConsumedInput).empty;
     for (page.rows[0..@min(page.rows.len, s.k)], 0..) |row, rank| {
-        const parsed = try logicalRow(a, reader, source, row.key, row.value);
-        try members.append(a, .{ .key = try a.dupe(u8, row.key), .projection = try ctx.projectAlloc(a, parsed, source.fields), .extra = try std.fmt.allocPrint(a, "\"rank\":{d}", .{rank + 1}) });
+        const parsed = try logicalRow(a, reader, source, row.key, row.value, audience);
+        try members.append(a, .{
+            .key = try a.dupe(u8, row.key),
+            .projection = try ctx.projectAlloc(a, parsed, source.fields),
+            .extra = try std.fmt.allocPrint(a, "\"rank\":{d}", .{rank + 1}),
+            .row_digest = row.lineageDigest(capture_row_images),
+        });
     }
     return members.items;
 }
@@ -833,6 +1015,133 @@ test "resolution renders the issue example and records lineage and frontier vect
     try testing.expectEqualSlices(u8, &resolution.rendered.fingerprint, &again.rendered.fingerprint);
 }
 
+test "resolution binds inherited source identity changes even for identical generated values" {
+    const alloc = testing.allocator;
+    var tables = MemoryTables{ .alloc = alloc };
+    defer tables.deinit();
+    try tables.put("srv:20", "p1", "{}");
+    try tables.put("artifacts", "p1|summary", "\"same bytes\"");
+    var config = try ctx.parsePublicJson(alloc,
+        \\{"peer":{"document":{"table":"upstream","key_from":"/ref"},"fields":["_artifacts.summary"]}}
+    , "");
+    defer config.deinit();
+    @constCast(&config.sources[0]).table_id = "srv:20";
+    var bindings = try bindJson(alloc, &config, "{\"ref\":\"p1\"}");
+    defer bindings.deinit();
+    const Capture = struct {
+        fn ready(ptr: *anyopaque, a: Allocator) anyerror!bool {
+            const raw = (try MemoryTables.lookup(ptr, a, "capture", "availability")) orelse return false;
+            defer a.free(raw);
+            if (std.mem.eql(u8, raw, "ready")) return true;
+            return error.ContextArtifactsUnavailable;
+        }
+        fn read(ptr: *anyopaque, a: Allocator, _: []const u8, key: []const u8, _: []const []const u8) anyerror!CapturedArtifactInputs {
+            const raw = (try MemoryTables.lookup(ptr, a, "capture", key)) orelse return error.TestUnexpectedResult;
+            defer a.free(raw);
+            return std.json.parseFromSliceLeaky(CapturedArtifactInputs, a, raw, .{ .allocate = .alloc_always });
+        }
+    };
+    var reader = tables.reader("srv:50");
+    reader.artifact_inputs_fn = Capture.read;
+    reader.artifact_inputs_ready_fn = Capture.ready;
+    var legacy = try resolveAlloc(alloc, reader, &bindings, .{});
+    defer legacy.deinit(alloc);
+    try testing.expect(!legacy.inherited_audience_complete);
+    try testing.expectEqual(@as(usize, 0), legacy.inherited_source_table_ids.len);
+
+    try tables.put("capture", "availability", "ready");
+    try tables.put("capture", "p1",
+        \\{"values_json":"{\"summary\":\"same bytes\"}","inherited_source_table_ids":["srv:31","srv:10","srv:31"],"complete":true}
+    );
+    var first = try resolveAlloc(alloc, reader, &bindings, .{});
+    defer first.deinit(alloc);
+    try testing.expect(first.inherited_audience_complete);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "srv:10", "srv:31" }), first.inherited_source_table_ids);
+    try testing.expectEqualStrings("{\"srv:20\":\"pos:srv:20\"}", first.frontier);
+    try testing.expectEqualStrings(legacy.rendered.json, first.rendered.json);
+
+    try tables.put("capture", "p1",
+        \\{"values_json":"{\"summary\":\"same bytes\"}","inherited_source_table_ids":["srv:42"],"complete":true}
+    );
+    var replacement = try resolveAlloc(alloc, reader, &bindings, .{});
+    defer replacement.deinit(alloc);
+    try testing.expectEqualStrings(first.rendered.json, replacement.rendered.json);
+    try testing.expect(!std.mem.eql(u8, &first.rendered.fingerprint, &replacement.rendered.fingerprint));
+    try testing.expect(replacement.inherited_audience_complete);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"srv:42"}), replacement.inherited_source_table_ids);
+
+    try tables.put("capture", "p1",
+        \\{"values_json":"{\"summary\":\"same bytes\"}","inherited_source_table_ids":["srv:42"],"complete":false}
+    );
+    var unqualified = try resolveAlloc(alloc, reader, &bindings, .{});
+    defer unqualified.deinit(alloc);
+    try testing.expectEqualStrings(replacement.rendered.json, unqualified.rendered.json);
+    try testing.expect(!std.mem.eql(u8, &replacement.rendered.fingerprint, &unqualified.rendered.fingerprint));
+    try testing.expect(!unqualified.inherited_audience_complete);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "srv:42", store.incomplete_inherited_audience }), unqualified.inherited_source_table_ids);
+    try tables.put("capture", "availability", "unavailable");
+    try testing.expectError(error.ContextArtifactsUnavailable, resolveAlloc(alloc, reader, &bindings, .{}));
+}
+
+test "inherited rows change execution identity only after the publication floor" {
+    const alloc = testing.allocator;
+    var tables = MemoryTables{ .alloc = alloc };
+    defer tables.deinit();
+    try tables.put("srv:20", "p1", "{}");
+    try tables.put("origin", "source:1", "{\"title\":\"same\",\"classification\":1}");
+    var config = try ctx.parsePublicJson(alloc,
+        \\{"peer":{"document":{"table":"upstream","key_from":"/ref"},"fields":["_artifacts.summary"]}}
+    , "");
+    defer config.deinit();
+    @constCast(&config.sources[0]).table_id = "srv:20";
+    var bindings = try bindJson(alloc, &config, "{\"ref\":\"p1\"}");
+    defer bindings.deinit();
+
+    const Capture = struct {
+        fn audience(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const []const u8) anyerror!CapturedArtifactInputs {
+            return .{ .values_json = "{\"summary\":\"same bytes\"}", .inherited_source_table_ids = &.{"srv:10"}, .complete = true };
+        }
+        fn ready(_: *anyopaque, _: Allocator) anyerror!bool {
+            return true;
+        }
+        fn evidence(ptr: *anyopaque, a: Allocator, table: []const u8, key: []const u8, names: []const []const u8) anyerror!CapturedArtifactInputs {
+            var capture = try audience(ptr, a, table, key, names);
+            const raw = (try MemoryTables.lookup(ptr, a, "origin", "source:1")) orelse return capture;
+            defer a.free(raw);
+            const rows = try a.alloc(store.BoundSourceRow, 1);
+            rows[0] = .{ .table_id = "srv:10", .key = "source:1", .row_digest = store.sourceRowDigest(raw) };
+            capture.inherited_rows = rows;
+            return capture;
+        }
+    };
+    var reader = tables.reader("srv:22");
+    reader.artifact_inputs_fn = Capture.audience;
+    reader.artifact_input_row_evidence_fn = Capture.evidence;
+    var legacy = try resolveAlloc(alloc, reader, &bindings, .{});
+    defer legacy.deinit(alloc);
+    try testing.expectEqual(@as(usize, 0), legacy.inherited_rows.len);
+    reader.inherited_rows_ready_fn = Capture.ready;
+    var first = try resolveAlloc(alloc, reader, &bindings, .{});
+    defer first.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), first.inherited_rows.len);
+    try testing.expectEqualStrings(legacy.rendered.json, first.rendered.json);
+    try testing.expect(!std.mem.eql(u8, &legacy.rendered.fingerprint, &first.rendered.fingerprint));
+
+    try tables.put("origin", "source:1", "{\"title\":\"same\",\"classification\":2}");
+    var changed = try resolveAlloc(alloc, reader, &bindings, .{});
+    defer changed.deinit(alloc);
+    try testing.expectEqualStrings(first.rendered.json, changed.rendered.json);
+    try testing.expect(!std.mem.eql(u8, &first.rendered.fingerprint, &changed.rendered.fingerprint));
+    try testing.expectEqualStrings("source:1", changed.inherited_rows[0].key);
+    try testing.expectEqual(store.sourceRowDigest("{\"title\":\"same\",\"classification\":2}"), changed.inherited_rows[0].row_digest);
+
+    try tables.put("origin", "source:1", null);
+    var fallback = try resolveAlloc(alloc, reader, &bindings, .{});
+    defer fallback.deinit(alloc);
+    try testing.expectEqual(@as(usize, 0), fallback.inherited_rows.len);
+    try testing.expectEqual(legacy.rendered.fingerprint, fallback.rendered.fingerprint);
+}
+
 test "resolution fails explicitly on overflow and missing required inputs, retains empty queries" {
     const alloc = testing.allocator;
     var tables = MemoryTables{ .alloc = alloc };
@@ -922,6 +1231,105 @@ test "ordered top-N, graph traversal, and snapshot search resolve with exact sub
     try testing.expectError(error.ContextBudgetExceeded, resolveAlloc(alloc, tables.reader(""), &tight_bindings, .{}));
 }
 
+test "query lineage binds only retained primary images under the negotiated floor" {
+    const alloc = testing.allocator;
+    var tables = MemoryTables{ .alloc = alloc };
+    defer tables.deinit();
+    const first = "{\"org\":\"o\",\"at\":3,\"title\":\"same\",\"layout\":1}";
+    const second = "{\"org\":\"o\",\"at\":3,\"title\":\"same\",\"layout\":2}";
+    try tables.put("own", "primary", first);
+    try tables.put("own", "indexed", "{\"org\":\"o\",\"at\":2,\"title\":\"indexed\"}");
+    try tables.put("own", "discarded", "{\"org\":\"o\",\"at\":1,\"title\":\"discarded\"}");
+    var config = try ctx.parsePublicJson(alloc,
+        \\{"latest":{"query":{"filter_query":{"field":"org","term":{"$source":"/org"}},"order_by":{"field":"at","order":"desc"}},"fields":["title"],"max_documents":2}}
+    , "");
+    defer config.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var bindings = try ctx.bindForKeyAlloc(alloc, &config, "dep", try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), "{\"org\":\"o\"}", .{}));
+    defer bindings.deinit();
+
+    const Host = struct {
+        fn ready(_: *anyopaque, _: Allocator) anyerror!bool {
+            return true;
+        }
+        fn query(ptr: *anyopaque, a: Allocator, table: []const u8, filter: []const u8, offset: u32, limit: u32) anyerror!Page {
+            const page = try MemoryTables.query(ptr, a, table, filter, offset, limit);
+            for (page.rows) |*row| row.primary_image = !std.mem.eql(u8, row.key, "indexed");
+            return page;
+        }
+    };
+    var reader = tables.reader("srv:12");
+    reader.query_fn = Host.query;
+    var legacy = try resolveAlloc(alloc, reader, &bindings, .{});
+    defer legacy.deinit(alloc);
+    try testing.expectEqual(@as(?store.Digest, null), legacy.inputs[0].row_digest);
+
+    reader.row_evidence_ready_fn = Host.ready;
+    var original = try resolveAlloc(alloc, reader, &bindings, .{});
+    defer original.deinit(alloc);
+    try testing.expectEqual(@as(usize, 2), original.inputs.len);
+    try testing.expectEqualStrings("primary", original.inputs[0].key);
+    try testing.expectEqual(@as(?store.Digest, store.sourceRowDigest(first)), original.inputs[0].row_digest);
+    try testing.expectEqualStrings("indexed", original.inputs[1].key);
+    try testing.expectEqual(@as(?store.Digest, null), original.inputs[1].row_digest);
+    try testing.expectEqualStrings(legacy.rendered.json, original.rendered.json);
+
+    try tables.put("own", "primary", second);
+    var revised = try resolveAlloc(alloc, reader, &bindings, .{});
+    defer revised.deinit(alloc);
+    try testing.expectEqual(@as(?store.Digest, store.sourceRowDigest(second)), revised.inputs[0].row_digest);
+    try testing.expectEqual(original.inputs[0].revision, revised.inputs[0].revision);
+    try testing.expectEqualStrings(original.rendered.json, revised.rendered.json);
+    try testing.expect(!std.mem.eql(u8, &original.rendered.fingerprint, &revised.rendered.fingerprint));
+}
+
+test "graph member row images require negotiated support and bind unprojected fields" {
+    const alloc = testing.allocator;
+    var tables = MemoryTables{ .alloc = alloc };
+    defer tables.deinit();
+    const first = "{\"title\":\"a\",\"layout\":1}";
+    const second = "{\"title\":\"a\",\"layout\":2}";
+    try tables.put("own", "n1", first);
+    try tables.put("edges:refs", "dep|cites|n1", "{}");
+    var config = try ctx.parsePublicJson(alloc,
+        \\{"cited":{"query":{"graph_queries":{"g":{"index":"refs","traverse":{"edge_types":["cites"]}}}},"fields":["title"]}}
+    , "");
+    defer config.deinit();
+    var bindings = try ctx.bindForKeyAlloc(alloc, &config, "dep", .{ .object = .empty });
+    defer bindings.deinit();
+
+    const Capability = struct {
+        fn unavailable(_: *anyopaque, _: Allocator) anyerror!bool {
+            return false;
+        }
+        fn ready(_: *anyopaque, _: Allocator) anyerror!bool {
+            return true;
+        }
+    };
+    var reader = tables.reader("srv:12");
+    reader.row_evidence_ready_fn = Capability.unavailable;
+    var legacy = try resolveAlloc(alloc, reader, &bindings, .{});
+    defer legacy.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), legacy.inputs.len);
+    try testing.expectEqual(@as(?store.Digest, null), legacy.inputs[0].row_digest);
+
+    reader.row_evidence_ready_fn = Capability.ready;
+    var original = try resolveAlloc(alloc, reader, &bindings, .{});
+    defer original.deinit(alloc);
+    try testing.expectEqual(@as(?store.Digest, store.sourceRowDigest(first)), original.inputs[0].row_digest);
+    try testing.expectEqual(legacy.inputs[0].revision, original.inputs[0].revision);
+    try testing.expectEqualStrings(legacy.rendered.json, original.rendered.json);
+
+    try tables.put("own", "n1", second);
+    var revised = try resolveAlloc(alloc, reader, &bindings, .{});
+    defer revised.deinit(alloc);
+    try testing.expectEqual(@as(?store.Digest, store.sourceRowDigest(second)), revised.inputs[0].row_digest);
+    try testing.expectEqual(original.inputs[0].revision, revised.inputs[0].revision);
+    try testing.expectEqualStrings(original.rendered.json, revised.rendered.json);
+    try testing.expect(!std.mem.eql(u8, &original.rendered.fingerprint, &revised.rendered.fingerprint));
+}
+
 test "a traversal with a filter keeps matching reached rows and watches all of them" {
     const alloc = testing.allocator;
     var tables = MemoryTables{ .alloc = alloc };
@@ -1006,6 +1414,24 @@ test "snapshot sources run a full bound QueryRequest through the host query engi
     defer r.deinit(alloc);
     try testing.expect(r.snapshot);
     try testing.expectEqualStrings("{\"hybrid\":{\"count\":1,\"members\":[{\"key\":\"n1\",\"rank\":1,\"value\":{\"title\":\"a solar\"}}],\"tracking\":\"snapshot\"}}", r.rendered.json);
+    // A remote reader offers audience capture for generated inputs. A ranked
+    // snapshot with ordinary projections must keep its original fingerprint
+    // and must not attach the unresolved generated-input audience marker.
+    const Capture = struct {
+        fn ready(_: *anyopaque, _: Allocator) anyerror!bool {
+            return error.TestUnexpectedResult;
+        }
+        fn read(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const []const u8) anyerror!CapturedArtifactInputs {
+            return error.TestUnexpectedResult;
+        }
+    };
+    var reader = tables.reader("");
+    reader.artifact_inputs_ready_fn = Capture.ready;
+    reader.artifact_inputs_fn = Capture.read;
+    var ordinary = try resolveAlloc(alloc, reader, &bindings, .{});
+    defer ordinary.deinit(alloc);
+    try testing.expectEqual(r.rendered.fingerprint, ordinary.rendered.fingerprint);
+    try testing.expectEqual(@as(usize, 0), ordinary.inherited_source_table_ids.len);
     // Every `$source` was substituted before the host saw the request.
     try testing.expect(std.mem.indexOf(u8, tables.last_request.?, "$source") == null);
     try testing.expect(std.mem.indexOf(u8, tables.last_request.?, "\"match\":\"solar\"") != null);

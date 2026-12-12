@@ -148,6 +148,11 @@ static SHARED_WORKERS: OnceLock<Mutex<HashMap<usize, Weak<Worker>>>> = OnceLock:
 impl Worker {
     fn open(options: &AntflyConnectOptions) -> Result<Arc<Self>, Error> {
         if let Some(database) = &options.database {
+            if options.file_keyring.is_some() {
+                return Err(protocol(
+                    "file_keyring applies when opening a database by path",
+                ));
+            }
             return Self::open_shared(database);
         }
         let path = if options.path.is_absolute() {
@@ -162,6 +167,7 @@ impl Worker {
         let (sender, receiver) = mpsc::channel::<Job>();
         let (started, start) = mpsc::sync_channel(1);
         let native_options = OpenOptions {
+            file_keyring: options.file_keyring.clone(),
             no_sync: options.no_sync,
             busy_timeout: Some(options.busy_timeout),
             ..Default::default()
@@ -298,6 +304,7 @@ impl Worker {
 #[derive(Debug, Clone)]
 pub struct AntflyConnectOptions {
     pub path: PathBuf,
+    pub file_keyring: Option<PathBuf>,
     pub no_sync: bool,
     pub busy_timeout: Duration,
     /// An already-open handle to run SQL on instead of opening `path`.
@@ -307,11 +314,17 @@ impl AntflyConnectOptions {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
+            file_keyring: None,
             no_sync: false,
             busy_timeout: Duration::from_secs(5),
             database: None,
         }
     }
+    pub fn file_keyring(mut self, path: impl Into<PathBuf>) -> Self {
+        self.file_keyring = Some(path.into());
+        self
+    }
+
     pub fn no_sync(mut self, value: bool) -> Self {
         self.no_sync = value;
         self
@@ -355,6 +368,9 @@ impl ConnectOptions for AntflyConnectOptions {
         let mut options = Self::new(path);
         for (name, value) in url.query_pairs() {
             match (name.as_ref(), value.as_ref()) {
+                ("file_keyring", path) if !path.is_empty() && options.file_keyring.is_none() => {
+                    options.file_keyring = Some(PathBuf::from(path));
+                }
                 ("no_sync", "1") => options.no_sync = true,
                 ("no_sync", "0") => {}
                 ("busy_timeout_ms", value) => {
@@ -376,6 +392,9 @@ impl ConnectOptions for AntflyConnectOptions {
         let mut url = Url::from_file_path(path).expect("database path");
         {
             let mut pairs = url.query_pairs_mut();
+            if let Some(path) = &self.file_keyring {
+                pairs.append_pair("file_keyring", &path.to_string_lossy());
+            }
             if self.no_sync {
                 pairs.append_pair("no_sync", "1");
             }

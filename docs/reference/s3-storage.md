@@ -63,6 +63,14 @@ capability-scoped connection:
 }
 ```
 
+Set `external_io.sse_kms_key_id` on an HTTPS S3 connection to request a
+specific KMS key for new objects. Use a full key ARN when writers and the
+bucket belong to different accounts. Antfly signs the encryption headers
+on single-object writes and when starting a multipart upload. Omitting the
+setting uses the bucket's encryption default. Changing the setting applies
+to future uploads. Keep recovery access to keys protecting retained versions.
+[PutObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html) · [CreateMultipartUpload](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateMultipartUpload.html)
+
 The root location supplies defaults. Each lane can override `connection`,
 `bucket`, or `prefix`:
 
@@ -80,6 +88,20 @@ durability classes without duplicating clients unnecessarily.
 Connection bucket allowlists and prefix boundaries are validated at startup.
 Missing named connections, incompatible capabilities, malformed explicit
 environment overrides, and disallowed buckets fail closed.
+
+## TLS key exchange
+
+Set `ANTFLY_S3_TLS_KEY_EXCHANGE=require_hybrid` on each native process that
+reads or writes S3 objects to require TLS 1.3 with X25519MLKEM768 or
+SecP384r1MLKEM1024. Set `require_mlkem1024` when the endpoint supports
+SecP384r1MLKEM1024 and the deployment requires that group. For endpoints
+whose server certificate is issued directly by a locally trusted ML-DSA-87
+CA, `require_mlkem1024_mldsa87` also requires ML-DSA-87 server
+authentication. The default,
+`compatible`, offers hybrid groups and accepts classical handshakes.
+Restart existing processes after changing the policy. Qualify both
+backup and restore with the configured endpoint and verify the negotiated
+group in S3 data events. [AWS hybrid TLS](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingEncryptionInTransit.PQ-TLS.html)
 
 ## Credentials
 
@@ -151,6 +173,145 @@ for local development and controlled test environments.
 At minimum, a storage connection needs object read/write/list/delete access
 within its configured bucket and prefix. Narrow separate lane credentials when
 organizational or retention boundaries warrant it.
+
+### Verify an AWS deployment
+
+Run the following checks from the repository root with AWS CLI v2. On a fresh
+deployment and after node replacement, run the EBS check for each metadata
+and data instance. It enumerates every attached EBS volume, checks the KMS key
+and verifies the attachment to that instance. Save the JSON output with the
+deployment evidence. It records each volume ID, its EC2 device name and its
+observed KMS key ARN. Repeat `--key-arn` if the node
+uses different approved keys for data, logs or scratch. Check the host mount
+configuration separately for instance store, network filesystems and volumes
+outside EBS. [EC2 volume metadata](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_Volume.html)
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
+  ebs --instance-id "$INSTANCE" --key-arn "$VOLUME_KEY_ARN"
+```
+
+After restoring an EBS snapshot, check that EC2 records the retained snapshot
+as the source of the volume attached to the running recovery instance. The
+check compares the device reported by both EC2 APIs and rechecks the instance
+mapping before reporting success. Supply the
+snapshot owner's AWS account ID and the expected primary KMS key ARN for each
+resource. A replacement volume can have a different key. Run the command in
+the region of the snapshot used to create the volume. For a cross-region copy,
+use the copy's ID and owner. Save the JSON with the restore drill and open the
+database on the replacement instance to verify application recovery.
+[EC2 snapshot metadata](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_Snapshot.html) · [EC2 volume metadata](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_Volume.html)
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
+  ebs-restore --snapshot-id "$SNAPSHOT" --snapshot-owner "$BACKUP_ACCOUNT" \
+  --snapshot-key-arn "$BACKUP_KEY_ARN" --volume-id "$RESTORED_VOLUME" \
+  --volume-key-arn "$VOLUME_KEY_ARN" --instance-id "$RECOVERY_INSTANCE"
+```
+
+Use the S3 check on a newly written object in each artifact, manifest, WAL,
+progress and catalog destination, and on a retained backup version. Supply the
+full KMS key ARNs recorded in the bucket configuration and object metadata.
+These can differ after rotation. The audit profile reads the bucket default.
+The recovery credentials read one byte of the pinned object version.
+Supply the recovery role's unique IAM `RoleId` from the deployment inventory.
+The verifier checks the assumed role before reading S3 and checks that the
+same session identity is still in use afterward. The report records the
+observed caller ARN, role ID, bucket owner, object key, version, ETag, and
+KMS key ARNs. Repeat for each replica destination. A full Antfly restore
+also tests archive integrity and application recovery keys.
+[IAM unique role identifiers](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_identifiers.html) · [S3 bucket encryption](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketEncryption.html) · [S3 object retrieval](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
+  s3 --bucket "$BUCKET" --bucket-owner "$ACCOUNT_ID" --object-key "$OBJECT" \
+  --version-id "$VERSION" --bucket-key-arn "$CURRENT_KEY_ARN" \
+  --object-key-arn "$RETAINED_KEY_ARN" --recovery-profile recovery \
+  --recovery-role-id "$RECOVERY_ROLE_ID"
+```
+
+From the recovery workload, use `--ambient-recovery` in place of
+`--recovery-profile` to exercise its credential chain. Keep the role ID
+check enabled. For a retained version, correlate the report with the
+CloudTrail GetObject data event using its exact recovery caller ARN and
+version ID. Pass the report's version to `s3-tls --recovery-version-id` so
+a read of the current object cannot stand in for the retained version.
+[CloudTrail data events for S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-logging-s3-info.html)
+
+### Restoring a retained portable backup
+
+Run `s3-restore` inside the isolated recovery workload with an encrypted
+scratch volume and the production recovery role. Colony supplies the S3
+version, ciphertext size and SHA-256 from the retained backup inventory.
+The operator supplies an Antfly binary, the archive recovery keyring,
+the destination Lite file keyring, and the expected digest for a known
+document from the backup. Compute the document digest from the trusted
+expected JSON object with Python's
+`json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True)`
+encoded as UTF-8.
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
+  s3-restore --bucket "$BUCKET" --bucket-owner "$ACCOUNT_ID" --object-key "$OBJECT" \
+  --version-id "$VERSION" --bucket-key-arn "$CURRENT_KEY_ARN" \
+  --object-key-arn "$RETAINED_KEY_ARN" --recovery-role-id "$RECOVERY_ROLE_ID" \
+  --archive-size "$ARCHIVE_BYTES" --archive-sha256 "$ARCHIVE_SHA256" \
+  --antfly "$ANTFLY_BIN" --archive-keyring "$ARCHIVE_KEYRING" \
+  --file-keyring "$LITE_FILE_KEYRING" --scratch-dir "$ENCRYPTED_SCRATCH" \
+  --document-key "$CANARY_KEY" --document-sha256 "$CANARY_SHA256"
+```
+
+The command authenticates the exact S3 version, restores its single-table
+AFE archive to an encrypted Lite file, and checks that the file requires
+its keyring and contains the expected document. Save the JSON report
+with the recovery drill. The command removes its staged files on exit.
+Use the separate cluster restore drill for native repositories and
+clustered recovery. Correlate the pinned S3 read and any KMS unwrap with
+the provider event checks when collecting post-quantum transport evidence.
+
+### Auditing portable backup versions before key retirement
+
+Run `s3-retirement` for each versioned S3 prefix dedicated to AFE
+archives, including replication destinations. Use a version 1 JSON
+inventory that Colony maintains from trusted backup records. Set the
+top-level fields `version`, `bucket`, `bucket_owner`, `prefix`, and
+`copies`. Use the AWS account ID as a string and a prefix that ends in
+`/`. Each entry in `copies` contains the exact `object_key`, immutable
+`version_id`, ciphertext `size_bytes`, lowercase hexadecimal `sha256`,
+and full SSE-KMS `kms_key_arn`. Include every readable data version,
+including versions behind a delete marker. Use an empty `copies` array
+only for a scope with no retained data versions. Keep writers, replication,
+policy changes, and lifecycle actions that affect the prefix paused while
+collecting evidence and until the retirement decision takes effect.
+[Amazon S3 version listing](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html)
+
+The audit profile needs permission to inspect bucket encryption and
+versioning and list all versions under the prefix. Run the command in the
+isolated recovery workload with encrypted scratch space. Its ambient
+role needs permissions to read each exact S3 version and decrypt it with
+the historical SSE-KMS and Antfly archive keys. Size scratch for the
+largest archive and any space Antfly needs to verify it.
+[Amazon S3 versioned object reads](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
+  s3-retirement --bucket "$BUCKET" --bucket-owner "$ACCOUNT_ID" --prefix "$ARCHIVE_PREFIX" \
+  --bucket-key-arn "$CURRENT_KEY_ARN" --inventory "$S3_RETENTION_INVENTORY" \
+  --recovery-role-id "$RECOVERY_ROLE_ID" --antfly "$ANTFLY_BIN" \
+  --archive-keyring "$ARCHIVE_KEYRING" --scratch-dir "$ENCRYPTED_SCRATCH" \
+  --retiring-key "$RETIRED_KEY_ARN" --retiring-archive-cipher xchacha20-poly1305
+```
+
+Select the keys, archive ciphers, or both that are under review. Use full
+KMS key ARNs and exact Antfly key IDs. The command compares the inventory
+to both S3 version listings and fully authenticates each pinned archive
+in between. It checks the bucket default key separately. Exit 0 means
+the verified prefix is clear of the selected dependencies, exit 1 means
+at least one dependency remains, and exit 2 means that the evidence is
+incomplete. Keep the JSON report with the retirement record. Continue
+to qualify restoration with `s3-restore` and reconcile the separate
+evidence for native repositories, local replicas, EBS snapshots, and
+other copies before retiring a key.
 
 ## Running
 

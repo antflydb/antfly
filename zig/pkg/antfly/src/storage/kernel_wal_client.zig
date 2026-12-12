@@ -37,10 +37,17 @@ pub const WalStats = abi.WalStats;
 
 pub const CommitBackend = enum { sync, worker_thread, async_io, adaptive };
 pub const StorageBackend = enum { lsm, lsm_memory };
+pub const DirectoryKeyringOptions = struct {
+    owner: []const u8,
+    keyring_path: []const u8,
+    wrapping_key_id: ?[]const u8 = null,
+    create_if_missing: bool = true,
+};
 
 /// The opaque owner accepts logical WAL policy, not native backend handles.
 /// Keep the control-side options independent of LMDB and physical LSM types.
 pub const WalOptions = struct {
+    directory_keyring: ?DirectoryKeyringOptions = null,
     no_sync: bool = false,
     artificial_sync_delay_ns: u64 = 0,
     group_commit_window_ns: u64 = 0,
@@ -64,9 +71,22 @@ pub const WAL = struct {
 
     pub fn open(path: [*:0]const u8, opts: anytype) !WAL {
         try validateOptions(opts);
+        const directory_keyring: ?DirectoryKeyringOptions = if (@hasField(@TypeOf(opts), "directory_keyring") and opts.directory_keyring != null)
+            .{
+                .owner = opts.directory_keyring.?.owner,
+                .keyring_path = opts.directory_keyring.?.keyring_path,
+                .wrapping_key_id = if (@hasField(@TypeOf(opts.directory_keyring.?), "wrapping_key_id")) opts.directory_keyring.?.wrapping_key_id else null,
+                .create_if_missing = if (@hasField(@TypeOf(opts.directory_keyring.?), "create_if_missing")) opts.directory_keyring.?.create_if_missing else true,
+            }
+        else
+            null;
         var result = abi.WalOpenResult{};
         try statusToError(abi.antfly_storage_wal_open(&.{
             .path = .fromSlice(std.mem.span(path)),
+            .has_directory_keyring = if (directory_keyring) |keys| if (keys.create_if_missing) 1 else 2 else 0,
+            .directory_owner = if (directory_keyring) |keys| .fromSlice(keys.owner) else .{},
+            .keyring_path = if (directory_keyring) |keys| .fromSlice(keys.keyring_path) else .{},
+            .wrapping_key_id = if (directory_keyring) |keys| .fromSlice(keys.wrapping_key_id orelse "") else .{},
             .artificial_sync_delay_ns = opts.artificial_sync_delay_ns,
             .group_commit_window_ns = opts.group_commit_window_ns,
             .group_commit_max_requests = @intCast(opts.group_commit_max_requests),

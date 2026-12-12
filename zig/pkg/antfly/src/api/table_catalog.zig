@@ -654,6 +654,7 @@ pub const RoutingSession = struct {
         try self.topology_epochs.ensureTotalCapacity(alloc, @intCast(snapshot.value.tables.len));
         for (snapshot.value.tables, 0..) |table, index| {
             try budget.checkpointIndex(index);
+            try table.storage.requireServerPrimaryAvailable();
             if (self.table_indexes.contains(table.name)) return error.InvalidCatalogProjection;
             if (self.table_id_indexes.contains(table.table_id)) return error.InvalidCatalogProjection;
             self.table_indexes.putAssumeCapacity(table.name, index);

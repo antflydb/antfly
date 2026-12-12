@@ -36,6 +36,7 @@ pub const Progress = struct {
     /// Derived from the durable retained-language admission, never a new
     /// interpretation of the legacy progress record's fixed-size encoding.
     ttl_sources: bool = false,
+    context_audiences: bool = false,
     namespace: [24]u8,
     consumer_epoch: u64,
     pin: [32]u8,
@@ -55,6 +56,17 @@ pub const Progress = struct {
     local_seal_digest: [32]u8 = @splat(0),
     local_cleanup_complete: bool = false,
     artifact_catalog: ?@import("artifact_inventory.zig").Binding = null,
+
+    pub fn jsonStringify(value: Progress, stream: anytype) @TypeOf(stream.*).Error!void {
+        try stream.beginObject();
+        inline for (comptime std.meta.fieldNames(Progress)) |name| {
+            if (!(comptime std.mem.eql(u8, name, "context_audiences")) or value.context_audiences) {
+                try stream.objectField(name);
+                try stream.write(@field(value, name));
+            }
+        }
+        try stream.endObject();
+    }
 };
 
 fn key(slot: usize) [prefix.len + 1]u8 {
@@ -280,6 +292,7 @@ pub fn status(txn: anytype, scope: Scope) !Progress {
     if (!std.mem.eql(u8, &journal.namespace, &progress.namespace) or
         (progress.phase == .fenced and journal.latest != progress.through_sequence)) return error.OnlineSourceCorrupt;
     progress.ttl_sources = journal.ttl_sources;
+    progress.context_audiences = journal.context_audiences;
     for (journal.consumers) |consumer| if (consumer.epoch == progress.consumer_epoch) {
         if (!std.mem.eql(u8, &consumer.pin, &progress.pin) or consumer.start != progress.start or
             consumer.acknowledged != progress.acknowledged) return error.OnlineSourceCorrupt;
@@ -337,15 +350,16 @@ pub fn stagePinned(txn: anytype, scope: Scope, seal_digest: [32]u8) !void {
 /// The caller owns the native apply fence and commits this with its Raft/standby
 /// marker and outbox. For final_fence it must additionally check transaction
 /// drainage under that same apply fence before calling stage.
-fn admitRetention(txn: anytype, scope: Scope, limit: u64, binding: ?@import("artifact_inventory.zig").Binding, ttl_sources: bool) !u64 {
-    if (binding) |expected| if (expected.effect_protocol >= 16) {
+fn admitRetention(txn: anytype, admission: Command.Admission) !u64 {
+    const scope = admission.scope;
+    if (admission.artifact_catalog) |expected| if (expected.effect_protocol >= 16) {
         var ordered = (try @import("artifact_inventory.zig").load(std.heap.page_allocator, txn)) orelse return error.ArtifactCatalogDrift;
         defer ordered.deinit();
         if (!std.meta.eql(ordered.value.command.binding, expected)) return error.ArtifactCatalogDrift;
-        return retained.admitWithSourceCapabilities(txn, scope.namespace(), scope.consumer_epoch, scope.pin(), limit, true, true, true, ttl_sources);
+        return retained.admitWithContextAudiences(txn, scope.namespace(), scope.consumer_epoch, scope.pin(), admission.limit, true, true, true, admission.ttl_sources, admission.context_audiences);
     };
-    if (ttl_sources) return retained.admitWithSourceCapabilities(txn, scope.namespace(), scope.consumer_epoch, scope.pin(), limit, try directVectorMode(txn, binding), true, false, true);
-    return retained.admitWithDirectVectors(txn, scope.namespace(), scope.consumer_epoch, scope.pin(), limit, try directVectorMode(txn, binding));
+    if (admission.ttl_sources or admission.context_audiences) return retained.admitWithContextAudiences(txn, scope.namespace(), scope.consumer_epoch, scope.pin(), admission.limit, try directVectorMode(txn, admission.artifact_catalog), true, false, admission.ttl_sources, admission.context_audiences);
+    return retained.admitWithDirectVectors(txn, scope.namespace(), scope.consumer_epoch, scope.pin(), admission.limit, try directVectorMode(txn, admission.artifact_catalog));
 }
 fn directVectorMode(txn: anytype, binding: ?@import("artifact_inventory.zig").Binding) !bool {
     const expected = binding orelse return false;
@@ -375,7 +389,7 @@ pub fn stage(txn: anytype, command: Command, applied_index: u64) !void {
         if (existing) |found| {
             if (found.progress.phase == .released) return error.OnlineSourceScopeChanged;
             if (!std.meta.eql(found.progress.artifact_catalog, command.admit.artifact_catalog)) return error.ArtifactCatalogDrift;
-            _ = try admitRetention(txn, scope, command.admit.limit, command.admit.artifact_catalog, command.admit.ttl_sources);
+            _ = try admitRetention(txn, command.admit);
             return;
         }
         try @import("../source_pin_state.zig").requireNoPrepared(txn, scope.namespace());
@@ -391,7 +405,7 @@ pub fn stage(txn: anytype, command: Command, applied_index: u64) !void {
                 cleanup_pending = cleanup_pending or old.phase == .released;
                 continue;
             };
-            const start = try admitRetention(txn, scope, command.admit.limit, command.admit.artifact_catalog, command.admit.ttl_sources);
+            const start = try admitRetention(txn, command.admit);
             try txn.put(&key(slot), &encode(.{ .namespace = scope.namespace(), .consumer_epoch = scope.consumer_epoch, .pin = scope.pin(), .start = start, .acknowledged = start, .admitted_applied_index = applied_index, .artifact_catalog = command.admit.artifact_catalog }));
             try txn.put(@import("../source_pin_state.zig").key, &(@import("../source_pin_state.zig").Prepared{ .namespace = scope.namespace(), .pin = scope.pin(), .applied_index = applied_index, .retained_start = start, .scope_bytes = try scope.encode() }).encode());
             return;

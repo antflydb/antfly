@@ -1963,6 +1963,7 @@ fn probeS3Buckets(
         },
     );
     s3_config.request_timeout_ms = timeout_ms;
+    try s3_config.setSseKmsKeyId(arena, cfg.sse_kms_key_id);
     s3_config.io = network_io;
     var s3_client = try objectstore.s3.Client.init(arena, s3_config);
     var client = s3_client.client();

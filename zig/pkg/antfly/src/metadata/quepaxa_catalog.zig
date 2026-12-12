@@ -30,12 +30,31 @@ pub const application_id = std.mem.readInt(u64, "AFMCATL1", .big);
 /// The catalog application's baseline includes table lifecycle decoding and
 /// lake index catalog cleanup, which every table drop must understand.
 pub const table_topology_version = topology_protocol.lake_index_catalog_version;
-/// Restore controls may install the shared source-restore guard after every
-/// catalog voter supports the resulting durable activation floor.
+/// Install the source guard when the restore worker starts. Cohort audience
+/// bindings raise the floor only when a restore needs them.
 pub const restore_topology_version = topology_protocol.source_restore_guard_version;
 pub const restore_activation_decoder_version: u16 = topology_protocol.quepaxa_successor_plan_version + 1;
 pub const restore_placement_decoder_version: u16 = restore_activation_decoder_version + 1;
 pub const restore_cancel_placement_decoder_version: u16 = restore_placement_decoder_version + 1;
+
+pub fn restoreTopologyDecoderVersion(version: u16) ?u16 {
+    return switch (version) {
+        0...restore_topology_version => restore_activation_decoder_version,
+        topology_protocol.restore_audience_bindings_version,
+        topology_protocol.restore_single_audience_binding_version,
+        => topology_protocol.restore_single_audience_binding_version,
+        else => null,
+    };
+}
+
+test "QuePaxa restore topology admits audience bindings with an explicit voter decoder" {
+    try std.testing.expectEqual(@as(?u16, restore_activation_decoder_version), restoreTopologyDecoderVersion(restore_topology_version));
+    try std.testing.expectEqual(@as(?u16, topology_protocol.restore_single_audience_binding_version), restoreTopologyDecoderVersion(topology_protocol.restore_audience_bindings_version));
+    try std.testing.expectEqual(@as(?u16, topology_protocol.restore_single_audience_binding_version), restoreTopologyDecoderVersion(topology_protocol.restore_single_audience_binding_version));
+    try std.testing.expectEqual(@as(?u16, null), restoreTopologyDecoderVersion(topology_protocol.managed_table_file_cipher_version));
+    try std.testing.expectEqual(@as(?u16, null), restoreTopologyDecoderVersion(topology_protocol.native_restore_mldsa87_version));
+}
+
 /// Application decoder capability. SQL admission still uses the catalog's
 /// independent table topology ceiling.
 pub const hidden_placement_decoder_version: u16 = 268;
@@ -399,7 +418,8 @@ pub fn Group(comptime Peer: type) type {
             var capture: Capture = .{ .store = self.store, .group = group };
             const cut = try self.captureReadCut(&capture);
             const current = capture.activation;
-            if (current != null and current.?.version > restore_topology_version) return error.TableTopologyProtocolUpgradeRequired;
+            if (current) |activation| if (restoreTopologyDecoderVersion(activation.version) == null)
+                return error.TableTopologyProtocolUpgradeRequired;
             const required = self.topologyActivation(@max(topology_protocol.constraint_occupancy_version, if (current) |value| value.version else 0));
             const a = self.peer.alloc;
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
@@ -665,9 +685,9 @@ pub fn Group(comptime Peer: type) type {
                 defer parsed.deinit();
                 const activation = parsed.value;
                 if (activation.version > table_topology_version) {
-                    if (activation.version > restore_topology_version) return error.ApplicationDecoderUnavailable;
+                    const decoder = restoreTopologyDecoderVersion(activation.version) orelse return error.ApplicationDecoderUnavailable;
                     if (prefix == null or !std.meta.eql(activation, self.topologyActivation(activation.version))) return error.WrongCatalogCut;
-                    try self.peer.requireDecoderVersion(restore_activation_decoder_version);
+                    try self.peer.requireDecoderVersion(decoder);
                 }
             }
             if (command == .apply_initial_placements) {

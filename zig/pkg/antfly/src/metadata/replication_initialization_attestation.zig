@@ -19,9 +19,25 @@ const std = @import("std");
 const enrollment = @import("store_root_enrollment.zig");
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
+const pq_context = "antfly/cdc-source-initialization-ready/mldsa87/v1";
+const pq_base64 = std.base64.standard_no_pad;
+const Sha384 = std.crypto.hash.sha2.Sha384;
+const EncodedPqSignature = [pq_base64.Encoder.calcSize(@sizeOf(signing.PqSignature))]u8;
 
 pub const route = "/internal/v1/replication-snapshot-attestation";
 pub const max_request_bytes = 4096;
+pub const pq_required_marker = "mldsa87";
+
+pub fn pqRequiredKey(buf: []u8, group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "metadata:{x:0>16}:replication-bootstrap-mldsa87", .{group});
+}
+
+pub fn hasHybridProof(command: anytype) bool {
+    if (command.initialization) |initialization| {
+        return initialization.snapshot.proof.mldsa87 != null;
+    }
+    return if (command.page_proof) |page| page.mldsa87 != null else false;
+}
 
 pub const Expected = struct {
     metadata_group_id: u64,
@@ -31,6 +47,16 @@ pub const Expected = struct {
     txn_id: [16]u8,
     request_digest: [32]u8,
     retained_digest: [32]u8,
+    /// Signing RPC capability request. It is independent of the signed facts.
+    request_mldsa87: bool = false,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "request_mldsa87") and !self.request_mldsa87;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try enrollment.writeFields(self, writer);
+    }
 
     pub fn validate(self: @This()) !void {
         if (self.metadata_group_id == 0 or self.expected_generation == 0 or !incarnation.isValid(self.metadata_incarnation) or
@@ -87,6 +113,15 @@ pub const Proof = struct {
     identity: enrollment.Identity,
     reporter_incarnation: u64,
     signature: [64]u8,
+    mldsa87: ?EncodedPqSignature = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "mldsa87") and self.mldsa87 == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try enrollment.writeFields(self, writer);
+    }
 
     fn message(self: @This()) ![32]u8 {
         if (self.version != 1 or self.reporter_incarnation == 0)
@@ -104,6 +139,11 @@ pub const Proof = struct {
         hash.update("antfly/cdc-source-initialization-ready/v1\x00");
         hash.update(&[_]u8{self.version});
         hash.update(&(try self.identity.digest()));
+        self.hashFacts(&hash);
+        return hash.finalResult();
+    }
+
+    fn hashFacts(self: *const @This(), hash: anytype) void {
         var number: [8]u8 = undefined;
         for ([_]u64{ self.metadata_group_id, self.expected_generation, self.reporter_incarnation }) |value| {
             std.mem.writeInt(u64, &number, value, .little);
@@ -113,9 +153,45 @@ pub const Proof = struct {
         hash.update(&self.txn_id);
         hash.update(&self.request_digest);
         hash.update(&self.retained_digest);
-        var digest: [32]u8 = undefined;
-        hash.final(&digest);
-        return digest;
+    }
+
+    fn pqMessage(self: *const @This(), key_id: [32]u8) ![Sha384.digest_length]u8 {
+        if (self.version != 1) return error.InvalidReplicationPayloadAdmission;
+        const identity = &self.identity;
+        if (identity.pq_key_id != null) return error.InvalidReplicationPayloadAdmission;
+        var hash = Sha384.init(.{});
+        hash.update(pq_context ++ "\x00");
+        hash.update(&.{self.version});
+        hash.update(&identity.metadata_incarnation);
+        var numbers: [32]u8 = undefined;
+        std.mem.writeInt(u64, numbers[0..8], identity.node_id, .little);
+        std.mem.writeInt(u64, numbers[8..16], identity.store_id, .little);
+        std.mem.writeInt(u128, numbers[16..32], identity.root_incarnation, .little);
+        hash.update(&numbers);
+        hash.update(&identity.public_key);
+        hash.update(&key_id);
+        self.hashFacts(&hash);
+        hash.update(&self.signature);
+        return hash.finalResult();
+    }
+
+    pub fn countersign(self: *@This(), root: *const signing.PqIdentity) !void {
+        if (root.root_incarnation != self.identity.root_incarnation)
+            return error.InvalidReplicationPayloadAdmission;
+        try signing.verify(self.identity.public_key, &(try self.message()), self.signature);
+        const signature = try root.sign(&(try self.pqMessage(root.key_id)), pq_context);
+        var encoded: EncodedPqSignature = undefined;
+        _ = pq_base64.Encoder.encode(&encoded, &signature);
+        self.mldsa87 = encoded;
+    }
+
+    /// Call after verify, with the public key from the exact root's enrollment.
+    pub fn verifyPq(self: *const @This(), public: *const signing.PqPublicKey) !void {
+        const encoded = &(self.mldsa87 orelse return error.InvalidReplicationPayloadAdmission);
+        var signature: signing.PqSignature = undefined;
+        pq_base64.Decoder.decode(&signature, encoded) catch return error.InvalidReplicationPayloadAdmission;
+        signing.verifyPq(public, &(try self.pqMessage(signing.pqKeyId(public))), pq_context, &signature) catch
+            return error.InvalidReplicationPayloadAdmission;
     }
 
     /// The caller must first verify actual bytes, ordered target headers, and
@@ -144,7 +220,8 @@ pub const Proof = struct {
     /// enrolled identity AND current StoreRecord reporter in the same cut.
     pub fn verify(self: @This(), expected: Expected) !void {
         try expected.validate();
-        if (self.metadata_group_id != expected.metadata_group_id or
+        if ((expected.request_mldsa87 and self.mldsa87 == null) or
+            self.metadata_group_id != expected.metadata_group_id or
             self.expected_generation != expected.expected_generation or
             !std.mem.eql(u8, &self.identity.metadata_incarnation, &expected.metadata_incarnation) or
             !std.mem.eql(u8, &self.source_digest, &expected.source_digest) or
@@ -177,6 +254,7 @@ test "CDC initialization attestation binds draft ready body current root and rep
             changed.metadata_incarnation = "ffffffffffffffffffffffffffffffff".*;
         } else switch (@TypeOf(@field(changed, field))) {
             u64 => @field(changed, field) += 1,
+            bool => @field(changed, field) = true,
             else => @field(changed, field)[0] ^= 1,
         }
         try std.testing.expectError(error.InvalidReplicationPayloadAdmission, proof.verify(changed));
@@ -209,4 +287,43 @@ test "Source READY attestation cannot reuse a receiving row signature" {
     var unborn = expected;
     unborn.expected_generation = 0;
     try std.testing.expectError(error.InvalidReplicationPayloadAdmission, unborn.validate());
+}
+
+test "CDC initialization attestation ML-DSA proof binds the classical signature and enrolled physical root" {
+    const a = std.testing.allocator;
+    const seed: [32]u8 = @splat(7);
+    const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+    const identity: enrollment.Identity = .{ .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .node_id = 3, .store_id = 5, .root_incarnation = 7, .public_key = pair.public_key.toBytes() };
+    const root: signing.State = .{ .root_incarnation = 7, .seed = seed, .public_key = identity.public_key };
+    const expected: Expected = .{ .metadata_group_id = 1, .metadata_incarnation = identity.metadata_incarnation, .source_digest = @splat(2), .expected_generation = 4, .txn_id = @splat(3), .request_digest = @splat(4), .retained_digest = @splat(5) };
+    var proof = try Proof.sign(expected, identity, 9, root);
+    const legacy = try std.json.Stringify.valueAlloc(a, proof, .{});
+    defer a.free(legacy);
+    try std.testing.expect(std.mem.indexOf(u8, legacy, "mldsa87") == null);
+
+    const pq_seed: [32]u8 = @splat(11);
+    var pq_pair = try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pq_pair.secret_key));
+    const public = pq_pair.public_key.toBytes();
+    const pq: signing.PqIdentity = .{ .root_incarnation = identity.root_incarnation, .seed = pq_seed, .key_id = signing.pqKeyId(&public) };
+    try std.testing.expectError(error.InvalidReplicationPayloadAdmission, proof.verifyPq(&public));
+    try proof.countersign(&pq);
+    const hybrid = try std.json.Stringify.valueAlloc(a, proof, .{});
+    defer a.free(hybrid);
+    const parsed = try std.json.parseFromSlice(Proof, a, hybrid, .{});
+    defer parsed.deinit();
+    try parsed.value.verify(expected);
+    try parsed.value.verifyPq(&public);
+
+    var changed = try Proof.sign(expected, identity, 10, root);
+    changed.mldsa87 = proof.mldsa87;
+    try changed.verify(expected);
+    try std.testing.expectError(error.InvalidReplicationPayloadAdmission, changed.verifyPq(&public));
+
+    changed = proof;
+    changed.mldsa87.?[0] = '!';
+    try std.testing.expectError(error.InvalidReplicationPayloadAdmission, changed.verifyPq(&public));
+    changed = proof;
+    changed.identity.root_incarnation += 1;
+    try std.testing.expectError(error.InvalidReplicationPayloadAdmission, changed.countersign(&pq));
 }

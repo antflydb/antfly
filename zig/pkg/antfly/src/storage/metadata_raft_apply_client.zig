@@ -41,6 +41,7 @@ const fk_initial_retirement_wire = @import("../metadata/fk_initial_retirement_wi
 
 pub const RaftApplyStoreConfig = struct {
     borrowed_store: ?*@import("antfly_local_sources").storage_backend_erased.Store = null,
+    directory_keyring: ?physical_metadata.DirectoryKeyringOptions = null,
     root_dir: []const u8,
     map_size: usize = 16 * 1024 * 1024,
     no_sync: bool = false,
@@ -102,13 +103,23 @@ pub const RaftApplyStore = struct {
         _ = cfg.map_size;
         _ = cfg.flush_threshold;
         var handle: ?*anyopaque = null;
-        try statusToError(abi.antfly_metadata_apply_store_open(&.{
+        const request: abi.MetadataApplyOpenRequest = .{
             .no_sync = @intFromBool(cfg.no_sync),
             .read_only = @intFromBool(cfg.read_only),
             .context = cfg.context,
             .root_dir = .fromSlice(cfg.root_dir),
             .system_store = if (cfg.borrowed_store) |store| try @import("kernel_system_store_client.zig").nativeHandle(store) else null,
-        }, &handle));
+        };
+        const status = if (cfg.directory_keyring) |keys|
+            abi.antfly_metadata_apply_store_open_managed(&.{
+                .base = request,
+                .create_if_missing = @intFromBool(keys.create_if_missing),
+                .owner = .fromSlice(keys.owner),
+                .keyring_path = .fromSlice(keys.keyring_path),
+            }, &handle)
+        else
+            abi.antfly_metadata_apply_store_open(&request, &handle);
+        try statusToError(status);
         return .{
             .alloc = alloc,
             .handle = handle orelse return error.StorageKernelFailure,
@@ -526,6 +537,9 @@ pub const RaftApplyStore = struct {
     }
     pub fn listSystemCatalogTables(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: system_catalog.TableList) ![]u8 {
         return self.catalogProjection([]u8, alloc, group_id, .{ .catalog_list_tables = request });
+    }
+    pub fn listPublishedSystemCatalogTables(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: system_catalog.TableList) ![]u8 {
+        return self.catalogProjection([]u8, alloc, group_id, .{ .catalog_list_published_tables = request });
     }
     pub fn systemCatalogMeta(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !system_catalog.Meta {
         return self.catalogProjection(system_catalog.Meta, alloc, group_id, .{ .catalog_meta = {} });
@@ -1433,6 +1447,257 @@ pub const RaftApplyStore = struct {
     pub fn fkInitialRetirementTicketPageJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: fk_initial_retirement_wire.PageRequest) ![]u8 {
         return self.catalogProjection([]u8, alloc, group_id, .{ .fk_initial_retirement_page = request });
     }
+    pub fn prepareManagedTableReservation(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: @import("../metadata/managed_table_birth.zig").Request) ![]u8 {
+        return self.catalogProjection([]u8, alloc, group, .{ .prepare_managed_table_reservation = request });
+    }
+
+    pub fn managedTableReservationControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .managed_table_reservation_control = .{ .bytes = bytes, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
+    pub fn managedRangeAuthorityJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, data_group: u64) !?[]u8 {
+        return self.catalogProjection(?[]u8, alloc, group, .{ .managed_range_authority = data_group });
+    }
+
+    pub fn managedTableReadiness(self: *RaftApplyStore, group: u64, request: @import("../metadata/managed_table_birth.zig").ReadyRequest) !?@import("../metadata/managed_table_birth.zig").Ready {
+        return self.catalogProjection(?@import("../metadata/managed_table_birth.zig").Ready, self.alloc, group, .{ .managed_table_readiness = request });
+    }
+
+    pub fn nextManagedEnrollmentWorkJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, after_table: ?u64) !?[]u8 {
+        return self.catalogProjection(?[]u8, alloc, group, .{ .next_managed_enrollment_work = after_table });
+    }
+
+    pub fn managedTableSetupPage(self: *RaftApplyStore, group: u64, request: @import("../metadata/managed_table_birth.zig").AdvanceRequest) !?@import("../metadata/managed_table_birth.zig").SetupPage {
+        return self.catalogProjection(?@import("../metadata/managed_table_birth.zig").SetupPage, self.alloc, group, .{ .managed_table_setup_page = request });
+    }
+
+    pub fn managedTableEnrollmentStatus(self: *RaftApplyStore, group: u64, request: @import("../metadata/managed_table_birth.zig").EnrollmentStatusRequest) !?@import("../metadata/managed_table_birth.zig").EnrollmentStatus {
+        return self.catalogProjection(?@import("../metadata/managed_table_birth.zig").EnrollmentStatus, self.alloc, group, .{ .managed_table_enrollment_status = request });
+    }
+
+    pub fn managedTablePointRouteJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: @import("../metadata/managed_table_birth.zig").PointRouteRequest) !?[]u8 {
+        return self.catalogProjection(?[]u8, alloc, group, .{ .managed_table_point_route = request });
+    }
+
+    pub fn managedTablePublishControl(self: *RaftApplyStore, group: u64, publish: @import("../metadata/managed_table_birth.zig").Publish, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .managed_table_publish_control = .{ .publish = publish, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
+    pub fn managedTableGrantControl(self: *RaftApplyStore, group: u64, update: @import("../metadata/managed_table_birth.zig").GrantRevisionUpdate, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .managed_table_grant_control = .{ .update = update, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
+    pub fn managedTableSealControl(self: *RaftApplyStore, group: u64, ready: @import("../metadata/managed_table_birth.zig").Ready, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .managed_table_seal_control = .{ .ready = ready, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
+    pub fn managedFileWorkPageJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: @import("../metadata/managed_table_file.zig").WorkRequest) ![]u8 {
+        return self.catalogProjection([]u8, alloc, group, .{ .managed_file_work_page = request });
+    }
+
+    pub fn managedFileOfferAssignment(self: *RaftApplyStore, group: u64, request: @import("../metadata/managed_table_file.zig").TicketRequest) !@import("../metadata/managed_table_file.zig").OfferRequest {
+        return self.catalogProjection(@import("../metadata/managed_table_file.zig").OfferRequest, self.alloc, group, .{ .managed_file_offer_assignment = request });
+    }
+
+    pub fn managedCohortFileWorkJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: @import("../metadata/managed_replica_cohort.zig").AssemblyRequest) ![]u8 {
+        return self.catalogProjection([]u8, alloc, group, .{ .managed_cohort_file_work = request });
+    }
+
+    pub fn managedCohortAssemblyPageJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, query: @import("../metadata/managed_replica_cohort.zig").CandidateQuery) ![]u8 {
+        return self.catalogProjection([]u8, alloc, group, .{ .managed_cohort_assembly_page = query });
+    }
+
+    pub fn managedCohortAttestationScope(self: *RaftApplyStore, group: u64, request: @import("../metadata/managed_table_file.zig").TicketRequest) !@import("../metadata/managed_replica_cohort.zig").Scope {
+        return self.catalogProjection(@import("../metadata/managed_replica_cohort.zig").Scope, self.alloc, group, .{ .managed_cohort_attestation_scope = request });
+    }
+
+    pub fn managedFileProvisionTicketJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: @import("../metadata/managed_table_file.zig").TicketRequest) ![]u8 {
+        return self.catalogProjection([]u8, alloc, group, .{ .managed_file_provision_ticket = request });
+    }
+
+    pub fn managedRaftBootstrapTicketJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: @import("../metadata/managed_table_file.zig").TicketRequest) ![]u8 {
+        return self.catalogProjection([]u8, alloc, group, .{ .managed_raft_bootstrap_ticket = request });
+    }
+
+    pub fn managedReplicaCohortControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .managed_replica_cohort_control = .{ .bytes = bytes, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
+    pub fn nativePrimaryPublicationPlan(self: *RaftApplyStore, group: u64, table_id: u64) !@import("../metadata/native_primary_birth.zig").Publication {
+        const Publication = @import("../metadata/native_primary_birth.zig").Publication;
+        return self.catalogProjection(Publication, self.alloc, group, .{ .native_primary_publication_plan = table_id });
+    }
+
+    pub fn nativePrimaryPublicationControl(self: *RaftApplyStore, group: u64, serving: @import("../metadata/native_primary_birth.zig").Publication, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_primary_publication_control = .{ .publication = serving, .observe = observe } });
+        if (!ok) return error.InvalidNativePrimaryReadiness;
+    }
+
+    pub fn nativeRestoreRangeControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_restore_range_control = .{ .bytes = bytes, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
+    pub fn nativeRestorePublicationPlan(self: *RaftApplyStore, group: u64, request: @import("../metadata/native_primary_birth.zig").RestorePublicationRequest) !@import("../metadata/native_primary_birth.zig").Publication {
+        const Publication = @import("../metadata/native_primary_birth.zig").Publication;
+        return self.catalogProjection(Publication, self.alloc, group, .{ .native_restore_publication_plan = request });
+    }
+
+    pub fn nativeRestorePublicationControl(self: *RaftApplyStore, group: u64, serving: @import("../metadata/native_primary_birth.zig").Publication, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_restore_publication_control = .{ .publication = serving, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
+    pub fn observeNativeRestorePublication(self: *RaftApplyStore, group: u64, request: @import("../metadata/native_primary_birth.zig").RestorePublicationLookup) !?@import("../metadata/native_primary_birth.zig").Publication {
+        const Publication = @import("../metadata/native_primary_birth.zig").Publication;
+        return self.catalogProjection(?Publication, self.alloc, group, .{ .observe_native_restore_publication = request });
+    }
+
+    pub fn nativePrimaryRetirementControl(self: *RaftApplyStore, group: u64, serving: @import("../metadata/native_primary_birth.zig").Publication, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_primary_retirement_control = .{ .publication = serving, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
+    pub fn nativePrimaryDrainEndpointsJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, serving: @import("../metadata/native_primary_birth.zig").Publication) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_drain_endpoints = serving });
+    }
+
+    pub fn nativePrimaryReleaseControl(self: *RaftApplyStore, group: u64, serving: @import("../metadata/native_primary_birth.zig").Publication, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_primary_release_control = .{ .publication = serving, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
+    pub fn nativePrimaryDrainedStoreControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_primary_drained_store_control = .{ .bytes = bytes, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
+    pub fn nativeCanceledRestoreDrainedControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_canceled_restore_drained_control = .{ .bytes = bytes, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
+    pub fn nativePrimaryDrainScopeJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, request: @import("../metadata/native_primary_birth.zig").Retirement.DrainRequest) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_drain_scope = request });
+    }
+
+    pub fn nativePrimaryRetirementProgressJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, serving: @import("../metadata/native_primary_birth.zig").Publication) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_retirement_progress = serving });
+    }
+
+    pub fn nativePrimaryFencedRange(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) !?@import("../metadata/native_primary_readiness.zig").RetirementFenceReceipt {
+        const Receipt = @import("../metadata/native_primary_readiness.zig").RetirementFenceReceipt;
+        return self.catalogProjection(?Receipt, a, group, .{ .native_primary_fenced_range = data_group });
+    }
+
+    pub fn nativePrimaryFencedRangeControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_primary_fenced_range_control = .{ .bytes = bytes, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
+    pub fn verifyNativePrimaryRetirementSupport(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, proof: @import("../metadata/native_primary_readiness.zig").RetirementSupport) !void {
+        const ok = try self.catalogProjection(bool, a, group, .{ .native_primary_verify_retirement_support = proof });
+        if (!ok) return error.InvalidNativePrimaryReadiness;
+    }
+
+    pub fn nativePrimaryRetirementRouteJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_retirement_route = data_group });
+    }
+
+    pub fn nextCanceledRestoreWork(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, after: ?@import("../metadata/native_primary_birth.zig").CanceledRestoreRange.WorkCursor) !?@import("../metadata/native_primary_birth.zig").CanceledRestoreRange.WorkItem {
+        return self.catalogProjection(?@import("../metadata/native_primary_birth.zig").CanceledRestoreRange.WorkItem, a, group, .{ .native_primary_canceled_restore_work = after });
+    }
+
+    pub fn nativeCanceledRestoreRangeJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_canceled_restore_range = data_group });
+    }
+
+    pub fn nativeCanceledRestoreMountCutJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_canceled_restore_mount = data_group });
+    }
+
+    pub fn nativePrimaryPointRouteJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, request: @import("../metadata/native_primary_birth.zig").PointRouteRequest) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_point_route = request });
+    }
+
+    pub fn nativePrimaryBackupRouteJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, request: @import("../metadata/native_primary_birth.zig").BackupRouteRequest) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_backup_route = request });
+    }
+
+    pub fn nativePrimaryBackupPlanJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, table: []const u8) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_backup_plan = table });
+    }
+
+    pub fn nativePrimaryRestoreRouteJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, request: @import("../metadata/native_primary_birth.zig").RestoreRouteRequest) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_restore_route = request });
+    }
+
+    pub fn nativePrimaryDropTarget(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, name: []const u8) !?@import("../metadata/native_primary_birth.zig").Publication {
+        return self.catalogProjection(?@import("../metadata/native_primary_birth.zig").Publication, a, group, .{ .native_primary_drop_target = name });
+    }
+
+    pub fn nativePrimaryMountReadiness(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, table_id: u64) !@import("../metadata/native_primary_readiness.zig").TableStatus {
+        const Status = @import("../metadata/native_primary_readiness.zig").TableStatus;
+        return self.catalogProjection(Status, a, group, .{ .native_primary_mount_readiness = table_id });
+    }
+
+    pub fn nativePrimaryMountControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_primary_mount_control = .{ .bytes = bytes, .observe = observe } });
+        if (!ok) return error.InvalidNativePrimaryReadiness;
+    }
+
+    pub fn nativePrimaryTableReadiness(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, table_id: u64) !@import("../metadata/native_primary_readiness.zig").TableStatus {
+        const Status = @import("../metadata/native_primary_readiness.zig").TableStatus;
+        return self.catalogProjection(Status, a, group, .{ .native_primary_table_readiness = table_id });
+    }
+
+    pub fn nativePrimaryBirthControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_primary_birth_control = .{ .bytes = bytes, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
+    pub fn nativePrimaryCreatePlanJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, table: @import("../metadata/table_manager.zig").TableRecord) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_create_plan = table });
+    }
+
+    pub fn nativePrimaryRestorePlanJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, request: @import("../metadata/native_primary_birth.zig").RestorePlanRequest) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_restore_plan = request });
+    }
+
+    pub fn nativePrimaryWriterResumeCutJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_writer_resume_cut = data_group });
+    }
+
+    pub fn nativePrimaryWriterCutJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_writer_cut = data_group });
+    }
+
+    pub fn nativePrimaryReclaimCut(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, request: @import("../metadata/native_primary_birth.zig").Retirement.ReclaimRequest) !?@import("../metadata/native_primary_birth.zig").Retirement.ReclaimCut {
+        return self.catalogProjection(?@import("../metadata/native_primary_birth.zig").Retirement.ReclaimCut, a, group, .{ .native_primary_reclaim_cut = request });
+    }
+
+    pub fn nativeCanceledRestoreReclaimCutJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, request: @import("../metadata/native_primary_birth.zig").Retirement.ReclaimRequest) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_canceled_restore_reclaim_cut = request });
+    }
+
+    pub fn nativePrimaryPreparationCutJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_preparation_cut = data_group });
+    }
+
+    pub fn nativePrimaryReadinessControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_primary_readiness_control = .{ .bytes = bytes, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
+    pub fn managedTableFileControlJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: @import("../metadata/managed_table_file.zig").Control) ![]u8 {
+        return self.catalogProjection([]u8, alloc, group_id, .{ .managed_table_file = request });
+    }
+
     pub fn storeRootControlJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: fk_initial_retirement_wire.Control) ![]u8 {
         return self.catalogProjection([]u8, alloc, group_id, .{ .store_root_control = request });
     }
@@ -1687,6 +1952,10 @@ pub const RaftApplyStore = struct {
         const bytes = try std.json.Stringify.valueAlloc(alloc, .{ .current = current, .replacement = replacement }, .{});
         defer alloc.free(bytes);
         return self.projectionWithAllocator(bool, alloc, .{ .kind = .resolver_namespace_replacement_matches, .group_id = group_id, .key = .fromSlice(bytes) });
+    }
+
+    pub fn raftSnapshotPolicy(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, target: u64) !@import("../metadata/api.zig").RaftSnapshotPolicy {
+        return self.projectionWithAllocator(@import("../metadata/api.zig").RaftSnapshotPolicy, alloc, .{ .kind = .raft_snapshot_policy, .group_id = group, .arg0 = target });
     }
 
     pub fn getRange(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, range_group_id: u64) !?metadata.RangeRecord {
@@ -1971,6 +2240,10 @@ pub const RaftApplyStore = struct {
         return try self.projectionWithAllocator([]RestoreJobRow, alloc, .{ .kind = .restore_job_rows, .group_id = group_id });
     }
 
+    pub fn nativeRestoreManifestRequired(self: *RaftApplyStore, group_id: u64) !bool {
+        return self.catalogProjection(bool, self.alloc, group_id, .native_restore_manifest_required);
+    }
+
     pub fn getSecretCollection(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, scope: []const u8) !?[]u8 {
         var response: abi.OwnedBytes = .{};
         try statusToError(abi.antfly_metadata_apply_store_projection(self.handle, &.{ .kind = .secret_collection, .group_id = group_id, .key = .fromSlice(scope) }, &response));
@@ -2205,6 +2478,55 @@ fn consumerTests() type {
                 try std.testing.expect((try store.getSqlExtensionControl(scratch, group, "missing")) == null);
             }
         }
+        test "standalone catalog stores ordinary table settings across the production storage boundary" {
+            const a = std.testing.allocator;
+            var directory = std.testing.tmpDir(.{});
+            defer directory.cleanup();
+            const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/table-settings", .{directory.sub_path});
+            defer a.free(root);
+            const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
+            const table: metadata.TableRecord = .{ .table_id = 7, .name = "patients", .indexes_json = "{}", .storage = .{ .dense_embeddings = .vector_store } };
+            {
+                var store = try RaftApplyStore.init(a, .{ .root_dir = root });
+                defer store.deinit();
+                try store.updateStandaloneCatalog(group, 0, .{ .auxiliary_json = "{}" });
+                try store.updateStandaloneCatalog(group, 1, .{ .tables = &.{table} });
+            }
+            var reopened = try RaftApplyStore.init(a, .{ .root_dir = root });
+            defer reopened.deinit();
+            const stored = (try reopened.getTable(a, group, table.table_id)).?;
+            defer metadata.table_manager.freeTable(a, stored);
+            try std.testing.expectEqualStrings(table.name, stored.name);
+            try std.testing.expectEqualDeep(table.storage, stored.storage);
+        }
+
+        test "linked metadata owner resolves a Raft snapshot format after reopen" {
+            const a = std.testing.allocator;
+            var directory = std.testing.tmpDir(.{});
+            defer directory.cleanup();
+            const path = try directory.dir.realPathFileAlloc(std.testing.io, ".", a);
+            defer a.free(path);
+            const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
+            const identity = "01010101010101010101010101010101".*;
+            {
+                var store = try RaftApplyStore.init(a, .{ .root_dir = path });
+                defer store.deinit();
+                try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = identity });
+                try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 7, .name = "weather" } });
+                try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .group_id = 27, .table_id = 7, .start_key = "" } });
+            }
+            var reopened = try RaftApplyStore.init(a, .{ .root_dir = path });
+            defer reopened.deinit();
+            try std.testing.expectError(error.InvalidArgument, reopened.nativePrimaryReadinessControl(group, "{}", false));
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, reopened.nativePrimaryTableReadiness(a, group, 7));
+            for ([_]@FieldType(@import("../metadata/api.zig").RaftSnapshotPolicy, "format"){ .ordinary, .unassigned }, 27..) |format, target| {
+                const policy = try reopened.raftSnapshotPolicy(a, group, target);
+                try policy.validate(target);
+                try std.testing.expectEqual(format, policy.format);
+                try std.testing.expectEqual(identity, policy.metadata_incarnation);
+            }
+        }
+
         test "native metadata job state projections preserve CAS quotas cursors and cold ownership" {
             const a = std.testing.allocator;
             var directory = std.testing.tmpDir(.{});

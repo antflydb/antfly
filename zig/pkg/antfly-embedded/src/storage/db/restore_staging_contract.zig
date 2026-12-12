@@ -184,11 +184,29 @@ pub const Timestamp = struct {
         return std.mem.eql(u8, name, "ttl_source_ns") and self.ttl_source_ns == null;
     }
 };
-pub const Artifact = struct { key: []const u8, value: []const u8 };
+pub const Artifact = struct {
+    key: []const u8,
+    value: []const u8,
+    /// The source declaration from the same sealed cut as a lineage manifest.
+    source_context_declaration: ?[]const u8 = null,
+
+    pub fn nativeJsonSkipField(self: Artifact, comptime name: []const u8) bool {
+        return std.mem.eql(u8, name, "source_context_declaration") and self.source_context_declaration == null;
+    }
+
+    pub fn jsonStringify(self: Artifact, jw: anytype) @TypeOf(jw.*).Error!void {
+        try @import("relational/integrity/json.zig").write(self, jw);
+    }
+};
 
 pub const ImportPage = struct {
     pub fn nativeJsonSkipField(self: @This(), comptime name: []const u8) bool {
         return (std.mem.eql(u8, name, "population") and self.population == null) or
+            (std.mem.eql(u8, name, "artifact_audience_page") and !self.artifact_audience_page) or
+            (std.mem.eql(u8, name, "artifact_owner_audience_page") and !self.artifact_owner_audience_page) or
+            (std.mem.eql(u8, name, "artifact_missing_audience_page") and !self.artifact_missing_audience_page) or
+            (std.mem.eql(u8, name, "artifact_lineage_page") and !self.artifact_lineage_page) or
+            (std.mem.eql(u8, name, "restore_query_lineage") and !self.restore_query_lineage) or
             (std.mem.eql(u8, name, "document_timestamps") and self.document_timestamps == null);
     }
     expected: Digest,
@@ -200,8 +218,17 @@ pub const ImportPage = struct {
     /// The allocator floor includes revisions belonging to deleted documents.
     document_timestamps: ?struct { version_floor: u64 } = null,
     /// Native artifact materialization precedes logical row import. These are
-    /// logical document-scoped records, never source ordinals or control keys.
+    /// logical document-scoped records and unresolved publication audiences.
     artifact_page: bool = false,
+    /// Admission and progress for a source with unresolved publication audiences.
+    artifact_audience_page: bool = false,
+    /// The verified source may bind memberships to destinations in this scope.
+    artifact_owner_audience_page: bool = false,
+    /// Scan for configured context producers whose history is missing.
+    artifact_missing_audience_page: bool = false,
+    /// Output-bound lineage from a sealed cohort, after artifacts and rows.
+    artifact_lineage_page: bool = false,
+    restore_query_lineage: bool = false,
     /// Replay explicit vectors/edges only after all target primary identities
     /// exist. Reuses the ordinary artifact journal and projection consumers.
     projection_page: bool = false,
@@ -413,8 +440,65 @@ pub const Control = union(enum) {
     install_generation_admissions: InstallGenerationAdmissions,
     install_native_empty: @import("native_empty_generation.zig").Install,
     finish: Finish,
+
+    pub fn carriesArtifactAudiences(self: Control) bool {
+        return self == .import_page and self.import_page.artifact_audience_page;
+    }
+
+    pub fn bindsArtifactAudiences(self: Control) bool {
+        return switch (self) {
+            .begin => |scope| scope.audience_bindings.len != 0,
+            .import_page => |page| page.artifact_owner_audience_page,
+            else => false,
+        };
+    }
+
+    pub fn carriesArtifactLineage(self: Control) bool {
+        return self == .import_page and self.import_page.artifact_lineage_page;
+    }
+
+    pub fn restoresQueryLineage(self: Control) bool {
+        return self.carriesArtifactLineage() and self.import_page.restore_query_lineage;
+    }
+
+    pub fn carriesArtifactJournalPage(self: Control) bool {
+        return self.carriesArtifactAudiences() or self.carriesArtifactLineage();
+    }
+
+    pub fn qualifiesMissingArtifactAudiences(self: Control) bool {
+        return self == .import_page and self.import_page.artifact_missing_audience_page;
+    }
+
     pub fn jsonStringify(self: @This(), jw: anytype) @TypeOf(jw.*).Error!void {
         try @import("relational/integrity/json.zig").write(self, jw);
+    }
+};
+
+pub const AudienceBinding = struct {
+    source_table: u64,
+    target_table: u64,
+
+    pub fn lessThan(_: void, lhs: AudienceBinding, rhs: AudienceBinding) bool {
+        return lhs.source_table < rhs.source_table;
+    }
+
+    fn compareSource(source_table: u64, binding: AudienceBinding) std.math.Order {
+        return std.math.order(source_table, binding.source_table);
+    }
+
+    pub fn lookup(bindings: []const AudienceBinding, source_table: u64) ?u64 {
+        const index = std.sort.binarySearch(AudienceBinding, bindings, source_table, compareSource) orelse return null;
+        return bindings[index].target_table;
+    }
+
+    pub fn validateList(bindings: []const AudienceBinding) !void {
+        if (bindings.len > 128) return error.InvalidRestoreStagingCommand;
+        var previous: u64 = 0;
+        for (bindings) |binding| {
+            if (binding.source_table <= previous or binding.target_table == 0 or binding.source_table == binding.target_table)
+                return error.InvalidRestoreStagingCommand;
+            previous = binding.source_table;
+        }
     }
 };
 
@@ -425,6 +509,7 @@ pub const Scope = struct {
             (std.mem.eql(u8, name, "graph_retirement_digest") and self.graph_retirement_digest == null) or
             (std.mem.eql(u8, name, "catalog_intent_digest") and self.catalog_intent_digest == null) or
             (std.mem.eql(u8, name, "frozen_base") and self.frozen_base == null) or
+            (std.mem.eql(u8, name, "audience_bindings") and self.audience_bindings.len == 0) or
             (std.mem.eql(u8, name, "population") and self.population == null);
     }
     plan_id: [16]u8,
@@ -435,6 +520,8 @@ pub const Scope = struct {
     target_namespace: identity.Namespace,
     target_schema_digest: Digest,
     preserve_artifacts: bool = false,
+    /// Canonical source-to-destination map from the verified common backup cut.
+    audience_bindings: []const AudienceBinding = &.{},
     /// A fresh, proven-pristine owner; never accepts source rows or artifacts.
     empty_generation: bool = false,
     native_empty_origin: ?@import("native_empty_origin.zig").Origin = null,
@@ -490,6 +577,7 @@ pub const Scope = struct {
     pub fn validateReservation(self: Scope) !void {
         try self.validatePopulation();
         try self.validateNativeEmptyOrigin();
+        try self.validateAudienceBindings();
         if (self.empty_generation and (self.preserve_artifacts or self.rewrite != null)) return error.InvalidRestoreStagingCommand;
         if (!self.empty_generation and self.graph_retirement_digest != null) return error.InvalidRestoreStagingCommand;
         if (self.rewrite) |rewrite| {
@@ -505,6 +593,7 @@ pub const Scope = struct {
     pub fn validate(self: Scope) !void {
         try self.validatePopulation();
         try self.validateNativeEmptyOrigin();
+        try self.validateAudienceBindings();
         if (self.empty_generation and (self.preserve_artifacts or self.rewrite != null or !std.mem.allEqual(u8, &self.source_artifact_digest, 0) or !std.mem.allEqual(u8, &self.source_descriptor_digest, 0))) return error.InvalidRestoreStagingCommand;
         if (!self.empty_generation and self.graph_retirement_digest != null) return error.InvalidRestoreStagingCommand;
         if (self.preserve_artifacts and self.rewrite != null) return error.InvalidRestoreStagingCommand;
@@ -518,6 +607,15 @@ pub const Scope = struct {
             (self.population == null and !(self.native_empty_origin != null and self.native_empty_origin.? == .schema_only_snapshot) and (self.source_namespace.table_id == 0 or self.source_namespace.table_id == self.target_namespace.table_id)))
             return error.InvalidRestoreStagingCommand;
     }
+
+    fn validateAudienceBindings(self: Scope) !void {
+        if (self.audience_bindings.len == 0) return;
+        try AudienceBinding.validateList(self.audience_bindings);
+        if (!self.preserve_artifacts or std.mem.allEqual(u8, &self.source_descriptor_digest, 0) or
+            AudienceBinding.lookup(self.audience_bindings, self.source_namespace.table_id) != self.target_namespace.table_id)
+            return error.InvalidRestoreStagingCommand;
+    }
+
     pub fn digest(self: Scope) Digest {
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update("antfly-restore-owner-scope-v1");
@@ -551,6 +649,18 @@ pub const Scope = struct {
             hash.update(&rows);
         }
         if (self.preserve_artifacts) hash.update("native-artifact-preservation-v1");
+        if (self.audience_bindings.len != 0) {
+            hash.update("restore-audience-bindings-v1");
+            var bytes: [8]u8 = undefined;
+            std.mem.writeInt(u64, &bytes, self.audience_bindings.len, .little);
+            hash.update(&bytes);
+            for (self.audience_bindings) |binding| {
+                std.mem.writeInt(u64, &bytes, binding.source_table, .little);
+                hash.update(&bytes);
+                std.mem.writeInt(u64, &bytes, binding.target_table, .little);
+                hash.update(&bytes);
+            }
+        }
         if (self.empty_generation) hash.update("empty-generation-v1");
         if (self.native_empty_origin) |origin| {
             hash.update("native-empty-origin-v1");
@@ -645,7 +755,8 @@ test "sealed portable bootstrap requires source proof even without mapped admiss
 
 pub const Progress = struct {
     pub fn nativeJsonSkipField(self: @This(), comptime name: []const u8) bool {
-        return std.mem.eql(u8, name, "population") and self.population == null;
+        return (std.mem.eql(u8, name, "population") and self.population == null) or
+            (std.mem.eql(u8, name, "lineage_cursor") and self.lineage_cursor == null);
     }
     scope: Scope,
     phase: Phase = .importing,
@@ -655,6 +766,8 @@ pub const Progress = struct {
     cursor: []const u8 = "",
     logical_digest: Digest = @splat(0),
     artifact_cursor: []const u8 = "",
+    /// Null before discovery or for a legacy source, empty after completion.
+    lineage_cursor: ?[]const u8 = null,
     artifacts_complete: bool = false,
     rows_complete: bool = false,
     projection_cursor: []const u8 = "",
@@ -687,6 +800,12 @@ pub const Progress = struct {
         return parsed;
     }
     fn validateRewrite(self: Progress) !void {
+        if (self.lineage_cursor) |cursor| {
+            if (!self.scope.preserve_artifacts or self.scope.audience_bindings.len == 0 or
+                !self.artifacts_complete or !self.rows_complete or self.scope.population != null or
+                cursor.len > 1024 * 1024 or (cursor.len != 0 and (self.phase != .importing or self.projection_cursor.len != 0)))
+                return error.InvalidRestoreStagingCommand;
+        }
         if (self.scope.population) |binding| {
             if (self.phase != .reserved and !(self.phase == .canceled and self.population == null)) {
                 const cursor = self.population orelse return error.InvalidRestoreStagingCommand;

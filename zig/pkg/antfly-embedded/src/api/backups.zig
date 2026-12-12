@@ -28,6 +28,7 @@ pub const httpx = @import("httpx");
 pub const google_auth = @import("antfly_google").auth;
 pub const backup_contract = @import("backup_contract.zig");
 pub const CancellationToken = @import("antfly_cancellation").CancellationToken;
+const native_backup = @import("../storage/db/native_backup.zig");
 
 pub fn objectCancellationToken(cancellation: CancellationToken) ?object_storage.CancellationToken {
     return object_storage.CancellationToken.fromCallback(
@@ -53,6 +54,8 @@ pub const backup_integrity_read_chunk_bytes: u64 = 8 * 1024 * 1024;
 pub const backup_integrity_max_native_files: usize = 1_000_000;
 pub const backup_integrity_max_native_list_pages: usize =
     (backup_integrity_max_native_files + 999) / 1000 + 1;
+pub const UploadSource = object_storage.UploadSource;
+pub const FileUploadSource = object_storage.FileUploadSource;
 pub const BackupFormat = backup_contract.BackupFormat;
 pub const ArtifactIntegrityMode = backup_contract.ArtifactIntegrityMode;
 pub const TableBackupManifest = backup_contract.TableBackupManifest;
@@ -259,6 +262,7 @@ pub fn s3ConfigForConnection(
         },
     );
     errdefer cfg.deinit(alloc);
+    try cfg.setSseKmsKeyId(alloc, external.sse_kms_key_id);
     if (static) return cfg;
 
     const source: aws.CredentialSource = switch (external.credentials.source) {
@@ -440,7 +444,10 @@ pub const RemoteBackupStore = struct {
             );
         };
         cfg.io = network_io;
-        s3.* = try object_storage.S3.Client.init(alloc, cfg);
+        s3.* = object_storage.S3.Client.init(alloc, cfg) catch |err| {
+            cfg.deinit(alloc);
+            return err;
+        };
         errdefer {
             var client = s3.client();
             client.deinit();
@@ -1096,8 +1103,24 @@ pub const RemoteBackupStore = struct {
         etag: []const u8,
         hasher: *std.crypto.hash.sha2.Sha256,
     ) !void {
+        return self.hashObjectVersionCapturing(alloc, key, size, etag, hasher, null, null, .none);
+    }
+
+    fn hashObjectVersionCapturing(
+        self: *RemoteBackupStore,
+        alloc: std.mem.Allocator,
+        key: []const u8,
+        size: u64,
+        etag: []const u8,
+        hasher: *std.crypto.hash.sha2.Sha256,
+        capture: ?[]u8,
+        part: ?NativeTreePart,
+        cancellation: CancellationToken,
+    ) !void {
+        if (size == 0) if (part) |active| try active.write(0, &.{});
         var offset: u64 = 0;
         while (offset < size) {
+            try cancellation.check();
             const wanted = @min(size - offset, backup_integrity_read_chunk_bytes);
             var result = self.client.getObject(self.bucket, key, .{
                 .range = .{ .offset = offset, .length = wanted },
@@ -1107,6 +1130,7 @@ pub const RemoteBackupStore = struct {
                 // integrity-verification request bounded independently of
                 // provider behavior so a large artifact cannot be buffered.
                 .max_response_bytes = @intCast(wanted),
+                .cancellation = objectCancellationToken(cancellation),
             }) catch |err| switch (err) {
                 error.PreconditionFailed => return error.SourceFileChanged,
                 else => return err,
@@ -1114,6 +1138,8 @@ pub const RemoteBackupStore = struct {
             defer result.deinit(alloc);
             if (result.body.len != wanted) return error.SourceFileChanged;
             hasher.update(result.body);
+            if (part) |active| try active.write(offset, result.body);
+            if (capture) |bytes| @memcpy(bytes[@intCast(offset)..][0..result.body.len], result.body);
             offset += wanted;
         }
     }
@@ -1173,12 +1199,15 @@ pub const RemoteBackupStore = struct {
     /// stable v1 tree-hash envelope; the second pass streams payload bytes.
     /// Strict key progress rejects unordered/repeated pages, while the page
     /// ceiling also bounds pathological empty-page token chains.
-    pub fn scanNativeArtifact(
+    fn scanNativeArtifact(
         self: *RemoteBackupStore,
         alloc: std.mem.Allocator,
         key_prefix: []const u8,
         hasher: ?*std.crypto.hash.sha2.Sha256,
         identity_hasher: ?*std.crypto.hash.sha2.Sha256,
+        capture: ?*NativeManifestCapture,
+        sink: ?NativeTreeSink,
+        cancellation: CancellationToken,
     ) !RemoteNativeArtifactScan {
         var file_count: u64 = 0;
         var total_size: u64 = 0;
@@ -1189,6 +1218,7 @@ pub const RemoteBackupStore = struct {
         var page_count: usize = 0;
 
         while (true) {
+            try cancellation.check();
             if (page_count == backup_integrity_max_native_list_pages)
                 return error.BackupArtifactTooLarge;
             page_count += 1;
@@ -1204,6 +1234,7 @@ pub const RemoteBackupStore = struct {
             var previous_key: ?[]const u8 = previous_page_last_key;
             var page_last_key: ?[]const u8 = null;
             for (listed.entries) |entry| {
+                try cancellation.check();
                 if (!std.mem.startsWith(u8, entry.key, key_prefix))
                     return error.InvalidBackupArtifactPath;
                 if (previous_key) |value| {
@@ -1247,13 +1278,9 @@ pub const RemoteBackupStore = struct {
                     if (hasher) |stream| {
                         hashArtifactBytes(stream, relative_path);
                         hashArtifactU64(stream, entry.size);
-                        try self.hashObjectVersion(
-                            alloc,
-                            entry.key,
-                            entry.size,
-                            etag,
-                            stream,
-                        );
+                        const captured = if (capture) |witness| try witness.reserve(alloc, relative_path, entry.size) else null;
+                        const file_part: ?NativeTreePart = if (sink) |target| .{ .sink = target, .path = relative_path, .size = entry.size } else null;
+                        try self.hashObjectVersionCapturing(alloc, entry.key, entry.size, etag, stream, captured, file_part, cancellation);
                     }
                 }
             }
@@ -1299,10 +1326,22 @@ pub const RemoteBackupStore = struct {
         shard: *const ShardSnapshot,
         identity_hasher: ?*std.crypto.hash.sha2.Sha256,
     ) !void {
+        return self.verifyNativeArtifactCapturing(alloc, shard, identity_hasher, null, null, .none);
+    }
+
+    fn verifyNativeArtifactCapturing(
+        self: *RemoteBackupStore,
+        alloc: std.mem.Allocator,
+        shard: *const ShardSnapshot,
+        identity_hasher: ?*std.crypto.hash.sha2.Sha256,
+        capture: ?*NativeManifestCapture,
+        sink: ?NativeTreeSink,
+        cancellation: CancellationToken,
+    ) !void {
         const key_prefix = try self.keyPrefixAlloc(alloc, shard.snapshot_path);
         defer alloc.free(key_prefix);
 
-        const counted = try self.scanNativeArtifact(alloc, key_prefix, null, null);
+        const counted = try self.scanNativeArtifact(alloc, key_prefix, null, null, null, null, cancellation);
         if (counted.file_count == 0) return error.BackupArtifactMissing;
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
         hasher.update("antfly-native-backup-tree-v1");
@@ -1312,6 +1351,9 @@ pub const RemoteBackupStore = struct {
             key_prefix,
             &hasher,
             identity_hasher,
+            capture,
+            sink,
+            cancellation,
         );
         if (streamed.file_count != counted.file_count)
             return error.SourceFileChanged;
@@ -1436,6 +1478,18 @@ pub const RemoteBackupStore = struct {
         continuation_token: ?[]const u8,
     ) !object_storage.ListResult {
         return try self.listObjectsPage(alloc, "", false, 1000, start_after, continuation_token);
+    }
+
+    pub fn uploadSource(self: *RemoteBackupStore, alloc: std.mem.Allocator, suffix: []const u8, source: UploadSource, content_type: []const u8, cancellation: CancellationToken) !void {
+        try cancellation.check();
+        try self.ensureBucketWithCancellation(cancellation);
+        const key = try self.keyAlloc(alloc, suffix);
+        defer alloc.free(key);
+        var result = try self.client.putSource(self.bucket, key, source, .{
+            .content_type = content_type,
+            .cancellation = objectCancellationToken(cancellation),
+        });
+        defer result.deinit(self.client.allocator);
     }
 
     pub fn uploadDirectoryRecursive(
@@ -1888,9 +1942,11 @@ pub fn createManifest(
     errdefer alloc.free(owned_sql_names);
     const unlogged = if (table.sql_persistence) |native| native.kind == .unlogged else false;
     const schema_only = unlogged and format == .native;
+    const native_vector_store = format == .native and !schema_only and table.storage.dense_embeddings == .vector_store;
     const manifest: TableBackupManifest = .{
         .sql_native_indexes_json = owned_sql_names,
-        .format_version = if (unlogged) 3 else format_version,
+        .format_version = if (native_vector_store) 4 else if (unlogged) 3 else format_version,
+        .native_dense_embeddings = if (native_vector_store) .vector_store else null,
         .content_policy = if (schema_only) .schema_only else .complete,
         .persistence_kind = if (unlogged) .unlogged else null,
         .format = format,
@@ -2059,6 +2115,23 @@ pub fn readManifestFromLocationWithDigest(
     return manifest;
 }
 
+pub fn parsePortableCompanion(allocator: std.mem.Allocator, bytes: []const u8) !TableBackupManifest {
+    const Header = struct { backup_id: []const u8 };
+    const header = try std.json.parseFromSlice(Header, allocator, bytes, .{ .ignore_unknown_fields = true });
+    defer header.deinit();
+    var manifest = try parseTableBackupManifest(allocator, bytes, header.value.backup_id);
+    errdefer manifest.deinit(allocator);
+    if (manifest.format != .portable or manifest.shards.len != 1) return error.BackupArtifactFormatMismatch;
+    return manifest;
+}
+
+pub fn verifyPortableCompanion(manifest: *const TableBackupManifest, size_bytes: u64, sha256: []const u8) !void {
+    if (manifest.format != .portable or manifest.shards.len != 1) return error.BackupArtifactFormatMismatch;
+    const shard = manifest.shards[0];
+    if (shard.artifact_size_bytes != size_bytes or !std.mem.eql(u8, shard.artifact_sha256, sha256))
+        return error.BackupArtifactIntegrityMismatch;
+}
+
 pub fn parseTableBackupManifest(
     alloc: std.mem.Allocator,
     body: []const u8,
@@ -2141,6 +2214,12 @@ pub fn validatePublishedTableManifest(
 }
 
 pub fn validateTableContentPolicy(manifest: *const TableBackupManifest) !void {
+    if (manifest.native_dense_embeddings != null or manifest.format_version == 4) {
+        if (manifest.format_version != 4 or manifest.native_dense_embeddings != .vector_store or manifest.format != .native or
+            manifest.content_policy != .complete or manifest.persistence_kind != null or manifest.artifact_integrity_mode != .declared or manifest.shards.len != 1)
+            return error.UnsupportedBackupFormat;
+        return;
+    }
     if (manifest.persistence_kind == null) {
         if (manifest.format_version != format_version or manifest.content_policy != .complete) return error.UnsupportedBackupFormat;
         return;
@@ -2653,7 +2732,8 @@ pub fn localArtifactStatsEqual(
 
 pub fn createTableRequestFromManifest(alloc: std.mem.Allocator, manifest: *const TableBackupManifest) !tables_api.CreateTableRequest {
     if (manifest.read_schema_json.len > 0) return error.UnsupportedBackupMigrationState;
-    var request: tables_api.CreateTableRequest = .{ .storage = .{ .dense_embeddings = .primary_lsm } };
+    try validateTableContentPolicy(manifest);
+    var request: tables_api.CreateTableRequest = .{ .storage = .{ .dense_embeddings = manifest.native_dense_embeddings orelse .primary_lsm } };
     errdefer request.deinit(alloc);
     // Restore policy/consumers but never source-owned privacy checkpoints.
     // The request takes ownership before any validation that may fail.
@@ -3128,6 +3208,17 @@ pub fn directoryArtifactIntegrityAllocCancellable(
     path: []const u8,
     cancellation: CancellationToken,
 ) !ArtifactIntegrity {
+    return directoryArtifactIntegrityCapturing(alloc, io, path, null, null, cancellation);
+}
+
+fn directoryArtifactIntegrityCapturing(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    capture: ?*NativeManifestCapture,
+    sink: ?NativeTreeSink,
+    cancellation: CancellationToken,
+) !ArtifactIntegrity {
     try cancellation.check();
     var dir = if (std.fs.path.isAbsolute(path))
         try std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true })
@@ -3180,7 +3271,15 @@ pub fn directoryArtifactIntegrityAllocCancellable(
         const initial_stat = try file.stat(io);
         if (!localArtifactStatsEqual(initial_stat, entry.stat))
             return error.SourceFileChanged;
-        try hashFileContentsCancellable(io, file, initial_stat, &hasher, cancellation);
+        const captured = if (capture) |witness| try witness.reserve(alloc, entry.path, initial_stat.size) else null;
+        if (captured) |bytes| {
+            if (try file.readPositionalAll(io, bytes, 0) != bytes.len or
+                !localArtifactStatsEqual(try file.stat(io), initial_stat)) return error.SourceFileChanged;
+            hasher.update(bytes);
+        } else {
+            const file_part: ?NativeTreePart = if (sink) |target| .{ .sink = target, .path = entry.path, .size = initial_stat.size } else null;
+            try hashFileContentsStreaming(io, file, initial_stat, &hasher, file_part, cancellation);
+        }
     }
     hashArtifactU64(&hasher, total_size);
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
@@ -3190,6 +3289,167 @@ pub fn directoryArtifactIntegrityAllocCancellable(
         .size_bytes = total_size,
         .sha256 = try alloc.dupe(u8, &hex),
     };
+}
+
+/// A consumer sees the bytes as they enter the whole-tree checksum. Its
+/// output must stay unpublished until verification returns successfully.
+pub const NativeTreeSink = struct {
+    ptr: *anyopaque,
+    write: *const fn (*anyopaque, []const u8, u64, u64, []const u8) anyerror!void,
+};
+
+const NativeTreePart = struct {
+    sink: NativeTreeSink,
+    path: []const u8,
+    size: u64,
+
+    fn write(self: NativeTreePart, offset: u64, bytes: []const u8) !void {
+        try self.sink.write(self.sink.ptr, self.path, self.size, offset, bytes);
+    }
+};
+
+pub fn verifyNativeTreeStreaming(alloc: std.mem.Allocator, io: std.Io, location: *BackupLocation, shard: *const ShardSnapshot, sink: NativeTreeSink, cancellation: CancellationToken) !void {
+    try validateArtifactRelativePath(shard.snapshot_path);
+    if (!isLowerSha256Hex(shard.artifact_sha256)) return error.BackupIntegrityMissing;
+    switch (location.*) {
+        .file => |root| {
+            const path = try std.fs.path.join(alloc, &.{ root, shard.snapshot_path });
+            defer alloc.free(path);
+            var actual = try directoryArtifactIntegrityCapturing(alloc, io, path, null, sink, cancellation);
+            defer actual.deinit(alloc);
+            if (actual.size_bytes != shard.artifact_size_bytes or !std.mem.eql(u8, actual.sha256, shard.artifact_sha256))
+                return error.BackupArtifactIntegrityMismatch;
+        },
+        .remote => |*store| try store.verifyNativeArtifactCapturing(alloc, shard, null, null, sink, cancellation),
+    }
+}
+
+const native_seal = @import("../storage/db/native_backup_seal.zig");
+
+const NativeManifestCapture = struct {
+    bytes: ?[]u8 = null,
+    inventory: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
+    receipt_size: u64 = 0,
+    capture_receipt: bool = false,
+    receipt: ?[]u8 = null,
+
+    fn reserve(self: *NativeManifestCapture, alloc: std.mem.Allocator, relative_path: []const u8, size: u64) !?[]u8 {
+        if (std.mem.eql(u8, relative_path, native_seal.export_receipt_name)) {
+            self.receipt_size = size;
+            if (!self.capture_receipt or size > native_seal.max_export_receipt_bytes) return null;
+            if (self.receipt != null) return error.InvalidNativeBackupManifest;
+            const bytes = try alloc.alloc(u8, @intCast(size));
+            self.receipt = bytes;
+            return bytes;
+        }
+        if (!std.mem.eql(u8, relative_path, native_backup.manifest_file_name)) {
+            hashArtifactBytes(&self.inventory, relative_path);
+            hashArtifactU64(&self.inventory, size);
+            return null;
+        }
+        if (size > native_backup.max_manifest_bytes) return error.NativeBackupManifestTooLarge;
+        if (self.bytes != null) return error.InvalidNativeBackupManifest;
+        const bytes = try alloc.alloc(u8, @intCast(size));
+        self.bytes = bytes;
+        return bytes;
+    }
+};
+
+/// The captured manifest is the same byte sequence included in the accepted
+/// whole-tree digest. Callers can pin it in a new restore plan and then fetch
+/// only the primary files declared in that manifest.
+pub fn verifiedLegacyNativeCheckpointIdentity(
+    alloc: std.mem.Allocator,
+    io: ?std.Io,
+    location: *BackupLocation,
+    shard: *const ShardSnapshot,
+    require_namespace: bool,
+    cancellation: CancellationToken,
+) !?ArtifactIntegrity {
+    return verifyLegacyNativeManifestIdentity(alloc, io, location, shard, require_namespace, null, false, cancellation);
+}
+
+/// Also validates the exact receipt bytes from the hashed tree when the
+/// caller has an expected cohort handle.
+pub fn verifiedLegacyNativeManifestIdentity(
+    alloc: std.mem.Allocator,
+    io: ?std.Io,
+    location: *BackupLocation,
+    shard: *const ShardSnapshot,
+    require_namespace: bool,
+    cohort_seal: ?native_seal.Handle,
+    cancellation: CancellationToken,
+) !?ArtifactIntegrity {
+    return verifyLegacyNativeManifestIdentity(alloc, io, location, shard, require_namespace, cohort_seal, true, cancellation);
+}
+
+fn verifyLegacyNativeManifestIdentity(
+    alloc: std.mem.Allocator,
+    io: ?std.Io,
+    location: *BackupLocation,
+    shard: *const ShardSnapshot,
+    require_namespace: bool,
+    cohort_seal: ?native_seal.Handle,
+    encrypted_vector_staging: bool,
+    cancellation: CancellationToken,
+) !?ArtifactIntegrity {
+    try cancellation.check();
+    try validateArtifactRelativePath(shard.snapshot_path);
+    if (!isLowerSha256Hex(shard.artifact_sha256)) return error.BackupIntegrityMissing;
+    var capture: NativeManifestCapture = .{ .capture_receipt = cohort_seal != null };
+    defer if (capture.bytes) |bytes| alloc.free(bytes);
+    defer if (capture.receipt) |bytes| alloc.free(bytes);
+    switch (location.*) {
+        .file => |root| {
+            const filesystem = io orelse return error.BackendRuntimeIoUnavailable;
+            const path = try std.fs.path.join(alloc, &.{ root, shard.snapshot_path });
+            defer alloc.free(path);
+            const manifest_path = try std.fs.path.join(alloc, &.{ path, native_backup.manifest_file_name });
+            defer alloc.free(manifest_path);
+            _ = std.Io.Dir.cwd().statFile(filesystem, manifest_path, .{}) catch |err| switch (err) {
+                error.FileNotFound => return null,
+                else => return err,
+            };
+            var actual = try directoryArtifactIntegrityCapturing(alloc, filesystem, path, &capture, null, cancellation);
+            defer actual.deinit(alloc);
+            if (actual.size_bytes != shard.artifact_size_bytes or !std.mem.eql(u8, actual.sha256, shard.artifact_sha256))
+                return error.BackupArtifactIntegrityMismatch;
+        },
+        .remote => |*store| {
+            const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ shard.snapshot_path, native_backup.manifest_file_name });
+            defer alloc.free(path);
+            const key = try store.keyAlloc(alloc, path);
+            defer alloc.free(key);
+            var metadata = store.client.statObject(store.bucket, key) catch |err| switch (err) {
+                error.FileNotFound => return null,
+                else => return err,
+            };
+            defer metadata.deinit(alloc);
+            try store.verifyNativeArtifactCapturing(alloc, shard, null, &capture, null, cancellation);
+        },
+    }
+    const raw = capture.bytes orelse return null;
+    var manifest = try native_backup.parseManifestBytes(alloc, raw);
+    defer manifest.deinit();
+    if (capture.receipt_size > native_seal.max_export_receipt_bytes) return null;
+    if (native_backup.isLogical(manifest.value()) and !encrypted_vector_staging and native_backup.hasSourceVectors(manifest.value())) return null;
+    if (require_namespace) {
+        const origin = manifest.value().primary.origin orelse return null;
+        if (origin.namespace == null) return null;
+    }
+    var declared = std.crypto.hash.sha2.Sha256.init(.{});
+    for (manifest.value().artifacts) |artifact| {
+        hashArtifactBytes(&declared, artifact.path);
+        hashArtifactU64(&declared, artifact.size_bytes);
+    }
+    // An inventory mismatch goes through the historical restore and repair
+    // path, which validates the complete staged tree.
+    if (!std.mem.eql(u8, &declared.finalResult(), &capture.inventory.finalResult())) return null;
+    if (cohort_seal) |seal| {
+        const receipt = capture.receipt orelse return error.FileNotFound;
+        _ = try native_seal.exportedBytesFromReceipt(alloc, receipt, seal);
+    }
+    return try portableBytesIntegrityAlloc(alloc, raw);
 }
 
 pub fn nativeArtifactFileLessThan(_: void, lhs: NativeArtifactFile, rhs: NativeArtifactFile) bool {
@@ -3225,6 +3485,18 @@ pub fn hashFileContentsCancellable(
     hasher: *std.crypto.hash.sha2.Sha256,
     cancellation: CancellationToken,
 ) !void {
+    return hashFileContentsStreaming(io, file, initial_stat, hasher, null, cancellation);
+}
+
+fn hashFileContentsStreaming(
+    io: std.Io,
+    file: std.Io.File,
+    initial_stat: std.Io.File.Stat,
+    hasher: *std.crypto.hash.sha2.Sha256,
+    part: ?NativeTreePart,
+    cancellation: CancellationToken,
+) !void {
+    if (initial_stat.size == 0) if (part) |active| try active.write(0, &.{});
     var buf: [256 * 1024]u8 = undefined;
     var offset: u64 = 0;
     while (offset < initial_stat.size) {
@@ -3233,6 +3505,7 @@ pub fn hashFileContentsCancellable(
         const n = try file.readPositionalAll(io, buf[0..wanted], offset);
         if (n != wanted) return error.SourceFileChanged;
         hasher.update(buf[0..n]);
+        if (part) |active| try active.write(offset, buf[0..n]);
         offset += n;
     }
     try cancellation.check();
@@ -3313,6 +3586,7 @@ pub fn cloneTableBackupManifest(alloc: std.mem.Allocator, manifest: TableBackupM
         .sql_native_indexes_json = owned_sql_names,
         .sql_column_identities_json = owned_columns,
         .format_version = manifest.format_version,
+        .native_dense_embeddings = manifest.native_dense_embeddings,
         .format = manifest.format,
         .artifact_integrity_mode = manifest.artifact_integrity_mode,
         .content_policy = manifest.content_policy,
@@ -4098,6 +4372,28 @@ pub fn shardAdmissionNamespace(table_id: u64, shard: ShardSnapshot) @import("../
         .shard_id = if (shard.doc_identity_shard_id != 0) shard.doc_identity_shard_id else shard.group_id,
         .range_id = if (shard.doc_identity_range_id != 0) shard.doc_identity_range_id else if (shard.range_id != 0) shard.range_id else shard.group_id,
     };
+}
+
+test "native dense vector storage authority survives capture clone and restore admission" {
+    const a = std.testing.allocator;
+    const source: metadata_table_manager.TableRecord = .{ .table_id = 9, .name = "docs", .schema_json = "{}", .indexes_json = "{}", .storage = .{ .dense_embeddings = .vector_store } };
+    const shard: ShardSnapshot = .{ .group_id = 8, .start_key = "", .snapshot_path = "daily/groups/8", .artifact_size_bytes = 12, .artifact_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" };
+    var original = try createManifest(a, "daily", .native, &source, &.{shard});
+    defer original.deinit(a);
+    const encoded = try std.json.Stringify.valueAlloc(a, original, .{});
+    defer a.free(encoded);
+    var restored = try parseTableBackupManifest(a, encoded, "daily");
+    defer restored.deinit(a);
+    var request = try createTableRequestFromManifest(a, &restored);
+    defer request.deinit(a);
+    try std.testing.expectEqual(.vector_store, request.storage.?.dense_embeddings);
+    try std.testing.expectEqual(@as(u32, 4), restored.format_version);
+    restored.format_version = 2;
+    try std.testing.expectError(error.UnsupportedBackupFormat, validateTableContentPolicy(&restored));
+    restored.native_dense_embeddings = null;
+    var historical = try createTableRequestFromManifest(a, &restored);
+    defer historical.deinit(a);
+    try std.testing.expectEqual(.primary_lsm, historical.storage.?.dense_embeddings);
 }
 
 test "external lake restore retains index rebuild obligations without retired publication authority" {

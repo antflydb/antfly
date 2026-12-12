@@ -73,6 +73,14 @@ fn awaitBatch(alloc: std.mem.Allocator, io: std.Io, transport: http.RequestExecu
 }
 
 test "mounted initial MATCH PARTIAL publication enforces constraints across restart" {
+    try qualifyMountedInitialChild(false);
+}
+
+test "mounted initial MATCH PARTIAL publication enforces constraints across restart with ML-DSA-87" {
+    try qualifyMountedInitialChild(true);
+}
+
+fn qualifyMountedInitialChild(require_mldsa87: bool) !void {
     const alloc = std.testing.allocator;
     const process_alloc = platform.allocator.processAllocator(alloc);
     const internal_secret = "hosted-fk-internal-service-secret-v1";
@@ -109,6 +117,7 @@ test "mounted initial MATCH PARTIAL publication enforces constraints across rest
             .internal_service_secret = internal_secret,
             .internal_service_issuer = issuer,
             .internal_service_auth_capability = "v1; mode=enforce",
+            .require_initial_child_mldsa87 = require_mldsa87,
         },
     });
     defer metadata.deinit();
@@ -180,7 +189,9 @@ test "mounted initial MATCH PARTIAL publication enforces constraints across rest
     const headers = [_]http.RequestHeader{.{ .name = http_server.trusted_principal_header, .value = token }};
     // Hosted owner receipts require explicit administrator enrollment of the
     // physical store key; ordinary service registration cannot authorize it.
-    const signing_root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, data_root);
+    const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+    var signing_root = try signing.load(alloc, io, data_root);
+    defer std.crypto.secureZero(u8, &signing_root.seed);
     const proof = try @import("../metadata/store_root_enrollment.zig").Request.sign(.{
         .metadata_incarnation = (try metadata.server.svc.metadataIncarnation()) orelse return error.MetadataIncarnationUnavailable,
         .node_id = 9,
@@ -201,6 +212,16 @@ test "mounted initial MATCH PARTIAL publication enforces constraints across rest
     };
     defer enrolled_identity.deinit();
     try std.testing.expectEqual(proof.identity, try enrolled_identity.value.toDomain());
+    if (require_mldsa87) {
+        var pq = try signing.preparePqIdentity(alloc, io, data_root);
+        defer std.crypto.secureZero(u8, &pq.seed);
+        const pq_body = try @import("store_root_enrollment_http.zig").encodePqEnrollmentAlloc(alloc, proof.identity, signing_root, pq);
+        defer alloc.free(pq_body);
+        var enrolled_pq = try transport.execute(alloc, .{ .method = .POST, .uri = enrollment_uri, .headers = &headers, .content_type = "application/json", .body = pq_body });
+        defer enrolled_pq.deinit(alloc);
+        if (enrolled_pq.status != 200) std.debug.print("hosted initial FK ML-DSA enrollment status={} body={s}\n", .{ enrolled_pq.status, enrolled_pq.body });
+        try std.testing.expectEqual(@as(u16, 200), enrolled_pq.status);
+    }
     const parent_uri = try std.fmt.allocPrint(alloc, "{s}/db/v1/tables/parents", .{base});
     defer alloc.free(parent_uri);
     const parent_body =
@@ -331,6 +352,11 @@ test "mounted initial MATCH PARTIAL publication enforces constraints across rest
                 try std.testing.expectEqual(@as(usize, 1), status.value.parent_activated.len);
                 try std.testing.expectEqual(@as(usize, 1), status.value.parent_acknowledged.len);
                 try std.testing.expectEqual(@as(usize, 1), status.value.child_released.len);
+                if (require_mldsa87) {
+                    const store = metadata.server.svc.projectedStore() orelse return error.MissingMetadataStore;
+                    const activation = (try store.topologyActivation(2193)) orelse return error.TableTopologyProtocolUpgradeRequired;
+                    try std.testing.expect(activation.version >= @import("../metadata/topology_protocol.zig").initial_child_mldsa87_version);
+                }
                 published = true;
                 break;
             }

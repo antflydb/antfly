@@ -134,6 +134,13 @@ fn digest(bytes: []const u8) [32]u8 {
 fn readExact(io: std.Io, file: std.Io.File, bytes: []u8, offset: u64) !void {
     if (try file.readPositionalAll(io, bytes, offset) != bytes.len) return error.SourceSnapshotCorrupt;
 }
+const FileCipher = @import("lite/file_cipher.zig").FileCipher;
+const cursor_domain = "antfly/restore/spool/peer-verifier/v1";
+
+fn readSourceExact(source: *const codec.FileReader, bytes: []u8, offset: u64) !void {
+    if (try source.readAt(bytes, offset) != bytes.len) return error.SourceSnapshotCorrupt;
+}
+
 fn atomicWrite(alloc: Allocator, io: std.Io, path: []const u8, bytes: []const u8) !void {
     const staging = try std.fmt.allocPrint(alloc, "{s}.staging", .{path});
     defer alloc.free(staging);
@@ -141,22 +148,46 @@ fn atomicWrite(alloc: Allocator, io: std.Io, path: []const u8, bytes: []const u8
     try std.Io.Dir.rename(.cwd(), staging, .cwd(), path, io);
     try fs.syncDirPortable(io, std.fs.path.dirname(path).?);
 }
-fn save(alloc: Allocator, io: std.Io, path: []const u8, state: State) !void {
+fn save(alloc: Allocator, io: std.Io, path: []const u8, state: State, cipher: ?*const FileCipher) !void {
     const json = try std.json.Stringify.valueAlloc(alloc, state, .{});
-    defer alloc.free(json);
+    defer {
+        if (cipher != null) std.crypto.secureZero(u8, json);
+        alloc.free(json);
+    }
     if (json.len > 16 * 1024) return error.SourceSnapshotTooLarge;
+    if (cipher) |key| {
+        const encoded = try alloc.alloc(u8, json.len + FileCipher.overhead);
+        defer alloc.free(encoded);
+        try key.sealAt(io, cursor_domain, 0, &state.scope, json, encoded);
+        return atomicWrite(alloc, io, path, encoded);
+    }
     const encoded = try std.mem.concat(alloc, u8, &.{ "ASV1", &digest(json), json });
     defer alloc.free(encoded);
     try atomicWrite(alloc, io, path, encoded);
 }
-fn load(alloc: Allocator, io: std.Io, path: []const u8) !?State {
-    const bytes = native.readFileAlloc(alloc, io, path, 16 * 1024 + 37) catch |err| switch (err) {
+
+fn load(alloc: Allocator, io: std.Io, path: []const u8, scope: [32]u8, cipher: ?*const FileCipher) !?State {
+    const bytes = native.readFileAlloc(alloc, io, path, 16 * 1024 + if (cipher == null) @as(usize, 37) else FileCipher.overhead) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
     defer alloc.free(bytes);
-    if (bytes.len < 36 or !std.mem.eql(u8, bytes[0..4], "ASV1") or !std.mem.eql(u8, bytes[4..36], &digest(bytes[36..]))) return error.SourceSnapshotCorrupt;
-    var parsed = std.json.parseFromSlice(State, alloc, bytes[36..], .{}) catch |err| switch (err) {
+    var decrypted: ?[]u8 = null;
+    defer if (decrypted) |plaintext| {
+        std.crypto.secureZero(u8, plaintext);
+        alloc.free(plaintext);
+    };
+    const json = if (cipher) |key| protected: {
+        if (bytes.len < FileCipher.overhead) return error.SourceSnapshotCorrupt;
+        const plaintext = try alloc.alloc(u8, bytes.len - FileCipher.overhead);
+        decrypted = plaintext;
+        key.openAt(cursor_domain, 0, &scope, bytes, plaintext) catch return error.SourceSnapshotCorrupt;
+        break :protected plaintext;
+    } else plain: {
+        if (bytes.len < 36 or !std.mem.eql(u8, bytes[0..4], "ASV1") or !std.mem.eql(u8, bytes[4..36], &digest(bytes[36..]))) return error.SourceSnapshotCorrupt;
+        break :plain bytes[36..];
+    };
+    var parsed = std.json.parseFromSlice(State, alloc, json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.SourceSnapshotCorrupt,
     };
@@ -174,21 +205,133 @@ fn encodeBlob(blob: Blob) [blob_record_size]u8 {
     bytes[56..88].* = digest(bytes[0..56]);
     return bytes;
 }
-fn writeBlob(io: std.Io, index: std.Io.File, ordinal: u32, blob: Blob) !void {
-    try index.writePositionalAll(io, &encodeBlob(blob), @as(u64, ordinal) * blob_record_size);
-}
-fn readBlob(io: std.Io, index: std.Io.File, ordinal: u32) !Blob {
-    var bytes: [blob_record_size]u8 = undefined;
-    try readExact(io, index, &bytes, @as(u64, ordinal) * blob_record_size);
-    if (!std.mem.eql(u8, bytes[56..88], &digest(bytes[0..56]))) return error.SourceSnapshotCorrupt;
-    return .{ .digest = bytes[0..32].*, .size = std.mem.readInt(u64, bytes[32..40], .little), .offset = std.mem.readInt(u64, bytes[40..48], .little), .footer_ordinal = std.mem.readInt(u32, bytes[48..52], .little) };
-}
-fn findBlob(io: std.Io, index: std.Io.File, count: u32, key: [32]u8) !u32 {
+// The protected index keeps the initial inventory immutable. Footer locators
+// occupy independent slots, so a torn unacknowledged write can be replayed
+// without reading or replacing the authenticated inventory record.
+const Index = struct {
+    file: std.Io.File,
+    io: std.Io,
+    scope: [32]u8,
+    blobs: u32,
+    cipher: ?*const FileCipher = null,
+
+    const Record = enum {
+        blob,
+        object,
+        locator,
+
+        fn protectedSize(comptime self: Record) usize {
+            return payloadSize(self) + FileCipher.overhead;
+        }
+        fn payloadSize(comptime self: Record) usize {
+            return switch (self) {
+                .blob => 40,
+                .object => 16,
+                .locator => 12,
+            };
+        }
+        fn domain(comptime self: Record) []const u8 {
+            return switch (self) {
+                .blob => "antfly/restore/peer-index/blob/v1",
+                .object => "antfly/restore/peer-index/object/v1",
+                .locator => "antfly/restore/peer-index/locator/v1",
+            };
+        }
+    };
+
+    fn init(io: std.Io, file: std.Io.File, state: *const State, cipher: ?*const FileCipher) Index {
+        return .{ .io = io, .file = file, .scope = state.scope, .blobs = state.blobs, .cipher = cipher };
+    }
+
+    fn position(self: Index, comptime kind: Record, ordinal: u32) u64 {
+        const number: u64 = ordinal;
+        const blobs: u64 = self.blobs;
+        if (self.cipher == null) return switch (kind) {
+            .blob => number * blob_record_size,
+            .object => blobs * blob_record_size + number * object_record_size,
+            .locator => unreachable,
+        };
+        return switch (kind) {
+            .blob => number * Record.blob.protectedSize(),
+            .object => blobs * (Record.blob.protectedSize() + Record.locator.protectedSize()) + number * Record.object.protectedSize(),
+            .locator => blobs * Record.blob.protectedSize() + number * Record.locator.protectedSize(),
+        };
+    }
+
+    fn size(self: Index, objects: u32) u64 {
+        return self.position(.object, objects);
+    }
+
+    fn seal(self: Index, comptime kind: Record, ordinal: u32, bytes: *const [kind.payloadSize()]u8) ![kind.protectedSize()]u8 {
+        var encoded: [kind.protectedSize()]u8 = undefined;
+        try self.cipher.?.sealAt(self.io, kind.domain(), ordinal, &self.scope, bytes, &encoded);
+        return encoded;
+    }
+
+    fn readProtected(self: Index, comptime kind: Record, ordinal: u32) ![kind.payloadSize()]u8 {
+        var encoded: [kind.protectedSize()]u8 = undefined;
+        try readExact(self.io, self.file, &encoded, self.position(kind, ordinal));
+        var plain: [kind.payloadSize()]u8 = undefined;
+        self.cipher.?.openAt(kind.domain(), ordinal, &self.scope, &encoded, &plain) catch return error.SourceSnapshotCorrupt;
+        return plain;
+    }
+
+    fn readBlob(self: Index, ordinal: u32) !Blob {
+        if (self.cipher != null) {
+            const bytes = try self.readProtected(.blob, ordinal);
+            return .{ .digest = bytes[0..32].*, .size = std.mem.readInt(u64, bytes[32..40], .little) };
+        }
+        var bytes: [blob_record_size]u8 = undefined;
+        try readExact(self.io, self.file, &bytes, self.position(.blob, ordinal));
+        if (!std.mem.eql(u8, bytes[56..88], &digest(bytes[0..56]))) return error.SourceSnapshotCorrupt;
+        return .{ .digest = bytes[0..32].*, .size = std.mem.readInt(u64, bytes[32..40], .little), .offset = std.mem.readInt(u64, bytes[40..48], .little), .footer_ordinal = std.mem.readInt(u32, bytes[48..52], .little) };
+    }
+
+    fn readObject(self: Index, ordinal: u32) ![16]u8 {
+        if (self.cipher != null) return self.readProtected(.object, ordinal);
+        var bytes: [object_record_size]u8 = undefined;
+        try readExact(self.io, self.file, &bytes, self.position(.object, ordinal));
+        if (!std.mem.eql(u8, bytes[16..48], &digest(bytes[0..16]))) return error.SourceSnapshotCorrupt;
+        return bytes[0..16].*;
+    }
+
+    fn writeLocator(self: Index, ordinal: u32, blob: Blob) !void {
+        if (self.cipher != null) {
+            var locator: [12]u8 = undefined;
+            std.mem.writeInt(u64, locator[0..8], blob.offset, .little);
+            std.mem.writeInt(u32, locator[8..12], blob.footer_ordinal, .little);
+            try self.file.writePositionalAll(self.io, &try self.seal(.locator, ordinal, &locator), self.position(.locator, ordinal));
+        } else {
+            try self.file.writePositionalAll(self.io, &encodeBlob(blob), self.position(.blob, ordinal));
+        }
+    }
+
+    fn readLocatedBlob(self: Index, source: *const codec.FileReader, ordinal: u32, footer: u64) !Blob {
+        var blob = try self.readBlob(ordinal);
+        if (self.cipher != null) {
+            const locator = try self.readProtected(.locator, ordinal);
+            blob.offset = std.mem.readInt(u64, locator[0..8], .little);
+            blob.footer_ordinal = std.mem.readInt(u32, locator[8..12], .little);
+            if (blob.footer_ordinal >= self.blobs) return error.SourceSnapshotCorrupt;
+            // Every manifest blob is reached by the object walk. Rejoining
+            // its exact footer entry rejects duplicate or missing locators
+            // and makes replay of unfinished footer writes idempotent.
+            var bytes: [48]u8 = undefined;
+            try readSourceExact(source, &bytes, footer + 10 + @as(u64, blob.footer_ordinal) * bytes.len);
+            const entry = bundle.decodeFooterIndexEntry(&bytes);
+            if (!std.mem.eql(u8, &entry.sha256, &blob.digest) or entry.stored_size_bytes != blob.size or entry.header_offset != blob.offset)
+                return error.SourceSnapshotCorrupt;
+        }
+        return blob;
+    }
+};
+
+fn findBlob(index: Index, key: [32]u8) !u32 {
     var low: u32 = 0;
-    var high = count;
+    var high = index.blobs;
     while (low < high) {
         const middle = low + (high - low) / 2;
-        const blob = try readBlob(io, index, middle);
+        const blob = try index.readBlob(middle);
         switch (std.mem.order(u8, &blob.digest, &key)) {
             .lt => low = middle + 1,
             .gt => high = middle,
@@ -198,16 +341,16 @@ fn findBlob(io: std.Io, index: std.Io.File, count: u32, key: [32]u8) !u32 {
     return error.InvalidBundleFooter;
 }
 
-fn initialize(alloc: Allocator, io: std.Io, file: std.Io.File, index: std.Io.File, state: *State, work: *Work, cancellation: Cancellation) !void {
-    var raw = codec.FileReader.init(io, file, state.size);
+fn initialize(alloc: Allocator, io: std.Io, source: *const codec.FileReader, index_file: std.Io.File, state: *State, work: *Work, cancellation: Cancellation, cipher: ?*const FileCipher) !void {
+    var raw = source.*;
     const header = try raw.readHeader();
     if (header.format_version != codec.format_version or header.table_count != 1 or header.shard_count != 1) return error.InvalidSourceSnapshot;
     var trailer_bytes: [bundle.trailer_size]u8 = undefined;
     if (state.size < codec.header_size + bundle.trailer_size) return error.InvalidBundleFooter;
-    try readExact(io, file, &trailer_bytes, state.size - bundle.trailer_size);
+    try readSourceExact(source, &trailer_bytes, state.size - bundle.trailer_size);
     const trailer = try bundle.decodeTrailer(&trailer_bytes, state.size);
     var envelope: [6]u8 = undefined;
-    try readExact(io, file, &envelope, codec.header_size);
+    try readSourceExact(source, &envelope, codec.header_size);
     if (envelope[0] != @backingInt(codec.BlockType.bundle_manifest) or envelope[1] != 0) return error.InvalidBackupManifest;
     const manifest_length = std.mem.readInt(u32, envelope[2..6], .little);
     if (manifest_length > bundle.max_manifest_bytes) return error.BackupManifestTooLarge;
@@ -227,15 +370,24 @@ fn initialize(alloc: Allocator, io: std.Io, file: std.Io.File, index: std.Io.Fil
     defer alloc.free(used);
     @memset(used, false);
     var index_buffer: [64 * 1024]u8 = undefined;
-    var index_writer = index.writer(io, &index_buffer);
+    const index = Index.init(io, index_file, state, cipher);
+    var index_writer = index_file.writer(io, &index_buffer);
     for (manifest.value.blobs, 0..) |blob, ordinal| {
         try cancellation.check();
         if (!blob.included or blob.stored_size_bytes > codec.max_block_payload_bytes) return error.BackupBlockTooLarge;
         var hash: [32]u8 = undefined;
         _ = try std.fmt.hexToBytes(&hash, blob.sha256);
-        _ = ordinal;
-        try index_writer.interface.writeAll(&encodeBlob(.{ .digest = hash, .size = blob.stored_size_bytes }));
+        if (cipher == null) {
+            try index_writer.interface.writeAll(&encodeBlob(.{ .digest = hash, .size = blob.stored_size_bytes }));
+        } else {
+            var record: [40]u8 = undefined;
+            record[0..32].* = hash;
+            std.mem.writeInt(u64, record[32..40], blob.stored_size_bytes, .little);
+            try index_writer.interface.writeAll(&try index.seal(.blob, @intCast(ordinal), &record));
+        }
     }
+    // Store the variable-order footer locators in their own sparse region.
+    if (cipher != null) try index_writer.seekTo(index.position(.object, 0));
     for (manifest.value.objects, 0..) |object, ordinal| {
         try cancellation.check();
         const blob_index = bundle.blobIndex(manifest.value.blobs, object.sha256) orelse return error.InvalidBackupManifest;
@@ -249,21 +401,24 @@ fn initialize(alloc: Allocator, io: std.Io, file: std.Io.File, index: std.Io.Fil
         bytes[0] = @backingInt(kind);
         std.mem.writeInt(u32, bytes[4..8], @intCast(blob_index), .little);
         std.mem.writeInt(u64, bytes[8..16], object.size_bytes, .little);
-        bytes[16..48].* = digest(bytes[0..16]);
-        _ = ordinal;
-        try index_writer.interface.writeAll(&bytes);
+        if (cipher == null) {
+            bytes[16..48].* = digest(bytes[0..16]);
+            try index_writer.interface.writeAll(&bytes);
+        } else {
+            try index_writer.interface.writeAll(&try index.seal(.object, @intCast(ordinal), bytes[0..16]));
+        }
     }
     // A source exporter emits no unreachable blobs. Requiring exact reachability
     // means every physical payload will be checked by the object stream.
     for (used) |referenced| if (!referenced) return error.IncompleteBackupInventory;
     try index_writer.end();
-    try index.setLength(io, @as(u64, state.blobs) * blob_record_size + @as(u64, state.objects) * object_record_size);
-    try index.sync(io);
-    state.index_inode = (try index.stat(io)).inode;
-    try readExact(io, file, &envelope, state.footer_offset);
+    try index_file.setLength(io, index.size(state.objects));
+    try index_file.sync(io);
+    state.index_inode = (try index_file.stat(io)).inode;
+    try readSourceExact(source, &envelope, state.footer_offset);
     if (envelope[0] != @backingInt(codec.BlockType.footer_index) or envelope[1] != 0 or std.mem.readInt(u32, envelope[2..6], .little) != state.footer_size) return error.InvalidBundleFooter;
     var count: [4]u8 = undefined;
-    try readExact(io, file, &count, state.footer_offset + 6);
+    try readSourceExact(source, &count, state.footer_offset + 6);
     if (std.mem.readInt(u32, &count, .little) != state.blobs) return error.InvalidBundleFooter;
     var crc = Crc.init();
     crc.update(&envelope);
@@ -274,19 +429,19 @@ fn initialize(alloc: Allocator, io: std.Io, file: std.Io.File, index: std.Io.Fil
     work.result.units = @as(usize, state.objects) + state.blobs;
 }
 
-fn footerStep(io: std.Io, file: std.Io.File, index: std.Io.File, state: *State, work: *Work) !void {
+fn footerStep(io: std.Io, source: *const codec.FileReader, index: Index, state: *State, work: *Work) !void {
     while (state.footer_next < state.blobs and !work.stop(io)) {
         if (work.budget.bytes - work.result.bytes_read < 52) break;
         var bytes: [48]u8 = undefined;
-        try readExact(io, file, &bytes, state.footer_offset + 10 + @as(u64, state.footer_next) * 48);
+        try readSourceExact(source, &bytes, state.footer_offset + 10 + @as(u64, state.footer_next) * 48);
         const entry = bundle.decodeFooterIndexEntry(&bytes);
-        const ordinal = try findBlob(io, index, state.blobs, entry.sha256);
-        var blob = try readBlob(io, index, ordinal);
+        const ordinal = try findBlob(index, entry.sha256);
+        var blob = try index.readBlob(ordinal);
         if (blob.size != entry.stored_size_bytes or entry.header_offset < codec.header_size or entry.header_offset >= state.footer_offset or
             (blob.footer_ordinal != no_ordinal and blob.footer_ordinal != state.footer_next)) return error.InvalidBundleFooter;
         blob.offset = entry.header_offset;
         blob.footer_ordinal = state.footer_next;
-        try writeBlob(io, index, ordinal, blob);
+        try index.writeLocator(ordinal, blob);
         var crc: Crc = .{ .crc = state.footer_crc };
         crc.update(&bytes);
         state.footer_crc = crc.crc;
@@ -296,26 +451,25 @@ fn footerStep(io: std.Io, file: std.Io.File, index: std.Io.File, state: *State, 
     }
     if (state.footer_next == state.blobs) {
         var crc_bytes: [4]u8 = undefined;
-        try readExact(io, file, &crc_bytes, state.footer_offset + 6 + state.footer_size);
+        try readSourceExact(source, &crc_bytes, state.footer_offset + 6 + state.footer_size);
         work.result.bytes_read += crc_bytes.len;
         if (std.mem.readInt(u32, &crc_bytes, .little) != (Crc{ .crc = state.footer_crc }).final()) return error.BlockCrcMismatch;
         state.phase = .objects;
     }
 }
 
-fn beginObject(alloc: Allocator, io: std.Io, file: std.Io.File, index: std.Io.File, state: *State, work: *Work) !void {
-    var bytes: [object_record_size]u8 = undefined;
-    try readExact(io, index, &bytes, @as(u64, state.blobs) * blob_record_size + @as(u64, state.ordinal) * object_record_size);
-    if (!std.mem.eql(u8, bytes[16..48], &digest(bytes[0..16]))) return error.SourceSnapshotCorrupt;
+fn beginObject(alloc: Allocator, source: *const codec.FileReader, index: Index, state: *State, work: *Work) !void {
+    const bytes = try index.readObject(state.ordinal);
     state.kind = bytes[0];
     state.blob_index = std.mem.readInt(u32, bytes[4..8], .little);
     if (state.blob_index >= state.blobs or (state.ordinal == 0 and state.kind != 1) or (state.kind == 0xff and state.ordinal + 1 != state.objects)) return error.InvalidSourceSnapshot;
-    const blob = try readBlob(io, index, state.blob_index);
+    const blob = try index.readLocatedBlob(source, state.blob_index, state.footer_offset);
     if (blob.footer_ordinal == no_ordinal or blob.size != std.mem.readInt(u64, bytes[8..16], .little)) return error.SourceSnapshotCorrupt;
-    var raw = codec.FileReader.init(io, file, state.footer_offset);
+    var raw = source.*;
+    raw.size = state.footer_offset;
     raw.pos = @intCast(blob.offset);
     var envelope: [6]u8 = undefined;
-    try readExact(io, file, &envelope, raw.pos);
+    try readSourceExact(source, &envelope, raw.pos);
     if (envelope[0] != @backingInt(codec.BlockType.blob_header) or envelope[1] != 0 or std.mem.readInt(u32, envelope[2..6], .little) > 8192) return error.InvalidBackupManifest;
     const block = try raw.readBlock(alloc);
     defer alloc.free(block.payload);
@@ -344,7 +498,7 @@ fn beginObject(alloc: Allocator, io: std.Io, file: std.Io.File, index: std.Io.Fi
         try state.object_hash.length(if (state.kind == 0xff) 16 else blob.size);
     } else if (blob.size < 4) return error.InvalidSourceSnapshot;
     state.active = true;
-    work.result.bytes_read += block.payload.len + 16;
+    work.result.bytes_read += block.payload.len + 16 + @as(u64, if (index.cipher == null) 0 else 48);
     work.result.units += 1;
 }
 
@@ -431,13 +585,13 @@ fn finishMetadataEntry(state: *State, work: *Work) !void {
     work.result.units += 1;
 }
 
-fn objectsStep(alloc: Allocator, io: std.Io, file: std.Io.File, index: std.Io.File, state: *State, work: *Work, cancellation: Cancellation) !void {
+fn objectsStep(alloc: Allocator, io: std.Io, source: *const codec.FileReader, index: Index, state: *State, work: *Work, cancellation: Cancellation) !void {
     var buffer: [64 * 1024]u8 = undefined;
     while (state.ordinal < state.objects and !work.stop(io)) {
         try cancellation.check();
         if (!state.active) {
-            if (work.budget.bytes - work.result.bytes_read < 8192 + 32) break;
-            try beginObject(alloc, io, file, index, state, work);
+            if (work.budget.bytes - work.result.bytes_read < 8192 + 32 + @as(usize, if (index.cipher == null) 0 else 48)) break;
+            try beginObject(alloc, source, index, state, work);
             if (work.stop(io)) break;
         }
         if (state.blob_offset == state.blob_size) {
@@ -459,7 +613,7 @@ fn objectsStep(alloc: Allocator, io: std.Io, file: std.Io.File, index: std.Io.Fi
             if (work.budget.bytes - work.result.bytes_read < 22) break;
             var prefix: [18]u8 = undefined;
             if (state.physical_offset + prefix.len + 4 > state.footer_offset) return error.InvalidBundleFooter;
-            try readExact(io, file, &prefix, state.physical_offset);
+            try readSourceExact(source, &prefix, state.physical_offset);
             const size = std.mem.readInt(u32, prefix[2..6], .little);
             if (prefix[0] != @backingInt(codec.BlockType.blob_chunk) or prefix[1] != 0 or size <= 12 or size > bundle.native_chunk_target_bytes + 12 or
                 std.mem.readInt(u32, prefix[6..10], .little) != state.blob_index or std.mem.readInt(u64, prefix[10..18], .little) != state.blob_offset or
@@ -474,7 +628,7 @@ fn objectsStep(alloc: Allocator, io: std.Io, file: std.Io.File, index: std.Io.Fi
         if (work.stop(io)) break;
         const size: usize = @intCast(@min(buffer.len, state.chunk_remaining, (work.budget.bytes - work.result.bytes_read) -| 4));
         if (size == 0) break;
-        try readExact(io, file, buffer[0..size], state.physical_offset);
+        try readSourceExact(source, buffer[0..size], state.physical_offset);
         const used = if (state.kind == 0x18) try metadataFeed(state, buffer[0..size], work, io) else size;
         if (state.kind != 0x18) {
             const logical_size = if (state.kind == 0xff) @min(used, 16 -| state.blob_offset) else used;
@@ -492,7 +646,7 @@ fn objectsStep(alloc: Allocator, io: std.Io, file: std.Io.File, index: std.Io.Fi
         if (used < size) break;
         if (state.chunk_remaining == 0) {
             var checksum: [4]u8 = undefined;
-            try readExact(io, file, &checksum, state.physical_offset);
+            try readSourceExact(source, &checksum, state.physical_offset);
             if (std.mem.readInt(u32, &checksum, .little) != crc.final()) return error.BlockCrcMismatch;
             state.physical_offset += 4;
             work.result.bytes_read += 4;
@@ -508,6 +662,13 @@ fn objectsStep(alloc: Allocator, io: std.Io, file: std.Io.File, index: std.Io.Fi
 /// Call while holding the existing source-pin slot lock. Receipt/index files
 /// live under that pin and are removed by its shared bounded GC machinery.
 pub fn step(alloc: Allocator, io: std.Io, file: std.Io.File, root: []const u8, scope: [32]u8, expected: snapshot.Certificate, cancellation: Cancellation, budget: Budget) !Result {
+    const source = codec.FileReader.init(io, file, (try file.stat(io)).size);
+    return stepReader(alloc, &source, root, scope, expected, cancellation, budget, null);
+}
+
+pub fn stepReader(alloc: Allocator, source: *const codec.FileReader, root: []const u8, scope: [32]u8, expected: snapshot.Certificate, cancellation: Cancellation, budget: Budget, cipher: ?*const FileCipher) !Result {
+    const io = source.io;
+    const file = source.file;
     try cancellation.check();
     if (budget.bytes < 64 * 1024 or budget.units < 16 or budget.duration_ns == 0) return error.InvalidSourceSnapshot;
     const cursor_path = try std.fmt.allocPrint(alloc, "{s}/source.verify", .{root});
@@ -515,33 +676,40 @@ pub fn step(alloc: Allocator, io: std.Io, file: std.Io.File, root: []const u8, s
     const index_path = try std.fmt.allocPrint(alloc, "{s}/source.verify.index", .{root});
     defer alloc.free(index_path);
     const stat = try file.stat(io);
-    var state = (try load(alloc, io, cursor_path)) orelse State{ .scope = scope, .expected = expected, .inode = stat.inode, .size = stat.size, .mtime = stat.mtime.toNanoseconds(), .content = (try snapshot.Builder.init(expected.cut)).certificate };
-    if (state.version != 2 or !std.mem.eql(u8, &state.scope, &scope) or !state.expected.eql(expected) or state.inode != stat.inode or state.size != stat.size or state.mtime != stat.mtime.toNanoseconds()) return error.SourceFileChanged;
+    const version: u8 = if (cipher == null) 2 else 3;
+    const fresh: State = .{ .version = version, .scope = scope, .expected = expected, .inode = stat.inode, .size = source.size, .mtime = stat.mtime.toNanoseconds(), .content = (try snapshot.Builder.init(expected.cut)).certificate };
+    var state = (try load(alloc, io, cursor_path, scope, cipher)) orelse fresh;
+    if (!std.mem.eql(u8, &state.scope, &scope) or !state.expected.eql(expected) or state.inode != stat.inode or state.size != source.size or state.mtime != stat.mtime.toNanoseconds()) return error.SourceFileChanged;
+    // A previous protected cursor authenticated the archive but used a
+    // plaintext index. Rebuild it from the same archived bytes on upgrade.
+    if (cipher != null and state.version == 2) state = fresh;
+    if (state.version != version) return error.SourceFileChanged;
     if (state.ordinal > state.objects or state.footer_next > state.blobs or state.blob_offset > state.blob_size or state.chunk_remaining > bundle.native_chunk_target_bytes) return error.SourceSnapshotCorrupt;
     if (state.phase == .done) {
         if (state.ordinal != state.objects or state.active or state.kind != 0xff or !state.content.eql(expected)) return error.SourceSnapshotCorrupt;
         const certified_index = try std.Io.Dir.cwd().openFile(io, index_path, .{});
         defer certified_index.close(io);
         const index_stat = try certified_index.stat(io);
-        if (index_stat.inode != state.index_inode or index_stat.size != @as(u64, state.blobs) * blob_record_size + @as(u64, state.objects) * object_record_size) return error.SourceFileChanged;
+        if (index_stat.inode != state.index_inode or index_stat.size != Index.init(io, certified_index, &state, cipher).size(state.objects)) return error.SourceFileChanged;
         return .{ .complete = true, .bytes_read = 0, .units = 0, .verified_bytes = state.logical_bytes };
     }
     const index = try std.Io.Dir.cwd().createFile(io, index_path, .{ .read = true, .truncate = state.index_inode == 0 });
     defer index.close(io);
     var work: Work = .{ .budget = budget, .start = std.Io.Clock.awake.now(io) };
     if (state.index_inode == 0) {
-        try initialize(alloc, io, file, index, &state, &work, cancellation);
+        try initialize(alloc, io, source, index, &state, &work, cancellation, cipher);
     } else {
+        const opened = Index.init(io, index, &state, cipher);
         const index_stat = try index.stat(io);
-        if (index_stat.inode != state.index_inode or index_stat.size != @as(u64, state.blobs) * blob_record_size + @as(u64, state.objects) * object_record_size) return error.SourceFileChanged;
-        if (state.phase == .footer) try footerStep(io, file, index, &state, &work);
-        if (state.phase == .objects and !work.stop(io)) try objectsStep(alloc, io, file, index, &state, &work, cancellation);
+        if (index_stat.inode != state.index_inode or index_stat.size != opened.size(state.objects)) return error.SourceFileChanged;
+        if (state.phase == .footer) try footerStep(io, source, opened, &state, &work);
+        if (state.phase == .objects and !work.stop(io)) try objectsStep(alloc, io, source, opened, &state, &work, cancellation);
     }
     try cancellation.check();
     const after = try file.stat(io);
-    if (after.inode != state.inode or after.size != state.size or after.mtime.toNanoseconds() != state.mtime) return error.SourceFileChanged;
+    if (after.inode != state.inode or after.size != stat.size or after.mtime.toNanoseconds() != state.mtime) return error.SourceFileChanged;
     try index.sync(io);
-    try save(alloc, io, cursor_path, state);
+    try save(alloc, io, cursor_path, state, cipher);
     work.result.complete = state.phase == .done;
     work.result.verified_bytes = state.logical_bytes;
     return work.result;
@@ -559,7 +727,7 @@ pub const ObjectReader = struct {
     pub fn open(alloc: Allocator, io: std.Io, file: std.Io.File, root: []const u8, scope: [32]u8, expected: snapshot.Certificate) !ObjectReader {
         const cursor_path = try std.fmt.allocPrint(alloc, "{s}/source.verify", .{root});
         defer alloc.free(cursor_path);
-        const state = (try load(alloc, io, cursor_path)) orelse return error.SourceSnapshotIncomplete;
+        const state = (try load(alloc, io, cursor_path, scope, null)) orelse return error.SourceSnapshotIncomplete;
         const stat = try file.stat(io);
         if (state.version != 2 or state.phase != .done or !std.mem.eql(u8, &state.scope, &scope) or !state.expected.eql(expected) or !state.content.eql(expected) or
             state.inode != stat.inode or state.size != stat.size or state.mtime != stat.mtime.toNanoseconds()) return error.SourceFileChanged;
@@ -580,12 +748,11 @@ pub const ObjectReader = struct {
     }
     pub fn object(self: ObjectReader, ordinal: u32) !Object {
         if (ordinal >= self.state.objects) return error.InvalidSourceSnapshot;
-        var bytes: [object_record_size]u8 = undefined;
-        try readExact(self.io, self.index, &bytes, @as(u64, self.state.blobs) * blob_record_size + @as(u64, ordinal) * object_record_size);
-        if (!std.mem.eql(u8, bytes[16..48], &digest(bytes[0..16]))) return error.SourceSnapshotCorrupt;
+        const index = Index.init(self.io, self.index, &self.state, null);
+        const bytes = try index.readObject(ordinal);
         const blob_index = std.mem.readInt(u32, bytes[4..8], .little);
         if (blob_index >= self.state.blobs) return error.SourceSnapshotCorrupt;
-        const blob = try readBlob(self.io, self.index, blob_index);
+        const blob = try index.readBlob(blob_index);
         if (blob.size != std.mem.readInt(u64, bytes[8..16], .little) or blob.footer_ordinal == no_ordinal) return error.SourceSnapshotCorrupt;
         const kind = std.enums.fromInt(codec.BlockType, bytes[0]) orelse return error.SourceSnapshotCorrupt;
         return .{ .kind = kind, .size = blob.size, .blob_index = blob_index, .header_offset = blob.offset, .digest = blob.digest };

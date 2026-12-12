@@ -100,6 +100,10 @@ pub fn encode(definition: [32]u8, parent: []const u8, output: []const u8) [96]u8
     std.crypto.hash.sha2.Sha256.hash(output, result[64..96], .{});
     return result;
 }
+pub fn outputDigest(receipt: *const [96]u8) [32]u8 {
+    return receipt[64..96].*;
+}
+
 pub fn require(a: A, txn: anytype, artifact: []const u8, definition: [32]u8, parent: []const u8, output: []const u8) !void {
     return requireCompatible(a, txn, artifact, definition, null, parent, output);
 }

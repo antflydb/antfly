@@ -65,6 +65,8 @@ pub const DeploymentMode = enum {
     }
 };
 
+pub const primary_key_policy = @import("primary_key_policy.zig");
+
 pub const Config = struct {
     registry: provider_registry.Registry,
     transcribers: transcribing.Registry,
@@ -253,20 +255,59 @@ pub const Config = struct {
         }
     };
 
+    pub const ManagedRangeFiles = struct {
+        field_keyring: []u8,
+        operator_secret_file: []u8,
+
+        fn deinit(self: ManagedRangeFiles, a: std.mem.Allocator) void {
+            a.free(self.field_keyring);
+            a.free(self.operator_secret_file);
+        }
+    };
+
     pub const StorageConfig = struct {
         engine: common_openapi.StorageEngine = .local,
         lite_path: ?[]u8 = null,
         lite_fsync: bool = true,
+        lite_file_keyring: ?[]u8 = null,
         local_base_dir: ?[]u8 = null,
+        primary_keyring_dir: ?[]u8 = null,
+        snapshot_keyring_dir: ?[]u8 = null,
+        managed_range_files: ?ManagedRangeFiles = null,
+        managed_grant_secret_file: ?[]u8 = null,
         object_connection: ?[]u8 = null,
         object_bucket: ?[]u8 = null,
         object_prefix: ?[]u8 = null,
         object_lanes: ObjectStorageLanes = .{},
         artifacts: ObjectStorageLocation = .{},
 
+        pub fn snapshotKeyRegistry(self: *const StorageConfig) primary_key_policy.SnapshotRegistry {
+            return .{ .directory = self.snapshot_keyring_dir };
+        }
+
+        pub fn primaryKeyRegistry(self: *const StorageConfig) primary_key_policy.Registry {
+            return .{ .directory = self.primary_keyring_dir };
+        }
+
+        pub fn loadManagedGrantSecret(self: *const StorageConfig, a: std.mem.Allocator, io: std.Io) !?[]u8 {
+            const path = self.managed_grant_secret_file orelse return null;
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4096));
+            errdefer {
+                std.crypto.secureZero(u8, bytes);
+                a.free(bytes);
+            }
+            if (bytes.len < 32) return error.InvalidConfig;
+            return bytes;
+        }
+
         pub fn deinit(self: *StorageConfig, alloc: std.mem.Allocator) void {
             if (self.lite_path) |value| alloc.free(value);
+            if (self.lite_file_keyring) |value| alloc.free(value);
             if (self.local_base_dir) |value| alloc.free(value);
+            if (self.primary_keyring_dir) |value| alloc.free(value);
+            if (self.snapshot_keyring_dir) |value| alloc.free(value);
+            if (self.managed_range_files) |files| files.deinit(alloc);
+            if (self.managed_grant_secret_file) |path| alloc.free(path);
             if (self.object_connection) |value| alloc.free(value);
             if (self.object_bucket) |value| alloc.free(value);
             if (self.object_prefix) |value| alloc.free(value);
@@ -718,6 +759,7 @@ pub const Config = struct {
         protocol: ExternalIoProtocol,
         endpoint: ?[]u8 = null,
         region: ?[]u8 = null,
+        sse_kms_key_id: ?[]u8 = null,
         addressing_style: S3AddressingStyle = .virtual_hosted,
         bucket_provisioning: BucketProvisioning = .require_existing,
         buckets: []const []u8 = &.{},
@@ -734,6 +776,7 @@ pub const Config = struct {
         pub fn deinit(self: *ExternalIoConnectionConfig, alloc: std.mem.Allocator) void {
             if (self.endpoint) |value| alloc.free(value);
             if (self.region) |value| alloc.free(value);
+            if (self.sse_kms_key_id) |value| alloc.free(value);
             freeOwnedStringSlice(alloc, self.buckets);
             if (self.prefix) |value| alloc.free(value);
             freeOwnedStringSlice(alloc, self.hosts);
@@ -1162,10 +1205,42 @@ pub const Config = struct {
                 const lite = value.lite.?;
                 parsed.lite_path = try alloc.dupe(u8, lite.path);
                 parsed.lite_fsync = lite.fsync orelse true;
+                if (lite.file_keyring) |path| parsed.lite_file_keyring = try alloc.dupe(u8, path);
             },
             .local => {
                 const local = value.local.?;
                 if (local.base_dir) |base_dir| parsed.local_base_dir = try alloc.dupe(u8, base_dir);
+                if (local.snapshot_keyring_dir) |dir| {
+                    parsed.snapshot_keyring_dir = try alloc.dupe(u8, dir);
+                    try parsed.snapshotKeyRegistry().validate();
+                }
+                if (local.primary_keyring_dir) |dir| {
+                    parsed.primary_keyring_dir = try alloc.dupe(u8, dir);
+                    try parsed.primaryKeyRegistry().validate();
+                }
+                if (local.managed_grant_secret_file) |path| {
+                    if (!std.fs.path.isAbsolute(path) or path.len >= std.fs.max_path_bytes or std.mem.indexOfScalar(u8, path, 0) != null)
+                        return error.InvalidConfig;
+                    if (local.managed_operator_secret_file) |operator| if (std.mem.eql(u8, operator, path)) return error.InvalidConfig;
+                    parsed.managed_grant_secret_file = try alloc.dupe(u8, path);
+                }
+                if (local.managed_field_keyring != null or local.managed_operator_secret_file != null) {
+                    if (parsed.primary_keyring_dir == null) return error.InvalidConfig;
+                    const field_path = local.managed_field_keyring orelse return error.InvalidConfig;
+                    const operator_path = local.managed_operator_secret_file orelse return error.InvalidConfig;
+                    for ([_][]const u8{ field_path, operator_path }) |path| {
+                        if (!std.fs.path.isAbsolute(path) or path.len >= std.fs.max_path_bytes or
+                            std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidConfig;
+                    }
+                    const owned_field = try alloc.dupe(u8, field_path);
+                    errdefer alloc.free(owned_field);
+                    const owned_operator = try alloc.dupe(u8, operator_path);
+                    errdefer alloc.free(owned_operator);
+                    parsed.managed_range_files = .{
+                        .field_keyring = owned_field,
+                        .operator_secret_file = owned_operator,
+                    };
+                }
             },
             .object => {
                 const storage_value = raw_storage orelse return error.InvalidConfig;
@@ -1294,8 +1369,12 @@ pub const Config = struct {
         switch (engine) {
             .lite => {
                 if (!deployment_mode.supportsLite()) return error.InvalidConfig;
-                try validateObjectMemberFields(storage_object, "lite", &.{ "path", "fsync" });
+                try validateObjectMemberFields(storage_object, "lite", &.{ "path", "fsync", "file_keyring" });
                 const lite = value.lite orelse return error.InvalidConfig;
+                if (storage_object.get("lite").?.object.contains("file_keyring")) {
+                    const path = lite.file_keyring orelse return error.InvalidConfig;
+                    if (path.len == 0 or path.len > std.fs.max_path_bytes or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidConfig;
+                }
                 if (!std.mem.endsWith(u8, lite.path, ".aflite")) return error.InvalidConfig;
                 if (has_local or has_object) return error.InvalidConfig;
                 if ((try optionalU32Field(root, "replication_factor") orelse 1) != 1) return error.InvalidConfig;
@@ -1320,7 +1399,7 @@ pub const Config = struct {
                     .object => |object| object,
                     else => return error.InvalidConfig,
                 };
-                if (!objectContainsOnly(local_object, &.{"base_dir"})) return error.InvalidConfig;
+                if (!objectContainsOnly(local_object, &.{ "base_dir", "primary_keyring_dir", "snapshot_keyring_dir", "managed_field_keyring", "managed_operator_secret_file", "managed_grant_secret_file" })) return error.InvalidConfig;
             },
             .object => {
                 if (deployment_mode != .serverless) return error.InvalidConfig;
@@ -1565,6 +1644,57 @@ fn optionalU64Field(root: std.json.ObjectMap, field_name: []const u8) !?u64 {
     };
 }
 
+test "common config loads an optional node-local primary key policy registry" {
+    const a = std.testing.allocator;
+    var cfg = try Config.parseFromSlice(a, "{\"storage\":{\"engine\":\"local\",\"local\":{\"primary_keyring_dir\":\"/run/antfly/keyrings\"}}}");
+    defer cfg.deinit();
+    try std.testing.expectEqualStrings("/run/antfly/keyrings", cfg.storage.primaryKeyRegistry().directory.?);
+    try std.testing.expect(cfg.storage.snapshotKeyRegistry().directory == null);
+    var portable = try Config.parseFromSlice(a, "{\"storage\":{\"engine\":\"local\",\"local\":{\"snapshot_keyring_dir\":\"/run/antfly/transfer\"}}}");
+    defer portable.deinit();
+    try std.testing.expectEqualStrings("/run/antfly/transfer", portable.storage.snapshotKeyRegistry().directory.?);
+    try std.testing.expect(portable.storage.primaryKeyRegistry().directory == null);
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, "{\"storage\":{\"engine\":\"local\",\"local\":{\"snapshot_keyring_dir\":\"relative\"}}}"));
+    var plain = try Config.parseFromSlice(a, "{}");
+    defer plain.deinit();
+    try std.testing.expect(plain.storage.primaryKeyRegistry().directory == null);
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, "{\"storage\":{\"engine\":\"local\",\"local\":{\"primary_keyring_dir\":\"relative\"}}}"));
+}
+
+test "common config requires paired absolute managed range key files and a primary registry" {
+    const a = std.testing.allocator;
+    var cfg = try Config.parseFromSlice(a,
+        \\{"storage":{"engine":"local","local":{"primary_keyring_dir":"/run/antfly/primary","managed_field_keyring":"/run/antfly/fields.json","managed_operator_secret_file":"/run/antfly/operator"}}}
+    );
+    defer cfg.deinit();
+    const files = cfg.storage.managed_range_files.?;
+    try std.testing.expectEqualStrings("/run/antfly/fields.json", files.field_keyring);
+    try std.testing.expectEqualStrings("/run/antfly/operator", files.operator_secret_file);
+    try std.testing.expect(cfg.storage.managed_grant_secret_file == null);
+    var separated = try Config.parseFromSlice(a,
+        \\{"storage":{"engine":"local","local":{"primary_keyring_dir":"/run/antfly/primary","managed_field_keyring":"/run/antfly/fields.json","managed_operator_secret_file":"/run/antfly/operator","managed_grant_secret_file":"/run/antfly/grant"}}}
+    );
+    defer separated.deinit();
+    try std.testing.expectEqualStrings("/run/antfly/grant", separated.storage.managed_grant_secret_file.?);
+    var serving = try Config.parseFromSlice(a,
+        \\{"storage":{"engine":"local","local":{"managed_grant_secret_file":"/run/antfly/grant"}}}
+    );
+    defer serving.deinit();
+    try std.testing.expect(serving.storage.managed_range_files == null);
+    try std.testing.expectEqualStrings("/run/antfly/grant", serving.storage.managed_grant_secret_file.?);
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a,
+        \\{"storage":{"engine":"local","local":{"managed_grant_secret_file":"relative"}}}
+    ));
+    for ([_][]const u8{
+        \\{"storage":{"engine":"local","local":{"primary_keyring_dir":"/run/antfly/primary","managed_field_keyring":"/run/antfly/fields.json"}}}
+        ,
+        \\{"storage":{"engine":"local","local":{"managed_field_keyring":"/run/antfly/fields.json","managed_operator_secret_file":"/run/antfly/operator"}}}
+        ,
+        \\{"storage":{"engine":"local","local":{"primary_keyring_dir":"/run/antfly/primary","managed_field_keyring":"/run/antfly/fields.json","managed_operator_secret_file":"relative"}}}
+        ,
+    }) |raw| try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, raw));
+}
+
 test "common config rejects multiple storage engines without integer overflow" {
     for ([_][]const u8{
         "{\"storage\":{\"engine\":\"local\",\"local\":{},\"object\":{\"connection\":\"data\",\"bucket\":\"data\"}}}",
@@ -1579,7 +1709,7 @@ test "common config keeps Lite as a storage engine independent of standalone top
         \\  "deployment_mode": "standalone",
         \\  "storage": {
         \\    "engine": "lite",
-        \\    "lite": { "path": "data.antfly.aflite", "fsync": true }
+        \\    "lite": { "path": "data.antfly.aflite", "fsync": true, "file_keyring": "secrets/file.json" }
         \\  },
         \\  "replication_factor": 1,
         \\  "default_shards_per_table": 1
@@ -1590,6 +1720,13 @@ test "common config keeps Lite as a storage engine independent of standalone top
     try std.testing.expectEqual(common_openapi.StorageEngine.lite, cfg.storage.engine);
     try std.testing.expectEqualStrings("data.antfly.aflite", cfg.storage.lite_path.?);
     try std.testing.expect(cfg.storage.lite_fsync);
+    try std.testing.expectEqualStrings("secrets/file.json", cfg.storage.lite_file_keyring.?);
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator,
+        \\{"deployment_mode":"standalone","storage":{"engine":"lite","lite":{"path":"data.aflite","file_keyring":""}}}
+    ));
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator,
+        \\{"deployment_mode":"standalone","storage":{"engine":"lite","lite":{"path":"data.aflite","file_keyring":null}}}
+    ));
 }
 
 test "common config rejects Lite storage for distributed topology" {
@@ -2711,9 +2848,10 @@ fn parseExternalIoConnectionConfig(alloc: std.mem.Allocator, value: std.json.Val
     errdefer cfg.deinit(alloc);
     switch (cfg.protocol) {
         .s3 => {
-            if (!objectContainsOnly(value.object, &.{ "protocol", "endpoint", "region", "addressing_style", "bucket_provisioning", "buckets", "prefix", "credentials", "use_ssl" })) return error.InvalidConfig;
+            if (!objectContainsOnly(value.object, &.{ "protocol", "endpoint", "region", "sse_kms_key_id", "addressing_style", "bucket_provisioning", "buckets", "prefix", "credentials", "use_ssl" })) return error.InvalidConfig;
             cfg.endpoint = try optionalStringFieldDup(alloc, value.object, "endpoint");
             cfg.region = try optionalStringFieldDup(alloc, value.object, "region");
+            cfg.sse_kms_key_id = try optionalStringFieldDup(alloc, value.object, "sse_kms_key_id");
             cfg.addressing_style = try optionalEnumField(Config.S3AddressingStyle, value.object, "addressing_style") orelse .virtual_hosted;
             cfg.bucket_provisioning = try optionalEnumField(Config.BucketProvisioning, value.object, "bucket_provisioning") orelse .require_existing;
             cfg.buckets = try optionalStringArrayField(alloc, value.object, "buckets") orelse &.{};

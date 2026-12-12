@@ -105,6 +105,7 @@ fn resetScratchList(comptime T: type, alloc: Allocator, list: *std.ArrayListUnma
 }
 
 const PostingRun = @import("postings_run.zig").Run;
+const RunLocation = @import("postings_run.zig").Location;
 const SourceCapture = @import("section/source_capture.zig").Capture;
 const AnalysisReuse = @import("section/analysis_reuse.zig").Cache;
 const PostingRunRange = struct {
@@ -253,7 +254,7 @@ const FieldPostingsBuilder = struct {
             if (options.profile_timings) p.inverted_build_ns +|= platform_time.monotonicNs() - start_ns;
         };
         if (spool_owner.* == null) {
-            spool_owner.* = try PostingRun.createWithResources(alloc, io, options.postings_run_directory, options.resource_manager);
+            spool_owner.* = try options.postingsLocation().open(alloc, io, options.resource_manager);
             if (options.profile) |p| p.postings_spool_count +|= 1;
         }
         const spool = spool_owner.*.?;
@@ -594,6 +595,7 @@ pub const BuildTextOptions = struct {
     /// runs; memory-only hosts retain the existing segment splitting policy.
     postings_run_io: ?std.Io = null,
     postings_run_directory: []const u8 = ".",
+    encrypted_postings_runs: bool = false,
     postings_run_target_bytes: usize = 8 * 1024 * 1024,
     doc_scratch_retained_bytes: usize = default_doc_scratch_retained_bytes,
     profile_timings: bool = true,
@@ -607,6 +609,10 @@ pub const BuildTextOptions = struct {
     store_document_source: bool = true,
     /// Store source as independently compressed typed field columns.
     store_source_columns: bool = false,
+
+    fn postingsLocation(self: BuildTextOptions) RunLocation {
+        return .{ .directory = self.postings_run_directory, .encrypted = self.encrypted_postings_runs };
+    }
 };
 
 const ContributionSpan = struct {
@@ -1069,7 +1075,7 @@ fn writeTextSegmentWithScratch(
     defer resource_tracker.release();
     try resource_tracker.adjust(input_estimated_bytes);
 
-    var source_capture = SourceCapture.init(alloc, options.store_source_columns and options.store_document_source, options.postings_run_io, options.postings_run_directory, options.resource_manager);
+    var source_capture = SourceCapture.init(alloc, options.store_source_columns and options.store_document_source, options.postings_run_io, options.postingsLocation(), options.resource_manager);
     defer source_capture.deinit();
     var postings_spool: ?*PostingRun = null;
     defer if (postings_spool) |spool| spool.deinit();
@@ -2004,7 +2010,7 @@ fn addSingleTextFieldToBuilders(
     const analyzer_start_ns = if (profile_timings) platform_time.monotonicNs() else 0;
     const capture = try source_capture.wants(doc_idx, field.source_field orelse field.field_name, field.text, source_root, analyzer);
     const reuse_key: AnalysisReuse.Key = .{ .field = field.source_field orelse field.field_name, .text = field.text, .signature = if (capture) |request| request.signature else if (field.text.len >= SourceCapture.stream_min_bytes and reuse.entries.count() != 0) try source_capture.signatureFor(analyzer) else @splat(0) };
-    const replay = if (field.text.len >= SourceCapture.stream_min_bytes and (capture != null or reuse.hasReplay(reuse_key))) try reuse.acquireReplay(reuse_key, analyzer, source_capture.io, source_capture.directory, source_capture.resources) else null;
+    const replay = if (field.text.len >= SourceCapture.stream_min_bytes and (capture != null or reuse.hasReplay(reuse_key))) try reuse.acquireReplay(reuse_key, analyzer, source_capture.io, source_capture.location, source_capture.resources) else null;
     defer if (replay) |held| held.release();
     var streaming = if (replay == null and capture != null and field.text.len >= SourceCapture.stream_min_bytes and !reuse.repeated(.{ .field = field.source_field orelse field.field_name, .text = field.text, .signature = capture.?.signature })) analyzer.sourceStream(alloc, field.text) else null;
     defer if (streaming) |*stream| stream.deinit();
@@ -2148,7 +2154,7 @@ fn accumulateAnalyzedField(a: Allocator, scratch: Allocator, fields: *std.String
     const analysis_started = if (timings) platform_time.monotonicNs() else 0;
     const capture = try source_capture.wants(doc, source_field, text, source_root, analyzer);
     const reuse_key: AnalysisReuse.Key = .{ .field = source_field, .text = text, .signature = if (capture) |request| request.signature else if (text.len >= SourceCapture.stream_min_bytes and reuse.entries.count() != 0) try source_capture.signatureFor(analyzer) else @splat(0) };
-    const replay = if (text.len >= SourceCapture.stream_min_bytes and (capture != null or reuse.hasReplay(reuse_key))) try reuse.acquireReplay(reuse_key, analyzer, source_capture.io, source_capture.directory, source_capture.resources) else null;
+    const replay = if (text.len >= SourceCapture.stream_min_bytes and (capture != null or reuse.hasReplay(reuse_key))) try reuse.acquireReplay(reuse_key, analyzer, source_capture.io, source_capture.location, source_capture.resources) else null;
     defer if (replay) |held| held.release();
     var streaming = if (capture != null and text.len >= SourceCapture.stream_min_bytes and !reuse.repeated(.{ .field = source_field, .text = text, .signature = capture.?.signature })) analyzer.sourceStream(scratch, text) else null;
     defer if (streaming) |*stream| stream.deinit();
@@ -2528,7 +2534,7 @@ const TypedFieldCollector = struct {
         const pending = if (self.writer) |*writer| writer else return;
         if (pending.entries.items.len == 0) return;
         if (owner.* == null) {
-            owner.* = try PostingRun.createWithResources(alloc, options.postings_run_io.?, options.postings_run_directory, options.resource_manager);
+            owner.* = try options.postingsLocation().open(alloc, options.postings_run_io.?, options.resource_manager);
             if (options.profile) |profile| profile.postings_spool_count +|= 1;
         }
         const spool = owner.*.?;
@@ -5310,7 +5316,7 @@ test "introducer.substring stream admits only nonempty field contributions" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var capture = SourceCapture.init(a, false, null, ".", null);
+    var capture = SourceCapture.init(a, false, null, .{ .directory = ".", .encrypted = false }, null);
     defer capture.deinit();
     var reuse = AnalysisReuse.init(std.testing.allocator);
     defer reuse.deinit();

@@ -29,6 +29,35 @@ pub const LiteDb = connection.Connection;
 pub const portable_generation_lease_magic = "antfly-lite-portable-generation-v1\n";
 var test_fail_published_file_directory_sync: std.atomic.Value(bool) = .init(false);
 
+/// A portable restore owns its data file and coordination files until
+/// publication. Reusing a staging path could associate stale redo state
+/// with a newly allocated inode.
+pub const PrivateRestoreFile = struct {
+    directory: []const u8,
+    path: []const u8,
+
+    pub fn create(allocator: Allocator, io: std.Io, destination: []const u8) !PrivateRestoreFile {
+        var nonce: [16]u8 = undefined;
+        try io.randomSecure(&nonce);
+        const directory = try std.fmt.allocPrint(allocator, "{s}/.antfly-lite-restore-{x}", .{
+            std.fs.path.dirname(destination) orelse ".", nonce,
+        });
+        errdefer allocator.free(directory);
+        const path = try std.fs.path.join(allocator, &.{ directory, "restore.aflite" });
+        errdefer allocator.free(path);
+        try std.Io.Dir.cwd().createDir(io, directory, .fromMode(0o700));
+        return .{ .directory = directory, .path = path };
+    }
+
+    pub fn deinit(self: PrivateRestoreFile, allocator: Allocator, io: std.Io) void {
+        std.Io.Dir.cwd().deleteTree(io, self.directory) catch |err| {
+            std.log.warn("cannot remove Lite restore staging directory {s}: {s}", .{ self.directory, @errorName(err) });
+        };
+        allocator.free(self.path);
+        allocator.free(self.directory);
+    }
+};
+
 const PreparedGenerationAdoption = struct {
     live: *@import("backend.zig").Handle,
     prepared: *@import("backend.zig").Handle,
@@ -132,6 +161,18 @@ pub fn importPreparedIntoLiteDb(
     context: anytype,
     comptime populate: anytype,
 ) !void {
+    return importStagedIntoLiteDb(allocator, db, lite_backend, root_identity, context, null, populate);
+}
+
+pub fn importStagedIntoLiteDb(
+    allocator: Allocator,
+    db: *db_mod.DB,
+    lite_backend: *@import("backend.zig").Handle,
+    root_identity: db_mod.DocIdentityNamespace,
+    context: anytype,
+    comptime stage: anytype,
+    comptime populate: anytype,
+) !void {
     if (!(try db.isPortableImportTargetEmpty(allocator))) return error.LiteImportTargetNotEmpty;
     if (lite_backend.engine != .native_single_file) return error.UnsupportedOperation;
 
@@ -169,16 +210,23 @@ pub fn importPreparedIntoLiteDb(
         deleteFileIfExists(io, tmp_path) catch {};
         workspace.deinit();
     }
-    var staged_backend = try @import("backend.zig").Handle.createWithOptions(allocator, tmp_path, .{
-        .exclusive = true,
-        .reclamation = workspace.options,
-        .no_sync = lite_backend.native_docstore.?.file.no_sync,
-        .writer_lock_marker = portable_generation_lease_magic,
-    });
+    var staged_backend = staged: {
+        var protection = try lite_backend.native_docstore.?.captureGenerationKey(allocator);
+        defer if (protection) |*key| key.deinit(allocator);
+        break :staged try @import("backend.zig").Handle.createWithOptions(allocator, tmp_path, .{
+            .exclusive = true,
+            .generation_key = if (protection) |*key| key else null,
+            .reclamation = workspace.options,
+            .no_sync = lite_backend.native_docstore.?.file.no_sync,
+            .writer_lock_marker = portable_generation_lease_magic,
+        });
+    };
     var staged_backend_owned = true;
     errdefer if (staged_backend_owned) staged_backend.deinit();
     var staged_opts = db_mod.OpenOptions{ .identity_namespace = root_identity, .prefer_existing_identity_namespace = false };
     try staged_backend.configureDbOpenOptions(&staged_opts);
+    if (comptime @TypeOf(stage) != @TypeOf(null))
+        try stage(context, allocator, &staged_backend, tmp_path, staged_opts);
     var prepared = LiteDb{ .db = try db_mod.DB.open(allocator, tmp_path, staged_opts), .backend = staged_backend, .open_mode = .writer };
     staged_backend_owned = false;
     var prepared_live = true;

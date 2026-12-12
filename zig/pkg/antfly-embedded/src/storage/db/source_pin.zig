@@ -137,7 +137,7 @@ fn exists(io: std.Io, path: []const u8) !bool {
     };
     return true;
 }
-fn verifyInventory(alloc: Allocator, io: std.Io, root: []const u8, handle: seal.Handle, applied_index: u64, cancellation: Cancellation) !void {
+fn verifyInventory(alloc: Allocator, io: std.Io, root: []const u8, handle: seal.Handle, applied_index: u64, cancellation: Cancellation) !u32 {
     var opened = try seal.open(alloc, io, root, handle);
     defer opened.deinit();
     if (!std.mem.eql(u8, opened.parsed.value.primary.artifact_format, "antfly-lsm-checkpoint") or opened.parsed.value.projections.len != 0) return error.InvalidBackupSeal;
@@ -149,6 +149,7 @@ fn verifyInventory(alloc: Allocator, io: std.Io, root: []const u8, handle: seal.
         const stat = try backup.statRegularFile(io, path);
         if (stat.inode != file.inode or stat.size != file.size or stat.mtime.toNanoseconds() != file.mtime_ns) return error.BackupSealSourceChanged;
     }
+    return opened.parsed.value.primary.artifact_version;
 }
 
 /// Caller holds the DB apply lock. The normal path never exposes prepared
@@ -174,7 +175,7 @@ pub fn ensureAssumeApply(db: *DB, scope: ledger.Scope) !void {
     if (try exists(io, root)) {
         handle = try seal.readHandle(alloc, io, root, scope.fence);
         if (progress.snapshot_phase != .prepared and !std.mem.eql(u8, &handle.digest, &progress.local_seal_digest)) return error.SourceSnapshotCutMismatch;
-        try verifyInventory(alloc, io, root, handle, progress.admitted_applied_index, .none);
+        _ = try verifyInventory(alloc, io, root, handle, progress.admitted_applied_index, .none);
     } else {
         if (progress.snapshot_phase != .prepared) return error.OnlineSourcePinMissing;
         {
@@ -306,13 +307,13 @@ pub fn preparePublication(db: *DB, scope: ledger.Scope, cancellation: Cancellati
     // having serialized it before the publisher dies. Rebuild only from that
     // verified immutable seal; verifyCut below also requires the replicated
     // publication certificate. Never capture the owner's later live rows.
-    verifyInventory(alloc, io, root, handle, progress.admitted_applied_index, cancellation) catch |err| {
+    const artifact_version = verifyInventory(alloc, io, root, handle, progress.admitted_applied_index, cancellation) catch |err| {
         if (err == error.FileNotFound and progress.snapshot_phase == .published) return error.OnlineSourcePinMissing;
         return err;
     };
     const primary_path = try std.fmt.allocPrint(alloc, "{s}/primary-lsm", .{root});
     defer alloc.free(primary_path);
-    var backend = try @import("../lsm_backend.zig").Backend.open(alloc, primary_path, .{ .backend = .{ .read_only = true }, .read_runtime = @import("../lsm_backend/storage_io.zig").ReadRuntime.init(io) });
+    var backend = try db.core.primary_store_owner.openSealedPrimary(alloc, io, primary_path, artifact_version);
     defer backend.close();
     var store = try @import("../docstore.zig").DocStore.openRuntime(alloc, try backend.runtimeStore(alloc, .{ .name = "docs" }));
     defer store.close();
@@ -819,7 +820,9 @@ test "relational index system source pin prepared crash blocks markers then reop
     for ([_]FailurePoint{ .after_prepare, .after_seal }, 0..) |point, trial| {
         const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/source-{d}", .{ tmp.sub_path, trial });
         defer alloc.free(path);
-        const options: db_mod.OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 }, .online_source_authority = .raft, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false };
+        var wal_scope = @import("../lsm_backend.zig").WalProtection.initForStore(std.testing.io, &@splat(0x37), @splat(2));
+        defer wal_scope.deinit();
+        const options: db_mod.OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 }, .online_source_authority = .raft, .primary_backend = .{ .lsm = .{ .wal_protection = if (point == .after_seal) &wal_scope else null } }, .start_index_workers = false, .start_optional_runtimes = false };
         const graph_key = try @import("../internal_keys.zig").graphEdgeArtifactKeyAlloc(alloc, "a", "g", "links", "neighbor");
         defer alloc.free(graph_key);
         const graph_value = try @import("enrichment/artifact_codec.zig").encodeGraphEdgeAlloc(alloc, null, 1, 1, 0, 0, "");

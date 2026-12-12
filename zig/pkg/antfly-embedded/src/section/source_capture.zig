@@ -18,6 +18,7 @@
 //! copies those compressed bytes without analyzing or retaining token arrays.
 const std = @import("std");
 const A = std.mem.Allocator;
+const RunLocation = @import("../postings_run.zig").Location;
 const column = @import("source_column.zig");
 const offsets = @import("source_offsets.zig");
 const analysis = @import("../search/analysis.zig");
@@ -37,7 +38,7 @@ pub const Capture = struct {
     a: A,
     active: bool,
     io: ?std.Io,
-    directory: []const u8,
+    location: RunLocation,
     resources: ?*@import("../storage/resource_manager.zig").ResourceManager,
     spool: ?*Run = null,
     memory: segment.MemorySegmentSink,
@@ -45,8 +46,8 @@ pub const Capture = struct {
     signatures: std.AutoHashMapUnmanaged(*const analysis.Analyzer, [32]u8) = .empty,
     captured: usize = 0,
     reused: usize = 0,
-    pub fn init(a: A, active: bool, io: ?std.Io, directory: []const u8, resources: ?*@import("../storage/resource_manager.zig").ResourceManager) Capture {
-        return .{ .a = a, .active = active, .io = io, .directory = directory, .resources = resources, .memory = .init(a) };
+    pub fn init(a: A, active: bool, io: ?std.Io, location: RunLocation, resources: ?*@import("../storage/resource_manager.zig").ResourceManager) Capture {
+        return .{ .a = a, .active = active, .io = io, .location = location, .resources = resources, .memory = .init(a) };
     }
     pub fn deinit(self: *Capture) void {
         var entries = self.entries.valueIterator();
@@ -80,7 +81,7 @@ pub const Capture = struct {
     pub const stream_min_bytes = 64 * 1024;
     pub const TokenConsumer = struct { ptr: *anyopaque, accept: *const fn (*anyopaque, analysis.Token) anyerror!void };
     pub fn recordStream(self: *Capture, request: Request, stream: *analysis.SourceStream, consumer: TokenConsumer) !u32 {
-        var spool = @import("source_token_spool.zig").Spool.init(self.a, self.io, self.directory, self.resources);
+        var spool = @import("source_token_spool.zig").Spool.init(self.a, self.io, self.location, self.resources);
         defer spool.deinit();
         while (try stream.next()) |token| {
             try consumer.accept(consumer.ptr, token);
@@ -116,7 +117,7 @@ pub const Capture = struct {
         }
         if (self.spool == null) {
             if (self.io) |io| {
-                self.spool = try Run.createWithResources(self.a, io, self.directory, self.resources);
+                self.spool = try self.location.open(self.a, io, self.resources);
                 self.spool.?.preferSequentialReads();
             }
         }
@@ -154,7 +155,7 @@ test "highlight indexing capture shares analyzer identity spills and outlives pr
             var writer = try column.Writer.init(alloc, &sink);
             defer writer.deinit();
             {
-                var capture = Capture.init(alloc, true, if (spill) std.testing.io else null, ".", null);
+                var capture = Capture.init(alloc, true, if (spill) std.testing.io else null, .{ .directory = ".", .encrypted = false }, null);
                 defer capture.deinit();
                 const analyzer = &analysis.html_analyzer;
                 const request = (try capture.wants(9, "body", text, .{ .object = root }, analyzer)).?;
@@ -198,7 +199,7 @@ test "highlight small offset admission rejects diverse metadata before spilling 
     var root: std.json.ObjectMap = .empty;
     defer root.deinit(a);
     try root.put(a, "body", .{ .string = body.items });
-    var capture = Capture.init(a, true, std.testing.io, ".", null);
+    var capture = Capture.init(a, true, std.testing.io, .{ .directory = ".", .encrypted = false }, null);
     defer capture.deinit();
     const request = (try capture.wants(0, "body", body.items, .{ .object = root }, &analysis.simple_analyzer)).?;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -230,9 +231,9 @@ test "highlight streaming capture matches the materialized codec and refunds fau
             }
             const analyzer = &analysis.simple_analyzer;
             const request: Capture.Request = .{ .key = .{ .doc = 0, .field = "body" }, .signature = try column.fingerprint(a, analyzer), .text_bytes = text.len };
-            var legacy = Capture.init(a, true, if (disk) std.testing.io else null, ".", null);
+            var legacy = Capture.init(a, true, if (disk) std.testing.io else null, .{ .directory = ".", .encrypted = false }, null);
             defer legacy.deinit();
-            var streamed = Capture.init(a, true, if (disk) std.testing.io else null, ".", null);
+            var streamed = Capture.init(a, true, if (disk) std.testing.io else null, .{ .directory = ".", .encrypted = false }, null);
             defer streamed.deinit();
             var reference = std.heap.ArenaAllocator.init(a);
             defer reference.deinit();

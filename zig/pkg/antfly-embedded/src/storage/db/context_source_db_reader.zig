@@ -343,6 +343,11 @@ pub const ReadSource = struct {
         scan: *const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, envelope: []const u8, after: []const u8, limit: u32) anyerror!context_resolution.Page,
         edges: *const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, graph_index: []const u8, node: []const u8, types: []const []const u8, direction: context_sources.GraphSpec.Direction, options: context_resolution.EdgeOptions) anyerror![]context_resolution.Edge,
         artifacts: *const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror![]u8,
+        artifact_inputs: *const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror![]u8,
+        artifact_inputs_ready: *const fn (ptr: *anyopaque, alloc: Allocator) anyerror!bool,
+        row_evidence_ready: *const fn (ptr: *anyopaque, alloc: Allocator) anyerror!bool,
+        artifact_input_row_evidence: *const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror![]u8,
+        inherited_rows_ready: *const fn (ptr: *anyopaque, alloc: Allocator) anyerror!bool,
     };
     const NativeBoundary = @import("../named_callback.zig").Boundary(Methods);
     callback_dispatch: @import("../named_callback.zig").Dispatch = NativeBoundary.local_dispatch,
@@ -353,6 +358,11 @@ pub const ReadSource = struct {
     scan_fn: @FieldType(Methods, "scan"),
     edges_fn: @FieldType(Methods, "edges"),
     artifacts_fn: @FieldType(Methods, "artifacts"),
+    artifact_inputs_fn: ?@FieldType(Methods, "artifact_inputs") = null,
+    artifact_inputs_ready_fn: ?@FieldType(Methods, "artifact_inputs_ready") = null,
+    row_evidence_ready_fn: ?@FieldType(Methods, "row_evidence_ready") = null,
+    artifact_input_row_evidence_fn: ?@FieldType(Methods, "artifact_input_row_evidence") = null,
+    inherited_rows_ready_fn: ?@FieldType(Methods, "inherited_rows_ready") = null,
 
     fn lookup(self: ReadSource, alloc: Allocator, table_id: []const u8, key: []const u8) !?[]u8 {
         return NativeBoundary.call("lookup", self.callback_dispatch, self.lookup_fn, .{ self.ptr, alloc, table_id, key });
@@ -372,6 +382,30 @@ pub const ReadSource = struct {
     fn artifacts(self: ReadSource, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) ![]u8 {
         return NativeBoundary.call("artifacts", self.callback_dispatch, self.artifacts_fn, .{ self.ptr, alloc, table_id, key, names });
     }
+
+    fn artifactInputs(self: ReadSource, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) ![]u8 {
+        const capture = self.artifact_inputs_fn orelse return error.ContextArtifactsUnavailable;
+        return NativeBoundary.call("artifact_inputs", self.callback_dispatch, capture, .{ self.ptr, alloc, table_id, key, names });
+    }
+
+    fn artifactInputsReady(self: ReadSource, alloc: Allocator) !bool {
+        const ready = self.artifact_inputs_ready_fn orelse return false;
+        return NativeBoundary.call("artifact_inputs_ready", self.callback_dispatch, ready, .{ self.ptr, alloc });
+    }
+
+    fn rowEvidenceReady(self: ReadSource, alloc: Allocator) !bool {
+        const ready = self.row_evidence_ready_fn orelse return false;
+        return NativeBoundary.call("row_evidence_ready", self.callback_dispatch, ready, .{ self.ptr, alloc });
+    }
+    fn artifactInputRowEvidence(self: ReadSource, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) ![]u8 {
+        const capture = self.artifact_input_row_evidence_fn orelse return error.ContextArtifactsUnavailable;
+        return NativeBoundary.call("artifact_input_row_evidence", self.callback_dispatch, capture, .{ self.ptr, alloc, table_id, key, names });
+    }
+
+    fn inheritedRowsReady(self: ReadSource, alloc: Allocator) !bool {
+        const ready = self.inherited_rows_ready_fn orelse return false;
+        return NativeBoundary.call("inherited_rows_ready", self.callback_dispatch, ready, .{ self.ptr, alloc });
+    }
 };
 
 /// Resolution reader over a `ReadSource`. Every table, the own one included,
@@ -390,7 +424,46 @@ pub const RemoteReader = struct {
     cursor_alloc: Allocator = std.heap.page_allocator,
 
     pub fn reader(self: *RemoteReader) context_resolution.Reader {
-        return .{ .ptr = self, .own_table_id = self.own_table_id, .lookup_fn = lookupImpl, .query_fn = queryImpl, .request_fn = requestImpl, .search_fn = searchImpl, .edges_fn = edgesImpl, .artifacts_fn = artifactsImpl, .row_filter = row_filter };
+        const negotiated = self.source.artifact_inputs_ready_fn != null and self.source.artifact_inputs_fn != null;
+        const rows = negotiated and self.source.artifact_input_row_evidence_fn != null and self.source.inherited_rows_ready_fn != null;
+        return .{
+            .ptr = self,
+            .own_table_id = self.own_table_id,
+            .lookup_fn = lookupImpl,
+            .query_fn = queryImpl,
+            .request_fn = requestImpl,
+            .search_fn = searchImpl,
+            .edges_fn = edgesImpl,
+            .artifacts_fn = artifactsImpl,
+            .artifact_inputs_fn = if (negotiated) artifactInputsImpl else null,
+            .artifact_inputs_ready_fn = if (negotiated) artifactInputsReady else null,
+            .row_evidence_ready_fn = if (self.source.row_evidence_ready_fn != null) rowEvidenceReady else null,
+            .artifact_input_row_evidence_fn = if (rows) artifactInputRowEvidenceImpl else null,
+            .inherited_rows_ready_fn = if (rows) inheritedRowsReady else null,
+            .row_filter = row_filter,
+        };
+    }
+
+    pub fn readerWithArtifactInputs(self: *RemoteReader) context_resolution.Reader {
+        var result = self.reader();
+        result.artifact_inputs_fn = artifactInputsImpl;
+        result.artifact_inputs_ready_fn = null;
+        return result;
+    }
+
+    fn artifactInputsReady(ptr: *anyopaque, alloc: Allocator) anyerror!bool {
+        const self: *RemoteReader = @ptrCast(@alignCast(ptr));
+        return self.source.artifactInputsReady(alloc);
+    }
+
+    fn inheritedRowsReady(ptr: *anyopaque, alloc: Allocator) anyerror!bool {
+        const self: *RemoteReader = @ptrCast(@alignCast(ptr));
+        return self.source.inheritedRowsReady(alloc);
+    }
+
+    fn rowEvidenceReady(ptr: *anyopaque, alloc: Allocator) anyerror!bool {
+        const self: *RemoteReader = @ptrCast(@alignCast(ptr));
+        return self.source.rowEvidenceReady(alloc);
     }
 
     pub fn deinit(self: *RemoteReader) void {
@@ -485,5 +558,33 @@ pub const RemoteReader = struct {
     fn artifactsImpl(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror![]u8 {
         const self: *RemoteReader = @ptrCast(@alignCast(ptr));
         return self.source.artifacts(alloc, self.target(table_id), key, names);
+    }
+
+    fn artifactInputsImpl(ptr: *anyopaque, a: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror!context_resolution.CapturedArtifactInputs {
+        const self: *RemoteReader = @ptrCast(@alignCast(ptr));
+        const raw = try self.source.artifactInputs(a, self.target(table_id), key, names);
+        defer a.free(raw);
+        const wire = @import("context_host_wire.zig");
+        const capture = try std.json.parseFromSliceLeaky(wire.CapturedArtifactInputs, a, raw, .{ .allocate = .alloc_always });
+        return capture.resolved();
+    }
+
+    fn artifactInputRowEvidenceImpl(ptr: *anyopaque, a: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror!context_resolution.CapturedArtifactInputs {
+        const self: *RemoteReader = @ptrCast(@alignCast(ptr));
+        const raw = self.source.artifactInputRowEvidence(a, self.target(table_id), key, names) catch |err| switch (err) {
+            // Older source owners understand the original capture control.
+            error.InvalidArgument, error.InvalidEnumTag, error.UnknownField, error.UnexpectedHttpStatus => return artifactInputsImpl(ptr, a, table_id, key, names),
+            else => return err,
+        };
+        defer a.free(raw);
+        const wire = @import("context_host_wire.zig");
+        const store = @import("enrichment/context_dependency_store.zig");
+        const capture = try std.json.parseFromSliceLeaky(wire.CapturedArtifactRowEvidence, a, raw, .{ .allocate = .alloc_always });
+        var resolved = capture.capture.resolved();
+        if (capture.rows) |rows| {
+            if (!resolved.complete) return error.InvalidDependencyState;
+            resolved.inherited_rows = try store.decodeInheritedRows(a, rows, resolved.inherited_source_table_ids);
+        }
+        return resolved;
     }
 };

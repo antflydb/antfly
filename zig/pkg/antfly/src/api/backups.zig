@@ -579,6 +579,40 @@ fn acquireRemoteRepositoryCoordinator(
     return .{ .alloc = alloc, .store = store, .owner = owner, .etag = etag };
 }
 
+/// The offline recovery CLI only needs access to the local manifest namespace.
+pub const LocalManifestRepository = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+
+    pub fn access(self: *LocalManifestRepository) backup_repository.ManifestAccess {
+        return .{ .context = self, .read_alloc = read, .put_immutable = put };
+    }
+
+    fn read(context: *anyopaque, alloc: std.mem.Allocator, path: []const u8, limit: usize) ![]u8 {
+        const self: *LocalManifestRepository = @ptrCast(@alignCast(context));
+        var root = try openBackupRootNoFollow(self.io, self.root);
+        defer root.close(self.io);
+        return readFileFromBackupRootAlloc(alloc, self.io, root, path, limit);
+    }
+
+    fn put(context: *anyopaque, path: []const u8, bytes: []const u8) !void {
+        const self: *LocalManifestRepository = @ptrCast(@alignCast(context));
+        return putLocalRepositoryImmutable(self.alloc, self.io, self.root, path, bytes);
+    }
+};
+
+fn putLocalRepositoryImmutable(alloc: std.mem.Allocator, io: std.Io, backup_root: []const u8, path: []const u8, bytes: []const u8) !void {
+    try validateArtifactRelativePath(path);
+    var root = try openOrCreateBackupRootNoFollow(io, backup_root);
+    defer root.close(io);
+    try ensureBackupRelativeParentNoFollow(io, root, path);
+    if (try writeFileToBackupRootIfAbsentLocked(alloc, io, root, path, bytes)) return;
+    const existing = try readFileFromBackupRootAlloc(alloc, io, root, path, bytes.len +| 1);
+    defer alloc.free(existing);
+    if (!std.mem.eql(u8, existing, bytes)) return error.BackupPublicationConflict;
+}
+
 pub const RepositoryLocationBackend = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -612,21 +646,7 @@ pub const RepositoryLocationBackend = struct {
         const self = fromContext(context);
         try validateArtifactRelativePath(path);
         switch (self.location.*) {
-            .file => |backup_root| {
-                var root = try openOrCreateBackupRootNoFollow(self.io, backup_root);
-                defer root.close(self.io);
-                try ensureBackupRelativeParentNoFollow(self.io, root, path);
-                if (try writeFileToBackupRootIfAbsentLocked(self.alloc, self.io, root, path, bytes)) return;
-                const existing = try readFileFromBackupRootAlloc(
-                    self.alloc,
-                    self.io,
-                    root,
-                    path,
-                    bytes.len +| 1,
-                );
-                defer self.alloc.free(existing);
-                if (!std.mem.eql(u8, existing, bytes)) return error.BackupPublicationConflict;
-            },
+            .file => |backup_root| return putLocalRepositoryImmutable(self.alloc, self.io, backup_root, path, bytes),
             .remote => |*store| {
                 store.writeBytesIfAbsent(self.alloc, path, bytes, "application/json") catch |err| switch (err) {
                     error.BackupAlreadyExists => {
@@ -18006,6 +18026,78 @@ test "native backup directory copy preserves nested files" {
     );
 }
 
+test "legacy native checkpoint identity is captured from the verified tree" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(root);
+    const snapshot = try std.fs.path.join(alloc, &.{ root, "native" });
+    defer alloc.free(snapshot);
+    const native = @import("antfly_local_sources").storage_db_native_backup;
+    const primary_path = "primary-lsm/manifest.bin";
+    const primary = "checkpoint";
+    var primary_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(primary, &primary_digest, .{});
+    const primary_hex = std.fmt.bytesToHex(primary_digest, .lower);
+    const manifest: native.Manifest = .{
+        .format_version = native.format_version,
+        .capture_target_sequence = 0,
+        .primary = .{ .artifact_format = "antfly-lsm-checkpoint", .artifact_version = 1, .source_backend = "lsm" },
+        .projections = &.{},
+        .artifacts = &.{.{
+            .path = primary_path,
+            .install_path = "manifest.bin",
+            .size_bytes = primary.len,
+            .sha256 = &primary_hex,
+            .role = .primary,
+            .projection_name = "",
+        }},
+    };
+    const encoded = try std.json.Stringify.valueAlloc(alloc, manifest, .{});
+    defer alloc.free(encoded);
+    const raw = encoded;
+    var local_location: BackupLocation = .{ .file = root };
+    const manifest_path = "native/" ++ native.manifest_file_name;
+    try writeFileToLocation(alloc, &local_location, "native/" ++ primary_path, primary, "application/octet-stream");
+    try writeFileToLocation(alloc, &local_location, manifest_path, raw, "application/json");
+    var integrity = try artifactIntegrityAlloc(alloc, io, .native, snapshot);
+    defer integrity.deinit(alloc);
+    const shard: ShardSnapshot = .{ .group_id = 7, .start_key = "", .snapshot_path = "native", .artifact_size_bytes = integrity.size_bytes, .artifact_sha256 = integrity.sha256 };
+    var memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer memory.deinit();
+    var remote_location: BackupLocation = .{ .remote = try RemoteBackupStore.initWithClient(alloc, memory.client(), "bucket", "backups") };
+    defer remote_location.deinit(alloc);
+    try remote_location.remote.uploadDirectoryRecursive(alloc, io, snapshot, shard.snapshot_path, .none);
+    const local_backups = @import("antfly_local_sources").api_local_backups;
+    var expected = try local_backups.portableBytesIntegrityAlloc(alloc, raw);
+    defer expected.deinit(alloc);
+
+    for ([_]*BackupLocation{ &local_location, &remote_location }) |location| {
+        var pin = (try local_backups.verifiedLegacyNativeCheckpointIdentity(alloc, io, location, &shard, false, .none)) orelse return error.TestUnexpectedResult;
+        defer pin.deinit(alloc);
+        try std.testing.expectEqual(expected.size_bytes, pin.size_bytes);
+        try std.testing.expectEqualStrings(expected.sha256, pin.sha256);
+        try std.testing.expect((try local_backups.verifiedLegacyNativeCheckpointIdentity(alloc, io, location, &shard, true, .none)) == null);
+    }
+    const version = std.mem.indexOf(u8, raw, "\"artifact_version\":1") orelse return error.TestUnexpectedResult;
+    raw[version + "\"artifact_version\":".len] = '2';
+    for ([_]*BackupLocation{ &local_location, &remote_location }) |location| {
+        try writeFileToLocation(alloc, location, manifest_path, raw, "application/json");
+        try std.testing.expectError(error.BackupArtifactIntegrityMismatch, local_backups.verifiedLegacyNativeCheckpointIdentity(alloc, io, location, &shard, false, .none));
+        try writeFileToLocation(alloc, location, "native/undeclared", "extra", "application/octet-stream");
+    }
+    var changed = try artifactIntegrityAlloc(alloc, io, .native, snapshot);
+    defer changed.deinit(alloc);
+    var inconsistent = shard;
+    inconsistent.artifact_size_bytes = changed.size_bytes;
+    inconsistent.artifact_sha256 = changed.sha256;
+    for ([_]*BackupLocation{ &local_location, &remote_location }) |location| {
+        try std.testing.expect((try local_backups.verifiedLegacyNativeCheckpointIdentity(alloc, io, location, &inconsistent, false, .none)) == null);
+    }
+}
+
 test "native artifact verification consistently rejects empty directories" {
     const alloc = std.testing.allocator;
     var io_impl = std.Io.Threaded.init(alloc, .{});
@@ -18452,7 +18544,7 @@ test "dynamic s3 profile and web identity retain explicit credential authorities
     const json = try std.fmt.allocPrint(alloc,
         \\{{
         \\  "connections": {{
-        \\    "profile": {{"kind":"external_io","capabilities":["backup.write"],"external_io":{{"protocol":"s3","region":"us-east-1","buckets":["prod-archive"],"credentials":{{"source":"profile","profile":"archive","shared_credentials_file":"{s}"}}}}}},
+        \\    "profile": {{"kind":"external_io","capabilities":["backup.write"],"external_io":{{"protocol":"s3","region":"us-east-1","buckets":["prod-archive"],"sse_kms_key_id":"alias/archive","credentials":{{"source":"profile","profile":"archive","shared_credentials_file":"{s}"}}}}}},
         \\    "web": {{"kind":"external_io","capabilities":["backup.write"],"external_io":{{"protocol":"s3","region":"us-east-1","buckets":["prod-archive"],"credentials":{{"source":"web_identity","role_arn":"arn:aws:iam::123456789012:role/archive","token_file":"{s}","session_name":"antfly-test","sts_endpoint":"http://sts.invalid"}}}}}}
         \\  }}
         \\}}
@@ -18464,6 +18556,7 @@ test "dynamic s3 profile and web identity retain explicit credential authorities
     var profile_context: ?*AwsCredentialContext = null;
     var profile_cfg = try s3ConfigForConnection(alloc, config.connections.get("profile").?.external_io.?, &profile_context, network_io, filesystem_io);
     defer profile_cfg.deinit(alloc);
+    try std.testing.expectEqualStrings("alias/archive", profile_cfg.sse_kms_key_id.?);
     defer {
         profile_context.?.deinit();
         alloc.destroy(profile_context.?);

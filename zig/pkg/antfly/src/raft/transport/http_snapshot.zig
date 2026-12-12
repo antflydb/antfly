@@ -24,8 +24,14 @@ const common = @import("http_common.zig");
 const http_server = @import("http_server.zig");
 const routes = @import("routes.zig");
 const snapshot_transfer = @import("snapshot_transfer.zig");
+const managed_peer = @import("managed_snapshot_peer.zig");
+const CheckpointOffer = @import("managed_cohort.zig").CheckpointOffer;
+const cohort_snapshot = @import("../../data/storage/managed_apply_snapshot.zig");
+
+pub const default_max_snapshot_bytes = 1 << 30;
 
 pub const HttpSnapshotConfig = struct {
+    managed_peer_authority: ?managed_peer.Authority = null,
     /// Exclusive sender capacity borrowed from the enclosing runtime owner.
     sender_io: ?std.Io = null,
     root_dir: []const u8,
@@ -43,7 +49,7 @@ pub const HttpSnapshotConfig = struct {
     /// default matches StdHttpExecutorConfig.max_response_bytes so a snapshot
     /// accepted by a default host is fetchable by another default host.
     legacy_fallback_max_request_bytes: usize = 4 * 1024 * 1024,
-    max_snapshot_bytes: usize = 1 << 30,
+    max_snapshot_bytes: usize = default_max_snapshot_bytes,
     /// Aggregate logical bytes reserved by local download artifacts. This is
     /// separate from Raft's retained-snapshot admission because a verified
     /// read-only mapping continues to consume filesystem capacity until its
@@ -649,6 +655,9 @@ pub const HttpSnapshotTransport = struct {
     }
 
     pub fn fetch(self: *HttpSnapshotTransport, req: SnapshotFetch) ![]u8 {
+        if (self.cfg.managed_peer_authority) |authority| {
+            if (try authority.requires_protection(authority.ptr, req.group_id)) return error.SnapshotTransferProtocolUpgradeRequired;
+        }
         var resp = try self.executor.execute(self.alloc, .{
             .method = .GET,
             .uri = req.uri,
@@ -1098,10 +1107,17 @@ pub const HttpSnapshotTransport = struct {
         };
         const headers: []const common.RequestHeader = if (req.from == 0) &.{} else live_headers[0..];
 
-        const requested_format = if (req.locator) |locator|
+        const managed = managed_peer.protected(req.snapshot.data);
+        if (self.cfg.managed_peer_authority) |authority| {
+            if (try authority.requires_protection(authority.ptr, req.group_id) != managed) return error.ManagedSnapshotPeerRejected;
+        }
+        const locator_format = if (req.locator) |locator|
             effectiveLocatorFormat(locator, routes.Routes.snapshot_upload_v2)
         else
             .unknown;
+        if (managed and (managed_peer.Authority.withCredentials(self.cfg.managed_peer_authority) == null or locator_format == .legacy_envelope_v1 or req.from == 0 or req.to == 0 or req.term == 0))
+            return error.SnapshotTransferProtocolUpgradeRequired;
+        const requested_format = if (managed) .chunked_manifest_v2 else locator_format;
         const legacy_len = try snapshotEnvelopeEncodedLen(req.snapshot);
         const legacy_fits = legacy_len <= self.cfg.legacy_fallback_max_request_bytes;
         const prefer_v2 = req.snapshot.data.len > self.cfg.legacy_max_snapshot_bytes or !legacy_fits;
@@ -1128,10 +1144,10 @@ pub const HttpSnapshotTransport = struct {
                 if (requested_format == .chunked_manifest_v2) {
                     const value = capabilities orelse
                         return error.SnapshotTransferProtocolUpgradeRequired;
-                    return try self.sendChunkedSnapshot(req, target.upload_uri, &live_headers, value.max_chunk_bytes, cancellation);
+                    return try self.sendChunkedSnapshot(req, snapshot_id, target.upload_uri, &live_headers, value.max_chunk_bytes, cancellation);
                 }
                 if (capabilities) |value|
-                    return try self.sendChunkedSnapshot(req, target.upload_uri, &live_headers, value.max_chunk_bytes, cancellation);
+                    return try self.sendChunkedSnapshot(req, snapshot_id, target.upload_uri, &live_headers, value.max_chunk_bytes, cancellation);
             }
             if (!legacy_fits or requested_format == .chunked_manifest_v2)
                 return error.SnapshotTransferProtocolUpgradeRequired;
@@ -1299,6 +1315,7 @@ pub const HttpSnapshotTransport = struct {
     fn sendChunkedSnapshot(
         self: *HttpSnapshotTransport,
         req: raft_engine.runtime.snapshot_transport_iface.SnapshotSendRequest,
+        snapshot_id: []const u8,
         uri: []const u8,
         identity_headers: []const common.RequestHeader,
         peer_max_chunk_bytes: usize,
@@ -1326,8 +1343,22 @@ pub const HttpSnapshotTransport = struct {
         const generation = try snapshot_transfer.generationFromEncodedManifest(encoded_manifest);
         const encoded_generation = snapshot_transfer.encodeGeneration(generation);
 
-        var begin_headers: [7]common.RequestHeader = undefined;
-        const begin_count = appendTransferHeaders(&begin_headers, identity_headers, &encoded_generation, "begin", null, null);
+        var grant: ?[128]u8 = null;
+        if (managed_peer.protected(req.snapshot.data)) {
+            const authority = self.cfg.managed_peer_authority orelse return error.SnapshotTransferProtocolUpgradeRequired;
+            const base = try baseUriFromLegacySnapshotUri(self.alloc, uri, routes.Routes.snapshot_upload_v2, snapshot_id) orelse return error.InvalidSnapshotTransferOperation;
+            defer self.alloc.free(base);
+            const probe_uri = try routes.Routes.join(self.alloc, base, managed_peer.path);
+            defer self.alloc.free(probe_uri);
+            const signature = try authority.negotiate(self.alloc, self.executor, probe_uri, .{ .group = req.group_id, .from = req.from, .to = req.to, .generation = generation }, .{ .metadata = req.snapshot.metadata, .leader_term = req.term }, try self.requestTimeoutUntil(deadline_ns), cancellation);
+            grant = std.fmt.bytesToHex(signature, .lower);
+        }
+        var begin_headers: [8]common.RequestHeader = undefined;
+        var begin_count = appendTransferHeaders(&begin_headers, identity_headers, &encoded_generation, "begin", null, null);
+        if (grant) |*value| {
+            begin_headers[begin_count] = .{ .name = managed_peer.grant_header, .value = value };
+            begin_count += 1;
+        }
         try self.executeExpectedSuccess(.{
             .method = .POST,
             .uri = uri,
@@ -1365,8 +1396,12 @@ pub const HttpSnapshotTransport = struct {
             cancellation,
         );
 
-        var commit_headers: [7]common.RequestHeader = undefined;
-        const commit_count = appendTransferHeaders(&commit_headers, identity_headers, &encoded_generation, "commit", null, null);
+        var commit_headers: [8]common.RequestHeader = undefined;
+        var commit_count = appendTransferHeaders(&commit_headers, identity_headers, &encoded_generation, "commit", null, null);
+        if (grant) |*value| {
+            commit_headers[commit_count] = .{ .name = managed_peer.grant_header, .value = value };
+            commit_count += 1;
+        }
         try self.executeExpectedSuccess(.{
             .method = .POST,
             .uri = uri,
@@ -1492,6 +1527,7 @@ pub const HttpSnapshotTransport = struct {
     fn mapSnapshotUploadStatus(status: u16) !void {
         return switch (status) {
             200...299 => {},
+            403 => error.ManagedSnapshotPeerRejected,
             409 => error.SnapshotArtifactGenerationConflict,
             413 => error.SnapshotArtifactTooLarge,
             429 => error.SnapshotArtifactPressure,
@@ -1505,6 +1541,12 @@ pub const HttpSnapshotTransport = struct {
         receiver: raft_engine.runtime.snapshot_transport_iface.SnapshotReceiver,
     ) !void {
         const self: *HttpSnapshotTransport = @ptrCast(@alignCast(ptr));
+        if (managed_peer.isCohortArtifact(req.locator.snapshot_id)) return error.SnapshotTransferProtocolUpgradeRequired;
+        const format = effectiveLocatorFormat(req.locator, routes.Routes.snapshot_fetch_v2);
+        const pinned = managed_peer.artifactGeneration(req.locator.snapshot_id) catch null;
+        const managed = if (self.cfg.managed_peer_authority) |authority| try authority.requires_protection(authority.ptr, req.group_id) else false;
+        if (managed != (pinned != null) or (managed and (format != .chunked_manifest_v2 or managed_peer.Authority.withCredentials(self.cfg.managed_peer_authority) == null)))
+            return error.SnapshotTransferProtocolUpgradeRequired;
         if (self.cfg.chunk_size < snapshot_transfer.min_chunk_bytes or
             self.cfg.chunk_size > snapshot_transfer.max_chunk_bytes)
             return error.InvalidSnapshotChunkSize;
@@ -1589,13 +1631,59 @@ pub const HttpSnapshotTransport = struct {
                 error.SnapshotTransferProtocolUpgradeRequired,
             else => return err,
         };
-        return try self.fetchSnapshotV2(req, receiver, target.fetch_uri, value.max_chunk_bytes);
+        return try self.fetchSnapshotV2(req, receiver, target.fetch_uri, value.max_chunk_bytes, null);
+    }
+
+    const CohortFetchFence = struct {
+        offer: CheckpointOffer,
+        commitment: [32]u8,
+        voters: []const u64,
+        cancelled: ?*const std.atomic.Value(bool),
+    };
+
+    pub fn probeCohortReceiver(self: *HttpSnapshotTransport, base_uri: []const u8, group: u64, recipient: u64, commitment: [32]u8, cut: managed_peer.CheckpointCut, shutdown: ?*const std.atomic.Value(bool)) !void {
+        const authority = self.cfg.managed_peer_authority orelse return error.SnapshotTransferProtocolUpgradeRequired;
+        const probe_uri = try routes.Routes.join(self.alloc, base_uri, managed_peer.path);
+        defer self.alloc.free(probe_uri);
+        var nonce: snapshot_transfer.Generation = undefined;
+        try self.artifact_io.randomSecure(&nonce);
+        var cancellation: common.RequestCancellation = .{ .borrowed = shutdown };
+        try authority.probeCohort(self.alloc, self.executor, probe_uri, .{
+            .group = group,
+            .from = authority.local_node_id,
+            .to = recipient,
+            .generation = nonce,
+            .bootstrap_term = cut.leader_term,
+            .cohort = commitment,
+        }, cut, self.cfg.request_timeout_ms, &cancellation);
+    }
+
+    /// Fetch an offer received on an authenticated cohort channel. The caller
+    /// supplies the enrolled donor endpoint and rechecks Raft before cutover.
+    pub fn fetchCohortCheckpoint(self: *HttpSnapshotTransport, base_uri: []const u8, group: u64, donor: u64, commitment: [32]u8, voters: []const u64, offer: CheckpointOffer, receiver: raft_engine.runtime.snapshot_transport_iface.SnapshotReceiver, cancelled: ?*const std.atomic.Value(bool)) !void {
+        if (self.cfg.managed_peer_authority == null) return error.SnapshotTransferProtocolUpgradeRequired;
+        const snapshot_id = managed_peer.cohortArtifactId(offer.generation);
+        const fetch_path = try routes.Routes.snapshotFetchPathV2(self.alloc, &snapshot_id);
+        defer self.alloc.free(fetch_path);
+        const fetch_uri = try routes.Routes.join(self.alloc, base_uri, fetch_path);
+        defer self.alloc.free(fetch_uri);
+        const capabilities_uri = try routes.Routes.join(self.alloc, base_uri, routes.Routes.capabilities);
+        defer self.alloc.free(capabilities_uri);
+        var cancellation: common.RequestCancellation = .{ .borrowed = cancelled };
+        const capabilities = try self.peerSnapshotV2Capabilities(capabilities_uri, 0, &cancellation);
+        try self.fetchSnapshotV2(.{
+            .group_id = group,
+            .from = donor,
+            .term = offer.leader_term,
+            .locator = .{ .snapshot_id = &snapshot_id, .uri = fetch_uri, .format = .chunked_manifest_v2 },
+        }, receiver, fetch_uri, capabilities.max_chunk_bytes, .{ .offer = offer, .commitment = commitment, .voters = voters, .cancelled = cancelled });
     }
 
     fn mapSnapshotFetchStatus(status: u16) !void {
         return switch (status) {
             200...299 => {},
             404 => error.SnapshotArtifactNotFound,
+            403 => error.ManagedSnapshotPeerRejected,
             410 => error.SnapshotArtifactExpired,
             409 => error.SnapshotArtifactGenerationConflict,
             503 => error.SnapshotAdmissionBackpressure,
@@ -1666,22 +1754,34 @@ pub const HttpSnapshotTransport = struct {
         receiver: raft_engine.runtime.snapshot_transport_iface.SnapshotReceiver,
         fetch_uri: []const u8,
         peer_max_chunk_bytes: usize,
+        cohort: ?CohortFetchFence,
     ) !void {
         if (peer_max_chunk_bytes < snapshot_transfer.min_chunk_bytes or
             peer_max_chunk_bytes > snapshot_transfer.max_chunk_bytes)
             return error.InvalidSnapshotChunkSize;
         const transfer_chunk_size = @min(self.cfg.chunk_size, peer_max_chunk_bytes);
         const deadline_ns = self.transferDeadlineNs();
-        var cancellation: common.RequestCancellation = .{};
+        var cancellation: common.RequestCancellation = .{ .borrowed = if (cohort) |fence| fence.cancelled else null };
+        const id = if (cohort) |fence| fence.offer.generation else managed_peer.artifactGeneration(req.locator.snapshot_id) catch null;
+        const grant: ?managed_peer.ReadGrant = if (id) |pinned_id| pin: {
+            const authority = self.cfg.managed_peer_authority orelse return error.SnapshotTransferProtocolUpgradeRequired;
+            const base = try baseUriFromLegacySnapshotUri(self.alloc, fetch_uri, routes.Routes.snapshot_fetch_v2, req.locator.snapshot_id) orelse return error.InvalidSnapshotTransferOperation;
+            defer self.alloc.free(base);
+            const probe = try routes.Routes.join(self.alloc, base, managed_peer.path);
+            defer self.alloc.free(probe);
+            break :pin try authority.negotiateRead(self.alloc, self.executor, probe, .{ .group = req.group_id, .from = req.from, .to = authority.local_node_id, .generation = pinned_id, .bootstrap_read = true, .bootstrap_term = req.term, .cohort = if (cohort) |fence| fence.commitment else null }, try self.requestTimeoutUntil(deadline_ns), &cancellation);
+        } else null;
         const manifest_headers = [_]common.RequestHeader{
             .{ .name = "x-antfly-raft-snapshot-protocol", .value = "2" },
             .{ .name = "x-antfly-raft-snapshot-operation", .value = "manifest" },
+            .{ .name = managed_peer.read_grant_header, .value = if (grant) |*g| g.header() else "" },
         };
         var resp = try self.executor.execute(self.alloc, .{
             .method = .GET,
             .uri = fetch_uri,
-            .headers = &manifest_headers,
+            .headers = manifest_headers[0 .. 2 + @as(usize, @intFromBool(grant != null))],
             .timeout_ms = try self.requestTimeoutUntil(deadline_ns),
+            .max_response_bytes = snapshot_transfer.max_manifest_bytes,
             .cancellation = &cancellation,
         });
         defer resp.deinit(self.alloc);
@@ -1694,6 +1794,7 @@ pub const HttpSnapshotTransport = struct {
         defer manifest.deinit(self.alloc);
         const generation = try snapshot_transfer.generationFromEncodedManifest(resp.body);
         const encoded_generation = snapshot_transfer.encodeGeneration(generation);
+        if (grant) |g| if (!std.mem.eql(u8, &generation, &g.transfer.generation)) return error.SnapshotTransferIdentityMismatch;
         if (manifest.group_id != req.group_id)
             return error.SnapshotTransferIdentityMismatch;
         switch (manifest.purpose()) {
@@ -1701,6 +1802,11 @@ pub const HttpSnapshotTransport = struct {
                 return error.SnapshotTransferIdentityMismatch,
             .live_install => return error.SnapshotTransferIdentityMismatch,
         }
+        if (cohort) |fence| {
+            if (grant == null) return error.ManagedSnapshotPeerRejected;
+            try fence.offer.requireArtifact(manifest, generation, req.group_id, req.from, fence.voters);
+        }
+        if (grant) |*g| try self.cfg.managed_peer_authority.?.verifyGrantAndCheckpoint(self.alloc, g.transfer, g.proof(), .recipient, .{ .metadata = manifest.metadata, .leader_term = req.term });
         if (manifest.data_len > self.cfg.max_snapshot_bytes) return error.SnapshotTooLarge;
         const data_len = std.math.cast(usize, manifest.data_len) orelse return error.SnapshotTooLarge;
         var admission_owned = try receiver.admitSnapshot(req, data_len);
@@ -1712,11 +1818,16 @@ pub const HttpSnapshotTransport = struct {
             transfer_chunk_size,
             data_len,
             manifest.digest,
+            if (grant) |*g| g.header() else null,
             deadline_ns,
             &cancellation,
         );
         var snapshot_owned = true;
         defer if (snapshot_owned) snapshot.deinit(self.alloc);
+        const cohort_body = cohort_snapshot.isCohortTransfer(snapshot.data);
+        if (cohort_body != (cohort != null) or (!cohort_body and managed_peer.protected(snapshot.data) != (grant != null)))
+            return error.ManagedSnapshotPeerRejected;
+        if (grant) |*g| try self.cfg.managed_peer_authority.?.verifyGrantAndCheckpoint(self.alloc, g.transfer, g.proof(), .recipient, .{ .metadata = manifest.metadata, .leader_term = req.term });
         const metadata = manifest.metadata;
         manifest.metadata = .{};
         snapshot.metadata = metadata;
@@ -1724,11 +1835,15 @@ pub const HttpSnapshotTransport = struct {
         // admission returns an error. Relinquish locally before the call so an
         // error cannot double-free the receiver's message.
         var admitted_req = req;
+        if (grant) |*g| admitted_req.authorization = g.authorization();
         admitted_req.admission_reserved = admission_owned;
         admitted_req.admitted_snapshot_bytes = if (admission_owned) data_len else 0;
         admission_owned = false;
         snapshot_owned = false;
         try receiver.receiveSnapshot(admitted_req, snapshot);
+        // Multiple enrolled voters can need the same recovery cut. The donor
+        // retains managed artifacts under its bounded expiry and fetch leases.
+        if (grant != null) return;
 
         const release_headers = [_]common.RequestHeader{
             .{ .name = "x-antfly-raft-snapshot-protocol", .value = "2" },
@@ -1754,6 +1869,7 @@ pub const HttpSnapshotTransport = struct {
         chunk_size: usize,
         data_len: usize,
         expected_digest: [snapshot_transfer.digest_len]u8,
+        grant: ?[]const u8,
         deadline_ns: u64,
         cancellation: *common.RequestCancellation,
     ) !raft_engine.core.types.Snapshot {
@@ -1796,6 +1912,7 @@ pub const HttpSnapshotTransport = struct {
             chunk_size,
             data_len,
             staging_path,
+            grant,
             file_io,
             deadline_ns,
             cancellation,
@@ -1885,6 +2002,7 @@ pub const HttpSnapshotTransport = struct {
         chunk_size: usize,
         data_len: usize,
         staging_path: []const u8,
+        grant: ?[]const u8,
         file_io: std.Io,
         deadline_ns: u64,
         cancellation: *common.RequestCancellation,
@@ -1901,6 +2019,7 @@ pub const HttpSnapshotTransport = struct {
             chunk_size: usize,
             data_len: usize,
             path: []const u8,
+            grant: ?[]const u8,
             file_io: std.Io,
             deadline_ns: u64,
             cancellation: *common.RequestCancellation,
@@ -1945,12 +2064,13 @@ pub const HttpSnapshotTransport = struct {
                         .{ .name = "x-antfly-raft-snapshot-generation", .value = &ctx.generation },
                         .{ .name = "x-antfly-raft-snapshot-offset", .value = encoded_offset },
                         .{ .name = "x-antfly-raft-snapshot-chunk-length", .value = encoded_length },
+                        .{ .name = managed_peer.read_grant_header, .value = ctx.grant orelse "" },
                     };
                     const response_alloc = std.heap.page_allocator;
                     var response = ctx.transport.executor.execute(response_alloc, .{
                         .method = .GET,
                         .uri = ctx.fetch_uri,
-                        .headers = &headers,
+                        .headers = headers[0 .. 5 + @as(usize, @intFromBool(ctx.grant != null))],
                         .timeout_ms = ctx.transport.requestTimeoutUntil(ctx.deadline_ns) catch |err| {
                             ctx.recordFailure(err);
                             return;
@@ -1986,6 +2106,7 @@ pub const HttpSnapshotTransport = struct {
             .chunk_size = chunk_size,
             .data_len = data_len,
             .path = staging_path,
+            .grant = grant,
             .file_io = file_io,
             .deadline_ns = deadline_ns,
             .cancellation = cancellation,

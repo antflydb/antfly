@@ -23,11 +23,18 @@ const lsm_table_file = @import("../lsm/table_file.zig");
 const resource_manager_mod = @import("../resource_manager.zig");
 const state_mod = @import("state.zig");
 const storage_io = @import("storage_io.zig");
+const segments = @import("../../segment_source.zig");
+const run_cipher = @import("run_cipher.zig");
+pub const RunProtection = run_cipher.Protection;
 pub const manifest_set = @import("manifest_set.zig");
 pub const ObsoleteLedger = @import("obsolete_ledger.zig").Ledger;
 
 const max_run_file_read_bytes = 512 * 1024 * 1024;
-const max_manifest_read_bytes = 128 * 1024 * 1024;
+const wal_checkpoint = @import("wal_checkpoint.zig");
+const WalProtection = @import("wal_cipher.zig").Protection;
+const manifest_checkpoint_cipher = @import("manifest_checkpoint_cipher.zig");
+const manifest_edit_cipher = @import("manifest_edit_cipher.zig");
+const max_manifest_read_bytes = wal_checkpoint.max_manifest_bytes;
 const table_write_buffer_size = 256 * 1024;
 const table_builder_accounting_step_bytes: u64 = 64 * 1024;
 
@@ -408,11 +415,28 @@ pub fn loadManifestWithRecoveryState(
     obsolete_paths: anytype,
     recovery: ?*?@import("manifest_replay.zig").RecoveryState,
 ) !bool {
+    return loadManifestWithProtection(storage, allocator, root_dir, manifest_backing, next_run_id, runs, obsolete_paths, recovery, null);
+}
+
+pub fn loadManifestWithProtection(
+    storage: storage_io.Storage,
+    allocator: Allocator,
+    root_dir: []const u8,
+    manifest_backing: *?[]u8,
+    next_run_id: *u64,
+    runs: *std.ArrayListUnmanaged(Run),
+    obsolete_paths: anytype,
+    recovery: ?*?@import("manifest_replay.zig").RecoveryState,
+    protection: ?*const WalProtection,
+) !bool {
     const manifest_path = try joinPath(allocator, root_dir, "manifest.bin");
     defer allocator.free(manifest_path);
 
-    if (try readStreamingManifestIfPresent(storage, allocator, root_dir, manifest_path)) |loaded| {
-        var catalog = loaded;
+    const scope = manifest_set.directoryScope(protection);
+    const result = try readStreamingManifest(storage, allocator, root_dir, manifest_path, scope);
+    if (result == .absent) return false;
+    if (result == .live) {
+        var catalog = result.live;
         defer catalog.deinit(allocator);
         next_run_id.* = catalog.next_run_id;
         try runs.ensureUnusedCapacity(allocator, catalog.runs.count());
@@ -455,21 +479,23 @@ pub fn loadManifestWithRecoveryState(
         return true;
     }
 
-    var manifest_file_high_water: u64 = 0;
-    const raw_manifest = readManifestWithHighWater(storage, allocator, root_dir, &manifest_file_high_water) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return false,
-        else => {
-            logReadFileFailure(storage, manifest_path, max_manifest_read_bytes, "loadManifestIfPresentWithStorage", err);
-            return err;
-        },
-    };
+    var raw_manifest = result.standalone;
     var raw_manifest_owned = true;
     errdefer if (raw_manifest_owned) allocator.free(raw_manifest);
+    if (wal_checkpoint.version(raw_manifest) != 1) {
+        const plain = try wal_checkpoint.open(allocator, protection, raw_manifest);
+        allocator.free(raw_manifest);
+        raw_manifest = plain;
+    } else if (scope != null) {
+        // The only standalone format accepted by a directory-encrypted
+        // owner is an authenticated native checkpoint for the same scope.
+        return error.LsmManifestMigrationRequired;
+    }
     var decoded = try lsm_manifest.decodeBorrowedOwnedAlloc(allocator, raw_manifest);
     raw_manifest_owned = false;
     defer decoded.deinit(allocator);
 
-    next_run_id.* = @max(decoded.next_run_id, manifest_file_high_water);
+    next_run_id.* = decoded.next_run_id;
     try runs.ensureTotalCapacity(allocator, decoded.runs.len);
     for (decoded.runs) |*meta| {
         const owned_path = try runPath(allocator, root_dir, meta.id);
@@ -515,16 +541,22 @@ pub fn readManifestAllocWithStorage(storage: storage_io.Storage, allocator: Allo
     return readManifestWithHighWater(storage, allocator, root_dir, &high_water);
 }
 
-fn readStreamingManifestIfPresent(storage: storage_io.Storage, allocator: Allocator, root: []const u8, path: []const u8) !?@import("manifest_replay.zig").Catalog {
+const ManifestContents = union(enum) {
+    absent,
+    standalone: []u8,
+    live: @import("manifest_replay.zig").Catalog,
+};
+
+fn readStreamingManifest(storage: storage_io.Storage, allocator: Allocator, root: []const u8, path: []const u8, scope: ?*const WalProtection) !ManifestContents {
     for (0..8) |_| {
         const raw = storage.readFileAlloc(allocator, path, max_manifest_read_bytes) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => return null,
+            error.FileNotFound, error.NotDir => return .absent,
             else => return err,
         };
+        if (!manifest_set.isDescriptor(raw)) return .{ .standalone = raw };
         defer allocator.free(raw);
-        if (!std.mem.startsWith(u8, raw, manifest_set.magic)) return null;
-        const descriptor = try manifest_set.Descriptor.decode(raw);
-        var result = @import("manifest_replay.zig").load(allocator, storage, root, descriptor, max_manifest_read_bytes);
+        const descriptor = try manifest_set.decodeDescriptor(raw, scope);
+        var result = @import("manifest_replay.zig").loadScoped(allocator, storage, root, descriptor, max_manifest_read_bytes, scope);
         var transferred = false;
         defer if (!transferred) {
             if (result) |*catalog| catalog.deinit(allocator) else |_| {}
@@ -537,7 +569,7 @@ fn readStreamingManifestIfPresent(storage: storage_io.Storage, allocator: Alloca
         const high_water = std.math.add(u64, @max(descriptor.checkpoint, catalog.active_segment), 1) catch return error.InvalidManifest;
         catalog.next_run_id = @max(catalog.next_run_id, high_water);
         transferred = true;
-        return catalog.*;
+        return .{ .live = catalog.* };
     }
     return error.ManifestChangedDuringOpen;
 }
@@ -549,11 +581,11 @@ fn readManifestWithHighWater(storage: storage_io.Storage, allocator: Allocator, 
         const raw = try storage.readFileAlloc(allocator, path, max_manifest_read_bytes);
         var owned = true;
         defer if (owned) allocator.free(raw);
-        if (!std.mem.startsWith(u8, raw, manifest_set.magic)) {
+        if (!manifest_set.isDescriptor(raw)) {
             owned = false;
             return raw;
         }
-        const descriptor = try manifest_set.Descriptor.decode(raw);
+        const descriptor = try manifest_set.decodeDescriptor(raw, null);
         const result = manifest_set.load(allocator, storage, root_dir, descriptor, max_manifest_read_bytes);
         // A concurrent checkpoint may retire the descriptor's old files while
         // a read-only opener is loading them. Retry a changed descriptor; a
@@ -643,9 +675,25 @@ pub fn persistRunFileWithStorageAccountedOptions(
     cache_intent: storage_io.AtomicWriteCacheIntent,
     max_file_bytes: usize,
 ) ![]u8 {
+    return persistRunFileWithProtection(storage, allocator, root_dir, run, bloom_config, compression_policy, prefix_extractor, resource_manager, cache_intent, max_file_bytes, null);
+}
+
+pub fn persistRunFileWithProtection(
+    storage: storage_io.Storage,
+    allocator: Allocator,
+    root_dir: []const u8,
+    run: *Run,
+    bloom_config: bloom.Config,
+    compression_policy: lsm_table_file.CompressionPolicy,
+    prefix_extractor: lsm_table_file.PrefixExtractor,
+    resource_manager: ?*resource_manager_mod.ResourceManager,
+    cache_intent: storage_io.AtomicWriteCacheIntent,
+    max_file_bytes: usize,
+    protection: ?*const RunProtection,
+) ![]u8 {
     const state = run.state orelse return error.RunStateUnavailable;
     var writer: StreamingRunFileWriter = undefined;
-    try writer.initInPlace(
+    try writer.initWithProtection(
         storage,
         allocator,
         root_dir,
@@ -657,6 +705,7 @@ pub fn persistRunFileWithStorageAccountedOptions(
         prefix_extractor,
         resource_manager,
         cache_intent,
+        protection,
     );
     var writer_active = true;
     errdefer if (writer_active) writer.deinit();
@@ -921,7 +970,11 @@ pub const ManifestJournal = struct {
         defer allocator.free(pointer_path);
         const pointer = try storage.readFileRangeAlloc(allocator, pointer_path, 0, 8);
         defer allocator.free(pointer);
-        if (!std.mem.eql(u8, pointer, manifest_set.magic)) return;
+        if (!manifest_set.isDescriptor(pointer)) return;
+        // Encrypted sets recover physical frame boundaries exclusively through
+        // streaming replay. Reconstructing offsets from decoded bytes is unsafe.
+        if (manifest_set.directoryScope(backend.options.wal_protection) != null or std.mem.eql(u8, pointer, manifest_set.protected_magic))
+            return error.InvalidManifest;
         const raw_descriptor = try storage.readFileAlloc(allocator, pointer_path, 37);
         defer allocator.free(raw_descriptor);
         const descriptor = try manifest_set.Descriptor.decode(raw_descriptor);
@@ -1018,8 +1071,10 @@ pub const ManifestJournal = struct {
     /// descriptor installation are serialized; walking/encoding/fsyncing the
     /// immutable checkpoint runs without the backend mutex.
     pub fn runCheckpoint(self: *@This(), backend: anytype) !bool {
+        const scope = manifest_set.directoryScope(backend.options.wal_protection);
+        const charged_header: usize = if (scope != null) manifest_set.segmentHeaderLen(scope) else 0;
         if (backend.manifest_publish_in_flight or backend.manifest_checkpoint_build_in_flight or self.sequence == null or self.descriptor == null or backend.manifest_directory == null) return false;
-        if (self.segment_count == manifest_set.max_segments) {
+        if (self.segment_count == manifest_set.max_segments or charged_header > max_manifest_read_bytes -| self.bytes) {
             // Repeated failed builders can consume the linked-segment bound.
             // Once storage recovers, allow a fenced replacement to settle the
             // debt instead of rejecting every future checkpoint forever.
@@ -1044,7 +1099,7 @@ pub const ManifestJournal = struct {
             // Native sinks stream, but the generic host fallback buffers the
             // full atomic file. Account its geometric buffer as well.
             const sink_bytes = if (storage.vtable.begin_atomic_write == null) self.bytes * 2 else 0;
-            reservation = try manager.reserve(.lsm_table_builder_working_set, 64 * 1024 + sink_bytes + retired_count * (root.len + 128) * 3);
+            reservation = try manager.reserve(.lsm_table_builder_working_set, 64 * 1024 + checkpointCipherScratch(scope) + sink_bytes + retired_count * (root.len + 128) * 3);
         }
         defer {
             backend.syncTrackedInMemoryStateUsageCurrentLocked();
@@ -1078,7 +1133,7 @@ pub const ManifestJournal = struct {
         const unlock_io = @import("builtin").os.tag != .freestanding and !(@import("builtin").is_test and publication_test_keep_backend_locked);
         const rotate_started = backend.writeStatsNowNs();
         if (unlock_io) runtime.unlockBackend(BackendType, backend, true);
-        const rotated = manifest_set.rotate(allocator, storage, root, self.active_segment, id, sequence + 1);
+        const rotated = manifest_set.rotateScoped(allocator, storage, root, self.active_segment, id, sequence + 1, scope);
         if (unlock_io) {
             _ = runtime.lockBackend(BackendType, backend);
             backend.write_stats.manifest_io_unlocked_ns +|= backend.writeStatsElapsedNs(rotate_started);
@@ -1092,7 +1147,9 @@ pub const ManifestJournal = struct {
         self.segment_count += 1;
         handoff.deinit();
         handoff_held = false;
-        backend.write_stats.manifest_bytes += 2 * manifest_set.header_len;
+        self.bytes += charged_header;
+        self.edit_bytes += charged_header;
+        backend.write_stats.manifest_bytes += 2 * manifest_set.segmentHeaderLen(scope);
         backend.manifest_checkpoint_build_in_flight = true;
         defer backend.manifest_checkpoint_build_in_flight = false;
         backend.manifest_checkpoint_build_id = id;
@@ -1132,7 +1189,7 @@ pub const ManifestJournal = struct {
         runtime.unlockBackend(BackendType, backend, true);
         const built = blk: {
             if (@import("builtin").is_test) if (checkpoint_test_hook) |hook| hook.run(hook.context) catch |err| break :blk @as(anyerror!usize, err);
-            break :blk manifest_set.writeCheckpoint(allocator, storage, root, id, sequence, next_run_id, &source, max_manifest_read_bytes);
+            break :blk manifest_set.writeCheckpointScoped(allocator, storage, root, id, sequence, next_run_id, &source, max_manifest_read_bytes - charged_header, scope);
         };
         _ = runtime.lockBackend(BackendType, backend);
         const checkpoint_bytes = try built;
@@ -1175,7 +1232,7 @@ pub const ManifestJournal = struct {
         backend.obsolete_manifest_dirty = true;
         const descriptor_started = backend.writeStatsNowNs();
         if (unlock_io) runtime.unlockBackend(BackendType, backend, true);
-        const published = manifest_set.publish(allocator, storage, root, descriptor);
+        const published = manifest_set.publishScoped(allocator, storage, root, descriptor, scope);
         if (unlock_io) {
             _ = runtime.lockBackend(BackendType, backend);
             backend.write_stats.manifest_io_unlocked_ns +|= backend.writeStatsElapsedNs(descriptor_started);
@@ -1195,7 +1252,7 @@ pub const ManifestJournal = struct {
         backend.current_manifest_bytes = self.bytes;
         backend.write_stats.manifest_checkpoints += 1;
         backend.write_stats.manifest_writes += 1;
-        backend.write_stats.manifest_bytes += checkpoint_bytes + descriptor.encode().len;
+        backend.write_stats.manifest_bytes += checkpoint_bytes + manifest_set.descriptorLen(scope);
         return true;
     }
 
@@ -1214,6 +1271,8 @@ pub const ManifestJournal = struct {
     /// Cold/fenced replacement has the same immutable capture boundary as an
     /// edit. Never encode all live runs into a temporary frame under the mutex.
     fn persistCheckpointPinned(self: *@This(), backend: anytype, root: []const u8, current: *const @import("run_directory.zig").Directory) !Result {
+        const scope = manifest_set.directoryScope(backend.options.wal_protection);
+        const charged_header: usize = if (scope != null) manifest_set.segmentHeaderLen(scope) else 0;
         const allocator = backend.allocator;
         const storage = backend.storage.?;
         errdefer self.sequence = null;
@@ -1225,7 +1284,7 @@ pub const ManifestJournal = struct {
         const retired_count = self.retiredFileCount();
         const prepared_paths = try std.math.add(usize, backend.obsolete_paths.spare.items.len, retired_count);
         if (backend.options.resource_manager) |manager| {
-            const bound = try std.math.add(u64, 64 * 1024 + retired_count * (root.len + 128) * 2, try backend.obsolete_paths.prepareMemoryBound(prepared_paths));
+            const bound = try std.math.add(u64, 64 * 1024 + checkpointCipherScratch(scope) + retired_count * (root.len + 128) * 2, try backend.obsolete_paths.prepareMemoryBound(prepared_paths));
             reservation = try manager.reserve(.lsm_table_builder_working_set, bound);
         }
         const directory = try current.fork(allocator);
@@ -1294,9 +1353,9 @@ pub const ManifestJournal = struct {
             }
             if (@import("builtin").is_test and unlocked) if (publication_test_hook) |hook| hook.run(hook.context) catch |err| break :blk @as(anyerror!usize, err);
             ensureOpenDirsWithStorage(storage, root) catch |err| break :blk @as(anyerror!usize, err);
-            const bytes = manifest_set.writeCheckpoint(allocator, storage, root, id, 0, next_run_id, &source, max_manifest_read_bytes) catch |err| break :blk @as(anyerror!usize, err);
-            manifest_set.createSegment(allocator, storage, root, id, 1) catch |err| break :blk @as(anyerror!usize, err);
-            manifest_set.publish(allocator, storage, root, descriptor) catch |err| break :blk @as(anyerror!usize, err);
+            const bytes = manifest_set.writeCheckpointScoped(allocator, storage, root, id, 0, next_run_id, &source, max_manifest_read_bytes - charged_header, scope) catch |err| break :blk @as(anyerror!usize, err);
+            manifest_set.createSegmentScoped(allocator, storage, root, id, 1, scope) catch |err| break :blk @as(anyerror!usize, err);
+            manifest_set.publishScoped(allocator, storage, root, descriptor, scope) catch |err| break :blk @as(anyerror!usize, err);
             break :blk @as(anyerror!usize, bytes);
         };
         if (unlocked) {
@@ -1311,14 +1370,15 @@ pub const ManifestJournal = struct {
         self.segment_count = 1;
         self.sequence = 0;
         self.checkpoint_sequence = 0;
-        self.bytes = bytes;
-        self.edit_bytes = 0;
+        self.bytes = bytes + charged_header;
+        self.edit_bytes = charged_header;
         self.next_run_id = next_run_id;
         backend.publishManifestDirectory(directory);
-        return .{ .written = bytes + 36 + manifest_set.header_len, .total = bytes, .checkpoint = true };
+        return .{ .written = bytes + manifest_set.descriptorLen(scope) + manifest_set.segmentHeaderLen(scope), .total = self.bytes, .checkpoint = true };
     }
 
     fn persistAttempt(self: *@This(), backend: anytype, root_dir: []const u8, runs: []const Run) !Result {
+        const scope = manifest_set.directoryScope(backend.options.wal_protection);
         const allocator = backend.allocator;
         const current = if (backend.manifest_publish_allow_concurrency and !backend.run_directory_dirty) backend.run_directory else null;
         // Count suffix bytes, not the checkpoint itself: large stores must
@@ -1353,7 +1413,7 @@ pub const ManifestJournal = struct {
             } else try backend.obsolete_paths.changesSince(&self.obsolete, &path_measure);
             // Three framed encoding buffers, geometric growth, descriptor
             // scratch, and path-map rehashing are admitted before allocation.
-            const bound = measure.wire_bytes * 8 + measure.rows * @sizeOf(lsm_manifest.RunMeta) * 2;
+            const bound = measure.wire_bytes * 8 + measure.rows * @sizeOf(lsm_manifest.RunMeta) * 2 + (if (checkpoint) checkpointCipherScratch(scope) else 0);
             // Encoding is transient builder work, not retained memtable/run
             // metadata. Charging it to retained state can prevent a pressured
             // memtable from flushing precisely when publication frees memory.
@@ -1451,14 +1511,19 @@ pub const ManifestJournal = struct {
             .obsolete_paths = added_paths.items,
         });
         defer allocator.free(encoded);
-        const total = if (checkpoint) encoded.len else self.bytes + encoded.len;
+        const wire_len = if (scope == null) encoded.len else if (checkpoint)
+            try manifest_checkpoint_cipher.physicalSize(encoded.len)
+        else
+            try manifest_edit_cipher.sealedSize(encoded.len);
+        const charged_header: usize = if (checkpoint and scope != null) manifest_set.segmentHeaderLen(scope) else 0;
+        const total = if (checkpoint) wire_len + charged_header else self.bytes + wire_len;
         if (total > max_manifest_read_bytes) return if (checkpoint) error.FileTooBig else error.ManifestEditTooLarge;
         const unlocked = current != null and @import("builtin").os.tag != .freestanding and !(@import("builtin").is_test and publication_test_keep_backend_locked);
         const io_started = backend.writeStatsNowNs();
         if (unlocked) @import("runtime.zig").unlockBackend(@TypeOf(backend.*), backend, true);
         const written = blk: {
             if (@import("builtin").is_test and unlocked) if (publication_test_hook) |hook| hook.run(hook.context) catch |err| break :blk @as(anyerror!?manifest_set.Descriptor, err);
-            break :blk writePublicationFiles(allocator, backend.storage.?, root_dir, file_id, checkpoint, encoded);
+            break :blk writePublicationFiles(allocator, backend.storage.?, root_dir, file_id, sequence, checkpoint, encoded, scope);
         };
         if (unlocked) {
             _ = @import("runtime.zig").lockBackend(@TypeOf(backend.*), backend);
@@ -1474,25 +1539,31 @@ pub const ManifestJournal = struct {
         self.sequence = sequence;
         std.mem.swap(ObsoleteLedger, &self.obsolete, next_obsolete);
         self.bytes = total;
-        self.edit_bytes = if (checkpoint) 0 else self.edit_bytes + encoded.len;
+        self.edit_bytes = if (checkpoint) charged_header else self.edit_bytes + wire_len;
         self.next_run_id = next_run_id;
         backend.publishManifestDirectory(next_directory);
-        return .{ .written = encoded.len + (if (checkpoint) @as(usize, 36 + manifest_set.header_len) else 0), .total = total, .checkpoint = checkpoint };
+        return .{ .written = wire_len + (if (checkpoint) manifest_set.descriptorLen(scope) + manifest_set.segmentHeaderLen(scope) else 0), .total = total, .checkpoint = checkpoint };
     }
 };
 
-fn writePublicationFiles(allocator: Allocator, storage: storage_io.Storage, root: []const u8, file_id: u64, checkpoint: bool, encoded: []const u8) !?manifest_set.Descriptor {
+fn checkpointCipherScratch(scope: ?*const WalProtection) u64 {
+    return if (scope != null) @sizeOf(manifest_checkpoint_cipher.Writer) else 0;
+}
+
+fn writePublicationFiles(allocator: Allocator, storage: storage_io.Storage, root: []const u8, file_id: u64, sequence: u64, checkpoint: bool, encoded: []const u8, scope: ?*const WalProtection) !?manifest_set.Descriptor {
     try ensureOpenDirsWithStorage(storage, root);
     const path = try manifest_set.pathAlloc(allocator, root, file_id, if (checkpoint) .checkpoint else .journal);
     defer allocator.free(path);
     if (!checkpoint) {
-        try storage.appendFileAbsolute(allocator, path, encoded, true);
+        const sealed = if (scope) |key| try manifest_edit_cipher.sealAlloc(allocator, key, file_id, sequence, encoded) else null;
+        defer if (sealed) |bytes| allocator.free(bytes);
+        try storage.appendFileAbsolute(allocator, path, sealed orelse encoded, true);
         return null;
     }
-    try replaceFileAtomicallyAbsolute(storage, path, encoded);
-    try manifest_set.createSegment(allocator, storage, root, file_id, 1);
+    _ = try manifest_set.writeEncodedCheckpoint(allocator, storage, path, file_id, sequence, encoded, scope);
+    try manifest_set.createSegmentScoped(allocator, storage, root, file_id, 1, scope);
     const descriptor = manifest_set.Descriptor{ .checkpoint = file_id, .first_segment = file_id, .sequence = 0 };
-    try manifest_set.publish(allocator, storage, root, descriptor);
+    try manifest_set.publishScoped(allocator, storage, root, descriptor, scope);
     return descriptor;
 }
 
@@ -1603,6 +1674,57 @@ pub fn loadRunTableBorrowedAllocWithStorage(
     return try lsm_table_file.decodeBorrowedOwnedAlloc(allocator, raw_table);
 }
 
+/// Holds the authenticated generation from footer discovery through index
+/// decoding. Compaction can transfer the same reader to its data cursor.
+/// Providers with window-scoped descriptors continue to resolve immutable run
+/// paths through their usual bounded I/O operations.
+pub const RunIndexReader = struct {
+    storage: storage_io.Storage,
+    allocator: Allocator,
+    path: []const u8,
+    file: ?storage_io.PinnedWindowedFile,
+
+    pub fn open(storage: storage_io.Storage, allocator: Allocator, path: []const u8) !RunIndexReader {
+        return .{ .storage = storage, .allocator = allocator, .path = path, .file = try storage.openPinnedWindowedFile(allocator, path) };
+    }
+
+    pub fn deinit(self: *RunIndexReader) void {
+        if (self.file) |*file| file.reader.deinit();
+        self.* = undefined;
+    }
+
+    pub fn loadFooter(self: *RunIndexReader) !lsm_table_file.Footer {
+        if (self.file) |*file| {
+            var trailer: [lsm_table_file.footer_len]u8 = undefined;
+            if (file.length < trailer.len) return error.InvalidTableFile;
+            try file.reader.readRangeInto(file.length - trailer.len, &trailer);
+            return decodeRunFooter(file.length, &trailer);
+        }
+        return loadRunFooterWithStorage(self.storage, self.allocator, self.path);
+    }
+
+    pub fn loadIndex(self: *RunIndexReader, comptime Index: type, footer: lsm_table_file.Footer) !Index {
+        const metadata = if (self.file) |*file|
+            try file.reader.readRangeAlloc(self.allocator, footer.metadata_offset, footer.metadata_len)
+        else
+            try self.storage.readFileRangeAlloc(self.allocator, self.path, footer.metadata_offset, footer.metadata_len);
+        defer self.allocator.free(metadata);
+        return switch (Index) {
+            lsm_table_file.TableIndex => lsm_table_file.decodeIndexFromFooterAlloc(self.allocator, footer, metadata),
+            lsm_table_file.SequentialTableIndex => lsm_table_file.decodeSequentialIndexFromFooterAlloc(self.allocator, footer, metadata),
+            else => @compileError("unsupported run index"),
+        };
+    }
+
+    pub fn takeDataReader(self: *RunIndexReader) !storage_io.ColdSequentialReader {
+        if (self.file) |file| {
+            self.file = null;
+            return file.reader;
+        }
+        return self.storage.beginWindowedColdRead(self.allocator, self.path);
+    }
+};
+
 pub fn loadRunTableIndexAllocWithStorage(
     storage: storage_io.Storage,
     allocator: Allocator,
@@ -1612,10 +1734,9 @@ pub fn loadRunTableIndexAllocWithStorage(
     // obsoleted and reclaimed it after this reader loaded the manifest;
     // propagate the transient error so callers can retry against a fresh
     // manifest instead of misreporting a format mismatch.
-    const footer = try loadRunFooterWithStorage(storage, allocator, path);
-    const metadata_bytes = try storage.readFileRangeAlloc(allocator, path, footer.metadata_offset, footer.metadata_len);
-    defer allocator.free(metadata_bytes);
-    return try lsm_table_file.decodeIndexFromFooterAlloc(allocator, footer, metadata_bytes);
+    var reader = try RunIndexReader.open(storage, allocator, path);
+    defer reader.deinit();
+    return reader.loadIndex(lsm_table_file.TableIndex, try reader.loadFooter());
 }
 
 pub fn loadRunSequentialTableIndexAllocWithStorage(
@@ -1623,10 +1744,9 @@ pub fn loadRunSequentialTableIndexAllocWithStorage(
     allocator: Allocator,
     path: []const u8,
 ) !lsm_table_file.SequentialTableIndex {
-    const footer = try loadRunFooterWithStorage(storage, allocator, path);
-    const metadata_bytes = try storage.readFileRangeAlloc(allocator, path, footer.metadata_offset, footer.metadata_len);
-    defer allocator.free(metadata_bytes);
-    return try lsm_table_file.decodeSequentialIndexFromFooterAlloc(allocator, footer, metadata_bytes);
+    var reader = try RunIndexReader.open(storage, allocator, path);
+    defer reader.deinit();
+    return reader.loadIndex(lsm_table_file.SequentialTableIndex, try reader.loadFooter());
 }
 
 pub fn loadRunFooterWithStorage(
@@ -1641,15 +1761,18 @@ pub fn loadRunFooterWithStorage(
     );
     defer trailer.deinit(allocator);
 
-    const file_size = trailer.file_size;
+    return decodeRunFooter(trailer.file_size, trailer.bytes);
+}
+
+fn decodeRunFooter(file_size: u64, bytes: []const u8) !lsm_table_file.Footer {
     if (file_size > max_run_file_read_bytes) return error.FileTooBig;
     if (file_size < lsm_table_file.header_len + lsm_table_file.footer_len)
         return error.InvalidTableFile;
 
     const footer_offset_u64 = file_size - lsm_table_file.footer_len;
-    if (!lsm_table_file.hasFooterMagic(trailer.bytes)) return error.UnsupportedVersion;
+    if (!lsm_table_file.hasFooterMagic(bytes)) return error.UnsupportedVersion;
 
-    const footer = try lsm_table_file.decodeFooterBytes(trailer.bytes);
+    const footer = try lsm_table_file.decodeFooterBytes(bytes);
     const footer_offset: usize = @intCast(footer_offset_u64);
     if (footer.metadata_offset > footer_offset or
         footer.metadata_len != footer_offset - footer.metadata_offset)
@@ -1658,6 +1781,58 @@ pub fn loadRunFooterWithStorage(
     }
     return footer;
 }
+
+/// Pins one native run generation, including across rename and unlink. Only
+/// ciphertext is mapped. The table index and point reads decrypt on demand.
+pub const ProtectedRunFile = struct {
+    artifact: segments.MappedArtifact,
+    reader: run_cipher.Reader,
+
+    pub fn open(storage: storage_io.Storage, allocator: Allocator, root: []const u8, id: u64, protection: *const RunProtection) !ProtectedRunFile {
+        const path = try runPath(allocator, root, id);
+        defer allocator.free(path);
+        return openPath(storage, allocator, path, id, protection);
+    }
+
+    pub fn openPath(storage: storage_io.Storage, allocator: Allocator, path: []const u8, id: u64, protection: *const RunProtection) !ProtectedRunFile {
+        if (!storage.vtable.direct_immutable_mapping) return error.MappedArtifactUnsupported;
+        // Resolve the current name even when a different process published it.
+        // Existing readers retain their own inode and publication key.
+        var artifact = try storage.mapFreshImmutableArtifact(allocator, path, .preserve_cached);
+        errdefer artifact.deinit();
+        if (artifact.bytes.len > max_run_file_read_bytes) return error.FileTooBig;
+        const reader = try run_cipher.Reader.open(.{ .contiguous = artifact.bytes }, protection, id);
+        return .{ .artifact = artifact, .reader = reader };
+    }
+
+    pub fn deinit(self: *ProtectedRunFile) void {
+        self.reader.deinit();
+        self.artifact.deinit();
+    }
+
+    pub fn readInto(self: *const ProtectedRunFile, offset: u64, out: []u8) !void {
+        return self.reader.readInto(offset, out);
+    }
+
+    pub fn readAlloc(self: *const ProtectedRunFile, a: Allocator, offset: u64, len: usize) ![]u8 {
+        if (offset > self.reader.length or len > self.reader.length - offset) return error.EndOfStream;
+        const bytes = try a.alloc(u8, len);
+        errdefer a.free(bytes);
+        try self.readInto(offset, bytes);
+        return bytes;
+    }
+
+    pub fn loadIndex(self: *const ProtectedRunFile, allocator: Allocator) !lsm_table_file.TableIndex {
+        var bytes: [lsm_table_file.footer_len]u8 = undefined;
+        if (self.reader.length < bytes.len) return error.InvalidTableFile;
+        try self.readInto(self.reader.length - bytes.len, &bytes);
+        const footer = try decodeRunFooter(self.reader.length, &bytes);
+        const metadata = try allocator.alloc(u8, footer.metadata_len);
+        defer allocator.free(metadata);
+        try self.readInto(footer.metadata_offset, metadata);
+        return lsm_table_file.decodeIndexFromFooterAlloc(allocator, footer, metadata);
+    }
+};
 
 /// Validate the checksummed manifest's exact physical run size during mount.
 /// This preserves lazy table I/O while ensuring an oversized run is rejected
@@ -1945,7 +2120,10 @@ pub const StreamingRunFileWriter = struct {
     path: []u8 = &.{},
     writer: storage_io.AtomicWriteSink = undefined,
     writer_active: bool = false,
-    adapter: BufferedAtomicTableSink = undefined,
+    adapter: union(enum) {
+        plain: BufferedAtomicTableSink,
+        protected: *run_cipher.Writer,
+    } = undefined,
     adapter_active: bool = false,
     sink: lsm_table_file.TableSink = undefined,
     encoder: lsm_table_file.StreamingEncoder = undefined,
@@ -1969,10 +2147,28 @@ pub const StreamingRunFileWriter = struct {
         resource_manager: ?*resource_manager_mod.ResourceManager,
         cache_intent: storage_io.AtomicWriteCacheIntent,
     ) !void {
+        return self.initWithProtection(storage, allocator, root_dir, run_id, expected_entries, max_file_bytes, bloom_config, compression_policy, prefix_extractor, resource_manager, cache_intent, null);
+    }
+
+    pub fn initWithProtection(
+        self: *StreamingRunFileWriter,
+        storage: storage_io.Storage,
+        allocator: Allocator,
+        root_dir: []const u8,
+        run_id: u64,
+        expected_entries: usize,
+        max_file_bytes: usize,
+        bloom_config: bloom.Config,
+        compression_policy: lsm_table_file.CompressionPolicy,
+        prefix_extractor: lsm_table_file.PrefixExtractor,
+        resource_manager: ?*resource_manager_mod.ResourceManager,
+        cache_intent: storage_io.AtomicWriteCacheIntent,
+        protection: ?*const RunProtection,
+    ) !void {
         self.* = .{
             .allocator = allocator,
             .resource_manager = resource_manager,
-            .max_file_bytes = max_file_bytes,
+            .max_file_bytes = if (protection != null) @min(max_file_bytes, max_run_file_read_bytes) else max_file_bytes,
         };
         try ensureOpenDirsWithStorage(storage, root_dir);
         self.path = try runPath(allocator, root_dir, run_id);
@@ -1989,14 +2185,18 @@ pub const StreamingRunFileWriter = struct {
             self.writer_active = false;
         }
 
-        self.adapter = try BufferedAtomicTableSink.init(allocator, &self.writer);
-        self.adapter_active = true;
-        errdefer {
-            self.adapter.deinit();
-            self.adapter_active = false;
+        if (protection) |scope| {
+            const cipher = try allocator.create(run_cipher.Writer);
+            errdefer allocator.destroy(cipher);
+            try cipher.init(&self.writer, scope, run_id);
+            self.adapter = .{ .protected = cipher };
+            self.sink = cipher.sink();
+        } else {
+            self.adapter = .{ .plain = try BufferedAtomicTableSink.init(allocator, &self.writer) };
+            self.sink = self.adapter.plain.sink();
         }
-
-        self.sink = self.adapter.sink();
+        self.adapter_active = true;
+        errdefer self.releaseAdapter();
         self.encoder = try lsm_table_file.StreamingEncoder.init(allocator, &self.sink, expected_entries, .{
             .block_compression = compression_policy,
             .prefix_extractor = prefix_extractor,
@@ -2012,10 +2212,7 @@ pub const StreamingRunFileWriter = struct {
             self.encoder.deinit();
             self.encoder_active = false;
         }
-        if (self.adapter_active) {
-            self.adapter.deinit();
-            self.adapter_active = false;
-        }
+        if (self.adapter_active) self.releaseAdapter();
         if (self.writer_active) {
             self.writer.abort();
             self.writer_active = false;
@@ -2027,36 +2224,58 @@ pub const StreamingRunFileWriter = struct {
         self.* = undefined;
     }
 
+    fn releaseAdapter(self: *StreamingRunFileWriter) void {
+        switch (self.adapter) {
+            .plain => |*plain| plain.deinit(),
+            .protected => |cipher| {
+                cipher.deinit();
+                self.allocator.destroy(cipher);
+            },
+        }
+        self.adapter_active = false;
+    }
+
+    fn physicalSize(self: *const StreamingRunFileWriter, logical: usize) !u64 {
+        return switch (self.adapter) {
+            .plain => logical,
+            .protected => try run_cipher.physicalSize(logical),
+        };
+    }
+
     pub fn appendEntry(self: *StreamingRunFileWriter, entry: lsm_table_file.Entry) !void {
         try self.encoder.appendEntry(entry);
         self.observeBuilderWorkingSet(false);
     }
 
     pub fn canAppendEntry(self: *const StreamingRunFileWriter, entry: lsm_table_file.Entry) bool {
-        return (self.encoder.encodedSizeUpperBoundAfterEntry(entry) catch return false) <= self.max_file_bytes;
+        const bound = self.encoder.encodedSizeUpperBoundAfterEntry(entry) catch return false;
+        return (self.physicalSize(bound) catch return false) <= self.max_file_bytes;
     }
 
     pub fn finish(self: *StreamingRunFileWriter) !PersistedStreamingRunFile {
         self.observeBuilderWorkingSet(true);
         var encoded = try self.encoder.finish();
         errdefer encoded.filter.deinit(self.allocator);
-        if (encoded.size_bytes > self.max_file_bytes) return error.TableFileTooLarge;
+        const physical = try self.physicalSize(encoded.size_bytes);
+        if (physical > self.max_file_bytes) return error.TableFileTooLarge;
         self.observeBuilderWorkingSet(true);
         self.encoder_active = false;
         self.encoder.deinit();
         self.observeBuilderWorkingSet(true);
-        try self.adapter.flush();
+        switch (self.adapter) {
+            .plain => |*plain| try plain.flush(),
+            .protected => |cipher| try cipher.finish(),
+        }
         self.writer_active = false;
         try self.writer.finish();
-        self.adapter.deinit();
-        self.adapter_active = false;
+        self.releaseAdapter();
         self.releaseBuilderWorkingSet();
 
         const path = self.path;
         self.path = &.{};
         return .{
             .path = path,
-            .size_bytes = @intCast(encoded.size_bytes),
+            .size_bytes = physical,
             .entry_count = encoded.entry_count,
             .compression_stats = encoded.compression_stats,
             .filter = encoded.filter,
@@ -2075,7 +2294,10 @@ pub const StreamingRunFileWriter = struct {
 
     fn builderWorkingSetBytes(self: *const StreamingRunFileWriter) u64 {
         var bytes: u64 = 0;
-        if (self.adapter_active) bytes +|= self.adapter.buffer.len;
+        if (self.adapter_active) bytes +|= switch (self.adapter) {
+            .plain => |plain| plain.buffer.len,
+            .protected => @sizeOf(run_cipher.Writer),
+        };
         if (self.encoder_active) bytes +|= self.encoder.workingSetBytes();
         return bytes;
     }
@@ -2483,4 +2705,332 @@ test "repository table builder peak stays below whole-run logical payload" {
     try std.testing.expect(builder_stats.peak_bytes >= table_write_buffer_size);
     try std.testing.expect(builder_stats.peak_bytes < logical_payload_bytes / 2);
     try std.testing.expect(run.size_bytes > logical_payload_bytes);
+}
+
+test "protected sorted run streams real table keys and values and pins its generation" {
+    const a = std.testing.allocator;
+    var native = try storage_io.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    var publisher = try storage_io.NativeStorage.init(a, .threaded);
+    defer publisher.deinit();
+    var path_buf: [256]u8 = undefined;
+    const path_z = tmpPath(&path_buf, "protected-run");
+    defer cleanupTmp(path_z);
+    const root = std.mem.span(path_z);
+    var protection = RunProtection.initForStore(std.testing.io, &@splat(1), @splat(2));
+    defer protection.deinit();
+    var value: [8192]u8 = undefined;
+    const secret = "patient-private-notes";
+    const path = try runPath(a, root, 42);
+    defer a.free(path);
+    var view: @import("run_reads.zig").View = .{ .allocator = a, .physical = storage, .protection = &protection };
+    var pinned: ?RunIndexReader = null;
+    defer if (pinned) |*old| old.deinit();
+    var pinned_footer: lsm_table_file.Footer = undefined;
+    for (0..2) |generation| {
+        @memset(&value, @intCast('a' + generation));
+        @memcpy(value[0..secret.len], secret);
+        var writer: StreamingRunFileWriter = undefined;
+        try writer.initWithProtection(publisher.storage(), a, root, 42, 48 + generation, max_run_file_read_bytes, .{}, .none, .none, null, .cold_sequential, &protection);
+        defer writer.deinit();
+        for (0..48 + generation) |i| {
+            var key_buf: [40]u8 = undefined;
+            const key = try std.fmt.bufPrint(&key_buf, "patient-secret-key-{d:0>3}", .{i});
+            try writer.appendEntry(.{ .namespace_name = "sensitive-namespace", .key = key, .value = &value });
+        }
+        var persisted = try writer.finish();
+        defer a.free(persisted.path);
+        defer persisted.filter.deinit(a);
+        const raw = try storage.readFileAlloc(a, path, max_run_file_read_bytes);
+        defer a.free(raw);
+        try std.testing.expectEqual(persisted.size_bytes, raw.len);
+        for ([_][]const u8{ "patient-secret-key-", secret, "sensitive-namespace", lsm_table_file.footer_magic }) |marker|
+            try std.testing.expect(std.mem.indexOf(u8, raw, marker) == null);
+        try std.testing.expectError(error.UnsupportedVersion, loadRunFooterWithStorage(storage, a, path));
+        var wrong = RunProtection.initForStore(std.testing.io, &@splat(1), @splat(3));
+        defer wrong.deinit();
+        try std.testing.expectError(error.AuthenticationFailed, ProtectedRunFile.open(storage, a, root, 42, &wrong));
+        var file = try ProtectedRunFile.open(storage, a, root, 42, &protection);
+        defer file.deinit();
+        if (generation == 0) {
+            pinned = try RunIndexReader.open(view.storage(), a, path);
+            pinned_footer = try pinned.?.loadFooter();
+        }
+        var index = try file.loadIndex(a);
+        defer index.deinit(a);
+        const key = "patient-secret-key-023";
+        const block = index.findBlockIndex("sensitive-namespace", key) orelse return error.NotFound;
+        const window = index.blockWindow(block);
+        const bytes = try a.alloc(u8, window.physicalLen());
+        defer a.free(bytes);
+        const offset = lsm_table_file.header_len + window.physicalRelativeOffset();
+        try file.readInto(offset, bytes);
+        const found = (try lsm_table_file.findExactEntryInBlock(&index, bytes, block, "sensitive-namespace", key)).?;
+        try std.testing.expectEqualSlices(u8, &value, found.entry.value);
+        if (generation != 0) {
+            var old_index = try pinned.?.loadIndex(lsm_table_file.TableIndex, pinned_footer);
+            defer old_index.deinit(a);
+            try std.testing.expectEqual(@as(usize, 48), old_index.entryCount());
+            var old_reader = try pinned.?.takeDataReader();
+            defer old_reader.deinit();
+            const old_block = old_index.findBlockIndex("sensitive-namespace", key) orelse return error.NotFound;
+            const old_window = old_index.blockWindow(old_block);
+            const old_bytes = try old_reader.readRangeAlloc(a, lsm_table_file.header_len + old_window.physicalRelativeOffset(), old_window.physicalLen());
+            defer a.free(old_bytes);
+            const old = (try lsm_table_file.findExactEntryInBlock(&old_index, old_bytes, old_block, "sensitive-namespace", key)).?;
+            try std.testing.expectEqual(@as(u8, 'a'), old.entry.value[secret.len]);
+        }
+    }
+}
+
+test "protected sorted run validates publication identity and bounds physical range traffic" {
+    const a = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(a);
+    defer memory.deinit();
+    const storage = memory.storage();
+    var scope = RunProtection.initForStore(std.testing.io, &@splat(7), @splat(4));
+    defer scope.deinit();
+    const Counting = struct {
+        wire: []const u8,
+        reads: usize = 0,
+        bytes: usize = 0,
+        fn read(raw: *anyopaque, offset: u64, out: []u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            @memcpy(out, self.wire[@intCast(offset)..][0..out.len]);
+            self.reads += 1;
+            self.bytes += out.len;
+        }
+        fn close(_: *anyopaque) void {}
+        fn source(self: *@This()) segments.Source {
+            return .{ .ranges = .{ .ptr = self, .length = self.wire.len, .read_into = read, .close = close } };
+        }
+    };
+    const b = run_cipher.block_len;
+    const prefix = lsm_table_file.header_len;
+    const data = try a.alloc(u8, 8 * b + prefix + 5);
+    defer a.free(data);
+    for (data, 0..) |*byte, i| byte.* = @truncate(i ^ (i / b));
+    const keep = try a.dupe(u8, data);
+    defer a.free(keep);
+    const path = "/candidate";
+    for ([_]usize{ 0, 1, prefix - 1, prefix, prefix + 1, prefix + b - 1, prefix + b, prefix + b + 1, data.len }) |size| {
+        var dest = try storage.beginAtomicWrite(a, path);
+        var owned = true;
+        defer if (owned) dest.abort();
+        var writer: run_cipher.Writer = undefined;
+        try writer.init(&dest, &scope, 9);
+        defer writer.deinit();
+        var sink = writer.sink();
+        try sink.appendSlice(data[0 .. size / 2]);
+        try sink.appendSlice(data[size / 2 .. size]);
+        if (size >= prefix) {
+            try sink.writeAt(3, "done");
+            @memcpy(keep[3..7], "done");
+            try std.testing.expectError(error.InvalidAtomicWriteOffset, sink.writeAt(prefix, "x"));
+        }
+        try writer.finish();
+        try std.testing.expectError(error.InvalidTableFile, sink.appendByte(0));
+        owned = false;
+        try dest.finish();
+        const bytes = try storage.readFileAlloc(a, path, data.len + 512);
+        defer a.free(bytes);
+        try std.testing.expectEqual(try run_cipher.physicalSize(size), bytes.len);
+        var counts = Counting{ .wire = bytes };
+        const source = counts.source();
+        var reader = try run_cipher.Reader.open(source, &scope, 9);
+        defer reader.deinit();
+        try std.testing.expectEqual(@as(usize, 1), counts.reads);
+        try std.testing.expectEqual(try run_cipher.physicalSize(0), counts.bytes);
+        const actual = try a.alloc(u8, size);
+        defer a.free(actual);
+        try reader.readInto(0, actual);
+        try std.testing.expectEqualSlices(u8, keep[0..size], actual);
+        try reader.readInto(size, &.{});
+        try std.testing.expectError(error.EndOfStream, reader.readInto(size + 1, &.{}));
+        try std.testing.expectError(error.AuthenticationFailed, run_cipher.Reader.open(source, &scope, 10));
+        if (size != data.len) continue;
+
+        counts.bytes = 0;
+        counts.reads = 0;
+        var one: [1]u8 = undefined;
+        try reader.readInto(prefix + 5 * b + 2, &one);
+        try std.testing.expectEqual(data[prefix + 5 * b + 2], one[0]);
+        try std.testing.expectEqual(@as(usize, 1), counts.reads);
+        try std.testing.expectEqual(b + 16, counts.bytes);
+        try reader.readInto(3, &one);
+        try std.testing.expectEqual(@as(usize, 1), counts.reads);
+
+        const stride = b + 16;
+        std.mem.swap([stride]u8, bytes[0..stride], bytes[stride..][0..stride]);
+        try std.testing.expectError(error.AuthenticationFailed, reader.readInto(prefix, &one));
+        try std.testing.expectEqual(@as(u8, 0), one[0]);
+        std.mem.swap([stride]u8, bytes[0..stride], bytes[stride..][0..stride]);
+        bytes[2 * stride - 1] ^= 1;
+        const crossing = actual[0 .. b + 1];
+        @memset(crossing, 0xaa);
+        try std.testing.expectError(error.AuthenticationFailed, reader.readInto(prefix, crossing));
+        try std.testing.expect(std.mem.allEqual(u8, crossing, 0));
+        bytes[2 * stride - 1] ^= 1;
+
+        bytes[bytes.len - 1] ^= 1;
+        try std.testing.expectError(error.AuthenticationFailed, run_cipher.Reader.open(source, &scope, 9));
+        bytes[bytes.len - 1] ^= 1;
+        // Keep a valid trailer but drop a body byte. Its authenticated length
+        // must match the physical extent from the pinned source.
+        const footer_len: usize = @intCast(try run_cipher.physicalSize(0));
+        @memmove(bytes[bytes.len - footer_len - 1 ..][0..footer_len], bytes[bytes.len - footer_len ..]);
+        try std.testing.expectError(error.InvalidTableFile, run_cipher.Reader.open(.{ .contiguous = bytes[0 .. bytes.len - 1] }, &scope, 9));
+    }
+}
+
+test "protected sorted run rejects an uncertain append and preserves the published file" {
+    const a = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(a);
+    defer memory.deinit();
+    const storage = memory.storage();
+    const path = "/existing-run";
+    try storage.writeFileAbsolute(path, "published generation");
+    var scope = RunProtection.initForStore(std.testing.io, &@splat(1), @splat(3));
+    defer scope.deinit();
+
+    const Fault = struct {
+        backing: storage_io.AtomicWriteSink,
+        fn append(raw: *anyopaque, bytes: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.backing.appendSlice(bytes);
+            return error.InjectedWriteFault;
+        }
+        fn len(_: *anyopaque) usize {
+            unreachable;
+        }
+        fn write(_: *anyopaque, _: usize, _: []const u8) !void {
+            unreachable;
+        }
+        fn crc(_: *anyopaque, _: usize) !u32 {
+            unreachable;
+        }
+        fn crcRange(_: *anyopaque, _: usize, _: usize) !u32 {
+            unreachable;
+        }
+        fn finish(_: *anyopaque) !void {
+            unreachable;
+        }
+        fn abort(_: *anyopaque) void {
+            unreachable;
+        }
+        const vtable: storage_io.AtomicWriteSink.VTable = .{
+            .append_slice = append,
+            .len = len,
+            .write_at = write,
+            .crc32_prefix = crc,
+            .crc32_range = crcRange,
+            .finish = finish,
+            .abort = abort,
+        };
+    };
+    {
+        var fault = Fault{ .backing = try storage.beginAtomicWrite(a, path) };
+        defer fault.backing.abort();
+        var dest: storage_io.AtomicWriteSink = .{ .ptr = &fault, .vtable = &Fault.vtable };
+        var writer: run_cipher.Writer = undefined;
+        try writer.init(&dest, &scope, 8);
+        defer writer.deinit();
+        var sink = writer.sink();
+        const page: [run_cipher.block_len]u8 = @splat(42);
+        try sink.appendSlice(page[0..lsm_table_file.header_len]);
+        for (1..run_cipher.batch_blocks) |_| try sink.appendSlice(&page);
+        try std.testing.expectError(error.InjectedWriteFault, sink.appendSlice(&page));
+        try std.testing.expectError(error.InvalidTableFile, sink.appendByte(7));
+        try std.testing.expectError(error.InvalidTableFile, sink.writeAt(0, "x"));
+        try std.testing.expectError(error.InvalidTableFile, writer.finish());
+    }
+    const original = try storage.readFileAlloc(a, path, 128);
+    defer a.free(original);
+    try std.testing.expectEqualStrings("published generation", original);
+}
+
+test "protected sorted run opens independent AEAD fixtures across writer selections" {
+    // Node/OpenSSL produced both publications from the same data, a salt of
+    // bytes 0..31, and run ID 42. The store ID consists of 16 bytes of 0x02.
+    const fixtures = [_][]const u8{ "35437c8f2dbd678ad01ba7757fec7ab2cd0e74121f195635f1571994f73e4409ac2e2dbdae895e6564634cb88fddca1f" ++
+        "174f79654146535201000010000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f38000000" ++
+        "000000005afbc7e9fe9e4a300ba93aaf0af5fddf058d3d9995b618eb2f734311f93e42b0870bf3cc", "f71281489ef9789cbb14b91e553ffed763656938f470be4f7edd3954989ebcd458f059e1907e873cd93e8b3edd87b633" ++
+        "2e30d5a24146535201010010000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f38000000" ++
+        "000000006062c87c4a7bf0bba5d480be9c81c3a517352f765a879cb2bd4fa43c3c0313acde2aac85" };
+    var scope = RunProtection.initForStore(std.testing.io, &@splat(1), @splat(2));
+    defer scope.deinit();
+    for (fixtures, 0..) |hex, profile| {
+        var wire: [fixtures[0].len / 2]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&wire, hex);
+        scope.write_suite = if (profile == 0) .chacha20_poly1305 else .aes_256_gcm;
+        const src = segments.Source{ .contiguous = &wire };
+        var scan_buffer: [8192]u8 = undefined;
+        const checked = try run_cipher.Reader.verifyCiphertext(src, &scope, 42, &scan_buffer);
+        try std.testing.expectEqual(if (profile == 0) run_cipher.Suite.aes_256_gcm else .chacha20_poly1305, checked.suite);
+        var expected_digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(&wire, &expected_digest, .{});
+        try std.testing.expectEqual(expected_digest, checked.sha256);
+        var reader = try run_cipher.Reader.open(src, &scope, 42);
+        defer reader.deinit();
+        const expected = "block-header-prefix!Independent AES-GCM sorted-run test.";
+        var actual: [expected.len]u8 = undefined;
+        try reader.readInto(0, &actual);
+        try std.testing.expectEqualStrings(expected, &actual);
+        wire[0] ^= 1;
+        try std.testing.expectError(error.AuthenticationFailed, run_cipher.Reader.verifyCiphertext(src, &scope, 42, &scan_buffer));
+        wire[0] ^= 1;
+        const footer_start = wire.len - @as(usize, @intCast(try run_cipher.physicalSize(0)));
+        wire[footer_start + 5] ^= 1;
+        try std.testing.expectError(error.AuthenticationFailed, run_cipher.Reader.open(src, &scope, 42));
+        wire[footer_start + 5] = 17;
+        try std.testing.expectError(error.UnsupportedVersion, run_cipher.Reader.open(src, &scope, 42));
+    }
+}
+
+test "protected sorted run decodes native compressed blocks and keeps prior file on size rejection" {
+    const a = std.testing.allocator;
+    var native = try storage_io.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try dir.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    var scope = RunProtection.initForStore(std.testing.io, &@splat(3), @splat(4));
+    defer scope.deinit();
+    const value: [8192]u8 = @splat(141);
+    const id = 4;
+    for ([_]bool{ false, true }) |small_cap| {
+        var writer: StreamingRunFileWriter = undefined;
+        try writer.initWithProtection(native.storage(), a, root, id, 96, if (small_cap) 64 else 256 * 1024, .{}, .snappy_adaptive, .first_separator, null, .normal, &scope);
+        defer writer.deinit();
+        for (0..96) |i| {
+            var buf: [20]u8 = undefined;
+            const key = try std.fmt.bufPrint(&buf, "private:{d:0>3}", .{i});
+            try writer.appendEntry(.{ .namespace_name = "table", .key = key, .value = &value });
+        }
+        if (small_cap) {
+            try std.testing.expectError(error.TableFileTooLarge, writer.finish());
+        } else {
+            var saved = try writer.finish();
+            defer saved.filter.deinit(a);
+            defer a.free(saved.path);
+            try std.testing.expect(saved.size_bytes < 96 * value.len / 4);
+        }
+    }
+    var file = try ProtectedRunFile.open(native.storage(), a, root, id, &scope);
+    defer file.deinit();
+    var index = try file.loadIndex(a);
+    defer index.deinit(a);
+    const key = "private:047";
+    const block = index.findBlockIndex("table", key) orelse return error.NotFound;
+    const window = index.blockWindow(block);
+    try std.testing.expect(window.compression != .none);
+    const bytes = try a.alloc(u8, window.physicalLen());
+    defer a.free(bytes);
+    try file.readInto(index.entry_data_start + window.physicalRelativeOffset(), bytes);
+    const decoded = try lsm_table_file.decodeBlockPayloadAlloc(a, window.compression, bytes, window.len, window.checksum);
+    defer a.free(decoded);
+    const entry = (try lsm_table_file.findExactEntryInBlock(&index, decoded, block, "table", key)).?;
+    try std.testing.expectEqualSlices(u8, &value, entry.entry.value);
 }

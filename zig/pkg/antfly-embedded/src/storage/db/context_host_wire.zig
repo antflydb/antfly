@@ -44,6 +44,16 @@ pub const Op = enum(u32) {
     /// Request: `{"table","envelope","after","limit"}`: the page after key
     /// `after` (exclusive; "" from the start). Response: page.
     scan = 10,
+    /// Request: `{"table","key","names"}`. Response: CapturedArtifactInputs.
+    artifact_inputs = 11,
+    /// Response: "1" when the publication owner has activated audience capture.
+    artifact_inputs_ready = 12,
+    /// Response: "1" when the publication owner can commit source-row evidence.
+    row_evidence_ready = 13,
+    /// Request: `{"table","key","names"}`. Returns values and optional exact inherited rows.
+    artifact_input_row_evidence = 14,
+    /// Response: "1" when the publication owner can commit inherited rows.
+    inherited_rows_ready = 15,
 };
 
 /// A group-local context read (lookup mode `context_read`), routed by key
@@ -55,8 +65,16 @@ pub const Op = enum(u32) {
 /// generated record) still holds a change for `dependent_table_id`.
 /// `impact`: this group's reverse lineage rows for input `key` of
 /// `input_table_id`, reported under `own_table_id`.
+/// `artifact_publication_audience`: the union of recorded source table
+/// identities for `names` in a single read transaction.
+/// `artifact_inputs`: the requested values and their inherited source
+/// audience from one owner snapshot.
+/// `artifact_input_row_evidence`: the same snapshot with exact consumed rows
+/// when the owner can prove the whole inherited row scope.
+/// `artifact_dependency_evidence`: service-only report with retained row-image evidence.
+/// `artifact_impact_evidence`: service-only reverse lineage with the exact retained manifest for each edge.
 pub const ReadRequest = struct {
-    op: enum { edges, artifacts, dependencies, outbox_pending, impact },
+    op: enum { edges, artifacts, dependencies, artifact_dependency_evidence, outbox_pending, impact, artifact_impact_evidence, artifact_projection_evidence, artifact_publication_audience, artifact_inputs, artifact_input_row_evidence },
     key: []const u8,
     graph_index: []const u8 = "",
     edge_types: []const []const u8 = &.{},
@@ -64,6 +82,9 @@ pub const ReadRequest = struct {
     limit: u32 = 0,
     include_generated: bool = false,
     names: []const []const u8 = &.{},
+    fields: []const []const u8 = &.{},
+    include_all_fields: bool = true,
+    artifact_view: enum { descriptive, seed } = .descriptive,
     dependent_table_id: []const u8 = "",
     input_table_id: []const u8 = "",
     own_table_id: []const u8 = "",
@@ -72,9 +93,97 @@ pub const ReadRequest = struct {
     max_depth: u32 = 8,
 };
 
+pub const ImpactWitness = struct {
+    key: []const u8,
+    artifact: []const u8,
+    manifest: std.json.Value,
+};
+
+pub fn checkedImpactWitness(row: std.json.Value, key: []const u8, path: []const std.json.Value, witnesses: []const ImpactWitness) !usize {
+    if (path.len == 0 or path[0] != .string) return error.InvalidDependencyState;
+    const index = row.object.get("evidence_ref") orelse return error.InvalidDependencyState;
+    if (index != .integer) return error.InvalidDependencyState;
+    const position = std.math.cast(usize, index.integer) orelse return error.InvalidDependencyState;
+    if (position >= witnesses.len) return error.InvalidDependencyState;
+    const witness = witnesses[position];
+    if (!std.mem.eql(u8, witness.key, key) or !std.mem.eql(u8, witness.artifact, path[0].string)) return error.InvalidDependencyState;
+    if (witness.manifest != .object) return error.InvalidDependencyState;
+    const version = witness.manifest.object.get("version") orelse return error.InvalidDependencyState;
+    if (version != .integer or version.integer <= 0) return error.InvalidDependencyState;
+    if (path.len == 1) {
+        const matched = row.object.get("version") orelse return error.InvalidDependencyState;
+        if (matched != .integer or matched.integer != version.integer) return error.InvalidDependencyState;
+    }
+    return position;
+}
+
+pub const CapturedArtifactInputs = struct {
+    values_json: []const u8,
+    inherited_source_table_ids: []const []const u8,
+    complete: bool,
+
+    pub fn resolved(self: CapturedArtifactInputs) resolution.CapturedArtifactInputs {
+        return .{
+            .values_json = self.values_json,
+            .inherited_source_table_ids = self.inherited_source_table_ids,
+            .complete = self.complete,
+        };
+    }
+};
+pub const CapturedArtifactRowEvidence = struct {
+    capture: CapturedArtifactInputs,
+    /// Null if any input in the batch requires table-wide scope.
+    rows: ?[]const Row,
+
+    pub const Row = @import("enrichment/context_dependency_store.zig").BoundSourceRow.Wire;
+};
+
+pub const ArtifactProjectionEvidence = union(enum) {
+    ordinary: [32]u8,
+    unavailable,
+    bound: struct {
+        projection_digest: [32]u8,
+        manifest: []const u8,
+    },
+};
+
+pub const max_artifact_projection_evidence = 64;
+pub const max_artifact_publication_audience_names = 64;
+
+pub fn artifactProjectionDigest(alloc: Allocator, value: std.json.Value) ![32]u8 {
+    const encoded = try std.json.Stringify.valueAlloc(alloc, value, .{});
+    defer alloc.free(encoded);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(encoded, &digest, .{});
+    return digest;
+}
+
+/// Unlike the older context controls, this read returns publication evidence
+/// for a projected payload and is available only to authenticated services.
+pub fn isPrivateArtifactEvidenceRead(alloc: Allocator, raw: []const u8) !bool {
+    if (raw.len == 0) return false;
+    const Header = struct {
+        mode: ?[]const u8 = null,
+        context: ?struct { op: ?[]const u8 = null } = null,
+    };
+    var header = std.json.parseFromSlice(Header, alloc, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    defer header.deinit();
+    const mode = header.value.mode orelse return false;
+    if (std.mem.eql(u8, mode, @import("artifact_publication_transport.zig").UploadLookup.mode)) return true;
+    const context = header.value.context orelse return false;
+    const op = context.op orelse return false;
+    return std.mem.eql(u8, mode, "context_read") and
+        (std.mem.eql(u8, op, "artifact_projection_evidence") or std.mem.eql(u8, op, "artifact_publication_audience") or
+            std.mem.eql(u8, op, "artifact_inputs") or std.mem.eql(u8, op, "artifact_dependency_evidence") or
+            std.mem.eql(u8, op, "artifact_impact_evidence") or std.mem.eql(u8, op, "artifact_input_row_evidence"));
+}
+
 /// Page response: `{"rows":[{"key","value"}],"exhausted":bool}`.
 pub const WirePage = struct {
-    rows: []const struct { key: []const u8, value: []const u8 } = &.{},
+    rows: []const struct { key: []const u8, value: []const u8, primary_image: bool = false } = &.{},
     exhausted: bool = true,
 };
 
@@ -85,8 +194,63 @@ pub fn encodePageAlloc(alloc: Allocator, rows: []const resolution.Row, exhausted
     try out.appendSlice(alloc, "{\"rows\":[");
     for (rows, 0..) |row, i| {
         if (i != 0) try out.append(alloc, ',');
-        try out.print(alloc, "{{\"key\":{f},\"value\":{f}}}", .{ std.json.fmt(row.key, .{}), std.json.fmt(row.value, .{}) });
+        try out.print(alloc, "{{\"key\":{f},\"value\":{f}", .{ std.json.fmt(row.key, .{}), std.json.fmt(row.value, .{}) });
+        if (row.primary_image) try out.appendSlice(alloc, ",\"primary_image\":true");
+        try out.append(alloc, '}');
     }
     try out.print(alloc, "],\"exhausted\":{}}}", .{exhausted});
     return out.toOwnedSlice(alloc);
+}
+
+test "context page carries exact primary image provenance and defaults legacy rows to false" {
+    const a = std.testing.allocator;
+    const primary = "{\"b\":1e2, \"a\":false}";
+    const encoded = try encodePageAlloc(a, &.{
+        .{ .key = @constCast("primary"), .value = @constCast(primary), .primary_image = true },
+        .{ .key = @constCast("projected"), .value = @constCast("{\"a\":false}") },
+    }, true);
+    defer a.free(encoded);
+    const parsed = try std.json.parseFromSlice(WirePage, a, encoded, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(primary, parsed.value.rows[0].value);
+    try std.testing.expect(parsed.value.rows[0].primary_image);
+    try std.testing.expect(!parsed.value.rows[1].primary_image);
+}
+
+test "reverse lineage rejects a witness for another document or version" {
+    const a = std.testing.allocator;
+    const raw =
+        \\{"key":"dependent","path":["brief"],"version":2,"evidence_ref":0}
+    ;
+    var row = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer row.deinit();
+    var manifest = try std.json.parseFromSlice(std.json.Value, a, "{\"version\":2}", .{});
+    defer manifest.deinit();
+    const path = row.value.object.get("path").?.array.items;
+    var witnesses = [_]ImpactWitness{.{ .key = "dependent", .artifact = "brief", .manifest = manifest.value }};
+    try std.testing.expectEqual(@as(usize, 0), try checkedImpactWitness(row.value, "dependent", path, &witnesses));
+    try std.testing.expectError(error.InvalidDependencyState, checkedImpactWitness(row.value, "other", path, &witnesses));
+    row.value.object.getPtr("version").?.* = .{ .integer = 1 };
+    try std.testing.expectError(error.InvalidDependencyState, checkedImpactWitness(row.value, "dependent", path, &witnesses));
+    const request =
+        \\{"mode":"context_read","context":{"op":"artifact_impact_evidence"}}
+    ;
+    try std.testing.expect(try isPrivateArtifactEvidenceRead(a, request));
+}
+
+test "captured inherited row evidence requires service authentication" {
+    const a = std.testing.allocator;
+    const request =
+        \\{"mode":"context_read","context":{"op":"artifact_input_row_evidence","key":"row","names":["summary"]}}
+    ;
+    try std.testing.expect(try isPrivateArtifactEvidenceRead(a, request));
+    const parsed = try std.json.parseFromSlice(struct { mode: []const u8, context: ReadRequest }, a, request, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(.artifact_input_row_evidence, parsed.value.context.op);
+    const wire = CapturedArtifactRowEvidence.Row.fromBound(.{ .table_id = "srv:1", .key = "row", .row_digest = @splat(0xaa) });
+    const payload = try std.json.Stringify.valueAlloc(a, wire, .{});
+    defer a.free(payload);
+    const roundtrip = try std.json.parseFromSlice(CapturedArtifactRowEvidence.Row, a, payload, .{});
+    defer roundtrip.deinit();
+    try std.testing.expectEqualStrings("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", &roundtrip.value.row_digest);
 }

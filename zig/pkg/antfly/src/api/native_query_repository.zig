@@ -165,7 +165,7 @@ pub const Repository = struct {
                 const external = entry.value_ptr.external_io orelse continue;
                 var fields: std.json.Value = .{ .object = .empty };
                 const allowed: []const []const u8 = switch (external.protocol) {
-                    .s3 => &.{ "protocol", "endpoint", "region", "addressing_style", "bucket_provisioning", "buckets", "prefix", "credentials", "use_ssl" },
+                    .s3 => &.{ "protocol", "endpoint", "region", "sse_kms_key_id", "addressing_style", "bucket_provisioning", "buckets", "prefix", "credentials", "use_ssl" },
                     .gcs => &.{ "protocol", "endpoint", "upload_endpoint", "project_id", "bucket_provisioning", "buckets", "prefix" },
                     .filesystem => &.{ "protocol", "root" },
                     .http => &.{ "protocol", "hosts" },
@@ -2101,7 +2101,7 @@ test "external lake native repository setup round trips protocol-specific connec
         \\{"storage":{"engine":"local","local":{"base_dir":"/tmp/fixture"},"artifacts":{"connection":"google","bucket":"fixture-bucket","prefix":"pins"}},
         \\"connections":{
         \\"google":{"kind":"external_io","capabilities":["storage.primary"],"external_io":{"protocol":"gcs","buckets":["fixture-bucket"],"prefix":"pins","credentials":{"source":"bearer_token","bearer_token":"fixture"}}},
-        \\"amazon":{"kind":"external_io","capabilities":["storage.primary"],"external_io":{"protocol":"s3","buckets":["fixture-bucket"],"addressing_style":"path","credentials":{"source":"static","access_key_id":"fixture","secret_access_key":"fixture"}}},
+        \\"amazon":{"kind":"external_io","capabilities":["storage.primary"],"external_io":{"protocol":"s3","buckets":["fixture-bucket"],"addressing_style":"path","sse_kms_key_id":"alias/retained-cuts","credentials":{"source":"static","access_key_id":"fixture","secret_access_key":"fixture"}}},
         \\"http":{"kind":"external_io","capabilities":["content.fetch"],"external_io":{"protocol":"http","hosts":["example.com"],"headers":{"X-Fixture":"yes"}}},
         \\"files":{"kind":"external_io","capabilities":["backup.write"],"external_io":{"protocol":"filesystem","root":"/tmp/fixture"}}
         \\}}
@@ -2115,6 +2115,7 @@ test "external lake native repository setup round trips protocol-specific connec
     defer recovered.deinit();
     try std.testing.expectEqualStrings("fixture", recovered.connections.get("google").?.external_io.?.gcs_credentials.bearer_token.?);
     try std.testing.expectEqualStrings("fixture", recovered.connections.get("amazon").?.external_io.?.credentials.access_key_id.?);
+    try std.testing.expectEqualStrings("alias/retained-cuts", recovered.connections.get("amazon").?.external_io.?.sse_kms_key_id.?);
     try std.testing.expectEqualStrings("yes", recovered.connections.get("http").?.external_io.?.headers.get("X-Fixture").?);
     try std.testing.expectEqualStrings("/tmp/fixture", recovered.connections.get("files").?.external_io.?.root.?);
 }

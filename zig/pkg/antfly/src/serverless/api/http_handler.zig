@@ -9568,6 +9568,12 @@ fn parseEnsureTableRequest(alloc: Allocator, body: []const u8) !api_types.Ensure
 
     var parsed = try std.json.parseFromSlice(EnsureTableRequestInput, alloc, body, .{});
     defer parsed.deinit();
+    // The serialized spelling has precedence. It must not mask a managed
+    // directive supplied alongside it through the structured spelling.
+    inline for (.{ parsed.value.schema, parsed.value.read_schema }) |schema| {
+        if (schema) |value| if (value == .object and @import("antfly_local_sources").schema_table_schema_impl.requestsManagedEncryption(value.object))
+            return error.InvalidTableRequest;
+    }
     var out: api_types.EnsureTableRequest = .{};
     errdefer out.deinit(alloc);
     out.created_at_ns = parsed.value.created_at_ns;
@@ -9591,6 +9597,22 @@ fn parseEnsureTableRequest(alloc: Allocator, body: []const u8) !api_types.Ensure
     else
         null;
     return out;
+}
+
+test "managed enrollment cannot downgrade in serverless read or write schema aliases" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        "{\"schema\":{\"managed_encryption\":{}},\"schema_json\":\"{}\"}",
+        "{\"read_schema\":{\"storage_mode\":\"protected_document\"},\"read_schema_json\":\"{}\"}",
+    }) |body| try std.testing.expectError(error.InvalidTableRequest, parseEnsureTableRequest(a, body));
+    for ([_][]const u8{
+        "{\"schema_json\":\"{\\\"managed_encryption\\\":{}}\"}",
+        "{\"read_schema_json\":\"{\\\"managed_encryption\\\":{}}\"}",
+    }) |body| {
+        var req = try parseEnsureTableRequest(a, body);
+        defer req.deinit(a);
+        try std.testing.expectError(error.InvalidTableSchema, @import("../catalog/storage_capabilities.zig").requireDefinition(a, req.schema_json orelse "", req.read_schema_json orelse "", ""));
+    }
 }
 
 const ServerlessIndexStatus = struct {

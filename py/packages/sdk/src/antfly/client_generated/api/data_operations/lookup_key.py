@@ -1,5 +1,5 @@
 from http import HTTPStatus
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote
 
 import httpx
@@ -20,6 +20,7 @@ def _get_kwargs(
     fields: str | Unset = UNSET,
     artifact_view: ArtifactView | Unset = UNSET,
     consistency: LookupKeyConsistency | Unset = LookupKeyConsistency.READ_INDEX,
+    decrypt: bool | Unset = False,
 ) -> dict[str, Any]:
 
     params: dict[str, Any] = {}
@@ -38,6 +39,8 @@ def _get_kwargs(
 
     params["consistency"] = json_consistency
 
+    params["decrypt"] = decrypt
+
     params = {k: v for k, v in params.items() if v is not UNSET and v is not None}
 
     _kwargs: dict[str, Any] = {
@@ -54,7 +57,7 @@ def _get_kwargs(
 
 def _parse_response(
     *, client: AuthenticatedClient | Client, response: httpx.Response
-) -> Error | LookupKeyResponse200 | None:
+) -> Any | Error | LookupKeyResponse200 | None:
     if response.status_code == 200:
         response_200 = LookupKeyResponse200.from_dict(response.json())
 
@@ -64,6 +67,10 @@ def _parse_response(
         response_400 = Error.from_dict(response.json())
 
         return response_400
+
+    if response.status_code == 403:
+        response_403 = cast(Any, None)
+        return response_403
 
     if response.status_code == 404:
         response_404 = Error.from_dict(response.json())
@@ -83,7 +90,7 @@ def _parse_response(
 
 def _build_response(
     *, client: AuthenticatedClient | Client, response: httpx.Response
-) -> Response[Error | LookupKeyResponse200]:
+) -> Response[Any | Error | LookupKeyResponse200]:
     return Response(
         status_code=HTTPStatus(response.status_code),
         content=response.content,
@@ -100,7 +107,8 @@ def sync_detailed(
     fields: str | Unset = UNSET,
     artifact_view: ArtifactView | Unset = UNSET,
     consistency: LookupKeyConsistency | Unset = LookupKeyConsistency.READ_INDEX,
-) -> Response[Error | LookupKeyResponse200]:
+    decrypt: bool | Unset = False,
+) -> Response[Any | Error | LookupKeyResponse200]:
     """Retrieve a document by key
 
     Args:
@@ -114,13 +122,14 @@ def sync_detailed(
             text. Outputs without a seed write shape (explicit external vectors,
             unit-scoped extraction children) are omitted.
         consistency (LookupKeyConsistency | Unset):  Default: LookupKeyConsistency.READ_INDEX.
+        decrypt (bool | Unset):  Default: False.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[Error | LookupKeyResponse200]
+        Response[Any | Error | LookupKeyResponse200]
     """
 
     kwargs = _get_kwargs(
@@ -129,6 +138,7 @@ def sync_detailed(
         fields=fields,
         artifact_view=artifact_view,
         consistency=consistency,
+        decrypt=decrypt,
     )
 
     response = client.get_httpx_client().request(
@@ -146,7 +156,8 @@ def sync(
     fields: str | Unset = UNSET,
     artifact_view: ArtifactView | Unset = UNSET,
     consistency: LookupKeyConsistency | Unset = LookupKeyConsistency.READ_INDEX,
-) -> Error | LookupKeyResponse200 | None:
+    decrypt: bool | Unset = False,
+) -> Any | Error | LookupKeyResponse200 | None:
     """Retrieve a document by key
 
     Args:
@@ -160,13 +171,14 @@ def sync(
             text. Outputs without a seed write shape (explicit external vectors,
             unit-scoped extraction children) are omitted.
         consistency (LookupKeyConsistency | Unset):  Default: LookupKeyConsistency.READ_INDEX.
+        decrypt (bool | Unset):  Default: False.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Error | LookupKeyResponse200
+        Any | Error | LookupKeyResponse200
     """
 
     return sync_detailed(
@@ -176,6 +188,7 @@ def sync(
         fields=fields,
         artifact_view=artifact_view,
         consistency=consistency,
+        decrypt=decrypt,
     ).parsed
 
 
@@ -187,7 +200,8 @@ async def asyncio_detailed(
     fields: str | Unset = UNSET,
     artifact_view: ArtifactView | Unset = UNSET,
     consistency: LookupKeyConsistency | Unset = LookupKeyConsistency.READ_INDEX,
-) -> Response[Error | LookupKeyResponse200]:
+    decrypt: bool | Unset = False,
+) -> Response[Any | Error | LookupKeyResponse200]:
     """Retrieve a document by key
 
     Args:
@@ -201,13 +215,14 @@ async def asyncio_detailed(
             text. Outputs without a seed write shape (explicit external vectors,
             unit-scoped extraction children) are omitted.
         consistency (LookupKeyConsistency | Unset):  Default: LookupKeyConsistency.READ_INDEX.
+        decrypt (bool | Unset):  Default: False.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[Error | LookupKeyResponse200]
+        Response[Any | Error | LookupKeyResponse200]
     """
 
     kwargs = _get_kwargs(
@@ -216,6 +231,7 @@ async def asyncio_detailed(
         fields=fields,
         artifact_view=artifact_view,
         consistency=consistency,
+        decrypt=decrypt,
     )
 
     response = await client.get_async_httpx_client().request(**kwargs)
@@ -231,7 +247,8 @@ async def asyncio(
     fields: str | Unset = UNSET,
     artifact_view: ArtifactView | Unset = UNSET,
     consistency: LookupKeyConsistency | Unset = LookupKeyConsistency.READ_INDEX,
-) -> Error | LookupKeyResponse200 | None:
+    decrypt: bool | Unset = False,
+) -> Any | Error | LookupKeyResponse200 | None:
     """Retrieve a document by key
 
     Args:
@@ -245,13 +262,14 @@ async def asyncio(
             text. Outputs without a seed write shape (explicit external vectors,
             unit-scoped extraction children) are omitted.
         consistency (LookupKeyConsistency | Unset):  Default: LookupKeyConsistency.READ_INDEX.
+        decrypt (bool | Unset):  Default: False.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Error | LookupKeyResponse200
+        Any | Error | LookupKeyResponse200
     """
 
     return (
@@ -262,5 +280,6 @@ async def asyncio(
             fields=fields,
             artifact_view=artifact_view,
             consistency=consistency,
+            decrypt=decrypt,
         )
     ).parsed

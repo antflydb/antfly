@@ -5482,6 +5482,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     ) !LoadedDescriptor {
         var projection = owned_projection;
         errdefer projection.deinit(alloc);
+        if (projection.table_storage) |settings| try settings.requireServerPrimaryAvailable();
         const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
         return .{
             .catalog_observation = projection.catalog_observation,
@@ -7213,6 +7214,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn attestSnapshotParentMode(self: *@This(), alloc: std.mem.Allocator, request: snapshot_retention.Request, expected: SchemaAttestation.RaftScope, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, mode: SnapshotCaptureMode, observer: ?snapshot_retention.CaptureObserver) !SnapshotParent {
             try self.context.ensureActive();
             if (!self.lease.active) return error.SchemaValidationRuntimeRecoveryRequired;
+            // Custody records cannot be promoted to source-proof requests.
+            if (request.managed) |managed| if (!managed.source_grant or observer == null or observer.?.record_managed == null)
+                return error.UnsupportedSnapshotFormat;
             try request.validate();
             try expected.requireBinding(self.binding);
             if (request.group_id != self.binding.fence.owner_group_id) return error.SchemaValidationJobChanged;
@@ -7240,12 +7244,22 @@ pub const ProvisionedKernelOwnerSource = struct {
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const wire = @import("antfly_local_sources").storage_db_native_raft_snapshot_contract;
-            const witness = try std.json.parseFromSliceLeaky(wire.MaterializationWitness, arena.allocator(), retained.application_manifest, .{ .ignore_unknown_fields = false, .allocate = .alloc_always, .max_value_len = 64 * 1024 });
-            try witness.requireFor(request.group_id, request.index, request.term, retained.payload_len);
+            const witness = if (request.managed != null) verified: {
+                const verify = retention.verify_witness orelse return error.UnsupportedSnapshotFormat;
+                const parsed = try verify(retention.ptr, arena.allocator(), request, retained, self.context);
+                // This parse tree is owned by the enclosing scratch arena.
+                break :verified parsed.value;
+            } else legacy: {
+                const value = try std.json.parseFromSliceLeaky(wire.MaterializationWitness, arena.allocator(), retained.application_manifest, .{ .ignore_unknown_fields = false, .allocate = .alloc_always, .max_value_len = 64 * 1024 });
+                try value.requireFor(request.group_id, request.index, request.term, retained.payload_len);
+                break :legacy value;
+            };
             const header = witness.stream.identity.schema_header orelse return error.SchemaValidationJobRequired;
             if (!std.meta.eql(header.binding, self.binding) or witness.stream.identity.origin.?.physical_root_incarnation != expected.physical_root_incarnation)
                 return error.SchemaValidationRuntimeRecoveryRequired;
-            if (observer) |capture| try capture.record(capture.ptr, retained);
+            if (observer) |capture| {
+                if (request.managed != null) try capture.record_managed.?(capture.ptr, retained, witness) else try capture.record(capture.ptr, retained);
+            }
             const normalized = try platformDeadlineContext(self.context);
             const completed = try certify(barrier.ptr, request.group_id, expected.reported_term, @max(request.index, expected.reported_applied_index), normalized.deadline_ns, normalized.cancellation);
             if (completed.incarnation == 0 or completed.term != expected.reported_term or completed.applied_index < request.index or
@@ -8880,7 +8894,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         return committed.value.response;
     }
 
-    pub fn attestNativeRestoreAcceptance(self: *ProvisionedKernelOwnerSource, a: std.mem.Allocator, group: u64, table: []const u8, descriptor: descriptor_contract.Descriptor, input: @import("restore_owner.zig").Request, expected: @import("antfly_local_sources").storage_db_native_empty_generation.Receipt, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, options: RestoreOwnerOptions, context: request_operation.RequestContext) !@import("../metadata/native_restore_acceptance.zig").Acceptance {
+    pub fn attestNativeRestoreAcceptance(self: *ProvisionedKernelOwnerSource, a: std.mem.Allocator, io: std.Io, group: u64, table: []const u8, descriptor: descriptor_contract.Descriptor, input: @import("restore_owner.zig").Request, expected: @import("antfly_local_sources").storage_db_native_empty_generation.Receipt, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, options: RestoreOwnerOptions, context: request_operation.RequestContext) !@import("../metadata/native_restore_acceptance.zig").Acceptance {
         const contract = @import("../metadata/native_restore_acceptance.zig");
         const persistence = @import("antfly_local_sources").common_topology_records.RelationPersistence;
         if (input.action != .install_native_empty or descriptor.sql_persistence == null) return error.InvalidRestoreStagingCommand;
@@ -8954,6 +8968,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         result.proof = try result.proof.sign(root, try result.digest());
         try result.requireLogical(group, input.scope.plan_digest, input.scope.digest(), input.native_empty_install.?, binding.descriptor, input.scope.target_namespace);
         try result.requireInitialized(captured.initialized, captured.boot.generation, captured.boot.instance, attempt);
+        if (captured.native_restore_pq_key_id) |key_id| {
+            const keys = @import("antfly_local_sources").storage_db_root_signing_identity;
+            var pq = (try keys.loadPqIdentity(a, io, self.replica_root_dir, root.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
+            defer std.crypto.secureZero(u8, &pq.seed);
+            try result.countersign(&pq, key_id);
+        }
         return result;
     }
 
@@ -9158,6 +9178,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         metadata_group_id: u64,
         attempt: ?@import("../metadata/native_restore_acceptance.zig").Attempt = null,
         empty_target: ?@import("../metadata/sql/relation_lifecycle/empty_target.zig").Admission = null,
+        native_restore_pq_key_id: ?[32]u8 = null,
     };
 
     fn initializedForDescriptor(self: *ProvisionedKernelOwnerSource, descriptor: descriptor_contract.Descriptor, controls: ReadControls) !@import("antfly_local_sources").common_topology_records.RelationPersistence.NativeBinding {
@@ -9273,7 +9294,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             const current = observed.attempt orelse return error.SqlRelationRecoveryIncomplete;
             break :captured .{ .number = current.number, .digest = current.digest };
         } else null;
-        return .{ .boot = boot, .initialized = signed.binding, .signing = signing, .metadata_group_id = signed.metadata_group_id, .attempt = attempt, .empty_target = if (recovering_empty) observed.empty_target else null };
+        return .{ .boot = boot, .initialized = signed.binding, .signing = signing, .metadata_group_id = signed.metadata_group_id, .attempt = attempt, .empty_target = if (recovering_empty) observed.empty_target else null, .native_restore_pq_key_id = observed.native_restore_pq_key_id };
     }
 
     /// Per-group execution selection for private metadata control. This does
@@ -9757,6 +9778,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         residency: Residency,
         controls: ReadControls,
     ) !Lease {
+        if (raw_descriptor.table_storage) |settings| try settings.requireServerPrimaryAvailable();
         var descriptor = raw_descriptor;
         descriptor.indexes_json = physical.bytes;
 
@@ -11922,6 +11944,34 @@ pub const ProvisionedKernelOwnerSource = struct {
             return self.batchGroupLocalWithDescriptor(alloc, group_id, table_name, req, descriptor.view());
         }
         return self.batchGroupLocalWithDescriptor(alloc, group_id, table_name, req, null);
+    }
+
+    pub fn readArtifactUploadFormat(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group: u64,
+        table: []const u8,
+        query: @import("antfly_local_sources").storage_db_artifact_publication_transport.UploadLookup,
+        context: request_operation.RequestContext,
+    ) !?bool {
+        const normalized = try platformDeadlineContext(context);
+        try normalized.ensureActive();
+        const control = try std.json.Stringify.valueAlloc(alloc, .{ .mode = @TypeOf(query).mode, .artifact_upload = query }, .{});
+        defer alloc.free(control);
+        const request = try table_reads.encodeStorageKernelLookupRequest(alloc, "", .{
+            .relational_topology_json = control,
+            .execution_deadline_ns = normalized.deadline_ns,
+            .cancellation = normalized.cancellation,
+        });
+        defer alloc.free(request);
+        var lease = try self.acquireControlWithControls(group, table, .{ .execution_deadline_ns = normalized.deadline_ns, .cancellation = normalized.cancellation });
+        defer lease.deinit();
+        var reply = try lease.owner().lookupJson(table, request);
+        defer reply.deinit();
+        var parsed = try std.json.parseFromSlice(?bool, alloc, reply.bytes(), .{});
+        defer parsed.deinit();
+        try normalized.ensureActive();
+        return parsed.value;
     }
 
     /// Whether the group's table maps document fields to artifact seeds.

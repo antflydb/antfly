@@ -30,6 +30,31 @@ const SocketIoReader = @import("../net/socket.zig").SocketIoReader;
 const SocketIoWriter = @import("../net/socket.zig").SocketIoWriter;
 const TlsClient = @import("client_compat.zig");
 
+pub const KeyExchangePolicy = TlsClient.KeyExchangePolicy;
+
+pub const HandshakeInfo = struct {
+    version: std.crypto.tls.ProtocolVersion,
+    group: std.crypto.tls.NamedGroup,
+
+    pub fn groupName(self: @This()) []const u8 {
+        return switch (self.group) {
+            .x25519_ml_kem768 => "X25519MLKEM768",
+            TlsClient.secp384r1_mlkem1024 => "SecP384r1MLKEM1024",
+            .secp256r1 => "secp256r1",
+            .secp384r1 => "secp384r1",
+            .x25519 => "X25519",
+            else => "unknown",
+        };
+    }
+};
+
+/// Called once on the handshake thread after the peer's Finished verifies.
+/// The hostname is borrowed for the duration of the call.
+pub const HandshakeObserver = struct {
+    context: *anyopaque,
+    record: *const fn (*anyopaque, []const u8, HandshakeInfo) void,
+};
+
 /// Minimum TLS version configuration.
 pub const TlsVersion = enum {
     tls_1_0,
@@ -78,6 +103,8 @@ pub const VerifyMode = enum {
 /// - `cipher_suites`: cipher selection is not configurable.
 pub const TlsConfig = struct {
     allocator: Allocator,
+    key_exchange_policy: KeyExchangePolicy = .compatible,
+    handshake_observer: ?HandshakeObserver = null,
     /// Unimplemented: stdlib negotiates version automatically.
     min_version: TlsVersion = .tls_1_2,
     /// Unimplemented: stdlib negotiates version automatically.
@@ -257,6 +284,7 @@ pub const TlsSession = struct {
             try TlsClient.init(&self.net_in.?.reader_iface, &self.net_out.?.writer_iface, .{
                 .host = if (verify_host) .{ .explicit = sni_host } else .{ .no_verification = {} },
                 .ca = if (verify) self.caBundleOption() else .{ .no_verification = {} },
+                .key_exchange_policy = self.config.key_exchange_policy,
                 .ssl_key_log = null,
                 // Many HTTP servers close TLS transports without sending close_notify.
                 // Higher HTTP framing still validates completeness for chunked/content-length bodies.
@@ -270,6 +298,7 @@ pub const TlsSession = struct {
             try TlsClient.init(&self.net_in.?.reader_iface, &self.net_out.?.writer_iface, .{
                 .host = if (verify_host) .{ .explicit = sni_host } else .{ .no_verification = {} },
                 .ca = if (verify) self.caBundleOption() else .{ .no_verification = {} },
+                .key_exchange_policy = self.config.key_exchange_policy,
                 .ssl_key_log = null,
                 // Many HTTP servers close TLS transports without sending close_notify.
                 // Higher HTTP framing still validates completeness for chunked/content-length bodies.
@@ -282,6 +311,11 @@ pub const TlsSession = struct {
 
         self.client = client;
         self.connected = true;
+        if (client.negotiated_group) |group| {
+            const info: HandshakeInfo = .{ .version = client.tls_version, .group = group };
+            std.log.scoped(.httpx_tls).debug("{s} {s} {s}", .{ hostname, @tagName(info.version), info.groupName() });
+            if (self.config.handshake_observer) |observer| observer.record(observer.context, hostname, info);
+        }
 
         // Scaffold: read negotiated ALPN protocol from the TLS client.
         // Zig 0.16 `std.crypto.tls.Client` does not expose this field.

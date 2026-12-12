@@ -3259,6 +3259,8 @@ const Parser = struct {
         const document = try self.documentTableOptions(columns.items.len, constraints.items.len);
         const on_commit = try self.onCommitClause();
         const tablespace = if (self.keyword(.tablespace)) try self.identifier() else null;
+        if (document.managed != null and (if_not_exists or like_tables.items.len != 0 or partition_by != null or on_commit != null or tablespace != null))
+            return self.fail(error.UnsupportedSqlShape, "protected table creation requires a fresh permanent table");
         const document_definition = try self.documentTableSchemas(document);
         var has_primary = false;
         for (constraints.items) |constraint| if (constraint == .add_unique and constraint.add_unique.primary) {
@@ -3275,7 +3277,7 @@ const Parser = struct {
         };
         try self.normalizeUniqueConstraints(&constraints);
         try self.disambiguateGeneratedConstraintLabels(constraints.items);
-        return .{ .partition_by = partition_by, .table = table, .columns = try columns.toOwnedSlice(self.alloc), .constraints = try constraints.toOwnedSlice(self.alloc), .like_tables = try like_tables.toOwnedSlice(self.alloc), .if_not_exists = if_not_exists, .tablespace = tablespace, .document = document_definition, .on_commit = on_commit };
+        return .{ .partition_by = partition_by, .table = table, .columns = try columns.toOwnedSlice(self.alloc), .constraints = try constraints.toOwnedSlice(self.alloc), .like_tables = try like_tables.toOwnedSlice(self.alloc), .if_not_exists = if_not_exists, .tablespace = tablespace, .document = document_definition, .managed_encryption = document.managed, .on_commit = on_commit };
     }
 
     fn partitionBound(self: *Parser) Error!ast.PartitionBound {
@@ -3294,19 +3296,24 @@ const Parser = struct {
         return .{ .lower = lower, .upper = try self.partitionBound() };
     }
 
-    const DocumentOptions = struct { enabled: bool = false, default_type: ?[]const u8 = null, enforce_types: bool = false };
+    const DocumentOptions = struct { enabled: bool = false, default_type: ?[]const u8 = null, enforce_types: bool = false, managed: ?ast.ManagedEncryption = null };
 
     fn documentTableOptions(self: *Parser, columns: usize, constraints: usize) Error!DocumentOptions {
         var result: DocumentOptions = .{};
         if (!self.keyword(.with)) return result;
         try self.expect(.lparen);
-        var seen: u3 = 0;
+        const Mode = enum { document, protected_document, protected_relational };
+        var mode: ?Mode = null;
+        var grants: ?[]const u8 = null;
+        var primary_policy: ?[16]u8 = null;
+        var enrollment_id: ?[16]u8 = null;
+        var seen: u6 = 0;
         while (true) {
             try self.node();
             if (!self.ddlWord("antfly")) return self.fail(error.UnsupportedSqlShape, "unknown CREATE TABLE storage option namespace");
             try self.expect(.dot);
             const option = try self.identifier();
-            const bit: u3 = if (std.mem.eql(u8, option, "storage_mode")) 1 else if (std.mem.eql(u8, option, "default_type")) 2 else if (std.mem.eql(u8, option, "enforce_types")) 4 else return self.fail(error.UnsupportedSqlShape, "unknown Antfly table option");
+            const bit: u6 = if (std.mem.eql(u8, option, "storage_mode")) 1 else if (std.mem.eql(u8, option, "default_type")) 2 else if (std.mem.eql(u8, option, "enforce_types")) 4 else if (std.mem.eql(u8, option, "managed_encryption")) 8 else if (std.mem.eql(u8, option, "primary_key_policy")) 16 else if (std.mem.eql(u8, option, "enrollment_id")) 32 else return self.fail(error.UnsupportedSqlShape, "unknown Antfly table option");
             if (seen & bit != 0) return self.fail(error.SqlInvalidParameterValue, "duplicate Antfly table option");
             seen |= bit;
             try self.expect(.eq);
@@ -3316,17 +3323,44 @@ const Parser = struct {
                 if (!self.peek(.string)) return self.fail(error.InvalidSqlSyntax, "Antfly table option requires a string");
                 const value_ = self.tokens[self.pos].text;
                 self.pos += 1;
-                if (bit == 1) {
-                    if (!std.mem.eql(u8, value_, "document")) return self.fail(error.UnsupportedSqlShape, "explicit Antfly storage options require document mode");
-                    result.enabled = true;
-                } else result.default_type = try self.alloc.dupe(u8, value_);
+                switch (bit) {
+                    1 => mode = std.meta.stringToEnum(Mode, value_) orelse return self.fail(error.UnsupportedSqlShape, "unsupported Antfly table storage mode"),
+                    2 => result.default_type = try self.alloc.dupe(u8, value_),
+                    16 => primary_policy = try self.managedTableId(value_),
+                    32 => enrollment_id = try self.managedTableId(value_),
+                    8 => grants = try self.alloc.dupe(u8, value_),
+                    else => unreachable,
+                }
             }
             if (!self.take(.comma)) break;
         }
         try self.expect(.rparen);
-        if (!result.enabled) return self.fail(error.InvalidSqlSyntax, "document options require antfly.storage_mode = 'document'");
+        const selected = mode orelse return self.fail(error.InvalidSqlSyntax, "Antfly table options require an explicit storage mode");
+        if (selected != .document) {
+            if (seen & 6 != 0 or constraints != 0 or (selected == .protected_document and columns != 0)) return self.fail(error.UnsupportedSqlShape, "unsupported protected table definition");
+            if ((primary_policy == null) != (enrollment_id == null))
+                return self.fail(error.SqlInvalidParameterValue, "cluster enrollment requires both antfly.primary_key_policy and antfly.enrollment_id");
+            result.managed = .{
+                .relational = selected == .protected_relational,
+                .grants_json = grants orelse return self.fail(error.InvalidSqlSyntax, "protected tables require antfly.managed_encryption"),
+                .cluster = if (primary_policy) |policy| .{ .primary_policy = policy, .enrollment_id = enrollment_id.? } else null,
+            };
+            return result;
+        }
+        if (grants != null or primary_policy != null or enrollment_id != null) return self.fail(error.UnsupportedSqlShape, "managed encryption requires a protected table owner");
+        result.enabled = true;
         if (columns != 0 or constraints != 0) return self.fail(error.UnsupportedSqlShape, "document tables declare DOCUMENT SCHEMA rather than SQL row columns or constraints");
         return result;
+    }
+
+    fn managedTableId(self: *Parser, encoded: []const u8) Error![16]u8 {
+        var id: [16]u8 = undefined;
+        if (encoded.len != 32) return self.fail(error.SqlInvalidParameterValue, "managed table IDs require 32 lowercase hexadecimal digits");
+        for (encoded) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f'))
+            return self.fail(error.SqlInvalidParameterValue, "managed table IDs require 32 lowercase hexadecimal digits");
+        _ = std.fmt.hexToBytes(&id, encoded) catch return self.fail(error.SqlInvalidParameterValue, "invalid managed table ID");
+        if (std.mem.allEqual(u8, &id, 0)) return self.fail(error.SqlInvalidParameterValue, "managed table IDs must be nonzero");
+        return id;
     }
 
     fn documentTableSchemas(self: *Parser, options: DocumentOptions) Error!?*const ast.DocumentTable {
@@ -5735,6 +5769,7 @@ const Parser = struct {
                 if (self.tableAsAhead()) return .{ .catalog_ddl = (try self.populationDdl(.create_table_as, persistence)).ddl() };
                 var create = try self.createTable();
                 create.persistence = persistence;
+                if (create.managed_encryption != null and persistence != .permanent) return self.fail(error.UnsupportedSqlShape, "protected table creation requires permanent storage");
                 if (create.on_commit != null and persistence != .temporary) return self.fail(error.SqlInvalidTableDefinition, "ON COMMIT can only be used on temporary tables");
                 return .{ .create_table = create };
             }

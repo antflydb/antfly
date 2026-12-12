@@ -32,6 +32,10 @@ const max_file_bytes: u64 = 1 << 40;
 const frozen = @import("antfly_local_sources").storage_db_relational_frozen_contract;
 const frozen_header_bytes = wire.frozen_header_bytes;
 const frozen_magic = wire.frozen_magic;
+pub const managed_magic = wire.managed_magic;
+const lsm = @import("antfly_local_sources").storage_lsm_backend;
+const checkpoint_format = lsm.checkpoint_format;
+const protocol = @import("../../common/data_raft_protocol.zig");
 pub const Identity = wire.Identity;
 pub const StreamReceipt = wire.StreamReceipt;
 pub const MaterializationWitness = wire.MaterializationWitness;
@@ -43,6 +47,8 @@ pub const Capture = struct {
     primary: core.PinnedStoreSnapshot,
 
     archive: ?Frozen = null,
+    /// Durable group-wide decoder agreement. A bare capture has no such grant.
+    activated_protocol: u16 = 0,
 
     pub const Frozen = struct {
         primary: core.PinnedStoreSnapshot,
@@ -50,9 +56,20 @@ pub const Capture = struct {
         release: *const fn (*anyopaque) void,
     };
 
-    pub fn encodedSize(self: *const Capture) !u64 {
+    fn managedWire(self: *const Capture) !bool {
         try self.identity.validate();
         if ((self.archive != null) != (self.identity.frozen_base != null)) return error.InvalidSnapshot;
+        const managed = try isManagedCheckpoint(&self.primary);
+        if (self.archive) |*archive| {
+            if (try isManagedCheckpoint(&archive.primary) != managed) return error.UnsupportedSnapshotFormat;
+        }
+        if (managed and self.activated_protocol < protocol.native_managed_snapshot_protocol_version)
+            return error.UnsupportedSnapshotFormat;
+        return managed;
+    }
+
+    pub fn encodedSize(self: *const Capture) !u64 {
+        _ = try self.managedWire();
         var size: u64 = header_size + 32 + try checkpointSize(self.io, &self.primary);
         if (self.identity.origin != null) size += try self.originSize();
         if (self.archive) |*archive| size = try std.math.add(u64, size, 8 + try checkpointSize(self.io, &archive.primary));
@@ -86,11 +103,11 @@ pub const Capture = struct {
 
     pub fn writeWithReceipt(self: *Capture, writer: *std.Io.Writer, cancellation: Cancellation) !StreamReceipt {
         try cancellation.check();
-        try self.identity.validate();
-        if ((self.archive != null) != (self.identity.frozen_base != null)) return error.InvalidSnapshot;
+        const managed = try self.managedWire();
         const count = try checkpointCount(&self.primary);
+        const frozen_count = if (self.archive) |*archive| try checkpointCount(&archive.primary) else 0;
         var header: [header_size]u8 = @splat(0);
-        @memcpy(header[0..8], if (self.archive != null) frozen_magic else if (self.identity.origin != null) "NRSP2\x00\x00\x00" else "NRSP1\x00\x00\x00");
+        @memcpy(header[0..8], if (managed) managed_magic else if (self.archive != null) frozen_magic else if (self.identity.origin != null) "NRSP2\x00\x00\x00" else "NRSP1\x00\x00\x00");
         std.mem.writeInt(u64, header[8..16], self.identity.group_id, .little);
         header[16..40].* = self.identity.namespace;
         std.mem.writeInt(u64, header[wire.through_index_offset..][0..8], self.identity.through_index, .little);
@@ -121,7 +138,7 @@ pub const Capture = struct {
         try writeCheckpoint(self.alloc, self.io, &self.primary, writer, &overall, cancellation);
         if (self.archive) |*archive| {
             var archive_count: [8]u8 = undefined;
-            std.mem.writeInt(u64, &archive_count, try checkpointCount(&archive.primary), .little);
+            std.mem.writeInt(u64, &archive_count, frozen_count, .little);
             try emit(writer, &overall, &archive_count);
             try writeCheckpoint(self.alloc, self.io, &archive.primary, writer, &overall, cancellation);
         }
@@ -133,17 +150,31 @@ pub const Capture = struct {
     }
 };
 
+fn isManagedCheckpoint(primary: *const core.PinnedStoreSnapshot) !bool {
+    if (primary.* != .lsm) return error.UnsupportedSnapshotFormat;
+    const checkpoint = &primary.lsm;
+    const managed = checkpoint.directory_key_envelope != null;
+    if (checkpoint_format.isManagedVersion(checkpoint.artifactVersion()) != managed) return error.InvalidSnapshot;
+    if (checkpoint.directory_key_envelope) |wrapped| {
+        if (wrapped.len == 0 or wrapped.len > checkpoint_format.max_managed_key_bytes or checkpoint.manifest_bytes.len > checkpoint_format.max_manifest_bytes)
+            return error.InvalidSnapshot;
+    }
+    return managed;
+}
+
 fn checkpointCount(primary: *const core.PinnedStoreSnapshot) !u64 {
-    return switch (primary.*) {
-        .lsm => |checkpoint| if (checkpoint.run_ids.len < max_files) checkpoint.run_ids.len + 1 else error.SnapshotTooLarge,
-        .logical => error.UnsupportedSnapshotFormat,
-    };
+    if (primary.* != .lsm) return error.UnsupportedSnapshotFormat;
+    const checkpoint = &primary.lsm;
+    const controls = checkpoint.controlFileCount();
+    if (checkpoint.run_ids.len > max_files - controls) return error.SnapshotTooLarge;
+    return checkpoint.run_ids.len + controls;
 }
 
 fn checkpointSize(io: std.Io, primary: *const core.PinnedStoreSnapshot) !u64 {
     _ = try checkpointCount(primary);
     const checkpoint = &primary.lsm;
-    var size: u64 = 48 + checkpoint.manifest_bytes.len;
+    var size: u64 = 0;
+    for (0..checkpoint.controlFileCount()) |i| size += 48 + checkpoint.controlFile(i).bytes.len;
     for (checkpoint.run_paths) |path| {
         var file = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer file.close(io);
@@ -167,7 +198,9 @@ fn writeCheckpoint(alloc: std.mem.Allocator, io: std.Io, primary: *const core.Pi
             return a.id < b.id;
         }
     }.less);
-    try emitBytes(writer, overall, 0, checkpoint.manifest_bytes);
+    // ID zero is reserved for the ordered control prefix. In NRSP4 its
+    // second frame carries the bounded wrapped key, ahead of all run frames.
+    for (0..checkpoint.controlFileCount()) |i| try emitBytes(writer, overall, 0, checkpoint.controlFile(i).bytes);
     var previous: u64 = 0;
     var buffer: [64 * 1024]u8 = undefined;
     for (entries) |entry| {
@@ -200,7 +233,6 @@ fn writeCheckpoint(alloc: std.mem.Allocator, io: std.Io, primary: *const core.Pi
 }
 
 test "native Raft snapshot origin emission waits for the durable group decoder barrier" {
-    const protocol = @import("../../common/data_raft_protocol.zig");
     for (0..protocol.native_snapshot_origin_protocol_version) |version|
         try std.testing.expect(!protocol.nativeSnapshotOriginEnabled(@intCast(version)));
     try std.testing.expect(protocol.nativeSnapshotOriginEnabled(protocol.native_snapshot_origin_protocol_version));
@@ -260,20 +292,42 @@ pub fn loadInstalledOrigin(alloc: std.mem.Allocator, io: std.Io, root: []const u
 }
 
 pub const identity = wire.decodeIdentity;
+pub const max_identity_prefix = wire.max_identity_prefix;
+pub const identityPrefixSize = wire.identityPrefixSize;
+pub const identityPrefix = wire.identityPrefix;
 
 /// Extracts only deterministic manifest/run names into an unpublished, empty
 /// generation owned by the caller. No corpus-sized allocation or trusted path
 /// from the sender. On failure the caller discards the staged generation.
 pub fn extract(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, root: []const u8, expected: Identity, cancellation: Cancellation) !void {
+    return extractWithKeys(alloc, io, raw, root, expected, null, cancellation);
+}
+
+pub const ManagedCutKeys = wire.ManagedCutKeys;
+
+/// Stage the source ciphertext for read-only use by a replica transfer owner.
+/// The current cut is staged in primary-lsm beside any frozen archive, so
+/// each sealed tree can be republished under independent receiver keys.
+/// The caller supplies both authoritative key contexts and verifies DB state.
+pub fn extractManaged(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, root: []const u8, expected: Identity, activated_protocol: u16, keys: ManagedCutKeys, cancellation: Cancellation) !void {
+    if (activated_protocol < protocol.native_managed_snapshot_protocol_version) return error.UnsupportedSnapshotFormat;
+    return extractWithKeys(alloc, io, raw, root, expected, keys, cancellation);
+}
+
+fn extractWithKeys(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, root: []const u8, expected: Identity, keys: ?ManagedCutKeys, cancellation: Cancellation) !void {
     try cancellation.check();
     const actual = try identity(raw);
     if (!std.meta.eql(actual, expected)) return error.InvalidSnapshot;
+    if (std.mem.startsWith(u8, raw, managed_magic) != (keys != null)) return error.UnsupportedSnapshotFormat;
+    if (keys) |provided| if ((actual.frozen_base != null) != (provided.frozen != null)) return error.InvalidSnapshot;
     const count = std.mem.readInt(u64, raw[64..72], .little);
     if (count == 0 or count > max_files) return error.InvalidSnapshot;
     var overall = Sha.init(.{});
     var offset: usize = header_size + @as(usize, @intCast(std.mem.readInt(u64, raw[72..80], .little)));
     overall.update(raw[0..offset]);
-    offset = try extractCheckpoint(alloc, io, raw, offset, count, root, &overall, cancellation);
+    const managed_primary = if (keys != null) try std.fs.path.join(alloc, &.{ root, core.primary_lsm_checkpoint_directory_name }) else null;
+    defer if (managed_primary) |path| alloc.free(path);
+    offset = try extractCheckpoint(alloc, io, raw, offset, count, managed_primary orelse root, if (keys) |provided| provided.primary else null, &overall, cancellation);
     if (actual.frozen_base) |base| {
         if (raw.len - offset < 8 + 32) return error.InvalidSnapshot;
         const archive_count = std.mem.readInt(u64, raw[offset..][0..8], .little);
@@ -281,7 +335,7 @@ pub fn extract(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, root: []co
         offset += 8;
         const archive = try frozen.installedPathAlloc(alloc, root, base.scope);
         defer alloc.free(archive);
-        offset = try extractCheckpoint(alloc, io, raw, offset, archive_count, archive, &overall, cancellation);
+        offset = try extractCheckpoint(alloc, io, raw, offset, archive_count, archive, if (keys) |provided| provided.frozen else null, &overall, cancellation);
     }
     if (raw.len - offset != 32) return error.InvalidSnapshot;
     var digest: [32]u8 = undefined;
@@ -291,10 +345,12 @@ pub fn extract(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, root: []co
     try fs.syncDirPortable(io, root);
 }
 
-fn extractCheckpoint(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, start: usize, count: u64, root: []const u8, overall: *Sha, cancellation: Cancellation) !usize {
-    if (count == 0 or count > max_files) return error.InvalidSnapshot;
+fn extractCheckpoint(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, start: usize, count: u64, root: []const u8, key: ?lsm.DirectoryKey, overall: *Sha, cancellation: Cancellation) !usize {
+    const controls: usize = if (key != null) 2 else 1;
+    if (count < controls or count > max_files) return error.InvalidSnapshot;
     var offset = start;
     var previous: u64 = 0;
+    var manifest: []const u8 = &.{};
     const runs = try std.fmt.allocPrint(alloc, "{s}/runs", .{root});
     defer alloc.free(runs);
     try fs.createDirPathPortable(io, runs);
@@ -305,11 +361,23 @@ fn extractCheckpoint(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, star
         const size = std.mem.readInt(u64, raw[offset + 8 ..][0..8], .little);
         overall.update(raw[offset..][0..16]);
         offset += 16;
-        if ((index == 0 and id != 0) or (index > 0 and id <= previous) or size > max_file_bytes or size > raw.len - offset - 64) return error.InvalidSnapshot;
+        if ((index < controls and id != 0) or (index >= controls and id <= previous) or size > max_file_bytes or size > raw.len - offset - 64) return error.InvalidSnapshot;
         previous = id;
         const end = offset + @as(usize, @intCast(size));
+        const wrapped_key = key != null and index == 1;
+        if (index == 0) {
+            manifest = raw[offset..end];
+            if (checkpoint_format.isManagedVersion(checkpoint_format.version(manifest)) != (key != null)) return error.InvalidSnapshot;
+            if (key != null and size > checkpoint_format.max_manifest_bytes) return error.InvalidSnapshot;
+        } else if (wrapped_key) {
+            if (size == 0 or size > checkpoint_format.max_managed_key_bytes) return error.InvalidSnapshot;
+        }
+        const payload = raw[offset..end];
         var hash = Sha.init(.{});
-        const path = if (index == 0) try std.fmt.allocPrint(alloc, "{s}/manifest.bin", .{root}) else try std.fmt.allocPrint(alloc, "{s}/{d}.tbl", .{ runs, id });
+        const path = if (index < controls)
+            try std.fs.path.join(alloc, &.{ root, if (wrapped_key) checkpoint_format.managed_key_file else "manifest.bin" })
+        else
+            try std.fmt.allocPrint(alloc, "{s}/{d}.tbl", .{ runs, id });
         defer alloc.free(path);
         var file = try fs.createFilePortable(io, path, .{ .exclusive = true });
         defer file.close(io);
@@ -326,6 +394,7 @@ fn extractCheckpoint(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, star
         var digest: [32]u8 = undefined;
         hash.final(&digest);
         if (!std.mem.eql(u8, &digest, raw[offset..][0..32])) return error.InvalidSnapshot;
+        if (wrapped_key) try checkpoint_format.verifyManagedControls(alloc, key.?, payload, manifest);
         overall.update(raw[offset..][0..32]);
         offset += 32;
         try writer.end();
@@ -334,6 +403,153 @@ fn extractCheckpoint(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, star
     try fs.syncDirPortable(io, runs);
     try fs.syncDirPortable(io, root);
     return offset;
+}
+
+test "relational index system native Raft snapshot transfers authenticated managed primary and frozen controls after the peer barrier" {
+    const local = @import("antfly_local_sources");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "wrap.json", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "wrap.json", a);
+    defer a.free(key_path);
+    const root = try std.fs.path.join(a, &.{ std.fs.path.dirname(key_path).?, "primary" });
+    defer a.free(root);
+    var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = key_path };
+    const source_key = lsm.DirectoryKey{ .io = io, .provider = ring.provider(), .owner = "test-group-22", .wal_cipher = .aes256_gcm };
+    var backend = try lsm.Backend.open(a, root, .{ .directory_key = source_key });
+    defer backend.close();
+    try backend.ingestSortedTableEntries(&.{.{ .key = "active-row", .value = "private-active-value" }});
+    const ns: local.storage_db_doc_identity.Namespace = .{ .table_id = 21, .shard_id = 22, .range_id = 23 };
+    var namespace: [24]u8 = undefined;
+    local.storage_db_doc_identity.encodeNamespace(&namespace, ns);
+    const required = protocol.native_managed_snapshot_protocol_version;
+    var capture: Capture = .{
+        .alloc = a,
+        .io = io,
+        .identity = .{ .group_id = 22, .namespace = namespace, .through_index = 10, .native_index = 0, .native_term = 0 },
+        .primary = .{ .lsm = try backend.pinNativeCheckpoint() },
+        .activated_protocol = required - 1,
+    };
+    defer capture.deinit();
+    try std.testing.expectEqual(checkpoint_format.managed_aes_version, capture.primary.lsm.artifactVersion());
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, capture.encodedSize());
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, capture.write(&output.writer, .none));
+    try std.testing.expectEqual(@as(usize, 0), output.written().len);
+
+    capture.activated_protocol = required;
+    const receipt = try capture.writeWithReceipt(&output.writer, .none);
+    const raw = output.written();
+    try std.testing.expectEqualStrings(managed_magic, raw[0..8]);
+    try std.testing.expectEqual(try capture.encodedSize(), raw.len);
+    try std.testing.expectEqualDeep(capture.identity, try identity(raw));
+    try std.testing.expect(std.mem.indexOf(u8, raw, "private-active-value") == null);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const base = std.fs.path.dirname(root).?;
+    const destination = try std.fs.path.join(scratch, &.{ base, "received" });
+    const keys = ManagedCutKeys{ .primary = source_key };
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, extract(a, io, raw, destination, receipt.identity, .none));
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, extractManaged(a, io, raw, destination, receipt.identity, required - 1, keys, .none));
+    try extractManaged(a, io, raw, destination, receipt.identity, required, keys, .none);
+    const staged_root = try std.fs.path.join(scratch, &.{ destination, core.primary_lsm_checkpoint_directory_name });
+    _ = try expectManagedSnapshotRow(staged_root, source_key, "active-row", "private-active-value");
+
+    var other = source_key;
+    other.owner = "other-group";
+    const wrong_owner = try std.fs.path.join(scratch, &.{ base, "wrong-owner" });
+    try std.testing.expectError(error.CorruptInput, extractManaged(a, io, raw, wrong_owner, receipt.identity, required, .{ .primary = other }, .none));
+    // Even a writer able to recompute both public stream hashes cannot forge
+    // a KMS-bound envelope. The first encrypted run has not been extracted.
+    const damaged = try scratch.dupe(u8, raw);
+    const envelope_frame = header_size + 48 + capture.primary.lsm.manifest_bytes.len;
+    const data = envelope_frame + 16;
+    const digest = data + capture.primary.lsm.directory_key_envelope.?.len;
+    damaged[digest - 1] ^= 1;
+    Sha.hash(damaged[data..digest], damaged[digest..][0..32], .{});
+    Sha.hash(damaged[0 .. damaged.len - 32], damaged[damaged.len - 32 ..][0..32], .{});
+    const corrupt = try std.fs.path.join(scratch, &.{ base, "bad-envelope" });
+    try std.testing.expectError(error.CorruptInput, extractManaged(a, io, damaged, corrupt, receipt.identity, required, keys, .none));
+    const run_path = try std.fmt.allocPrint(scratch, "{s}/{s}/runs/{d}.tbl", .{ corrupt, core.primary_lsm_checkpoint_directory_name, capture.primary.lsm.run_ids[0] });
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, run_path, .{}));
+    const malformed = try std.fs.path.join(scratch, &.{ base, "bad-frame" });
+    std.mem.writeInt(u64, damaged[envelope_frame..][0..8], 1, .little);
+    try std.testing.expectError(error.InvalidSnapshot, extractManaged(a, io, damaged, malformed, receipt.identity, required, keys, .none));
+
+    // A valid wrapped key for another physical store under the same owner
+    // still has to authenticate this snapshot's sealed manifest.
+    const unrelated_path = try std.fs.path.join(scratch, &.{ base, "unrelated-store" });
+    var unrelated = try lsm.Backend.open(a, unrelated_path, .{ .directory_key = source_key });
+    defer unrelated.close();
+    @memcpy(damaged, raw);
+    @memcpy(damaged[data..digest], unrelated.directory_key_envelope.?);
+    Sha.hash(damaged[data..digest], damaged[digest..][0..32], .{});
+    Sha.hash(damaged[0 .. damaged.len - 32], damaged[damaged.len - 32 ..][0..32], .{});
+    const swapped = try std.fs.path.join(scratch, &.{ base, "swapped" });
+    try std.testing.expectError(error.AuthenticationFailed, extractManaged(a, io, damaged, swapped, receipt.identity, required, keys, .none));
+
+    const archive_source = try std.fs.path.join(scratch, &.{ base, "previous" });
+    var archive_key = source_key;
+    archive_key.owner = "test-group-22-frozen";
+    var history = try lsm.Backend.open(a, archive_source, .{ .directory_key = archive_key });
+    defer history.close();
+    try history.ingestSortedTableEntries(&.{.{ .key = "historical-row", .value = "private-history-value" }});
+    capture.identity.origin = .{ .physical_root_incarnation = 11, .namespace = ns, .authority = null, .applied = null, .schema_header = null, .transaction_directory = null, .schema_outcomes = null };
+    capture.identity.frozen_base = .{ .scope = @splat(1), .population = @splat(2), .content = @splat(3), .rows = 1, .namespace = ns };
+    capture.archive = .{ .primary = .{ .lsm = try history.pinNativeCheckpoint() }, .owner = &history, .release = struct {
+        fn release(_: *anyopaque) void {}
+    }.release };
+    defer {
+        capture.archive.?.primary.deinit();
+        capture.archive = null;
+    }
+    var archived: std.Io.Writer.Allocating = .init(a);
+    defer archived.deinit();
+    _ = try capture.writeWithReceipt(&archived.writer, .none);
+    try std.testing.expectEqual(try capture.encodedSize(), archived.written().len);
+    try std.testing.expectEqualDeep(capture.identity, try identity(archived.written()));
+    const both = try std.fs.path.join(scratch, &.{ base, "received-with-history" });
+    try std.testing.expectError(error.InvalidSnapshot, extractManaged(a, io, archived.written(), both, capture.identity, required, keys, .none));
+    try extractManaged(a, io, archived.written(), both, capture.identity, required, .{ .primary = source_key, .frozen = archive_key }, .none);
+    const current_root = try std.fs.path.join(scratch, &.{ both, core.primary_lsm_checkpoint_directory_name });
+    const frozen_root = try frozen.installedPathAlloc(scratch, both, capture.identity.frozen_base.?.scope);
+    try tmp.dir.writeFile(io, .{ .sub_path = "local-wrap.json", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    const local_key_path = try tmp.dir.realPathFileAlloc(io, "local-wrap.json", scratch);
+    var local_ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = local_key_path };
+    const cuts = [_]struct { source_root: []const u8, source_key: lsm.DirectoryKey, destination: []const u8, row: []const u8, value: []const u8 }{
+        .{ .source_root = current_root, .source_key = source_key, .destination = "follower-current", .row = "active-row", .value = "private-active-value" },
+        .{ .source_root = frozen_root, .source_key = archive_key, .destination = "follower-frozen", .row = "historical-row", .value = "private-history-value" },
+    };
+    var local_store_ids: [cuts.len][16]u8 = undefined;
+    for (cuts, &local_store_ids) |cut, *local_id| {
+        const old_id = try expectManagedSnapshotRow(cut.source_root, cut.source_key, cut.row, cut.value);
+        const new_key: lsm.DirectoryKey = .{ .io = io, .owner = cut.destination, .provider = local_ring.provider() };
+        const new_root = try std.fs.path.join(scratch, &.{ base, cut.destination });
+        try local.storage_db_native_backup.republishManagedPrimary(a, io, cut.source_root, cut.source_key, new_root, new_key, .none);
+        local_id.* = try expectManagedSnapshotRow(new_root, new_key, cut.row, cut.value);
+        try std.testing.expect(!std.mem.eql(u8, &old_id, local_id));
+        var old_key = new_key;
+        old_key.provider = ring.provider();
+        try std.testing.expectError(error.CorruptInput, expectManagedSnapshotRow(new_root, old_key, cut.row, cut.value));
+    }
+    try std.testing.expect(!std.mem.eql(u8, &local_store_ids[0], &local_store_ids[1]));
+}
+
+fn expectManagedSnapshotRow(root: []const u8, key: lsm.DirectoryKey, row: []const u8, value: []const u8) ![16]u8 {
+    var opened = try lsm.Backend.open(std.testing.allocator, root, .{ .directory_key = key, .backend = .{ .read_only = true, .create_if_missing = false } });
+    defer opened.close();
+    var read = try opened.beginRead();
+    defer read.abort();
+    try std.testing.expectEqualStrings(value, try read.get(.{}, row));
+    return opened.options.wal_protection.?.scope_id;
 }
 
 test "relational index system native Raft snapshot preserves exact typed primary and later writes are excluded" {
@@ -483,6 +699,14 @@ test "relational index system native Raft snapshot preserves exact typed primary
 }
 
 test "relational index system native Raft snapshot transfers the frozen archive under the staged primary" {
+    try exerciseFrozenTransfer(false);
+}
+
+test "relational index system native Raft snapshot verifies and publishes a managed follower with its independent frozen history" {
+    try exerciseFrozenTransfer(true);
+}
+
+fn exerciseFrozenTransfer(managed: bool) !void {
     const local = @import("antfly_local_sources");
     const DB = local.storage_db_mod.DB;
     const a = std.testing.allocator;
@@ -496,12 +720,36 @@ test "relational index system native Raft snapshot transfers the frozen archive 
     const primary_path = try std.fs.path.join(scratch, &.{ root, "source" });
     const target_path = try std.fs.path.join(scratch, &.{ root, "staged" });
     const ns: local.storage_db_doc_identity.Namespace = .{ .table_id = 21, .shard_id = 22, .range_id = 23 };
-    const opts: local.storage_db_mod.OpenOptions = .{
+    var opts: local.storage_db_mod.OpenOptions = .{
         .identity_namespace = ns,
         .primary_backend = .{ .lsm = .{} },
         .start_index_workers = false,
         .start_optional_runtimes = false,
     };
+    const fixture = struct {
+        fn keyring(dir: std.Io.Dir, file: []const u8, digit: u8, arena: std.mem.Allocator) !local.common_secret_keyring.Keyring {
+            const path = try dir.realPathFileAlloc(std.testing.io, ".", arena);
+            var key: [64]u8 = @splat(digit);
+            const bytes = try std.fmt.allocPrint(arena, "{{\"active\":\"a\",\"keys\":[{{\"id\":\"a\",\"key\":\"{s}\"}}]}}", .{&key});
+            defer std.crypto.secureZero(u8, &key);
+            try dir.writeFile(std.testing.io, .{ .sub_path = file, .data = bytes });
+            return .{ .alloc = std.testing.allocator, .io = std.testing.io, .path = try std.fs.path.join(arena, &.{ path, file }) };
+        }
+    };
+    var source_ring: local.common_secret_keyring.Keyring = undefined;
+    var target_ring: local.common_secret_keyring.Keyring = undefined;
+    var transfer: @import("native_snapshot_receiver.zig").Managed = undefined;
+    if (managed) {
+        source_ring = try fixture.keyring(temp.dir, "source-ring", 'a', scratch);
+        target_ring = try fixture.keyring(temp.dir, "target-ring", 'b', scratch);
+        transfer = .{
+            .source = .{ .primary = .{ .provider = source_ring.provider(), .owner = "source-current", .io = io }, .frozen = .{ .provider = source_ring.provider(), .owner = "source-frozen", .io = io } },
+            .destination = .{ .primary = .{ .provider = target_ring.provider(), .owner = "recipient-current", .io = io }, .frozen = .{ .provider = target_ring.provider(), .owner = "recipient-frozen", .io = io } },
+            .activated_protocol = protocol.native_managed_snapshot_protocol_version,
+        };
+        opts.primary_backend.lsm.directory_key = transfer.source.primary;
+        opts.frozen_directory_key = transfer.source.frozen;
+    }
     const population = local.storage_db_relational_population_contract;
     const stage = local.storage_db_restore_staging_contract;
     const adapter = @import("../../storage/server_db_adapter.zig");
@@ -540,7 +788,9 @@ test "relational index system native Raft snapshot transfers the frozen archive 
     const binding = try frozen.Binding.fromProgress(historical);
     const archive_path = try frozen.importPathAlloc(scratch, primary_path, binding.scope);
     {
-        var archive = try DB.open(a, archive_path, opts);
+        var archive_options = opts;
+        if (managed) archive_options.primary_backend.lsm.directory_key = transfer.source.frozen;
+        var archive = try DB.open(a, archive_path, archive_options);
         defer archive.close();
         try archive.core.store.put(stage.key, try historical.encode(scratch));
         try archive.core.store.put("snapshot-transfer-fixture", "historical");
@@ -566,28 +816,94 @@ test "relational index system native Raft snapshot transfers the frozen archive 
     try source.core.store.put("snapshot-transfer-fixture", "current");
     var capture = try adapter.captureSnapshot(&source, 22, 10);
     defer capture.deinit();
+    if (managed) capture.activated_protocol = transfer.activated_protocol;
 
     var output: std.Io.Writer.Allocating = .init(a);
     defer output.deinit();
     const receipt = try capture.writeWithReceipt(&output.writer, .none);
     try std.testing.expectEqual(try capture.encodedSize(), output.written().len);
     try std.testing.expectEqualDeep(receipt.identity, try identity(output.written()));
-    try std.testing.expectEqualStrings(frozen_magic, output.written()[0..8]);
-    try extract(a, io, output.written(), target_path, receipt.identity, .none);
-    var restored = try DB.open(a, target_path, .{ .open_mode = .query_readonly, .primary_only_readonly = true, .identity_namespace = ns });
-    defer restored.close();
-    try adapter.verifySnapshot(&restored, receipt.identity);
-    var unpaired = receipt.identity;
-    unpaired.frozen_base = null;
-    try std.testing.expectError(error.InvalidSnapshot, adapter.verifySnapshot(&restored, unpaired));
-    var retained = try restored.openPublishedFrozenImage(binding, .none);
-    defer retained.close();
-    const current = try restored.core.store.get(a, "snapshot-transfer-fixture");
-    defer a.free(current);
-    try std.testing.expectEqualStrings("current", current);
-    const value = try retained.core.store.get(a, "snapshot-transfer-fixture");
-    defer a.free(value);
-    try std.testing.expectEqualStrings("historical", value);
+    var read_opts: local.storage_db_mod.OpenOptions = .{ .open_mode = .query_readonly, .primary_only_readonly = true, .identity_namespace = ns };
+    if (managed) {
+        const receiver = @import("native_snapshot_receiver.zig");
+        var preparation = try receiver.beginPreparation(a, io, target_path, transfer);
+        defer preparation.deinit();
+        const range = source.getRange();
+        const expected: receiver.Receipt = .{ .namespace = receipt.identity.namespace, .group_id = 22, .applied_index = 10, .range_start = range.start, .range_end = range.end, .root_generation = 3 };
+        var invalid = expected;
+        invalid.range_start = "unrelated-range";
+        {
+            var rejected = try preparation.beginStaging();
+            defer rejected.deinit();
+            try std.testing.expectError(error.InvalidSnapshot, receiver.prepare(a, io, output.written(), invalid, &preparation, &rejected, transfer, .none));
+        }
+        {
+            var rejected = try preparation.beginStaging();
+            defer rejected.deinit();
+            var wrong = transfer;
+            wrong.source.frozen.?.provider = target_ring.provider();
+            try std.testing.expectError(error.CorruptInput, receiver.prepare(a, io, output.written(), expected, &preparation, &rejected, wrong, .none));
+        }
+        var staged = try preparation.beginStaging();
+        defer staged.deinit();
+        invalid = expected;
+        invalid.applied_index += 1;
+        try std.testing.expectError(error.InvalidSnapshot, receiver.prepare(a, io, output.written(), invalid, &preparation, &staged, transfer, .none));
+        invalid = expected;
+        invalid.namespace[0] ^= 1;
+        try std.testing.expectError(error.InvalidSnapshot, receiver.prepare(a, io, output.written(), invalid, &preparation, &staged, transfer, .none));
+        try std.testing.expectError(error.UnsupportedSnapshotFormat, receiver.prepare(a, io, output.written(), expected, &preparation, &staged, null, .none));
+        {
+            var verified = try receiver.prepare(a, io, output.written(), expected, &preparation, &staged, transfer, .none);
+            defer verified.close();
+            const origin = (try loadInstalledOrigin(a, io, staged.path(), expected.group_id, expected.namespace, verified.root_incarnation)).?;
+            try std.testing.expectEqual(expected.applied_index, origin.through_index);
+        }
+        try staged.seal();
+        var exclusive = try preparation.promote();
+        defer exclusive.deinit();
+        try std.testing.expectEqual(.durable, try staged.publish());
+        read_opts.primary_backend.lsm.directory_key = transfer.destination.primary;
+        read_opts.frozen_directory_key = transfer.destination.frozen;
+    } else {
+        try std.testing.expectEqualStrings(frozen_magic, output.written()[0..8]);
+        try extract(a, io, output.written(), target_path, receipt.identity, .none);
+    }
+    {
+        var restored = try DB.open(a, target_path, read_opts);
+        defer restored.close();
+        try adapter.verifySnapshot(&restored, receipt.identity);
+        var unpaired = receipt.identity;
+        unpaired.frozen_base = null;
+        try std.testing.expectError(error.InvalidSnapshot, adapter.verifySnapshot(&restored, unpaired));
+        var retained = try restored.openPublishedFrozenImage(binding, .none);
+        defer retained.close();
+        const current = try restored.core.store.get(a, "snapshot-transfer-fixture");
+        defer a.free(current);
+        try std.testing.expectEqualStrings("current", current);
+        const value = try retained.core.store.get(a, "snapshot-transfer-fixture");
+        defer a.free(value);
+        try std.testing.expectEqualStrings("historical", value);
+    }
+    if (managed) {
+        try std.testing.expectError(error.LsmDirectoryKeyRequired, @import("native_snapshot_receiver.zig").beginPreparation(a, io, target_path, null));
+        var old = read_opts;
+        old.primary_backend.lsm.directory_key.?.provider = source_ring.provider();
+        try std.testing.expectError(error.CorruptInput, DB.open(a, target_path, old));
+        var follower_opts = opts;
+        follower_opts.primary_backend.lsm.directory_key = transfer.destination.primary;
+        follower_opts.frozen_directory_key = transfer.destination.frozen;
+        var follower = try DB.open(a, target_path, follower_opts);
+        defer follower.close();
+        try adapter.applyOrdered(&follower, .{ .timestamp_ns = 2, .writes = &.{.{ .key = "after", .value = "{}" }} }, .{ .term = 2, .index = 11 });
+        try std.testing.expectEqual(@as(u64, 11), (try follower.orderedApplyReceipt()).?.index);
+        var history = try follower.openPublishedFrozenImage(binding, .none);
+        defer history.close();
+        const added = (try follower.get(a, "after")) orelse return error.TestExpectedEqual;
+        defer a.free(added);
+        try std.testing.expectEqualStrings("{}", added);
+        try std.testing.expect((try history.get(a, "after")) == null);
+    }
 
     var bad = receipt.identity;
     bad.frozen_base.?.content[0] ^= 1;

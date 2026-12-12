@@ -68,6 +68,7 @@ writer: Writer,
 alert: ?tls.Alert = null,
 read_err: ?ReadError = null,
 tls_version: tls.ProtocolVersion,
+negotiated_group: ?tls.NamedGroup = null,
 read_seq: u64,
 write_seq: u64,
 /// When this is true, the stream may still not be at the end because there
@@ -114,6 +115,34 @@ pub const SslKeyLog = struct {
 /// The `Reader` supplied to `init` requires a buffer capacity
 /// at least this amount.
 pub const min_buffer_len = tls.max_ciphertext_record_len;
+
+// RFC 10024 group not named by the pinned Zig TLS registry yet.
+pub const secp384r1_mlkem1024: tls.NamedGroup = @fromBackingInt(@intCast(0x11ed));
+
+const mldsa87: tls.SignatureScheme = @fromBackingInt(0x0906);
+
+pub const KeyExchangePolicy = enum {
+    compatible,
+    require_hybrid,
+    require_mlkem1024,
+    require_mlkem1024_mldsa87,
+
+    fn requiresMldsa87(self: @This()) bool {
+        return self == .require_mlkem1024_mldsa87;
+    }
+
+    fn requiresMlKem1024(self: @This()) bool {
+        return self == .require_mlkem1024 or self.requiresMldsa87();
+    }
+
+    fn allows(self: @This(), version: tls.ProtocolVersion, group: ?tls.NamedGroup) bool {
+        return switch (self) {
+            .compatible => true,
+            .require_hybrid => version == .tls_1_3 and (group == .x25519_ml_kem768 or group == secp384r1_mlkem1024),
+            .require_mlkem1024, .require_mlkem1024_mldsa87 => version == .tls_1_3 and group == secp384r1_mlkem1024,
+        };
+    }
+};
 
 pub const Options = struct {
     /// How to perform host verification of server certificates.
@@ -167,11 +196,15 @@ pub const Options = struct {
     /// Populated when `error.TlsAlert` is returned from `init`.
     alert: ?*tls.Alert = null,
 
-    pub const entropy_len = 240;
+    key_exchange_policy: KeyExchangePolicy = .compatible,
+
+    pub const entropy_len = 304;
 };
 
 pub const InitError = error{
     InsufficientEntropy,
+    TlsKeyExchangePolicyMismatch,
+    TlsAuthenticationPolicyMismatch,
     DiskQuota,
     LockViolation,
     NotOpenForWriting,
@@ -229,6 +262,9 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
         .no_verification => "",
         .explicit => |host| host,
     };
+    if (options.key_exchange_policy.requiresMldsa87() and (options.host != .explicit or options.ca != .bundle))
+        return error.TlsAuthenticationPolicyMismatch;
+    if (host.len > 255) return error.TlsIllegalParameter;
     const host_len: u16 = @intCast(host.len);
 
     const client_hello_rand = options.entropy[0..32].*;
@@ -236,81 +272,14 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
     var server_hello_rand: [32]u8 = undefined;
     const legacy_session_id = options.entropy[32..64].*;
 
-    var key_share = KeyShare.init(options.entropy[64..240]) catch |err| switch (err) {
+    var key_share = KeyShare.init(options.entropy[64..304]) catch |err| switch (err) {
         // Only possible to happen if the seed is all zeroes.
         error.IdentityElement => return error.InsufficientEntropy,
     };
 
-    const extensions_payload = tls.extension(.supported_versions, array(u8, tls.ProtocolVersion, .{
-        .tls_1_3,
-        .tls_1_2,
-    })) ++ tls.extension(.signature_algorithms, array(u16, tls.SignatureScheme, .{
-        .ecdsa_secp256r1_sha256,
-        .ecdsa_secp384r1_sha384,
-        .rsa_pkcs1_sha256,
-        .rsa_pkcs1_sha384,
-        .rsa_pkcs1_sha512,
-        .rsa_pss_rsae_sha256,
-        .rsa_pss_rsae_sha384,
-        .rsa_pss_rsae_sha512,
-        .rsa_pss_pss_sha256,
-        .rsa_pss_pss_sha384,
-        .rsa_pss_pss_sha512,
-        .rsa_pkcs1_sha1,
-        .ed25519,
-    })) ++ tls.extension(.supported_groups, array(u16, tls.NamedGroup, .{
-        .x25519_ml_kem768,
-        .secp256r1,
-        .secp384r1,
-        .x25519,
-    })) ++ tls.extension(.psk_key_exchange_modes, array(u8, tls.PskKeyExchangeMode, .{
-        .psk_dhe_ke,
-    })) ++ tls.extension(.key_share, array(
-        u16,
-        u8,
-        int(u16, @backingInt(tls.NamedGroup.x25519_ml_kem768)) ++
-            array(u16, u8, key_share.ml_kem768_kp.public_key.toBytes() ++ key_share.x25519_kp.public_key) ++
-            int(u16, @backingInt(tls.NamedGroup.secp256r1)) ++
-            array(u16, u8, key_share.secp256r1_kp.public_key.toUncompressedSec1()) ++
-            int(u16, @backingInt(tls.NamedGroup.secp384r1)) ++
-            array(u16, u8, key_share.secp384r1_kp.public_key.toUncompressedSec1()) ++
-            int(u16, @backingInt(tls.NamedGroup.x25519)) ++
-            array(u16, u8, key_share.x25519_kp.public_key),
-    ));
-    const server_name_extension = int(u16, @backingInt(tls.ExtensionType.server_name)) ++
-        int(u16, 2 + 1 + 2 + host_len) ++ // byte length of this extension payload
-        int(u16, 1 + 2 + host_len) ++ // server_name_list byte count
-        .{0x00} ++ // name_type
-        int(u16, host_len);
-    const server_name_extension_len = switch (options.host) {
-        .no_verification => 0,
-        .explicit => server_name_extension.len + host_len,
-    };
-
-    const extensions_header =
-        int(u16, @intCast(extensions_payload.len + server_name_extension_len)) ++
-        extensions_payload ++
-        server_name_extension;
-
-    const client_hello =
-        int(u16, @backingInt(tls.ProtocolVersion.tls_1_2)) ++
-        client_hello_rand ++
-        [1]u8{32} ++ legacy_session_id ++
-        cipher_suites ++
-        array(u8, tls.CompressionMethod, .{.null}) ++
-        extensions_header;
-
-    const out_handshake = .{@backingInt(tls.HandshakeType.client_hello)} ++
-        int(u24, @intCast(client_hello.len - server_name_extension.len + server_name_extension_len)) ++
-        client_hello;
-
-    const cleartext_header_buf = .{@backingInt(tls.ContentType.handshake)} ++
-        int(u16, @backingInt(tls.ProtocolVersion.tls_1_0)) ++
-        int(u16, @intCast(out_handshake.len - server_name_extension.len + server_name_extension_len)) ++
-        out_handshake;
-    const cleartext_header = switch (options.host) {
-        .no_verification => cleartext_header_buf[0 .. cleartext_header_buf.len - server_name_extension.len],
-        .explicit => &cleartext_header_buf,
+    var hello_buf: [4096]u8 = undefined;
+    const cleartext_header = switch (options.key_exchange_policy) {
+        inline else => |policy| clientHello(policy, &hello_buf, &key_share, options, host_len),
     };
 
     {
@@ -363,6 +332,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
     var server_requested_client_certificate = false;
     var handshake_cipher: tls.HandshakeCipher = undefined;
     var main_cert_pub_key: CertificatePublicKey = undefined;
+    var tls13_negotiated_group: ?tls.NamedGroup = null;
     var tls12_negotiated_group: ?tls.NamedGroup = null;
     const now_sec = options.realtime_now.toSeconds();
 
@@ -515,7 +485,9 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                                         const named_group = extd.decode(tls.NamedGroup);
                                         const key_size = extd.decode(u16);
                                         try extd.ensure(key_size);
+                                        if (!options.key_exchange_policy.allows(.tls_1_3, named_group)) return error.TlsKeyExchangePolicyMismatch;
                                         try key_share.exchange(named_group, extd.slice(key_size));
+                                        tls13_negotiated_group = named_group;
                                     },
                                     else => {},
                                 }
@@ -523,6 +495,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                         }
 
                         tls_version = @fromBackingInt(@intCast(supported_version orelse legacy_version));
+                        if (!options.key_exchange_policy.allows(tls_version, tls13_negotiated_group)) return error.TlsKeyExchangePolicyMismatch;
                         switch (tls_version) {
                             .tls_1_3 => if (!mem.eql(u8, legacy_session_id_echo, &legacy_session_id)) return error.TlsIllegalParameter,
                             .tls_1_2 => if (mem.eql(u8, server_hello_rand[24..31], "DOWNGRD") and
@@ -713,6 +686,11 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                                 .index = @intCast(certd.idx),
                             };
                             const subject = try subject_cert.parse();
+                            if (options.key_exchange_policy.requiresMldsa87()) {
+                                if (subject.pub_key_algo != .mldsa87 or subject.signature_algorithm != .mldsa87)
+                                    return error.TlsAuthenticationPolicyMismatch;
+                                try subject.requireMldsa87ServerLeaf();
+                            }
                             if (cert_index == 0) {
                                 // Verify the host on the first certificate.
                                 switch (options.host) {
@@ -745,7 +723,10 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                                     handshake_state = .trust_chain_established;
                                     break :cert;
                                 } else |err| switch (err) {
-                                    error.CertificateIssuerNotFound => {},
+                                    error.CertificateIssuerNotFound => {
+                                        // Only a locally trusted issuer can authorize an ML-DSA server leaf.
+                                        if (options.key_exchange_policy.requiresMldsa87()) return error.TlsCertificateNotVerified;
+                                    },
                                     else => |e| return e,
                                 },
                             }
@@ -779,7 +760,10 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                         if (cipher_state != .cleartext) return error.TlsUnexpectedMessage;
                         switch (handshake_state) {
                             .trust_chain_established => {},
-                            .certificate => try tryDownloadRootCert(&chain, &options),
+                            .certificate => {
+                                if (options.key_exchange_policy.requiresMldsa87()) return error.TlsCertificateNotVerified;
+                                try tryDownloadRootCert(&chain, &options);
+                            },
                             else => return error.TlsUnexpectedMessage,
                         }
 
@@ -794,7 +778,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                         const key_size = hsd.decode(u8);
                         try hsd.ensure(key_size);
                         const server_pub_key = hsd.slice(key_size);
-                        try main_cert_pub_key.verifySignature(&hsd, &.{ &client_hello_rand, &server_hello_rand, hsd.buf[0..hsd.idx] });
+                        try main_cert_pub_key.verifySignature(&hsd, &.{ &client_hello_rand, &server_hello_rand, hsd.buf[0..hsd.idx] }, false);
                         try key_share.exchange(named_group, server_pub_key);
                         handshake_state = .server_hello_done;
                     },
@@ -918,7 +902,10 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                         if (cipher_state != .handshake) return error.TlsUnexpectedMessage;
                         switch (handshake_state) {
                             .trust_chain_established => {},
-                            .certificate => try tryDownloadRootCert(&chain, &options),
+                            .certificate => {
+                                if (options.key_exchange_policy.requiresMldsa87()) return error.TlsCertificateNotVerified;
+                                try tryDownloadRootCert(&chain, &options);
+                            },
                             else => return error.TlsUnexpectedMessage,
                         }
                         switch (handshake_cipher) {
@@ -927,7 +914,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                                 try main_cert_pub_key.verifySignature(&hsd, &.{
                                     pad ++ "TLS 1.3, server CertificateVerify\x00",
                                     &p.transcript_hash.peek(),
-                                });
+                                }, options.key_exchange_policy.requiresMldsa87());
                                 p.transcript_hash.update(wrapped_handshake);
                             },
                         }
@@ -1072,6 +1059,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                                 },
                             },
                             .tls_version = tls_version,
+                            .negotiated_group = if (tls_version == .tls_1_3) tls13_negotiated_group else tls12_negotiated_group,
                             .read_seq = switch (tls_version) {
                                 .tls_1_3 => 0,
                                 .tls_1_2 => read_seq,
@@ -1493,7 +1481,86 @@ fn big(x: anytype) @TypeOf(x) {
     };
 }
 
+fn clientHello(comptime policy: KeyExchangePolicy, buf: *[4096]u8, key_share: *const KeyShare, options: Options, host_len: u16) []const u8 {
+    const client_hello_rand = options.entropy[0..32].*;
+    const legacy_session_id = options.entropy[32..64].*;
+    const extensions_payload = tls.extension(.supported_versions, array(u8, tls.ProtocolVersion, if (policy == .compatible) .{ .tls_1_3, .tls_1_2 } else .{.tls_1_3})) ++ tls.extension(.signature_algorithms, array(u16, tls.SignatureScheme, if (comptime policy.requiresMldsa87()) .{mldsa87} else .{
+        .ecdsa_secp256r1_sha256,
+        .ecdsa_secp384r1_sha384,
+        .rsa_pkcs1_sha256,
+        .rsa_pkcs1_sha384,
+        .rsa_pkcs1_sha512,
+        .rsa_pss_rsae_sha256,
+        .rsa_pss_rsae_sha384,
+        .rsa_pss_rsae_sha512,
+        .rsa_pss_pss_sha256,
+        .rsa_pss_pss_sha384,
+        .rsa_pss_pss_sha512,
+        .rsa_pkcs1_sha1,
+        .ed25519,
+    })) ++ tls.extension(.supported_groups, array(u16, tls.NamedGroup, switch (policy) {
+        .compatible => .{ .x25519_ml_kem768, secp384r1_mlkem1024, .secp256r1, .secp384r1, .x25519 },
+        .require_hybrid => .{ .x25519_ml_kem768, secp384r1_mlkem1024 },
+        .require_mlkem1024, .require_mlkem1024_mldsa87 => .{secp384r1_mlkem1024},
+    })) ++ tls.extension(.psk_key_exchange_modes, array(u8, tls.PskKeyExchangeMode, .{
+        .psk_dhe_ke,
+    })) ++ tls.extension(.key_share, array(
+        u16,
+        u8,
+        (if (comptime !policy.requiresMlKem1024()) int(u16, @backingInt(tls.NamedGroup.x25519_ml_kem768)) ++
+            array(u16, u8, key_share.ml_kem768_kp.public_key.toBytes() ++ key_share.x25519_kp.public_key) else .{}) ++
+            int(u16, @backingInt(secp384r1_mlkem1024)) ++
+            array(u16, u8, key_share.secp384r1_kp.public_key.toUncompressedSec1() ++ key_share.ml_kem1024_kp.public_key.toBytes()) ++
+            (if (policy == .compatible) int(u16, @backingInt(tls.NamedGroup.secp256r1)) ++
+                array(u16, u8, key_share.secp256r1_kp.public_key.toUncompressedSec1()) ++
+                int(u16, @backingInt(tls.NamedGroup.secp384r1)) ++
+                array(u16, u8, key_share.secp384r1_kp.public_key.toUncompressedSec1()) ++
+                int(u16, @backingInt(tls.NamedGroup.x25519)) ++
+                array(u16, u8, key_share.x25519_kp.public_key) else .{}),
+    ));
+    const server_name_extension = int(u16, @backingInt(tls.ExtensionType.server_name)) ++
+        int(u16, 2 + 1 + 2 + host_len) ++ // byte length of this extension payload
+        int(u16, 1 + 2 + host_len) ++ // server_name_list byte count
+        .{0x00} ++ // name_type
+        int(u16, host_len);
+    const server_name_extension_len = switch (options.host) {
+        .no_verification => 0,
+        .explicit => server_name_extension.len + host_len,
+    };
+
+    const extensions_header =
+        int(u16, @intCast(extensions_payload.len + server_name_extension_len)) ++
+        extensions_payload ++
+        server_name_extension;
+
+    const client_hello =
+        int(u16, @backingInt(tls.ProtocolVersion.tls_1_2)) ++
+        client_hello_rand ++
+        [1]u8{32} ++ legacy_session_id ++
+        cipher_suites ++
+        array(u8, tls.CompressionMethod, .{.null}) ++
+        extensions_header;
+
+    const out_handshake = .{@backingInt(tls.HandshakeType.client_hello)} ++
+        int(u24, @intCast(client_hello.len - server_name_extension.len + server_name_extension_len)) ++
+        client_hello;
+
+    const cleartext_header_buf = .{@backingInt(tls.ContentType.handshake)} ++
+        int(u16, @backingInt(tls.ProtocolVersion.tls_1_0)) ++
+        int(u16, @intCast(out_handshake.len - server_name_extension.len + server_name_extension_len)) ++
+        out_handshake;
+    const cleartext_header = switch (options.host) {
+        .no_verification => cleartext_header_buf[0 .. cleartext_header_buf.len - server_name_extension.len],
+        .explicit => &cleartext_header_buf,
+    };
+
+    comptime std.debug.assert(cleartext_header_buf.len <= 4096);
+    @memcpy(buf[0..cleartext_header.len], cleartext_header);
+    return buf[0..cleartext_header.len];
+}
+
 const KeyShare = struct {
+    ml_kem1024_kp: crypto.kem.ml_kem.MLKem1024.KeyPair,
     ml_kem768_kp: crypto.kem.ml_kem.MLKem768.KeyPair,
     secp256r1_kp: crypto.sign.ecdsa.EcdsaP256Sha256.KeyPair,
     secp384r1_kp: crypto.sign.ecdsa.EcdsaP384Sha384.KeyPair,
@@ -1504,12 +1571,13 @@ const KeyShare = struct {
     const sk_max_len = @max(
         crypto.dh.X25519.shared_length + crypto.kem.ml_kem.MLKem768.shared_length,
         crypto.ecc.P256.scalar.encoded_length,
-        crypto.ecc.P384.scalar.encoded_length,
+        crypto.ecc.P384.scalar.encoded_length + crypto.kem.ml_kem.MLKem1024.shared_length,
         crypto.dh.X25519.shared_length,
     );
 
-    fn init(seed: *const [176]u8) error{IdentityElement}!KeyShare {
+    fn init(seed: *const [240]u8) error{IdentityElement}!KeyShare {
         return .{
+            .ml_kem1024_kp = try .generateDeterministic(seed[176..240].*),
             .ml_kem768_kp = try .generateDeterministic(seed[0..64].*),
             .secp256r1_kp = try .generateDeterministic(seed[64..96].*),
             .secp384r1_kp = try .generateDeterministic(seed[96..144].*),
@@ -1525,6 +1593,18 @@ const KeyShare = struct {
         server_pub_key: []const u8,
     ) error{ TlsIllegalParameter, TlsDecryptFailure }!void {
         switch (named_group) {
+            secp384r1_mlkem1024 => {
+                const point_len = 97;
+                if (server_pub_key.len != point_len + crypto.kem.ml_kem.MLKem1024.ciphertext_length or server_pub_key[0] != 4)
+                    return error.TlsIllegalParameter;
+                const point = crypto.ecc.P384.fromSec1(server_pub_key[0..point_len]) catch return error.TlsIllegalParameter;
+                const shared = point.mul(ks.secp384r1_kp.secret_key.bytes, .big) catch return error.TlsIllegalParameter;
+                const ec_secret = shared.affineCoordinates().x.toBytes(.big);
+                const kem_secret = ks.ml_kem1024_kp.secret_key.decaps(server_pub_key[point_len..][0..crypto.kem.ml_kem.MLKem1024.ciphertext_length]) catch return error.TlsDecryptFailure;
+                @memcpy(ks.sk_buf[0..ec_secret.len], &ec_secret);
+                @memcpy(ks.sk_buf[ec_secret.len..][0..kem_secret.len], &kem_secret);
+                ks.sk_len = ec_secret.len + kem_secret.len;
+            },
             .x25519_ml_kem768 => {
                 const hksl = crypto.kem.ml_kem.MLKem768.ciphertext_length;
                 const xksl = hksl + crypto.dh.X25519.public_length;
@@ -1541,7 +1621,7 @@ const KeyShare = struct {
             .secp256r1 => {
                 const PublicKey = crypto.sign.ecdsa.EcdsaP256Sha256.PublicKey;
                 const pk = PublicKey.fromSec1(server_pub_key) catch return error.TlsDecryptFailure;
-                const mul = pk.p.mulPublic(ks.secp256r1_kp.secret_key.bytes, .big) catch
+                const mul = pk.p.mul(ks.secp256r1_kp.secret_key.bytes, .big) catch
                     return error.TlsDecryptFailure;
                 const sk = mul.affineCoordinates().x.toBytes(.big);
                 @memcpy(ks.sk_buf[0..sk.len], &sk);
@@ -1550,7 +1630,7 @@ const KeyShare = struct {
             .secp384r1 => {
                 const PublicKey = crypto.sign.ecdsa.EcdsaP384Sha384.PublicKey;
                 const pk = PublicKey.fromSec1(server_pub_key) catch return error.TlsDecryptFailure;
-                const mul = pk.p.mulPublic(ks.secp384r1_kp.secret_key.bytes, .big) catch
+                const mul = pk.p.mul(ks.secp384r1_kp.secret_key.bytes, .big) catch
                     return error.TlsDecryptFailure;
                 const sk = mul.affineCoordinates().x.toBytes(.big);
                 @memcpy(ks.sk_buf[0..sk.len], &sk);
@@ -1632,7 +1712,7 @@ fn SchemeHash(comptime scheme: tls.SignatureScheme) type {
 
 const CertificatePublicKey = struct {
     algo: Certificate.AlgorithmCategory,
-    buf: [600]u8,
+    buf: [crypto.sign.mldsa.MLDSA87.PublicKey.encoded_length]u8,
     len: u16,
 
     fn init(
@@ -1640,13 +1720,14 @@ const CertificatePublicKey = struct {
         algo: Certificate.AlgorithmCategory,
         pub_key: []const u8,
     ) error{CertificatePublicKeyInvalid}!void {
-        if (pub_key.len > cert_pub_key.buf.len) return error.CertificatePublicKeyInvalid;
+        const max_len = if (algo == .mldsa87) cert_pub_key.buf.len else 600;
+        if (pub_key.len > max_len) return error.CertificatePublicKeyInvalid;
         cert_pub_key.algo = algo;
         @memcpy(cert_pub_key.buf[0..pub_key.len], pub_key);
         cert_pub_key.len = @intCast(pub_key.len);
     }
 
-    const VerifyError = error{ TlsDecodeError, TlsBadSignatureScheme, InvalidEncoding } ||
+    const VerifyError = error{ TlsDecodeError, TlsBadSignatureScheme, InvalidEncoding, TlsAuthenticationPolicyMismatch, CertificateSignatureInvalid, CertificateSignatureInvalidLength } ||
         // ecdsa
         crypto.errors.EncodingError ||
         crypto.errors.NotSquareError ||
@@ -1666,14 +1747,22 @@ const CertificatePublicKey = struct {
         cert_pub_key: *const CertificatePublicKey,
         sigd: *tls.Decoder,
         msg: []const []const u8,
+        require_mldsa87: bool,
     ) VerifyError!void {
         const pub_key = cert_pub_key.buf[0..cert_pub_key.len];
 
         try sigd.ensure(2 + 2);
         const scheme = sigd.decode(tls.SignatureScheme);
+        if (require_mldsa87 and scheme != mldsa87) return error.TlsAuthenticationPolicyMismatch;
         const sig_len = sigd.decode(u16);
         try sigd.ensure(sig_len);
         const encoded_sig = sigd.slice(sig_len);
+
+        if (scheme == mldsa87) {
+            if (cert_pub_key.algo != .mldsa87 or !require_mldsa87) return error.TlsBadSignatureScheme;
+            if (!sigd.eof()) return error.TlsDecodeError;
+            return Certificate.verifyMldsa87(msg, encoded_sig, pub_key);
+        }
 
         if (cert_pub_key.algo != @as(Certificate.AlgorithmCategory, switch (scheme) {
             .ecdsa_secp256r1_sha256,

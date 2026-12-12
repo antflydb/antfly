@@ -114,7 +114,7 @@ pub fn runFromIterator(
         if (legacy_secret_path) |path| &.{path} else &.{},
     );
     defer if (secret_store) |*store| store.deinit();
-    var native_keys: @import("common/secret_keyring.zig").Keyring = undefined;
+    var native_keys: @import("antfly_local_sources").common_secret_keyring.Keyring = undefined;
     var native_objects: ?@import("antfly_local_sources").serverless_object_store_support.OpenedObjectStore = null;
     defer if (native_objects) |*objects| objects.deinit();
     var native_secrets: ?@import("serverless/secret_store.zig").Store = null;
@@ -605,6 +605,7 @@ fn storageS3Options(
     const external = resolved_credentials.*.?.apply(configured_external);
     var options = serverless.BootstrapConfig.S3Options{
         .endpoint = external.endpoint,
+        .sse_kms_key_id = external.sse_kms_key_id,
         .region = external.region,
         .use_ssl = external.use_ssl orelse true,
         .addressing_style = switch (external.addressing_style) {

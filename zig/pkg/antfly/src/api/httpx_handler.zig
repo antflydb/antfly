@@ -1902,6 +1902,7 @@ pub const AntflyApiHandler = struct {
             try self.registerProbes(server);
         }
 
+        try server.post("/db/v1/raft/checkpoint-policy/activate", httpx.Handler.bind(self, startManagedCheckpointPolicy));
         try server.post("/db/v1/changefeeds", httpx.Handler.bind(self, createChangefeed));
         try server.get("/db/v1/changefeeds/:feed_id", httpx.Handler.bind(self, inspectChangefeed));
         try server.delete("/db/v1/changefeeds/:feed_id", httpx.Handler.bind(self, closeChangefeed));
@@ -2016,6 +2017,86 @@ pub const AntflyApiHandler = struct {
                 try server.post(table_prefix ++ route[0], httpx.Handler.bind(self, route[1]));
         }
         try server.get(routes.internal_capabilities, httpx.Handler.bind(self, internalCapabilities));
+        const backup_limit = @import("native_backup_transfer.zig").max_request_bytes;
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(internal_routes.native_primary_backup, backup_limit, httpx.Handler.bind(self, internalNativeBackup))
+        else if (comptime @hasDecl(@TypeOf(server.*), "postResponseStreaming"))
+            try server.postResponseStreaming(internal_routes.native_primary_backup, httpx.Handler.bind(self, internalNativeBackup))
+        else
+            try server.post(internal_routes.native_primary_backup, httpx.Handler.bind(self, internalNativeBackup));
+        const replay = @import("native_restore_replay.zig");
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit")) {
+            try server.postWithBodyLimit(replay.path, replay.max_request_bytes, httpx.Handler.bind(self, internalNativeRestoreReplay));
+            try server.postWithBodyLimit(replay.completion_path, replay.max_completion_request_bytes, httpx.Handler.bind(self, internalNativeRestoreCompletion));
+            try server.postWithBodyLimit(replay.progress_path, replay.max_completion_request_bytes, httpx.Handler.bind(self, internalNativeRestoreProgress));
+        } else {
+            try server.post(replay.path, httpx.Handler.bind(self, internalNativeRestoreReplay));
+            try server.post(replay.completion_path, httpx.Handler.bind(self, internalNativeRestoreCompletion));
+            try server.post(replay.progress_path, httpx.Handler.bind(self, internalNativeRestoreProgress));
+        }
+        const prepare_limit = @import("../metadata/native_primary_readiness.zig").max_prepare_request_bytes;
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(internal_routes.native_primary_prepare, prepare_limit, httpx.Handler.bind(self, internalNativePrimaryPrepare))
+        else
+            try server.post(internal_routes.native_primary_prepare, httpx.Handler.bind(self, internalNativePrimaryPrepare));
+        const mount_limit = @import("../metadata/native_primary_readiness.zig").max_mount_request_bytes;
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(internal_routes.native_primary_mount, mount_limit, httpx.Handler.bind(self, internalNativePrimaryMount))
+        else
+            try server.post(internal_routes.native_primary_mount, httpx.Handler.bind(self, internalNativePrimaryMount));
+        const retirement_limit = @import("../metadata/native_primary_readiness.zig").RetirementSupportRequest.max_encoded_bytes;
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(internal_routes.native_primary_retirement_support, retirement_limit, httpx.Handler.bind(self, internalNativePrimaryRetirementSupport))
+        else
+            try server.post(internal_routes.native_primary_retirement_support, httpx.Handler.bind(self, internalNativePrimaryRetirementSupport));
+        const retirement_applied_limit = @import("../metadata/native_primary_readiness.zig").RetirementAppliedRequest.max_encoded_bytes;
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(internal_routes.native_primary_retirement_applied, retirement_applied_limit, httpx.Handler.bind(self, internalNativePrimaryRetirementApplied))
+        else
+            try server.post(internal_routes.native_primary_retirement_applied, httpx.Handler.bind(self, internalNativePrimaryRetirementApplied));
+        const retirement_drain_limit = @import("../metadata/native_primary_birth.zig").Retirement.DrainRequest.max_encoded_bytes;
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(internal_routes.native_primary_retirement_drain, retirement_drain_limit, httpx.Handler.bind(self, internalNativePrimaryRetirementDrain))
+        else
+            try server.post(internal_routes.native_primary_retirement_drain, httpx.Handler.bind(self, internalNativePrimaryRetirementDrain));
+        const canceled_drain_limit = @import("../metadata/native_primary_birth.zig").CanceledRestoreRange.DrainRequest.max_encoded_bytes;
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(internal_routes.native_primary_canceled_restore_drain, canceled_drain_limit, httpx.Handler.bind(self, internalNativeCanceledRestoreDrain))
+        else
+            try server.post(internal_routes.native_primary_canceled_restore_drain, httpx.Handler.bind(self, internalNativeCanceledRestoreDrain));
+        const retirement_fence_limit = @import("../metadata/native_primary_readiness.zig").max_mount_command_bytes;
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(internal_routes.native_primary_retirement_fence, retirement_fence_limit, httpx.Handler.bind(self, internalNativePrimaryRetirementFence))
+        else
+            try server.post(internal_routes.native_primary_retirement_fence, httpx.Handler.bind(self, internalNativePrimaryRetirementFence));
+        const native_point = @import("native_point_operations.zig");
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(native_point.read_path, native_point.max_request_bytes, httpx.Handler.bind(self, internalNativePointRead))
+        else
+            try server.post(native_point.read_path, httpx.Handler.bind(self, internalNativePointRead));
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(native_point.write_path, native_point.max_write_request_bytes, httpx.Handler.bind(self, internalNativePointWrite))
+        else
+            try server.post(native_point.write_path, httpx.Handler.bind(self, internalNativePointWrite));
+        const offer_limit = @import("../metadata/managed_table_file.zig").max_offer_bytes;
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(internal_routes.managed_file_offer, offer_limit, httpx.Handler.bind(self, internalManagedFileOffer))
+        else
+            try server.post(internal_routes.managed_file_offer, httpx.Handler.bind(self, internalManagedFileOffer));
+        const attestation_limit = @import("../metadata/managed_replica_cohort.zig").max_attestation_bytes;
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(internal_routes.managed_cohort_attest, attestation_limit, httpx.Handler.bind(self, internalManagedCohortAttest))
+        else
+            try server.post(internal_routes.managed_cohort_attest, httpx.Handler.bind(self, internalManagedCohortAttest));
+        const point_read = @import("managed_point_operations.zig");
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(point_read.read_path, point_read.max_request_bytes, httpx.Handler.bind(self, internalManagedPointRead))
+        else
+            try server.post(point_read.read_path, httpx.Handler.bind(self, internalManagedPointRead));
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(point_read.write_path, point_read.max_write_request_bytes, httpx.Handler.bind(self, internalManagedPointWrite))
+        else
+            try server.post(point_read.write_path, httpx.Handler.bind(self, internalManagedPointWrite));
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit")) {
             try server.postWithBodyLimit(table_prefix ++ routes.history_control_suffix, @import("history_control_operations.zig").wire.max_bytes, httpx.Handler.bind(self, internalHistoryControl));
         } else try server.post(table_prefix ++ routes.history_control_suffix, httpx.Handler.bind(self, internalHistoryControl));
@@ -2149,6 +2230,8 @@ pub const AntflyApiHandler = struct {
         try server.get(admin_routes.raft_quarantines, httpx.Handler.bind(self, listRaftQuarantines));
         try server.get(admin_routes.raft_groups ++ "/:group_id" ++ admin_routes.raft_group_quarantine_suffix, httpx.Handler.bind(self, getRaftQuarantine));
         try server.post(admin_routes.raft_groups ++ "/:group_id" ++ admin_routes.raft_group_quarantine_resume_suffix, httpx.Handler.bind(self, resumeRaftQuarantine));
+        try server.post(admin_routes.raft_groups ++ "/:group_id" ++ admin_routes.raft_group_replica_rotation_suffix, httpx.Handler.bind(self, beginManagedReplicaRotation));
+        try server.post(admin_routes.raft_groups ++ "/:group_id" ++ admin_routes.raft_group_replica_rotation_cancel_suffix, httpx.Handler.bind(self, cancelManagedReplicaRotation));
     }
 
     fn registerProbes(self: *AntflyApiHandler, server: anytype) !void {
@@ -2507,6 +2590,7 @@ pub const AntflyApiHandler = struct {
             .method = method,
             .target = ctx.request.uri.raw,
             .authorization = ctx.header("authorization"),
+            .artifact_journal_format = ctx.header(@import("../replication/hot_standby/replication_api.zig").artifact_journal_header),
             .content_type = ctx.header("content-type"),
             .body = body,
         })) orelse return textResponse(ctx, 404, "not found");
@@ -3083,16 +3167,61 @@ pub const AntflyApiHandler = struct {
         return ctx.json(.{ .quarantines = views });
     }
 
-    fn raftQuarantineGroupId(ctx: *httpx.Context) ?u64 {
+    fn raftAdminGroupId(ctx: *httpx.Context) ?u64 {
         const raw = ctx.param("group_id") orelse return null;
         return std.fmt.parseUnsigned(u64, raw, 10) catch null;
+    }
+
+    fn beginManagedReplicaRotation(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.managedReplicaRotation(ctx, .begin);
+    }
+
+    fn cancelManagedReplicaRotation(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.managedReplicaRotation(ctx, .cancel);
+    }
+
+    fn managedReplicaRotation(self: *AntflyApiHandler, ctx: *httpx.Context, comptime action: enum { begin, cancel }) !httpx.Response {
+        const wire = @import("../metadata/managed_table_file.zig");
+        var identity: ?AuthenticatedIdentity = null;
+        defer if (identity) |*authenticated| authenticated.deinit(self.api_server.alloc);
+        if (try self.authorizeStorageMaintenance(ctx, &identity)) |response| return response;
+        const group = raftAdminGroupId(ctx) orelse return textResponse(ctx, 400, "invalid group id");
+        if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(group))
+            return textResponse(ctx, 400, "invalid data group id");
+        const source = self.api_server.cfg.managed_rotation_admin orelse
+            return textResponse(ctx, 503, "replica rotation unavailable on this node");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing replica rotation request");
+        if (body.len > wire.LocalRotationRequest.max_bytes) return textResponse(ctx, 413, "replica rotation request too large");
+        const Input = switch (action) {
+            .begin => wire.LocalRotationRequest,
+            .cancel => wire.LocalRotationCancellation,
+        };
+        const callback = switch (action) {
+            .begin => source.begin_fn,
+            .cancel => source.cancel_fn orelse return textResponse(ctx, 503, "replica rotation cancellation unavailable on this node"),
+        };
+        const parsed = std.json.parseFromSlice(Input, ctx.allocator, body, .{}) catch
+            return textResponse(ctx, 400, "invalid replica rotation request");
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid replica rotation request");
+        var context = operationContext(ctx, identity);
+        context.setting_admin = true;
+        const result = callback(source.ptr, ctx.allocator, group, parsed.value, context) catch |err| {
+            return textResponse(ctx, switch (err) {
+                error.StoreRootEnrollmentChanged, error.AppliedSnapshotIndexMismatch => 409,
+                error.UnsupportedOperation, error.ReadUnavailable, error.GenerationDurabilityUncertain, error.TopologyChanged => 503,
+                else => system_catalog.httpStatus(err),
+            }, @errorName(err));
+        };
+        _ = ctx.status(if (result.phase == .rotation_selected or result.phase == .rotation_cancel_recovered) 200 else 202);
+        return ctx.json(result);
     }
 
     fn getRaftQuarantine(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         var identity: ?AuthenticatedIdentity = null;
         defer if (identity) |*authenticated| authenticated.deinit(self.api_server.alloc);
         if (try self.authorizeRaftQuarantineAdmin(ctx, &identity)) |response| return response;
-        const group_id = raftQuarantineGroupId(ctx) orelse return textResponse(ctx, 400, "invalid group id");
+        const group_id = raftAdminGroupId(ctx) orelse return textResponse(ctx, 400, "invalid group id");
         const source = self.raftQuarantineSource() orelse
             return textResponse(ctx, 503, "raft quarantine administration unavailable on this node");
         const statuses = source.list(ctx.allocator) catch
@@ -3107,7 +3236,7 @@ pub const AntflyApiHandler = struct {
         var identity: ?AuthenticatedIdentity = null;
         defer if (identity) |*authenticated| authenticated.deinit(self.api_server.alloc);
         if (try self.authorizeRaftQuarantineAdmin(ctx, &identity)) |response| return response;
-        const group_id = raftQuarantineGroupId(ctx) orelse return textResponse(ctx, 400, "invalid group id");
+        const group_id = raftAdminGroupId(ctx) orelse return textResponse(ctx, 400, "invalid group id");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing quarantine recovery request");
         var parsed = std.json.parseFromSlice(ResumeRaftQuarantineRequest, ctx.allocator, body, .{
             .ignore_unknown_fields = false,
@@ -3199,6 +3328,7 @@ pub const AntflyApiHandler = struct {
             },
             .reject_unrouted_batch = self.api_server.cfg.routed_raft_batch_writer != null,
             .routed_raft_batch_writer = self.api_server.cfg.routed_raft_batch_writer,
+            .graph_upload_journal_readiness = self.api_server.cfg.graph_upload_journal_readiness,
             .sql_lock_validator = .{ .ptr = self.api_server, .check = struct {
                 fn check(raw: *anyopaque, a: std.mem.Allocator, context: operation_contract.RequestContext, group: u64, table: []const u8, command: @import("antfly_local_sources").storage_pessimistic_lock_control.Command) !@import("antfly_local_sources").storage_pessimistic_lock_control.Command {
                     return @import("sql/session/data_locks.zig").authorize(@ptrCast(@alignCast(raw)), a, context, group, table, command);
@@ -3301,6 +3431,7 @@ pub const AntflyApiHandler = struct {
             return textResponse(ctx, spec.status, spec.message);
         return switch (err) {
             error.InvalidArgument => textResponse(ctx, 400, "InvalidArgument"),
+            error.Forbidden => textResponse(ctx, 403, "forbidden"),
             error.NotFound => textResponse(ctx, 404, "not found"),
             error.Unsupported => textResponse(ctx, 405, "method not allowed"),
             error.TopologyChanged => textResponse(ctx, 409, "topology changed"),
@@ -3599,14 +3730,15 @@ pub const AntflyApiHandler = struct {
         const request = std.json.parseFromSlice(wire.Request, ctx.allocator, body, .{}) catch
             return textResponse(ctx, 400, "invalid online merge command");
         defer request.deinit();
-        port.apply(port.ptr, ctx.allocator, params.group_id, params.table_name, request.value, operationContext(ctx, null)) catch |err| return switch (err) {
-            error.InvalidOnlineMergeCommand, error.InvalidBatchRequest, error.InvalidOnlineMergeState => textResponse(ctx, 400, "invalid online merge command"),
-            error.ShardWorkChanged, error.TopologyChanged, error.OnlineMergeRevisionChanged, error.OnlineMergeReceiptMismatch, error.IdentityNamespaceMismatch => textResponse(ctx, 409, "online merge authority changed"),
-            error.Canceled, error.Cancelled => textResponse(ctx, 408, "online merge command canceled"),
-            error.Timeout, error.DeadlineExceeded => textResponse(ctx, 504, "online merge command timed out"),
-            else => textResponse(ctx, 503, "online merge command outcome pending"),
+        return switch (port.apply(port.ptr, ctx.allocator, params.group_id, params.table_name, request.value, operationContext(ctx, null))) {
+            .applied => textResponse(ctx, 204, ""),
+            .invalid => textResponse(ctx, 400, "invalid online merge command"),
+            .authority_changed => textResponse(ctx, 409, "online merge authority changed"),
+            .canceled => textResponse(ctx, 408, "online merge command canceled"),
+            .timed_out => textResponse(ctx, 504, "online merge command timed out"),
+            .upgrade_required => textResponse(ctx, 426, "online merge batch protocol upgrade required"),
+            .pending => textResponse(ctx, 503, "online merge command outcome pending"),
         };
-        return textResponse(ctx, 204, "");
     }
 
     fn internalGroupOnlineMergeIo(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -3676,6 +3808,7 @@ pub const AntflyApiHandler = struct {
                 error.InvalidRestoreStagingCommand, error.RestoreSourceProofMissing, error.InvalidBackupArtifactPath => textResponse(ctx, 400, "invalid restore source proof"),
                 error.RestoreStagingScopeChanged, error.BackupArtifactIntegrityMismatch, error.BackupSealMismatch => textResponse(ctx, 409, "restore owner or artifact changed"),
                 error.Canceled, error.Cancelled => textResponse(ctx, 408, "restore operation canceled"),
+                error.NativeBackupRestoreKeyringUnavailable => jsonResponse(ctx, 503, source_errors.owner_key_unavailable_response),
                 else => textResponse(ctx, 503, "restore owner operation must be retried"),
             };
         };
@@ -3901,7 +4034,10 @@ pub const AntflyApiHandler = struct {
                 return textResponse(ctx, 400, "invalid backup pin control");
             defer parsed.deinit();
             const source = self.api_server.table_writes orelse return textResponse(ctx, 503, "backup owner unavailable");
-            const request = self.api_server.boundedBackupRequest(operationContext(ctx, null));
+            const request = self.api_server.boundedBackupRequest(operationContext(ctx, null)) catch |err| return switch (err) {
+                error.Canceled, error.DeadlineExceeded => textResponse(ctx, 408, "backup pin request expired or canceled"),
+                error.InternalFailure => textResponse(ctx, 500, "backup pin clock unavailable"),
+            };
             const response = source.backupPinControl(ctx.allocator, params.table_name, params.group_id, parsed.value, .{ .deadline_ns = request.deadline_ns.?, .cancellation = request.cancellation, .owner_local_only = true }) catch |err| {
                 if (backup_pin_diagnostic_gate.admit(platform_time.monotonicNs()))
                     std.log.warn("backup pin failed phase=owner_dispatch action={s} group_id={d} class={s}", .{ @tagName(parsed.value), params.group_id, @errorName(err) });
@@ -4090,7 +4226,8 @@ pub const AntflyApiHandler = struct {
             lookup_options.opts.row_policy_principal_proof = token;
             lookup_options.opts.row_policy_database = decoded_policy_database.?;
         }
-        if (lookup_options.opts.include_json_null_fields or lookup_options.opts.privacy_original or lookup_options.opts.privacy_policy_version != null or @import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(lookup_options.opts.relational_topology_json) or std.mem.eql(u8, lookup_options.opts.relational_topology_json, "{\"mode\":\"generation_handoff_install\"}") or
+        const private_artifact_evidence = try @import("antfly_local_sources").storage_db_context_host_wire.isPrivateArtifactEvidenceRead(ctx.allocator, lookup_options.opts.relational_topology_json);
+        if (private_artifact_evidence or lookup_options.opts.include_json_null_fields or lookup_options.opts.privacy_original or lookup_options.opts.privacy_policy_version != null or @import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(lookup_options.opts.relational_topology_json) or std.mem.eql(u8, lookup_options.opts.relational_topology_json, "{\"mode\":\"generation_handoff_install\"}") or
             std.mem.eql(u8, lookup_options.opts.relational_topology_json, "{\"mode\":\"generation_handoff_identity\"}"))
         {
             // These controls require a service credential even on the legacy
@@ -5070,6 +5207,467 @@ pub const AntflyApiHandler = struct {
         return ctx.json(failure);
     }
 
+    fn internalManagedCohortAttest(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.internalManagedSetup(ctx, false);
+    }
+
+    fn internalNativePrimaryPrepare(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const wire = @import("../metadata/native_primary_readiness.zig");
+        const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const port = self.api_server.cfg.native_primary_prepare orelse return textResponse(ctx, 503, "native primary preparation unavailable");
+        @import("../request_deadline.zig").tighten(ctx, wire.prepare_timeout_ms);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native primary preparation request required");
+        if (body.len > wire.max_prepare_request_bytes) return textResponse(ctx, 413, "native primary preparation request exceeds byte limit");
+        const parsed = std.json.parseFromSlice(wire.PrepareRequest, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native primary preparation request"),
+        };
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid native primary preparation request");
+        const receipt = port.prepare(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+            error.InvalidNativePrimaryReadiness, error.InvalidPrimaryKeyPolicyBinding, error.StoreRootEnrollmentChanged, error.InvalidReplicaState => return textResponse(ctx, 409, @errorName(err)),
+            error.MetadataUnavailable, error.BackendRuntimeUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),
+            else => return managedPointFailure(ctx, err),
+        };
+        return ctx.json(receipt);
+    }
+
+    fn internalNativePrimaryMount(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const wire = @import("../metadata/native_primary_readiness.zig");
+        const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const port = self.api_server.cfg.native_primary_mount orelse return textResponse(ctx, 503, "native primary mount proof unavailable");
+        @import("../request_deadline.zig").tighten(ctx, wire.prepare_timeout_ms);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native primary mount request required");
+        if (body.len > wire.max_mount_request_bytes) return textResponse(ctx, 413, "native primary mount request exceeds byte limit");
+        const parsed = std.json.parseFromSlice(wire.MountRequest, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native primary mount request"),
+        };
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid native primary mount request");
+        const receipt = port.attest(ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+            error.InvalidNativePrimaryReadiness, error.StoreRootEnrollmentChanged => return textResponse(ctx, 409, @errorName(err)),
+            error.MetadataUnavailable, error.ReadUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),
+            else => return managedPointFailure(ctx, err),
+        };
+        return ctx.json(receipt);
+    }
+
+    fn internalNativePrimaryRetirementSupport(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const wire = @import("../metadata/native_primary_readiness.zig");
+        return self.internalNativePrimaryRetirementAttest(ctx, wire.RetirementSupportRequest, self.api_server.cfg.native_primary_retirement_support);
+    }
+
+    fn internalNativePrimaryRetirementApplied(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const wire = @import("../metadata/native_primary_readiness.zig");
+        return self.internalNativePrimaryRetirementAttest(ctx, wire.RetirementAppliedRequest, self.api_server.cfg.native_primary_retirement_applied);
+    }
+
+    fn internalNativePrimaryRetirementAttest(self: *AntflyApiHandler, ctx: *httpx.Context, comptime Request: type, configured: anytype) !httpx.Response {
+        const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const port = configured orelse return textResponse(ctx, 503, "native primary retirement attestation unavailable");
+        @import("../request_deadline.zig").tighten(ctx, @import("../metadata/native_primary_readiness.zig").prepare_timeout_ms);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native primary retirement challenge required");
+        if (body.len > Request.max_encoded_bytes) return textResponse(ctx, 413, "native primary retirement challenge exceeds byte limit");
+        const parsed = std.json.parseFromSlice(Request, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native primary retirement challenge"),
+        };
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid native primary retirement challenge");
+        const receipt = port.attest(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+            error.InvalidNativePrimaryReadiness, error.StoreRootEnrollmentChanged => return textResponse(ctx, 409, @errorName(err)),
+            error.MetadataUnavailable, error.ReadUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),
+            else => return managedPointFailure(ctx, err),
+        };
+        return ctx.json(receipt);
+    }
+
+    fn internalNativePrimaryRetirementDrain(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const wire = @import("../metadata/native_primary_birth.zig").Retirement;
+        const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const port = self.api_server.cfg.native_primary_retirement_drain orelse return textResponse(ctx, 503, "native primary retirement drain unavailable");
+        @import("../request_deadline.zig").tighten(ctx, @import("../metadata/native_primary_readiness.zig").prepare_timeout_ms);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native primary drain request required");
+        if (body.len > wire.DrainRequest.max_encoded_bytes) return textResponse(ctx, 413, "native primary drain request exceeds byte limit");
+        const parsed = std.json.parseFromSlice(wire.DrainRequest, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native primary drain request"),
+        };
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid native primary drain request");
+        const receipt = port.drain(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+            error.InvalidNativePrimaryReadiness, error.StoreRootEnrollmentChanged => return textResponse(ctx, 409, @errorName(err)),
+            error.MetadataUnavailable, error.ReadUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),
+            else => return managedPointFailure(ctx, err),
+        };
+        return ctx.json(receipt);
+    }
+
+    fn internalNativeCanceledRestoreDrain(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const Request = @import("../metadata/native_primary_birth.zig").CanceledRestoreRange.DrainRequest;
+        const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const port = self.api_server.cfg.native_primary_canceled_restore_drain orelse return textResponse(ctx, 503, "native restore drain unavailable");
+        @import("../request_deadline.zig").tighten(ctx, @import("../metadata/native_primary_readiness.zig").prepare_timeout_ms);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native restore drain request required");
+        if (body.len > Request.max_encoded_bytes) return textResponse(ctx, 413, "native restore drain request exceeds byte limit");
+        const parsed = std.json.parseFromSlice(Request, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native restore drain request"),
+        };
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid native restore drain request");
+        const receipt = port.drain(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+            error.InvalidNativePrimaryReadiness, error.StoreRootEnrollmentChanged => return textResponse(ctx, 409, @errorName(err)),
+            error.MetadataUnavailable, error.ReadUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),
+            else => return managedPointFailure(ctx, err),
+        };
+        return ctx.json(receipt);
+    }
+
+    fn internalNativePrimaryRetirementFence(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const wire = @import("../metadata/native_primary_readiness.zig");
+        const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const port = self.api_server.cfg.native_primary_retirement_fence orelse return textResponse(ctx, 503, "native primary retirement fence unavailable");
+        @import("../request_deadline.zig").tighten(ctx, wire.prepare_timeout_ms);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native primary retirement proof required");
+        if (body.len > wire.max_mount_command_bytes) return textResponse(ctx, 413, "native primary retirement proof exceeds byte limit");
+        const parsed = std.json.parseFromSlice(wire.RetirementSupport, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native primary retirement proof"),
+        };
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid native primary retirement proof");
+        const receipt = port.submit(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+            error.InvalidNativePrimaryReadiness, error.StoreRootEnrollmentChanged => return textResponse(ctx, 409, @errorName(err)),
+            error.MetadataUnavailable, error.ReadUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),
+            else => return managedPointFailure(ctx, err),
+        };
+        return ctx.json(receipt);
+    }
+
+    fn internalManagedFileOffer(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.internalManagedSetup(ctx, true);
+    }
+
+    fn internalManagedSetup(self: *AntflyApiHandler, ctx: *httpx.Context, comptime file_offer: bool) !httpx.Response {
+        const cohort = @import("../metadata/managed_replica_cohort.zig");
+        const wire = @import("../metadata/managed_table_file.zig");
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const port = (if (file_offer) self.api_server.cfg.managed_file_offer else self.api_server.cfg.managed_cohort_attest) orelse
+            return textResponse(ctx, 503, "managed replica setup unavailable");
+        @import("../request_deadline.zig").tighten(ctx, 1000);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "managed replica setup request required");
+        if (body.len > (if (file_offer) wire.max_offer_bytes else cohort.max_attestation_bytes))
+            return textResponse(ctx, 413, "managed replica setup request exceeds byte limit");
+        const Input = if (file_offer) wire.OfferRequest else cohort.Scope;
+        const parsed = std.json.parseFromSlice(Input, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid managed replica setup request"),
+        };
+        defer parsed.deinit();
+        const context = operationContext(ctx, null);
+        const response = (if (file_offer)
+            port.offer_fn(port.ptr, ctx.allocator, parsed.value, context)
+        else
+            port.attest_fn(port.ptr, ctx.allocator, parsed.value, context)) catch |err| switch (err) {
+            error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired => return textResponse(ctx, 409, @errorName(err)),
+            error.CatalogPublicationProofPending, error.MetadataUnavailable, error.BackendRuntimeUnavailable => return textResponse(ctx, 503, @errorName(err)),
+            else => return managedPointFailure(ctx, err),
+        };
+        return ctx.json(response);
+    }
+
+    fn internalNativeBackup(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const transfer = @import("native_backup_transfer.zig");
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const port = self.api_server.cfg.native_backup orelse return textResponse(ctx, 503, "native backup unavailable");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native backup request required");
+        if (body.len > transfer.max_request_bytes) return textResponse(ctx, 413, "native backup request exceeds byte limit");
+        const parsed = std.json.parseFromSlice(transfer.Request, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native backup request"),
+        };
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid native backup request");
+        @import("../request_deadline.zig").tighten(ctx, parsed.value.timeout_ms);
+        const context = operationContext(ctx, null);
+        const capture = port.capture(port.ptr, ctx.allocator, parsed.value, context) catch |err| switch (err) {
+            error.UnsupportedOperation => return textResponse(ctx, 409, @errorName(err)),
+            error.StorageOwnerAdmissionPending, error.MetadataUnavailable => return textResponse(ctx, 503, @errorName(err)),
+            else => return managedPointFailure(ctx, err),
+        };
+        defer capture.deinit();
+        try transfer.validateReceipt(parsed.value, capture.receipt);
+        const receipt = try std.json.Stringify.valueAlloc(ctx.allocator, capture.receipt, .{});
+        defer ctx.allocator.free(receipt);
+        if (receipt.len > transfer.max_receipt_bytes) return error.BackupIntegrityFailure;
+        try ctx.setHeader(transfer.receipt_header, receipt);
+        try ctx.setHeader("Cache-Control", "no-store");
+        try context.ensureActive();
+        var writer = try ctx.streamResponseWithContentType(200, transfer.content_type);
+        var buffer: [64 * 1024]u8 = undefined;
+        var offset: u64 = 0;
+        while (offset < capture.receipt.artifact_size_bytes) {
+            try context.ensureActive();
+            const wanted: usize = @intCast(@min(capture.receipt.artifact_size_bytes - offset, buffer.len));
+            try capture.read(buffer[0..wanted], offset);
+            try writer.write(buffer[0..wanted]);
+            offset += wanted;
+        }
+        try writer.close();
+        return ctx.response.build();
+    }
+
+    fn internalNativeRestoreReplay(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const replay = @import("native_restore_replay.zig");
+        const authority = @import("../system_catalog/setting_authority.zig");
+        const wire = metadata_http_routes.Routes;
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
+        try ctx.setHeader("Cache-Control", "no-store");
+        @import("../request_deadline.zig").tighten(ctx, replay.timeout_ms);
+        const port = self.api_server.cfg.native_restore_replay orelse return textResponse(ctx, 503, "native restore replay unavailable");
+        const keys = self.api_server.cfg.effectiveSettingAuthority() orelse return textResponse(ctx, 403, "restore authority unavailable");
+        const grant = ctx.header(authority.header_name) orelse return textResponse(ctx, 403, "restore authority grant required");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native restore replay request required");
+        if (body.len > replay.max_request_bytes) return textResponse(ctx, 413, "native restore replay request exceeds byte limit");
+        authority.verify(keys.secret, keys.issuer, .admin, body, @intCast(@divFloor(self.api_server.internalAuthRealtimeNs(), std.time.ns_per_s)), grant) catch
+            return textResponse(ctx, 403, "invalid restore authority grant");
+        var parsed = std.json.parseFromSlice(replay.Request, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native restore replay request"),
+        };
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid native restore replay request");
+        try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_unknown);
+        const receipt = port.apply(ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| {
+            if (err == error.RaftBatchWriteOutcomeUnknown or err == error.RuntimeBoundaryFailure)
+                return textResponse(ctx, 504, "native restore replay outcome unknown");
+            try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
+            return switch (err) {
+                error.StorageOwnerAdmissionPending, error.MetadataUnavailable => textResponse(ctx, 503, @errorName(err)),
+                else => managedPointFailure(ctx, err),
+            };
+        };
+        var reply = try ctx.json(receipt);
+        errdefer reply.deinit();
+        try reply.headers.set(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_committed);
+        return reply;
+    }
+
+    fn internalNativeRestoreCompletion(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.internalNativeRestoreRead(ctx, false);
+    }
+
+    fn internalNativeRestoreProgress(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.internalNativeRestoreRead(ctx, true);
+    }
+
+    fn internalNativeRestoreRead(self: *AntflyApiHandler, ctx: *httpx.Context, comptime progress_only: bool) !httpx.Response {
+        const replay = @import("native_restore_replay.zig");
+        const authority = @import("../system_catalog/setting_authority.zig");
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        try ctx.setHeader("Cache-Control", "no-store");
+        @import("../request_deadline.zig").tighten(ctx, replay.timeout_ms);
+        const port = (if (progress_only) self.api_server.cfg.native_restore_progress else self.api_server.cfg.native_restore_completion) orelse
+            return textResponse(ctx, 503, "native restore status unavailable");
+        const keys = self.api_server.cfg.effectiveSettingAuthority() orelse return textResponse(ctx, 403, "restore authority unavailable");
+        const grant = ctx.header(authority.header_name) orelse return textResponse(ctx, 403, "restore authority grant required");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native restore status request required");
+        if (body.len > replay.max_completion_request_bytes) return textResponse(ctx, 413, "native restore status request exceeds byte limit");
+        authority.verify(keys.secret, keys.issuer, .admin, body, @intCast(@divFloor(self.api_server.internalAuthRealtimeNs(), std.time.ns_per_s)), grant) catch
+            return textResponse(ctx, 403, "invalid restore authority grant");
+        const Request = if (progress_only) replay.ProgressRequest else replay.CompletionRequest;
+        var parsed = std.json.parseFromSlice(Request, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native restore status request"),
+        };
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid native restore status request");
+        const context = operationContext(ctx, null);
+        const result = (if (progress_only)
+            port.read(ctx.allocator, parsed.value, context)
+        else
+            port.attest(ctx.allocator, parsed.value, context)) catch |err| switch (err) {
+            error.StorageOwnerAdmissionPending, error.RuntimeBoundaryFailure, error.MetadataUnavailable => return textResponse(ctx, 503, "native restore status unavailable"),
+            error.StoreRootEnrollmentChanged => return textResponse(ctx, 409, @errorName(err)),
+            else => return managedPointFailure(ctx, err),
+        };
+        return ctx.json(result);
+    }
+
+    fn internalNativePointRead(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const point = @import("native_point_operations.zig");
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const port = self.api_server.cfg.native_point_read orelse return textResponse(ctx, 503, "native point read unavailable");
+        @import("../request_deadline.zig").tighten(ctx, point.timeout_ms);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native point read request required");
+        if (body.len > point.max_request_bytes) return textResponse(ctx, 413, "native point read request exceeds byte limit");
+        const parsed = std.json.parseFromSlice(point.Request, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native point read request"),
+        };
+        defer parsed.deinit();
+        const document = (port.read(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+            error.UnsupportedOperation => return textResponse(ctx, 409, @errorName(err)),
+            // A stale voter can lack the catalog needed to qualify its read.
+            // Only a qualified owner can determine whether the row is absent.
+            error.StorageOwnerAdmissionPending, error.MetadataUnavailable, error.CatalogNotFound => return textResponse(ctx, 503, @errorName(err)),
+            else => return managedPointFailure(ctx, err),
+        }) orelse return textResponse(ctx, 404, "row not found");
+        var version_buffer: [32]u8 = undefined;
+        if (document.json.len > point.max_response_bytes) {
+            std.crypto.secureZero(u8, document.json);
+            ctx.allocator.free(document.json);
+            return textResponse(ctx, 413, "native point response exceeds byte limit");
+        }
+        errdefer {
+            std.crypto.secureZero(u8, document.json);
+            ctx.allocator.free(document.json);
+        }
+        try ctx.setHeader(point.version_header, try std.fmt.bufPrint(&version_buffer, "{d}", .{document.version}));
+        try ctx.setHeader("Content-Type", "application/json");
+        _ = ctx.response.bodyOwned(ctx.allocator, document.json);
+        return ctx.response.build();
+    }
+
+    fn internalNativePointWrite(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const point = @import("native_point_operations.zig");
+        const wire = metadata_http_routes.Routes;
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
+        const port = self.api_server.cfg.native_point_write orelse return textResponse(ctx, 503, "native point write unavailable");
+        @import("../request_deadline.zig").tighten(ctx, point.timeout_ms);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native point write request required");
+        if (body.len > point.max_write_request_bytes) return textResponse(ctx, 413, "native point write request exceeds byte limit");
+        const parsed = std.json.parseFromSlice(point.WriteRequest, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native point write request"),
+        };
+        defer parsed.deinit();
+        try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_unknown);
+        const receipt = port.write(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| {
+            if (err == error.RaftBatchWriteOutcomeUnknown) return textResponse(ctx, 504, @errorName(err));
+            try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
+            return switch (err) {
+                error.UnsupportedOperation => textResponse(ctx, 409, @errorName(err)),
+                error.StorageOwnerAdmissionPending, error.MetadataUnavailable => textResponse(ctx, 503, @errorName(err)),
+                else => managedPointFailure(ctx, err),
+            };
+        };
+        var reply = try ctx.json(receipt);
+        errdefer reply.deinit();
+        try reply.headers.set(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_committed);
+        return reply;
+    }
+
+    fn internalManagedPointRead(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.internalManagedPoint(ctx, false);
+    }
+
+    fn internalManagedPointWrite(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.internalManagedPoint(ctx, true);
+    }
+
+    fn internalManagedPoint(self: *AntflyApiHandler, ctx: *httpx.Context, comptime write: bool) !httpx.Response {
+        const operations = @import("managed_point_operations.zig");
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        @import("../request_deadline.zig").tighten(ctx, 1000);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "managed point request required");
+        const limit = if (write) operations.max_write_request_bytes else operations.max_request_bytes;
+        if (body.len > limit) return textResponse(ctx, 413, "managed point request exceeds byte limit");
+        const context = operationContext(ctx, null);
+        if (write) {
+            const wire = metadata_http_routes.Routes;
+            try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_unknown);
+            const receipt = operations.executeWrite(self.api_server.cfg.managed_point_write, ctx.allocator, body, context) catch |err| {
+                const outcome = switch (err) {
+                    error.VersionConflict, error.UniqueConstraintViolation, error.ManagedOperationIdConflict, error.ManagedOperationIdExpired, error.ManagedPrivateValueTooLarge => wire.raft_mutation_outcome_committed,
+                    error.ManagedWriteOutcomeUnknown => wire.raft_mutation_outcome_unknown,
+                    else => wire.raft_mutation_outcome_not_proposed,
+                };
+                try ctx.setHeader(wire.raft_mutation_outcome_header, outcome);
+                return managedPointFailure(ctx, err);
+            };
+            var response = try ctx.json(receipt);
+            errdefer response.deinit();
+            try response.headers.set(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_committed);
+            return response;
+        }
+        const response = operations.execute(self.api_server.cfg.managed_point_read, ctx.allocator, body, context) catch |err| return managedPointFailure(ctx, err);
+        const encoded = response orelse return textResponse(ctx, 404, "row not found");
+        errdefer {
+            std.crypto.secureZero(u8, encoded);
+            ctx.allocator.free(encoded);
+        }
+        try ctx.setHeader("Content-Type", "application/octet-stream");
+        _ = ctx.response.bodyOwned(ctx.allocator, encoded);
+        return ctx.response.build();
+    }
+
+    fn managedPointFailure(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+        const status: u16 = switch (err) {
+            error.Forbidden, error.RowPolicyAuthenticationRequired, error.RowPolicyDenied => 403,
+            error.InvalidCatalogMutation, error.InvalidCatalogName, error.InvalidManagedRowCommand, error.InvalidProtectedRow, error.InvalidProtectedDocumentKey, error.ProtectedFieldRequired, error.UnsupportedProtectedDocument, error.InvalidBatchRequest => 400,
+            error.ProtectedFieldTooLarge, error.ManagedPrivateValueTooLarge => 413,
+            error.NotLeader, error.UnknownGroup, error.ReadUnavailable, error.CatalogRoutingUnavailable, error.CatalogPublicationProofPending, error.ManagedPrimaryKeyPolicyUnavailable => 503,
+            error.NativePrimaryRetired, error.RestoreJobFenced, error.CatalogGenerationChanged, error.InvalidManagedApplyIdentity, error.ManagedRowOutsideRange, error.RowPolicyCatalogChanged, error.VersionConflict, error.UniqueConstraintViolation, error.TableTopologyProtocolUpgradeRequired, error.ManagedOperationIdConflict, error.ManagedOperationIdExpired => 409,
+            error.Canceled, error.Cancelled, error.DeadlineExceeded, error.Timeout, error.ManagedWriteOutcomeUnknown => 504,
+            else => return err,
+        };
+        return textResponse(ctx, status, @errorName(err));
+    }
+
     fn internalHistoryPage(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         return self.internalHistoryPageFor(ctx, false);
     }
@@ -5361,6 +5959,8 @@ pub const AntflyApiHandler = struct {
         var query_request = query_context.planQuery(ctx.allocator, params.table_name, body) catch |err|
             return internalQueryPlanningErrorResponse(ctx, err);
         defer query_request.deinit(ctx.allocator);
+        if (query_request.req.recorded_context_audience != null and ctx.header(internal_service_auth.header_name) == null)
+            return unauthorizedResponse(ctx);
         query_request.req.cancellation = operationContext(ctx, null).cancellation;
         if (try routeInternalQuery(query_context, ctx, params.table_name, &query_request.req)) |response| return response;
         var result = self.internalGroupOperations().query(
@@ -5375,6 +5975,8 @@ pub const AntflyApiHandler = struct {
             internalGroupErrorResponse(ctx, err);
         defer result.deinit(ctx.allocator);
         try privacyFenceAck(ctx, query_request.req.privacy_policy_version);
+        if (query_request.req.recorded_context_audience) |audience|
+            try ctx.setHeader(http_client.context_audience_ack_header, &try http_client.contextAudienceDigest(ctx.allocator, audience));
         return internalQueryResponse(ctx, &result);
     }
 
@@ -5410,6 +6012,8 @@ pub const AntflyApiHandler = struct {
         var query_request = query_context.planQuery(ctx.allocator, params.table_name, preflight.query_request_body) catch |err|
             return internalQueryPlanningErrorResponse(ctx, err);
         defer query_request.deinit(ctx.allocator);
+        if (query_request.req.recorded_context_audience != null and ctx.header(internal_service_auth.header_name) == null)
+            return unauthorizedResponse(ctx);
         query_request.req.cancellation = operationContext(ctx, null).cancellation;
         if (try routeInternalQuery(query_context, ctx, params.table_name, &query_request.req)) |response| return response;
         var summary = self.internalGroupOperations().queryPreflight(
@@ -5425,6 +6029,8 @@ pub const AntflyApiHandler = struct {
             internalGroupErrorResponse(ctx, err);
         defer summary.deinit(ctx.allocator);
         try privacyFenceAck(ctx, query_request.req.privacy_policy_version);
+        if (query_request.req.recorded_context_audience) |audience|
+            try ctx.setHeader(http_client.context_audience_ack_header, &try http_client.contextAudienceDigest(ctx.allocator, audience));
         return ctx.json(summary);
     }
 
@@ -5711,10 +6317,16 @@ pub const AntflyApiHandler = struct {
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
         const body = (try ctx.body()) orelse "";
+        const audience = http_client.contextAudienceDigestFromBody(ctx.allocator, body) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid text stats request"),
+        };
+        if (audience != null and ctx.header(internal_service_auth.header_name) == null) return unauthorizedResponse(ctx);
         var result = self.internalGroupOperations().textStats(ctx.allocator, operationContext(ctx, null), params.group_id, params.table_name, body) catch |err|
             return if (err == error.InvalidArgument) textResponse(ctx, 400, "invalid text stats request") else internalGroupErrorResponse(ctx, err);
         defer result.deinit(ctx.allocator);
         try privacyFenceAck(ctx, try @import("http_client.zig").privacyVersionFromBody(ctx.allocator, body));
+        if (audience) |digest| try ctx.setHeader(http_client.context_audience_ack_header, &digest);
         return jsonResponse(ctx, 200, result.json);
     }
 
@@ -8704,6 +9316,11 @@ pub const AntflyApiHandler = struct {
     }
 
     const SQLPreparedMode = enum { statement, prepare, execute, close };
+    const ManagedSQLWrite = struct {
+        action: enum { prepare, execute, observe },
+        ticket: ?[]const u8 = null,
+        const unknown_message = "The write may have committed. Use the same managed write ticket to observe or retry.";
+    };
     const SQLJob = struct {
         adapter: sql_execution.Adapter,
         statement: []const u8,
@@ -8734,6 +9351,7 @@ pub const AntflyApiHandler = struct {
         preparation: *RequestAdmission.Lease,
         prepared_mode: SQLPreparedMode = .statement,
         prepared_id: ?[]const u8 = null,
+        managed_write: ?ManagedSQLWrite = null,
         prepared_response: ?[]const u8 = null,
         prepared_response_budget: SQLMemoryBudget = .{ .backing = std.heap.page_allocator, .limit = http_server_mod.ApiHttpServer.max_sql_response_bytes },
         connection_owned: ?@import("sql/session/connections.zig").Owned = null,
@@ -8927,6 +9545,71 @@ pub const AntflyApiHandler = struct {
         fn reportsCommitResult(self: *@This(), txn_id: db_mod.types.TxnId) void {
             self.adapter.reports_existing_commit = true;
             self.adapter.outcome_transaction_id = std.fmt.bytesToHex(txn_id, .lower);
+        }
+
+        fn admitManagedWrite(self: *@This(), a: std.mem.Allocator, compiled: *const sql_compiler.Compiled, request: ManagedSQLWrite, descriptors: ?[]const @import("antfly_local_sources").sql_scalar.Type) !bool {
+            const managed = @import("sql/execution/managed_relation.zig");
+            const parameters: managed.TrackedParameters = if (descriptors) |types| .{ .prepared = .{
+                .values = self.parameters,
+                .descriptors = types,
+            } } else .{ .json = self.parameters };
+            const bound = try managed.bindTrackedWrite(&self.adapter, a, compiled, self.statement, parameters);
+            if (descriptors) |types| {
+                // Admission must accept the same bound values as execution.
+                // Reclaim the validation frame before requesting the Raft cut.
+                var frame = @import("antfly_local_sources").sql_parameter_frame.Frame.prepareJson(self.prepared_response_budget.allocator(), types, self.parameters, .{}) catch |err|
+                    return if (self.prepared_response_budget.exhausted) error.SqlProgramLimitExceeded else err;
+                frame.deinit();
+            }
+            switch (request.action) {
+                .prepare => {
+                    const ticket = try bound.prepare(&self.adapter, a);
+                    try self.reportManagedWrite(.{ .state = "prepared", .ticket = @as([]const u8, &ticket) });
+                },
+                .observe => {
+                    const observed = try bound.observe(&self.adapter, a, request.ticket.?);
+                    switch (observed.observation) {
+                        .unknown => try self.reportManagedWrite(.{ .state = "unknown" }),
+                        .expired => try self.reportManagedWrite(.{ .state = "expired" }),
+                        .intent_conflict => try self.reportManagedWrite(.{ .state = "intent_conflict" }),
+                        .committed => |receipt| {
+                            var term: [20]u8 = undefined;
+                            var index: [20]u8 = undefined;
+                            try self.reportManagedWrite(.{
+                                .state = "committed",
+                                .term = std.fmt.bufPrint(&term, "{d}", .{receipt.term}) catch unreachable,
+                                .index = std.fmt.bufPrint(&index, "{d}", .{receipt.index}) catch unreachable,
+                                .outcome = @tagName(receipt.outcome),
+                            });
+                        },
+                    }
+                },
+                .execute => {
+                    const existing = (try bound.admit(&self.adapter, a, request.ticket.?)) orelse return false;
+                    const count = try managed.TrackedWrite.resultCount(existing);
+                    self.result = try sql_runtime.Result.empty(std.heap.page_allocator, switch (bound.action) {
+                        .insert => "INSERT",
+                        .update => "UPDATE",
+                        .delete => "DELETE",
+                    });
+                    self.result.?.output.rows_affected = count;
+                    self.result.?.output.completion_rows = count;
+                    self.result.?.output.mutation_outcome = .committed;
+                },
+            }
+            return true;
+        }
+
+        fn reportManagedWrite(self: *@This(), response: sql_wire.SQLManagedWriteResult) !void {
+            const wire: sql_wire.SQLResponse = .{
+                .columns = &.{},
+                .rows = &.{},
+                .rows_affected = 0,
+                .command_tag = "MANAGED WRITE",
+                .transaction_status = .idle,
+                .managed_write = response,
+            };
+            self.prepared_response = try std.json.Stringify.valueAlloc(self.prepared_response_budget.allocator(), wire, .{});
         }
 
         fn runChecked(self: *@This()) !void {
@@ -9137,6 +9820,8 @@ pub const AntflyApiHandler = struct {
             // COPY owns a wire streaming contract. Neither JSON execution nor
             // JSON prepared resources may silently expose its SELECT body.
             if ((compiled.statement == .copy_to or compiled.statement == .copy_from) and @import("sql/copy/server.zig").target(compiled.statement) == null) return error.UnsupportedSqlExecution;
+            if (self.prepared_mode != .statement and self.adapter.session_id == null and self.adapter.connection_id == null)
+                self.adapter.managed_point_write = @import("sql/execution/managed_relation.zig").pointWrite(compiled.statement);
             if (self.prepared_mode == .prepare) {
                 if (self.statement.len > prepared.max_statement_bytes) return error.SqlProgramLimitExceeded;
                 switch (compiled.statement) {
@@ -9194,7 +9879,7 @@ pub const AntflyApiHandler = struct {
                     }
                 };
             }
-            self.is_write = compiled.requiresWriteAdmission();
+            self.is_write = if (self.managed_write) |request| request.action == .execute else compiled.requiresWriteAdmission();
             var execution = self.adapter.server.acquireSqlExecution(self.is_write) catch |err| {
                 self.failure = err;
                 return;
@@ -9204,12 +9889,15 @@ pub const AntflyApiHandler = struct {
                 if (try self.replayCommit(store, self.adapter.session_id.?, null, resource_principal)) return;
             }
             self.preparation.release();
-            self.execution_entered = true;
-            self.adapter.read_delivery = .{ .ptr = self, .deliver = deliverRead };
-            var execution_backend = self.adapter.backend();
             var parameter_region = std.heap.ArenaAllocator.init(self.prepared_response_budget.allocator());
             defer parameter_region.deinit();
+            var execution_backend = self.adapter.backend();
             if (resource) |owned| execution_backend.parameter_descriptor_hints = @import("sql/catalog/type_schema.zig").parameterDescriptorsLeaky(self.adapter.server, parameter_region.allocator(), self.adapter.identity.*, self.adapter.context, owned.value.parameter_descriptors, &.{}) catch |err| return if (self.prepared_response_budget.exhausted) error.SqlProgramLimitExceeded else err;
+            if (self.managed_write) |request| {
+                if (try self.admitManagedWrite(parameter_region.allocator(), compiled, request, if (resource != null) execution_backend.parameter_descriptor_hints else null)) return;
+            }
+            self.execution_entered = true;
+            self.adapter.read_delivery = .{ .ptr = self, .deliver = deliverRead };
             var execution_limits = self.execution_limits;
             execution_limits.result_rows = self.limit;
             self.result = self.adapter.execute(std.heap.page_allocator, compiled, self.parameters, execution_limits, if (resource != null) execution_backend else null) catch |err| {
@@ -9910,6 +10598,7 @@ pub const AntflyApiHandler = struct {
             limit: ?i64 = null,
             session_id: ?[]const u8 = null,
             connection_id: ?[]const u8 = null,
+            managed_write: ?ManagedSQLWrite = null,
         };
         var parsed = std.json.parseFromSlice(Input, preparation_alloc, body, .{ .parse_numbers = false }) catch |err| {
             if (preparation_budget.exhausted) return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "54000", .message = "SQL preparation memory budget exceeded" });
@@ -9918,6 +10607,14 @@ pub const AntflyApiHandler = struct {
         };
         defer parsed.deinit();
         const request = parsed.value;
+        if (request.managed_write) |managed| {
+            const Ticket = ApiHttpServer.ManagedOperationTicket;
+            const valid_ticket = if (managed.ticket) |ticket| ticket.len == Ticket.encoded_len else false;
+            if ((mode != .statement and mode != .execute) or request.session_id != null or request.connection_id != null or request.read_requirements != null or
+                (if (managed.action == .prepare) managed.ticket != null else !valid_ticket))
+                return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "22023", .message = "invalid managed write request" });
+            try ctx.setHeader("Cache-Control", "no-store");
+        }
         const budget_headers = @import("antfly_public_limits").Execution;
         const has_execution_budget = ctx.header(budget_headers.timeout_header) != null or ctx.header(budget_headers.scan_rows_header) != null or
             ctx.header(budget_headers.memory_header) != null or ctx.header(budget_headers.spill_header) != null;
@@ -10044,6 +10741,7 @@ pub const AntflyApiHandler = struct {
             .statement = statement,
             .prepared_mode = mode,
             .prepared_id = prepared_id,
+            .managed_write = request.managed_write,
             .principal = if (identity) |value| value.credential_principal else "anonymous",
             .database = request.database orelse "default",
             .namespace = request.namespace orelse "public",
@@ -10087,13 +10785,19 @@ pub const AntflyApiHandler = struct {
                 owned.reports_existing_commit = true;
             }
             const diagnostic = sql_execution.diagnostic(err);
-            if (!job.adapter.reports_existing_commit and std.mem.eql(u8, diagnostic.code, "40003"))
+            const outcome_unknown = std.mem.eql(u8, diagnostic.code, "40003");
+            if (job.managed_write == null and !job.adapter.reports_existing_commit and outcome_unknown)
                 completion.add(ctx.allocator, if (job.adapter.outcome_transaction_id) |*id| id else null, null);
             if (std.mem.eql(u8, diagnostic.code, "XX000")) std.log.warn("SQL execution internal failure err={s}", .{@errorName(err)});
             if (std.mem.eql(u8, diagnostic.code, "53300")) try ctx.setHeader("Retry-After", "1");
             return ctx.status(sql_execution.httpStatus(err)).json(sql_wire.SQLDiagnostic{
                 .code = sql_execution.sqlState(err),
-                .message = if (job.compile_diagnostic_valid) job.diagnostic.message else sql_execution.diagnosticMessage(err, &job.diagnostic_message_buffer),
+                .message = if (job.managed_write != null and outcome_unknown)
+                    ManagedSQLWrite.unknown_message
+                else if (job.compile_diagnostic_valid)
+                    job.diagnostic.message
+                else
+                    sql_execution.diagnosticMessage(err, &job.diagnostic_message_buffer),
                 .notices = captured_notices,
                 .transaction_id = if (job.adapter.outcome_transaction_id) |*id| id else null,
                 .retryable = diagnostic.retryable,
@@ -10113,8 +10817,9 @@ pub const AntflyApiHandler = struct {
             completion.add(ctx.allocator, if (job.adapter.outcome_transaction_id) |*id| id else null, ddl);
         }
         if (job.encoded_read) |encoded| return jsonResponse(ctx, 200, encoded);
+        const unknown_message = if (job.managed_write != null) ManagedSQLWrite.unknown_message else "mutation completed but its acknowledgement could not be encoded; do not replay the statement";
         const columns = ctx.allocator.alloc(sql_wire.SQLColumn, result.output.columns.len) catch |err| {
-            if (job.is_write) return ctx.status(409).json(sql_wire.SQLDiagnostic{ .code = "40003", .message = "mutation completed but its acknowledgement could not be encoded; do not replay the statement", .retryable = false, .transaction_id = if (job.adapter.outcome_transaction_id) |*id| id else null });
+            if (job.is_write) return ctx.status(409).json(sql_wire.SQLDiagnostic{ .code = "40003", .message = unknown_message, .retryable = false, .transaction_id = if (job.adapter.outcome_transaction_id) |*id| id else null });
             return err;
         };
         defer ctx.allocator.free(columns);
@@ -10177,7 +10882,7 @@ pub const AntflyApiHandler = struct {
         };
         var encoding_budget: SQLMemoryBudget = .{ .backing = ctx.allocator, .limit = ApiHttpServer.max_sql_response_bytes };
         const encoded = std.json.Stringify.valueAlloc(encoding_budget.allocator(), output, .{ .emit_null_optional_fields = false }) catch |err| {
-            if (job.is_write) return ctx.status(409).json(sql_wire.SQLDiagnostic{ .code = "40003", .message = "mutation completed but its acknowledgement could not be encoded; do not replay the statement", .retryable = false, .transaction_id = if (job.adapter.outcome_transaction_id) |*id| id else null });
+            if (job.is_write) return ctx.status(409).json(sql_wire.SQLDiagnostic{ .code = "40003", .message = unknown_message, .retryable = false, .transaction_id = if (job.adapter.outcome_transaction_id) |*id| id else null });
             if (encoding_budget.exhausted) return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "54000", .message = "SQL encoded result exceeds its 16 MiB memory budget" });
             return err;
         };
@@ -10189,7 +10894,7 @@ pub const AntflyApiHandler = struct {
         const outcome_status: u16 = if (output.mutation_outcome) |outcome| (if (outcome == .committed_pending) 202 else 200) else 200;
         const response_status: u16 = @max(catalog_status, ddl_status, outcome_status);
         return jsonResponse(ctx, response_status, encoded) catch |err| {
-            if (job.is_write) return ctx.status(409).json(sql_wire.SQLDiagnostic{ .code = "40003", .message = "mutation completed but its acknowledgement could not be encoded; do not replay the statement", .retryable = false, .transaction_id = if (job.adapter.outcome_transaction_id) |*id| id else null });
+            if (job.is_write) return ctx.status(409).json(sql_wire.SQLDiagnostic{ .code = "40003", .message = unknown_message, .retryable = false, .transaction_id = if (job.adapter.outcome_transaction_id) |*id| id else null });
             return err;
         };
     }
@@ -10812,6 +11517,69 @@ pub const AntflyApiHandler = struct {
         return ctx.response.build();
     }
 
+    /// The public administrator requests a rollout. Only enrolled data
+    /// voters can issue approvals, and only metadata can publish the floor.
+    pub fn startManagedCheckpointPolicy(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        var identity: ?AuthenticatedIdentity = null;
+        defer if (identity) |*value| value.deinit(self.api_server.alloc);
+        if (try self.authorizeRequest(ctx, &identity)) |response| return response;
+        const admitted = identity orelse return jsonErrorResponse(ctx, 403, "forbidden");
+        if (!http_server_mod.permissionsAllow(admitted.permissions, .@"*", "*", .admin))
+            return jsonErrorResponse(ctx, 403, "forbidden");
+
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing checkpoint policy request");
+        if (body.len > 512) return textResponse(ctx, 413, "checkpoint policy request too large");
+        const Wire = struct { metadata_incarnation: [32]u8, data_group: []const u8, nonce: []const u8 };
+        const parsed = std.json.parseFromSlice(Wire, ctx.allocator, body, .{}) catch
+            return textResponse(ctx, 400, "invalid checkpoint policy request");
+        defer parsed.deinit();
+        const group = parsed.value.data_group;
+        if (group.len == 0 or group[0] == '0') return textResponse(ctx, 400, "invalid checkpoint data group");
+        for (group) |digit| if (!std.ascii.isDigit(digit)) return textResponse(ctx, 400, "invalid checkpoint data group");
+
+        const rollout = @import("../metadata/managed_checkpoint_rollout.zig");
+        const decodeHex = @import("../metadata/store_root_enrollment.zig").decodeHex;
+        const request: rollout.Start = .{
+            .metadata_incarnation = parsed.value.metadata_incarnation,
+            .data_group = std.fmt.parseInt(u64, group, 10) catch return textResponse(ctx, 400, "invalid checkpoint data group"),
+            .nonce = decodeHex(32, parsed.value.nonce) catch return textResponse(ctx, 400, "invalid checkpoint policy nonce"),
+        };
+        request.validate() catch return textResponse(ctx, 400, "invalid checkpoint policy request");
+        var context = operationContext(ctx, identity);
+        context.setting_admin = true;
+        const bytes = self.api_server.source.systemCatalog(ctx.allocator, context, .{ .start_managed_checkpoint_policy = request }) catch |err|
+            return textResponse(ctx, system_catalog.httpStatus(err), @errorName(err));
+        defer ctx.allocator.free(bytes);
+        const observed = std.json.parseFromSlice(rollout.StartResult, ctx.allocator, bytes, .{}) catch
+            return textResponse(ctx, 503, "invalid checkpoint policy result");
+        defer observed.deinit();
+        var first: [20]u8 = undefined;
+        var second: [20]u8 = undefined;
+        const result = switch (observed.value) {
+            .collecting => |cut| collecting: {
+                if (cut.data_group != request.data_group or !std.meta.eql(cut.metadata_incarnation, request.metadata_incarnation) or
+                    !std.meta.eql(cut.nonce, request.nonce)) return textResponse(ctx, 503, "checkpoint policy identity mismatch");
+                break :collecting try std.json.Stringify.valueAlloc(ctx.allocator, .{
+                    .status = "collecting",
+                    .data_group = group,
+                    .leader = try std.fmt.bufPrint(&first, "{d}", .{cut.leader}),
+                    .leader_term = try std.fmt.bufPrint(&second, "{d}", .{cut.leader_term}),
+                }, .{});
+            },
+            .active => |active| active: {
+                if (active.scope.data_group != request.data_group or !std.meta.eql(active.scope.metadata_incarnation, request.metadata_incarnation))
+                    return textResponse(ctx, 503, "checkpoint policy identity mismatch");
+                break :active try std.json.Stringify.valueAlloc(ctx.allocator, .{
+                    .status = "active",
+                    .data_group = group,
+                    .policy_revision = try std.fmt.bufPrint(&first, "{d}", .{active.revision}),
+                }, .{});
+            },
+        };
+        defer ctx.allocator.free(result);
+        return jsonResponse(ctx, if (observed.value == .active) 200 else 202, result);
+    }
+
     /// Enrollment is an explicit cluster-admin approval of a root-local
     /// possession proof. The internal service credential used for store
     /// registration cannot mint this grant.
@@ -10883,6 +11651,7 @@ pub const AntflyApiHandler = struct {
         physical: []u8,
         logical: ?[]u8 = null,
         table_id: ?u64 = null,
+        native_primary_backup: bool = false,
 
         pub fn deinit(self: @This(), alloc: std.mem.Allocator) void {
             alloc.free(self.physical);
@@ -10913,7 +11682,34 @@ pub const AntflyApiHandler = struct {
         return binding.physical;
     }
 
+    const managed_birth = @import("../metadata/managed_table_birth.zig");
+    const native_birth = @import("../metadata/native_primary_birth.zig");
+
+    const PublicTableOperation = union(enum) { ordinary, lookup: []const u8, batch, drop, backup };
+
+    const PublicTableSelection = union(enum) {
+        ordinary: PublicTableBinding,
+        encrypted_batch: []u8,
+        native_drop: []u8,
+        native: struct {
+            routing: std.json.Parsed(?native_birth.PointRoute),
+            logical: []u8,
+            key: []u8,
+            key_hex: []u8,
+        },
+        managed: struct {
+            routing: std.json.Parsed(?managed_birth.PointRoute),
+            logical: []u8,
+            key_hex: []u8,
+        },
+    };
+
     fn resolvePublicTableBinding(self: *AntflyApiHandler, ctx: *httpx.Context, encoded: []const u8, identity: *?AuthenticatedIdentity) !?PublicTableBinding {
+        const resolved = (try self.resolvePublicTable(ctx, encoded, identity, .ordinary)) orelse return null;
+        return resolved.ordinary;
+    }
+
+    fn resolvePublicTable(self: *AntflyApiHandler, ctx: *httpx.Context, encoded: []const u8, identity: *?AuthenticatedIdentity, operation: PublicTableOperation) !?PublicTableSelection {
         const alloc = ctx.allocator;
         const name = (try decodePathParamOrBadRequest(ctx, encoded)) orelse {
             _ = try ctx.response.text("invalid path parameter");
@@ -10929,7 +11725,7 @@ pub const AntflyApiHandler = struct {
         defer if (route) |value| value.deinit(alloc);
         if (route == null and self.api_server.source.vtable.system_catalog == null) {
             name_owned = false;
-            return .{ .physical = name };
+            return .{ .ordinary = .{ .physical = name } };
         }
         const target: system_catalog.Target = (if (route) |value| value.target() else system_catalog.Target.literal(name)) catch {
             _ = try ctx.response.status(400).text("invalid path parameter");
@@ -10938,7 +11734,7 @@ pub const AntflyApiHandler = struct {
         const bytes = self.api_server.source.systemCatalog(alloc, operationContext(ctx, identity.*), .{ .resolve = target }) catch |err| {
             if (route == null and err == error.UnsupportedOperation) {
                 name_owned = false;
-                return .{ .physical = name };
+                return .{ .ordinary = .{ .physical = name } };
             }
             _ = try ctx.response.status(system_catalog.httpStatus(err)).text(@errorName(err));
             return null;
@@ -10947,6 +11743,44 @@ pub const AntflyApiHandler = struct {
         const parsed = try std.json.parseFromSlice(?system_catalog.ResolvedTable, alloc, bytes, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const table = parsed.value orelse {
+            if (operation == .drop and target.isDefault() and self.nativePointRoutingEnabled())
+                return .{ .native_drop = try alloc.dupe(u8, target.table) };
+            if (operation == .backup and target.isDefault() and self.nativePointRoutingEnabled())
+                return .{ .ordinary = .{ .physical = try alloc.dupe(u8, target.table), .native_primary_backup = true } };
+            if (operation == .batch and (self.api_server.cfg.managed_grant_secret != null or
+                (target.isDefault() and self.nativePointRoutingEnabled())))
+                return .{ .encrypted_batch = try target.resourceNameAlloc(alloc) };
+            if (self.api_server.cfg.managed_grant_secret != null) switch (operation) {
+                .ordinary, .batch, .drop, .backup => {},
+                .lookup => |key| {
+                    const managed = self.resolvePublicManagedDocument(ctx, target, key, identity.*) catch |err| switch (err) {
+                        error.InvalidArgument => {
+                            _ = try ctx.response.status(400).text("invalid path parameter");
+                            return null;
+                        },
+                        error.ReadUnavailable, error.InvalidCatalogRecord, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired => {
+                            _ = try ctx.response.status(503).text("managed document routing unavailable");
+                            return null;
+                        },
+                        error.DeadlineExceeded, error.Timeout => {
+                            _ = try ctx.response.status(504).text("request deadline exceeded");
+                            return null;
+                        },
+                        else => return err,
+                    };
+                    if (managed) |selection| return selection;
+                },
+            };
+            if (operation == .lookup) {
+                const native = self.resolvePublicNativeDocument(ctx, target, operation.lookup, identity.*) catch |err| switch (err) {
+                    error.InvalidArgument => {
+                        _ = try ctx.response.status(400).text("invalid path parameter");
+                        return null;
+                    },
+                    else => return err,
+                };
+                if (native) |selection| return selection;
+            }
             _ = try ctx.response.status(404).text("not found");
             return null;
         };
@@ -10954,7 +11788,77 @@ pub const AntflyApiHandler = struct {
         errdefer alloc.free(logical);
         if (identity.*) |*value| try http_server_mod.projectCatalogIdentity(self.api_server.alloc, value, logical, table.name);
         const physical = try alloc.dupe(u8, table.name);
-        return .{ .physical = physical, .logical = logical, .table_id = table.table_id };
+        return .{ .ordinary = .{ .physical = physical, .logical = logical, .table_id = table.table_id } };
+    }
+
+    fn resolvePublicNativeDocument(self: *AntflyApiHandler, ctx: *httpx.Context, target: system_catalog.Target, encoded_key: []const u8, identity: ?AuthenticatedIdentity) !?PublicTableSelection {
+        if (!self.nativePointRoutingEnabled() or !target.isDefault()) return null;
+        const a = ctx.allocator;
+        const key = try http_route_helpers.decodePercentEncodedPathComponentAlloc(a, encoded_key);
+        var retained = false;
+        defer if (!retained) a.free(key);
+        if (!std.unicode.utf8ValidateSlice(key)) return null;
+        const key_hex = managed_birth.PointRouteRequest.keyHexAlloc(a, key) catch |err| switch (err) {
+            error.InvalidCatalogMutation => return null,
+            else => return err,
+        };
+        defer if (!retained) a.free(key_hex);
+        const request: native_birth.PointRouteRequest = .{ .table = target.table, .key_hex = key_hex };
+        var routing = (try self.resolveNativePointRoute(a, request, operationContext(ctx, identity))) orelse return null;
+        defer if (!retained) routing.deinit();
+        if (routing.value == null) return null;
+        const logical = try target.resourceNameAlloc(a);
+        retained = true;
+        return .{ .native = .{ .routing = routing, .logical = logical, .key = key, .key_hex = key_hex } };
+    }
+
+    fn nativePointRoutingEnabled(self: *const AntflyApiHandler) bool {
+        return self.api_server.cfg.internal_service_secret != null and self.api_server.cfg.internal_service_issuer != null;
+    }
+
+    fn resolveNativePointRoute(self: *AntflyApiHandler, a: std.mem.Allocator, request: native_birth.PointRouteRequest, context: operation_contract.RequestContext) !?std.json.Parsed(?native_birth.PointRoute) {
+        const bytes = self.api_server.source.systemCatalog(a, context, .{ .native_primary_point_route = request }) catch |err| switch (err) {
+            error.UnsupportedOperation, error.TableTopologyProtocolUpgradeRequired => return null,
+            error.StorageOwnerAdmissionPending, error.StoreRootEnrollmentChanged, error.ReadUnavailable, error.NotLeader => return error.CatalogRoutingUnavailable,
+            else => return err,
+        };
+        defer a.free(bytes);
+        if (bytes.len > native_birth.PointRoute.max_encoded_bytes) return error.CatalogRoutingUnavailable;
+        return try std.json.parseFromSlice(?native_birth.PointRoute, a, bytes, .{ .allocate = .alloc_always });
+    }
+
+    fn resolvePublicManagedDocument(
+        self: *AntflyApiHandler,
+        ctx: *httpx.Context,
+        target: system_catalog.Target,
+        encoded_key: []const u8,
+        identity: ?AuthenticatedIdentity,
+    ) !?PublicTableSelection {
+        const a = ctx.allocator;
+        const key = try http_route_helpers.decodePercentEncodedPathComponentAlloc(a, encoded_key);
+        defer a.free(key);
+        const key_hex = managed_birth.PointRouteRequest.keyHexAlloc(a, key) catch |err| switch (err) {
+            error.InvalidCatalogMutation => return null,
+            else => return err,
+        };
+        var keep_key = false;
+        defer if (!keep_key) a.free(key_hex);
+        const request: managed_birth.PointRouteRequest = .{ .target = target, .key_hex = key_hex, .require_serving = true };
+        // An ordinary binding has already been ruled out. Failure to obtain
+        // an authoritative managed route cannot trigger an ordinary read.
+        var routing = self.api_server.resolveManagedPointRoute(a, request, operationContext(ctx, identity)) catch |err| switch (err) {
+            error.InvalidCatalogMutation, error.UnsupportedOperation, error.Forbidden, error.SettingAuthorityUnavailable => return error.ReadUnavailable,
+            else => return err,
+        };
+        var keep_route = false;
+        defer if (!keep_route) routing.deinit();
+        const route = routing.value orelse return null;
+        const authority = route.grant_authority orelse return error.ReadUnavailable;
+        if (authority.kind != .document) return null;
+        const logical = try target.resourceNameAlloc(a);
+        keep_key = true;
+        keep_route = true;
+        return .{ .managed = .{ .routing = routing, .logical = logical, .key_hex = key_hex } };
     }
 
     fn resolveRestoreTableName(self: *AntflyApiHandler, ctx: *httpx.Context, encoded: []const u8, identity: *?AuthenticatedIdentity) !?[]u8 {
@@ -11343,6 +12247,7 @@ pub const AntflyApiHandler = struct {
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
         if (params.pattern != null) return textResponse(ctx, 400, "unsupported table pattern");
         const route = try system_catalog_routes.parseAlloc(ctx.allocator, http_server_mod.stripApiPrefix(ctx.request.uri.path));
+        defer if (route) |value| value.deinit(ctx.allocator);
         var request: @import("antfly_local_sources").system_catalog_domain.TableList = .{
             .database = if (route) |value| value.database else "default",
             .namespace = if (route) |value| value.namespace else "public",
@@ -11390,6 +12295,147 @@ pub const AntflyApiHandler = struct {
         const body = (self.api_server.encodeScopedTableStatus(operationContext(ctx, authenticated_identity), target, logical_name, authenticated_identity) catch |err| return textResponse(ctx, system_catalog.httpStatus(err), @errorName(err))) orelse return textResponse(ctx, 404, "not found");
         defer self.api_server.alloc.free(body);
         return jsonResponse(ctx, 200, body);
+    }
+
+    fn createNativeDocumentTable(
+        self: *AntflyApiHandler,
+        ctx: *httpx.Context,
+        identity: ?AuthenticatedIdentity,
+        target: system_catalog.Target,
+        definition: tables_api.CreateTableRequest,
+    ) !httpx.Response {
+        const a = ctx.allocator;
+        const server = self.api_server;
+        if (server.cfg.auth_enabled and identity == null) return unauthorizedResponse(ctx);
+        const logical = try target.resourceNameAlloc(a);
+        defer a.free(logical);
+        if (!try http_server_mod.tablePermissionCurrentlyAllowed(identity, logical, .admin))
+            return jsonErrorResponse(ctx, 403, "forbidden");
+        if (!target.isDefault()) return jsonErrorResponse(ctx, 400, "encrypted primary creation requires the default database and public namespace");
+        if (!self.nativePointRoutingEnabled() or server.source.vtable.system_catalog == null)
+            return jsonErrorResponse(ctx, 503, "encrypted primary creation unavailable");
+        if (definition.tablespace_name != null or definition.sql_persistence != null or definition.sql_native_indexes_json != null)
+            return jsonErrorResponse(ctx, 400, "unsupported encrypted primary placement or SQL settings");
+        const schema_json = tables_api.effectiveSchemaJson(definition.schema_json);
+        var schema = try tables_api.parseValidatedTableSchema(a, schema_json);
+        defer schema.deinit(a);
+        if (schema.storage_mode != .document or schema.external_base_source != null or schema.ttl_duration_ns != 0 or
+            schema.hasDocumentSqlDeclarations())
+            return jsonErrorResponse(ctx, 400, "encrypted primary creation supports local document schemas without SQL declarations or TTL");
+        const indexes = try std.json.parseFromSlice(std.json.Value, a, definition.indexes_json orelse "{}", .{});
+        defer indexes.deinit();
+        if (indexes.value != .object or indexes.value.object.count() != 0)
+            return jsonErrorResponse(ctx, 400, "encrypted primary creation does not yet support indexes");
+        var table = tables_api.deriveTableRecord(target.table, definition);
+        native_birth.validateTable(table) catch return jsonErrorResponse(ctx, 400, "invalid encrypted primary storage settings");
+        try ctx.setHeader("Cache-Control", "private, no-store");
+
+        var context = operationContext(ctx, identity);
+        context.setting_admin = true;
+        const source = server.source;
+        const readiness = @import("../metadata/native_primary_readiness.zig");
+        const prepared_bytes = source.systemCatalog(a, context, .{ .prepare_native_primary_create = .{ .name = target.table, .definition = definition, .protect_public_name = true } }) catch |err| switch (err) {
+            error.CatalogAlreadyExists, error.TableAlreadyExists => return jsonErrorResponse(ctx, 409, "table name already reserved for a different definition"),
+            error.InvalidCreateTableRequest, error.InvalidNativePrimaryReadiness => return jsonErrorResponse(ctx, 400, "invalid encrypted primary definition"),
+            error.Forbidden => return jsonErrorResponse(ctx, 403, "encrypted primary creation authority unavailable"),
+            else => return nativeCreatePending(ctx, err),
+        };
+        defer a.free(prepared_bytes);
+        const prepared = std.json.parseFromSlice(readiness.TableStatus, a, prepared_bytes, .{}) catch |err| return nativeCreatePending(ctx, err);
+        defer prepared.deinit();
+        const status = prepared.value;
+        if (status.table_id == 0 or status.range_count != table.min_ranges or status.transition_generation == std.math.maxInt(u64))
+            return nativeCreatePending(ctx, error.InvalidCatalogRecord);
+        if (status.plan == null or status.pending_groups.len != 0)
+            return nativeCreatePending(ctx, error.StorageOwnerAdmissionPending);
+
+        const mounted_bytes = source.systemCatalog(a, context, .{ .prepare_native_primary_mounts = status.table_id }) catch |err| return nativeCreatePending(ctx, err);
+        defer a.free(mounted_bytes);
+        const mounted = std.json.parseFromSlice(readiness.TableStatus, a, mounted_bytes, .{}) catch |err| return nativeCreatePending(ctx, err);
+        defer mounted.deinit();
+        if (mounted.value.table_id != status.table_id or mounted.value.range_count != status.range_count or
+            mounted.value.transition_generation != status.transition_generation)
+            return nativeCreatePending(ctx, error.CatalogGenerationChanged);
+        const mount_plan = mounted.value.plan orelse return nativeCreatePending(ctx, error.StorageOwnerAdmissionPending);
+        if (mounted.value.pending_groups.len != 0) return nativeCreatePending(ctx, error.StorageOwnerAdmissionPending);
+
+        table.table_id = status.table_id;
+        const response = try encodeNativeCreatedTable(a, table, status.transition_generation);
+        defer a.free(response);
+        const published_bytes = source.systemCatalog(a, context, .{ .publish_native_primary_routes = status.table_id }) catch |err| return nativeCreatePending(ctx, err);
+        defer a.free(published_bytes);
+        const published = std.json.parseFromSlice(native_birth.Publication, a, published_bytes, .{}) catch |err| return nativeCreatePending(ctx, err);
+        defer published.deinit();
+        published.value.validate() catch |err| return nativeCreatePending(ctx, err);
+        if (published.value.table_id != status.table_id or published.value.transition_generation != status.transition_generation or
+            !std.crypto.timing_safe.eql(readiness.Digest, published.value.mount_plan, mount_plan))
+            return nativeCreatePending(ctx, error.CatalogGenerationChanged);
+        const code: u16 = if (std.mem.startsWith(u8, http_server_mod.stripApiPrefix(ctx.request.uri.path), "/databases/")) 201 else 200;
+        return jsonResponse(ctx, code, response);
+    }
+
+    fn nativeCreatePending(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+        if (err == error.OutOfMemory) return err;
+        if (err == error.TableTopologyProtocolUpgradeRequired)
+            return jsonErrorResponse(ctx, 503, "encrypted primary creation requires upgraded metadata; retry the same definition after upgrade");
+        try ctx.setHeader("Retry-After", "1");
+        return jsonErrorResponse(ctx, 503, "encrypted primary creation is not confirmed; retry with the same table definition");
+    }
+
+    fn dropNativeDocumentTable(self: *AntflyApiHandler, ctx: *httpx.Context, identity: ?AuthenticatedIdentity, name: []const u8) !httpx.Response {
+        if (self.api_server.cfg.auth_enabled and identity == null) return unauthorizedResponse(ctx);
+        const a = ctx.allocator;
+        const logical = try (try system_catalog.Target.literal(name)).resourceNameAlloc(a);
+        defer a.free(logical);
+        if (!try http_server_mod.tablePermissionCurrentlyAllowed(identity, logical, .admin))
+            return jsonErrorResponse(ctx, 403, "forbidden");
+        const source = self.api_server.source;
+        var context = operationContext(ctx, identity);
+        const target = source.systemCatalog(a, context, .{ .native_primary_drop_target = name }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.UnsupportedOperation => return textResponse(ctx, 404, "not found"),
+            else => return metadataMutationNotAdmittedTextResponse(ctx, "encrypted table identity is unavailable; retry later"),
+        };
+        defer a.free(target);
+        const resolved = try std.json.parseFromSlice(?native_birth.Publication, a, target, .{});
+        defer resolved.deinit();
+        const publication = resolved.value orelse return textResponse(ctx, 404, "not found");
+        try publication.validate();
+        context.setting_admin = true;
+        const removed = source.systemCatalog(a, context, .{ .drop_native_primary_table = publication }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.Forbidden => return jsonErrorResponse(ctx, 403, "forbidden"),
+            error.TableTopologyProtocolUpgradeRequired => return metadataMutationNotAdmittedTextResponse(ctx, "metadata cluster upgrade in progress; retry later"),
+            else => return metadataMutationOutcomeUnknownResponse(ctx),
+        };
+        defer a.free(removed);
+        const result = std.json.parseFromSlice(native_birth.Publication, a, removed, .{}) catch return metadataMutationOutcomeUnknownResponse(ctx);
+        defer result.deinit();
+        if (!std.meta.eql(result.value, publication)) return metadataMutationOutcomeUnknownResponse(ctx);
+        return textResponse(ctx, 204, "");
+    }
+
+    fn encodeNativeCreatedTable(a: std.mem.Allocator, table: metadata_table_manager.TableRecord, generation: u64) ![]u8 {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const ranges = try tables_api.deriveInitialRangesForGeneration(scratch, table, generation);
+        var shards: std.json.ArrayHashMap(struct { byte_range: [2][]const u8 }) = .{};
+        for (ranges) |range| {
+            const id = try std.fmt.allocPrint(scratch, "{d}", .{range.group_id});
+            try shards.map.put(scratch, id, .{ .byte_range = .{ range.start_key, range.end_key orelse "" } });
+        }
+        const schema = try std.json.parseFromSliceLeaky(std.json.Value, scratch, table.schema_json, .{ .parse_numbers = false });
+        return std.json.Stringify.valueAlloc(a, .{
+            .name = table.name,
+            .table_id = try std.fmt.allocPrint(scratch, "{d}", .{table.table_id}),
+            .description = if (table.description.len != 0) table.description else null,
+            .storage = table.storage,
+            .schema = schema,
+            .indexes = struct {}{},
+            .shards = shards,
+            .storage_status = struct {}{},
+        }, .{ .emit_null_optional_fields = false });
     }
 
     pub fn createTable(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8) !httpx.Response {
@@ -11440,6 +12486,8 @@ pub const AntflyApiHandler = struct {
         const create_route = try system_catalog_routes.parseAlloc(alloc, http_server_mod.stripApiPrefix(ctx.request.uri.path));
         defer if (create_route) |value| value.deinit(alloc);
         const create_scope = if (create_route) |value| try value.target() else try system_catalog.Target.literal(logical_table_name);
+        if (create_req.storage) |storage| if (storage.primary_key_policy_id != null)
+            return self.createNativeDocumentTable(ctx, authenticated_identity, create_scope, create_req);
         const bound_schema = self.api_server.bindResolvedForeignKeySchema(alloc, create_scope, decoded_table_name, tables_api.effectiveSchemaJson(create_req.schema_json), "", authenticated_identity, operationContext(ctx, authenticated_identity)) catch |err| {
             if (err == error.Forbidden) return jsonErrorResponse(ctx, 403, "foreign key declarations require admin permission on every referenced parent table");
             return witnessDDLError(ctx, err);
@@ -11810,8 +12858,17 @@ pub const AntflyApiHandler = struct {
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
         const alloc = ctx.allocator;
-        const decoded_table_name = (try self.resolvePublicTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
-        defer alloc.free(decoded_table_name);
+        const selection = (try self.resolvePublicTable(ctx, table_name, &authenticated_identity, .drop)) orelse return ctx.response.build();
+        const binding = switch (selection) {
+            .ordinary => |value| value,
+            .native_drop => |name| {
+                defer alloc.free(name);
+                return self.dropNativeDocumentTable(ctx, authenticated_identity, name);
+            },
+            else => unreachable,
+        };
+        defer binding.deinit(alloc);
+        const decoded_table_name = binding.physical;
         const metadata_drop_start_ns = platform_time.monotonicNs();
         var metadata_drop_attempts: usize = 0;
         var drop_result: metadata_table_topology_mutations.DropResult = undefined;
@@ -12001,14 +13058,26 @@ pub const AntflyApiHandler = struct {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
-        const decoded_table_name = (try self.resolvePublicTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
-        defer ctx.allocator.free(decoded_table_name);
+        const selection = (try self.resolvePublicTable(ctx, table_name, &authenticated_identity, .batch)) orelse return ctx.response.build();
+        const a = ctx.allocator;
+        defer switch (selection) {
+            .ordinary => |binding| binding.deinit(a),
+            .encrypted_batch => |logical| a.free(logical),
+            .managed, .native, .native_drop => unreachable,
+        };
         const body_data = (try ctx.body()) orelse {
             _ = ctx.status(400);
             return ctx.text("missing body");
         };
         if (try self.acquirePublicOperation(ctx, "batchWrite")) |response| return response;
         defer self.releasePublicOperation("batchWrite");
+        const decoded_table_name = switch (selection) {
+            .ordinary => |binding| binding.physical,
+            .encrypted_batch => |logical| {
+                return self.batchEncryptedDocuments(ctx, logical, &authenticated_identity, body_data);
+            },
+            .managed, .native, .native_drop => unreachable,
+        };
         var request = tableMutationContext(ctx, &authenticated_identity);
         if (ctx.header("Idempotency-Key")) |raw| {
             request.batch_identity = parseBatchIdentity(raw, authenticated_identity) catch
@@ -12048,6 +13117,184 @@ pub const AntflyApiHandler = struct {
             self.api_server.tableApi(request),
             public_table_http.handleTableBatch,
         );
+    }
+
+    fn batchEncryptedDocuments(
+        self: *AntflyApiHandler,
+        ctx: *httpx.Context,
+        logical: []const u8,
+        identity: *const ?AuthenticatedIdentity,
+        body: []const u8,
+    ) !httpx.Response {
+        const a = ctx.allocator;
+        const public_batch = @import("antfly_local_sources").api_batch;
+        const point = @import("native_point_operations.zig");
+        const ops = @import("managed_point_operations.zig");
+        const log = @import("../data/managed_row_log.zig");
+        const target = try system_catalog.Target.parse(logical);
+        const can_route_native = target.isDefault() and self.nativePointRoutingEnabled();
+        const max_body: usize = if (can_route_native) @max(ops.max_write_request_bytes, point.max_write_request_bytes) else ops.max_write_request_bytes;
+        if (body.len > max_body) return jsonErrorResponse(ctx, 413, "managed document batch exceeds byte limit");
+        var parsed = std.json.parseFromSlice(std.json.Value, a, body, .{ .parse_numbers = false }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return jsonErrorResponse(ctx, 400, "invalid managed document batch"),
+        };
+        defer parsed.deinit();
+        var request = public_batch.parseBatchValue(a, parsed.value) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return jsonErrorResponse(ctx, 400, "invalid managed document batch"),
+        };
+        defer {
+            for (request.writes) |write| std.crypto.secureZero(u8, @constCast(write.value));
+            request.deinit(a);
+        }
+        const root = parsed.value.object;
+        var options = root.iterator();
+        while (options.next()) |field| {
+            const key = field.key_ptr.*;
+            if (field.value_ptr.* == .null or std.mem.eql(u8, key, "inserts") or
+                std.mem.eql(u8, key, "deletes") or std.mem.eql(u8, key, "sync_level") or
+                std.mem.eql(u8, key, "commit_requires") or std.mem.eql(u8, key, "validate_only")) continue;
+            return jsonErrorResponse(ctx, 400, "unsupported managed document batch option");
+        }
+        if ((request.req.sync_level != .propose and request.req.sync_level != .write) or
+            request.req.commit_requires == .direct_enrichments)
+            return jsonErrorResponse(ctx, 400, "managed document batch supports durable writes");
+        if (root.get("inserts")) |inserts| {
+            if (inserts == .object) {
+                var documents = inserts.object.iterator();
+                while (documents.next()) |entry| {
+                    const document = entry.value_ptr.object;
+                    if (document.contains("_artifacts") or document.contains("_chunks") or document.contains("_seed_conflict") or document.contains("_embeddings"))
+                        return jsonErrorResponse(ctx, 400, "managed document artifact seeds are unsupported");
+                }
+            }
+        }
+        const count = request.writes.len + request.deletes.len;
+        if (count > log.max_rows) return jsonErrorResponse(ctx, 413, "managed document batch exceeds row limit");
+        const rows = try a.alloc(log.Row, count);
+        defer a.free(rows);
+        var deletes: std.StringHashMapUnmanaged(void) = .empty;
+        defer deletes.deinit(a);
+        try deletes.ensureTotalCapacity(a, @intCast(request.deletes.len));
+        var next: usize = 0;
+        for (request.deletes) |key| {
+            if (deletes.getOrPutAssumeCapacity(key).found_existing) continue;
+            rows[next] = .{ .key = key, .json = null };
+            next += 1;
+        }
+        const deleted = next;
+        for (request.writes) |write| {
+            if (deletes.contains(write.key)) continue;
+            if (write.value.len > log.max_document) return jsonErrorResponse(ctx, 413, "managed document exceeds byte limit");
+            rows[next] = .{ .key = write.key, .json = write.value };
+            next += 1;
+        }
+        if (can_route_native) {
+            const anchor = if (next == 0) "\x01" else if (deleted == next) rows[0].key else rows[deleted].key;
+            const key_hex = managed_birth.PointRouteRequest.keyHexAlloc(a, anchor) catch |err| switch (err) {
+                error.InvalidCatalogMutation => return jsonErrorResponse(ctx, 400, "invalid document batch key"),
+                else => return err,
+            };
+            defer a.free(key_hex);
+            const lookup: native_birth.PointRouteRequest = .{ .table = target.table, .key_hex = key_hex };
+            const context = tableMutationContext(ctx, identity);
+            if (self.resolveNativePointRoute(a, lookup, context) catch |err| switch (err) {
+                error.CatalogRoutingUnavailable, error.InvalidCatalogRecord => return jsonErrorResponse(ctx, 503, "native document routing unavailable"),
+                error.Timeout, error.DeadlineExceeded => return jsonErrorResponse(ctx, 504, "request deadline exceeded"),
+                error.Canceled, error.Cancelled => return jsonErrorResponse(ctx, 408, "request canceled"),
+                else => return err,
+            }) |routing| {
+                defer routing.deinit();
+                if (routing.value) |route| {
+                    return self.writeNativeDocumentBatch(ctx, logical, identity.*, context, route, lookup, rows[0..next], deleted);
+                }
+            }
+        }
+        if (self.api_server.cfg.managed_grant_secret == null) return jsonErrorResponse(ctx, 404, "not found");
+        const principal = if (identity.*) |*user| user else return jsonErrorResponse(ctx, 403, "managed document authentication required");
+        if (body.len > ops.max_write_request_bytes) return jsonErrorResponse(ctx, 413, "managed document batch exceeds byte limit");
+        const committed = self.api_server.writeManagedDocumentBatch(a, principal, target, rows[0..next], operationContext(ctx, identity.*)) catch |err| switch (err) {
+            error.Forbidden, error.RowPolicyAuthenticationRequired, error.ApiKeyExpired, error.ApiKeyNotFound, error.UserNotFound => return jsonErrorResponse(ctx, 403, "managed document write denied"),
+            error.ManagedWriteOutcomeUnknown => return jsonErrorResponse(ctx, 409, "managed batch outcome unknown; reconcile before replay"),
+            error.CatalogGenerationChanged, error.RowPolicyCatalogChanged => return jsonErrorResponse(ctx, 409, "managed document routing changed"),
+            error.InvalidCatalogMutation => return jsonErrorResponse(ctx, 400, "invalid managed document batch"),
+            error.ManagedBatchCrossesRanges => return jsonErrorResponse(ctx, 400, "managed document batch must address one range"),
+            error.ManagedWriteTooLarge => return jsonErrorResponse(ctx, 413, "managed document batch exceeds byte limit"),
+            error.ReadUnavailable, error.HttpExecutorUnavailable, error.SettingAuthorityUnavailable, error.UnsupportedOperation, error.InvalidResponse => return jsonErrorResponse(ctx, 503, "managed document write unavailable"),
+            error.Timeout, error.DeadlineExceeded => return jsonErrorResponse(ctx, 504, "request deadline exceeded"),
+            error.Cancelled, error.Canceled => return jsonErrorResponse(ctx, 408, "request canceled"),
+            else => return err,
+        };
+        if (!committed) return jsonErrorResponse(ctx, 404, "not found");
+        return formatEncryptedDocumentBatch(ctx, next - deleted, deleted);
+    }
+
+    fn writeNativeDocumentBatch(
+        self: *AntflyApiHandler,
+        ctx: *httpx.Context,
+        logical: []const u8,
+        identity: ?AuthenticatedIdentity,
+        context: operation_contract.RequestContext,
+        route: native_birth.PointRoute,
+        lookup: native_birth.PointRouteRequest,
+        rows: []const @import("../data/managed_row_log.zig").Row,
+        deleted: usize,
+    ) !httpx.Response {
+        const a = ctx.allocator;
+        const server = self.api_server;
+        if (server.cfg.auth_enabled and identity == null) return unauthorizedResponse(ctx);
+        try ctx.setHeader("Cache-Control", "private, no-store");
+        // This owner has no conditional write primitive for gateway row
+        // filters. Checking a previous value in a separate read would race.
+        if (!try http_server_mod.tablePermissionCurrentlyAllowed(identity, logical, .write))
+            return jsonErrorResponse(ctx, 403, "native document write denied");
+        if (try http_server_mod.resolveEffectiveRowFilterJson(a, identity, logical)) |filter| {
+            a.free(filter);
+            return jsonErrorResponse(ctx, 403, "native document write requires unfiltered access");
+        }
+        if (server.rowPolicyWriteProof(a, context, route.publication.table_id, lookup.table, "default", null) catch |err| switch (err) {
+            error.Forbidden, error.RowPolicyAuthenticationRequired, error.UserNotFound, error.ApiKeyNotFound, error.ApiKeyExpired => return jsonErrorResponse(ctx, 403, "native document write denied"),
+            error.RowPolicyCatalogChanged => return jsonErrorResponse(ctx, 409, "native document policy changed"),
+            else => return err,
+        }) |proof| {
+            std.crypto.secureZero(u8, proof);
+            a.free(proof);
+            return jsonErrorResponse(ctx, 403, "native document write requires unfiltered access");
+        }
+        if (rows.len == 0) return formatEncryptedDocumentBatch(ctx, 0, 0);
+        const point = @import("native_point_operations.zig");
+        const writes = try a.alloc(point.WriteRequest.Put, rows.len - deleted);
+        defer a.free(writes);
+        const deletes = try a.alloc([]const u8, deleted);
+        defer a.free(deletes);
+        for (rows[0..deleted], deletes) |row, *key| key.* = row.key;
+        for (rows[deleted..], writes) |row, *write| write.* = .{ .key = row.key, .json = row.json.? };
+        const client: @import("native_point_client.zig").Client = .{
+            .executor = server.cfg.session_executor orelse return jsonErrorResponse(ctx, 503, "native document write unavailable"),
+            .secret = server.cfg.internal_service_secret.?,
+            .issuer = server.cfg.internal_service_issuer.?,
+        };
+        _ = client.write(a, route, .{ .lookup = lookup, .expected = route.binding(), .writes = writes, .deletes = deletes }, context) catch |err| switch (err) {
+            error.RaftBatchWriteOutcomeUnknown => return jsonErrorResponse(ctx, 409, "native batch outcome unknown; reconcile before replay"),
+            error.CatalogGenerationChanged => return jsonErrorResponse(ctx, 409, "native document routing changed"),
+            error.InvalidBatchRequest => return jsonErrorResponse(ctx, 400, "invalid native document batch or keys span multiple ranges"),
+            error.Forbidden => return jsonErrorResponse(ctx, 403, "native document write denied"),
+            error.DocumentTooLarge => return jsonErrorResponse(ctx, 413, "native document batch exceeds byte limit"),
+            error.ReadUnavailable, error.UnsupportedOperation => return jsonErrorResponse(ctx, 503, "native document write unavailable"),
+            error.Timeout, error.DeadlineExceeded => return jsonErrorResponse(ctx, 504, "request deadline exceeded"),
+            error.Canceled, error.Cancelled => return jsonErrorResponse(ctx, 408, "request canceled"),
+            else => return err,
+        };
+        return formatEncryptedDocumentBatch(ctx, writes.len, deletes.len);
+    }
+
+    fn formatEncryptedDocumentBatch(ctx: *httpx.Context, inserted: usize, deleted: usize) !httpx.Response {
+        try ctx.setHeader("Content-Type", "application/json");
+        const encoded = try @import("antfly_local_sources").api_batch.encodeBatchResponse(ctx.allocator, .{ .inserted = @intCast(inserted), .deleted = @intCast(deleted) });
+        _ = ctx.status(201);
+        _ = ctx.response.bodyOwned(ctx.allocator, encoded);
+        return ctx.response.build();
     }
 
     pub fn mutateRelationalRows(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8) !httpx.Response {
@@ -12169,8 +13416,9 @@ pub const AntflyApiHandler = struct {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
-        const decoded_table_name = (try self.resolvePublicTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
-        defer ctx.allocator.free(decoded_table_name);
+        const selection = (try self.resolvePublicTable(ctx, table_name, &authenticated_identity, .backup)) orelse return ctx.response.build();
+        const binding = selection.ordinary;
+        defer binding.deinit(ctx.allocator);
         const body_data = (try ctx.body()) orelse "";
         const expected_fence = backups_api.parseTableBackupFenceHeaderValuesWithDeadline(
             ctx.header(backups_api.backup_fence_metadata_group_id_header),
@@ -12184,7 +13432,9 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(400);
             return ctx.text("invalid backup fence");
         };
-        var resp = try public_table_http.handleTableBackupExpectedFence(ctx.allocator, decoded_table_name, body_data, expected_fence, self.api_server.tableApi(operationContext(ctx, authenticated_identity)), self.api_server.cfg.secret_store, self.api_server.cfg.node_config, self.api_server.sharedApiNetworkIo(), self.api_server.sharedApiFilesystemIo());
+        var api = self.api_server.tableApi(operationContext(ctx, authenticated_identity));
+        api.native_primary_backup = binding.native_primary_backup;
+        var resp = try public_table_http.handleTableBackupExpectedFence(ctx.allocator, binding.physical, body_data, expected_fence, api, self.api_server.cfg.secret_store, self.api_server.cfg.node_config, self.api_server.sharedApiNetworkIo(), self.api_server.sharedApiFilesystemIo());
         return respondOwnedApiResponse(ctx, &resp);
     }
 
@@ -12192,12 +13442,26 @@ pub const AntflyApiHandler = struct {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
-        const decoded_table_name = (try self.resolveRestoreTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.text("invalid path parameter");
-        defer ctx.allocator.free(decoded_table_name);
         const body_data = (try ctx.body()) orelse "";
-        var resp = try self.api_server.handlePublicTableRestore(
+        const parsed = backups_api.parseRestoreRequest(ctx.allocator, body_data) catch return jsonErrorResponse(ctx, 400, "invalid restore request");
+        defer parsed.deinit();
+        const decoded_table_name = if (parsed.value.destination_primary_key_policy_id != null) native_name: {
+            const name = (try decodePathParamOrBadRequest(ctx, table_name)) orelse return ctx.text("invalid path parameter");
+            var keep_name = false;
+            defer if (!keep_name) ctx.allocator.free(name);
+            const route = try system_catalog_routes.parseAlloc(ctx.allocator, http_server_mod.stripApiPrefix(ctx.request.uri.path));
+            defer if (route) |value| value.deinit(ctx.allocator);
+            const target = if (route) |value| try value.target() else try system_catalog.Target.literal(name);
+            if (!target.isDefault()) {
+                return jsonErrorResponse(ctx, 400, "encrypted document restore requires the default database and public namespace");
+            }
+            keep_name = true;
+            break :native_name name;
+        } else (try self.resolveRestoreTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.text("invalid path parameter");
+        defer ctx.allocator.free(decoded_table_name);
+        var resp = try self.api_server.handleParsedPublicTableRestore(
             decoded_table_name,
-            body_data,
+            parsed.value,
             ctx.header("idempotency-key"),
             authenticated_identity,
         );
@@ -12902,12 +14166,24 @@ pub const AntflyApiHandler = struct {
 
     fn lookupKeyImpl(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, key: []const u8, params: metadata_server_openapi.server.LookupKeyParams) !httpx.Response {
         _ = params;
+        const alloc = ctx.allocator;
+        const decrypt = http_route_helpers.parseLookupDecrypt(alloc, ctx.request.uri.query orelse "") catch |err| switch (err) {
+            error.InvalidLookupDecrypt => return textResponse(ctx, 400, "decrypt must be a single true or false value"),
+            else => return err,
+        };
+        if (decrypt) try ctx.setHeader("cache-control", "private, no-store");
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
-        const alloc = ctx.allocator;
-        const binding = (try self.resolvePublicTableBinding(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
+        const resolved = (try self.resolvePublicTable(ctx, table_name, &authenticated_identity, .{ .lookup = key })) orelse return ctx.response.build();
+        const binding = switch (resolved) {
+            .ordinary => |ordinary| ordinary,
+            .managed => |managed| return self.lookupManagedDocument(ctx, managed, if (authenticated_identity) |*identity| identity else null, decrypt),
+            .native => |native| return self.lookupNativeDocument(ctx, native, authenticated_identity, decrypt),
+            .encrypted_batch, .native_drop => unreachable,
+        };
         defer binding.deinit(alloc);
+        if (decrypt) return textResponse(ctx, 400, "decrypt is supported only for managed document tables");
         const decoded_table_name = binding.physical;
         const decoded_key = (try decodePathParamOrBadRequest(ctx, key)) orelse return ctx.text("invalid path parameter");
         defer alloc.free(decoded_key);
@@ -13038,19 +14314,153 @@ pub const AntflyApiHandler = struct {
         };
         defer result.deinit(alloc);
 
+        const filtered = try self.api_server.filterPublicLookupArtifactProjection(alloc, tableReadContext(ctx, &authenticated_identity), decoded_table_name, decoded_key, lookup_opts.opts, result.json);
+        defer if (filtered) |json| alloc.free(json);
+        const visible_json = filtered orelse result.json;
         const row_filter_json = try http_server_mod.resolveEffectiveRowFilterJson(alloc, authenticated_identity, decoded_table_name);
         defer if (row_filter_json) |value| alloc.free(value);
         if (row_filter_json) |value| {
-            if (!(try self.api_server.docJsonMatchesRowFilter(decoded_key, result.json, value))) {
+            if (!(try self.api_server.docJsonMatchesRowFilter(decoded_key, visible_json, value))) {
                 _ = ctx.status(404);
                 return ctx.text("not found");
             }
         }
+        return formatDocumentLookup(ctx, visible_json, result.version);
+    }
+
+    fn lookupManagedDocument(
+        self: *AntflyApiHandler,
+        ctx: *httpx.Context,
+        selection: @FieldType(PublicTableSelection, "managed"),
+        identity: ?*const AuthenticatedIdentity,
+        decrypt: bool,
+    ) !httpx.Response {
+        const a = ctx.allocator;
+        var routing = selection.routing;
+        defer routing.deinit();
+        defer a.free(selection.logical);
+        defer a.free(selection.key_hex);
+        try ctx.setHeader("cache-control", "private, no-store");
+        const user = identity orelse return textResponse(ctx, 403, "managed document authentication required");
+        const query = ctx.request.uri.query orelse "";
+        var options = http_route_helpers.parseLookupOptions(a, query) catch |err| switch (err) {
+            error.InvalidQueryRequest => return textResponse(ctx, 400, "invalid artifact_view: expected descriptive or seed"),
+            else => return err,
+        };
+        defer options.deinit(a);
+        _ = http_server_mod.parseLookupReadConsistency(query) catch return textResponse(ctx, 400, "invalid read consistency");
+        const lookup: managed_birth.PointRouteRequest = .{
+            .target = try system_catalog.Target.parse(selection.logical),
+            .key_hex = selection.key_hex,
+            .require_serving = true,
+        };
+        var owned = (self.api_server.readResolvedManagedDocumentPoint(a, user, lookup, routing.value.?, 0, decrypt, operationContext(ctx, user.*)) catch |err| switch (err) {
+            error.Forbidden, error.RowPolicyAuthenticationRequired, error.ApiKeyNotFound, error.ApiKeyExpired, error.UserNotFound => return textResponse(ctx, 403, "managed document access denied"),
+            error.CatalogGenerationChanged, error.RowPolicyCatalogChanged => return textResponse(ctx, 409, "managed document routing changed"),
+            error.ReadUnavailable, error.HttpExecutorUnavailable, error.SettingAuthorityUnavailable, error.InvalidResponse, error.InvalidManagedReadResult => return textResponse(ctx, 503, "managed document read unavailable"),
+            error.DeadlineExceeded, error.Timeout => return textResponse(ctx, 504, "request deadline exceeded"),
+            error.Cancelled, error.Canceled => return textResponse(ctx, 408, "request canceled"),
+            else => return err,
+        }) orelse return textResponse(ctx, 404, "not found");
+        defer owned.deinit();
+        const version = owned.row.version orelse return textResponse(ctx, 503, "managed document version unavailable");
+        return if (options.opts.fields.len == 0)
+            formatDocumentLookup(ctx, owned.row.json, version)
+        else blk: {
+            var decoded = try std.json.parseFromSlice(std.json.Value, a, owned.row.json, .{});
+            defer decoded.deinit();
+            const document_query = @import("antfly_local_sources").storage_db_document_query;
+            var projected = try document_query.projectLookupView(a, decoded.value, options.opts);
+            defer document_query.deinitProjectionView(a, &projected);
+            const json = try std.json.Stringify.valueAlloc(a, projected, .{});
+            defer {
+                if (decrypt) std.crypto.secureZero(u8, json);
+                a.free(json);
+            }
+            break :blk formatDocumentLookup(ctx, json, version);
+        };
+    }
+
+    fn lookupNativeDocument(self: *AntflyApiHandler, ctx: *httpx.Context, selection: @FieldType(PublicTableSelection, "native"), identity: ?AuthenticatedIdentity, decrypt: bool) !httpx.Response {
+        const a = ctx.allocator;
+        var routing = selection.routing;
+        defer routing.deinit();
+        defer a.free(selection.logical);
+        defer a.free(selection.key);
+        defer a.free(selection.key_hex);
+        if (decrypt) return textResponse(ctx, 400, "decrypt is supported only for managed document tables");
+        if (self.api_server.cfg.auth_enabled and identity == null) return unauthorizedResponse(ctx);
+        if (!try http_server_mod.tablePermissionCurrentlyAllowed(identity, selection.logical, .read))
+            return textResponse(ctx, 403, "forbidden");
+        const query = ctx.request.uri.query orelse "";
+        var options = http_route_helpers.parseLookupOptions(a, query) catch |err| switch (err) {
+            error.InvalidQueryRequest => return textResponse(ctx, 400, "invalid artifact_view: expected descriptive or seed"),
+            else => return err,
+        };
+        defer options.deinit(a);
+        _ = http_server_mod.parseLookupReadConsistency(query) catch return textResponse(ctx, 400, "invalid read consistency");
+        const projection = @import("antfly_local_sources").storage_db_query_projection.buildLookupFieldSelectionPlan(options.opts);
+        if (options.opts.artifact_view != .descriptive or projection.special.all_artifacts or projection.special.all_chunks or projection.special.all_embeddings)
+            return textResponse(ctx, 400, "native document lookup does not serve derived fields");
+        try ctx.setHeader("cache-control", "private, no-store");
+
+        const server = self.api_server;
+        const context = operationContext(ctx, identity);
+        const target = try system_catalog.Target.parse(selection.logical);
+        const route = routing.value.?;
+        if (try server.rowPolicyReadProof(a, if (identity) |*value| value else null, context, route.publication.table_id, target.table, target.database, null)) |proof| {
+            std.crypto.secureZero(u8, proof);
+            a.free(proof);
+            return error.RowPolicyUnsupported;
+        }
+        const client: @import("native_point_client.zig").Client = .{
+            .executor = server.cfg.session_executor orelse return textResponse(ctx, 503, "native document read unavailable"),
+            .secret = server.cfg.internal_service_secret orelse return error.SettingAuthorityUnavailable,
+            .issuer = server.cfg.internal_service_issuer orelse return error.SettingAuthorityUnavailable,
+        };
+        var result = (client.read(a, route, .{ .table = target.table, .key_hex = selection.key_hex }, context) catch |err| switch (err) {
+            error.CatalogGenerationChanged => return textResponse(ctx, 409, "native document routing changed"),
+            error.DocumentTooLarge => return textResponse(ctx, 413, "native document exceeds byte limit"),
+            error.ReadUnavailable, error.InvalidResponse => return textResponse(ctx, 503, "native document read unavailable"),
+            error.DeadlineExceeded, error.Timeout => return textResponse(ctx, 504, "request deadline exceeded"),
+            error.Cancelled, error.Canceled => return textResponse(ctx, 408, "request canceled"),
+            else => return err,
+        }) orelse return textResponse(ctx, 404, "not found");
+        defer result.deinit();
+
+        var decoded = std.json.parseFromSlice(std.json.Value, a, result.row.json, .{ .parse_numbers = false }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 503, "native document read unavailable"),
+        };
+        defer decoded.deinit();
+        if (decoded.value != .object) return textResponse(ctx, 503, "native document read unavailable");
+        var removed = false;
+        for ([_][]const u8{ "_artifacts", "_chunks", "_embeddings" }) |field|
+            removed = decoded.value.object.orderedRemove(field) or removed;
+        const filtered = if (removed) try std.json.Stringify.valueAlloc(a, decoded.value, .{}) else null;
+        defer if (filtered) |bytes| a.free(bytes);
+        const visible = filtered orelse result.row.json;
+
+        if (try http_server_mod.resolveEffectiveRowFilterJson(a, identity, selection.logical)) |row_filter| {
+            defer a.free(row_filter);
+            if (!try server.docJsonMatchesRowFilter(selection.key, visible, row_filter))
+                return textResponse(ctx, 404, "not found");
+        }
+        if (options.opts.fields.len == 0) return formatDocumentLookup(ctx, visible, result.row.version);
+        const document_query = @import("antfly_local_sources").storage_db_document_query;
+        var projected = try document_query.projectLookupView(a, decoded.value, options.opts);
+        defer document_query.deinitProjectionView(a, &projected);
+        const json = try std.json.Stringify.valueAlloc(a, projected, .{});
+        defer a.free(json);
+        return formatDocumentLookup(ctx, json, result.row.version);
+    }
+
+    fn formatDocumentLookup(ctx: *httpx.Context, json: []const u8, version: u64) !httpx.Response {
         try ctx.setHeader("content-type", "application/json");
-        const version = try std.fmt.allocPrint(alloc, "{d}", .{result.version});
-        defer alloc.free(version);
-        try ctx.setHeader("X-Antfly-Version", version);
-        _ = ctx.response.body(result.json);
+        const header = try std.fmt.allocPrint(ctx.allocator, "{d}", .{version});
+        defer ctx.allocator.free(header);
+        try ctx.setHeader("X-Antfly-Version", header);
+        _ = ctx.response.body(json);
         return ctx.response.build();
     }
 
@@ -15185,6 +16595,8 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
         calls: usize = 0,
         status_reads: usize = 0,
         mismatch_enroll: bool = false,
+        rollout_requests: usize = 0,
+        rollout_active: bool = false,
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 77, .metrics = .{}, .projected_stores = 1 };
         }
@@ -15192,6 +16604,25 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (!context.setting_admin) return error.TestUnexpectedResult;
             switch (call) {
+                .start_managed_checkpoint_policy => |request| {
+                    try request.validate();
+                    try std.testing.expectEqual(@as(u64, 9007199254740993), request.data_group);
+                    self.rollout_requests += 1;
+                    const Rollout = @import("../metadata/managed_checkpoint_rollout.zig");
+                    const result: Rollout.StartResult = if (self.rollout_active)
+                        .{ .active = .{ .scope = .{ .metadata_incarnation = request.metadata_incarnation, .data_group = request.data_group }, .revision = 71, .cohort = @splat(2) } }
+                    else
+                        .{ .collecting = .{
+                            .metadata_incarnation = request.metadata_incarnation,
+                            .data_group = request.data_group,
+                            .catalog_revision = 63,
+                            .leader = 11,
+                            .leader_term = 42,
+                            .cohort = @splat(2),
+                            .nonce = request.nonce,
+                        } };
+                    return std.json.Stringify.valueAlloc(a, result, .{});
+                },
                 .store_root_enroll => |request| {
                     try request.validate();
                     self.calls += 1;
@@ -15275,6 +16706,28 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
     try std.testing.expect(std.mem.indexOf(u8, allowed_status.body orelse "", "\"root_incarnation\":\"7\"") != null);
     try std.testing.expectEqual(@as(usize, 1), source.status_reads);
     try std.testing.expectEqual(@as(usize, 2), source.calls);
+
+    const rollout_url = try std.fmt.allocPrint(alloc, "{s}/db/v1/raft/checkpoint-policy/activate", .{base});
+    defer alloc.free(rollout_url);
+    const rollout_body = "{\"metadata_incarnation\":\"0123456789abcdef0123456789abcdef\",\"data_group\":\"9007199254740993\",\"nonce\":\"0101010101010101010101010101010101010101010101010101010101010101\"}";
+    var denied_rollout = try requestWithRetry(&client, io.io(), .POST, rollout_url, rollout_body, &reader_headers, 20);
+    defer denied_rollout.deinit();
+    try std.testing.expectEqual(@as(u16, 403), denied_rollout.status.code);
+    try std.testing.expectEqual(@as(usize, 0), source.rollout_requests);
+    var invalid_rollout = try requestWithRetry(&client, io.io(), .POST, rollout_url, "{}", &admin_headers, 20);
+    defer invalid_rollout.deinit();
+    try std.testing.expectEqual(@as(u16, 400), invalid_rollout.status.code);
+    try std.testing.expectEqual(@as(usize, 0), source.rollout_requests);
+    var collecting = try requestWithRetry(&client, io.io(), .POST, rollout_url, rollout_body, &admin_headers, 20);
+    defer collecting.deinit();
+    try std.testing.expectEqual(@as(u16, 202), collecting.status.code);
+    try std.testing.expectEqualStrings("{\"status\":\"collecting\",\"data_group\":\"9007199254740993\",\"leader\":\"11\",\"leader_term\":\"42\"}", collecting.body.?);
+    source.rollout_active = true;
+    var active = try requestWithRetry(&client, io.io(), .POST, rollout_url, rollout_body, &admin_headers, 20);
+    defer active.deinit();
+    try std.testing.expectEqual(@as(u16, 200), active.status.code);
+    try std.testing.expectEqualStrings("{\"status\":\"active\",\"data_group\":\"9007199254740993\",\"policy_revision\":\"71\"}", active.body.?);
+    try std.testing.expectEqual(@as(usize, 2), source.rollout_requests);
 }
 
 test "compressed requests authenticate before decompression and reuse the identity" {
@@ -17222,6 +18675,100 @@ test "httpx raft quarantine administration is authenticated and incident fenced"
     try std.testing.expectEqual(@as(u16, 200), resumed.status.code);
     try std.testing.expectEqual(@as(usize, 1), quarantine_admin.resume_calls);
     try std.testing.expectEqual(@as(?usize, 8192), quarantine_admin.last_limit);
+}
+
+test "httpx managed replica rotation requires an admin and forwards the exact target" {
+    const wire = @import("../metadata/managed_table_file.zig");
+    const Fake = struct {
+        calls: usize = 0,
+        cancels: usize = 0,
+        recovering: bool = false,
+
+        fn cancel(ptr: *anyopaque, _: std.mem.Allocator, group: u64, input: wire.LocalRotationCancellation, context: operation_contract.RequestContext) !wire.Status {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (!context.setting_admin) return error.Forbidden;
+            if (group != 41 or input.store_id != 42 or input.sequence != 1) return error.StoreRootEnrollmentChanged;
+            self.cancels += 1;
+            return .{ .file_id = @splat(7), .phase = if (self.cancels == 1) .rotation_cancelled else .rotation_cancel_recovered };
+        }
+
+        fn begin(ptr: *anyopaque, _: std.mem.Allocator, group: u64, input: wire.LocalRotationRequest, context: operation_contract.RequestContext) !wire.Status {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (!context.setting_admin) return error.Forbidden;
+            if (group != 41 or input.store_id != 42 or input.sequence != 1) return error.StoreRootEnrollmentChanged;
+            try std.testing.expectEqualStrings("disk-next", input.file_key_id);
+            try std.testing.expectEqualStrings("fields-next", input.field_key_id);
+            if (self.recovering) return error.TopologyChanged;
+            self.calls += 1;
+            return .{ .file_id = @splat(7), .phase = if (self.calls == 1) .rotation_authorized else .rotation_selected };
+        }
+    };
+    const alloc = std.testing.allocator;
+    var status_source = AuthStatusSource{};
+    var fake: Fake = .{};
+    var api_server = ApiHttpServer.init(alloc, .{
+        .managed_rotation_admin = .{ .ptr = &fake, .begin_fn = Fake.begin, .cancel_fn = Fake.cancel },
+        .admin_bearer_token = "raft-admin-secret",
+    }, status_source.iface(), null, null);
+    defer api_server.deinit();
+    var server: HttpxE2eServer = undefined;
+    try server.init(alloc, &api_server);
+    defer server.deinit();
+    var client_io = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer client_io.deinit();
+    var client = httpx.Client.initWithConfig(alloc, client_io.io(), .{ .keep_alive = false });
+    defer client.deinit();
+    const base = try server.baseUrl(alloc);
+    defer alloc.free(base);
+    const url = try std.fmt.allocPrint(alloc, "{s}{s}/41{s}", .{ base, admin_routes.raft_groups, admin_routes.raft_group_replica_rotation_suffix });
+    defer alloc.free(url);
+    const body =
+        \\{"store_id":42,"sequence":1,"file_key_id":"disk-next","field_key_id":"fields-next"}
+    ;
+    var denied = try requestWithRetry(&client, client_io.io(), .POST, url, body, null, 20);
+    defer denied.deinit();
+    try std.testing.expectEqual(@as(u16, 401), denied.status.code);
+    const headers = [_][2][]const u8{
+        .{ "authorization", "Bearer raft-admin-secret" },
+        .{ "content-type", "application/json" },
+    };
+    const wrong_target =
+        \\{"store_id":43,"sequence":1,"file_key_id":"disk-next","field_key_id":"fields-next"}
+    ;
+    var rejected = try requestWithRetry(&client, client_io.io(), .POST, url, wrong_target, &headers, 20);
+    defer rejected.deinit();
+    try std.testing.expectEqual(@as(u16, 409), rejected.status.code);
+
+    var accepted = try requestWithRetry(&client, client_io.io(), .POST, url, body, &headers, 20);
+    defer accepted.deinit();
+    try std.testing.expectEqual(@as(u16, 202), accepted.status.code);
+    try std.testing.expect(std.mem.indexOf(u8, accepted.body.?, "rotation_authorized") != null);
+    fake.recovering = true;
+    var retryable = try requestWithRetry(&client, client_io.io(), .POST, url, body, &headers, 20);
+    defer retryable.deinit();
+    try std.testing.expectEqual(@as(u16, 503), retryable.status.code);
+    try std.testing.expectEqualStrings("TopologyChanged", retryable.body.?);
+    fake.recovering = false;
+    var completed = try requestWithRetry(&client, client_io.io(), .POST, url, body, &headers, 20);
+    defer completed.deinit();
+    try std.testing.expectEqual(@as(u16, 200), completed.status.code);
+    try std.testing.expect(std.mem.indexOf(u8, completed.body.?, "rotation_selected") != null);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    const cancel_url = try std.fmt.allocPrint(alloc, "{s}{s}/41{s}", .{ base, admin_routes.raft_groups, admin_routes.raft_group_replica_rotation_cancel_suffix });
+    defer alloc.free(cancel_url);
+    const cancellation = "{\"store_id\":42,\"sequence\":1}";
+    var cancel_denied = try requestWithRetry(&client, client_io.io(), .POST, cancel_url, cancellation, null, 20);
+    defer cancel_denied.deinit();
+    try std.testing.expectEqual(@as(u16, 401), cancel_denied.status.code);
+    var cancelled = try requestWithRetry(&client, client_io.io(), .POST, cancel_url, cancellation, &headers, 20);
+    defer cancelled.deinit();
+    try std.testing.expectEqual(@as(u16, 202), cancelled.status.code);
+    try std.testing.expect(std.mem.indexOf(u8, cancelled.body.?, "rotation_cancelled") != null);
+    var recovered = try requestWithRetry(&client, client_io.io(), .POST, cancel_url, cancellation, &headers, 20);
+    defer recovered.deinit();
+    try std.testing.expectEqual(@as(u16, 200), recovered.status.code);
+    try std.testing.expect(std.mem.indexOf(u8, recovered.body.?, "rotation_cancel_recovered") != null);
+    try std.testing.expectEqual(@as(usize, 2), fake.cancels);
 }
 
 test "httpx owned response preserves retryable JSON metadata" {
@@ -22559,6 +24106,864 @@ test "httpx relational row query mutation endpoints enforce exact versions and s
     try std.testing.expectEqual(@as(u16, 409), stale_schema.status.code);
 }
 
+test "HTTP published native inventory follows normal public table permissions" {
+    const a = std.testing.allocator;
+    const Fixture = struct {
+        const TableListing = @import("../system_catalog/projection.zig").TableListing;
+        const table: metadata_table_manager.TableRecord = .{
+            .table_id = 7,
+            .name = "protected-docs",
+            .schema_json = "{\"version\":1}",
+            .indexes_json = "{}",
+            .storage = .{ .primary_key_policy_id = .{ .bytes = @splat(0x12) } },
+        };
+        var ranges = [_]metadata_table_manager.RangeRecord{.{ .table_id = 7, .group_id = 104, .start_key = "", .end_key = null }};
+        point_calls: usize = 0,
+        list_calls: usize = 0,
+
+        fn catalog(raw: *anyopaque, alloc: std.mem.Allocator, _: operation_contract.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (call != .published_table_listing) return error.UnexpectedTestCall;
+            if (call.published_table_listing.target) |target| {
+                self.point_calls += 1;
+                try std.testing.expect(target.isDefault());
+                try std.testing.expectEqualStrings(table.name, target.table);
+            } else {
+                self.list_calls += 1;
+                try std.testing.expectEqualStrings("protected", call.published_table_listing.prefix.?);
+            }
+            return std.json.Stringify.valueAlloc(alloc, TableListing{
+                .revision = 5,
+                .entries = &.{.{ .name = table.name, .table = table }},
+                .ranges = &ranges,
+            }, .{});
+        }
+
+        fn request(handler: *AntflyApiHandler, authorization: []const u8, point: bool) !httpx.Response {
+            const base = "/db/v1/databases/default/namespaces/public/tables";
+            var req = try httpx.Request.init(a, .GET, if (point) base ++ "/protected-docs" else base);
+            defer req.deinit();
+            try req.headers.append("authorization", authorization);
+            var ctx = httpx.Context.init(a, std.testing.io, &req);
+            defer ctx.deinit();
+            return if (point) handler.getNamespaceTable(&ctx, "default", "public", table.name) else handler.listNamespaceTables(&ctx, "default", "public", .{ .prefix = "protected" });
+        }
+    };
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var read_permission = try usermgr.Permission.initOwned(a, .table, Fixture.table.name, .read);
+    defer read_permission.deinit(a);
+    var reader = try auth.manager.createUser("protected-inventory-reader", "secret", &.{read_permission});
+    defer reader.deinit(a);
+    var denied = try auth.manager.createUser("protected-inventory-denied", "secret", &.{});
+    defer denied.deinit(a);
+    const reader_auth = try encodeBasicAuthorization(a, "protected-inventory-reader", "secret");
+    defer a.free(reader_auth);
+    const denied_auth = try encodeBasicAuthorization(a, "protected-inventory-denied", "secret");
+    defer a.free(denied_auth);
+    var fixture: Fixture = .{};
+    var server = ApiHttpServer.init(a, .{
+        .auth_enabled = true,
+        .user_manager = &auth.manager,
+        .internal_service_secret = "private-service-credential-material",
+        .internal_service_issuer = "native-inventory",
+    }, .{ .ptr = &fixture, .vtable = &.{ .status = undefined, .system_catalog = Fixture.catalog, .supports_published_native_inventory = true } }, null, null);
+    defer server.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &server };
+
+    for ([_]bool{ true, false }) |point| {
+        var response = try Fixture.request(&handler, reader_auth, point);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+        defer parsed.deinit();
+        const table = if (point) parsed.value else parsed.value.array.items[0];
+        try std.testing.expectEqualStrings(Fixture.table.name, table.object.get("name").?.string);
+        try std.testing.expectEqualStrings("12121212121212121212121212121212", table.object.get("storage").?.object.get("primary_key_policy_id").?.string);
+        try std.testing.expect(table.object.get("shards").?.object.contains("104"));
+        try std.testing.expect(!table.object.get("storage_status").?.object.contains("empty"));
+    }
+    {
+        var response = try Fixture.request(&handler, denied_auth, true);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 403), response.status.code);
+    }
+    {
+        var response = try Fixture.request(&handler, denied_auth, false);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        try std.testing.expectEqualStrings("[]", response.body.?);
+    }
+    try std.testing.expectEqual(@as(usize, 1), fixture.point_calls);
+    try std.testing.expectEqual(@as(usize, 2), fixture.list_calls);
+}
+
+test "HTTP public native encrypted CREATE resumes one reservation and waits for publication" {
+    const a = std.testing.allocator;
+    const readiness = @import("../metadata/native_primary_readiness.zig");
+    const Fixture = struct {
+        const create_body = "{\"storage\":{\"primary_key_policy_id\":\"00112233445566778899aabbccddeeff\"},\"num_shards\":2}";
+        const table_id = 9007199254740993;
+        const plan: readiness.Digest = @splat(2);
+        const mounted_plan: readiness.Digest = @splat(3);
+
+        phase: enum { preparing, mounting, lost_publish, mismatch, ready, conflict } = .preparing,
+        prepared: usize = 0,
+        mounted: usize = 0,
+        published: usize = 0,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{} };
+        }
+
+        fn catalog(raw: *anyopaque, alloc: std.mem.Allocator, context: operation_contract.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(context.setting_admin);
+            var table_status: readiness.TableStatus = .{
+                .table_id = table_id,
+                .transition_generation = 7,
+                .range_count = 2,
+                .pending_groups = &.{},
+                .plan = plan,
+            };
+            switch (call) {
+                .prepare_native_primary_create => |req| {
+                    self.prepared += 1;
+                    try std.testing.expect(req.protect_public_name);
+                    try std.testing.expectEqualStrings("accounts", req.name);
+                    try std.testing.expectEqualStrings("{}", req.definition.indexes_json.?);
+                    try std.testing.expectEqual(@as(?u32, 2), req.definition.num_shards);
+                    try std.testing.expectEqual((try @import("antfly_local_sources").common_table_storage.PrimaryKeyPolicyId.parse("00112233445566778899aabbccddeeff")), req.definition.storage.?.primary_key_policy_id.?);
+                    if (self.phase == .conflict) return error.CatalogAlreadyExists;
+                    if (self.phase == .preparing) {
+                        table_status.pending_groups = &.{99};
+                        table_status.plan = null;
+                    }
+                    return std.json.Stringify.valueAlloc(alloc, table_status, .{});
+                },
+                .prepare_native_primary_mounts => |id| {
+                    self.mounted += 1;
+                    try std.testing.expectEqual(@as(u64, table_id), id);
+                    table_status.plan = mounted_plan;
+                    if (self.phase == .mounting) {
+                        table_status.pending_groups = &.{99};
+                        table_status.plan = null;
+                    }
+                    return std.json.Stringify.valueAlloc(alloc, table_status, .{});
+                },
+                .publish_native_primary_routes => |id| {
+                    self.published += 1;
+                    try std.testing.expectEqual(@as(u64, table_id), id);
+                    if (self.phase == .lost_publish) return error.MetadataMutationOutcomeUnknown;
+                    return std.json.Stringify.valueAlloc(alloc, @import("../metadata/native_primary_birth.zig").Publication{
+                        .table_id = id,
+                        .transition_generation = 7,
+                        .reservation = @splat(1),
+                        .mount_plan = if (self.phase == .mismatch) plan else mounted_plan,
+                    }, .{});
+                },
+                else => return error.UnexpectedTestCall,
+            }
+        }
+
+        fn create(handler: *AntflyApiHandler, authorization: []const u8, ns: []const u8, body: []const u8) !httpx.Response {
+            const path = try std.fmt.allocPrint(a, "/db/v1/databases/default/namespaces/{s}/tables/accounts", .{ns});
+            defer a.free(path);
+            var request = try httpx.Request.init(a, .POST, path);
+            defer request.deinit();
+            try request.headers.append("authorization", authorization);
+            try request.headers.append("content-type", "application/json");
+            request.body = body;
+            var ctx = httpx.Context.init(a, std.testing.io, &request);
+            defer ctx.deinit();
+            return handler.createNamespaceTable(&ctx, "default", ns, "accounts");
+        }
+    };
+
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var admin = try usermgr.Permission.initOwned(a, .table, "*", .admin);
+    defer admin.deinit(a);
+    var permitted = try auth.manager.createUser("native-create-admin", "secret", &.{admin});
+    defer permitted.deinit(a);
+    var denied = try auth.manager.createUser("native-create-denied", "secret", &.{});
+    defer denied.deinit(a);
+    const admin_auth = try encodeBasicAuthorization(a, "native-create-admin", "secret");
+    defer a.free(admin_auth);
+    const denied_auth = try encodeBasicAuthorization(a, "native-create-denied", "secret");
+    defer a.free(denied_auth);
+    var fixture: Fixture = .{};
+    var server = ApiHttpServer.init(a, .{
+        .auth_enabled = true,
+        .user_manager = &auth.manager,
+        .internal_service_secret = "private-service-credential-material",
+        .internal_service_issuer = "native-create",
+    }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog } }, null, null);
+    defer server.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &server };
+    {
+        var response = try Fixture.create(&handler, denied_auth, "public", Fixture.create_body);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 403), response.status.code);
+    }
+    {
+        var response = try Fixture.create(&handler, admin_auth, "custom", Fixture.create_body);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 400), response.status.code);
+    }
+    {
+        var response = try Fixture.create(&handler, admin_auth, "public", "{\"storage\":{\"primary_key_policy_id\":\"00112233445566778899aabbccddeeff\"},\"indexes\":{\"search\":{\"type\":\"full_text\"}}}");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 400), response.status.code);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fixture.prepared);
+
+    for ([_]@FieldType(Fixture, "phase"){ .preparing, .mounting, .lost_publish, .mismatch }, 1..) |phase, calls| {
+        fixture.phase = phase;
+        var response = try Fixture.create(&handler, admin_auth, "public", Fixture.create_body);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 503), response.status.code);
+        try std.testing.expectEqualStrings("1", response.header("retry-after").?);
+        try std.testing.expectEqual(calls, fixture.prepared);
+        try std.testing.expectEqual(calls - 1, fixture.mounted);
+        try std.testing.expectEqual(calls -| 2, fixture.published);
+    }
+    fixture.phase = .ready;
+    for (0..2) |_| {
+        var response = try Fixture.create(&handler, admin_auth, "public", Fixture.create_body);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 201), response.status.code);
+        const value = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+        defer value.deinit();
+        try std.testing.expectEqualStrings("9007199254740993", value.value.object.get("table_id").?.string);
+        try std.testing.expectEqual(@as(usize, 2), value.value.object.get("shards").?.object.count());
+        try std.testing.expectEqual(@as(usize, 0), value.value.object.get("indexes").?.object.count());
+    }
+    fixture.phase = .conflict;
+    {
+        var response = try Fixture.create(&handler, admin_auth, "public", Fixture.create_body);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 409), response.status.code);
+        try std.testing.expectEqual(@as(usize, 4), fixture.published);
+    }
+}
+
+test "HTTP public native encrypted DROP binds the exact publication and requires confirmation" {
+    const a = std.testing.allocator;
+    const birth = @import("../metadata/native_primary_birth.zig");
+    const Fixture = struct {
+        const publication: birth.Publication = .{
+            .table_id = 9007199254740993,
+            .transition_generation = 7,
+            .reservation = @splat(1),
+            .mount_plan = @splat(2),
+        };
+        mode: enum { pending, mismatch, confirmed, absent } = .pending,
+        lookup_calls: usize = 0,
+        drop_calls: usize = 0,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{} };
+        }
+
+        fn catalog(raw: *anyopaque, alloc: std.mem.Allocator, context: operation_contract.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (call) {
+                .resolve => return alloc.dupe(u8, "null"),
+                .native_primary_drop_target => |name| {
+                    try std.testing.expect(!context.setting_admin);
+                    try std.testing.expectEqualStrings("accounts", name);
+                    self.lookup_calls += 1;
+                    if (self.mode == .absent) return alloc.dupe(u8, "null");
+                    return std.json.Stringify.valueAlloc(alloc, publication, .{});
+                },
+                .drop_native_primary_table => |target| {
+                    try std.testing.expect(context.setting_admin);
+                    try std.testing.expectEqual(publication, target);
+                    self.drop_calls += 1;
+                    if (self.mode == .pending) return error.MetadataMutationOutcomeUnknown;
+                    var reply = publication;
+                    if (self.mode == .mismatch) reply.transition_generation += 1;
+                    return std.json.Stringify.valueAlloc(alloc, reply, .{});
+                },
+                else => return error.UnexpectedTestCall,
+            }
+        }
+
+        fn drop(handler: *AntflyApiHandler, authorization: []const u8, path: []const u8) !httpx.Response {
+            var request = try httpx.Request.init(a, .DELETE, path);
+            defer request.deinit();
+            try request.headers.append("authorization", authorization);
+            var ctx = httpx.Context.init(a, std.testing.io, &request);
+            defer ctx.deinit();
+            return handler.dropTable(&ctx, "accounts");
+        }
+    };
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var admin = try usermgr.Permission.initOwned(a, .table, "accounts", .admin);
+    defer admin.deinit(a);
+    var permitted = try auth.manager.createUser("native-drop-admin", "secret", &.{admin});
+    defer permitted.deinit(a);
+    var denied = try auth.manager.createUser("native-drop-denied", "secret", &.{});
+    defer denied.deinit(a);
+    const admin_auth = try encodeBasicAuthorization(a, "native-drop-admin", "secret");
+    defer a.free(admin_auth);
+    const denied_auth = try encodeBasicAuthorization(a, "native-drop-denied", "secret");
+    defer a.free(denied_auth);
+    var fixture: Fixture = .{};
+    var server = ApiHttpServer.init(a, .{
+        .auth_enabled = true,
+        .user_manager = &auth.manager,
+        .internal_service_secret = "private-service-credential-material",
+        .internal_service_issuer = "native-drop",
+    }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog } }, null, null);
+    defer server.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &server };
+    const path = "/db/v1/databases/default/namespaces/public/tables/accounts";
+    {
+        var response = try Fixture.drop(&handler, denied_auth, path);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 403), response.status.code);
+        try std.testing.expectEqual(@as(usize, 0), fixture.lookup_calls);
+    }
+    for ([_]@FieldType(Fixture, "mode"){ .pending, .mismatch, .confirmed, .absent }, [_]u16{ 409, 409, 204, 404 }) |mode, expected| {
+        fixture.mode = mode;
+        var response = try Fixture.drop(&handler, admin_auth, path);
+        defer response.deinit();
+        try std.testing.expectEqual(expected, response.status.code);
+        if (expected == 409)
+            try std.testing.expectEqualStrings(metadata_http_routes.Routes.raft_mutation_outcome_unknown, response.header(metadata_http_routes.Routes.raft_mutation_outcome_header).?);
+    }
+    try std.testing.expectEqual(@as(usize, 4), fixture.lookup_calls);
+    try std.testing.expectEqual(@as(usize, 3), fixture.drop_calls);
+}
+
+test "HTTP public native encrypted lookup and batch follow the admitted voters after an election" {
+    const a = std.testing.allocator;
+    const point = @import("native_point_operations.zig");
+    const Fixture = struct {
+        const secret = "0123456789abcdef0123456789abcdef";
+        const issuer = "native-public-point";
+        const target: system_catalog.Target = .{ .database = "default", .namespace = "public", .table = "accounts" };
+        const route: @import("../metadata/native_primary_birth.zig").PointRoute = .{
+            .publication = .{ .table_id = 7, .transition_generation = 0, .reservation = @splat(1), .mount_plan = @splat(2) },
+            .authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') },
+            .group_id = 31,
+            .range_id = 9,
+            .plan = @splat(12),
+            .mounted = .{ .leader_id = 5, .term = 2, .index = 3 },
+            .endpoints = &.{
+                .{ .target = .{ .node_id = 3, .store_id = 4, .root_incarnation = 7 }, .api_url = "https://elected.invalid" },
+                .{ .target = .{ .node_id = 5, .store_id = 6, .root_incarnation = 8 }, .api_url = "https://previous.invalid" },
+            },
+        };
+
+        published: bool = false,
+        missing: bool = false,
+        calls: usize = 0,
+        write_calls: usize = 0,
+        write_state: enum { normal, unsent, peer_unknown, sent, invalid_receipt, missing_outcome, rejected } = .normal,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{} };
+        }
+
+        fn catalog(ptr: *anyopaque, allocator: std.mem.Allocator, context: operation_contract.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return switch (call) {
+                .resolve => allocator.dupe(u8, "null"),
+                .native_primary_point_route => |point_request| blk: {
+                    try std.testing.expectEqualStrings(target.table, point_request.table);
+                    try std.testing.expect(std.mem.eql(u8, point_request.key_hex, "646f633a61") or std.mem.eql(u8, point_request.key_hex, "01"));
+                    break :blk if (self.published) std.json.Stringify.valueAlloc(allocator, route, .{}) else allocator.dupe(u8, "null");
+                },
+                .policy_publication_status => |id| blk: {
+                    try std.testing.expect(context.row_policy_install_authority);
+                    try std.testing.expectEqual(route.publication.table_id, id);
+                    break :blk allocator.dupe(u8, "null");
+                },
+                else => error.UnexpectedTestCall,
+            };
+        }
+
+        fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (std.mem.endsWith(u8, request.uri, point.write_path)) return self.executeWrite(allocator, request);
+            const first = self.calls % 2 == 0;
+            self.calls += 1;
+            try std.testing.expectEqualStrings(if (first) "https://previous.invalid" ++ point.read_path else "https://elected.invalid" ++ point.read_path, request.uri);
+            const internal = @import("internal_service_auth.zig");
+            const credential = request.header(internal.header_name) orelse return error.UnexpectedTestCall;
+            try internal.verifyToken(allocator, credential, .{ .issuer = issuer, .secret = secret }, @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+            var parsed = try std.json.parseFromSlice(point.Request, allocator, request.body, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqual(route.binding(), parsed.value.expected);
+            if (first) {
+                const status_code: u16 = if (self.calls % 4 == 1) 500 else 503;
+                return .{ .status = status_code, .body = try allocator.dupe(u8, "owner unavailable") };
+            }
+            if (self.missing) return .{ .status = 404, .body = try allocator.dupe(u8, "row not found") };
+            const body = try allocator.dupe(u8, "{\"balance\":9007199254740993,\"secret\":7,\"_artifacts\":{\"unverified\":42}}");
+            errdefer allocator.free(body);
+            const headers = try allocator.alloc(http_common.Header, 1);
+            errdefer allocator.free(headers);
+            const name = try allocator.dupe(u8, point.version_header);
+            errdefer allocator.free(name);
+            headers[0] = .{ .name = name, .value = try allocator.dupe(u8, "9007199254740993") };
+            return .{ .status = 200, .body = body, .headers = headers };
+        }
+
+        fn executeWrite(self: *@This(), allocator: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const wire = metadata_http_routes.Routes;
+            const first = self.write_calls == 0;
+            self.write_calls += 1;
+            try std.testing.expectEqualStrings(if (first) "https://previous.invalid" ++ point.write_path else "https://elected.invalid" ++ point.write_path, request.uri);
+            const internal = @import("internal_service_auth.zig");
+            const credential = request.header(internal.header_name) orelse return error.UnexpectedTestCall;
+            try internal.verifyToken(allocator, credential, .{ .issuer = issuer, .secret = secret }, @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+            const parsed = try std.json.parseFromSlice(point.WriteRequest, allocator, request.body, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqual(route.binding(), parsed.value.expected);
+            try std.testing.expectEqualStrings("646f633a61", parsed.value.lookup.key_hex);
+            try std.testing.expectEqual(@as(usize, 1), parsed.value.writes.len);
+            try std.testing.expectEqualStrings("{\"balance\":9007199254740993}", parsed.value.writes[0].json);
+            try std.testing.expectEqualDeep(@as([]const []const u8, &.{"doc:b"}), parsed.value.deletes);
+            const delivery = request.delivery_tracker orelse return error.UnexpectedTestCall;
+            if (first and self.write_state == .unsent) {
+                delivery.markNotSent();
+                return error.ConnectionRefused;
+            }
+            delivery.markMayHaveBeenSent();
+            if (self.write_state == .sent) return error.ConnectionRefused;
+            const status_code: u16, const outcome: []const u8, const body: []const u8 = switch (self.write_state) {
+                .peer_unknown => .{ 504, wire.raft_mutation_outcome_unknown, "RaftBatchWriteOutcomeUnknown" },
+                .invalid_receipt => .{ 200, wire.raft_mutation_outcome_committed, "{\"term\":2,\"index\":3}" },
+                .missing_outcome => return .{ .status = 503, .body = try allocator.dupe(u8, "NotLeader") },
+                .rejected => .{ 400, wire.raft_mutation_outcome_not_proposed, "InvalidCatalogMutation" },
+                .normal, .unsent => if (first)
+                    .{ 503, wire.raft_mutation_outcome_not_proposed, "NotLeader" }
+                else
+                    .{ 200, wire.raft_mutation_outcome_committed, "{\"term\":3,\"index\":4}" },
+                .sent => unreachable,
+            };
+            const bytes = try allocator.dupe(u8, body);
+            errdefer allocator.free(bytes);
+            const headers = try allocator.alloc(http_common.Header, 1);
+            errdefer allocator.free(headers);
+            const name = try allocator.dupe(u8, wire.raft_mutation_outcome_header);
+            errdefer allocator.free(name);
+            headers[0] = .{ .name = name, .value = try allocator.dupe(u8, outcome) };
+            return .{ .status = status_code, .body = bytes, .headers = headers };
+        }
+
+        fn batch(handler: *AntflyApiHandler, authorization: []const u8, body: []const u8) !httpx.Response {
+            var request = try httpx.Request.init(a, .POST, "/db/v1/databases/default/namespaces/public/tables/accounts/batch");
+            defer request.deinit();
+            try request.headers.append("authorization", authorization);
+            try request.headers.append("content-type", "application/json");
+            request.body = body;
+            var ctx = httpx.Context.init(a, std.testing.io, &request);
+            defer ctx.deinit();
+            return handler.batchNamespaceTable(&ctx, "default", "public", "accounts");
+        }
+
+        fn lookup(handler: *AntflyApiHandler, authorization: []const u8, namespace: []const u8, query: []const u8) !httpx.Response {
+            const path = try std.fmt.allocPrint(a, "/db/v1/databases/default/namespaces/{s}/tables/accounts/documents/doc%3Aa{s}", .{ namespace, query });
+            defer a.free(path);
+            var request = try httpx.Request.init(a, .GET, path);
+            defer request.deinit();
+            try request.headers.append("authorization", authorization);
+            var ctx = httpx.Context.init(a, std.testing.io, &request);
+            defer ctx.deinit();
+            return handler.lookupNamespaceTableDocument(&ctx, "default", namespace, "accounts", "doc%3Aa", .{});
+        }
+    };
+
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    const logical = try Fixture.target.resourceNameAlloc(a);
+    defer a.free(logical);
+    var permission = try usermgr.Permission.initOwned(a, .table, logical, .admin);
+    defer permission.deinit(a);
+    var reader = try auth.manager.createUser("native-reader", "secret", &.{permission});
+    defer reader.deinit(a);
+    const authorization = try encodeBasicAuthorization(a, "native-reader", "secret");
+    defer a.free(authorization);
+    var fixture: Fixture = .{};
+    var server = ApiHttpServer.init(a, .{
+        .auth_enabled = true,
+        .user_manager = &auth.manager,
+        .internal_service_secret = Fixture.secret,
+        .internal_service_issuer = Fixture.issuer,
+        .session_executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } },
+    }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog } }, null, null);
+    defer server.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &server };
+
+    {
+        var response = try Fixture.lookup(&handler, authorization, "public", "");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 404), response.status.code);
+        try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    }
+    fixture.published = true;
+    var denied = try auth.manager.createUser("native-denied", "secret", &.{});
+    defer denied.deinit(a);
+    const denied_auth = try encodeBasicAuthorization(a, "native-denied", "secret");
+    defer a.free(denied_auth);
+    {
+        var response = try Fixture.lookup(&handler, denied_auth, "public", "");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 403), response.status.code);
+        try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    }
+    {
+        var response = try Fixture.lookup(&handler, authorization, "public", "?fields=_artifacts");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 400), response.status.code);
+        try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    }
+    for ([_][]const u8{ "", "?fields=balance&consistency=read_index" }, 0..) |query, index| {
+        var response = try Fixture.lookup(&handler, authorization, "public", query);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        try std.testing.expectEqualStrings("9007199254740993", response.header(point.version_header).?);
+        try std.testing.expectEqualStrings("private, no-store", response.header("cache-control").?);
+        try std.testing.expectEqualStrings(if (index == 0) "{\"balance\":9007199254740993,\"secret\":7}" else "{\"balance\":9007199254740993}", response.body.?);
+    }
+    try auth.manager.setRowFilter("native-reader", logical, "{\"term\":{\"tenant\":\"different\"}}");
+    {
+        var response = try Fixture.lookup(&handler, authorization, "public", "?fields=balance");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 404), response.status.code);
+    }
+    try auth.manager.removeRowFilter("native-reader", logical);
+    fixture.missing = true;
+    {
+        var response = try Fixture.lookup(&handler, authorization, "public", "");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 404), response.status.code);
+    }
+    try std.testing.expectEqual(@as(usize, 8), fixture.calls);
+
+    const batch_body = "{\"inserts\":{\"doc:a\":{\"balance\":9007199254740993},\"doc:b\":{}},\"deletes\":[\"doc:b\",\"doc:b\"]}";
+    {
+        var response = try Fixture.batch(&handler, denied_auth, batch_body);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 403), response.status.code);
+    }
+    try auth.manager.setRowFilter("native-reader", logical, "{\"term\":{\"tenant\":\"different\"}}");
+    {
+        var response = try Fixture.batch(&handler, authorization, batch_body);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 403), response.status.code);
+    }
+    try auth.manager.removeRowFilter("native-reader", logical);
+    {
+        var response = try Fixture.batch(&handler, authorization, "{}");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 201), response.status.code);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fixture.write_calls);
+
+    for ([_]@FieldType(Fixture, "write_state"){ .normal, .unsent }) |state| {
+        fixture.write_state = state;
+        fixture.write_calls = 0;
+        var response = try Fixture.batch(&handler, authorization, batch_body);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 201), response.status.code);
+        try std.testing.expectEqualStrings("private, no-store", response.header("cache-control").?);
+        const counts = try std.json.parseFromSlice(struct { inserted: u64, deleted: u64 }, a, response.body.?, .{ .ignore_unknown_fields = true });
+        defer counts.deinit();
+        try std.testing.expectEqual(@as(u64, 1), counts.value.inserted);
+        try std.testing.expectEqual(@as(u64, 1), counts.value.deleted);
+        try std.testing.expectEqual(@as(usize, 2), fixture.write_calls);
+    }
+
+    for ([_]@FieldType(Fixture, "write_state"){ .peer_unknown, .sent, .invalid_receipt, .missing_outcome, .rejected }) |state| {
+        fixture.write_state = state;
+        fixture.write_calls = 0;
+        var response = try Fixture.batch(&handler, authorization, batch_body);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, if (state == .rejected) 400 else 409), response.status.code);
+        if (state != .rejected) try std.testing.expect(std.mem.indexOf(u8, response.body.?, "outcome unknown") != null);
+        try std.testing.expectEqual(@as(usize, 1), fixture.write_calls);
+    }
+}
+
+test "HTTP managed public document lookup and batch use the published encrypted owner" {
+    const a = std.testing.allocator;
+    const birth = @import("../metadata/managed_table_birth.zig");
+    const point = @import("managed_point_operations.zig");
+    const Fixture = struct {
+        const target: system_catalog.Target = .{ .database = "medical", .namespace = "trial", .table = "records" };
+        const issuer = "hospital";
+        const grant_secret = "0123456789abcdef0123456789abcdef";
+        const service_secret = "different-managed-service-secret";
+        const service_issuer = "nodes";
+        const stored_version = 9007199254740993;
+
+        route: birth.PointRoute,
+        state: enum { pending, active, missing_row, old_peer, ambiguous_write } = .pending,
+        calls: usize = 0,
+        writes: usize = 0,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{} };
+        }
+
+        fn catalog(raw: *anyopaque, alloc: std.mem.Allocator, context: operation_contract.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const requested = switch (call) {
+                .resolve => |target_request| target_request,
+                .managed_table_point_route => |point_request| blk: {
+                    try std.testing.expect(context.setting_admin and point_request.require_serving and point_request.include_data_urls and point_request.include_grant_authority);
+                    try std.testing.expect(std.mem.eql(u8, point_request.key_hex, "646f633a61") or std.mem.eql(u8, point_request.key_hex, "01"));
+                    break :blk point_request.target;
+                },
+                else => return error.UnexpectedTestCall,
+            };
+            try std.testing.expectEqualDeep(target, requested);
+            if (call == .resolve or self.state == .pending) return alloc.dupe(u8, "null");
+            return std.json.Stringify.valueAlloc(alloc, self.route, .{});
+        }
+
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, request.uri, "https://data.invalid" ++ point.write_path)) return self.write(alloc, request);
+            self.calls += 1;
+            try std.testing.expectEqualStrings("https://data.invalid" ++ point.read_path, request.uri);
+            const internal = @import("internal_service_auth.zig");
+            const service_grant = request.header(internal.header_name) orelse return error.UnexpectedTestCall;
+            const now: i64 = @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s));
+            try internal.verifyToken(alloc, service_grant, .{ .issuer = service_issuer, .secret = service_secret }, now);
+            var decoded = try std.json.parseFromSlice(point.Request, alloc, request.body, .{});
+            defer decoded.deinit();
+            const read = decoded.value;
+            try std.testing.expect(read.lookup.require_serving);
+            try std.testing.expectEqualStrings("646f633a61", read.lookup.key_hex);
+            try std.testing.expectEqualDeep(self.route.range, read.expected);
+            var token = try usermgr.row_policy_authority.verify(alloc, grant_secret, issuer, self.route.scope, now, read.grant);
+            defer token.deinit();
+            try std.testing.expectEqualStrings("clinician", token.value.principal);
+            try std.testing.expectEqual(self.route.publication.grant_revision, token.value.auth_revision);
+            if (read.decrypt) try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "clinical", "reader" }), token.value.roles);
+            if (self.state == .missing_row) return .{ .status = 404, .body = try alloc.dupe(u8, "row not found") };
+            const row: point.Row = .{
+                .json = if (read.decrypt)
+                    "{\"title\":\"alpha\",\"details\":{\"public\":\"safe\",\"private\":\"sensitive \\\"note\\\"\"}}"
+                else
+                    "{\"title\":\"alpha\",\"details\":{\"public\":\"safe\"}}",
+                .private_value = null,
+                .version = if (self.state == .old_peer) null else stored_version,
+            };
+            return .{ .status = 200, .body = try row.encode(alloc) };
+        }
+
+        fn write(self: *@This(), alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            self.writes += 1;
+            var input = try std.json.parseFromSlice(point.WriteRequest, alloc, request.body, .{});
+            defer input.deinit();
+            try std.testing.expect(input.value.lookup.require_serving and input.value.row == null);
+            try std.testing.expectEqualStrings("646f633a61", input.value.lookup.key_hex);
+            const rows = input.value.rows.?;
+            try std.testing.expectEqual(@as(usize, 2), rows.len);
+            try std.testing.expectEqualStrings("646f633a61", rows[0].key_hex);
+            try std.testing.expect(rows[0].json == null);
+            try std.testing.expectEqualStrings("646f633a62", rows[1].key_hex);
+            try std.testing.expectEqualStrings("{\"notes\":\"secret\",\"value\":9007199254740993}", rows[1].json.?);
+            var scope = self.route.scope;
+            scope.access = .write;
+            const now: i64 = @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s));
+            var token = try usermgr.row_policy_authority.verify(alloc, grant_secret, issuer, scope, now, input.value.grant);
+            defer token.deinit();
+            try std.testing.expectEqualStrings("clinician", token.value.principal);
+            try std.testing.expectEqual(self.route.publication.grant_revision, token.value.auth_revision);
+            try std.testing.expect(request.delivery_tracker != null);
+            const wire = metadata_http_routes.Routes;
+            const failure = self.state == .ambiguous_write;
+            const body = try alloc.dupe(u8, if (failure) "unknown" else "{\"term\":3,\"index\":9}");
+            errdefer alloc.free(body);
+            const headers = try alloc.alloc(http_common.Header, 1);
+            errdefer alloc.free(headers);
+            const name = try alloc.dupe(u8, wire.raft_mutation_outcome_header);
+            errdefer alloc.free(name);
+            headers[0] = .{ .name = name, .value = try alloc.dupe(u8, if (failure) wire.raft_mutation_outcome_unknown else wire.raft_mutation_outcome_committed) };
+            return .{ .status = if (failure) 504 else 200, .headers = headers, .body = body };
+        }
+
+        fn batch(h: *AntflyApiHandler, authorization: []const u8, body: []const u8) !httpx.Response {
+            var request = try httpx.Request.init(a, .POST, "/db/v1/databases/medical/namespaces/trial/tables/records/batch");
+            defer request.deinit();
+            try request.headers.append("authorization", authorization);
+            request.body = body;
+            var ctx = httpx.Context.init(a, std.testing.io, &request);
+            defer ctx.deinit();
+            return h.batchNamespaceTable(&ctx, "medical", "trial", "records");
+        }
+
+        fn lookup(h: *AntflyApiHandler, authorization: []const u8, query: []const u8) !httpx.Response {
+            const path = try std.fmt.allocPrint(a, "/db/v1/databases/medical/namespaces/trial/tables/records/documents/doc%3Aa{s}", .{query});
+            defer a.free(path);
+            var request = try httpx.Request.init(a, .GET, path);
+            defer request.deinit();
+            try request.headers.append("authorization", authorization);
+            var ctx = httpx.Context.init(a, std.testing.io, &request);
+            defer ctx.deinit();
+            return h.lookupNamespaceTableDocument(&ctx, "medical", "trial", "records", "doc%3Aa", .{});
+        }
+    };
+
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    const logical = try Fixture.target.resourceNameAlloc(a);
+    defer a.free(logical);
+    var permission = try usermgr.Permission.initOwned(a, .table, logical, .admin);
+    defer permission.deinit(a);
+    var clinician = try auth.manager.createUser("clinician", "secret", &.{permission});
+    defer clinician.deinit(a);
+    const authorization = try encodeBasicAuthorization(a, "clinician", "secret");
+    defer a.free(authorization);
+    const incarnation = "01010101010101010101010101010101".*;
+    const group = @import("antfly_local_sources").common_group_ids.dataGroupIdFromHash(3);
+    var fixture: Fixture = .{ .route = .{
+        .publication = .{ .table_id = 7, .policy_id = @splat(8), .catalog_epoch = 3, .ranges = 1, .copies = 1, .installation = @splat(9), .grant_revision = 5 },
+        .range = .{ .metadata_incarnation = incarnation, .metadata_group_id = 1, .group_id = group, .namespace = .{ .table_id = 7, .shard_id = group, .range_id = group } },
+        .cohort_digest = @splat(1),
+        .primary_policy = @splat(2),
+        .policy_digest = @splat(3),
+        .scope = .{ .table_id = 7, .table = "records", .database = "medical", .policy_generation = 1, .catalog_epoch = 3, .managed_table = .{ .policy_id = @splat(8), .physical_name = "table:7", .namespace = "trial" } },
+        .replicas = &.{.{ .metadata_incarnation = incarnation, .node_id = 3, .store_id = 4, .root_incarnation = 5, .public_key = @splat(2) }},
+        .data_urls = &.{"https://data.invalid"},
+        .grant_authority = .{ .kind = .document, .issuer = Fixture.issuer, .read_role = "reader", .write_role = "writer", .decrypt_role = "clinical" },
+    } };
+    var server = ApiHttpServer.init(a, .{
+        .auth_enabled = true,
+        .user_manager = &auth.manager,
+        .managed_grant_secret = Fixture.grant_secret,
+        .internal_service_secret = Fixture.service_secret,
+        .internal_service_issuer = Fixture.service_issuer,
+        .session_executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } },
+    }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog } }, null, null);
+    defer server.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &server };
+    for ([_]u16{ 404, 403 }) |expected| {
+        var response = try Fixture.lookup(&handler, authorization, "");
+        defer response.deinit();
+        try std.testing.expectEqual(expected, response.status.code);
+        fixture.state = .active;
+    }
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    try auth.manager.addRoleToUser("clinician", "reader");
+    {
+        var response = try Fixture.lookup(&handler, authorization, "?decrypt=true");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 403), response.status.code);
+        try std.testing.expectEqualStrings("private, no-store", response.header("cache-control").?);
+    }
+    for ([_][]const u8{ "?decrypt", "?decrypt=True", "?decrypt=%GG", "?decrypt=true&decr%79pt=false" }) |query| {
+        var response = try Fixture.lookup(&handler, authorization, query);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 400), response.status.code);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    try auth.manager.addRoleToUser("clinician", "clinical");
+    for ([_][]const u8{ "?fields=title%2Cdetails.private", "?fields=title%2Cdetails.private&decrypt=false", "?fields=title%2Cdetails.private&decrypt=%74rue" }, 0..) |query, i| {
+        var response = try Fixture.lookup(&handler, authorization, query);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        try std.testing.expectEqualStrings("application/json", response.contentType().?);
+        try std.testing.expectEqualStrings("private, no-store", response.header("cache-control").?);
+        try std.testing.expectEqualStrings("9007199254740993", response.header("X-Antfly-Version").?);
+        try std.testing.expectEqualStrings(if (i == 2)
+            "{\"title\":\"alpha\",\"details\":{\"private\":\"sensitive \\\"note\\\"\"}}"
+        else
+            "{\"title\":\"alpha\",\"details\":{}}", response.body.?);
+    }
+    try auth.manager.removeRoleFromUser("clinician", "clinical");
+    {
+        var response = try Fixture.lookup(&handler, authorization, "?decrypt=true");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 403), response.status.code);
+        try std.testing.expectEqualStrings("private, no-store", response.header("cache-control").?);
+    }
+    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+    fixture.state = .missing_row;
+    {
+        var response = try Fixture.lookup(&handler, authorization, "");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 404), response.status.code);
+    }
+    fixture.state = .old_peer;
+    {
+        var response = try Fixture.lookup(&handler, authorization, "");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 503), response.status.code);
+    }
+    try std.testing.expectEqual(@as(usize, 5), fixture.calls);
+
+    fixture.state = .active;
+    const valid_batch =
+        \\{"inserts":{"doc:a":{"value":"ignored"},"doc:b":{"notes":"secret","value":9007199254740993}},"deletes":["doc:a","doc:a"],"sync_level":"write"}
+    ;
+    {
+        var response = try Fixture.batch(&handler, authorization, valid_batch);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 403), response.status.code);
+    }
+    try auth.manager.addRoleToUser("clinician", "writer");
+    {
+        var response = try Fixture.batch(&handler, authorization, "{}");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 201), response.status.code);
+    }
+    fixture.route.publication.ranges = 2;
+    {
+        var response = try Fixture.batch(&handler, authorization,
+            \\{"deletes":["doc:a"],"inserts":{"7":{"notes":"other shard"}}}
+        );
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 400), response.status.code);
+        try std.testing.expect(std.mem.indexOf(u8, response.body.?, "must address one range") != null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fixture.writes);
+    fixture.route.publication.ranges = 1;
+    {
+        var response = try Fixture.batch(&handler, authorization, valid_batch);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 201), response.status.code);
+        const result = try std.json.parseFromSlice(@import("antfly_local_sources").api_batch.BatchResult, a, response.body.?, .{});
+        defer result.deinit();
+        try std.testing.expectEqualStrings("committed", result.value.status);
+        try std.testing.expectEqual(@as(u32, 1), result.value.inserted);
+        try std.testing.expectEqual(@as(u32, 1), result.value.deleted);
+    }
+    fixture.state = .ambiguous_write;
+    {
+        var response = try Fixture.batch(&handler, authorization, valid_batch);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 409), response.status.code);
+        try std.testing.expect(std.mem.indexOf(u8, response.body.?, "outcome unknown") != null);
+    }
+    try std.testing.expectEqual(@as(usize, 2), fixture.writes);
+}
+
 test "httpx antfly lookup route preserves projection and headers" {
     const LookupResponse = struct {
         title: []const u8,
@@ -22613,6 +25018,13 @@ test "httpx antfly lookup route preserves projection and headers" {
     var parsed = try std.json.parseFromSlice(LookupResponse, alloc, resp.body.?, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("alpha", parsed.value.title);
+
+    const decrypt_url = try std.fmt.allocPrint(alloc, "{s}/db/v1/tables/docs/documents/doc:a?decrypt=true", .{base_url});
+    defer alloc.free(decrypt_url);
+    var denied = try getWithRetry(&client, client_io.io(), decrypt_url, null, 20);
+    defer denied.deinit();
+    try std.testing.expectEqual(@as(u16, 400), denied.status.code);
+    try std.testing.expectEqualStrings("private, no-store", denied.header("cache-control").?);
 }
 
 test "httpx antfly reads preserve availability and terminal failures" {
@@ -27280,6 +29692,26 @@ test "public execution deadlines use the ingress clock and preserve earlier boun
     try std.testing.expect(ctx.application_deadline_invalid);
 }
 
+test "public execution backup pins and writer leases inherit the remaining ingress clock budget" {
+    var sim = try @import("vopr").vopr_io.VoprIo.init(.{});
+    defer sim.deinit();
+    var server = ApiHttpServer.init(std.testing.allocator, .{ .backup_operation_timeout_ms = 60_000 }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer server.deinit();
+    const io = sim.io();
+    var request: operation_contract.RequestContext = .{
+        .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io),
+        .deadline_ns = 250 * std.time.ns_per_ms,
+    };
+    const before = platform_time.monotonicNs();
+    const bounded = try server.boundedBackupRequest(request);
+    const after = platform_time.monotonicNs();
+    try std.testing.expect(bounded.deadline_io == null);
+    try std.testing.expect(bounded.deadline_ns.? >= before + 250 * std.time.ns_per_ms);
+    try std.testing.expect(bounded.deadline_ns.? <= after + 250 * std.time.ns_per_ms);
+    request.deadline_ns = 0;
+    try std.testing.expectError(error.DeadlineExceeded, server.boundedBackupRequest(request));
+}
+
 test "public execution query cancellation preserves ingress deadline and clock" {
     var sim = try @import("vopr").vopr_io.VoprIo.init(.{});
     defer sim.deinit();
@@ -28834,4 +31266,742 @@ test "httpx source scope retirement control refuses missing and invalid authorit
             try std.testing.expectEqual(@as(u16, 401), response.status.code);
         }
     }
+}
+
+test "native primary preparation requires an authenticated internal request" {
+    const a = std.testing.allocator;
+    const wire = @import("../metadata/native_primary_readiness.zig");
+    const Fixture = struct {
+        calls: usize = 0,
+        fn prepare(raw: *anyopaque, _: std.mem.Allocator, request: wire.PrepareRequest, context: operation_contract.RequestContext) !wire.Receipt {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            const timeout = (try context.remainingTimeoutMs()).?;
+            try std.testing.expect(timeout > 0 and timeout <= wire.prepare_timeout_ms);
+            if (request.plan[0] != 7) return error.InvalidNativePrimaryReadiness;
+            return .{ .node_id = request.node_id, .pq_key_id = @splat(1), .ed25519 = @splat(2), .mldsa87 = @splat('A') };
+        }
+    };
+    var fixture: Fixture = .{};
+    const secret = "0123456789abcdef0123456789abcdef";
+    const issuer = "native-prepare-test";
+    var api = ApiHttpServer.init(a, .{
+        .internal_service_secret = secret,
+        .internal_service_issuer = issuer,
+        .internal_service_accept_legacy_unauthenticated = true,
+        .native_primary_prepare = .{ .ptr = &fixture, .prepare = Fixture.prepare },
+    }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer api.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &api };
+    const token = try internal_service_auth.tokenAlloc(a, .{ .secret = secret, .issuer = issuer }, @intCast(@divFloor(api.internalAuthRealtimeNs(), std.time.ns_per_s)));
+    defer a.free(token);
+
+    const path = internal_routes.native_primary_prepare;
+    try std.testing.expect(requiresInternalServicePrincipal(path));
+    try std.testing.expectEqual(.reject, AntflyApiHandler.classifyHotStandbyMutation(.POST, path).?.disposition);
+    for ([_]u16{ 401, 200, 409, 400 }, 0..) |status, index| {
+        const input: wire.PrepareRequest = .{
+            .data_group = 33,
+            .node_id = 4,
+            .store_id = if (index == 3) 0 else 7,
+            .plan = @splat(if (index == 2) 9 else 7),
+        };
+        const body = try std.json.Stringify.valueAlloc(a, input, .{});
+        defer a.free(body);
+        var request = try httpx.Request.init(a, .POST, "http://localhost" ++ path);
+        defer request.deinit();
+        request.body = body;
+        if (index != 0) try request.headers.set(internal_service_auth.header_name, token);
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.internalNativePrimaryPrepare(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(status, response.status.code);
+        if (status == 200) {
+            try std.testing.expectEqualStrings("no-store", response.headers.get("Cache-Control").?);
+            const receipt = try std.json.parseFromSlice(wire.Receipt, a, response.body.?, .{});
+            defer receipt.deinit();
+            try std.testing.expectEqual(input.node_id, receipt.value.node_id);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+}
+
+test "native primary mount proof requires a service credential and a challenge" {
+    const a = std.testing.allocator;
+    const wire = @import("../metadata/native_primary_readiness.zig");
+    const Fixture = struct {
+        calls: usize = 0,
+        fn attest(ptr: *anyopaque, _: std.mem.Allocator, request: wire.MountRequest, _: operation_contract.RequestContext) !wire.MountReceipt {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            if (request.nonce[0] == 8) return error.ReadUnavailable;
+            return .{
+                .position = .{ .leader_id = request.placement.node_id, .term = 1, .index = 1 },
+                .proof = .{ .node_id = request.placement.node_id, .pq_key_id = @splat(1), .ed25519 = @splat(2), .mldsa87 = @splat('A') },
+            };
+        }
+
+        fn attestRetirement(ptr: *anyopaque, allocator: std.mem.Allocator, request: wire.RetirementSupportRequest, context: operation_contract.RequestContext) !wire.MountReceipt {
+            try std.testing.expectEqualSlices(u8, &@as([32]u8, @splat(5)), &request.intent);
+            return attest(ptr, allocator, .{ .placement = request.placement, .nonce = request.nonce }, context);
+        }
+        fn attestApplied(ptr: *anyopaque, allocator: std.mem.Allocator, request: wire.RetirementAppliedRequest, context: operation_contract.RequestContext) !wire.Receipt {
+            try std.testing.expectEqual(@as(u64, 6), request.binding.fence.index);
+            const mounted = try attest(ptr, allocator, .{ .placement = request.placement, .nonce = request.binding.nonce }, context);
+            return mounted.proof;
+        }
+    };
+    var fixture: Fixture = .{};
+    const secret = "0123456789abcdef0123456789abcdef";
+    const issuer = "native-mount-test";
+    var api = ApiHttpServer.init(a, .{
+        .internal_service_secret = secret,
+        .internal_service_issuer = issuer,
+        .internal_service_accept_legacy_unauthenticated = true,
+        .native_primary_mount = .{ .ptr = &fixture, .attest_fn = Fixture.attest },
+        .native_primary_retirement_support = .{ .ptr = &fixture, .attest = Fixture.attestRetirement },
+        .native_primary_retirement_applied = .{ .ptr = &fixture, .attest = Fixture.attestApplied },
+    }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer api.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &api };
+    const token = try internal_service_auth.tokenAlloc(a, .{ .secret = secret, .issuer = issuer }, @intCast(@divFloor(api.internalAuthRealtimeNs(), std.time.ns_per_s)));
+    defer a.free(token);
+    inline for (.{
+        .{ internal_routes.native_primary_mount, wire.MountRequest, AntflyApiHandler.internalNativePrimaryMount },
+        .{ internal_routes.native_primary_retirement_support, wire.RetirementSupportRequest, AntflyApiHandler.internalNativePrimaryRetirementSupport },
+        .{ internal_routes.native_primary_retirement_applied, wire.RetirementAppliedRequest, AntflyApiHandler.internalNativePrimaryRetirementApplied },
+    }) |route| {
+        const path, const Request, const operation = route;
+        try std.testing.expect(requiresInternalServicePrincipal(path));
+        for ([_]u16{ 401, 400, 200, 503 }, 0..) |status, index| {
+            if (index == 3 and Request != wire.MountRequest) continue;
+            var challenge: Request = undefined;
+            challenge.placement = .{ .data_group = 33, .node_id = 4, .store_id = 7, .plan = @splat(9) };
+            const nonce: [32]u8 = @splat(if (index == 1) 0 else if (index == 3) 8 else 7);
+            if (Request == wire.RetirementAppliedRequest) {
+                challenge.binding = .{ .fence = .{ .term = 4, .index = 6, .intent = @splat(5) }, .nonce = nonce };
+            } else {
+                challenge.nonce = nonce;
+                if (@hasField(Request, "intent")) challenge.intent = @splat(5);
+            }
+            const body = try std.json.Stringify.valueAlloc(a, challenge, .{});
+            defer a.free(body);
+            var request = try httpx.Request.init(a, .POST, "http://localhost" ++ path);
+            defer request.deinit();
+            request.body = body;
+            if (index != 0) try request.headers.set(internal_service_auth.header_name, token);
+            var ctx = httpx.Context.init(a, std.testing.io, &request);
+            defer ctx.deinit();
+            var result = try operation(&handler, &ctx);
+            defer result.deinit();
+            try std.testing.expectEqual(status, result.status.code);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), fixture.calls);
+}
+
+test "native backup transfer requires service authentication and verifies its stream" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const backup = @import("native_backup_transfer.zig");
+    const http = @import("../raft/transport/http_common.zig");
+    const wire = "opaque-archive-bytes";
+    const Fixture = struct {
+        root: []const u8,
+        calls: usize = 0,
+
+        fn capture(ptr: *anyopaque, alloc: std.mem.Allocator, request: backup.Request, _: operation_contract.RequestContext) !backup.Capture {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            const directory = try backup.createScratch(alloc, io, self.root);
+            errdefer alloc.free(directory);
+            errdefer backup.removeScratch(io, directory);
+            var scratch = try std.Io.Dir.openDirAbsolute(io, directory, .{});
+            defer scratch.close(io);
+            try scratch.writeFile(io, .{ .sub_path = "shard.afe", .data = wire });
+            const path = try std.fs.path.join(alloc, &.{ directory, "shard.afe" });
+            defer alloc.free(path);
+            var receipt: @import("../metadata/native_primary_birth.zig").BackupReceipt = .{
+                .binding = request.route.expected,
+                .backup_id_sha256 = undefined,
+                .barrier_term = 2,
+                .applied_index = 16,
+                .document_term = 2,
+                .document_index = 15,
+                .artifact_size_bytes = wire.len,
+                .artifact_sha256 = undefined,
+            };
+            const Sha256 = std.crypto.hash.sha2.Sha256;
+            Sha256.hash(request.backup_id, &receipt.backup_id_sha256, .{});
+            Sha256.hash(wire, &receipt.artifact_sha256, .{});
+            return backup.Capture.open(alloc, io, directory, path, receipt);
+        }
+    };
+    const Fault = enum { none, truncated, corrupt };
+    const Transport = struct {
+        handler: *AntflyApiHandler,
+        fault: Fault = .none,
+
+        const Bridge = struct {
+            alloc: std.mem.Allocator,
+            writer: http.StreamWriter,
+            fault: Fault,
+
+            fn start(ptr: ?*anyopaque, status: u16, content: []const u8, headers: *const httpx.Headers) !void {
+                const self: *Bridge = @ptrCast(@alignCast(ptr.?));
+                try std.testing.expectEqualStrings("no-store", headers.get("Cache-Control").?);
+                try self.writer.start(self.alloc, .{
+                    .status = status,
+                    .content_type = content,
+                    .headers = &.{.{ .name = backup.receipt_header, .value = headers.get(backup.receipt_header).? }},
+                });
+            }
+            fn write(ptr: ?*anyopaque, bytes: []const u8) !void {
+                const self: *Bridge = @ptrCast(@alignCast(ptr.?));
+                switch (self.fault) {
+                    .none => try self.writer.writeAll(bytes),
+                    .truncated => try self.writer.writeAll(bytes[0 .. bytes.len - 1]),
+                    .corrupt => {
+                        try self.writer.writeAll("!");
+                        try self.writer.writeAll(bytes[1..]);
+                    },
+                }
+            }
+            fn close(ptr: ?*anyopaque) !void {
+                const self: *Bridge = @ptrCast(@alignCast(ptr.?));
+                try self.writer.flush();
+            }
+        };
+
+        fn stream(ptr: *anyopaque, alloc: std.mem.Allocator, outgoing: http.HttpRequest, writer: http.StreamWriter) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("https://store.test" ++ backup.path, outgoing.uri);
+            var request = try httpx.Request.init(alloc, .POST, outgoing.uri);
+            defer request.deinit();
+            request.body = outgoing.body;
+            for (outgoing.headers) |header| try request.headers.set(header.name, header.value);
+            var ctx = httpx.Context.init(alloc, io, &request);
+            defer ctx.deinit();
+            var bridge: Bridge = .{ .alloc = alloc, .writer = writer, .fault = self.fault };
+            ctx.stream_delegate = .{ .ptr = &bridge, .start = Bridge.start, .write = Bridge.write, .close = Bridge.close };
+            var reply = try self.handler.internalNativeBackup(&ctx);
+            defer reply.deinit();
+            return true;
+        }
+
+        fn buffered(_: *anyopaque, _: std.mem.Allocator, _: http.HttpRequest) !http.HttpResponse {
+            return error.TestUnexpectedResult;
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var fixture: Fixture = .{ .root = root };
+    const secret = "0123456789abcdef0123456789abcdef";
+    const issuer = "native-backup-test";
+    var api = ApiHttpServer.init(a, .{
+        .internal_service_secret = secret,
+        .internal_service_issuer = issuer,
+        .internal_service_accept_legacy_unauthenticated = true,
+        .native_backup = .{ .ptr = &fixture, .capture = Fixture.capture },
+    }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer api.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &api };
+    {
+        var request = try httpx.Request.init(a, .POST, "https://store.test" ++ backup.path);
+        defer request.deinit();
+        var ctx = httpx.Context.init(a, io, &request);
+        defer ctx.deinit();
+        var reply = try handler.internalNativeBackup(&ctx);
+        defer reply.deinit();
+        try std.testing.expectEqual(@as(u16, 401), reply.status.code);
+        try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    }
+    var transport: Transport = .{ .handler = &handler };
+    const client: backup.Client = .{
+        .executor = .{ .ptr = &transport, .vtable = &.{ .execute = Transport.buffered, .execute_stream = Transport.stream } },
+        .secret = secret,
+        .issuer = issuer,
+    };
+    const request: backup.Request = .{
+        .route = .{ .table = "accounts", .expected = .{
+            .publication = .{ .table_id = 7, .transition_generation = 0, .reservation = @splat(1), .mount_plan = @splat(2) },
+            .authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') },
+            .group_id = 31,
+            .range_id = 9,
+            .plan = @splat(10),
+        } },
+        .backup_id = "nightly",
+        .minimum_index = 16,
+        .timeout_ms = 1_000,
+    };
+    for ([_]Fault{ .none, .truncated, .corrupt }) |fault| {
+        transport.fault = fault;
+        var sink = std.Io.Writer.Allocating.init(a);
+        defer sink.deinit();
+        const result = client.fetch(a, "https://store.test", request, 1024, &sink.writer, .{});
+        if (fault == .none) {
+            const receipt = try result;
+            try std.testing.expectEqual(@as(u64, wire.len), receipt.artifact_size_bytes);
+            try std.testing.expectEqualStrings(wire, sink.written());
+        } else {
+            try std.testing.expectError(error.BackupIntegrityFailure, result);
+        }
+        var entries = tmp.dir.iterate();
+        try std.testing.expect((try entries.next(io)) == null);
+    }
+    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+}
+
+test "native primary point read requires a service credential and returns the stored version" {
+    const a = std.testing.allocator;
+    const point = @import("native_point_operations.zig");
+    const Fixture = struct {
+        calls: usize = 0,
+        catalog_available: bool = true,
+
+        fn read(ptr: *anyopaque, allocator: std.mem.Allocator, request: point.Request, _: operation_contract.RequestContext) !?point.Row {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try std.testing.expectEqualStrings("accounts", request.lookup.table);
+            try std.testing.expectEqual(@as(u64, 31), request.expected.group_id);
+            if (!self.catalog_available) return error.CatalogNotFound;
+            return .{ .json = try allocator.dupe(u8, "{\"value\":1}"), .version = 42 };
+        }
+    };
+    var fixture: Fixture = .{};
+    const secret = "0123456789abcdef0123456789abcdef";
+    const issuer = "native-point-test";
+    var api = ApiHttpServer.init(a, .{
+        .internal_service_secret = secret,
+        .internal_service_issuer = issuer,
+        .internal_service_accept_legacy_unauthenticated = true,
+        .native_point_read = .{ .ptr = &fixture, .read = Fixture.read },
+    }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer api.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &api };
+    const token = try internal_service_auth.tokenAlloc(a, .{ .secret = secret, .issuer = issuer }, @intCast(@divFloor(api.internalAuthRealtimeNs(), std.time.ns_per_s)));
+    defer a.free(token);
+    const body = try std.json.Stringify.valueAlloc(a, point.Request{
+        .lookup = .{ .table = "accounts", .key_hex = "61" },
+        .expected = .{
+            .publication = .{ .table_id = 7, .transition_generation = 0, .reservation = @splat(1), .mount_plan = @splat(2) },
+            .authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') },
+            .group_id = 31,
+            .range_id = 9,
+            .plan = @splat(10),
+        },
+    }, .{});
+    defer a.free(body);
+    for ([_]u16{ 401, 503, 200 }, 0..) |expected_status, index| {
+        fixture.catalog_available = expected_status != 503;
+        var request = try httpx.Request.init(a, .POST, "http://localhost" ++ point.read_path);
+        defer request.deinit();
+        request.body = body;
+        if (index != 0) try request.headers.set(internal_service_auth.header_name, token);
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var reply = try handler.internalNativePointRead(&ctx);
+        defer reply.deinit();
+        try std.testing.expectEqual(expected_status, reply.status.code);
+        if (expected_status == 503) try std.testing.expectEqualStrings("CatalogNotFound", reply.body.?);
+        if (expected_status == 200) {
+            try std.testing.expectEqualStrings("42", reply.headers.get("X-Antfly-Version").?);
+            try std.testing.expectEqualStrings("{\"value\":1}", reply.body.?);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+}
+
+test "native primary point write separates preproposal failure from ambiguous and committed outcomes" {
+    const a = std.testing.allocator;
+    const point = @import("native_point_operations.zig");
+    const wire = metadata_http_routes.Routes;
+    const Fixture = struct {
+        calls: usize = 0,
+        fn write(ptr: *anyopaque, _: std.mem.Allocator, request: point.WriteRequest, _: operation_contract.RequestContext) !point.WriteReceipt {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            return switch (request.writes[0].json[0]) {
+                'n' => error.NotLeader,
+                'u' => error.RaftBatchWriteOutcomeUnknown,
+                else => .{ .term = 2, .index = 6 },
+            };
+        }
+    };
+    var fixture: Fixture = .{};
+    const secret = "0123456789abcdef0123456789abcdef";
+    const issuer = "native-point-write-test";
+    var api = ApiHttpServer.init(a, .{
+        .internal_service_secret = secret,
+        .internal_service_issuer = issuer,
+        .internal_service_accept_legacy_unauthenticated = true,
+        .native_point_write = .{ .ptr = &fixture, .write = Fixture.write },
+    }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer api.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &api };
+    const token = try internal_service_auth.tokenAlloc(a, .{ .secret = secret, .issuer = issuer }, @intCast(@divFloor(api.internalAuthRealtimeNs(), std.time.ns_per_s)));
+    defer a.free(token);
+    const scenarios = [_]struct { doc: []const u8, code: u16, outcome: ?[]const u8 }{
+        .{ .doc = "{}", .code = 401, .outcome = null },
+        .{ .doc = "not_leader", .code = 503, .outcome = wire.raft_mutation_outcome_not_proposed },
+        .{ .doc = "unknown", .code = 504, .outcome = wire.raft_mutation_outcome_unknown },
+        .{ .doc = "{}", .code = 200, .outcome = wire.raft_mutation_outcome_committed },
+    };
+    for (scenarios, 0..) |scenario, index| {
+        const body = try std.json.Stringify.valueAlloc(a, point.WriteRequest{
+            .lookup = .{ .table = "accounts", .key_hex = "61" },
+            .expected = .{
+                .publication = .{ .table_id = 7, .transition_generation = 0, .reservation = @splat(1), .mount_plan = @splat(2) },
+                .authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') },
+                .group_id = 31,
+                .range_id = 9,
+                .plan = @splat(10),
+            },
+            .writes = &.{.{ .key = "a", .json = scenario.doc }},
+        }, .{});
+        defer a.free(body);
+        var request = try httpx.Request.init(a, .POST, "http://localhost" ++ point.write_path);
+        defer request.deinit();
+        request.body = body;
+        if (index != 0) try request.headers.set(internal_service_auth.header_name, token);
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var reply = try handler.internalNativePointWrite(&ctx);
+        defer reply.deinit();
+        try std.testing.expectEqual(scenario.code, reply.status.code);
+        if (scenario.outcome) |expected| {
+            try std.testing.expectEqualStrings(expected, reply.headers.get(wire.raft_mutation_outcome_header).?);
+        } else try std.testing.expect(reply.headers.get(wire.raft_mutation_outcome_header) == null);
+        if (scenario.code == 200) {
+            const receipt = try std.json.parseFromSlice(point.WriteReceipt, a, reply.body.?, .{});
+            defer receipt.deinit();
+            try std.testing.expectEqual(point.WriteReceipt{ .term = 2, .index = 6 }, receipt.value);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+}
+
+test "native restore replay requires a service credential and a body-bound admin grant" {
+    const a = std.testing.allocator;
+    const replay = @import("native_restore_replay.zig");
+    const point = @import("native_point_operations.zig");
+    const authority = @import("../system_catalog/setting_authority.zig");
+    const wire = metadata_http_routes.Routes;
+    const Fixture = struct {
+        calls: usize = 0,
+
+        fn apply(ptr: *anyopaque, _: std.mem.Allocator, request: replay.Request, _: operation_contract.RequestContext) !point.WriteReceipt {
+            const fixture: *@This() = @ptrCast(@alignCast(ptr));
+            fixture.calls += 1;
+            try std.testing.expectEqual(@as(u64, 7), request.expected.request.table_id);
+            try std.testing.expectEqualStrings("{}", request.rows[0].json);
+            return .{ .term = 2, .index = 6 };
+        }
+    };
+    var fixture: Fixture = .{};
+    const secret = "0123456789abcdef0123456789abcdef";
+    const issuer = "native-restore-service";
+    const admin_secret = "abcdef0123456789abcdef0123456789";
+    const admin_issuer = "native-restore-authority";
+    var api = ApiHttpServer.init(a, .{
+        .internal_service_secret = secret,
+        .internal_service_issuer = issuer,
+        .setting_authority_secret = admin_secret,
+        .setting_authority_issuer = admin_issuer,
+        .native_restore_replay = .{ .ptr = &fixture, .apply_fn = Fixture.apply },
+    }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer api.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &api };
+    const now: i64 = @intCast(@divFloor(api.internalAuthRealtimeNs(), std.time.ns_per_s));
+    const token = try internal_service_auth.tokenAlloc(a, .{ .secret = secret, .issuer = issuer }, now);
+    defer a.free(token);
+    const body = try std.json.Stringify.valueAlloc(a, replay.Request{
+        .expected = .{
+            .request = .{ .table_id = 7, .ordinal = 0, .source = .{ .table_id = 5, .manifest_sha256 = @splat(1) } },
+            .authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') },
+            .reservation = @splat(2),
+            .transition_generation = 1,
+            .group_id = 31,
+            .range_id = 9,
+            .plan = @splat(3),
+        },
+        .rows = &.{.{ .key = "a", .json = "{}" }},
+    }, .{});
+    defer a.free(body);
+    const grant = try authority.sign(a, admin_secret, admin_issuer, .admin, body, now);
+    defer a.free(grant);
+    const modified = try std.mem.concat(a, u8, &.{ body, "\n" });
+    defer a.free(modified);
+    for ([_]u16{ 401, 403, 403, 200 }, 0..) |code, i| {
+        var request = try httpx.Request.init(a, .POST, "http://localhost" ++ replay.path);
+        defer request.deinit();
+        request.body = if (i == 2) modified else body;
+        if (i != 0) try request.headers.set(internal_service_auth.header_name, token);
+        if (i != 1) try request.headers.set(authority.header_name, grant);
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var reply = try handler.internalNativeRestoreReplay(&ctx);
+        defer reply.deinit();
+        try std.testing.expectEqual(code, reply.status.code);
+        if (code == 200) {
+            try std.testing.expectEqualStrings(wire.raft_mutation_outcome_committed, reply.headers.get(wire.raft_mutation_outcome_header).?);
+            const receipt = try std.json.parseFromSlice(point.WriteReceipt, a, reply.body.?, .{});
+            defer receipt.deinit();
+            try std.testing.expectEqual(point.WriteReceipt{ .term = 2, .index = 6 }, receipt.value);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+}
+
+test "managed cohort attestation requires a service credential" {
+    const a = std.testing.allocator;
+    const cohort = @import("../metadata/managed_replica_cohort.zig");
+    const Fixture = struct {
+        calls: usize = 0,
+        fn attest(raw: *anyopaque, _: std.mem.Allocator, scope: cohort.Scope, context: operation_contract.RequestContext) !cohort.Replica {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            const timeout = (try context.remainingTimeoutMs()).?;
+            try std.testing.expect(timeout > 0 and timeout <= 1000);
+            if (scope.primary_policy[0] != 2) return error.StoreRootEnrollmentChanged;
+            return .{ .identity = .{
+                .metadata_incarnation = scope.range.metadata_incarnation,
+                .node_id = 1,
+                .store_id = 2,
+                .root_incarnation = 3,
+                .public_key = @splat(4),
+            }, .reporter_incarnation = 11, .signature = @splat(5) };
+        }
+    };
+    var fixture: Fixture = .{};
+    const secret = "0123456789abcdef0123456789abcdef";
+    var api = ApiHttpServer.init(a, .{
+        .internal_service_secret = secret,
+        .internal_service_issuer = "managed-cohort-test",
+        .internal_service_accept_legacy_unauthenticated = true,
+        .managed_cohort_attest = .{ .ptr = &fixture, .attest_fn = Fixture.attest },
+    }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer api.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &api };
+    const token = try internal_service_auth.tokenAlloc(a, .{ .secret = secret, .issuer = "managed-cohort-test" }, @intCast(@divFloor(api.internalAuthRealtimeNs(), std.time.ns_per_s)));
+    defer a.free(token);
+    const path = internal_routes.managed_cohort_attest;
+    const data_group = @import("antfly_local_sources").common_group_ids.dataGroupIdFromHash(33);
+    var input: cohort.Scope = .{
+        .range = .{ .metadata_incarnation = "01010101010101010101010101010101".*, .metadata_group_id = 1, .group_id = data_group, .namespace = .{ .table_id = 9, .shard_id = data_group, .range_id = data_group } },
+        .primary_policy = @splat(2),
+        .field_policy = @splat(3),
+        .definition_digest = @splat(4),
+        .transition_generation = 1,
+    };
+    try std.testing.expect(requiresInternalServicePrincipal(path));
+    try std.testing.expectEqual(.read_only, AntflyApiHandler.classifyHotStandbyMutation(.POST, path).?.disposition);
+    for ([_]u16{ 401, 200, 409 }, 0..) |status, index| {
+        input.primary_policy[0] = if (index == 2) 9 else 2;
+        const body = try std.json.Stringify.valueAlloc(a, input, .{});
+        defer a.free(body);
+        var request = try httpx.Request.init(a, .POST, "http://localhost" ++ path);
+        defer request.deinit();
+        request.body = body;
+        if (index != 0) try request.headers.set(internal_service_auth.header_name, token);
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.internalManagedCohortAttest(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(status, response.status.code);
+        if (status == 200) {
+            try std.testing.expectEqualStrings("no-store", response.headers.get("Cache-Control").?);
+            const replica = try std.json.parseFromSlice(cohort.Replica, a, response.body.?, .{});
+            defer replica.deinit();
+            try std.testing.expectEqual(@as(u64, 11), replica.value.reporter_incarnation);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+}
+
+test "managed point read requires a service credential and forwards the scoped grant" {
+    const a = std.testing.allocator;
+    const operations = @import("managed_point_operations.zig");
+    const Fixture = struct {
+        calls: usize = 0,
+        writes: usize = 0,
+        fn read(raw: *anyopaque, alloc: std.mem.Allocator, input: operations.Request, context: operation_contract.RequestContext) !?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            const timeout = (try context.remainingTimeoutMs()).?;
+            try std.testing.expect(timeout > 0 and timeout <= 1000);
+            try std.testing.expectEqualStrings("records", input.lookup.target.table);
+            try std.testing.expectEqualStrings("ff", input.lookup.key_hex);
+            try std.testing.expectEqual(@as(u64, 15), input.minimum_index);
+            if (std.mem.eql(u8, input.grant, "route-retry")) return error.CatalogRoutingUnavailable;
+            if (!std.mem.eql(u8, input.grant, "managed-grant")) return error.Forbidden;
+            const row: operations.Row = .{ .json = "{}", .private_value = if (input.decrypt) "\x00\xff" else null };
+            return try row.encode(alloc);
+        }
+        fn write(raw: *anyopaque, _: std.mem.Allocator, input: operations.WriteRequest, rows: []const @import("../data/managed_row_log.zig").Row, _: operation_contract.RequestContext) !operations.WriteReceipt {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.writes += 1;
+            if (input.rows != null) {
+                try std.testing.expectEqual(@as(usize, 2), rows.len);
+                try std.testing.expectEqualStrings("\xff", rows[0].key);
+                try std.testing.expectEqualStrings("{}", rows[0].json.?);
+                try std.testing.expectEqualStrings("\xfe", rows[1].key);
+                try std.testing.expect(rows[1].json == null);
+                return .{ .term = 3, .index = 22 };
+            }
+            try std.testing.expectEqual(@as(usize, 1), rows.len);
+            const row = rows[0];
+            try std.testing.expectEqualStrings("\xff", row.key);
+            if (std.mem.eql(u8, input.grant, "unknown")) return error.ManagedWriteOutcomeUnknown;
+            if (std.mem.eql(u8, input.grant, "catalog-timeout")) return error.Timeout;
+            if (!std.mem.eql(u8, input.grant, "writer")) return error.Forbidden;
+            if (row.condition) |condition| {
+                try std.testing.expectEqual(@as(u64, 41), condition.preserve_private);
+                try std.testing.expectEqualStrings("{}", row.json.?);
+                try std.testing.expectEqual(@as(usize, 0), row.private.len);
+                return error.VersionConflict;
+            }
+            if (row.json) |json| {
+                try std.testing.expectEqualStrings("{}", json);
+                try std.testing.expectEqualStrings("\x00\xff", row.private);
+            } else try std.testing.expect(row.private.len == 0);
+            return .{ .term = 3, .index = 21 };
+        }
+    };
+    var fixture: Fixture = .{};
+    const secret = "0123456789abcdef0123456789abcdef";
+    var api = ApiHttpServer.init(a, .{
+        .internal_service_secret = secret,
+        .internal_service_issuer = "managed-point-test",
+        .internal_service_accept_legacy_unauthenticated = true,
+        .managed_point_read = .{ .ptr = &fixture, .read_fn = Fixture.read },
+        .managed_point_write = .{ .ptr = &fixture, .write_fn = Fixture.write },
+    }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer api.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &api };
+    const token = try internal_service_auth.tokenAlloc(a, .{ .secret = secret, .issuer = "managed-point-test" }, @intCast(@divFloor(api.internalAuthRealtimeNs(), std.time.ns_per_s)));
+    defer a.free(token);
+    const data_group = @import("antfly_local_sources").common_group_ids.dataGroupIdFromHash(33);
+    var input: operations.Request = .{
+        .lookup = .{ .target = .{ .table = "records" }, .key_hex = "ff" },
+        .expected = .{ .metadata_incarnation = "01010101010101010101010101010101".*, .metadata_group_id = 1, .group_id = data_group, .namespace = .{ .table_id = 9, .shard_id = data_group, .range_id = data_group } },
+        .grant = @constCast("managed-grant"),
+        .minimum_index = 15,
+    };
+    try std.testing.expect(requiresInternalServicePrincipal(operations.read_path));
+    try std.testing.expectEqual(.read_only, AntflyApiHandler.classifyHotStandbyMutation(.POST, operations.read_path).?.disposition);
+    for ([_]u16{ 401, 403, 200, 200, 400, 503 }, 0..) |status, i| {
+        input.grant = @constCast(switch (i) {
+            1 => "wrong",
+            5 => "route-retry",
+            else => "managed-grant",
+        });
+        input.decrypt = i == 3;
+        input.lookup.key_hex = if (i == 4) "00" else "ff";
+        const body = try std.json.Stringify.valueAlloc(a, input, .{});
+        defer a.free(body);
+        var request = try httpx.Request.init(a, .POST, "http://localhost" ++ operations.read_path);
+        defer request.deinit();
+        request.body = body;
+        if (i != 0) try request.headers.set(internal_service_auth.header_name, token);
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.internalManagedPointRead(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(status, response.status.code);
+        if (status == 200) {
+            try std.testing.expectEqualStrings("no-store", response.headers.get("Cache-Control").?);
+            const row = try operations.Row.decode(response.body.?);
+            try std.testing.expectEqualStrings("{}", row.json);
+            if (input.decrypt) try std.testing.expectEqualStrings("\x00\xff", row.private_value.?) else try std.testing.expect(row.private_value == null);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), fixture.calls);
+
+    const wire = metadata_http_routes.Routes;
+    try std.testing.expectEqual(.reject, AntflyApiHandler.classifyHotStandbyMutation(.POST, operations.write_path).?.disposition);
+    var write_input: operations.WriteRequest = .{ .lookup = .{ .target = .{ .table = "records" }, .key_hex = "ff" }, .expected = input.expected, .grant = @constCast("writer"), .row = .{ .json = @constCast("{}"), .private_base64 = @constCast("AP8=") } };
+    for ([_]u16{ 401, 403, 504, 504, 200, 200, 400 }, 0..) |status, i| {
+        write_input.grant = @constCast(switch (i) {
+            1 => "reader",
+            2 => "unknown",
+            3 => "catalog-timeout",
+            else => "writer",
+        });
+        if (i == 5) write_input.row = null;
+        if (i == 6) write_input.row = .{ .json = @constCast("{}"), .private_base64 = @constCast("===") };
+        const body = try std.json.Stringify.valueAlloc(a, write_input, .{});
+        defer a.free(body);
+        var request = try httpx.Request.init(a, .POST, "http://localhost" ++ operations.write_path);
+        defer request.deinit();
+        request.body = body;
+        if (i != 0) try request.headers.set(internal_service_auth.header_name, token);
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.internalManagedPointWrite(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(status, response.status.code);
+        switch (status) {
+            200 => {
+                const receipt = try std.json.parseFromSlice(operations.WriteReceipt, a, response.body.?, .{});
+                defer receipt.deinit();
+                try std.testing.expectEqual(@as(u64, 21), receipt.value.index);
+                try std.testing.expectEqualStrings(wire.raft_mutation_outcome_committed, response.headers.get(wire.raft_mutation_outcome_header).?);
+            },
+            403, 400 => try std.testing.expectEqualStrings(wire.raft_mutation_outcome_not_proposed, response.headers.get(wire.raft_mutation_outcome_header).?),
+            504 => try std.testing.expectEqualStrings(if (i == 2) wire.raft_mutation_outcome_unknown else wire.raft_mutation_outcome_not_proposed, response.headers.get(wire.raft_mutation_outcome_header).?),
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 5), fixture.writes);
+
+    const mutations: []const operations.DocumentMutation = &.{
+        .{ .key_hex = "ff", .json = @constCast("{}") },
+        .{ .key_hex = "fe", .json = null },
+    };
+    write_input.row = null;
+    write_input.rows = mutations;
+    write_input.grant = @constCast("writer");
+    for ([_]u16{ 400, 400, 200 }, 0..) |status, n| {
+        write_input.lookup.require_serving = n != 0;
+        write_input.lookup.key_hex = if (n == 1) "fe" else "ff";
+        const body = try std.json.Stringify.valueAlloc(a, write_input, .{});
+        defer a.free(body);
+        var request = try httpx.Request.init(a, .POST, operations.write_path);
+        defer request.deinit();
+        try request.headers.set(internal_service_auth.header_name, token);
+        request.body = body;
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.internalManagedPointWrite(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(status, response.status.code);
+        try std.testing.expectEqualStrings(if (status == 200) wire.raft_mutation_outcome_committed else wire.raft_mutation_outcome_not_proposed, response.headers.get(wire.raft_mutation_outcome_header).?);
+    }
+    try std.testing.expectEqual(@as(usize, 6), fixture.writes);
+    write_input.rows = null;
+    write_input.condition = .{ .preserve_private = 41 };
+    for ([_]u16{ 400, 409 }, 0..) |status, i| {
+        write_input.row = .{ .json = @constCast("{}"), .private_base64 = if (i == 0) @constCast("AP8=") else &.{} };
+        const body = try std.json.Stringify.valueAlloc(a, write_input, .{});
+        defer a.free(body);
+        var request = try httpx.Request.init(a, .POST, operations.write_path);
+        defer request.deinit();
+        try request.headers.set(internal_service_auth.header_name, token);
+        request.body = body;
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.internalManagedPointWrite(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(status, response.status.code);
+        try std.testing.expectEqualStrings(if (status == 409) wire.raft_mutation_outcome_committed else wire.raft_mutation_outcome_not_proposed, response.headers.get(wire.raft_mutation_outcome_header).?);
+    }
+    try std.testing.expectEqual(@as(usize, 7), fixture.writes);
+    const omitted_mutation = try std.json.Stringify.valueAlloc(a, .{ .lookup = write_input.lookup, .expected = write_input.expected, .grant = "writer" }, .{});
+    defer a.free(omitted_mutation);
+    try std.testing.expectError(error.InvalidCatalogMutation, operations.executeWrite(null, a, omitted_mutation, .{}));
 }

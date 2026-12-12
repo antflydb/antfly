@@ -1,0 +1,374 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Qualify Antfly's supported pgcrypto overloads against a private PostgreSQL instance."""
+
+import os
+import random
+import secrets
+import shutil
+from pathlib import Path
+
+import conftest as harness
+import pytest
+
+
+def assert_no_cleartext(root, markers):
+    overlap = max(map(len, markers)) - 1
+    for path in root.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        with path.open("rb") as stream:
+            tail = b""
+            while block := stream.read(256 * 1024):
+                window = tail + block
+                assert all(marker not in window for marker in markers), path
+                tail = window[-overlap:]
+
+
+@pytest.mark.postgres_integration
+@pytest.mark.e2e_resource("antfly_process")
+def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
+    psycopg = pytest.importorskip("psycopg")
+    if not (
+        os.environ.get("ANTFLY_PG_BIN")
+        or shutil.which("initdb")
+        or Path("/opt/homebrew/opt/postgresql@18/bin/initdb").exists()
+    ):
+        pytest.skip("PostgreSQL 18+ is required for the pgcrypto oracle")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
+    from generate_sql_postgres_reference import postgres
+
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    server = harness.StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
+    success = False
+    connection = {
+        "host": "127.0.0.1",
+        "port": server.pgwire_port,
+        "dbname": "default",
+        "user": "admin",
+        "password": harness.AUTH_BOOTSTRAP_PASSWORD,
+        "sslmode": "disable",
+        "autocommit": True,
+    }
+    try:
+        with (
+            postgres() as reference,
+            psycopg.connect(**connection) as antfly,
+        ):
+            reference.execute("CREATE EXTENSION pgcrypto")
+            password = secrets.token_hex(20)
+            text = "雪-" + secrets.token_hex(20)
+            for mode in (0, 1):
+                for session_key in (0, 1):
+                    options = (
+                        f"s2k-mode={mode},sess-key={session_key},"
+                        "cipher-algo=aes256,s2k-cipher-algo=aes128"
+                    )
+                    for suffix, data in (("", text), ("_bytea", b"\x00\xff\x7f")):
+                        ciphertext = reference.execute(
+                            f"SELECT pgp_sym_encrypt{suffix}(%s, %s, %s)",
+                            (data, password, options),
+                        ).fetchone()[0]
+                        assert (
+                            antfly.execute(
+                                f"SELECT pgp_sym_decrypt{suffix}(%s, %s)",
+                                (ciphertext, password),
+                            ).fetchone()[0]
+                            == data
+                        )
+            for weaker in ("s2k-mode=0", "s2k-mode=1", "disable-mdc=1"):
+                with pytest.raises(psycopg.Error) as rejected:
+                    antfly.execute(
+                        "SELECT pgp_sym_encrypt(%s, %s, %s)", (text, password, weaker)
+                    )
+                assert rejected.value.sqlstate == "39000"
+            for data in (text, "", b"\x00\xff\x80\r\n", bytes(range(256)) * 100):
+                is_text = isinstance(data, str)
+                suffix = "" if is_text else "_bytea"
+                kind = "text" if is_text else "bytea"
+                encrypt = f"SELECT pgp_sym_encrypt{suffix}(%s::{kind}, %s::text)"
+                decrypt = f"SELECT pgp_sym_decrypt{suffix}(%s::bytea, %s::text)"
+                for src, dst in ((antfly, reference), (reference, antfly)):
+                    message = src.execute(encrypt, (data, password)).fetchone()[0]
+                    assert isinstance(message, bytes)
+                    assert (
+                        dst.execute(decrypt, (message, password)).fetchone()[0] == data
+                    )
+                damaged = message[:-1] + bytes([message[-1] ^ 128])
+                for invalid, pw in ((damaged, password), (message, "wrong")):
+                    with pytest.raises(psycopg.Error) as failure:
+                        antfly.execute(decrypt, (invalid, pw))
+                    assert failure.value.sqlstate == "39000"
+                    assert password not in str(failure.value)
+                    assert text not in str(failure.value)
+            for src, dst in ((antfly, reference), (reference, antfly)):
+                for suffix, data, kind in (
+                    ("", text, "text"),
+                    ("_bytea", b"\x00\xff", "bytea"),
+                ):
+                    encrypt = f"SELECT pgp_sym_encrypt{suffix}(%s::{kind}, %s::text, %s::text)"
+                    decrypt = (
+                        f"SELECT pgp_sym_decrypt{suffix}(%s::bytea, %s::text, %s::text)"
+                    )
+                    for option, cipher_id, hash_id in (
+                        ("s2k-mode=3,disable-mdc=0", 7, 2),
+                        ("cipher-algo=aes", 7, 2),
+                        ("CIPHER-ALGO = AES256 ", 9, 2),
+                        ("cipher-algo=aes128,s2k-digest-algo=sha256", 7, 8),
+                        ("cipher-algo=aes256,s2k-digest-algo=sha256", 9, 8),
+                    ):
+                        msg = src.execute(encrypt, (data, password, option)).fetchone()[
+                            0
+                        ]
+                        assert msg[:6] == bytes((0xC3, 13, 4, cipher_id, 3, hash_id))
+                        assert (
+                            dst.execute(
+                                decrypt, (msg, password, "cipher-algo=aes128")
+                            ).fetchone()[0]
+                            == data
+                        )
+                    for payload_cipher, wrapping_cipher, packet_size in (
+                        ("aes128", "aes256", 30),
+                        ("aes256", "aes128", 46),
+                    ):
+                        options = (
+                            f"cipher-algo={payload_cipher},sess-key=1,"
+                            f"s2k-cipher-algo={wrapping_cipher}"
+                        )
+                        msg = src.execute(
+                            encrypt, (data, password, options)
+                        ).fetchone()[0]
+                        assert msg[:2] == bytes((0xC3, packet_size))
+                        assert (
+                            dst.execute(decrypt, (msg, password, "")).fetchone()[0]
+                            == data
+                        )
+                    for count, code in ((1024, 0), (1025, 1), (12345, 57)):
+                        msg = src.execute(
+                            encrypt, (data, password, f"s2k-count={count}")
+                        ).fetchone()[0]
+                        assert msg[14] == code
+                        assert (
+                            dst.execute(
+                                decrypt, (msg, password, "s2k-count=1024")
+                            ).fetchone()[0]
+                            == data
+                        )
+                    for option, diagnostic in (
+                        ("s2k-count=1023", "Illegal argument to function"),
+                        ("s2k-count=65011713", "Illegal argument to function"),
+                        ("s2k-digest-algo=unknown", "Unsupported digest algorithm"),
+                        ("s2k-digest-algo=", "Illegal argument to function"),
+                        ("cipher-algo=unknown", "Unsupported cipher algorithm"),
+                    ):
+                        with pytest.raises(psycopg.Error) as rejected:
+                            src.execute(encrypt, (data, password, option))
+                        assert rejected.value.sqlstate == "39000"
+                        assert rejected.value.diag.message_primary == diagnostic
+                    assert (
+                        src.execute(encrypt, (data, password, None)).fetchone()[0]
+                        is None
+                    )
+                    assert (
+                        src.execute(decrypt, (msg, password, None)).fetchone()[0]
+                        is None
+                    )
+            for src, dst in ((antfly, reference), (reference, antfly)):
+                text_lines = "雪\nfirst\r\nsecond\rlast\n\r"
+                stored_lines = "雪\r\nfirst\r\r\nsecond\rlast\r\n\r"
+                text_message = src.execute(
+                    "SELECT pgp_sym_encrypt(%s::text, %s, 'convert-crlf=1')",
+                    (text_lines, password),
+                ).fetchone()[0]
+                for option, expected in (
+                    ("convert-crlf=1", text_lines),
+                    ("convert-crlf=0", stored_lines),
+                ):
+                    assert (
+                        dst.execute(
+                            "SELECT pgp_sym_decrypt(%s::bytea, %s, %s)",
+                            (text_message, password, option),
+                        ).fetchone()[0]
+                        == expected
+                    )
+                alternate = dst.execute(
+                    "SELECT pgp_sym_decrypt_bytea(%s::bytea, %s, 'convert-crlf=1')",
+                    (text_message, password),
+                ).fetchone()[0]
+                assert alternate == stored_lines.encode()
+                binary_message = src.execute(
+                    "SELECT pgp_sym_encrypt_bytea(%s::bytea, %s, 'convert-crlf=1')",
+                    (b"\x00\n\r\n\xff", password),
+                ).fetchone()[0]
+                assert (
+                    dst.execute(
+                        "SELECT pgp_sym_decrypt_bytea(%s::bytea, %s, 'convert-crlf=1')",
+                        (binary_message, password),
+                    ).fetchone()[0]
+                    == b"\x00\n\r\n\xff"
+                )
+
+            compressed_text = "雪\nfirst\r\nsecond\rlast\n\r" * 2500
+            compressed_binary = random.Random(1).randbytes(32 * 1024)
+            for src, dst in ((antfly, reference), (reference, antfly)):
+                for algorithm in (1, 2):
+                    options = f"compress-algo={algorithm},s2k-count=1024"
+                    message = src.execute(
+                        "SELECT pgp_sym_encrypt(%s::text, %s, %s)",
+                        (compressed_text, password, options + ",convert-crlf=1"),
+                    ).fetchone()[0]
+                    assert len(message) < 4096
+                    assert (
+                        dst.execute(
+                            "SELECT pgp_sym_decrypt(%s::bytea, %s, 'convert-crlf=1')",
+                            (message, password),
+                        ).fetchone()[0]
+                        == compressed_text
+                    )
+                    message = src.execute(
+                        "SELECT pgp_sym_encrypt_bytea(%s::bytea, %s, %s)",
+                        (compressed_binary, password, options + ",compress-level=1"),
+                    ).fetchone()[0]
+                    assert (
+                        dst.execute(
+                            "SELECT pgp_sym_decrypt_bytea(%s::bytea, %s)",
+                            (message, password),
+                        ).fetchone()[0]
+                        == compressed_binary
+                    )
+            for src, dst in ((antfly, reference), (reference, antfly)):
+                for suffix, data in (("", text), ("_bytea", text.encode())):
+                    kind = "bytea" if suffix else "text"
+                    encrypt = f"SELECT pgp_sym_encrypt{suffix}(%s::{kind}, %s::text)"
+                    decrypt = f"SELECT pgp_sym_decrypt{suffix}(%s::bytea, %s::text)"
+                    message = src.execute(encrypt, (data, " ")).fetchone()[0]
+                    assert dst.execute(decrypt, (message, " ")).fetchone()[0] == data
+                    for sql, arg in (
+                        (encrypt, data),
+                        (decrypt, message),
+                        (decrypt, b""),
+                    ):
+                        with pytest.raises(psycopg.Error) as failure:
+                            dst.execute(sql, (arg, ""))
+                        assert failure.value.sqlstate == "39000"
+                        assert (
+                            failure.value.diag.message_primary
+                            == "Illegal argument to function"
+                        )
+                    for sql in (encrypt, decrypt):
+                        assert dst.execute(sql, (None, "")).fetchone()[0] is None
+            # PostgreSQL emits a UTF-8 literal packet for unicode-mode and
+            # can split large literal and encrypted packets into fragments.
+            unicode_text = ("雪 résumé 🗝️\r\n" + text) * 512
+            unicode_packet = reference.execute(
+                "SELECT pgp_sym_encrypt(%s, %s, 'unicode-mode=1,cipher-algo=aes256')",
+                (unicode_text, password),
+            ).fetchone()[0]
+            assert unicode_packet[15] == 0xD2
+            assert 224 <= unicode_packet[16] < 255
+            assert antfly.execute(
+                "SELECT pgp_sym_decrypt(%s, %s), pgp_sym_decrypt_bytea(%s, %s)",
+                (unicode_packet, password, unicode_packet, password),
+            ).fetchone() == (unicode_text, unicode_text.encode())
+            notices = []
+            reference.add_notice_handler(
+                lambda notice: notices.append(notice.message_primary)
+            )
+            for source in (reference, antfly):
+                for suffix, data, kind in (
+                    ("", unicode_text, "text"),
+                    ("_bytea", unicode_text.encode(), "bytea"),
+                ):
+                    for option, unicode_literal in (
+                        ("unicode-mode=0", False),
+                        ("unicode-mode=1", not suffix),
+                        ("unicode-mode=1,unicode-mode=0", False),
+                    ):
+                        message = source.execute(
+                            f"SELECT pgp_sym_encrypt{suffix}(%s::{kind}, %s, %s)",
+                            (data, password, option),
+                        ).fetchone()[0]
+                        # PostgreSQL reports a notice if its observed
+                        # literal mode differs from expect-unicode-mode.
+                        for expected in (unicode_literal, not unicode_literal):
+                            notices.clear()
+                            assert (
+                                reference.execute(
+                                    f"SELECT pgp_sym_decrypt{suffix}(%s, %s, %s)",
+                                    (
+                                        message,
+                                        password,
+                                        f"expect-unicode-mode={int(expected)}",
+                                    ),
+                                ).fetchone()[0]
+                                == data
+                            )
+                            assert any(
+                                "unicode_mode" in notice for notice in notices
+                            ) == (expected != unicode_literal)
+            antfly.execute("CREATE TABLE vault (id BIGINT PRIMARY KEY, secret bytea)")
+            antfly.execute(
+                "INSERT INTO vault (id, secret) VALUES (1, pgp_sym_encrypt(%s, %s))",
+                (text, password),
+            )
+            stored = antfly.execute("SELECT secret FROM vault WHERE id = 1").fetchone()[
+                0
+            ]
+            assert (
+                reference.execute(
+                    "SELECT pgp_sym_decrypt(%s, %s)", (stored, password)
+                ).fetchone()[0]
+                == text
+            )
+            assert (
+                antfly.execute(
+                    "SELECT pgp_sym_decrypt(secret, %s) FROM vault WHERE id = 1",
+                    (password,),
+                ).fetchone()[0]
+                == text
+            )
+            first, second = antfly.execute(
+                "SELECT pgp_sym_encrypt(%s, %s), pgp_sym_encrypt(%s, %s)",
+                (text, password, text, password),
+            ).fetchone()
+            assert first != second
+            # The raw SQL text itself contains both markers on this error
+            # path; parameter redaction alone would leave them in query logs.
+            literal = psycopg.sql.SQL(
+                "SELECT pgp_sym_decrypt(pgp_sym_encrypt({}, {}), 'wrong')"
+            ).format(psycopg.sql.Literal(text), psycopg.sql.Literal(password))
+            with pytest.raises(psycopg.Error) as failure:
+                antfly.execute(literal)
+            assert failure.value.sqlstate == "39000"
+            assert password not in str(failure.value)
+            assert text not in str(failure.value)
+            assert password not in server.log_path.read_text(errors="replace")
+            assert text not in server.log_path.read_text(errors="replace")
+        server.pause()
+        assert_no_cleartext(
+            server.root, (password.encode(), text.split("-", 1)[1].encode())
+        )
+        server.restart()
+        with psycopg.connect(**connection) as reopened:
+            assert reopened.execute(
+                "SELECT secret, pgp_sym_decrypt(secret, %s) FROM vault WHERE id = 1",
+                (password,),
+            ).fetchone() == (stored, text)
+        success = True
+    finally:
+        server.stop(test_failed=not success)

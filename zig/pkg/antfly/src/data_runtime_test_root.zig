@@ -36,6 +36,7 @@ test {
     _ = indexes;
     _ = table_writes;
     _ = private_provisioning;
+    _ = @import("data/managed_replica.zig");
 }
 
 /// Implementation source choices for this compilation root.
@@ -379,7 +380,12 @@ test "QuePaxa orders scoped restore controls through a linked owner" {
             defer a.free(encoded);
             var prepared = try local.api_internal_batch.parseInternalBatchRequest(a, encoded);
             defer prepared.deinit(a);
-            const begun = try table_host.restore(a, cfg.group, binding.table, .{ .batch = prepared.req, .predecessor = 0 }, descriptor, .{});
+            const mutation: mounted.RestoreMutation = .{ .batch = prepared.req, .predecessor = 0 };
+            try std.testing.expectError(error.ApplicationDecoderUnavailable, table_host.restore(a, cfg.group, binding.table, mutation, descriptor, .{}));
+            try std.testing.expectEqual(0, log.committed);
+            try std.testing.expectEqual(0, try sink.appliedIndex(cfg.group));
+            peer.config.decoder_version = mounted.decoder_version;
+            const begun = try table_host.restore(a, cfg.group, binding.table, mutation, descriptor, .{});
             try std.testing.expectEqual(2, begun);
             var cancel = begin;
             cancel.restore_staging = .{ .finish = .{ .scope = scope.digest(), .phase = .canceled } };
@@ -506,6 +512,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 .resolve_many => |lookup| std.json.Stringify.valueAlloc(alloc, try self.store.resolveSystemCatalogIdentitiesWithContext(scratch, group, lookup, context), .{}),
                 .query_definition => |name| std.json.Stringify.valueAlloc(alloc, try self.store.queryTableDefinition(scratch, group, name), .{}),
                 .policy_publication_status => |id| if (context.row_policy_install_authority) self.store.sqlPolicyPublicationStatusJson(alloc, group, id) else error.Forbidden,
+                .native_primary_point_route => |request| if (std.mem.eql(u8, request.table, "private")) alloc.dupe(u8, "null") else error.UnexpectedCatalogRequest,
                 else => error.UnexpectedCatalogRequest,
             };
         }
@@ -2718,7 +2725,7 @@ const QuePaxaWorkHandoff = struct {
             }
         }.run;
         const send = struct {
-            fn run(server: *runtime.DataServer, req: app.db.types.BatchRequest, token: mounted.WorkToken, expected: @import("replication/online_merge_write.zig").Admission) !void {
+            fn run(server: *runtime.DataServer, req: app.db.types.BatchRequest, token: mounted.WorkToken, expected: @import("replication/online_merge_write.zig").Admission) !@import("replication/online_merge_write.zig").Outcome {
                 const body = try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(a, req);
                 defer a.free(body);
                 const port = server.onlineMergeWritePort();
@@ -2761,17 +2768,17 @@ const QuePaxaWorkHandoff = struct {
         };
         const suspended = try voters[0].table_host.claimWork(group, 0, .none);
         const replacement = try voters[1].table_host.claimWork(group, suspended.generation, .none);
-        try std.testing.expectError(error.ShardWorkChanged, send(&former.server, batch_request, suspended, admission));
+        try std.testing.expectEqual(.authority_changed, try send(&former.server, batch_request, suspended, admission));
         try std.testing.expectError(error.OnlineSourceScopeChanged, read(&former.server, suspended, admission, .{}));
 
         admission.placement.node = members[1].node_id;
         admission.state.revision += 1;
-        try std.testing.expectError(error.OnlineMergeRevisionChanged, send(&current.server, batch_request, replacement, admission));
+        try std.testing.expectEqual(.authority_changed, try send(&current.server, batch_request, replacement, admission));
         admission.state = state;
         batch_request.merge_checkpoint.?.merged_start = "wrong";
-        try std.testing.expectError(error.TopologyChanged, send(&current.server, batch_request, replacement, admission));
+        try std.testing.expectEqual(.authority_changed, try send(&current.server, batch_request, replacement, admission));
         batch_request.merge_checkpoint.?.merged_start = "";
-        try send(&current.server, batch_request, replacement, admission);
+        try std.testing.expectEqual(.applied, try send(&current.server, batch_request, replacement, admission));
         var accepted = (try voters[1].projection.currentMergeReceiverState(a, group)) orelse return error.MissingMergeReceipt;
         defer accepted.deinit(a);
         try std.testing.expectEqual(@as(u64, transition), accepted.transition_id);
@@ -2833,7 +2840,7 @@ const QuePaxaWorkHandoff = struct {
         }
 
         batch_request.merge_checkpoint.?.kind = .rollback;
-        try send(&current.server, batch_request, replacement, admission);
+        try std.testing.expectEqual(.applied, try send(&current.server, batch_request, replacement, admission));
         var cancelled = (try voters[1].projection.currentMergeReceiverState(a, group)) orelse return error.MissingMergeReceipt;
         defer cancelled.deinit(a);
         try std.testing.expectEqual(.rolled_back, cancelled.phase);
@@ -2954,16 +2961,20 @@ const QuePaxaWorkHandoff = struct {
         scope.copy_attempt = .{ .donor_term = facts.value.donor_term, .sequence = facts.value.next_copy_sequence };
         var state: Online.State = .{ .scope = scope, .artifact_catalog = facts.value.artifact_catalog };
         const Batch = struct {
-            fn apply(server: *runtime.DataServer, req: app.db.types.BatchRequest, token: mounted.WorkToken, admission: merge_write.Admission) !void {
+            fn submit(server: *runtime.DataServer, req: app.db.types.BatchRequest, token: mounted.WorkToken, admission: merge_write.Admission) !merge_write.Outcome {
                 const body = try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(a, req);
                 defer a.free(body);
                 const writer = server.onlineMergeWritePort();
-                try writer.apply(writer.ptr, a, group, binding.table, .{
+                return writer.apply(writer.ptr, a, group, binding.table, .{
                     .owner = .{ .placement = admission.placement, .token = token.encode() },
                     .expected = admission.state,
                     .cancel = admission.cancel,
                     .batch_json = body,
                 }, .{});
+            }
+
+            fn apply(server: *runtime.DataServer, req: app.db.types.BatchRequest, token: mounted.WorkToken, admission: merge_write.Admission) !void {
+                try std.testing.expectEqual(.applied, try submit(server, req, token, admission));
             }
         };
         const assignment: @import("replication/shard_work_routing.zig").Assignment = .{
@@ -3053,9 +3064,9 @@ const QuePaxaWorkHandoff = struct {
         var previous_placement = retained_placement;
         previous_placement.node = members[0].node_id;
         const release: app.db.types.BatchRequest = .{ .online_source = .{ .release = scope } };
-        try std.testing.expectError(error.ShardWorkChanged, Batch.apply(&former.server, release, suspended, .{ .placement = previous_placement, .state = state, .cancel = false }));
+        try std.testing.expectEqual(.authority_changed, try Batch.submit(&former.server, release, suspended, .{ .placement = previous_placement, .state = state, .cancel = false }));
         const admission: merge_write.Admission = .{ .placement = retained_placement, .state = state, .cancel = false };
-        try std.testing.expectError(error.InvalidOnlineMergeCommand, Batch.apply(&current.server, .{ .writes = &.{.{ .key = "doc:a", .value = "{}" }} }, replacement, admission));
+        try std.testing.expectEqual(.invalid, try Batch.submit(&current.server, .{ .writes = &.{.{ .key = "doc:a", .value = "{}" }} }, replacement, admission));
         try Batch.apply(&current.server, release, replacement, admission);
         const response = try current.server.onlineMergeReadPort().execute(a, group, binding.table, .{ .scope = scope, .operation = .{ .status = .donor } }, .{
             .placement = retained_placement,
@@ -3070,7 +3081,7 @@ const QuePaxaWorkHandoff = struct {
         state.revision += 1;
         records[0].online = state;
         records[0].phase = .finalized;
-        try std.testing.expectError(error.OnlineMergeRevisionChanged, Batch.apply(&current.server, release, replacement, admission));
+        try std.testing.expectEqual(.authority_changed, try Batch.submit(&current.server, release, replacement, admission));
     }
 
     fn runHiddenSplit(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {

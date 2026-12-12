@@ -573,7 +573,8 @@ pub fn reassignNamespaceWithMetadataAlloc(
         defer read.abort();
         try @import("artifact_reconcile_intent.zig").requireAbsent(&read);
     }
-    try validateStoreAlloc(alloc, store);
+    const validation = try validateStoreIdentityAlloc(alloc, store);
+    if (validation.canonical_complete and metadata.len == 0 and try canReuseValidatedNamespace(store, namespace)) return;
 
     var ordinal_rows = OrdinalDocRows{};
     defer ordinal_rows.deinit(alloc);
@@ -602,6 +603,21 @@ pub fn reassignNamespaceWithMetadataAlloc(
         try txn.commit();
     }
     try validateStoreAlloc(alloc, store);
+}
+
+/// Check the remaining reuse conditions after validating every canonical
+/// mapping. The caller must exclude writes between validation and this check.
+pub fn canReuseValidatedNamespace(store: *docstore_mod.DocStore, namespace: Namespace) !bool {
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    try @import("artifact_reconcile_intent.zig").requireAbsent(&read);
+    var encoded: [24]u8 = undefined;
+    encodeNamespace(&encoded, namespace);
+    const current = read.get(&internal_keys.identity_namespace_key) catch |err| switch (err) {
+        error.NotFound => return false,
+        else => return err,
+    };
+    return std.mem.eql(u8, current, &encoded);
 }
 
 /// Canonical durable namespace bytes, shared by identity initialization and
@@ -1318,84 +1334,101 @@ pub fn fullStatsFromStore(store: *docstore_mod.DocStore) !Stats {
 }
 
 pub fn validateStoreAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !void {
+    _ = try validateStoreIdentityAlloc(alloc, store);
+}
+
+const IdentityValidation = struct {
+    canonical_complete: bool = false,
+    state_rows: u64 = 0,
+    live_ordinals: u64 = 0,
+};
+
+fn validateStoreIdentityAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !IdentityValidation {
     const namespace = (try loadNamespaceFromStore(store)) orelse {
         if (try hasIdentityRows(store)) return error.InvalidDocIdentity;
-        return;
+        return .{};
     };
 
     var txn = try store.beginProbeTxn();
     defer txn.abort();
-    const next_ordinal = try readNextOrdinalTxn(&txn);
+    const Scan = struct {
+        alloc: Allocator,
+        txn: *docstore_mod.DocStore.Txn,
+        namespace: Namespace,
+        next_ordinal: DocOrdinal,
+        result: IdentityValidation = .{ .canonical_complete = true },
 
-    var doc_rows = DocOrdinalRows{};
-    defer doc_rows.deinit(alloc);
-    try collectDocOrdinalRowsAlloc(alloc, store, &doc_rows);
-
-    var max_ordinal: DocOrdinal = 0;
-    for (doc_rows.items.items) |row| {
-        if (row.ordinal == 0 or row.ordinal >= next_ordinal) return error.InvalidDocIdentity;
-        max_ordinal = @max(max_ordinal, row.ordinal);
-
-        {
-            const reverse_doc_id = (try lookupDocIdTxn(alloc, &txn, row.ordinal)) orelse return error.InvalidDocIdentity;
-            defer alloc.free(reverse_doc_id);
-            if (!std.mem.eql(u8, reverse_doc_id, row.doc_id)) return error.InvalidDocIdentity;
+        fn checkOrdinal(self: *@This(), ordinal: DocOrdinal) !void {
+            if (ordinal == 0 or ordinal >= self.next_ordinal) return error.InvalidDocIdentity;
         }
 
-        try validateStateForDocTxn(alloc, &txn, namespace, row.ordinal, row.doc_id);
-        const expected_canonical = canonicalDocIdForNamespace(namespace, row.doc_id);
-        if (try lookupCanonicalOrdinalTxn(&txn, expected_canonical)) |mapped_ordinal| {
-            if (mapped_ordinal != row.ordinal) return error.InvalidDocIdentity;
+        fn visitDoc(raw: ?*anyopaque, key: []const u8, value: []const u8) !docstore_mod.DocStore.ScanAction {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (value.len != 4) return error.InvalidDocIdentity;
+            const ordinal = std.mem.readInt(u32, value[0..4], .big);
+            try self.checkOrdinal(ordinal);
+            const id = try parseIdentityDocToOrdinalKeyAlloc(self.alloc, key);
+            defer self.alloc.free(id);
+            const reverse = (try lookupDocIdTxn(self.alloc, self.txn, ordinal)) orelse return error.InvalidDocIdentity;
+            defer self.alloc.free(reverse);
+            if (!std.mem.eql(u8, reverse, id)) return error.InvalidDocIdentity;
+            const state = try validateStateForDocTxn(self.alloc, self.txn, self.namespace, ordinal, id);
+            if (try lookupCanonicalOrdinalTxn(self.txn, state.canonical_doc_id)) |mapped| {
+                if (mapped != ordinal) return error.InvalidDocIdentity;
+            } else self.result.canonical_complete = false;
+            return .@"continue";
         }
-    }
 
-    var ordinal_rows = OrdinalDocRows{};
-    defer ordinal_rows.deinit(alloc);
-    try collectOrdinalDocRowsAlloc(alloc, store, &ordinal_rows);
-    for (ordinal_rows.items.items) |row| {
-        if (row.ordinal == 0 or row.ordinal >= next_ordinal) return error.InvalidDocIdentity;
-        max_ordinal = @max(max_ordinal, row.ordinal);
-
-        const mapped_ordinal = (try lookupOrdinalTxn(alloc, &txn, row.doc_id)) orelse return error.InvalidDocIdentity;
-        if (mapped_ordinal != row.ordinal) return error.InvalidDocIdentity;
-        try validateStateForDocTxn(alloc, &txn, namespace, row.ordinal, row.doc_id);
-    }
-
-    var canonical_rows = CanonicalOrdinalRows{};
-    defer canonical_rows.deinit(alloc);
-    try collectCanonicalOrdinalRowsAlloc(alloc, store, &canonical_rows);
-    for (canonical_rows.items.items) |row| {
-        if (row.ordinal == 0 or row.ordinal >= next_ordinal) return error.InvalidDocIdentity;
-        max_ordinal = @max(max_ordinal, row.ordinal);
-        const state = (try lookupStateTxn(&txn, row.ordinal)) orelse return error.InvalidDocIdentity;
-        if (state.canonical_doc_id != row.canonical_doc_id) return error.InvalidDocIdentity;
-        {
-            const doc_id = (try lookupDocIdTxn(alloc, &txn, row.ordinal)) orelse return error.InvalidDocIdentity;
-            defer alloc.free(doc_id);
-            try validateStateForDocTxn(alloc, &txn, namespace, row.ordinal, doc_id);
+        fn visitOrdinal(raw: ?*anyopaque, key: []const u8, id: []const u8) !docstore_mod.DocStore.ScanAction {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const ordinal = internal_keys.parseIdentityOrdinalKey(key, internal_keys.identity_ordinal_to_doc_kind) orelse return error.InvalidDocIdentity;
+            try self.checkOrdinal(ordinal);
+            if (try lookupOrdinalTxn(self.alloc, self.txn, id) != ordinal) return error.InvalidDocIdentity;
+            return .@"continue";
         }
-    }
 
-    var state_ordinals = std.ArrayListUnmanaged(DocOrdinal).empty;
-    defer state_ordinals.deinit(alloc);
-    try collectStateOrdinalsAlloc(alloc, store, &state_ordinals);
-    for (state_ordinals.items) |ordinal| {
-        if (ordinal == 0 or ordinal >= next_ordinal) return error.InvalidDocIdentity;
-        max_ordinal = @max(max_ordinal, ordinal);
-
-        {
-            const doc_id = (try lookupDocIdTxn(alloc, &txn, ordinal)) orelse return error.InvalidDocIdentity;
-            defer alloc.free(doc_id);
-            const mapped_ordinal = (try lookupOrdinalTxn(alloc, &txn, doc_id)) orelse return error.InvalidDocIdentity;
-            if (mapped_ordinal != ordinal) return error.InvalidDocIdentity;
-            try validateStateForDocTxn(alloc, &txn, namespace, ordinal, doc_id);
+        fn visitCanonical(raw: ?*anyopaque, key: []const u8, value: []const u8) !docstore_mod.DocStore.ScanAction {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const canonical = internal_keys.parseIdentityCanonicalKey(key) orelse return error.InvalidDocIdentity;
+            if (value.len != 4) return error.InvalidDocIdentity;
+            const ordinal = std.mem.readInt(u32, value[0..4], .big);
+            try self.checkOrdinal(ordinal);
+            const state = (try lookupStateTxn(self.txn, ordinal)) orelse return error.InvalidDocIdentity;
+            if (state.canonical_doc_id != canonical) return error.InvalidDocIdentity;
+            return .@"continue";
         }
+
+        fn visitState(raw: ?*anyopaque, key: []const u8, value: []const u8) !docstore_mod.DocStore.ScanAction {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const ordinal = internal_keys.parseIdentityOrdinalKey(key, internal_keys.identity_ordinal_state_kind) orelse return error.InvalidDocIdentity;
+            try self.checkOrdinal(ordinal);
+            const state = try decodeOrdinalState(value);
+            const id = (try lookupDocIdTxn(self.alloc, self.txn, ordinal)) orelse return error.InvalidDocIdentity;
+            defer self.alloc.free(id);
+            if (try lookupOrdinalTxn(self.alloc, self.txn, id) != ordinal) return error.InvalidDocIdentity;
+            self.result.state_rows += 1;
+            if (state.isLive()) self.result.live_ordinals += 1;
+            return .@"continue";
+        }
+    };
+
+    var scan: Scan = .{ .alloc = alloc, .txn = &txn, .namespace = namespace, .next_ordinal = try readNextOrdinalTxn(&txn) };
+    // The forward scan validates each state and its exact reverse mapping.
+    // The other scans independently reject stray entries outside those pairs.
+    inline for (.{
+        .{ internal_keys.identity_doc_to_ordinal_kind, Scan.visitDoc },
+        .{ internal_keys.identity_ordinal_to_doc_kind, Scan.visitOrdinal },
+        .{ internal_keys.identity_canonical_to_ordinal_kind, Scan.visitCanonical },
+        .{ internal_keys.identity_ordinal_state_kind, Scan.visitState },
+    }) |entry| {
+        const lower = [_]u8{ internal_keys.identity_namespace, entry[0] };
+        const upper = [_]u8{ internal_keys.identity_namespace, entry[0] + 1 };
+        try store.scanWithContext(&lower, &upper, .{}, &scan, entry[1]);
     }
 
-    try validateVisibilityChunksAlloc(alloc, store, &txn);
+    try validateVisibilityChunksAlloc(alloc, store, &txn, scan.result.state_rows);
     try validateLiveDirectoryAlloc(alloc, store, &txn);
-
-    if (max_ordinal > 0 and next_ordinal <= max_ordinal) return error.InvalidDocIdentity;
+    return scan.result;
 }
 
 /// Validate that every authoritative base row has one live identity and that
@@ -1404,11 +1437,19 @@ pub fn validateStoreAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !void
 /// for admitting a complete portable DB image rather than an identity-only
 /// repair batch.
 pub fn validatePrimaryDocumentCoverageAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !void {
-    try validateStoreAlloc(alloc, store);
-    const identity_stats = try fullStatsFromStore(store);
+    _ = try validatePrimaryDocumentCanonicalCoverageAlloc(alloc, store);
+}
+
+/// A valid image can have legacy gaps in its reverse canonical mappings.
+/// Return whether those mappings are complete as part of the same scan.
+pub fn validatePrimaryDocumentCanonicalCoverageAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !bool {
+    const validation = try validateStoreIdentityAlloc(alloc, store);
 
     var txn = try store.beginProbeTxn();
     defer txn.abort();
+    // The cardinality comes from verified states. Still check the encoding
+    // of any persisted summary before publishing a complete image.
+    _ = try readVisibilitySummaryTxn(&txn);
     const Coverage = struct {
         alloc: Allocator,
         txn: *docstore_mod.DocStore.Txn,
@@ -1429,7 +1470,8 @@ pub fn validatePrimaryDocumentCoverageAlloc(alloc: Allocator, store: *docstore_m
     const lower = [_]u8{internal_keys.user_namespace};
     const upper = [_]u8{internal_keys.user_namespace + 1};
     try store.scanWithContext(lower[0..], upper[0..], .{}, &coverage, Coverage.visit);
-    if (coverage.live_documents != identity_stats.live_ordinals) return error.InvalidDocIdentity;
+    if (coverage.live_documents != validation.live_ordinals) return error.InvalidDocIdentity;
+    return validation.canonical_complete;
 }
 
 fn validateLiveDirectoryAlloc(alloc: Allocator, store: *docstore_mod.DocStore, txn: *docstore_mod.DocStore.Txn) !void {
@@ -1455,25 +1497,19 @@ fn validateLiveDirectoryAlloc(alloc: Allocator, store: *docstore_mod.DocStore, t
     try store.scanWithContext(&lower, &upper, .{}, &scan, Scan.visit);
 }
 
-fn validateVisibilityChunksAlloc(alloc: Allocator, store: *docstore_mod.DocStore, txn: anytype) !void {
+fn validateVisibilityChunksAlloc(alloc: Allocator, store: *docstore_mod.DocStore, txn: *docstore_mod.DocStore.Txn, state_rows: u64) !void {
     const manifest_exists = try readVisibilityManifestTxn(txn);
-    const ChunkScan = struct {
+    const Scan = struct {
         alloc: Allocator,
-        txn: @TypeOf(txn),
-        seen_ordinals: std.AutoHashMapUnmanaged(DocOrdinal, void) = .empty,
-        seen_chunks: std.AutoHashMapUnmanaged(u32, void) = .empty,
-        chunk_count: u64 = 0,
+        txn: *docstore_mod.DocStore.Txn,
+        saw_chunk: bool = false,
+        covered_states: u64 = 0,
 
-        pub fn deinit(self: *@This()) void {
-            self.seen_ordinals.deinit(self.alloc);
-            self.seen_chunks.deinit(self.alloc);
-        }
-
-        fn scanEntry(ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
+        fn visitChunk(ctx: ?*anyopaque, key: []const u8, value: []const u8) !docstore_mod.DocStore.ScanAction {
             const scan: *@This() = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
             const chunk_id = internal_keys.parseIdentityVisibilityChunkKey(key) orelse return .@"continue";
-            scan.chunk_count += 1;
-            try scan.seen_chunks.put(scan.alloc, chunk_id, {});
+            if (chunk_id > visibilityChunkId(std.math.maxInt(DocOrdinal))) return error.InvalidDocIdentity;
+            scan.saw_chunk = true;
             var chunk = try VisibilityChunk.decodeAlloc(scan.alloc, value);
             defer chunk.deinit(scan.alloc);
 
@@ -1495,46 +1531,38 @@ fn validateVisibilityChunksAlloc(alloc: Allocator, store: *docstore_mod.DocStore
                 const state = (try lookupStateTxn(scan.txn, ordinal)) orelse return error.InvalidDocIdentity;
                 if (state.created_generation != entry.value_ptr.created_generation) return error.InvalidDocIdentity;
                 if (state.deleted_generation != entry.value_ptr.deleted_generation) return error.InvalidDocIdentity;
-                try scan.seen_ordinals.put(scan.alloc, ordinal, {});
+                scan.covered_states += 1;
             }
             return .@"continue";
         }
-    };
 
-    const chunk_lower = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_visibility_chunk_kind };
-    const chunk_upper = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_visibility_chunk_kind + 1 };
-    var chunk_scan = ChunkScan{ .alloc = alloc, .txn = txn };
-    defer chunk_scan.deinit();
-    try store.scanWithContext(chunk_lower[0..], chunk_upper[0..], .{}, &chunk_scan, ChunkScan.scanEntry);
-
-    var state_ordinals = std.ArrayListUnmanaged(DocOrdinal).empty;
-    defer state_ordinals.deinit(alloc);
-    try collectStateOrdinalsAlloc(alloc, store, &state_ordinals);
-    if (!manifest_exists and chunk_scan.chunk_count == 0) return;
-    for (state_ordinals.items) |ordinal| {
-        if (!chunk_scan.seen_ordinals.contains(ordinal)) return error.InvalidDocIdentity;
-    }
-
-    const DeletedScan = struct {
-        alloc: Allocator,
-        chunks: *std.AutoHashMapUnmanaged(u32, void),
-
-        fn scanEntry(ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
+        fn visitDeleted(ctx: ?*anyopaque, key: []const u8, _: []const u8) !docstore_mod.DocStore.ScanAction {
             const scan: *@This() = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
             const chunk_id = internal_keys.parseIdentityVisibilityDeletedChunkKey(key) orelse return .@"continue";
-            if (!scan.chunks.contains(chunk_id)) return error.InvalidDocIdentity;
-            var discard = std.ArrayListUnmanaged(DocOrdinal).empty;
-            defer discard.deinit(scan.alloc);
-            var overflow = false;
-            _ = try appendDeletedChunkOrdinalsFromEncoded(scan.alloc, value, &discard, chunk_id, std.math.maxInt(usize), &overflow);
-            if (overflow) return error.InvalidDocIdentity;
+            const chunk_key = internal_keys.identityVisibilityChunkKey(chunk_id);
+            // visitChunk already compared each attached deleted projection
+            // with its canonical encoding. Check for unattached projections.
+            _ = scan.txn.get(&chunk_key) catch |err| switch (err) {
+                error.NotFound => return error.InvalidDocIdentity,
+                else => return err,
+            };
             return .@"continue";
         }
     };
+
+    var scan: Scan = .{ .alloc = alloc, .txn = txn };
+    const chunk_lower = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_visibility_chunk_kind };
+    const chunk_upper = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_visibility_chunk_kind + 1 };
+    try store.scanWithContext(&chunk_lower, &chunk_upper, .{}, &scan, Scan.visitChunk);
+    if (!manifest_exists and !scan.saw_chunk) return;
+    // Chunk IDs represent disjoint ordinal ranges and decoding rejects
+    // repeated offsets. Every entry names an existing state, so matching
+    // cardinalities proves that no state is missing from visibility.
+    if (scan.covered_states != state_rows) return error.InvalidDocIdentity;
+
     const deleted_lower = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_visibility_deleted_chunk_kind };
     const deleted_upper = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_visibility_deleted_chunk_kind + 1 };
-    var deleted_scan = DeletedScan{ .alloc = alloc, .chunks = &chunk_scan.seen_chunks };
-    try store.scanWithContext(deleted_lower[0..], deleted_upper[0..], .{}, &deleted_scan, DeletedScan.scanEntry);
+    try store.scanWithContext(&deleted_lower, &deleted_upper, .{}, &scan, Scan.visitDeleted);
 }
 
 pub fn liveDocSetFromStoreAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !doc_set.ResolvedDocSet {
@@ -1909,21 +1937,6 @@ fn rebuildVisibilityChunkFromIdentityStatesAlloc(
     return rebuild.chunk;
 }
 
-const DocOrdinalRow = struct {
-    doc_id: []u8,
-    ordinal: DocOrdinal,
-};
-
-const DocOrdinalRows = struct {
-    items: std.ArrayListUnmanaged(DocOrdinalRow) = .empty,
-
-    pub fn deinit(self: *@This(), alloc: Allocator) void {
-        for (self.items.items) |row| alloc.free(row.doc_id);
-        self.items.deinit(alloc);
-        self.* = .{};
-    }
-};
-
 const OrdinalDocRow = struct {
     ordinal: DocOrdinal,
     doc_id: []u8,
@@ -1934,20 +1947,6 @@ const OrdinalDocRows = struct {
 
     pub fn deinit(self: *@This(), alloc: Allocator) void {
         for (self.items.items) |row| alloc.free(row.doc_id);
-        self.items.deinit(alloc);
-        self.* = .{};
-    }
-};
-
-const CanonicalOrdinalRow = struct {
-    canonical_doc_id: u64,
-    ordinal: DocOrdinal,
-};
-
-const CanonicalOrdinalRows = struct {
-    items: std.ArrayListUnmanaged(CanonicalOrdinalRow) = .empty,
-
-    pub fn deinit(self: *@This(), alloc: Allocator) void {
         self.items.deinit(alloc);
         self.* = .{};
     }
@@ -1971,28 +1970,6 @@ fn hasIdentityRows(store: *docstore_mod.DocStore) !bool {
     var state = State{};
     try store.scanWithContext(lower[0..], upper[0..], .{}, &state, State.scanEntry);
     return state.found;
-}
-
-fn collectDocOrdinalRowsAlloc(alloc: Allocator, store: *docstore_mod.DocStore, rows: *DocOrdinalRows) !void {
-    const State = struct {
-        alloc: Allocator,
-        rows: *DocOrdinalRows,
-
-        fn scanEntry(ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
-            const state: *@This() = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-            if (value.len != @sizeOf(u32)) return error.InvalidDocIdentity;
-            const ordinal = std.mem.readInt(u32, value[0..4], .big);
-            const doc_id = try parseIdentityDocToOrdinalKeyAlloc(state.alloc, key);
-            errdefer state.alloc.free(doc_id);
-            try state.rows.items.append(state.alloc, .{ .doc_id = doc_id, .ordinal = ordinal });
-            return .@"continue";
-        }
-    };
-
-    const lower = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_doc_to_ordinal_kind };
-    const upper = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_doc_to_ordinal_kind + 1 };
-    var state = State{ .alloc = alloc, .rows = rows };
-    try store.scanWithContext(lower[0..], upper[0..], .{}, &state, State.scanEntry);
 }
 
 pub fn findMedianDocIdAlloc(
@@ -2076,50 +2053,6 @@ fn collectOrdinalDocRowsAlloc(alloc: Allocator, store: *docstore_mod.DocStore, r
     try store.scanWithContext(lower[0..], upper[0..], .{}, &state, State.scanEntry);
 }
 
-fn collectCanonicalOrdinalRowsAlloc(alloc: Allocator, store: *docstore_mod.DocStore, rows: *CanonicalOrdinalRows) !void {
-    const State = struct {
-        alloc: Allocator,
-        rows: *CanonicalOrdinalRows,
-
-        fn scanEntry(ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
-            const state: *@This() = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-            const canonical_doc_id = internal_keys.parseIdentityCanonicalKey(key) orelse return error.InvalidDocIdentity;
-            if (value.len != @sizeOf(u32)) return error.InvalidDocIdentity;
-            const ordinal = std.mem.readInt(u32, value[0..4], .big);
-            try state.rows.items.append(state.alloc, .{
-                .canonical_doc_id = canonical_doc_id,
-                .ordinal = ordinal,
-            });
-            return .@"continue";
-        }
-    };
-
-    const lower = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_canonical_to_ordinal_kind };
-    const upper = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_canonical_to_ordinal_kind + 1 };
-    var state = State{ .alloc = alloc, .rows = rows };
-    try store.scanWithContext(lower[0..], upper[0..], .{}, &state, State.scanEntry);
-}
-
-fn collectStateOrdinalsAlloc(alloc: Allocator, store: *docstore_mod.DocStore, ordinals: *std.ArrayListUnmanaged(DocOrdinal)) !void {
-    const State = struct {
-        alloc: Allocator,
-        ordinals: *std.ArrayListUnmanaged(DocOrdinal),
-
-        fn scanEntry(ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
-            _ = try decodeOrdinalState(value);
-            const state: *@This() = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-            const ordinal = internal_keys.parseIdentityOrdinalKey(key, internal_keys.identity_ordinal_state_kind) orelse return error.InvalidDocIdentity;
-            try state.ordinals.append(state.alloc, ordinal);
-            return .@"continue";
-        }
-    };
-
-    const lower = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_ordinal_state_kind };
-    const upper = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_ordinal_state_kind + 1 };
-    var state = State{ .alloc = alloc, .ordinals = ordinals };
-    try store.scanWithContext(lower[0..], upper[0..], .{}, &state, State.scanEntry);
-}
-
 fn parseIdentityDocToOrdinalKeyAlloc(alloc: Allocator, key: []const u8) ![]u8 {
     if (key.len < 4) return error.InvalidDocIdentity;
     if (key[0] != internal_keys.identity_namespace or key[1] != internal_keys.identity_doc_to_ordinal_kind) return error.InvalidDocIdentity;
@@ -2128,7 +2061,7 @@ fn parseIdentityDocToOrdinalKeyAlloc(alloc: Allocator, key: []const u8) ![]u8 {
     return try internal_keys.decodeBodyAlloc(alloc, key[2..terminator]);
 }
 
-fn validateStateForDocTxn(alloc: Allocator, txn: anytype, namespace: Namespace, ordinal: DocOrdinal, doc_id: []const u8) !void {
+fn validateStateForDocTxn(alloc: Allocator, txn: anytype, namespace: Namespace, ordinal: DocOrdinal, doc_id: []const u8) !OrdinalState {
     const state = (try lookupStateTxn(txn, ordinal)) orelse return error.InvalidDocIdentity;
     try state.validate();
     const expected = canonicalDocIdForNamespace(namespace, doc_id);
@@ -2137,6 +2070,7 @@ fn validateStateForDocTxn(alloc: Allocator, txn: anytype, namespace: Namespace, 
     if (state.isLive()) {
         if (live_ordinal != ordinal) return error.InvalidDocIdentity;
     } else if (live_ordinal != null) return error.InvalidDocIdentity;
+    return state;
 }
 
 pub fn liveFilteredDocSetFromStoreAlloc(
@@ -3191,6 +3125,29 @@ test "identity namespace reassignment rewrites canonical states" {
     try store.putBatchWithReplay(null, identity_writes.items, live_deletes_identity_writes.items, null);
     try validateStoreAlloc(alloc, &store);
 
+    const canonical_a = canonicalDocIdForNamespace(old_namespace, "doc:a");
+    {
+        var pinned = try store.beginProbeTxn();
+        defer pinned.abort();
+        const snapshot = backend.state;
+        try reassignNamespaceAlloc(alloc, &store, old_namespace);
+        try std.testing.expectEqual(snapshot, backend.state);
+        try std.testing.expect(try lookupCanonicalOrdinalTxn(&pinned, canonical_a) != null);
+    }
+    {
+        var write = try store.beginWriteTxn();
+        errdefer write.abort();
+        try deleteCanonicalOrdinalMappingTxn(&write, canonical_a);
+        try write.commit();
+    }
+    try reassignNamespaceAlloc(alloc, &store, old_namespace);
+    {
+        var read = try store.beginProbeTxn();
+        defer read.abort();
+        const ordinal = (try lookupOrdinalTxn(alloc, &read, "doc:a")).?;
+        try std.testing.expectEqual(@as(?DocOrdinal, ordinal), try lookupCanonicalOrdinalTxn(&read, canonical_a));
+    }
+
     const new_namespace = Namespace{ .table_id = 7, .shard_id = 72, .range_id = 702 };
     try reassignNamespaceAlloc(alloc, &store, new_namespace);
     const loaded = (try loadNamespaceFromStore(&store)).?;
@@ -3347,10 +3304,22 @@ test "identity validation accepts missing canonical rows but rejects conflicts" 
     const ordinal_a = (try lookupOrdinalTxn(alloc, &probe, "doc:a")).?;
     const ordinal_b = (try lookupOrdinalTxn(alloc, &probe, "doc:b")).?;
     const canonical_a = (try lookupStateTxn(&probe, ordinal_a)).?.canonical_doc_id;
+    const canonical_b = (try lookupStateTxn(&probe, ordinal_b)).?.canonical_doc_id;
     probe.abort();
+
+    var stray_canonical: u64 = 1;
+    while (stray_canonical == canonical_a or stray_canonical == canonical_b) stray_canonical += 1;
+    {
+        var stray_txn = try store.beginWriteTxn();
+        errdefer stray_txn.abort();
+        try writeCanonicalOrdinalMappingTxn(&stray_txn, stray_canonical, ordinal_a);
+        try stray_txn.commit();
+    }
+    try std.testing.expectError(error.InvalidDocIdentity, validateStoreAlloc(alloc, &store));
 
     var delete_txn = try store.beginWriteTxn();
     errdefer delete_txn.abort();
+    try deleteCanonicalOrdinalMappingTxn(&delete_txn, stray_canonical);
     try deleteCanonicalOrdinalMappingTxn(&delete_txn, canonical_a);
     try delete_txn.commit();
     try validateStoreAlloc(alloc, &store);
@@ -4270,6 +4239,59 @@ test "visibility deleted side index removes stale live chunks" {
     defer current_live.deinit(alloc);
     try std.testing.expectEqual(@as(?usize, 0), current_live.estimatedCardinality());
     try validateStoreAlloc(alloc, &store);
+
+    const chunk_key = internal_keys.identityVisibilityChunkKey(0);
+    const saved_chunk = try store.get(alloc, &chunk_key);
+    defer alloc.free(saved_chunk);
+    const empty: VisibilityChunk = .{};
+    const empty_chunk = try empty.encodeAlloc(alloc);
+    defer alloc.free(empty_chunk);
+    try store.put(&chunk_key, empty_chunk);
+    try std.testing.expectError(error.InvalidDocIdentity, validateStoreAlloc(alloc, &store));
+    try store.put(&chunk_key, saved_chunk);
+
+    const oversized_chunk_key = internal_keys.identityVisibilityChunkKey(visibilityChunkId(std.math.maxInt(DocOrdinal)) + 1);
+    try store.put(&oversized_chunk_key, saved_chunk);
+    try std.testing.expectError(error.InvalidDocIdentity, validateStoreAlloc(alloc, &store));
+    try store.delete(&oversized_chunk_key);
+
+    const orphaned_deleted_key = internal_keys.identityVisibilityDeletedChunkKey(1);
+    const empty_deleted = try empty.encodeDeletedOffsetsAlloc(alloc);
+    defer alloc.free(empty_deleted);
+    try store.put(&orphaned_deleted_key, empty_deleted);
+    try std.testing.expectError(error.InvalidDocIdentity, validateStoreAlloc(alloc, &store));
+    try store.delete(&orphaned_deleted_key);
+    try validateStoreAlloc(alloc, &store);
+}
+
+test "complete identity validation keeps a bounded heap across visibility chunks" {
+    const alloc = std.testing.allocator;
+    const mem_backend = @import("../mem_backend.zig");
+    var backend = mem_backend.Backend.init(alloc, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(alloc, try backend.runtimeStore(alloc, .{}));
+    defer store.close();
+
+    for (0..256) |chunk| {
+        {
+            var seed = std.ArrayListUnmanaged(docstore_mod.KVPair).empty;
+            defer freeIdentityWrites(alloc, &seed);
+            const start: DocOrdinal = @intCast(chunk * visibility_chunk_size + 1);
+            try appendNextOrdinalWrite(alloc, &seed, start);
+            try store.putBatchWithReplay(null, seed.items, &.{}, null);
+        }
+        var writes = std.ArrayListUnmanaged(docstore_mod.KVPair).empty;
+        defer freeIdentityWrites(alloc, &writes);
+        var id_buf: [16]u8 = undefined;
+        const id = try std.fmt.bufPrint(&id_buf, "doc:{d}", .{chunk});
+        try appendPrimaryDocWrite(alloc, &writes, id);
+        try appendBatchIdentityMetadataAlloc(alloc, &store, 0, 0, 20, &writes, &.{id}, &.{}, null);
+        try store.putBatchWithReplay(null, writes.items, &.{}, null);
+    }
+
+    var bounded = @import("../test_allocator.zig").BoundedAllocator.init(alloc, 2048);
+    defer std.testing.expectEqual(@as(usize, 0), bounded.deinit()) catch unreachable;
+    try std.testing.expect(try validatePrimaryDocumentCanonicalCoverageAlloc(bounded.allocator(), &store));
 }
 
 test "trusted all-new visibility state keeps only open dirty chunks" {
@@ -4594,6 +4616,31 @@ test "namespace reassignment initializes an empty owner's live directory atomica
     try reassignNamespaceAlloc(alloc, &store, replacement);
     try std.testing.expectEqualDeep(replacement, (try loadNamespaceFromStore(&store)).?);
     try validateStoreAlloc(alloc, &store);
+}
+
+test "identity namespace reassignment upgrades the legacy header at the same identity" {
+    const alloc = std.testing.allocator;
+    var backend = @import("../mem_backend.zig").Backend.init(alloc, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(alloc, try backend.runtimeStore(alloc, .{}));
+    defer store.close();
+    const namespace: Namespace = .{ .table_id = 11, .shard_id = 22 };
+    var encoded: [24]u8 = undefined;
+    encodeNamespace(&encoded, namespace);
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        // Install the modern directory marker before introducing the legacy
+        // header. Ordinary metadata writes inspect the current namespace.
+        try txn.put(&internal_keys.identity_live_directory_manifest_key, internal_keys.identity_live_directory_manifest_value);
+        try txn.put(&internal_keys.identity_namespace_key, encoded[0..16]);
+        try txn.commit();
+    }
+    try std.testing.expectEqualDeep(namespace, (try loadNamespaceFromStore(&store)).?);
+    try reassignNamespaceAlloc(alloc, &store, namespace);
+    var probe = try store.beginProbeTxn();
+    defer probe.abort();
+    try std.testing.expectEqualSlices(u8, &encoded, try probe.get(&internal_keys.identity_namespace_key));
 }
 
 test "controlled live primary scans cancel within each phase and recover without leaks" {

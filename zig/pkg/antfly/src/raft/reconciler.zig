@@ -834,6 +834,12 @@ pub const PreparedReconcile = struct {
             );
         }
         self.admission_commit_complete = true;
+        for (self.ensures) |*entry| {
+            if (entry.prepare_error != null or entry.restart_policy_blocked) continue;
+            if (entry.replica) |*prepared| self.owner.host.verifyPreparedBootstrap(prepared) catch |err| {
+                entry.prepare_error = err;
+            };
+        }
     }
 
     /// Publishes prepared replicas and advances live convergence. This is a

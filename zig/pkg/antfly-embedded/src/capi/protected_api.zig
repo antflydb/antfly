@@ -1,0 +1,422 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Credential-bearing access to named protected tables under the normal
+//! embedded root handle. The generic table API never receives a raw child DB.
+const h = @import("handles.zig");
+const api = @import("db.zig");
+const catalog = @import("tables.zig");
+const protected = @import("protected_tables.zig");
+const std = h.std;
+const Slice = h.capi.Slice;
+const Buffer = h.capi.Buffer;
+const Code = h.capi.ErrorCode;
+
+fn call(ptr: ?*anyopaque, comptime write: bool, args: anytype, comptime body: anytype) Code {
+    h.capi.clearLastError();
+    const guard = api.enterHandleWithIntent(ptr, .exclusive, if (write) .mutation else .read_only) orelse return h.capi.mapError(error.InvalidArgument);
+    defer guard.leave();
+    if (guard.entry_error) |code| return code;
+    catalog.requireDatabase(guard.handle) catch |err| return h.capi.mapError(err);
+    @call(.auto, body, .{guard.handle} ++ args) catch |err| return h.capi.mapError(err);
+    return .ok;
+}
+
+pub fn antfly_db_set_protected_table_authority(ptr: ?*anyopaque, options: Slice, secret: Slice) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_set_protected_table_authority), .{ .name = "antfly_db_set_protected_table_authority" }), .{ ptr, options, secret });
+    return call(ptr, false, .{ options.bytes(), secret.bytes() }, configure);
+}
+fn configure(root: *h.Handle, options: []const u8, secret: []const u8) !void {
+    if (root.owned_lite_backend != null) return error.UnsupportedSqlExecution;
+    if (root.protected_authority != null) return error.InvalidArgument;
+    root.protected_authority = try protected.Mount.init(root.alloc, options, secret);
+}
+
+pub fn antfly_db_set_protected_table_revisions(ptr: ?*anyopaque, auth_revision: u64, catalog_epoch: u64) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_set_protected_table_revisions), .{ .name = "antfly_db_set_protected_table_revisions" }), .{ ptr, auth_revision, catalog_epoch });
+    return call(ptr, false, .{ auth_revision, catalog_epoch }, revise);
+}
+fn revise(root: *h.Handle, auth_revision: u64, catalog_epoch: u64) !void {
+    const authority = root.protected_authority orelse return error.Forbidden;
+    if (auth_revision < authority.revision.load(.acquire) or catalog_epoch < authority.epoch.load(.acquire)) return error.InvalidArgument;
+    authority.revision.store(auth_revision, .release);
+    authority.epoch.store(catalog_epoch, .release);
+}
+
+/// The trusted issuer needs the reserved table ID and policy generation to
+/// construct its signed proof. This metadata contains no provider secrets.
+pub fn antfly_db_protected_table_policy(ptr: ?*anyopaque, name: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_table_policy), .{ .name = "antfly_db_protected_table_policy" }), .{ ptr, name, out_ptr });
+    const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    out.* = .{};
+    return call(ptr, false, .{ name.bytes(), out }, policy);
+}
+fn policy(root: *h.Handle, name: []const u8, out: *Buffer) !void {
+    try catalog.loadCatalog(root);
+    const id = root.embedded_table_records.get(name) orelse return error.UndefinedTable;
+    const enrollment = root.protected_records.get(id) orelse return error.InvalidProtectedFieldPolicy;
+    if (root.protected_authority) |mounted| try mounted.verifyCatalogEnrollment(enrollment.value);
+    out.* = try api.stringifyJson(enrollment.value);
+}
+
+pub fn antfly_db_protected_put(ptr: ?*anyopaque, name: Slice, token: Slice, key: Slice, public_json: Slice, private: Slice) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_put), .{ .name = "antfly_db_protected_put" }), .{ ptr, name, token, key, public_json, private });
+    return call(ptr, true, .{ name.bytes(), token.bytes(), key.bytes(), public_json.bytes(), private.bytes() }, put);
+}
+fn put(root: *h.Handle, name: []const u8, proof: []const u8, key: []const u8, json: []const u8, bytes: []const u8) !void {
+    switch (try catalog.getWritableProtected(root, name)) {
+        .document => |t| {
+            if (bytes.len != 0) return error.InvalidArgument;
+            try t.put(proof, key, json);
+        },
+        .relational => |t| try t.put(proof, key, json, bytes),
+    }
+}
+
+pub fn antfly_db_protected_document_batch(ptr: ?*anyopaque, name: Slice, token: Slice, intents: ?[*]const h.capi.WriteIntent, count: usize) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_document_batch), .{ .name = "antfly_db_protected_document_batch" }), .{ ptr, name, token, intents, count });
+    const Table = @import("../storage/lite/protected_documents.zig").Table;
+    if ((intents == null and count != 0) or count > Table.max_batch_count) return h.capi.mapError(error.InvalidArgument);
+    return call(ptr, true, .{ name.bytes(), token.bytes(), if (intents) |items| items[0..count] else &.{} }, documentBatch);
+}
+
+fn documentBatch(root: *h.Handle, name: []const u8, proof: []const u8, intents: []const h.capi.WriteIntent) !void {
+    const table = try catalog.getWritableProtected(root, name);
+    if (table != .document) return error.InvalidArgument;
+    const Table = @import("../storage/lite/protected_documents.zig").Table;
+    const mutations = try root.alloc.alloc(Table.Mutation, intents.len);
+    defer root.alloc.free(mutations);
+    for (intents, mutations) |intent, *mutation| {
+        if (intent.key.ptr == null or (intent.value.ptr == null and intent.value.len != 0) or (intent.is_delete and intent.value.len != 0)) return error.InvalidArgument;
+        mutation.* = .{ .key = intent.key.bytes(), .document = if (intent.is_delete) null else intent.value.bytes() };
+    }
+    try table.document.batch(proof, mutations);
+}
+
+pub fn antfly_db_protected_document_patch(ptr: ?*anyopaque, name: Slice, token: Slice, key: Slice, operations: Slice, expected: ?*const u64) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_document_patch), .{ .name = "antfly_db_protected_document_patch" }), .{ ptr, name, token, key, operations, expected });
+    for ([_]Slice{ name, token, key, operations }) |arg| if (arg.ptr == null) return h.capi.mapError(error.InvalidArgument);
+    return call(ptr, true, .{ name.bytes(), token.bytes(), key.bytes(), operations.bytes(), if (expected) |v| @as(?u64, v.*) else null }, documentPatch);
+}
+
+fn documentPatch(root: *h.Handle, name: []const u8, proof: []const u8, row: []const u8, operations: []const u8, expected: ?u64) !void {
+    const owner = try catalog.getWritableProtected(root, name);
+    if (owner != .document) return error.InvalidArgument;
+    try owner.document.patch(proof, row, operations, expected);
+}
+
+pub fn antfly_db_protected_document_get_versioned(ptr: ?*anyopaque, name: Slice, token: Slice, key: Slice, decrypt: bool, version_ptr: ?*u64, out_ptr: ?*Buffer) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_document_get_versioned), .{ .name = "antfly_db_protected_document_get_versioned" }), .{ ptr, name, token, key, decrypt, version_ptr, out_ptr });
+    if (version_ptr) |v| v.* = 0;
+    if (out_ptr) |buf| buf.* = .{};
+    const version = version_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    for ([_]Slice{ name, token, key }) |arg| if (arg.ptr == null) return h.capi.mapError(error.InvalidArgument);
+    return call(ptr, false, .{ name.bytes(), token.bytes(), key.bytes(), decrypt, version, out }, getVersioned);
+}
+
+fn getVersioned(root: *h.Handle, name: []const u8, proof: []const u8, row: []const u8, decrypt: bool, version: *u64, out: *Buffer) !void {
+    const owner = try catalog.getProtected(root, name);
+    if (owner != .document) return error.InvalidArgument;
+    const doc = (try owner.document.getVersioned(std.heap.c_allocator, proof, row, decrypt, version)) orelse return error.NotFound;
+    out.* = .{ .ptr = doc.bytes.ptr, .len = doc.bytes.len };
+}
+
+pub fn antfly_db_protected_get(ptr: ?*anyopaque, name: Slice, token: Slice, key: Slice, decrypt: bool, out_ptr: ?*Buffer, bytes_ptr: ?*Buffer) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_get), .{ .name = "antfly_db_protected_get" }), .{ ptr, name, token, key, decrypt, out_ptr, bytes_ptr });
+    if (out_ptr) |b| b.* = .{};
+    if (bytes_ptr) |b| b.* = .{};
+    const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    const bytes = bytes_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    if (out == bytes) return h.capi.mapError(error.InvalidArgument);
+    return call(ptr, false, .{ name.bytes(), token.bytes(), key.bytes(), decrypt, out, bytes }, get);
+}
+fn get(root: *h.Handle, name: []const u8, proof: []const u8, key: []const u8, decrypt: bool, out: *Buffer, bytes: *Buffer) !void {
+    const a = std.heap.c_allocator;
+    switch (try catalog.getProtected(root, name)) {
+        .document => |t| {
+            const document = (try t.get(a, proof, key, decrypt)) orelse return error.NotFound;
+            out.* = .{ .ptr = document.bytes.ptr, .len = document.bytes.len };
+        },
+        .relational => |t| {
+            const row = (try t.get(a, proof, key, decrypt)) orelse return error.NotFound;
+            out.* = .{ .ptr = row.public_json.ptr, .len = row.public_json.len };
+            if (row.private_value) |v| bytes.* = .{ .ptr = v.bytes.ptr, .len = v.bytes.len };
+        },
+    }
+}
+
+pub fn antfly_db_protected_delete(ptr: ?*anyopaque, name: Slice, token: Slice, key: Slice) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_delete), .{ .name = "antfly_db_protected_delete" }), .{ ptr, name, token, key });
+    return call(ptr, true, .{ name.bytes(), token.bytes(), key.bytes() }, delete);
+}
+fn delete(root: *h.Handle, name: []const u8, proof: []const u8, key: []const u8) !void {
+    switch (try catalog.getWritableProtected(root, name)) {
+        inline else => |t| try t.delete(proof, key),
+    }
+}
+
+pub fn antfly_db_protected_select_json(ptr: ?*anyopaque, name: Slice, token: Slice, sql: Slice, parameters: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_select_json), .{ .name = "antfly_db_protected_select_json" }), .{ ptr, name, token, sql, parameters, out_ptr });
+    const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    out.* = .{};
+    return call(ptr, false, .{ name.bytes(), token.bytes(), sql.bytes(), parameters.bytes(), out }, select);
+}
+fn select(root: *h.Handle, name: []const u8, proof: []const u8, sql: []const u8, params: []const u8, out: *Buffer) !void {
+    const t = try catalog.getProtected(root, name);
+    if (t != .relational) return error.UnsupportedProtectedSql;
+    var args = try std.json.parseFromSlice([]const std.json.Value, root.alloc, if (params.len == 0) "[]" else params, .{});
+    defer args.deinit();
+    var result = try t.relational.queryPublic(root.alloc, proof, sql, args.value);
+    defer result.deinit();
+    out.* = try api.stringifyJson(result.output);
+}
+
+pub fn antfly_db_protected_key_dependencies(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_key_dependencies), .{ .name = "antfly_db_protected_key_dependencies" }), .{ ptr, name, operator_secret, out_ptr });
+    const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    out.* = .{};
+    return call(ptr, false, .{ name.bytes(), operator_secret.bytes(), out }, keyDependencies);
+}
+
+fn keyDependencies(root: *h.Handle, name: []const u8, secret: []const u8, out: *Buffer) !void {
+    const authority = root.protected_authority orelse return error.Forbidden;
+    try @import("../storage/lite/protected_documents.zig").requireOperator(authority.secret, secret);
+    const bytes = switch (try catalog.getProtected(root, name)) {
+        inline else => |t| try t.keyDependenciesJson(std.heap.c_allocator, secret),
+    };
+    out.* = .{ .ptr = bytes.ptr, .len = bytes.len };
+}
+
+pub fn antfly_db_protected_inventory_files(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_inventory_files), .{ .name = "antfly_db_protected_inventory_files" }), .{ ptr, name, operator_secret, out_ptr });
+    const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    out.* = .{};
+    return call(ptr, false, .{ name.bytes(), operator_secret.bytes(), out }, inventoryFiles);
+}
+
+fn inventoryFiles(root: *h.Handle, name: []const u8, secret: []const u8, out: *Buffer) !void {
+    if (!h.liteOpenModeCanWrite(root.open_mode)) return error.ReadOnly;
+    const authority = root.protected_authority orelse return error.Forbidden;
+    try @import("../storage/lite/protected_documents.zig").requireOperator(authority.secret, secret);
+    try catalog.loadCatalog(root);
+    const id = root.embedded_table_records.get(name) orelse return error.UndefinedTable;
+    const record = root.protected_records.get(id) orelse return error.InvalidProtectedFieldPolicy;
+    const bytes = try protected.inventoryGenerations(root, id, record.value);
+    out.* = .{ .ptr = bytes.ptr, .len = bytes.len };
+}
+
+pub fn antfly_db_protected_verify_retired_file(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, generation_suffix: Slice) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_verify_retired_file), .{ .name = "antfly_db_protected_verify_retired_file" }), .{ ptr, name, operator_secret, generation_suffix });
+    return call(ptr, false, .{ name.bytes(), operator_secret.bytes(), generation_suffix.bytes() }, verifyRetiredFile);
+}
+
+fn verifyRetiredFile(root: *h.Handle, name: []const u8, secret: []const u8, suffix: []const u8) !void {
+    if (!h.liteOpenModeCanWrite(root.open_mode)) return error.ReadOnly;
+    const authority = root.protected_authority orelse return error.Forbidden;
+    try @import("../storage/lite/protected_documents.zig").requireOperator(authority.secret, secret);
+    const version = try protected.decodeGenerationVersion(suffix);
+    try catalog.loadCatalog(root);
+    const id = root.embedded_table_records.get(name) orelse return error.UndefinedTable;
+    const record = root.protected_records.get(id) orelse return error.InvalidProtectedFieldPolicy;
+    try protected.verifyRetiredGeneration(root, id, record.value, version, secret);
+}
+
+pub fn antfly_db_protected_reclaim_retired_file(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, generation_suffix: Slice, envelope_sha256: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_reclaim_retired_file), .{ .name = "antfly_db_protected_reclaim_retired_file" }), .{ ptr, name, operator_secret, generation_suffix, envelope_sha256, out_ptr });
+    const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    out.* = .{};
+    return call(ptr, true, .{ name.bytes(), operator_secret.bytes(), generation_suffix.bytes(), envelope_sha256.bytes(), out }, reclaimRetiredFile);
+}
+
+fn reclaimRetiredFile(root: *h.Handle, name: []const u8, secret: []const u8, suffix: []const u8, digest: []const u8, out: *Buffer) !void {
+    if (!h.liteOpenModeCanWrite(root.open_mode)) return error.ReadOnly;
+    const authority = root.protected_authority orelse return error.Forbidden;
+    try @import("../storage/lite/protected_documents.zig").requireOperator(authority.secret, secret);
+    if (digest.len != 0 and digest.len != 32) return error.InvalidArgument;
+    const version = try protected.decodeGenerationVersion(suffix);
+    try catalog.loadCatalog(root);
+    const id = root.embedded_table_records.get(name) orelse return error.UndefinedTable;
+    const record = root.protected_records.get(id) orelse return error.InvalidProtectedFieldPolicy;
+    const removed = try protected.reclaimRetiredGeneration(root, id, record.value, version, if (digest.len == 0) null else digest[0..32].*, secret);
+    out.* = try api.stringifyJson(removed);
+}
+
+pub fn antfly_db_protected_rewrap_key(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, request: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_rewrap_key), .{ .name = "antfly_db_protected_rewrap_key" }), .{ ptr, name, operator_secret, request, out_ptr });
+    const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    out.* = .{};
+    return call(ptr, true, .{ name.bytes(), operator_secret.bytes(), request.bytes(), out }, rewrap);
+}
+
+fn rewrap(root: *h.Handle, name: []const u8, secret: []const u8, request: []const u8, out: *Buffer) !void {
+    if (request.len > 4096) return error.InvalidArgument;
+    const Request = struct { scope: catalog.RotationScope, key_id: []const u8, cancel: bool = false };
+    const parsed = try std.json.parseFromSlice(Request, root.alloc, request, .{});
+    defer parsed.deinit();
+    const changed = try catalog.rewrapProtected(root, name, secret, parsed.value.scope, parsed.value.key_id, parsed.value.cancel);
+    out.* = try api.stringifyJson(changed);
+}
+
+pub fn antfly_db_protected_rekey_field(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, request: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_rekey_field), .{ .name = "antfly_db_protected_rekey_field" }), .{ ptr, name, operator_secret, request, out_ptr });
+    const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    out.* = .{};
+    return call(ptr, true, .{ name.bytes(), operator_secret.bytes(), request.bytes(), out }, rekey);
+}
+
+fn rekey(root: *h.Handle, name: []const u8, secret: []const u8, request: []const u8, out: *Buffer) !void {
+    const operation = @import("field_rekey.zig");
+    if (request.len > 4096) return error.InvalidArgument;
+    const parsed = try std.json.parseFromSlice(operation.Request, root.alloc, request, .{ .duplicate_field_behavior = .@"error" });
+    defer parsed.deinit();
+    out.* = try api.stringifyJson(try operation.advance(root, name, secret, parsed.value));
+}
+
+comptime {
+    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_document_patch", "antfly_db_protected_document_get_versioned", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_key_dependencies", "antfly_db_protected_inventory_files", "antfly_db_protected_verify_retired_file", "antfly_db_protected_reclaim_retired_file", "antfly_db_protected_rewrap_key", "antfly_db_protected_rekey_field" });
+}
+
+test "capi named protected table enrollment guards ordinary access and database backups across reopen" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const temp = arena.allocator();
+    const base = try dir.dir.realPathFileAlloc(io, ".", temp);
+    const path = try std.fmt.allocPrintSentinel(temp, "{s}/medical", .{base}, 0);
+    try dir.dir.writeFile(io, .{ .sub_path = "disk", .data =
+        \\{"active":"disk","keys":[{"id":"disk","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try dir.dir.writeFile(io, .{ .sub_path = "field", .data =
+        \\{"active":"field","keys":[{"id":"field","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    const disk = try dir.dir.realPathFileAlloc(io, "disk", temp);
+    const field = try dir.dir.realPathFileAlloc(io, "field", temp);
+    const options: protected.Options = .{ .issuer = "hospital", .database = "main", .auth_revision = 7, .catalog_epoch = 4, .file_keyring = disk, .field_keyring = field };
+    const cfg = Slice.fromSlice(try std.json.Stringify.valueAlloc(temp, options, .{}));
+    const secret = "11111111111111111111111111111111";
+    const name = Slice.fromSlice("vitals");
+    const key = Slice.fromSlice("visit");
+    const public = Slice.fromSlice("{\"visits\":3}");
+    const private = Slice.fromSlice("private-marker\x00\xff");
+    const schema =
+        \\{"version":1,"storage_mode":"protected_relational","managed_encryption":{"field":"notes","read_role":"11111111111111111111111111111111","write_role":"22222222222222222222222222222222","decrypt_role":"33333333333333333333333333333333"},"default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"visits":{"type":"integer"},"notes":{"type":"blob"}},"required":["visits","notes"],"additionalProperties":false}}}}
+    ;
+    var root: ?*anyopaque = null;
+    defer api.antfly_db_close(root);
+    try std.testing.expectEqual(Code.ok, api.antfly_db_open(path, &root));
+    var archive: Buffer = .{};
+    defer api.antfly_buffer_free(&archive);
+    try std.testing.expectEqual(Code.ok, api.antfly_db_backup(root, &archive));
+    try std.testing.expect(catalog.antfly_db_create_table_json(root, name, .fromSlice(schema)) != .ok);
+    try std.testing.expectEqual(Code.ok, antfly_db_set_protected_table_authority(root, cfg, .fromSlice(secret)));
+    try std.testing.expectEqual(Code.ok, catalog.antfly_db_create_table_json(root, name, .fromSlice(schema)));
+    try std.testing.expectEqual(Code.ok, catalog.antfly_db_create_table_json(root, .fromSlice("public_docs"), .fromSlice("{}")));
+    var listing: Buffer = .{};
+    defer api.antfly_buffer_free(&listing);
+    try std.testing.expectEqual(Code.ok, catalog.antfly_db_list_tables_json(root, &listing));
+    try std.testing.expectEqualStrings("[\"default\",\"public_docs\",\"vitals\"]", listing.ptr.?[0..listing.len]);
+    var descriptor: Buffer = .{};
+    defer api.antfly_buffer_free(&descriptor);
+    try std.testing.expectEqual(Code.ok, antfly_db_protected_table_policy(root, name, &descriptor));
+    const enroll = try std.json.parseFromSliceLeaky(@import("../storage/lite/embedded_catalog.zig").Protection, temp, descriptor.ptr.?[0..descriptor.len], .{});
+    try std.testing.expectEqualStrings("vitals", enroll.policy.table);
+    const roles = @import("../usermgr/row_policy_authority.zig");
+    const alias = @import("../system_catalog/privileges.zig").role_alias_prefix;
+    const now: i64 = @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s));
+    const rdr = "11111111111111111111111111111111";
+    const writer = "22222222222222222222222222222222";
+    const hidden = "33333333333333333333333333333333";
+    const reader = Slice.fromSlice(try roles.sign(temp, secret, options.issuer, .{ .principal = "reader", .roles = &.{alias ++ rdr}, .sql_roles = &.{rdr}, .auth_revision = 7 }, enroll.policy.principalScope(.read), now));
+    const author = Slice.fromSlice(try roles.sign(temp, secret, options.issuer, .{ .principal = "writer", .roles = &.{alias ++ writer}, .sql_roles = &.{writer}, .auth_revision = 7 }, enroll.policy.principalScope(.write), now));
+    const clinician = Slice.fromSlice(try roles.sign(temp, secret, options.issuer, .{ .principal = "doctor", .roles = &.{ alias ++ rdr, alias ++ hidden }, .sql_roles = &.{ rdr, hidden }, .auth_revision = 7 }, enroll.policy.principalScope(.read), now));
+    try std.testing.expectEqual(Code.ok, antfly_db_protected_put(root, name, author, key, public, private));
+    var generic: ?*anyopaque = null;
+    try std.testing.expect(catalog.antfly_db_open_table(root, name, &generic) != .ok);
+    try std.testing.expect(catalog.antfly_db_drop_table(root, name) != .ok);
+    try std.testing.expectEqual(Code.ok, catalog.antfly_db_open_table(root, .fromSlice("public_docs"), &generic));
+    api.antfly_db_close(generic);
+    var rejected: Buffer = .{};
+    try std.testing.expect(api.antfly_db_backup(root, &rejected) != .ok);
+    try std.testing.expect(rejected.ptr == null);
+    try std.testing.expect(api.antfly_db_backup_json(root, .fromSlice("{\"tables\":[\"vitals\"]}"), &rejected) != .ok);
+    var selected: Buffer = .{};
+    defer api.antfly_buffer_free(&selected);
+    try std.testing.expectEqual(Code.ok, api.antfly_db_backup_json(root, .fromSlice("{\"tables\":[\"public_docs\"]}"), &selected));
+    try std.testing.expectEqual(Code.ok, catalog.antfly_db_drop_table(root, .fromSlice("public_docs")));
+    var rows: Buffer = .{};
+    defer api.antfly_buffer_free(&rows);
+    try std.testing.expectEqual(Code.ok, antfly_db_protected_select_json(root, name, reader, .fromSlice("SELECT visits FROM vitals WHERE visits = $1"), .fromSlice("[3]"), &rows));
+    try std.testing.expect(std.mem.indexOf(u8, rows.ptr.?[0..rows.len], "visits") != null);
+    try std.testing.expectEqual(Code.invalid_argument, antfly_db_protected_select_json(root, name, clinician, .fromSlice("SELECT notes FROM vitals"), .fromSlice("[]"), &rejected));
+
+    const documents = Slice.fromSlice("reports");
+    const doc_schema =
+        \\{"storage_mode":"protected_document","managed_encryption":{"field":"notes","read_role":"reviewer","write_role":"author","decrypt_role":"doctor"}}
+    ;
+    try std.testing.expectEqual(Code.ok, catalog.antfly_db_create_table_json(root, documents, .fromSlice(doc_schema)));
+    var doc_descriptor: Buffer = .{};
+    defer api.antfly_buffer_free(&doc_descriptor);
+    try std.testing.expectEqual(Code.ok, antfly_db_protected_table_policy(root, documents, &doc_descriptor));
+    const doc = try std.json.parseFromSliceLeaky(@import("../storage/lite/embedded_catalog.zig").Protection, temp, doc_descriptor.ptr.?[0..doc_descriptor.len], .{});
+    const doc_write = Slice.fromSlice(try roles.sign(temp, secret, options.issuer, .{ .principal = "writer", .roles = &.{"author"}, .auth_revision = 7 }, doc.policy.principalScope(.write), now));
+    const doc_read = Slice.fromSlice(try roles.sign(temp, secret, options.issuer, .{ .principal = "reviewer", .roles = &.{"reviewer"}, .auth_revision = 7 }, doc.policy.principalScope(.read), now));
+    const empty = Slice.fromSlice("");
+    try std.testing.expectEqual(Code.ok, antfly_db_protected_put(root, documents, doc_write, key, .fromSlice("{\"visits\":3,\"notes\":\"sensitive\"}"), empty));
+    try std.testing.expect(antfly_db_protected_put(root, documents, author, key, public, empty) != .ok);
+    api.antfly_db_close(root);
+    root = null;
+    var report: Buffer = .{};
+    defer api.antfly_buffer_free(&report);
+    try std.testing.expect(api.antfly_restore_backup_json(path, null, .{ .ptr = archive.ptr, .len = archive.len }, true, &report) != .ok);
+    try std.testing.expectEqual(Code.ok, api.antfly_db_open(path, &root));
+    var result: Buffer = .{};
+    var bytes: Buffer = .{};
+    defer api.antfly_buffer_free_zero(&result);
+    defer api.antfly_buffer_free_zero(&bytes);
+    try std.testing.expect(antfly_db_protected_get(root, name, reader, key, false, &result, &bytes) != .ok);
+    try std.testing.expectEqual(Code.ok, antfly_db_set_protected_table_authority(root, cfg, .fromSlice(secret)));
+    try std.testing.expect(antfly_db_protected_get(root, name, reader, key, true, &result, &bytes) != .ok);
+    try std.testing.expectEqual(Code.ok, antfly_db_protected_get(root, name, clinician, key, true, &result, &bytes));
+    try std.testing.expectEqualStrings(public.bytes(), result.ptr.?[0..result.len]);
+    try std.testing.expectEqualSlices(u8, private.bytes(), bytes.ptr.?[0..bytes.len]);
+    var visible: Buffer = .{};
+    var no_private: Buffer = .{};
+    defer api.antfly_buffer_free_zero(&visible);
+    try std.testing.expectEqual(Code.ok, antfly_db_protected_get(root, documents, doc_read, key, false, &visible, &no_private));
+    try std.testing.expectEqualStrings(public.bytes(), visible.ptr.?[0..visible.len]);
+    try std.testing.expect(no_private.ptr == null);
+    try std.testing.expectEqual(Code.ok, antfly_db_set_protected_table_revisions(root, 8, 5));
+    try std.testing.expect(antfly_db_protected_delete(root, name, author, key) != .ok);
+}

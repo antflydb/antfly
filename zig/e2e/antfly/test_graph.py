@@ -21,10 +21,12 @@ import json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from threading import Barrier
 
 import pytest
 import requests
+import conftest as harness
 from conftest import AUTH_BOOTSTRAP_PASSWORD, ready_index_status
 from helpers import (
     assert_created_index,
@@ -35,10 +37,12 @@ from helpers import (
 )
 
 from test_backup_restore import (
+    ThreeByThreeBackupCluster,
     _create_cluster_table_when_admitted,
     _seed_cluster_docs_when_writable,
     three_by_three_backup_cluster as replicated_cluster_fixture,
 )
+from test_managed_raft_upgrade import record_traffic
 
 three_by_three_backup_cluster = replicated_cluster_fixture
 
@@ -284,6 +288,28 @@ def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting
     assert wait_until(retired, timeout_s=120, interval_s=0.5)["inserted"] == 1
 
 
+def _generated_dag_index():
+    return {
+        "type": "graph",
+        "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
+        "source": {
+            "artifact": "relations",
+            "path": "$",
+            "nodes": {
+                "source": "{{ _item.source }}",
+                "target": "{{ _item.target }}",
+            },
+            "edge": {"type": "broader", "edge_id": "{{ _doc.key }}"},
+        },
+        "artifact": {
+            "name": "relations",
+            "kind": "asset",
+            "source": {"type": "field", "value": "relations"},
+            "content_type": "application/json",
+        },
+    }
+
+
 @pytest.fixture
 def generated_dag(dag_raft_api):
     api = dag_raft_api
@@ -293,30 +319,7 @@ def generated_dag(dag_raft_api):
     _batch_write_stateful(
         api, table, inserts={root: {"parents": leaf, "relations": []}}
     )
-    _create_index(
-        api,
-        table,
-        "taxonomy",
-        {
-            "type": "graph",
-            "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
-            "source": {
-                "artifact": "relations",
-                "path": "$",
-                "nodes": {
-                    "source": "{{ _item.source }}",
-                    "target": "{{ _item.target }}",
-                },
-                "edge": {"type": "broader", "edge_id": "{{ _doc.key }}"},
-            },
-            "artifact": {
-                "name": "relations",
-                "kind": "asset",
-                "source": {"type": "field", "value": "relations"},
-                "content_type": "application/json",
-            },
-        },
-    )
+    _create_index(api, table, "taxonomy", _generated_dag_index())
 
     def ready():
         response = api._request("GET", f"/tables/{table}/indexes/taxonomy")
@@ -345,6 +348,296 @@ def generated_dag(dag_raft_api):
         return None
 
     return api, table, root, leaf, fact, relation, inspection
+
+
+def _graph_upload_admissions(traffic):
+    admissions = {}
+    for stream in traffic:
+        for method, _, status, body in stream:
+            if method != "POST" or status != 200 or not body:
+                continue
+            command = body.get("sql_prepared_mutate", {}).get("operation", {})
+            admit = command.get("admit", {})
+            if admit.get("identity", {}).get("kind") != "graph_commit":
+                continue
+            sources = [
+                p for p in admit["participants"] if p["dag"].get("publication_upload")
+            ]
+            if sources:
+                assert len(sources) == 1
+                identity = json.dumps(admit["identity"]["operation_id"])
+                assert admissions.setdefault(identity, sources[0]) == sources[0]
+    return admissions
+
+
+@pytest.mark.fresh_antfly_process
+@pytest.mark.parametrize(
+    "profile", ("legacy-opt-out", "metadata-unavailable", "previous-metadata", "ready")
+)
+def test_generated_dag_upload_journal_rollout(profile, monkeypatch, request):
+    if os.environ.get("ANTFLY_STATEFUL_URL"):
+        pytest.skip("requires a test-owned metadata and data process")
+    if profile == "previous-metadata":
+        previous = os.environ.get("ANTFLY_PRE_GRAPH_JOURNAL_BIN")
+        if not previous:
+            pytest.skip("Set ANTFLY_PRE_GRAPH_JOURNAL_BIN to a preserved package")
+        previous = harness.resolve_binary_path(previous)
+        current = harness.resolve_binary_path(
+            os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+        )
+        assert os.path.isfile(previous) and os.path.isfile(current)
+        assert not os.path.samefile(previous, current)
+        original_metadata_command = harness._metadata_command
+
+        def metadata_command(_binary, **kwargs):
+            return original_metadata_command(previous, **kwargs)
+
+        monkeypatch.setattr(harness, "_metadata_command", metadata_command)
+    journal_route = "/internal/v1/catalog/graph-publication-journal-readiness"
+    catalog_route = "/internal/v1/system-catalog"
+    original_command = harness._data_command
+    traffic = []
+    denied_readiness = []
+
+    with ExitStack() as cleanup:
+
+        def deny(path, _):
+            if path == journal_route and profile == "metadata-unavailable":
+                denied_readiness.append(path)
+                return True
+            return False
+
+        def data_command(*args, **kwargs):
+            port = int(kwargs["metadata_admin_base_uri"].rsplit(":", 1)[1])
+            proxy, attempts = record_traffic(
+                cleanup,
+                port,
+                catalog_route,
+                deny=deny,
+                keep_alive=True,
+            )
+            traffic.append(attempts)
+            return original_command(
+                *args, **{**kwargs, "metadata_admin_base_uri": proxy}
+            )
+
+        monkeypatch.setattr(harness, "_data_command", data_command)
+        monkeypatch.setenv(
+            "ANTFLY_ARTIFACT_UPLOAD_JOURNAL",
+            "0" if profile == "legacy-opt-out" else "1",
+        )
+        api, table, root, leaf, fact, relation, inspection = request.getfixturevalue(
+            "generated_dag"
+        )
+        api.batch_write(table, inserts={fact: relation(leaf, root)})
+
+        def rejected():
+            report = inspection(fact)
+            return report if report and report.get("latest_rejection") else None
+
+        rejection = wait_until(rejected, timeout_s=120, interval_s=0.5)
+        assert rejection and rejection["latest_rejection"]["code"] == "graph_cycle", (
+            api.debug_logs()
+        )
+        api.batch_write(table, inserts={fact: relation(leaf, "30-other")})
+
+        def repaired():
+            report = inspection(fact)
+            return report if report and report["output_status"] == "repaired" else None
+
+        assert wait_until(repaired, timeout_s=120, interval_s=0.5), api.debug_logs()
+        admissions = _graph_upload_admissions(traffic)
+        observed_readiness = [
+            status
+            for stream in traffic
+            for method, path, status, _ in stream
+            if method == "POST" and path == journal_route
+        ]
+        if profile == "ready":
+            assert 200 in observed_readiness, api.debug_logs()
+        elif profile == "previous-metadata":
+            assert observed_readiness and set(observed_readiness) <= {404, 405, 426}, (
+                api.debug_logs()
+            )
+        else:
+            assert not observed_readiness, api.debug_logs()
+        assert bool(denied_readiness) == (profile == "metadata-unavailable"), (
+            api.debug_logs()
+        )
+        assert len(admissions) >= 2, api.debug_logs()
+        # This test owns one table. Metadata records its physical name.
+        assert len({source["table_name"] for source in admissions.values()}) == 1
+        for source in admissions.values():
+            assert source["dag"].get("standby_journal", False) == (profile == "ready")
+
+
+@pytest.mark.slow
+def test_generated_dag_upload_journal_waits_for_older_data_voter(monkeypatch, request):
+    previous = os.environ.get("ANTFLY_PRE_GRAPH_JOURNAL_BIN")
+    if not previous:
+        pytest.skip("Set ANTFLY_PRE_GRAPH_JOURNAL_BIN to a preserved package")
+    previous = harness.resolve_binary_path(previous)
+    current = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    assert os.path.isfile(previous) and os.path.isfile(current)
+    assert not os.path.samefile(previous, current)
+    previous_index = 2
+    previous_store = previous_index + 4
+    upgraded = False
+    original_command = ThreeByThreeBackupCluster._data_command
+    monkeypatch.setenv("ANTFLY_ARTIFACT_UPLOAD_JOURNAL", "1")
+
+    with ExitStack() as cleanup, requests.Session() as session:
+        traffic = []
+        proxies = {}
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+
+        def data_command(cluster, index):
+            command = original_command(cluster, index)
+            if index == previous_index and not upgraded:
+                command[0] = previous
+            for i, option in enumerate(command):
+                if option != "--metadata-api":
+                    continue
+                original_url = command[i + 1]
+                if original_url not in proxies:
+                    port = int(original_url.rsplit(":", 1)[1])
+                    proxy, observed = record_traffic(
+                        cleanup, port, "/internal/v1/system-catalog", keep_alive=True
+                    )
+                    proxies[original_url] = proxy
+                    traffic.append(observed)
+                command[i + 1] = proxies[original_url]
+            return command
+
+        monkeypatch.setattr(ThreeByThreeBackupCluster, "_data_command", data_command)
+        cluster = request.getfixturevalue("three_by_three_backup_cluster")
+        table, root, leaf, fact = "graph_mixed_voters", "0:root", "z:leaf", "z:fact"
+        _create_cluster_table_when_admitted(
+            cluster,
+            session,
+            table,
+            {"num_shards": 3, "indexes": {"taxonomy": _generated_dag_index()}},
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table), timeout_s=90
+        ), cluster.debug_logs()
+
+        def broadcast_read(path):
+            for url in cluster.data_api_urls:
+                try:
+                    response = session.get(url + path, timeout=3)
+                except (requests.ConnectionError, requests.Timeout):
+                    continue
+                if response.status_code not in (404, 503):
+                    response.raise_for_status()
+                    return response.json()
+            return None
+
+        def ready():
+            value = broadcast_read(f"/tables/{table}/indexes/taxonomy")
+            return value and ready_index_status(value, until="queryable")
+
+        assert wait_until(ready, timeout_s=120), cluster.debug_logs()
+        _seed_cluster_docs_when_writable(
+            cluster, session, table, {root: {"parents": leaf, "relations": []}}
+        )
+
+        def capability(index):
+            url = f"http://127.0.0.1:{cluster.data_raft_ports[index]}/internal/v1/capabilities"
+            response = session.get(url, timeout=5)
+            response.raise_for_status()
+            return response.json()["data_raft_batch_protocol_version"]
+
+        assert capability(previous_index) < 93
+        assert capability(0) >= 93
+        metadata_leader = cluster.metadata_stable_leader_id(timeout_s=30)
+        assert metadata_leader
+
+        def snapshot():
+            return cluster.metadata_snapshot(metadata_leader - 1)
+
+        source_group = next(
+            int(row["group_id"])
+            for row in snapshot()["ranges"]
+            if int(row["table_id"]) == cluster.table_ids[table]
+            and row["start_key"] <= fact
+            and (row["end_key"] is None or fact < row["end_key"])
+        )
+
+        def current_leader():
+            return next(
+                (
+                    int(row["leader_store_id"])
+                    for row in snapshot()["merged_group_statuses"]
+                    if int(row["group_id"]) == source_group
+                    and row["leader_known"]
+                    and int(row["leader_store_id"]) not in (0, previous_store)
+                ),
+                None,
+            )
+
+        def stop_previous():
+            process = cluster.data_procs[previous_index]
+            process.kill()
+            process.wait(timeout=10)
+
+        if not current_leader():
+            stop_previous()
+            assert wait_until(current_leader, timeout_s=60), cluster.debug_logs()
+            cluster.restart_crashed_node(metadata=False, index=previous_index)
+        assert wait_until(current_leader, timeout_s=60), cluster.debug_logs()
+
+        def relation(target):
+            return {fact: {"relations": [{"source": leaf, "target": target}]}}
+
+        def publication(state):
+            manifest = broadcast_read(
+                f"/tables/{table}/documents/{fact}/artifacts/taxonomy?detail=raw"
+            )
+            if (
+                manifest
+                and manifest.get("route_type") == "graph_publication_inspection"
+            ):
+                report = json.loads(manifest["manifest_json"])
+                if report["output_status"] == state:
+                    return report
+            return None
+
+        _seed_cluster_docs_when_writable(cluster, session, table, relation(root))
+        rejected = wait_until(
+            lambda: (
+                report
+                if (report := publication("missing")) and report.get("latest_rejection")
+                else None
+            ),
+            timeout_s=120,
+        )
+        assert rejected and rejected["latest_rejection"]["code"] == "graph_cycle", (
+            cluster.debug_logs()
+        )
+        legacy = _graph_upload_admissions(traffic)
+        assert legacy and all(
+            not row["dag"].get("standby_journal", False) for row in legacy.values()
+        )
+
+        stop_previous()
+        upgraded = True
+        cluster.restart_crashed_node(metadata=False, index=previous_index)
+        assert capability(previous_index) >= 93
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table), timeout_s=90
+        ), cluster.debug_logs()
+        _seed_cluster_docs_when_writable(cluster, session, table, relation("2:other"))
+        assert wait_until(lambda: publication("repaired"), timeout_s=120), (
+            cluster.debug_logs()
+        )
+        admissions = _graph_upload_admissions(traffic)
+        new = [row for identity, row in admissions.items() if identity not in legacy]
+        assert new and all(row["dag"].get("standby_journal", False) for row in new), (
+            cluster.debug_logs()
+        )
 
 
 @pytest.mark.fresh_antfly_process

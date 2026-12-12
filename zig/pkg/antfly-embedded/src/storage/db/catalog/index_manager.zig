@@ -1499,6 +1499,9 @@ pub const IndexManager = struct {
     /// Owned copy of `IndexBackendOptions.native_catalog_scratch_dir`. See
     /// `persistent.PersistentIndexOptions.scratch_dir`.
     native_catalog_scratch_dir: ?[]u8 = null,
+    native_catalog_scratch_encrypted: bool = false,
+    directory_text_owner: ?*const lsm_backend_mod.WalProtection = null,
+    directory_primary_encrypted: bool = false,
     /// #1216 (creation side): borrowed, set only by `addWithOptions`
     /// (never by anything reopen uses) for the duration of its one call
     /// into `openConfiguredIndexWithAuthorization`, and cleared
@@ -3796,6 +3799,9 @@ pub const IndexManager = struct {
             .alloc = alloc,
             .base_path = try alloc.dupe(u8, base_path),
             .native_catalog_scratch_dir = native_catalog_scratch_dir,
+            .native_catalog_scratch_encrypted = opts.native_catalog_scratch_encrypted,
+            .directory_text_owner = opts.directory_text_owner,
+            .directory_primary_encrypted = opts.directory_primary_encrypted,
             .byte_range = .{ .start = "", .end = "" },
             .relaxed_split_durability = false,
             .leann_replication = opts.leann_replication,
@@ -4711,7 +4717,7 @@ pub const IndexManager = struct {
             if (dense_entry == entry or !denseIndexUsesVectorBlocks(dense_entry)) continue;
             if (dense_entry.index.stats().active_count != 0) return false;
         }
-        var writer = try vector_block_store_mod.Store.open(self.alloc, storage, root);
+        var writer = try vector_block_store_mod.Store.openWriter(self.alloc, storage, root, self.vectorWalOwner());
         defer writer.deinit();
         if (writer.manifest == null) {
             const artifact_scopes = try self.vectorBlockArtifactScopesAlloc();
@@ -4724,7 +4730,7 @@ pub const IndexManager = struct {
             if (writer.covered_source_sequence != snapshot_sequence) return false;
             _ = try writer.declareArtifactScopes(scope_hashes);
         }
-        var opened = try vector_block_store_mod.Store.openWithBlocks(self.alloc, storage, root);
+        var opened = try vector_block_store_mod.Store.openReaders(self.alloc, storage, root, self.vectorWalOwner(), false, null);
         var opened_owned = true;
         errdefer if (opened_owned) opened.deinit();
         if (!openedVectorBlockGenerationExactAtSequence(&opened, snapshot_sequence)) return false;
@@ -5478,9 +5484,9 @@ pub const IndexManager = struct {
             if (names.len == 0) return;
         }
         var opened = if (read_only)
-            try vector_block_store_mod.Store.openReadOnlyWithBlocks(self.alloc, self.vector_block_storage.?, root)
+            try vector_block_store_mod.Store.openReaders(self.alloc, self.vector_block_storage.?, root, self.vectorWalOwner(), true, null)
         else
-            try vector_block_store_mod.Store.openWithBlocks(self.alloc, self.vector_block_storage.?, root);
+            try vector_block_store_mod.Store.openReaders(self.alloc, self.vector_block_storage.?, root, self.vectorWalOwner(), false, null);
         var opened_owned = true;
         errdefer if (opened_owned) opened.deinit();
         if (!read_only) {
@@ -5699,7 +5705,7 @@ pub const IndexManager = struct {
         defer if (budgeted_alloc) |*budget| budget.deinit();
         const build_alloc = if (budgeted_alloc) |*budget| budget.allocator() else self.alloc;
         try self.sealVectorBlockWal();
-        var store = vector_block_store_mod.Store.open(build_alloc, storage, root) catch |err| {
+        var store = vector_block_store_mod.Store.openWriter(build_alloc, storage, root, self.vectorWalOwner()) catch |err| {
             if (err == error.OutOfMemory and budgeted_alloc != null and budgeted_alloc.?.denied())
                 return error.ResourceBudgetExceeded;
             return err;
@@ -5759,7 +5765,7 @@ pub const IndexManager = struct {
 
         self.lockAtomicWithBackoff(&self.vector_block_build_mu);
         build_mu_locked = true;
-        var publisher = vector_block_store_mod.Store.open(build_alloc, storage, root) catch |err| {
+        var publisher = vector_block_store_mod.Store.openWriter(build_alloc, storage, root, self.vectorWalOwner()) catch |err| {
             if (err == error.OutOfMemory and budgeted_alloc != null and budgeted_alloc.?.denied())
                 return error.ResourceBudgetExceeded;
             return err;
@@ -6509,6 +6515,7 @@ pub const IndexManager = struct {
             content_type: []u8,
             /// `enrichment_catalog.externallyMaintained`.
             external: bool = false,
+            has_context_sources: bool = false,
         };
 
         alloc: Allocator,
@@ -6535,6 +6542,11 @@ pub const IndexManager = struct {
                 }
             }
             return try alloc.dupe(u8, "application/octet-stream");
+        }
+
+        pub fn hasContextSources(self: AssetContentTypeSnapshot, name: []const u8) bool {
+            for (self.entries) |entry| if (std.mem.eql(u8, entry.name, name)) return entry.has_context_sources;
+            return false;
         }
 
         pub fn isExternal(self: AssetContentTypeSnapshot, name: []const u8) bool {
@@ -6571,7 +6583,12 @@ pub const IndexManager = struct {
                 u8,
                 if (entry.content_type.len > 0) entry.content_type else "text/plain",
             );
-            entries[initialized] = .{ .name = name, .content_type = content_type, .external = enrichment_catalog.externallyMaintained(entry) };
+            entries[initialized] = .{
+                .name = name,
+                .content_type = content_type,
+                .external = enrichment_catalog.externallyMaintained(entry),
+                .has_context_sources = entry.context_sources_json.len != 0,
+            };
             initialized += 1;
         }
         std.mem.sort(AssetContentTypeSnapshot.Entry, entries, {}, struct {
@@ -7681,6 +7698,7 @@ pub const IndexManager = struct {
             .no_meta_sync = self.relaxed_split_durability,
         }, .{
             .backend_options = self.dense_lsm_options,
+            .posting_scope = self.postingScope(entry.config.name),
             .storage = self.effectiveDenseStorage(),
             .cache = self.lsm_cache,
             .root_generation = self.lsm_root_generation,
@@ -7767,6 +7785,22 @@ pub const IndexManager = struct {
         try self.reopenDenseIndexStorage(entry, path, .fresh);
     }
 
+    fn postingScope(self: *const IndexManager, name: []const u8) ?@import("../../posting_segment_store.zig").DirectoryScope {
+        const parent = self.vectorWalOwner() orelse return null;
+        if (!parent.index_format.includes(.posting_segments)) return null;
+        return .init(parent, name);
+    }
+
+    fn vectorWalOwner(self: *const IndexManager) ?*const lsm_backend_mod.WalProtection {
+        const owner = self.directory_text_owner orelse return null;
+        return if (owner.index_format.includes(.vector_wal)) owner else null;
+    }
+
+    fn sparseDirectoryOptions(self: *IndexManager, name: []const u8) @FieldType(sparse_mod.SparseIndexOptions, "directory_index") {
+        const owner = self.directory_text_owner orelse return null;
+        return if (owner.index_format.includes(.sparse)) .{ .parent = owner, .index_name = name } else null;
+    }
+
     pub fn resetSparseIndexForArtifactRebuild(self: *IndexManager, index_name: []const u8) !void {
         const entry = self.sparseIndex(index_name) orelse return error.IndexNotFound;
         const path = try self.activeIndexPath(index_name);
@@ -7780,6 +7814,7 @@ pub const IndexManager = struct {
         const zpath = try self.alloc.dupeSentinel(u8, path, 0);
         defer self.alloc.free(zpath);
         entry.index = try sparse_mod.SparseIndex.open(self.alloc, zpath, .{
+            .directory_index = self.sparseDirectoryOptions(index_name),
             .no_sync = self.relaxed_split_durability,
             .no_meta_sync = self.relaxed_split_durability,
             .backend = self.sparse_backend,
@@ -10050,7 +10085,7 @@ pub const IndexManager = struct {
                 );
                 try native_specs.append(self.alloc, .{
                     .relative_path = authority_relative,
-                    .source = .{ .bytes = posting_segment_store_mod.authority_value },
+                    .source = .{ .bytes = try self.retainNativeBackupAllocation(&native_owned, try self.alloc.dupe(u8, generation.authority.bytes())) },
                 });
                 for (generation.segment_generations) |segment_generation| {
                     const source = try self.retainNativeBackupAllocation(
@@ -10134,7 +10169,7 @@ pub const IndexManager = struct {
                         // receipts/replay certify the newer backup target.
                         const current_bytes = try self.retainNativeBackupAllocation(
                             &native_owned,
-                            try manifest.encodeAlloc(self.alloc),
+                            try store.encodeManifest(self.alloc, manifest),
                         );
                         try native_specs.append(self.alloc, .{
                             .relative_path = "indexes/vector-blocks/CURRENT",
@@ -10193,7 +10228,7 @@ pub const IndexManager = struct {
                             .source = .{ .committed_prefix = .{
                                 .storage = store.storage,
                                 .path = wal_source,
-                                .bytes = store.wal_committed_bytes - try manifest.sealed_wals.bytes(),
+                                .bytes = try store.activeWalWireBytes(wal_source, store.wal_committed_bytes - try manifest.sealed_wals.bytes()),
                             } },
                         });
                     }
@@ -10263,8 +10298,11 @@ pub const IndexManager = struct {
             defer self.alloc.free(relative_root);
             switch (artifact.checkpoint) {
                 .lsm => |*checkpoint| {
-                    const manifest_path = try self.retainNativeBackupAllocation(&native_owned, try std.fs.path.join(self.alloc, &.{ relative_root, "manifest.bin" }));
-                    try native_specs.append(self.alloc, .{ .relative_path = manifest_path, .source = .{ .bytes = checkpoint.manifest_bytes } });
+                    for (0..checkpoint.controlFileCount()) |index| {
+                        const control = checkpoint.controlFile(index);
+                        const path = try self.retainNativeBackupAllocation(&native_owned, try std.fs.path.join(self.alloc, &.{ relative_root, control.name }));
+                        try native_specs.append(self.alloc, .{ .relative_path = path, .source = .{ .bytes = control.bytes } });
+                    }
                     for (checkpoint.run_paths, checkpoint.run_ids) |source, run_id| {
                         const relative = try self.retainNativeBackupAllocation(&native_owned, try std.fmt.allocPrint(self.alloc, "{s}/runs/{d}.tbl", .{ relative_root, run_id }));
                         try native_specs.append(self.alloc, .{ .relative_path = relative, .source = .{ .immutable_file = source } });
@@ -10274,7 +10312,7 @@ pub const IndexManager = struct {
                     for (checkpoint.snapshot.segments) |segment| {
                         const source = try self.retainNativeBackupAllocation(&native_owned, try std.fmt.allocPrint(self.alloc, "{s}/{d}.seg", .{ checkpoint.source_root, segment.id }));
                         const relative = try self.retainNativeBackupAllocation(&native_owned, try std.fmt.allocPrint(self.alloc, "{s}/{d}.seg", .{ relative_root, segment.id }));
-                        try native_specs.append(self.alloc, .{ .relative_path = relative, .source = .{ .immutable_file = source } });
+                        try native_specs.append(self.alloc, .{ .relative_path = relative, .source = .{ .immutable_file = source }, .expected_immutable_file = try checkpoint.protectedFileIdentity(segment.data) });
                     }
                 },
             }
@@ -12477,7 +12515,9 @@ pub const IndexManager = struct {
                 }
                 std.mem.sort(Lookup, misses[0..missing_count], {}, Lookup.lessThan);
                 for (misses[0..missing_count], 0..) |miss, i| missing_ids[i] = miss.id;
-                try self.metadata.getManySorted(missing_ids[0..missing_count], metadata[0..missing_count]);
+                var selected: hbc_mod.HBCIndex.MetadataRows = .{};
+                defer self.metadata.releaseRows(&selected);
+                try self.metadata.getManySortedWithRows(&selected, missing_ids[0..missing_count], metadata[0..missing_count]);
                 for (misses[0..missing_count], metadata[0..missing_count]) |miss, doc| {
                     const key = try self.artifactKey(prepared.alloc, doc orelse return error.PreparedInputUnavailable);
                     const found = try opened.locateHashed(key, vector_block_mod.keyHash(key), self.metadata.source_sequence, null);
@@ -22074,6 +22114,7 @@ pub const IndexManager = struct {
 
     fn textBuildSpoolDirectory(entry: *const TextIndex) ?[]const u8 {
         if (comptime builtin.os.tag == .freestanding) return null;
+        if (entry.persistent.scratch_requires_encryption) return entry.persistent.scratch_dir;
         return entry.persistent.privateScratchDirectory(std.fs.path.dirname(entry.rebuild_root_path) orelse ".");
     }
 
@@ -22112,6 +22153,7 @@ pub const IndexManager = struct {
                     .doc_scratch_retained_bytes = doc_scratch_retained_bytes,
                     .postings_run_io = if (textBuildSpoolDirectory(entry) != null) entry.io else null,
                     .postings_run_directory = textBuildSpoolDirectory(entry) orelse ".",
+                    .encrypted_postings_runs = entry.persistent.scratch_requires_encryption,
                     .profile_timings = false,
                     .profile_working_set = false,
                     // A versioned index resolves liveness by stored id.
@@ -22575,6 +22617,7 @@ pub const IndexManager = struct {
                         .contribution_cache = self.analysisContributionCache(projection_batch.docs),
                         .postings_run_io = if (textBuildSpoolDirectory(entry) != null) entry.io else null,
                         .postings_run_directory = textBuildSpoolDirectory(entry) orelse ".",
+                        .encrypted_postings_runs = entry.persistent.scratch_requires_encryption,
                         .target_segment_bytes = @max(@as(usize, 1), textSegmentBuildTargetBytes()),
                         .target_build_memory_bytes = @max(@as(usize, 1), textBuildMemoryTargetBytes()),
                         .doc_scratch_retained_bytes = textDocScratchRetainedBytes(),
@@ -22993,9 +23036,26 @@ pub const IndexManager = struct {
         return completed;
     }
 
+    /// Scratch for sparse score reduction and maintenance. Lite namespaces
+    /// share their database file's real parent. Enrolled directories retain
+    /// their runs on the primary volume with a disposable per-run key.
+    pub fn sparseScratchOptions(self: *IndexManager, runtime: ?std.Io, fallback: []const u8) ?@import("../../../spill_sort.zig").Options {
+        const io = runtime orelse return null;
+        const encrypted = self.native_catalog_scratch_encrypted or self.directory_primary_encrypted;
+        const directory = if (self.sparse_backend == .native_catalog)
+            self.native_catalog_scratch_dir orelse return null
+        else if (self.effectiveSparseStorage()) |storage|
+            storage.privateScratchDirectory(if (encrypted) self.base_path else fallback) orelse return null
+        else if (encrypted)
+            self.base_path
+        else
+            fallback;
+        return .{ .io = io, .directory = directory, .encrypted_runs = encrypted, .resource_manager = self.resource_manager };
+    }
+
     pub fn beginSparseCompactionTask(self: *IndexManager) !?SparseCompactionTask {
         for (self.sparse_indexes.items) |*entry| {
-            var task = (try entry.index.beginSegmentCompactionTask(self.alloc, .{ .scratch = if (self.io) |io| .{ .io = io, .directory = self.base_path, .resource_manager = self.resource_manager } else null, .background_publication = true })) orelse continue;
+            var task = (try entry.index.beginSegmentCompactionTask(self.alloc, .{ .scratch = self.sparseScratchOptions(self.io, self.base_path), .background_publication = true })) orelse continue;
             errdefer task.deinit(self.alloc);
             return .{
                 .index_name = try self.alloc.dupe(u8, entry.config.name),
@@ -24792,7 +24852,7 @@ pub const IndexManager = struct {
         if (trimmed.len == 0) return error.InvalidIndexRootPointer;
         if (!validRelativeRepairIndexRoot(name, trimmed)) return error.InvalidIndexRootPointer;
         if (is_v2 and validation == .physical_authority and
-            !try self.relativeIndexRootHasNativePhysicalAuthority(trimmed))
+            !try self.relativeIndexRootHasNativePhysicalAuthority(trimmed, name))
         {
             return error.InvalidIndexRootPointer;
         }
@@ -24819,7 +24879,7 @@ pub const IndexManager = struct {
         );
     }
 
-    fn relativeIndexRootHasNativePhysicalAuthority(self: *const IndexManager, relative_path: []const u8) !bool {
+    fn relativeIndexRootHasNativePhysicalAuthority(self: *const IndexManager, relative_path: []const u8, name: []const u8) !bool {
         if (builtin.os.tag == .freestanding) return false;
         const index_path = try std.fs.path.join(self.alloc, &.{ self.base_path, relative_path });
         defer self.alloc.free(index_path);
@@ -24834,11 +24894,12 @@ pub const IndexManager = struct {
             &.{ index_path, "posting-segments", posting_segment_store_mod.authority_name },
         );
         defer self.alloc.free(marker_path);
+        const expected_authority = posting_segment_store_mod.authorityReceipt(self.postingScope(name));
         const authority = if (self.effectiveDenseStorage()) |storage|
             storage.readFileAlloc(
                 self.alloc,
                 marker_path,
-                posting_segment_store_mod.authority_value.len + 1,
+                expected_authority.length + 1,
             ) catch |err| switch (err) {
                 error.FileNotFound => return false,
                 else => return err,
@@ -24850,14 +24911,14 @@ pub const IndexManager = struct {
                 io_impl.io(),
                 marker_path,
                 self.alloc,
-                .limited(posting_segment_store_mod.authority_value.len + 1),
+                .limited(expected_authority.length + 1),
             ) catch |err| switch (err) {
                 error.FileNotFound => return false,
                 else => return err,
             };
         };
         defer self.alloc.free(authority);
-        return std.mem.eql(u8, authority, posting_segment_store_mod.authority_value);
+        return std.mem.eql(u8, authority, expected_authority.bytes());
     }
 
     /// Algebraic data lives in the primary store, so its physical namespace
@@ -24892,7 +24953,7 @@ pub const IndexManager = struct {
         } else try fs_paths.createDirPathPortable(io, canonical_path);
         const marker_path = try self.activeIndexRootPointerPath(canonical_path);
         defer self.alloc.free(marker_path);
-        const magic = if (try self.relativeIndexRootHasNativePhysicalAuthority(relative_active_path))
+        const magic = if (try self.relativeIndexRootHasNativePhysicalAuthority(relative_active_path, std.fs.path.basename(canonical_path)))
             active_index_root_pointer_magic_v2
         else
             active_index_root_pointer_magic_v1;
@@ -25539,6 +25600,7 @@ pub const IndexManager = struct {
                     .io = self.io,
                     .main_backend = self.text_main_backend,
                     .main_native_catalog_sink = self.text_main_native_catalog_sink,
+                    .directory_text = if (self.directory_text_owner) |parent| .{ .parent = parent, .index_name = cfg.name } else null,
                     .main_lsm_storage = self.effectiveTextMainStorage(),
                     .wal_storage = self.effectiveTextWalStorage(),
                     .main_lsm_options = self.text_main_lsm_options,
@@ -25550,6 +25612,7 @@ pub const IndexManager = struct {
                     .main_no_meta_sync = self.relaxed_split_durability,
                     .wal_no_sync = self.relaxed_split_durability,
                     .scratch_dir = if (self.text_main_backend == .native_catalog) self.native_catalog_scratch_dir else null,
+                    .scratch_requires_encryption = self.native_catalog_scratch_encrypted,
                 };
                 var persistent = openTextPersistentIndexWithRetry(self.alloc, persistent_opts) catch |err| {
                     std.log.warn("full_text open failed step=persistent_open name={s} err={s}", .{
@@ -25822,6 +25885,7 @@ pub const IndexManager = struct {
                     .no_meta_sync = self.relaxed_split_durability,
                 }, .{
                     .backend_options = self.dense_lsm_options,
+                    .posting_scope = self.postingScope(cfg.name),
                     .storage = self.effectiveDenseStorage(),
                     .cache = self.lsm_cache,
                     .root_generation = self.lsm_root_generation,
@@ -25875,6 +25939,7 @@ pub const IndexManager = struct {
                     // LEANN persists its graph beside the empty HBC root
                     // through the configured storage provider.
                     const leann_store = try leann_store_mod.LeannStore.open(self.alloc, self.checkpointIo(), path, .{
+                        .directory_index = if (self.directory_text_owner) |owner| if (owner.index_format.includes(.leann)) .{ .parent = owner, .name = cfg.name } else null else null,
                         .dims = dense_cfg.dims,
                         .metric = dense_cfg.metric,
                         .max_degree = leann_opts.max_degree,
@@ -26113,6 +26178,7 @@ pub const IndexManager = struct {
                 defer self.alloc.free(zpath);
 
                 var index = try sparse_mod.SparseIndex.open(self.alloc, zpath, .{
+                    .directory_index = self.sparseDirectoryOptions(cfg.name),
                     .no_sync = self.relaxed_split_durability,
                     .no_meta_sync = self.relaxed_split_durability,
                     .backend = self.sparse_backend,
@@ -30754,6 +30820,7 @@ pub const IndexManager = struct {
                         .build_memory_target_bytes = target_build_memory_bytes,
                         .postings_run_io = if (textBuildSpoolDirectory(entry) != null) entry.io else null,
                         .postings_run_directory = textBuildSpoolDirectory(entry) orelse ".",
+                        .encrypted_postings_runs = entry.persistent.scratch_requires_encryption,
                         .doc_scratch_retained_bytes = doc_scratch_retained_bytes,
                         .profile_timings = metrics_enabled,
                         .profile_working_set = detailed_profile_enabled,
@@ -34118,7 +34185,12 @@ pub const IndexManager = struct {
             !vectorBlockGenerationExactAtSequence(generation, base)) return error.NotFound;
         const key = try denseVectorArtifactKeyForMetadataAlloc(manager.alloc, entry, metadata);
         defer manager.alloc.free(key);
-        const found = try generation.opened.get(key, base, null);
+        var read_buffer: std.ArrayList(u8) = .empty;
+        defer {
+            std.crypto.secureZero(u8, read_buffer.allocatedSlice());
+            read_buffer.deinit(manager.alloc);
+        }
+        const found = try generation.opened.getWithReadBuffer(key, vector_block_mod.keyHash(key), base, null, &read_buffer, manager.alloc);
         const value = switch (found) {
             .vector => |value| value,
             .missing, .tombstone => return error.NotFound,
@@ -34579,6 +34651,11 @@ pub const IndexManager = struct {
             const shard_count = generation.opened.store.manifest.?.shard_count;
             std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], shard_count, DenseArtifactReadKey.blockLessThan);
             var remaining_count: usize = 0;
+            var read_buffer: std.ArrayList(u8) = .empty;
+            defer {
+                std.crypto.secureZero(u8, read_buffer.allocatedSlice());
+                read_buffer.deinit(manager.alloc);
+            }
             const LocatedRead = struct { artifact: DenseArtifactReadKey, located: vector_block_store_mod.LocatedValue };
             var wave: [64]LocatedRead = undefined;
             var offset: usize = 0;
@@ -34601,7 +34678,7 @@ pub const IndexManager = struct {
                 generation.opened.orderPayloadReadsByLocation(LocatedRead, wave[0..wave_count]);
                 for (wave[0..wave_count]) |read| {
                     const artifact_read = read.artifact;
-                    const value = generation.opened.viewExact(read.located) catch {
+                    const value = generation.opened.viewExactWithReadBuffer(read.located, &read_buffer, manager.alloc) catch {
                         artifact_reads[remaining_count] = artifact_read;
                         remaining_count += 1;
                         continue;

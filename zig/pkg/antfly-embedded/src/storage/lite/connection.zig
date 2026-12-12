@@ -29,6 +29,10 @@ pub const Connection = struct {
     open_mode: db_mod.OpenOptions.OpenMode,
 
     pub const Options = struct {
+        file_key_provider: ?backend.native.FileKeyProvider = null,
+        /// Select a cipher on creation and require it on open.
+        file_cipher: ?backend.native.FileCipherSuite = null,
+        create_default_full_text_index: bool = true,
         fsync: bool = true,
         writer_lock_marker: []const u8 = "",
         reclamation: backend.ReclamationOptions = .{},
@@ -56,13 +60,15 @@ pub const Connection = struct {
 
     fn openWithOptionsOnce(allocator: Allocator, path: []const u8, open_mode: db_mod.OpenOptions.OpenMode, opts: Options) !Connection {
         var lite_backend = try backend.Handle.open(allocator, path, .{
+            .file_key_provider = opts.file_key_provider,
+            .file_cipher = opts.file_cipher,
             .reclamation = opts.reclamation,
             .read_only = openModeRequiresReadOnlyBackends(open_mode),
             .no_sync = !opts.fsync,
         });
         errdefer lite_backend.deinit();
 
-        return try openWithBackend(allocator, path, open_mode, &lite_backend, false);
+        return try openWithBackend(allocator, path, open_mode, &lite_backend, false, false);
     }
 
     /// Opens an existing Lite database or atomically creates a new one. The
@@ -84,7 +90,16 @@ pub const Connection = struct {
     }
 
     pub fn createWithOptions(allocator: Allocator, path: []const u8, exclusive: bool, opts: Options) !Connection {
+        return createGeneration(allocator, path, exclusive, opts, null);
+    }
+
+    /// A portable restore into an existing encrypted target inherits the target
+    /// file key and its current envelope when building the unpublished image.
+    pub fn createGeneration(allocator: Allocator, path: []const u8, exclusive: bool, opts: Options, generation_key: ?*const backend.native.GenerationKey) !Connection {
         var lite_backend = try backend.Handle.createWithOptions(allocator, path, .{
+            .file_key_provider = if (generation_key == null) opts.file_key_provider else null,
+            .generation_key = generation_key,
+            .file_cipher = opts.file_cipher,
             .reclamation = opts.reclamation,
             .exclusive = exclusive,
             .no_sync = !opts.fsync,
@@ -92,7 +107,7 @@ pub const Connection = struct {
         });
         errdefer lite_backend.deinit();
 
-        var connection = try openWithBackend(allocator, path, .writer, &lite_backend, true);
+        var connection = try openWithBackend(allocator, path, .writer, &lite_backend, true, opts.create_default_full_text_index);
         errdefer connection.close();
         try connection.backend.markEmbeddedArtifact();
         return connection;
@@ -109,7 +124,7 @@ pub const Connection = struct {
         if (bytes) |value| {
             const parsed = try std.json.parseFromSlice(catalog.Catalog, a, value, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
-            try catalog.validate(parsed.value);
+            try catalog.validate(a, parsed.value);
             for (parsed.value.tables) |table| {
                 const namespace = try catalog.namespaceAlloc(a, table.id);
                 defer a.free(namespace);
@@ -207,6 +222,7 @@ fn openWithBackend(
     open_mode: db_mod.OpenOptions.OpenMode,
     lite_backend: *backend.Handle,
     create: bool,
+    create_default_full_text_index: bool,
 ) !Connection {
     const identity = identityOpenOptions(create);
     var opts = db_mod.OpenOptions{
@@ -219,9 +235,7 @@ fn openWithBackend(
     var db = try db_mod.DB.open(allocator, path, opts);
     errdefer db.close();
 
-    if (create) {
-        try provisionDefaultFullTextIndex(&db);
-    }
+    if (create_default_full_text_index) try provisionDefaultFullTextIndex(&db);
 
     const moved_backend = lite_backend.*;
     lite_backend.* = undefined;

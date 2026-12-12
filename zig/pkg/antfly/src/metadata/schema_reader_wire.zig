@@ -68,6 +68,33 @@ pub fn requiresTruncatePreparation(bytes: []const u8) bool {
     return requiresMarker(bytes, "truncate_preparation");
 }
 
+pub fn requiresRestoreAudienceBindings(bytes: []const u8) bool {
+    return requiresMarker(bytes, "audience_bindings");
+}
+
+pub fn requiresRestoreSingleAudienceBinding(bytes: []const u8) bool {
+    return requiresMarkerProjection(bytes, "audience_bindings", .single_item_array);
+}
+
+pub fn requiresNativeRestoreMldsa87(bytes: []const u8) bool {
+    return requiresMarker(bytes, "native_restore_mldsa87");
+}
+
+test "restore staging metadata selector finds singleton audience bindings" {
+    for ([_][]const u8{
+        "{}",
+        "{\"audience_bindings\":null}",
+        "{\"audience_bindings\":[]}",
+        "{\"audience_bindings\":[{},{}]}",
+        "{\"schema_json\":\"audience_bindings\",\"other\":[{}]}",
+    }) |legacy| try std.testing.expect(!requiresRestoreSingleAudienceBinding(legacy));
+    for ([_][]const u8{
+        "{\"plan\":{\"audience_bindings\":[{\"source_table\":7,\"target_table\":17}]}}",
+        "{\"audience_\\u0062indings\":[{}]}",
+        "{\"audience_bindings\":[}",
+    }) |current| try std.testing.expect(requiresRestoreSingleAudienceBinding(current));
+}
+
 pub fn requiresCoupledSchemaPolicy(bytes: []const u8) bool {
     return requiresMarker(bytes, "schema_pair") or requiresMarker(bytes, "policy_pair");
 }
@@ -399,13 +426,17 @@ pub fn requiresInitialCounterEffects(bytes: []const u8) bool {
 }
 
 fn requiresMarker(bytes: []const u8, comptime marker: []const u8) bool {
+    return requiresMarkerProjection(bytes, marker, .marker);
+}
+
+fn requiresMarkerProjection(bytes: []const u8, comptime marker: []const u8, comptime projection: Projection) bool {
     if (bytes.len > 64 * 1024 * 1024) return true;
     var buffer: [4096]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&buffer);
     var scanner = std.json.Scanner.initCompleteInput(fixed.allocator(), bytes);
     defer scanner.deinit();
     if ((scanner.peekNextTokenType() catch return true) != .object_begin) return true;
-    if (walk(void, .marker, marker, &scanner, fixed.allocator(), 0) catch return true) return true;
+    if (walk(void, projection, marker, &scanner, fixed.allocator(), 0) catch return true) return true;
     return (scanner.next() catch return true) != .end_of_document;
 }
 
@@ -426,7 +457,7 @@ pub fn validatePublication(comptime Requirements: type, bytes: []const u8) !void
     };
 }
 
-const Projection = enum { marker, validate, newer_readers, document_view_readers };
+const Projection = enum { marker, single_item_array, validate, newer_readers, document_view_readers };
 
 /// Project only authoritative requirement objects; encoded schemas and row
 /// strings are skipped without allocation. Invalid envelopes stay conservative.
@@ -526,6 +557,18 @@ fn walk(comptime Requirements: type, comptime mode: Projection, comptime marker_
                 }
                 if (marker == .non_null and try scanner.peekNextTokenType() != .null) {
                     if (comptime mode == .marker) return true;
+                    if (comptime mode == .single_item_array) {
+                        if ((try scanner.next()) != .array_begin) return error.InvalidMetadataTransitionEncoding;
+                        if (try scanner.peekNextTokenType() == .array_end) {
+                            _ = try scanner.next();
+                            continue;
+                        }
+                        try scanner.skipValue();
+                        if (try scanner.peekNextTokenType() == .array_end) return true;
+                        while (try scanner.peekNextTokenType() != .array_end) try scanner.skipValue();
+                        _ = try scanner.next();
+                        continue;
+                    }
                     const requirement = std.json.innerParse(Requirements, alloc, scanner, .{ .allocate = .alloc_if_needed, .max_value_len = 1024 }) catch
                         return error.InvalidSchemaReaderRequirements;
                     if (comptime mode == .newer_readers) {

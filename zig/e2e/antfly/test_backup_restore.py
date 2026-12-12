@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -578,15 +579,28 @@ def _create_cluster_table_when_admitted(
                 timeout=remaining,
             )
             cluster.assert_processes_alive()
-            if (
+            outcome = last_response.headers.get("X-Antfly-Raft-Mutation-Outcome")
+            unknown = (
                 last_response.status_code == 409
-                and last_response.headers.get("X-Antfly-Raft-Mutation-Outcome")
-                == "unknown-v1"
+                and outcome == "unknown-v1"
                 and last_response.headers.get(
                     "X-Antfly-Metadata-Mutation-Not-Admitted", ""
                 ).lower()
                 != "true"
-            ):
+            )
+            committed_statuses = {
+                "committed-visibility-pending-v1": "committed_visibility_pending",
+                "committed-repair-required-v1": "committed_repair_required",
+            }
+            committed = (
+                last_response.status_code == 202 and outcome in committed_statuses
+            )
+            if committed:
+                receipt = _check_response(last_response)
+                assert receipt.get("status") == committed_statuses[outcome], (
+                    f"table create cannot be reconciled from this receipt: {receipt}"
+                )
+            if unknown or committed:
                 # A durable proposal may have committed. Never send another
                 # POST, even when visibility is delayed or reads are shed.
                 while True:
@@ -1217,12 +1231,16 @@ class ThreeByThreeBackupCluster:
         binary: str,
         *,
         online_merge_enabled: bool | None = None,
+        root_parent: Path | None = None,
+        data_volumes: tuple[Path, Path, Path] | None = None,
         backend="raft",
         automatic_split_bytes: int | None = None,
         metadata_binary: str | None = None,
         data_binary: str | None = None,
         cli_binary: str | None = None,
+        protect_primary: bool = False,
     ):
+        self.binary = binary
         self.metadata_command_prefix = (
             (metadata_binary,) if metadata_binary else (binary, "metadata")
         )
@@ -1239,10 +1257,28 @@ class ThreeByThreeBackupCluster:
         self.table_ids: dict[str, int] = {}
         with ExitStack() as setup:
             self.tempdir = tempfile.TemporaryDirectory(
-                prefix="antfly-zig-metadata-backup-e2e-"
+                prefix="antfly-zig-metadata-backup-e2e-", dir=root_parent
             )
             setup.callback(self.tempdir.cleanup)
             self.root = Path(self.tempdir.name)
+            primary_env = "ANTFLY_QUEPAXA_PRIMARY_KEYRING"
+            if (
+                backend == "quepaxa"
+                and protect_primary
+                and not self.process_env.get(primary_env)
+            ):
+                keyring = self.root / "primary-keyring.json"
+                keyring.touch(mode=0o600)
+                keyring.write_text(
+                    json.dumps(
+                        {
+                            "active": "test",
+                            "keys": [{"id": "test", "key": secrets.token_hex(32)}],
+                        }
+                    )
+                )
+                self.process_env[primary_env] = str(keyring)
+            self.data_volumes = data_volumes or (self.root, self.root, self.root)
             self.port_reservations = LoopbackPortReservations(self.host)
             setup.callback(self.port_reservations.close)
 
@@ -1404,6 +1440,12 @@ class ThreeByThreeBackupCluster:
     def _data_node_command(
         self, node_id: int, api_port: int, peer_port: int
     ) -> list[str]:
+        volume_index = node_id - 4
+        volume = (
+            self.data_volumes[volume_index]
+            if 0 <= volume_index < len(self.data_volumes)
+            else self.root
+        )
         command = [
             *self.data_command_prefix,
             "--config",
@@ -1425,19 +1467,22 @@ class ThreeByThreeBackupCluster:
             "--health",
             "false",
             "--data-dir",
-            str(self.root / f"data-{node_id}"),
+            str(volume / f"data-{node_id}"),
             "--replica-root-dir",
-            str(self.root / f"data-{node_id}-replicas"),
+            str(volume / f"data-{node_id}-replicas"),
             "--replica-catalog-path",
-            str(self.root / f"data-{node_id}-catalog.txt"),
+            str(volume / f"data-{node_id}-catalog.txt"),
             "--snapshot-root-dir",
-            str(self.root / f"data-{node_id}-snapshots"),
+            str(volume / f"data-{node_id}-snapshots"),
         ]
         for url in self.metadata_admin_urls:
             command.extend(["--metadata-api", url])
         if self.backend == "quepaxa":
             command.append("--quepaxa-data")
         return command
+
+    def _metadata_listener_ports(self, index):
+        return (self.metadata_raft_ports[index], self.metadata_admin_ports[index])
 
     @contextmanager
     def additional_data_frontend(self):
@@ -1477,7 +1522,7 @@ class ThreeByThreeBackupCluster:
         for i in range(3):
             command = self._metadata_command(i + 1)
             proc = self.port_reservations.handoff_to(
-                (self.metadata_raft_ports[i], self.metadata_admin_ports[i]),
+                self._metadata_listener_ports(i),
                 lambda command=command, log_file=self.metadata_log_files[i]: (
                     subprocess.Popen(
                         debuggable_command(command),
@@ -1582,7 +1627,7 @@ class ThreeByThreeBackupCluster:
     def metadata_ready_path(self) -> str:
         return "/readyz" if self.backend == "quepaxa" else "/metadata/v1/status"
 
-    def _enroll_store_roots(self) -> None:
+    def _enroll_store_roots(self, *, prepare_pq: bool = False) -> None:
         target = 0
         if self.backend == "raft":
             leader = self.metadata_stable_leader_id(timeout_s=30)
@@ -1601,9 +1646,9 @@ class ThreeByThreeBackupCluster:
                     self.cli_binary,
                     "internal",
                     "store-root",
-                    "proof",
+                    "prepare-pq-enrollment" if prepare_pq else "proof",
                     "--replica-root-dir",
-                    str(self.root / f"data-{node_id}-replicas"),
+                    str(self.data_volumes[node_id - 4] / f"data-{node_id}-replicas"),
                     "--metadata-incarnation",
                     incarnation,
                     "--node-id",
@@ -1922,7 +1967,7 @@ class ThreeByThreeBackupCluster:
         assert procs[index].poll() is not None, "restart requires a stopped node"
         if metadata:
             command = self._metadata_command(index + 1, recover=True)
-            ports = (self.metadata_raft_ports[index], self.metadata_admin_ports[index])
+            ports = self._metadata_listener_ports(index)
             log = self.metadata_log_files[index]
             url, path = self.metadata_admin_urls[index], self.metadata_ready_path
         else:
@@ -3099,7 +3144,7 @@ def _replication_backends(**options):
 both_replication_backends = _replication_backends()
 
 
-@both_replication_backends
+@_replication_backends(protect_primary=True)
 def test_three_by_three_automatically_admits_online_document_merge(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
@@ -3113,7 +3158,7 @@ def test_three_by_three_explicitly_enables_online_merge(
     _exercise_online_document_merge(three_by_three_backup_cluster)
 
 
-@_replication_backends(automatic_split_bytes=32 * 1024)
+@_replication_backends(automatic_split_bytes=32 * 1024, protect_primary=True)
 def test_three_by_three_automatically_splits_oversized_shard(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
@@ -3160,6 +3205,21 @@ def test_three_by_three_automatically_splits_oversized_shard(
             process.kill()
         for process in cluster.data_procs:
             process.wait(timeout=10)
+        if cluster.backend == "quepaxa":
+            sentinels = [
+                rows[key]["payload"].encode() for key in ("doc:000", "doc:095")
+            ]
+            for node, volume in enumerate(cluster.data_volumes, start=4):
+                for group in split[1]:
+                    group_root = volume / f"data-{node}-replicas" / f"group-{group}"
+                    primary = group_root / "table-db"
+                    assert (group_root / "table-directory-key.enrolled").is_file()
+                    assert (primary / "directory.key").is_file()
+                    assert (primary / "change_journal" / "directory.key").is_file()
+                    for path in primary.rglob("*"):
+                        if path.is_file():
+                            contents = path.read_bytes()
+                            assert all(term not in contents for term in sentinels), path
         for index in range(2):
             cluster.restart_crashed_node(metadata=False, index=index)
 
@@ -3193,6 +3253,701 @@ def test_three_by_three_cluster_backup_restore_through_metadata_public_api(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
     _three_by_three_cluster_backup_restore(three_by_three_backup_cluster)
+
+
+def _restore_fresh_tables(
+    cluster,
+    session,
+    repository,
+    *,
+    request_key,
+    before_wait=None,
+    restore_mode="fail_if_exists",
+):
+    def admit_restore():
+        for index, base in enumerate(cluster.metadata_public_urls):
+            response = session.post(
+                f"{base}/restore",
+                json={**repository, "restore_mode": restore_mode},
+                headers={"Idempotency-Key": request_key},
+                timeout=5,
+            )
+            if _is_metadata_not_leader_response(response):
+                continue
+            assert response.status_code == 202, response.text
+            return response.json()["job_id"], index
+        return None
+
+    admitted = wait_until(admit_restore, timeout_s=45, interval_s=0.25)
+    assert admitted is not None, cluster.debug_logs()
+    job_id, owner_index = admitted
+
+    def read_job():
+        for index, base in enumerate(cluster.metadata_public_urls):
+            if cluster.metadata_procs[index].poll() is not None:
+                continue
+            try:
+                response = session.get(f"{base}/restore/jobs/{job_id}", timeout=3)
+            except requests.RequestException:
+                continue
+            if response.status_code in (404, 503):
+                continue
+            return _check_response(response)
+        return None
+
+    terminal = ("succeeded", "failed", "cancelled")
+    if before_wait is not None:
+        before_wait(read_job, terminal, owner_index)
+
+    completed = wait_until(
+        read_job,
+        ready_when=lambda job: job is not None and job["phase"] in terminal,
+        timeout_s=120,
+        interval_s=0.25,
+    )
+    assert completed and completed["phase"] == "succeeded", (
+        f"restore={completed!r}\n{cluster.debug_logs()}"
+    )
+    return completed
+
+
+def _indexed_body_schema() -> dict:
+    return {
+        "storage_mode": "relational",
+        "default_type": "row",
+        "document_schemas": {
+            "row": {
+                "schema": {
+                    "type": "object",
+                    "properties": {"body": {"type": "string"}},
+                    "required": ["body"],
+                    "additionalProperties": False,
+                }
+            }
+        },
+        "relational_indexes": [{"name": "by_body", "keys": [{"column": "body"}]}],
+    }
+
+
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+)
+@pytest.mark.parametrize(
+    ("storage_mode", "fail_over_restore", "replace_live"),
+    [
+        pytest.param("document", False, False, id="document"),
+        pytest.param("relational", False, False, id="relational"),
+        pytest.param("document", True, False, id="document-restore-failover"),
+        pytest.param("relational", True, False, id="relational-restore-failover"),
+        pytest.param("document", False, True, id="document-data-key-rotation"),
+        pytest.param("relational", True, True, id="relational-data-key-rotation"),
+    ],
+)
+def test_quepaxa_encrypted_replica_survives_cold_restart(
+    tmp_path, monkeypatch, storage_mode, fail_over_restore, replace_live
+):
+    def write_keyring(name, key_id="journal"):
+        path = tmp_path / name
+        path.touch(mode=0o600)
+        path.write_text(
+            json.dumps(
+                {
+                    "active": key_id,
+                    "keys": [{"id": key_id, "key": secrets.token_hex(32)}],
+                }
+            )
+        )
+        return path
+
+    ring = write_keyring("journal.json")
+    metadata_ring = write_keyring("metadata.json")
+    next_metadata_ring = write_keyring("metadata-next.json", "metadata-next")
+    wrong_ring = write_keyring("wrong.json")
+    data_ring = write_keyring("data-projection.json")
+    primary_ring = write_keyring("table-primary.json")
+    next_primary_ring = write_keyring("table-primary-next.json", "table-next")
+    snapshot_ring = write_keyring("data-snapshot.json", "transfer")
+    journal_keyring = "ANTFLY_QUEPAXA_WAL_KEYRING"
+    metadata_keyring = "ANTFLY_QUEPAXA_METADATA_KEYRING"
+    data_keyring = "ANTFLY_QUEPAXA_DATA_KEYRING"
+    primary_keyring = "ANTFLY_QUEPAXA_PRIMARY_KEYRING"
+    snapshot_keyring = "ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING"
+    snapshot_scope = "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"
+    monkeypatch.setenv(journal_keyring, str(ring))
+    monkeypatch.setenv(metadata_keyring, str(metadata_ring))
+    monkeypatch.setenv(data_keyring, str(data_ring))
+    monkeypatch.setenv(primary_keyring, str(primary_ring))
+    monkeypatch.setenv(snapshot_keyring, str(snapshot_ring))
+    monkeypatch.setenv(snapshot_scope, secrets.token_hex(16))
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    cluster = ThreeByThreeBackupCluster(binary, backend="quepaxa")
+    try:
+        table = f"encrypted_journal_{time.time_ns()}"
+        marker = "quepaxa-private-" + secrets.token_hex(32)
+        text_term = "privateterm" + secrets.token_hex(16)
+        row = {"body": marker}
+        if storage_mode == "document":
+            row["content"] = text_term
+        definition = {"num_shards": 1}
+        if storage_mode == "relational":
+            definition["schema"] = _indexed_body_schema()
+        with requests.Session() as session:
+            _create_cluster_table_when_admitted(cluster, session, table, definition)
+            topology = wait_until(
+                lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                timeout_s=90.0,
+            )
+            assert topology is not None, cluster.debug_logs()
+            (group,) = topology[1]
+            if storage_mode == "relational":
+                url = f"{cluster.data_api_urls[0]}/tables/{table}"
+                schema_version = _check_response(session.get(url, timeout=10))[
+                    "schema"
+                ]["version"]
+                response = session.post(
+                    f"{url}/rows/mutate",
+                    json={
+                        "schema_version": schema_version,
+                        "mutations": [
+                            {"key": "retained", "expected_version": "0", "row": row}
+                        ],
+                        "sync_level": "write",
+                    },
+                    timeout=30,
+                )
+                assert response.status_code == 201, response.text
+            else:
+                _batch_cluster_docs_when_writable(
+                    cluster, session, table, inserts={"retained": row}
+                )
+
+            def search_retained(api_url):
+                response = session.post(
+                    f"{api_url}/tables/{table}/query",
+                    json={
+                        "full_text_search": {
+                            "match": {"field": "content", "text": text_term}
+                        },
+                        "limit": 5,
+                    },
+                    timeout=3,
+                )
+                if response.status_code in (404, 409, 503):
+                    return False
+                results = _check_response(response)["responses"]
+                return any(
+                    hit["_id"] == "retained"
+                    for result in results
+                    for hit in result.get("hits", {}).get("hits", [])
+                )
+
+            if storage_mode == "document":
+                for api_url in cluster.data_api_urls:
+                    assert wait_until(
+                        lambda: search_retained(api_url), timeout_s=30.0
+                    ), cluster.debug_logs()
+
+            def read_retained(api_url):
+                if storage_mode == "document":
+                    return _lookup_doc_from_url(session, api_url, table, "retained")
+                response = session.post(
+                    f"{api_url}/tables/{table}/rows/query",
+                    json={
+                        "schema_version": schema_version,
+                        "index": "by_body",
+                        "fields": ["body"],
+                        "limit": 1,
+                        "lower": {"values": [marker]},
+                        "upper": {"values": [marker]},
+                    },
+                    timeout=3,
+                )
+                if response.status_code in (404, 409, 503):
+                    return None
+                assert response.status_code == 200, response.text
+                rows = [json.loads(line) for line in response.text.splitlines()]
+                return rows[0]["row"] if rows else None
+
+            catalog_id = (1 << 63) | 1
+            catalog_kind = int.from_bytes(b"AFMCATL1", "big")
+            scope = cluster.catalog_incarnation.encode().hex()
+
+            def verify_key(root, owner, keyring, expected_id="journal"):
+                verified = subprocess.run(
+                    [
+                        binary,
+                        "storage",
+                        "verify-directory-key",
+                        root / "directory.key",
+                        owner,
+                        keyring,
+                    ],
+                    capture_output=True,
+                    timeout=10,
+                )
+                if expected_id is None:
+                    assert verified.returncode > 0, verified.stderr.decode(
+                        errors="replace"
+                    )
+                    return None
+                assert verified.returncode == 0, verified.stderr.decode(
+                    errors="replace"
+                )
+                report = json.loads(verified.stdout)
+                assert report["wrapping_key_id"] == expected_id
+                return report
+
+            for node in range(1, 4):
+                root = cluster.root / f"metadata-{node}-replicas"
+                for relative_path, purpose, keyring in (
+                    ("wal", "quepaxa-wal", ring),
+                    (
+                        "metadata/metadata-apply-store",
+                        "quepaxa-metadata",
+                        metadata_ring,
+                    ),
+                ):
+                    owner = f"{purpose}/{scope}/{catalog_kind}/{catalog_id}/1/{node}"
+                    verify_key(root / relative_path, owner, keyring)
+
+            cluster.metadata_procs[0].kill()
+            cluster.metadata_procs[0].wait(timeout=10)
+            recovery_command = debuggable_command(
+                cluster._metadata_command(1, recover=True)
+            )
+
+            def assert_recovery_rejected(env, command=recovery_command):
+                rejected = subprocess.run(
+                    command,
+                    env=env,
+                    cwd=REPO_ROOT,
+                    capture_output=True,
+                    timeout=10,
+                )
+                assert rejected.returncode > 0, rejected.stderr.decode(errors="replace")
+
+            for variable in (journal_keyring, metadata_keyring):
+                env = dict(cluster.process_env)
+                del env[variable]
+                assert_recovery_rejected(env)
+                env[variable] = str(wrong_ring)
+                assert_recovery_rejected(env)
+
+            projection = (
+                cluster.root
+                / "metadata-1-replicas"
+                / "metadata"
+                / "metadata-apply-store"
+            )
+            segments = list((projection / "wal").glob("*.log"))
+            assert segments
+            assert all(table.encode() not in path.read_bytes() for path in segments)
+            retained_projection = projection.with_name("retained-projection")
+            projection.rename(retained_projection)
+            try:
+                assert_recovery_rejected(cluster.process_env)
+                assert not projection.exists()
+            finally:
+                retained_projection.rename(projection)
+
+            owner = f"quepaxa-metadata/{scope}/{catalog_kind}/{catalog_id}/1/1"
+            rewrapped = subprocess.run(
+                [
+                    binary,
+                    "storage",
+                    "rewrap-directory-primary",
+                    projection,
+                    owner,
+                    metadata_ring,
+                    next_metadata_ring,
+                ],
+                capture_output=True,
+                timeout=10,
+            )
+            assert rewrapped.returncode == 0, rewrapped.stderr.decode(errors="replace")
+            assert_recovery_rejected(cluster.process_env)
+            cluster.process_env[metadata_keyring] = str(next_metadata_ring)
+            cluster.restart_crashed_node(metadata=True, index=0)
+
+            for process in cluster.data_procs:
+                process.kill()
+            for process in cluster.data_procs:
+                process.wait(timeout=10)
+
+            def table_stores(root, group, identity):
+                group_root = root / f"group-{group}"
+                primary = group_root / "table-db"
+                assert (group_root / "table-directory-key.enrolled").is_file()
+                primary_owner = hashlib.sha256(
+                    b"antfly/embedded/directory-table-owner/v1\x00"
+                    + b"antfly/quepaxa/table-root/v1/"
+                    + identity[12:28].hex().encode()
+                    + group.to_bytes(8, "little")
+                ).hexdigest()
+                journal_owner = hashlib.sha256(
+                    b"antfly/quepaxa/change-journal/v1\x00" + primary_owner.encode()
+                ).hexdigest()
+                return (
+                    (primary, primary_owner),
+                    (primary / "change_journal", journal_owner),
+                )
+
+            primary_stores = []
+            original_store_ids = set()
+            for node in range(4, 7):
+                root = cluster.root / f"data-{node}-replicas"
+                journal = root / f"group-{group}" / f"node-{node}" / "wal"
+                assert (journal / "directory.key").is_file()
+                assert (journal / "wal.protection").is_file()
+                projection = root / "data-apply-groups" / f"group-{group}"
+                identity = (root / "root_identity.checkpoint").read_bytes()
+                assert identity.startswith(b"AFROOTI1") and len(identity) == 32
+                owner = f"antfly/data-raft/apply/v1/{identity[12:28].hex()}"
+                verify_key(root / "data-apply-store", owner + "/root", data_ring)
+                verify_key(projection, f"{owner}/group-{group}", data_ring)
+                stores = table_stores(root, group, identity)
+                primary = stores[0][0]
+                primary_stores.append(stores)
+                for path, directory_owner in stores:
+                    receipt = verify_key(path, directory_owner, primary_ring)
+                    original_store_ids.add(receipt["store_id"])
+                if storage_mode == "document":
+                    index_root = primary / "indexes" / "full_text_index_v0"
+                    segments = set((index_root / "segments").glob("*.seg"))
+                    assert segments, f"missing text segment under {index_root}"
+                    for path in index_root.rglob("*"):
+                        if not path.is_file():
+                            continue
+                        contents = path.read_bytes()
+                        if path in segments:
+                            # AFSR v1 places its 84-byte footer after the pages.
+                            assert contents[-84:-79] == b"AFSR\x01", path
+                        assert text_term.encode() not in contents, path
+                for store in (journal, projection, primary):
+                    segments = list((store / "wal").glob("*.log"))
+                    assert segments
+                    assert all(
+                        marker.encode() not in path.read_bytes() for path in segments
+                    )
+
+            data_command = debuggable_command(cluster._data_command(0))
+            env = {**cluster.process_env, data_keyring: str(wrong_ring)}
+            assert_recovery_rejected(env, data_command)
+            for variable in (data_keyring, snapshot_keyring, snapshot_scope):
+                del env[variable]
+            assert_recovery_rejected(env, data_command)
+
+            for index in range(3):
+                cluster.restart_crashed_node(metadata=False, index=index)
+            for api_url in cluster.data_api_urls:
+                assert wait_until(
+                    lambda: read_retained(api_url),
+                    ready_when=lambda found: (
+                        found is not None and found.get("body") == marker
+                    ),
+                    timeout_s=30.0,
+                ), cluster.debug_logs()
+                if storage_mode == "document":
+                    assert wait_until(
+                        lambda: search_retained(api_url), timeout_s=30.0
+                    ), cluster.debug_logs()
+            backup_root = cluster.root / "before-rewrap"
+            backup_id = "before-rewrap"
+            repository = {
+                "backup_id": backup_id,
+                "location": _file_location(backup_root),
+                "connection": BACKUP_CONNECTION,
+            }
+            backup = _check_response(
+                session.post(
+                    f"{cluster.backup_url(timeout_s=30)}/backup",
+                    json={**repository, "format": "native", "table_names": [table]},
+                    timeout=60,
+                )
+            )
+            assert backup["status"] == "completed", backup
+            aggregate = json.loads(
+                (backup_root / f"{backup_id}-cluster-metadata.json").read_text()
+            )
+            (entry,) = aggregate["tables"]
+            manifest = json.loads(
+                (backup_root / f"{entry['table_backup_id']}-metadata.json").read_text()
+            )
+            (shard,) = manifest["shards"]
+            archived = backup_root / shard["snapshot_path"] / "primary-lsm"
+            archived_envelope = (archived / "directory.key").read_bytes()
+            (archive_owner,) = [
+                owner
+                for (primary, owner), _ in primary_stores
+                if (primary / "directory.key").read_bytes() == archived_envelope
+            ]
+
+            for index, stores in enumerate(primary_stores):
+                process = cluster.data_procs[index]
+                process.kill()
+                process.wait(timeout=10)
+                survivor = cluster.data_api_urls[(index + 1) % 3]
+                assert wait_until(
+                    lambda: read_retained(survivor),
+                    ready_when=lambda found: (
+                        found is not None and found.get("body") == marker
+                    ),
+                    timeout_s=30,
+                ), cluster.debug_logs()
+
+                for path, directory_owner in stores:
+                    before = verify_key(path, directory_owner, primary_ring)
+                    for _ in range(2):
+                        result = subprocess.run(
+                            [
+                                binary,
+                                "storage",
+                                "rewrap-directory-primary",
+                                path,
+                                directory_owner,
+                                primary_ring,
+                                next_primary_ring,
+                            ],
+                            capture_output=True,
+                            timeout=10,
+                        )
+                        assert result.returncode == 0, result.stderr.decode(
+                            errors="replace"
+                        )
+                    after = verify_key(
+                        path, directory_owner, next_primary_ring, "table-next"
+                    )
+                    assert after["sha256"] != before["sha256"]
+                    for field in ("store_id", "index_format", "required_wal_cipher"):
+                        assert after[field] == before[field]
+                    verify_key(path, directory_owner, primary_ring, None)
+                cluster.process_env[primary_keyring] = str(next_primary_ring)
+                cluster.restart_crashed_node(metadata=False, index=index)
+                assert wait_until(
+                    lambda: read_retained(cluster.data_api_urls[index]),
+                    ready_when=lambda found: (
+                        found is not None and found.get("body") == marker
+                    ),
+                    timeout_s=30,
+                ), cluster.debug_logs()
+
+            assert (archived / "directory.key").read_bytes() == archived_envelope
+            verify_key(archived, archive_owner, primary_ring)
+            verify_key(archived, archive_owner, next_primary_ring, None)
+
+            if not replace_live:
+                _delete_cluster_table_and_observe(cluster, session, table, *topology)
+            next_only = json.loads(next_primary_ring.read_text())
+            recovery_ring = {
+                **next_only,
+                "keys": next_only["keys"]
+                + json.loads(primary_ring.read_text())["keys"],
+            }
+
+            def replace_keyring(contents):
+                candidate = next_primary_ring.with_suffix(".pending")
+                candidate.touch(mode=0o600)
+                candidate.write_text(json.dumps(contents))
+                candidate.replace(next_primary_ring)
+
+            waiting_job = None
+            offline_metadata = None
+
+            def verify_pending_publication():
+                for base in cluster.data_api_urls:
+                    response = session.get(f"{base}/tables/{table}", timeout=5)
+                    if replace_live:
+                        current = _check_response(response)
+                        assert int(current["table_id"]) == topology[0], current
+                        assert read_retained(base)["body"] == marker
+                    else:
+                        assert response.status_code == 404, response.text
+
+            def supply_historical_key_after_rejection(read_job, terminal, owner_index):
+                nonlocal waiting_job, offline_metadata
+
+                def wait_for_key_rejection(after_attempt):
+                    def missing_key_observed():
+                        job = read_job()
+                        assert job is None or job["phase"] not in terminal, job
+                        if (
+                            job
+                            and job["phase"] == "running"
+                            and job["attempt_id"] > after_attempt
+                            and job.get("error")
+                            == "NativeBackupRestoreKeyringUnavailable"
+                        ):
+                            return job
+                        return None
+
+                    job = wait_until(
+                        missing_key_observed, timeout_s=45, interval_s=0.25
+                    )
+                    assert job, cluster.debug_logs()
+                    return job
+
+                waiting_job = wait_for_key_rejection(0)
+                verify_pending_publication()
+                if fail_over_restore:
+                    owner = cluster.metadata_procs[owner_index]
+                    owner.kill()
+                    owner.wait(timeout=10)
+                    offline_metadata = owner_index
+                    recovered_job = wait_for_key_rejection(waiting_job["attempt_id"])
+                    assert recovered_job["job_id"] == waiting_job["job_id"], (
+                        recovered_job
+                    )
+                    waiting_job = recovered_job
+                    verify_pending_publication()
+                replace_keyring(recovery_ring)
+
+            try:
+                restored = _restore_fresh_tables(
+                    cluster,
+                    session,
+                    repository,
+                    request_key="rewrapped-table-recovery",
+                    before_wait=supply_historical_key_after_rejection,
+                    restore_mode="overwrite" if replace_live else "fail_if_exists",
+                )
+                assert waiting_job is not None
+                assert restored["attempt_id"] == waiting_job["attempt_id"], restored
+                assert "error" not in restored, restored
+                assert restored["result"]["committed_table_count"] == 1, restored
+                if offline_metadata is not None:
+                    cluster.restart_crashed_node(metadata=True, index=offline_metadata)
+                assert wait_until(
+                    lambda: cluster.refresh_table_identity(table), timeout_s=30
+                ), cluster.debug_logs()
+                restored_topology = wait_until(
+                    lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                    timeout_s=90,
+                )
+                assert restored_topology is not None, cluster.debug_logs()
+                assert restored_topology[0] != topology[0]
+                assert restored_topology[1].isdisjoint(topology[1])
+            finally:
+                replace_keyring(next_only)
+
+            for process in cluster.data_procs:
+                process.kill()
+            for process in cluster.data_procs:
+                process.wait(timeout=10)
+            (restored_group,) = restored_topology[1]
+            replacement_store_ids = set()
+            retirement_copies = []
+            retirement_roots = [archived.resolve()]
+
+            def record_directory_key(ref, path, owner, profile, digest):
+                retirement_copies.append(
+                    {
+                        "ref": ref,
+                        "format": "directory_key",
+                        "path": str((path / "directory.key").resolve()),
+                        "owner": owner,
+                        "recovery_profile": profile,
+                        "sha256": digest,
+                    }
+                )
+
+            record_directory_key(
+                "retained-primary",
+                archived,
+                archive_owner,
+                "historical",
+                hashlib.sha256(archived_envelope).hexdigest(),
+            )
+            for node in range(4, 7):
+                root = cluster.root / f"data-{node}-replicas"
+                identity = (root / "root_identity.checkpoint").read_bytes()
+                stores = table_stores(root, restored_group, identity)
+                retirement_roots.append(stores[0][0].resolve())
+                for path, directory_owner in stores:
+                    receipt = verify_key(
+                        path, directory_owner, next_primary_ring, "table-next"
+                    )
+                    verify_key(path, directory_owner, primary_ring, None)
+                    replacement_store_ids.add(receipt["store_id"])
+                    record_directory_key(
+                        f"voter-{node}-{path.name}",
+                        path,
+                        directory_owner,
+                        "successor",
+                        receipt["sha256"],
+                    )
+            assert len(original_store_ids) == len(replacement_store_ids) == 6
+            assert original_store_ids.isdisjoint(replacement_store_ids)
+            if replace_live:
+                inventory = tmp_path / "directory-retention.json"
+                profiles = tmp_path / "directory-recovery-profiles.json"
+                profiles.write_text(
+                    json.dumps(
+                        {
+                            "historical": {"keyring": str(primary_ring)},
+                            "successor": {"keyring": str(next_primary_ring)},
+                        }
+                    )
+                )
+                command = [
+                    sys.executable,
+                    "-B",
+                    REPO_ROOT.parent / "scripts" / "verify_retained_backup_keys.py",
+                    inventory,
+                    "--antfly",
+                    binary,
+                    "--retiring-key",
+                    "journal",
+                    "--keyring-profiles",
+                    profiles,
+                ]
+                for root in retirement_roots:
+                    command.extend(("--directory-envelope-root", root))
+
+                def audit(copies, expected_exit):
+                    inventory.write_text(json.dumps({"version": 1, "copies": copies}))
+                    result = subprocess.run(command, capture_output=True, timeout=30)
+                    assert result.returncode == expected_exit, (
+                        result.returncode,
+                        result.stdout,
+                        result.stderr,
+                    )
+                    return json.loads(result.stdout)
+
+                report = audit(retirement_copies, 1)
+                assert {
+                    entry["ref"]
+                    for entry in report["copies"]
+                    if entry["status"] == "requires_key"
+                } == {"retained-primary"}
+                assert [
+                    (root["status"], root["envelope_count"])
+                    for root in report["directory_envelope_coverage"]
+                ] == [("verified", 1), *[("verified", 2)] * 3]
+                report = audit(retirement_copies[1:], 2)
+                assert report["directory_envelope_coverage"][0][
+                    "unlisted_envelopes"
+                ] == ["directory.key"]
+                report = audit(retirement_copies[:-1], 2)
+                assert report["directory_envelope_coverage"][-1][
+                    "unlisted_envelopes"
+                ] == ["change_journal/directory.key"]
+            for index in range(3):
+                cluster.restart_crashed_node(metadata=False, index=index)
+            for api_url in cluster.data_api_urls:
+                assert wait_until(
+                    lambda: read_retained(api_url),
+                    ready_when=lambda found: (
+                        found is not None and found.get("body") == marker
+                    ),
+                    timeout_s=30,
+                ), cluster.debug_logs()
+                if storage_mode == "document":
+                    assert wait_until(lambda: search_retained(api_url), timeout_s=30), (
+                        cluster.debug_logs()
+                    )
+    finally:
+        cluster.stop()
 
 
 @both_replication_backends
@@ -3615,14 +4370,15 @@ def _three_by_three_cluster_backup_restore(
     ), f"completed restore progress was not retired\n{cluster.debug_logs()}"
 
 
-@both_replication_backends
-@pytest.mark.parametrize("backup_format", ["portable", "native"])
+@_replication_backends(protect_primary=True)
+@pytest.mark.parametrize("backup_format", ["portable", "native", "native-legacy-tree"])
 def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_crash(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
     backup_format: str,
 ) -> None:
     """Verify restored documents, indexed row values, and row versions after crashes."""
     cluster = three_by_three_backup_cluster
+    legacy_tree = backup_format == "native-legacy-tree"
     suffix = time.time_ns()
     document_table, relational_table = f"mixed_docs_{suffix}", f"mixed_rows_{suffix}"
     tables = (document_table, relational_table)
@@ -3808,7 +4564,7 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
                 json={
                     **repository,
                     "table_names": list(tables),
-                    "format": backup_format,
+                    "format": "native" if legacy_tree else backup_format,
                 },
                 timeout=60,
             )
@@ -3823,6 +4579,25 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
         backup = _check_response(backup_response)
         assert backup["status"] == "completed", backup
         assert {table["name"] for table in backup["tables"]} == set(tables)
+        if legacy_tree:
+            aggregate = json.loads(
+                (backup_dir / f"{backup_id}-cluster-metadata.json").read_text()
+            )
+            for entry in aggregate["tables"]:
+                path = backup_dir / f"{entry['table_backup_id']}-metadata.json"
+                table_manifest = json.loads(path.read_text())
+                for shard in table_manifest["shards"]:
+                    assert shard.pop("native_manifest_size_bytes") > 0
+                    assert len(shard.pop("native_manifest_sha256")) == 64
+                    assert len(shard["artifact_sha256"]) == 64
+                    if cluster.backend == "quepaxa":
+                        assert (
+                            backup_dir
+                            / shard["snapshot_path"]
+                            / "primary-lsm"
+                            / "directory.key"
+                        ).is_file()
+                path.write_text(json.dumps(table_manifest))
         for table in tables:
             response = session.delete(
                 f"{cluster.data_api_urls[0]}/tables/{table}", timeout=30
@@ -3988,6 +4763,399 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
                     )
                     == expected
                 )
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+)
+@pytest.mark.parametrize(
+    ("source_backend", "backup_format"),
+    [
+        pytest.param("raft", "portable", id="raft-portable"),
+        pytest.param("raft", "native", id="raft-native"),
+        pytest.param("raft", "encrypted-portable", id="raft-encrypted-portable"),
+        pytest.param("quepaxa", "encrypted-portable", id="quepaxa-encrypted-portable"),
+    ],
+)
+@pytest.mark.parametrize("storage_mode", ["document", "relational"])
+def test_cross_backend_table_recovery(
+    tmp_path, monkeypatch, source_backend, backup_format, storage_mode
+):
+    from encrypted_volumes import encrypted_disk
+
+    target_backend = "raft" if source_backend == "quepaxa" else "quepaxa"
+    with (
+        encrypted_disk("cross-backend-recovery")
+        if target_backend == "raft"
+        else nullcontext((tmp_path, None))
+    ) as (work, volume_offline):
+        _cross_backend_table_recovery(
+            work,
+            monkeypatch,
+            source_backend,
+            target_backend,
+            backup_format,
+            storage_mode,
+            volume_offline,
+        )
+
+
+def _cross_backend_table_recovery(
+    work,
+    monkeypatch,
+    source_backend,
+    target_backend,
+    backup_format,
+    storage_mode,
+    volume_offline,
+):
+    from test_encrypted_volume_recovery import keyring, recovery_cli
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    snapshot_scope = "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"
+    keyrings = (
+        "ANTFLY_QUEPAXA_WAL_KEYRING",
+        "ANTFLY_QUEPAXA_METADATA_KEYRING",
+        "ANTFLY_QUEPAXA_DATA_KEYRING",
+        "ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING",
+        "ANTFLY_QUEPAXA_PRIMARY_KEYRING",
+    )
+    monkeypatch.setenv("TMPDIR", str(work))
+    for setting in (*keyrings, snapshot_scope):
+        monkeypatch.delenv(setting, raising=False)
+
+    def configure_quepaxa():
+        for setting in keyrings:
+            path = keyring(work / f"{setting}.json", "migration")
+            monkeypatch.setenv(setting, str(path))
+        monkeypatch.setenv(snapshot_scope, secrets.token_hex(16))
+
+    table = "migration_fixture"
+    encrypted_export = backup_format == "encrypted-portable"
+    shard_count = 3 if encrypted_export else 1
+    keys = ("0:first", "8:middle", "z:last") if encrypted_export else ("retained",)
+    documents = {
+        key: {"body": "beforemigration" + secrets.token_hex(24)} for key in keys
+    }
+    later_document = {"body": "aftermigration" + secrets.token_hex(24)}
+    backup_dir = work / "repository"
+    backup_dir.mkdir()
+    repository = {
+        "backup_id": f"{source_backend}-{backup_format}",
+        "location": _file_location(backup_dir),
+        "connection": BACKUP_CONNECTION,
+    }
+    definition = {"num_shards": shard_count}
+    archive = work / "retained.afe"
+    recovery = work / "archive-recovery.json"
+
+    run_cli = recovery_cli(binary)
+
+    def cli(*args, check=True):
+        return run_cli(work, *args, check=check, timeout=210)
+
+    if storage_mode == "relational":
+        definition["schema"] = _indexed_body_schema()
+
+    with requests.Session() as session:
+        if source_backend == "quepaxa":
+            configure_quepaxa()
+        source = ThreeByThreeBackupCluster(
+            binary, backend=source_backend, root_parent=work
+        )
+        try:
+            _create_cluster_table_when_admitted(source, session, table, definition)
+            assert wait_until(
+                lambda: source.fully_replicated_topology(
+                    table, shard_count=shard_count
+                ),
+                timeout_s=90,
+            ), source.debug_logs()
+            _seed_cluster_docs_when_writable(source, session, table, documents)
+            source_primaries = list(source.root.rglob("table-db"))
+            assert len(source_primaries) == 3 * shard_count, source.debug_logs()
+            assert all(
+                (path / "directory.key").is_file() == (source_backend == "quepaxa")
+                for path in source_primaries
+            )
+            if encrypted_export:
+                writer = work / "archive-writer.json"
+                keyring(writer, "writer")
+                keyring(recovery, "recovery")
+                original = work / "source.afe"
+                cli(
+                    "backup",
+                    "--table",
+                    table,
+                    "--connection",
+                    BACKUP_CONNECTION,
+                    "--url",
+                    (
+                        source.data_urls[0]
+                        if source_backend == "quepaxa"
+                        else source.metadata_admin_urls[
+                            source.metadata_stable_leader_id(timeout_s=30) - 1
+                        ]
+                    ),
+                    "--backup-id",
+                    repository["backup_id"],
+                    "--location",
+                    repository["location"],
+                    "--out",
+                    original,
+                    "--keyring",
+                    writer,
+                    "--cipher",
+                    "aes256-gcm",
+                )
+                cli(
+                    "backup",
+                    "rewrap",
+                    "--input",
+                    original,
+                    "--out",
+                    archive,
+                    "--keyring",
+                    writer,
+                    "--new-keyring",
+                    recovery,
+                )
+                original.unlink()
+                writer.unlink()
+            else:
+                backup = _check_response(
+                    session.post(
+                        f"{source.backup_url(timeout_s=30)}/backup",
+                        json={
+                            **repository,
+                            "table_names": [table],
+                            "format": backup_format,
+                        },
+                        timeout=60,
+                    )
+                )
+                assert backup["status"] == "completed", backup
+        finally:
+            source.stop()
+        assert not source.root.exists()
+
+        if target_backend == "quepaxa":
+            configure_quepaxa()
+        else:
+            for setting in keyrings:
+                Path(os.environ[setting]).unlink()
+                monkeypatch.delenv(setting)
+            monkeypatch.delenv(snapshot_scope)
+        target = ThreeByThreeBackupCluster(
+            binary, backend=target_backend, root_parent=work
+        )
+        try:
+            if encrypted_export:
+                shutil.rmtree(backup_dir)
+                backup_dir.mkdir()
+                verified = json.loads(
+                    cli(
+                        "backup", "verify", "--input", archive, "--keyring", recovery
+                    ).stdout
+                )
+                assert verified["cipher"] == "aes256-gcm", verified
+                assert verified["wrapping_key_id"] == "recovery", verified
+                staging = work / "unavailable-staging"
+                staging.write_bytes(b"reserved")
+
+                def restore_owner():
+                    for index, base in enumerate(target.metadata_public_urls):
+                        response = session.get(f"{base}/restore/jobs", timeout=3)
+                        if _is_metadata_not_leader_response(response):
+                            continue
+                        response.raise_for_status()
+                        return target.metadata_admin_urls[index]
+                    return None
+
+                owner = wait_until(restore_owner, timeout_s=30)
+                assert owner is not None, target.debug_logs()
+                restore = (
+                    "restore",
+                    "--input",
+                    archive,
+                    "--staging-dir",
+                    staging,
+                    "--table",
+                    table,
+                    "--connection",
+                    BACKUP_CONNECTION,
+                    "--location",
+                    repository["location"],
+                    "--url",
+                    owner,
+                    "--wait",
+                    "--wait-timeout",
+                    "180",
+                )
+                wrong = work / "wrong.json"
+                keyring(wrong, "recovery")
+                refused = cli(*restore, "--keyring", wrong, check=False)
+                assert refused.returncode != 0, refused.stdout
+                assert not list(backup_dir.iterdir())
+                assert not target.refresh_table_identity(table)
+                restored = cli(*restore, "--keyring", recovery, check=False)
+                assert restored.returncode == 0, (
+                    restored.stdout.decode(errors="replace"),
+                    restored.stderr.decode(errors="replace"),
+                    target.debug_logs(),
+                )
+                assert staging.read_bytes() == b"reserved"
+                archive.unlink()
+                recovery.unlink()
+            else:
+                completed = _restore_fresh_tables(
+                    target, session, repository, request_key=f"migrate-{backup_format}"
+                )
+                assert completed["result"]["committed_table_count"] == 1, completed
+            assert wait_until(
+                lambda: target.refresh_table_identity(table), timeout_s=30
+            ), target.debug_logs()
+            topology = wait_until(
+                lambda: target.fully_replicated_topology(
+                    table, shard_count=shard_count
+                ),
+                timeout_s=90,
+            )
+            assert topology is not None, target.debug_logs()
+            if storage_mode == "relational":
+                schema_version = _check_response(
+                    session.get(f"{target.data_api_urls[0]}/tables/{table}", timeout=10)
+                )["schema"]["version"]
+            _batch_cluster_docs_when_writable(
+                target, session, table, inserts={"new": later_document}
+            )
+
+            stopping = target.data_procs.copy()
+            if volume_offline is not None:
+                stopping.extend(target.metadata_procs)
+            for proc in stopping:
+                proc.kill()
+            for proc in stopping:
+                proc.wait(timeout=10)
+            if encrypted_export:
+                shutil.rmtree(backup_dir)
+            values = [
+                row["body"].encode() for row in (*documents.values(), later_document)
+            ]
+            for node in range(4, 7):
+                for group in topology[1]:
+                    primary = (
+                        target.root
+                        / f"data-{node}-replicas"
+                        / f"group-{group}"
+                        / "table-db"
+                    )
+                    if target_backend == "quepaxa":
+                        assert (
+                            primary.parent / "table-directory-key.enrolled"
+                        ).is_file()
+                        assert (primary / "directory.key").is_file()
+                        assert list((primary / "wal").glob("*.log")), primary
+                        for path in primary.rglob("*"):
+                            if path.is_file():
+                                contents = path.read_bytes()
+                                assert all(value not in contents for value in values), (
+                                    path
+                                )
+                    else:
+                        assert work.is_mount()
+                        assert primary.stat().st_dev == work.stat().st_dev
+
+            if volume_offline is not None:
+                # The fixture holds diagnostic streams open between restarts.
+                for logs in (target.metadata_log_files, target.data_log_files):
+                    for log in logs:
+                        log.close()
+                with volume_offline():
+                    assert not target.root.exists()
+                for logs, paths in (
+                    (target.metadata_log_files, target.metadata_log_paths),
+                    (target.data_log_files, target.data_log_paths),
+                ):
+                    for index, path in enumerate(paths):
+                        logs[index] = path.open("a")
+                for index in range(3):
+                    target.restart_crashed_node(metadata=True, index=index)
+
+            for index in range(3):
+                target.restart_crashed_node(metadata=False, index=index)
+            assert (
+                wait_until(
+                    lambda: target.fully_replicated_topology(
+                        table, shard_count=shard_count
+                    ),
+                    timeout_s=90,
+                )
+                == topology
+            ), target.debug_logs()
+
+            def read_row(base, key, body):
+                if storage_mode == "document":
+                    row = _lookup_doc_from_url(session, base, table, key)
+                    if not encrypted_export or row is None:
+                        return row
+                    response = session.post(
+                        f"{base}/tables/{table}/query",
+                        json={
+                            "full_text_search": {
+                                "match": {"field": "body", "text": body}
+                            },
+                            "limit": 1,
+                        },
+                        timeout=3,
+                    )
+                    if response.status_code in (404, 409, 503):
+                        return None
+                    if any(
+                        hit["_id"] == key
+                        for result in _check_response(response)["responses"]
+                        for hit in result.get("hits", {}).get("hits", [])
+                    ):
+                        return row
+                    return None
+                response = session.post(
+                    f"{base}/tables/{table}/rows/query",
+                    json={
+                        "schema_version": schema_version,
+                        "index": "by_body",
+                        "fields": ["body"],
+                        "limit": 1,
+                        "lower": {"values": [body]},
+                        "upper": {"values": [body]},
+                    },
+                    timeout=3,
+                )
+                if response.status_code in (404, 409, 503):
+                    return None
+                response.raise_for_status()
+                return next(
+                    (
+                        row["row"]
+                        for line in response.text.splitlines()
+                        if (row := json.loads(line))["_id"] == key
+                    ),
+                    None,
+                )
+
+            for base in target.data_api_urls:
+                for key, expected in (*documents.items(), ("new", later_document)):
+                    assert (
+                        wait_until(
+                            lambda: read_row(base, key, expected["body"]),
+                            ready_when=lambda row: row == expected,
+                            timeout_s=30,
+                        )
+                        == expected
+                    ), target.debug_logs()
+        finally:
+            target.stop()
 
 
 @pytest.mark.objectstore_integration

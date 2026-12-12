@@ -22,7 +22,32 @@ const local = @import("antfly_local_sources");
 const lifetime = local.common_topology_records.RelationPersistence;
 const native = local.storage_db_native_empty_generation;
 const identity = local.storage_db_doc_identity_namespace;
+const signing = local.storage_db_root_signing_identity;
+const enrollment = @import("store_root_enrollment.zig");
 const Digest = [32]u8;
+const pq_context = "antfly/native-restore-acceptance/mldsa87/v1";
+const pq_base64 = std.base64.standard_no_pad;
+const Sha384 = std.crypto.hash.sha2.Sha384;
+
+const PqProof = struct {
+    signature: [pq_base64.Encoder.calcSize(@sizeOf(signing.PqSignature))]u8,
+
+    pub fn nativeJsonStringify(self: PqProof, writer: anytype) @TypeOf(writer.*).Error!void {
+        try writer.beginObject();
+        try writer.objectField("signature");
+        try writer.write(self.signature[0..]);
+        try writer.endObject();
+    }
+
+    pub const jsonStringify = nativeJsonStringify;
+
+    fn decode(self: *const PqProof) !signing.PqSignature {
+        var raw: signing.PqSignature = undefined;
+        pq_base64.Decoder.decode(&raw, &self.signature) catch return error.InvalidRestoreStaging;
+        return raw;
+    }
+};
+
 pub const Proof = @import("store_root_attestation.zig").ProofFor("antfly/native-restore-acceptance/signature/v1", "antfly/native-restore-acceptance/accepted/v1");
 pub const Attempt = struct {
     number: u64,
@@ -43,6 +68,15 @@ pub const Acceptance = struct {
     native_instance: [16]u8,
     installed: native.Receipt,
     proof: Proof,
+    native_restore_mldsa87: ?PqProof = null,
+
+    pub fn nativeJsonSkipField(self: Acceptance, comptime name: []const u8) bool {
+        return std.mem.eql(u8, name, "native_restore_mldsa87") and self.native_restore_mldsa87 == null;
+    }
+
+    pub fn jsonStringify(self: Acceptance, writer: anytype) @TypeOf(writer.*).Error!void {
+        try enrollment.writeFields(self, writer);
+    }
 
     fn validateFacts(self: Acceptance) !void {
         try self.attempt.validate();
@@ -59,10 +93,15 @@ pub const Acceptance = struct {
         try self.validateFacts();
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update("antfly/native-restore-acceptance/logical/v1\x00");
-        var number: [8]u8 = undefined;
+        try self.hashFacts(&hash);
+        var out: Digest = undefined;
+        hash.final(&out);
+        return out;
+    }
+
+    fn hashFacts(self: *const Acceptance, hash: anytype) !void {
         for ([_]u64{ self.metadata_group_id, self.group_id, self.range_id, self.attempt.number, self.boot_generation }) |value| {
-            std.mem.writeInt(u64, &number, value, .little);
-            hash.update(&number);
+            hashInt(hash, u64, value);
         }
         hash.update(&self.plan_digest);
         hash.update(&self.attempt.digest);
@@ -71,6 +110,91 @@ pub const Acceptance = struct {
         hash.update(&self.native_instance);
         hash.update(&try self.installed.encode());
         hash.update(&try self.proof.native_pin.?.encode());
+    }
+
+    fn hashInt(hash: anytype, comptime T: type, value: T) void {
+        var bytes: [@sizeOf(T)]u8 = undefined;
+        std.mem.writeInt(T, &bytes, value, .little);
+        hash.update(&bytes);
+    }
+
+    fn pqTranscript(self: *const Acceptance, key_id: [32]u8) ![Sha384.digest_length]u8 {
+        try self.validateFacts();
+        const root = self.proof.identity;
+        try root.validate();
+        var hash = Sha384.init(.{});
+        hash.update(pq_context ++ "\x00");
+        try self.hashFacts(&hash);
+        hash.update(&root.metadata_incarnation);
+        hashInt(&hash, u64, root.node_id);
+        hashInt(&hash, u64, root.store_id);
+        hashInt(&hash, u128, root.root_incarnation);
+        hash.update(&root.public_key);
+        if (root.pq_key_id) |claimed| {
+            if (!std.crypto.timing_safe.eql(Digest, claimed, key_id)) return error.InvalidGenerationPublication;
+        }
+        hash.update(&.{@intFromBool(root.pq_key_id != null)});
+        hash.update(&key_id);
+        hashInt(&hash, u64, self.proof.reporter_incarnation);
+        hashInt(&hash, u64, self.proof.root_generation);
+        hash.update(&self.proof.authority.native);
+        hash.update(&self.proof.signature);
+        var out: [Sha384.digest_length]u8 = undefined;
+        hash.final(&out);
+        return out;
+    }
+
+    pub fn countersign(self: *Acceptance, root: *const signing.PqIdentity, enrolled_key_id: Digest) !void {
+        try self.verify();
+        if (root.root_incarnation != self.proof.identity.root_incarnation or
+            !std.crypto.timing_safe.eql(Digest, root.key_id, enrolled_key_id)) return error.InvalidGenerationPublication;
+        const raw = try root.sign(&(try self.pqTranscript(enrolled_key_id)), pq_context);
+        var proof: PqProof = undefined;
+        _ = pq_base64.Encoder.encode(&proof.signature, &raw);
+        self.native_restore_mldsa87 = proof;
+    }
+
+    /// The verifier must come from the enrollment for this receipt's physical root.
+    pub fn verifyPq(self: *const Acceptance, public: *const signing.PqPublicKey) !void {
+        try self.verify();
+        const pq = &(self.native_restore_mldsa87 orelse return error.InvalidGenerationPublication);
+        const key_id = signing.pqKeyId(public);
+        const raw = try pq.decode();
+        signing.verifyPq(public, &(try self.pqTranscript(key_id)), pq_context, &raw) catch
+            return error.InvalidGenerationPublication;
+    }
+
+    /// Rejoin admitted evidence with its immutable enrollment. The current
+    /// store report may refer to a successor root or another reporter.
+    pub fn verifyRetainedPq(self: *const Acceptance, a: std.mem.Allocator, reader: anytype, group: u64) !void {
+        if (self.native_restore_mldsa87 == null) return;
+        if (self.metadata_group_id != group) return error.InvalidRestoreStaging;
+        const claim = self.proof.identity;
+        var buf: [256]u8 = undefined;
+        const raw = try reader.get(try enrollment.key(&buf, group, claim.store_id, claim.root_incarnation));
+        if (raw.len == 0 or raw.len > 4096) return error.InvalidRestoreStaging;
+        var parsed = try std.json.parseFromSlice(enrollment.Identity, a, raw, .{});
+        defer parsed.deinit();
+        if (!parsed.value.matchesClaim(claim)) return error.InvalidRestoreStaging;
+        const key_id = parsed.value.pq_key_id orelse return error.InvalidRestoreStaging;
+        const required = try reader.get(try enrollment.nativeRestorePqRequiredKey(&buf, group, claim.store_id, claim.root_incarnation));
+        if (!std.mem.eql(u8, required, &key_id)) return error.InvalidRestoreStaging;
+        const public = try reader.get(try enrollment.pqKey(&buf, group, claim.store_id, claim.root_incarnation));
+        if (public.len != @sizeOf(signing.PqPublicKey) or !std.crypto.timing_safe.eql(Digest, key_id, signing.pqKeyId(public[0..@sizeOf(signing.PqPublicKey)])))
+            return error.InvalidRestoreStaging;
+        try self.verifyPq(public[0..@sizeOf(signing.PqPublicKey)]);
+    }
+
+    /// Old receipts keep their logical completion ID. The extended form binds
+    /// both signatures so a stored hybrid receipt cannot lose its extension
+    /// while keeping its existing completion ID.
+    pub fn completionDigest(self: *const Acceptance) !Digest {
+        const pq = &(self.native_restore_mldsa87 orelse return self.digest());
+        const classical = try self.proof.commitment(try self.digest());
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/native-restore-acceptance/hybrid-completion/v1\x00");
+        hash.update(&classical);
+        hash.update(&pq.signature);
         var out: Digest = undefined;
         hash.final(&out);
         return out;
@@ -178,6 +302,76 @@ test "SQL relation lifetime native restore acceptance binds actual image positio
     const durable = try owner.encodeDurable(a);
     defer a.free(durable);
     try std.testing.expectEqualDeep(owner, try @import("restore_staging.zig").OwnerReceipt.decodeNative(a, durable));
+    try std.testing.expect(std.mem.indexOf(u8, durable, "native_restore_mldsa87") == null);
+
+    const pq_seed: [32]u8 = @splat(12);
+    const pq_pair = try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed);
+    const pq_public = pq_pair.public_key.toBytes();
+    const key_id = signing.pqKeyId(&pq_public);
+    var pq_root: signing.PqIdentity = .{ .root_incarnation = root.root_incarnation, .seed = pq_seed, .key_id = key_id };
+    defer std.crypto.secureZero(u8, &pq_root.seed);
+    try std.testing.expectError(error.InvalidGenerationPublication, receipt.verifyPq(&pq_public));
+    var hybrid = receipt;
+    try std.testing.expectError(error.InvalidGenerationPublication, hybrid.countersign(&pq_root, @splat(4)));
+    try hybrid.countersign(&pq_root, key_id);
+    try hybrid.verifyPq(&pq_public);
+    try std.testing.expectEqual(try receipt.digest(), try hybrid.digest());
+    const wrong_pair = try signing.MLDSA87.KeyPair.generateDeterministic(@splat(13));
+    try std.testing.expectError(error.InvalidGenerationPublication, hybrid.verifyPq(&wrong_pair.public_key.toBytes()));
+    var moved = hybrid;
+    moved.attempt.number += 1;
+    moved.proof = try moved.proof.sign(root, try moved.digest());
+    try moved.verify();
+    try std.testing.expectError(error.InvalidGenerationPublication, moved.verifyPq(&pq_public));
+
+    var hybrid_owner = owner;
+    hybrid_owner.native_empty_acceptance = hybrid;
+    hybrid_owner.completion_digest = try hybrid.completionDigest();
+    const hybrid_durable = try hybrid_owner.encodeDurable(a);
+    defer a.free(hybrid_durable);
+    try std.testing.expect(hybrid_durable.len - durable.len < 6300);
+    const record = try @import("restore_staging.zig").ReceiptRecord.decode(hybrid_durable);
+    const recovered = try @import("restore_staging.zig").OwnerReceipt.decodeNative(a, record.payload);
+    try std.testing.expectEqualDeep(hybrid_owner, recovered);
+    try recovered.native_empty_acceptance.?.verifyPq(&pq_public);
+    const Reader = struct {
+        rows: []const struct { key: []const u8, value: []const u8 },
+
+        fn get(self: @This(), key: []const u8) ![]const u8 {
+            for (self.rows) |row| if (std.mem.eql(u8, key, row.key)) return row.value;
+            return error.NotFound;
+        }
+    };
+    const group = receipt.metadata_group_id;
+    var keys: [4][256]u8 = undefined;
+    var prior = enrolled;
+    prior.pq_key_id = key_id;
+    const prior_bytes = try std.json.Stringify.valueAlloc(a, prior, .{});
+    defer a.free(prior_bytes);
+    var successor = enrolled;
+    successor.root_incarnation += 1;
+    const successor_public = wrong_pair.public_key.toBytes();
+    successor.pq_key_id = signing.pqKeyId(&successor_public);
+    const successor_bytes = try std.json.Stringify.valueAlloc(a, successor, .{});
+    defer a.free(successor_bytes);
+    const rows: Reader = .{ .rows = &.{
+        .{ .key = try enrollment.key(&keys[0], group, enrolled.store_id, enrolled.root_incarnation), .value = prior_bytes },
+        .{ .key = try enrollment.nativeRestorePqRequiredKey(&keys[1], group, enrolled.store_id, enrolled.root_incarnation), .value = &key_id },
+        .{ .key = try enrollment.pqKey(&keys[2], group, enrolled.store_id, enrolled.root_incarnation), .value = &pq_public },
+        .{ .key = try enrollment.key(&keys[3], group, successor.store_id, successor.root_incarnation), .value = successor_bytes },
+    } };
+    const retained = &recovered.native_empty_acceptance.?;
+    try retained.verifyRetainedPq(a, rows, group);
+    try std.testing.expectError(error.InvalidRestoreStaging, retained.verifyRetainedPq(a, rows, group + 1));
+    try std.testing.expectError(error.NotFound, retained.verifyRetainedPq(a, Reader{ .rows = rows.rows[3..] }, group));
+    var replacement = rows.rows[0..3].*;
+    replacement[2].value = &successor_public;
+    try std.testing.expectError(error.InvalidRestoreStaging, retained.verifyRetainedPq(a, Reader{ .rows = &replacement }, group));
+    try receipt.verifyRetainedPq(a, Reader{ .rows = &.{} }, group);
+
+    hybrid_owner.native_empty_acceptance.?.native_restore_mldsa87 = null;
+    try std.testing.expectError(error.InvalidRestoreStaging, hybrid_owner.validateNative());
+
     var ordinary = owner;
     ordinary.native_empty_acceptance = null;
     const old_bytes = try ordinary.encodeDurable(a);

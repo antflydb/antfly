@@ -168,6 +168,8 @@ const CliConfig = struct {
     replica_root_dir: ?[]const u8 = null,
     replica_catalog_path: ?[]const u8 = null,
     snapshot_root_dir: ?[]const u8 = null,
+    native_backup_keyring_file: ?[]const u8 = null,
+    native_restore_keyring_file: ?[]const u8 = null,
     extension_package_store_dir: ?[]const u8 = null,
     secret_store_paths: std.ArrayListUnmanaged([]const u8) = .empty,
     auth_enabled: ?bool = null,
@@ -1056,7 +1058,13 @@ pub fn runFromIterator(
     if (cli.agent_profile_path != null and cli.catalog_profile_path != null) return error.InvalidArguments;
     var supervisor = antfly.common.runtime_lifecycle.RuntimeSupervisor.init(30_000);
     defer supervisor.markStopped();
-    var setup_io = std.Io.Threaded.init(alloc, .{ .stack_size = setup_io_thread_stack_size });
+    // Co-located agent activation and replay run on this pool. They can apply
+    // retained commands just like the catalog and need the same stack budget.
+    const stack_size = if (cli.agent_profile_path != null)
+        @import("antfly_local_sources").common_http_std_http_listener.default_request_stack_size
+    else
+        setup_io_thread_stack_size;
+    var setup_io = std.Io.Threaded.init(alloc, .{ .stack_size = stack_size });
     defer setup_io.deinit();
     const runtime_cadence = antfly.raft.RuntimeCadence.fromMillis(
         cli.raft_tick_ms,
@@ -1082,6 +1090,11 @@ pub fn runFromIterator(
     else
         null;
     defer if (loaded_config) |*cfg| cfg.deinit();
+    const managed_grant_secret = if (loaded_config) |*cfg| try cfg.storage.loadManagedGrantSecret(alloc, setup_io.io()) else null;
+    defer if (managed_grant_secret) |bytes| {
+        std.crypto.secureZero(u8, bytes);
+        alloc.free(bytes);
+    };
     antfly.common.config.Config.validateServerTlsConfig(if (loaded_config) |*cfg| cfg.server_tls_configured else false) catch |err| {
         std.log.err("metadata startup rejected configured tls: built-in server TLS is unsupported; terminate TLS at a trusted reverse proxy", .{});
         return err;
@@ -1298,7 +1311,7 @@ pub fn runFromIterator(
     // exposed by the same admin listener.
     antfly.common.listener_security.warnIfUnauthenticated("metadata admin", admin_listener.bind_host, admin_listener.bind_port, effective_auth_enabled);
 
-    var native_keys: @import("../common/secret_keyring.zig").Keyring = undefined;
+    var native_keys: @import("antfly_local_sources").common_secret_keyring.Keyring = undefined;
     var native_secrets: ?@import("secret_store.zig").Store = null;
     defer if (native_secrets) |*store| store.deinit();
     if (secret_store_initialized) {
@@ -1312,12 +1325,40 @@ pub fn runFromIterator(
     var sql_configuration = std.heap.ArenaAllocator.init(alloc);
     defer sql_configuration.deinit();
     const sql_config = try @import("../serverless/sql/deployment.zig").Config.fromEnv(sql_configuration.allocator(), init.environ_map, if (secret_store_initialized) &secret_store else null);
+    for ([_]?[]const u8{ cli.native_backup_keyring_file, cli.native_restore_keyring_file }) |keyring_path| {
+        if (keyring_path) |path| {
+            var keyring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = alloc, .io = setup_io.io(), .path = path };
+            try keyring.validate();
+        }
+    }
+    const backup_signing = @import("../storage/native_backup_signers.zig");
+    var native_backup_signers = try backup_signing.Configuration.loadFromEnvironment(alloc, setup_io.io(), init.environ_map);
+    defer if (native_backup_signers) |*signers| signers.deinit();
+    var native_restore_verifier = try @import("../storage/backup_manifest_attestation.zig").RecoveryPolicy.fromEnvironment(alloc, setup_io.io(), init.environ_map);
+    defer if (native_restore_verifier) |*verifier| verifier.deinit();
     const api_cfg: antfly.public_api.http_server.ApiHttpServerConfig = .{
         .sql_deployment = sql_config,
+        .backup_staging_root = resolved.snapshot_root_dir,
+        .native_backup_catalog_keyring_file = cli.native_backup_keyring_file,
+        .native_backup_manifest_signer_endpoints = if (native_backup_signers) |*signers| signers else null,
+        .require_native_backup_manifest_signing = try backup_signing.signingRequiredFromEnvironment(init.environ_map),
+        .required_native_backup_publication_policy = try backup_signing.requiredPolicyFromEnvironment(alloc, setup_io.io(), init.environ_map),
+        .native_restore_keyring_file = cli.native_restore_keyring_file,
+        .native_restore_manifest_verifier = if (native_restore_verifier) |*verifier| verifier else null,
+        .sql_spill_root = try antfly.public_api.http_server.ApiHttpServerConfig.sqlSpillRootFromEnv(init.environ_map),
+        .require_replication_bootstrap_mldsa87 = if (init.environ_map.get("ANTFLY_REQUIRE_PQ_REPLICATION_BOOTSTRAP")) |value|
+            if (std.mem.eql(u8, value, "1")) true else if (std.mem.eql(u8, value, "0")) false else return error.InvalidConfig
+        else
+            false,
+        .require_initial_child_mldsa87 = if (init.environ_map.get("ANTFLY_REQUIRE_PQ_INITIAL_CHILD")) |value|
+            if (std.mem.eql(u8, value, "1")) true else if (std.mem.eql(u8, value, "0")) false else return error.InvalidConfig
+        else
+            false,
         .auth_enabled = effective_auth_enabled,
         .experimental = cli.experimental,
         .sql_preparation_secret = if (sql_preparation_authority) |authority| authority.secret else null,
         .sql_preparation_issuer = if (sql_preparation_authority) |authority| authority.issuer else null,
+        .managed_grant_secret = managed_grant_secret,
         .trusted_principal_secret = trusted_principal_secret,
         .trusted_principal_issuer = trusted_principal_issuer,
         .setting_authority_secret = setting_authority_secret,
@@ -1751,6 +1792,18 @@ fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConf
             cfg.snapshot_root_dir = args.next() orelse return error.InvalidArguments;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--native-backup-keyring")) {
+            const keyring = args.next() orelse return error.InvalidArguments;
+            if (!std.fs.path.isAbsolute(keyring)) return error.InvalidArguments;
+            cfg.native_backup_keyring_file = keyring;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--native-restore-keyring")) {
+            const keyring = args.next() orelse return error.InvalidArguments;
+            if (!std.fs.path.isAbsolute(keyring)) return error.InvalidArguments;
+            cfg.native_restore_keyring_file = keyring;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--extension-package-store")) {
             cfg.extension_package_store_dir = args.next() orelse return error.InvalidArguments;
             continue;
@@ -2181,6 +2234,8 @@ fn printUsage(argv0: []const u8) void {
         \\  --quepaxa-agents <file>        Co-locate a three-voter agent group using a placement profile
         \\  --quepaxa-catalog <file>       Run a three-voter QuePaxa metadata catalog using a replica profile
         \\  --data-dir <path>              Local storage root for metadata data
+        \\  --native-backup-keyring <path> Absolute path to the encrypted backup catalog keyring
+        \\  --native-restore-keyring <path> Absolute path to the encrypted backup recovery keyring
         \\  --replica-root-dir <path>      Replica root directory
         \\  --replica-catalog-path <path>  Replica catalog file path
         \\  --snapshot-root-dir <path>     Snapshot root directory

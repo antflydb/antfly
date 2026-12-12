@@ -59,7 +59,41 @@ pub const Host = struct {
     }
 
     pub fn readSource(self: *Host) reader_mod.ReadSource {
-        return .{ .ptr = self, .lookup_fn = lookup, .query_fn = query, .request_fn = request, .scan_fn = scan, .edges_fn = edges, .artifacts_fn = artifacts };
+        return .{
+            .ptr = self,
+            .lookup_fn = lookup,
+            .query_fn = query,
+            .request_fn = request,
+            .scan_fn = scan,
+            .edges_fn = edges,
+            .artifacts_fn = artifacts,
+            .artifact_inputs_fn = artifactInputs,
+            .artifact_inputs_ready_fn = artifactInputsReady,
+            .row_evidence_ready_fn = rowEvidenceReady,
+            .artifact_input_row_evidence_fn = artifactInputRowEvidence,
+            .inherited_rows_ready_fn = inheritedRowsReady,
+        };
+    }
+
+    fn artifactInputsReady(ptr: *anyopaque, alloc: Allocator) anyerror!bool {
+        return capabilityReady(ptr, alloc, .artifact_inputs_ready);
+    }
+
+    fn rowEvidenceReady(ptr: *anyopaque, alloc: Allocator) anyerror!bool {
+        return capabilityReady(ptr, alloc, .row_evidence_ready);
+    }
+
+    fn inheritedRowsReady(ptr: *anyopaque, alloc: Allocator) anyerror!bool {
+        return capabilityReady(ptr, alloc, .inherited_rows_ready);
+    }
+
+    fn capabilityReady(ptr: *anyopaque, alloc: Allocator, op: Op) anyerror!bool {
+        const self: *Host = @ptrCast(@alignCast(ptr));
+        const out = try self.call.call(alloc, op, "");
+        defer alloc.free(out);
+        if (std.mem.eql(u8, out, "1")) return true;
+        if (std.mem.eql(u8, out, "0")) return false;
+        return error.InvalidDependencyState;
     }
 
     pub fn topology(self: *Host) Topology {
@@ -143,9 +177,23 @@ pub const Host = struct {
 
     fn artifacts(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror![]u8 {
         const self: *Host = @ptrCast(@alignCast(ptr));
+        return self.readArtifacts(alloc, .artifacts, table_id, key, names);
+    }
+
+    fn artifactInputs(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror![]u8 {
+        const self: *Host = @ptrCast(@alignCast(ptr));
+        return self.readArtifacts(alloc, .artifact_inputs, table_id, key, names);
+    }
+
+    fn artifactInputRowEvidence(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror![]u8 {
+        const self: *Host = @ptrCast(@alignCast(ptr));
+        return self.readArtifacts(alloc, .artifact_input_row_evidence, table_id, key, names);
+    }
+
+    fn readArtifacts(self: *Host, alloc: Allocator, op: Op, table_id: []const u8, key: []const u8, names: []const []const u8) ![]u8 {
         const encoded = try std.json.Stringify.valueAlloc(alloc, .{ .table = table_id, .key = key, .names = names }, .{});
         defer alloc.free(encoded);
-        return self.call.call(alloc, .artifacts, encoded);
+        return self.call.call(alloc, op, encoded);
     }
 
     fn fetchTopology(ptr: *anyopaque, alloc: Allocator) anyerror![]u8 {
@@ -182,7 +230,7 @@ fn pageFrom(alloc: Allocator, owned: []u8) !resolution.Page {
     for (parsed.value.rows, rows) |src, *dst| {
         const key = try alloc.dupe(u8, src.key);
         errdefer alloc.free(key);
-        dst.* = .{ .key = key, .value = try alloc.dupe(u8, src.value) };
+        dst.* = .{ .key = key, .value = try alloc.dupe(u8, src.value), .primary_image = src.primary_image };
         filled += 1;
     }
     return .{ .rows = rows, .exhausted = parsed.value.exhausted };
@@ -200,10 +248,13 @@ test "json host adapter round trips pages and lookups" {
                     break :blk a.dupe(u8, "");
                 },
                 .is_leader => a.dupe(u8, "1"),
+                .artifact_inputs_ready, .row_evidence_ready, .inherited_rows_ready => a.dupe(u8, "1"),
                 .lookup => if (std.mem.indexOf(u8, req, "\"k1\"") != null) a.dupe(u8, "{\"value\":\"{\\\"x\\\":1}\"}") else a.dupe(u8, "{\"value\":null}"),
                 .query, .request, .scan => encodePageAlloc(a, &.{.{ .key = @constCast("r1"), .value = @constCast("{\"t\":\"a\"}") }}, true),
                 .edges => a.dupe(u8, "[{\"edge_type\":\"cites\",\"neighbor\":\"n2\",\"outgoing\":true}]"),
                 .artifacts => a.dupe(u8, "{\"tag\":\"x\"}"),
+                .artifact_inputs => a.dupe(u8, "{\"values_json\":\"{\\\"tag\\\":\\\"x\\\"}\",\"inherited_source_table_ids\":[\"srv:3\"],\"complete\":true}"),
+                .artifact_input_row_evidence => a.dupe(u8, "{\"capture\":{\"values_json\":\"{}\",\"inherited_source_table_ids\":[],\"complete\":true},\"rows\":null}"),
                 .topology => a.dupe(u8, "{\"table_id\":\"srv:1\",\"inbound\":[]}"),
                 .deliver => a.dupe(u8, ""),
             };
@@ -230,6 +281,20 @@ test "json host adapter round trips pages and lookups" {
     try std.testing.expectEqualStrings("n2", edges[0].neighbor);
     const values = try source.artifacts_fn(source.ptr, alloc, "srv:2", "n1", &.{"tag"});
     defer alloc.free(values);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var remote: reader_mod.RemoteReader = .{ .source = source, .own_table_id = "srv:2" };
+    defer remote.deinit();
+    const qualified = remote.reader();
+    try std.testing.expect(try qualified.artifact_inputs_ready_fn.?(qualified.ptr, alloc));
+    const capture = try qualified.artifact_inputs_fn.?(qualified.ptr, arena.allocator(), "", "n1", &.{"tag"});
+    try std.testing.expectEqualStrings(values, capture.values_json);
+    try std.testing.expectEqualStrings("srv:3", capture.inherited_source_table_ids[0]);
+    try std.testing.expect(capture.complete);
+    try std.testing.expect(try qualified.inherited_rows_ready_fn.?(qualified.ptr, alloc));
+    const row_capture = try qualified.artifact_input_row_evidence_fn.?(qualified.ptr, arena.allocator(), "", "n1", &.{"tag"});
+    try std.testing.expect(row_capture.complete);
+    try std.testing.expect(row_capture.inherited_rows == null);
     try std.testing.expectEqualStrings("{\"tag\":\"x\"}", values);
     const topo = try host.topology().fetch(alloc);
     defer alloc.free(topo);

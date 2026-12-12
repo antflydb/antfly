@@ -853,6 +853,7 @@ test "linked API route manifest preserves internal scan response streaming" {
     const table_prefix = routes.internal_groups_prefix ++ ":group_id/tables/:table_name";
     var found_scan = false;
     var found_query = false;
+    var found_native_backup = false;
     var public_queries: usize = 0;
     var gateway_routes: usize = 0;
     for (entries.?[0..len]) |entry| {
@@ -879,8 +880,13 @@ test "linked API route manifest preserves internal scan response streaming" {
             try std.testing.expectEqual(@as(u8, 0), entry.streaming_response);
             found_query = true;
         }
+        if (std.mem.eql(u8, entry.path.slice(), @import("../internal/routes.zig").native_primary_backup)) {
+            try std.testing.expectEqual(abi.RequestBodyMode.buffered, entry.request_body);
+            try std.testing.expectEqual(@as(u8, 1), entry.streaming_response);
+            found_native_backup = true;
+        }
     }
-    try std.testing.expect(found_scan and found_query);
+    try std.testing.expect(found_scan and found_query and found_native_backup);
     try std.testing.expectEqual(@as(usize, 24), gateway_routes);
     try std.testing.expectEqual(@as(usize, 3), public_queries);
 }

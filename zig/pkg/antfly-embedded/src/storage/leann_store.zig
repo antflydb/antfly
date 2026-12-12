@@ -41,6 +41,7 @@ const search_types = @import("antfly_vectorindex").search_types;
 const lsm_backend = @import("lsm_backend/mod.zig");
 const vec = @import("antfly_vector").vector;
 const replicated_mod = @import("leann_replicated.zig");
+const graph_cipher = @import("lsm_backend/run_cipher.zig");
 const replica_mod = @import("leann_replica.zig");
 
 pub const file_name = "leann.store";
@@ -49,6 +50,8 @@ const magic = "LEANNSTR";
 const format_version: u32 = 2;
 
 pub const Options = struct {
+    /// Derive a local graph-file key while the parent directory owner is mounted.
+    directory_index: ?struct { parent: *const lsm_backend.WalProtection, name: []const u8 } = null,
     dims: u32,
     metric: vec.DistanceMetric,
     max_degree: u32 = 30,
@@ -131,6 +134,8 @@ pub const LeannStore = struct {
     io: std.Io,
     opts: Options,
     path: []u8,
+    graph_protection: ?graph_cipher.Protection = null,
+    owned_storage: ?lsm_backend.NativeStorage = null,
     lock: std.Io.RwLock = .init,
     index: ?leann.Index = null,
     nodes: std.ArrayListUnmanaged(Node) = .empty,
@@ -165,24 +170,30 @@ pub const LeannStore = struct {
             .alloc = alloc,
             .io = io,
             .opts = opts,
-            .path = try std.fs.path.join(alloc, &.{ dir_path, file_name }),
+            .path = try std.fs.path.join(alloc, &.{ dir_path, if (opts.replicated) replicated_mod.file_name else file_name }),
         };
         errdefer alloc.free(self.path);
+        errdefer self.releaseProtection();
+        if (opts.directory_index) |owner| {
+            if (opts.storage != null) return error.InvalidArgument;
+            self.owned_storage = try lsm_backend.NativeStorage.init(alloc, .threaded);
+            self.opts.storage = self.owned_storage.?.storage();
+            self.opts.directory_index = null;
+            self.graph_protection = directoryGraphProtection(owner.parent, io, owner.name);
+        }
         if (opts.replicated) {
-            alloc.free(self.path);
-            self.path = try std.fs.path.join(alloc, &.{ dir_path, replicated_mod.file_name });
             const state = try alloc.create(replicated_mod.ReplicatedState);
             errdefer alloc.destroy(state);
             const ropts = replicatedOptions(opts);
             const existing = try self.readPersisted();
-            defer if (existing) |b| alloc.free(b);
+            defer if (existing) |b| self.freeSerialized(b);
             state.* = if (existing) |b| try replicated_mod.ReplicatedState.decode(alloc, ropts, b) else try replicated_mod.ReplicatedState.init(alloc, ropts);
             self.replicated = state;
             self.durable_raft_index = state.applied_raft_index;
             return self;
         }
         const bytes = (try self.readPersisted()) orelse return self;
-        defer alloc.free(bytes);
+        defer self.freeSerialized(bytes);
         self.decode(bytes) catch |err| {
             self.clearState();
             return err;
@@ -224,7 +235,18 @@ pub const LeannStore = struct {
         self.pending.deinit(self.alloc);
         self.pending_of.deinit(self.alloc);
         self.alloc.free(self.path);
+        self.releaseProtection();
         self.alloc.destroy(self);
+    }
+
+    fn releaseProtection(self: *LeannStore) void {
+        if (self.graph_protection) |*scope| scope.deinit();
+        if (self.owned_storage) |*storage| storage.deinit();
+    }
+
+    fn freeSerialized(self: *LeannStore, bytes: []u8) void {
+        if (self.graph_protection != null) std.crypto.secureZero(u8, bytes);
+        self.alloc.free(bytes);
     }
 
     fn clearState(self: *LeannStore) void {
@@ -1241,7 +1263,7 @@ pub const LeannStore = struct {
             // Rebuilds are planned by the leader, never done locally.
             if (!self.dirty) return;
             const bytes = try state.encode(self.alloc);
-            defer self.alloc.free(bytes);
+            defer self.freeSerialized(bytes);
             try self.persist(bytes);
             self.durable_raft_index = state.applied_raft_index;
             self.dirty = false;
@@ -1255,7 +1277,7 @@ pub const LeannStore = struct {
         }
         if (!self.dirty) return;
         const bytes = try self.encode();
-        defer self.alloc.free(bytes);
+        defer self.freeSerialized(bytes);
         try self.persist(bytes);
         self.dirty = false;
         self.elide_durable = self.elide_count;
@@ -1263,6 +1285,7 @@ pub const LeannStore = struct {
 
     /// The persisted file, or null when it was never written.
     fn readPersisted(self: *LeannStore) !?[]u8 {
+        if (self.graph_protection) |*scope| return self.readProtectedGraph(scope);
         if (self.opts.storage) |storage| {
             return storage.readFileAlloc(self.alloc, self.path, std.math.maxInt(usize)) catch |err| switch (err) {
                 error.FileNotFound, error.NotDir => null,
@@ -1275,14 +1298,44 @@ pub const LeannStore = struct {
         };
     }
 
+    noinline fn readProtectedGraph(self: *LeannStore, scope: *const graph_cipher.Protection) !?[]u8 {
+        const file = std.Io.Dir.cwd().openFile(self.io, self.path, .{ .follow_symlinks = false, .allow_directory = false }) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        defer file.close(self.io);
+        const stat = try file.stat(self.io);
+        if (stat.kind != .file) return error.UnsupportedFileType;
+        var buffer: [64 * 1024]u8 = undefined;
+        var input = file.reader(self.io, &buffer);
+        const source = @import("../segment_source.zig").Source.borrowedFileReader(&input, stat.size);
+        var reader = try graph_cipher.Reader.open(source, scope, @intFromBool(self.opts.replicated));
+        defer reader.deinit();
+        const bytes = try self.alloc.alloc(u8, std.math.cast(usize, reader.length) orelse return error.FileTooBig);
+        errdefer self.freeSerialized(bytes);
+        try reader.readInto(0, bytes);
+        return bytes;
+    }
+
     /// Atomically replaces the persisted file. Every write lands in a new
     /// file (temp + rename), which native backups rely on to pin it.
     fn persist(self: *LeannStore, bytes: []const u8) !void {
         if (self.opts.storage) |storage| {
+            if (self.graph_protection != null) {
+                if (std.fs.path.dirname(self.path)) |parent| try storage.createDirPath(parent);
+            }
             var sink = try storage.beginAtomicWrite(self.alloc, self.path);
             var sink_active = true;
             defer if (sink_active) sink.abort();
-            try sink.appendSlice(bytes);
+            if (self.graph_protection) |*scope| {
+                const encoder = try self.alloc.create(graph_cipher.Writer);
+                defer self.alloc.destroy(encoder);
+                try encoder.init(&sink, scope, @intFromBool(self.opts.replicated));
+                defer encoder.deinit();
+                var plaintext = encoder.sink();
+                try plaintext.appendSlice(bytes);
+                try encoder.finish();
+            } else try sink.appendSlice(bytes);
             sink_active = false;
             try sink.finish();
             return;
@@ -1403,6 +1456,14 @@ pub const LeannStore = struct {
         if (r.bufferedLen() != 0) return error.InvalidLeannStore;
     }
 };
+
+pub fn directoryGraphProtection(owner: *const lsm_backend.WalProtection, io: std.Io, name: []const u8) graph_cipher.Protection {
+    return .{
+        .io = io,
+        .key = owner.controlTag("antfly/directory/leann-graph/v1", name),
+        .write_suite = owner.runWriteSuite(),
+    };
+}
 
 /// HBC request filters, applied to graph and buffer candidates.
 /// Adapts a request filter to graph node ids.
@@ -2393,4 +2454,69 @@ test "leann managed reembed cache charges all storage shares pressure and releas
     layered.deinit(parent.allocator());
     try testing.expectEqual(@as(usize, 0), parent.live_bytes);
     try testing.expectEqual(@as(u64, 0), manager.sliceStats(.hbc_node_metadata_cache).used_bytes);
+}
+
+test "directory LEANN graph authenticates checkpoint bytes and pending vectors on cold open" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    try tmp.dir.createDir(io, "snapshot", .default_dir);
+    const copy = try tmp.dir.realPathFileAlloc(io, "snapshot", a);
+    defer a.free(copy);
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(19), @splat(58));
+    defer parent.deinit();
+    const dims = 16;
+    const data = try testData(a, 72, dims);
+    defer a.free(data);
+    var vectors = TestVectors{ .data = data, .dims = dims };
+    const opts = Options{
+        .directory_index = .{ .parent = &parent, .name = "patient-profiles" },
+        .dims = dims,
+        .metric = .l2_squared,
+        .build_threshold = 32,
+    };
+    {
+        var store = try LeannStore.open(a, io, root, opts);
+        defer store.deinit();
+        try addAll(a, store, data, dims, 0, 8);
+        try store.sync();
+        const pending = try tmp.dir.readFileAlloc(io, file_name, a, .unlimited);
+        defer a.free(pending);
+        try testing.expect(std.mem.indexOf(u8, pending, "doc-7") == null);
+        try testing.expect(std.mem.indexOf(u8, pending, std.mem.sliceAsBytes(data[0..dims])) == null);
+    }
+    {
+        var store = try LeannStore.open(a, io, root, opts);
+        defer store.deinit();
+        store.setLoader(vectors.loader());
+        try addAll(a, store, data, dims, 8, 72);
+        try store.sync();
+        const live = (try store.nativeBackupPath()).?;
+        const captured = try std.fs.path.join(a, &.{ copy, file_name });
+        defer a.free(captured);
+        try std.Io.Dir.hardLink(.cwd(), live, .cwd(), captured, io, .{});
+        try store.apply(&[_]TestItem{}, &.{7});
+        try store.sync();
+    }
+    var wrong = opts;
+    wrong.directory_index.?.name = "visits";
+    try testing.expectError(error.AuthenticationFailed, LeannStore.open(a, io, copy, wrong));
+    {
+        var reader = try LeannStore.open(a, io, copy, opts);
+        defer reader.deinit();
+        reader.setLoader(vectors.loader());
+        try testing.expectEqual(@as(u64, 72), reader.liveCount());
+        var found = try reader.search(a, .{ .query = data[7 * dims ..][0..dims], .k = 1 });
+        defer found.deinit();
+        try testing.expectEqual(@as(u64, 7), found.items.items[0].vector_id);
+    }
+    const captured = try tmp.dir.readFileAlloc(io, "snapshot/" ++ file_name, a, .unlimited);
+    defer a.free(captured);
+    try testing.expect(std.mem.indexOf(u8, captured, "doc-7") == null);
+    captured[45] ^= 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = "snapshot/" ++ file_name, .data = captured });
+    try testing.expectError(error.AuthenticationFailed, LeannStore.open(a, io, copy, opts));
 }

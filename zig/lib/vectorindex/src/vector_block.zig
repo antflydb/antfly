@@ -1125,7 +1125,10 @@ pub const EntryView = struct {
 
 pub const Reader = struct {
     data: []const u8,
+    /// Logical end of the payload arenas in the original immutable file.
     index_offset: usize,
+    directory_offset: usize,
+    range_backed: bool,
     count: usize,
     generation: u64,
     shard_id: u32,
@@ -1155,7 +1158,87 @@ pub const Reader = struct {
         residual_checksum: u32,
     };
 
+    pub const RangeSource = struct {
+        context: *anyopaque,
+        logical_len: usize,
+        read_into: *const fn (*anyopaque, usize, []u8) anyerror!void,
+    };
+
+    pub const OwnedDirectory = struct {
+        bytes: []u8,
+        reader: Reader,
+
+        pub fn deinit(self: *OwnedDirectory, alloc: Allocator) void {
+            std.crypto.secureZero(u8, self.bytes);
+            alloc.free(self.bytes);
+            self.* = undefined;
+        }
+    };
+
+    /// Admit an authenticated, randomly readable block without retaining its
+    /// vector arenas. Keep the verified directory and keys contiguous for the
+    /// same binary searches used by the mapped path. Vector offsets continue
+    /// to address the original file.
+    pub fn initRange(alloc: Allocator, source: RangeSource) !OwnedDirectory {
+        if (source.logical_len < header_size + footer_size) return error.CorruptedVectorBlock;
+        var footer: [footer_size]u8 = undefined;
+        try source.read_into(source.context, source.logical_len - footer_size, &footer);
+        if (readU32(footer[48..52]) != Crc32.hash(footer[0..48])) return error.VectorBlockFooterChecksumMismatch;
+        const region = checked_region.exactTail(source.logical_len, footer_size, header_size, readU64(footer[0..8]), readU64(footer[8..16]), index_entry_size) catch return error.CorruptedVectorBlock;
+        const index = try alloc.alloc(u8, region.len);
+        defer {
+            std.crypto.secureZero(u8, index);
+            alloc.free(index);
+        }
+        try source.read_into(source.context, region.offset, index);
+        if (readU32(footer[32..36]) != Crc32.hash(index)) return error.VectorBlockIndexChecksumMismatch;
+        var key_bytes: usize = 0;
+        for (0..index.len / index_entry_size) |i| {
+            const raw = index[i * index_entry_size ..][0..index_entry_size];
+            const key = checked_region.fromLength(region.offset, readU64(raw[8..16]), readU32(raw[16..20])) catch return error.CorruptedVectorBlock;
+            if (key.offset < header_size or key.len > region.offset - header_size - key_bytes) return error.CorruptedVectorBlock;
+            key_bytes += key.len;
+        }
+        const compact_index = header_size + key_bytes;
+        const bytes = try alloc.alloc(u8, compact_index + index.len + footer_size);
+        errdefer {
+            std.crypto.secureZero(u8, bytes);
+            alloc.free(bytes);
+        }
+        try source.read_into(source.context, 0, bytes[0..header_size]);
+        var key_offset: usize = header_size;
+        var cache: [4096]u8 = undefined;
+        defer std.crypto.secureZero(u8, &cache);
+        var cache_start = region.offset;
+        var cache_end = region.offset;
+        for (0..index.len / index_entry_size) |i| {
+            const raw = index[i * index_entry_size ..][0..index_entry_size];
+            const n: usize = readU32(raw[16..20]);
+            const offset: usize = @intCast(readU64(raw[8..16]));
+            const target = bytes[key_offset..][0..n];
+            if (n > cache.len) {
+                try source.read_into(source.context, offset, target);
+            } else {
+                if (offset < cache_start or offset + n > cache_end) {
+                    cache_start = offset;
+                    cache_end = offset + @min(cache.len, region.offset - offset);
+                    try source.read_into(source.context, offset, cache[0 .. cache_end - offset]);
+                }
+                @memcpy(target, cache[offset - cache_start ..][0..n]);
+            }
+            writeU64(raw[8..16], key_offset);
+            key_offset += n;
+        }
+        @memcpy(bytes[compact_index..][0..index.len], index);
+        @memcpy(bytes[bytes.len - footer_size ..], &footer);
+        return .{ .bytes = bytes, .reader = try initParts(bytes, source) };
+    }
+
     pub fn init(data: []const u8) !Reader {
+        return initParts(data, null);
+    }
+
+    fn initParts(data: []const u8, range_source: ?RangeSource) !Reader {
         if (data.len < header_size + footer_size) return error.CorruptedVectorBlock;
         if (!std.mem.eql(u8, data[0..8], &magic)) return error.CorruptedVectorBlock;
         const block_version = readU16(data[8..10]);
@@ -1177,7 +1260,7 @@ pub const Reader = struct {
         if (readU64(footer[16..24]) != covered_source_sequence) return error.CorruptedVectorBlock;
         const count_raw = readU64(footer[8..16]);
         const index_region = checked_region.exactTail(
-            data.len,
+            if (range_source) |source| source.logical_len else data.len,
             footer_size,
             header_size,
             readU64(footer[0..8]),
@@ -1185,10 +1268,12 @@ pub const Reader = struct {
             index_entry_size,
         ) catch return error.CorruptedVectorBlock;
         const count = std.math.cast(usize, count_raw) orelse return error.CorruptedVectorBlock;
-        if (readU32(footer[32..36]) != Crc32.hash(index_region.slice(data))) return error.VectorBlockIndexChecksumMismatch;
+        if (range_source == null and readU32(footer[32..36]) != Crc32.hash(index_region.slice(data))) return error.VectorBlockIndexChecksumMismatch;
         var reader: Reader = .{
             .data = data,
             .index_offset = index_region.offset,
+            .directory_offset = data.len - footer_size - index_region.len,
+            .range_backed = range_source != null,
             .count = count,
             .generation = generation,
             .shard_id = shard_id,
@@ -1204,11 +1289,39 @@ pub const Reader = struct {
     /// their own lazy checksums; this binds the validated header, footer, and
     /// index checksum without rereading the potentially multi-GiB vector data.
     pub fn admissionChecksum(self: Reader) u32 {
+        return admissionChecksumParts(self.data[0..header_size], self.data[self.data.len - footer_size ..]);
+    }
+
+    fn admissionChecksumParts(header: []const u8, footer: []const u8) u32 {
         var identity: [12]u8 = undefined;
-        writeU32(identity[0..4], readU32(self.data[36..40]));
-        writeU32(identity[4..8], readU32(self.data[self.data.len - footer_size + 32 ..][0..4]));
-        writeU32(identity[8..12], readU32(self.data[self.data.len - footer_size + 48 ..][0..4]));
+        @memcpy(identity[0..4], header[36..40]);
+        @memcpy(identity[4..8], footer[32..36]);
+        @memcpy(identity[8..12], footer[48..52]);
         return Crc32.hash(&identity);
+    }
+
+    /// Read the descriptor fingerprint from authenticated range storage.
+    /// The caller validates the ciphertext pages independently.
+    pub fn readAdmissionChecksum(source: anytype, generation: u64, shard: u32) !u32 {
+        if (source.length < header_size + footer_size) return error.CorruptedVectorBlock;
+        var header: [header_size]u8 = undefined;
+        var footer: [footer_size]u8 = undefined;
+        try source.readInto(0, &header);
+        try source.readInto(source.length - footer_size, &footer);
+        if (!std.mem.eql(u8, header[0..8], &magic) or !std.mem.eql(u8, footer[52..60], &magic)) return error.CorruptedVectorBlock;
+        if (readU16(header[8..10]) != version or readU16(footer[36..38]) != version) return error.UnsupportedVectorBlockVersion;
+        if (readU32(header[36..40]) != Crc32.hash(header[0..36])) return error.VectorBlockHeaderChecksumMismatch;
+        if (readU32(footer[48..52]) != Crc32.hash(footer[0..48])) return error.VectorBlockFooterChecksumMismatch;
+        if (readU64(header[12..20]) != generation or readU64(footer[24..32]) != generation or
+            readU32(header[20..24]) != shard or readU32(footer[40..44]) != shard) return error.CorruptedVectorBlock;
+        return admissionChecksumParts(&header, &footer);
+    }
+
+    pub fn borrowPayload(self: Reader, offset: usize, length: usize) ![]const u8 {
+        if (offset > self.index_offset or length > self.index_offset - offset) return error.CorruptedVectorBlock;
+        if (length == 0) return &.{};
+        if (self.range_backed) return error.VectorPayloadRequiresScratch;
+        return self.data[offset..][0..length];
     }
 
     pub fn get(self: Reader, key: []const u8, max_source_sequence: u64, expected_revision: ?u64) !Lookup {
@@ -1225,11 +1338,11 @@ pub const Reader = struct {
             .missing => .missing,
             .tombstone => |value| .{ .tombstone = value },
             .vector => |location| .{ .vector = try location.valueFromPayload(
-                self.data[location.vector_offset..][0..location.vector_len],
+                try self.borrowPayload(location.vector_offset, location.vector_len),
                 if (location.residual_len == 0)
                     &.{}
                 else
-                    self.data[location.residual_offset..][0..location.residual_len],
+                    try self.borrowPayload(location.residual_offset, location.residual_len),
             ) },
         };
     }
@@ -1332,7 +1445,7 @@ pub const Reader = struct {
             .revision = found.revision,
         } };
         const byte_len = encodedVectorBytesLen(self.encoding, found.dims) catch return error.CorruptedVectorBlock;
-        const bytes = self.data[found.vector_offset..][0..byte_len];
+        const bytes = try self.borrowPayload(found.vector_offset, byte_len);
         if (Crc32.hash(bytes) != found.vector_checksum) return error.VectorBlockPayloadChecksumMismatch;
         return .{ .vector = .{
             .source_sequence = found.source_sequence,
@@ -1346,7 +1459,7 @@ pub const Reader = struct {
             .exact_residual = if (found.residual_len == 0)
                 null
             else blk: {
-                const residual = self.data[found.residual_offset..][0..found.residual_len];
+                const residual = try self.borrowPayload(found.residual_offset, found.residual_len);
                 if (Crc32.hash(residual) != found.residual_checksum)
                     return error.VectorBlockResidualChecksumMismatch;
                 break :blk residual;
@@ -1356,7 +1469,7 @@ pub const Reader = struct {
 
     fn entry(self: Reader, index: usize) !Entry {
         if (index >= self.count) return error.CorruptedVectorBlock;
-        const raw = self.data[self.index_offset + index * index_entry_size ..][0..index_entry_size];
+        const raw = self.data[self.directory_offset + index * index_entry_size ..][0..index_entry_size];
         const entry_value: Entry = .{
             .hash = readU64(raw[0..8]),
             .key_offset = std.math.cast(usize, readU64(raw[8..16])) orelse return error.CorruptedVectorBlock,
@@ -1375,7 +1488,7 @@ pub const Reader = struct {
             .residual_len = readU32(raw[80..84]),
             .residual_checksum = readU32(raw[84..88]),
         };
-        if (entry_value.key_offset < header_size or entry_value.key_offset > self.index_offset or entry_value.key_len > self.index_offset - entry_value.key_offset) return error.CorruptedVectorBlock;
+        if (entry_value.key_offset < header_size or entry_value.key_offset > self.directory_offset or entry_value.key_len > self.directory_offset - entry_value.key_offset) return error.CorruptedVectorBlock;
         if (entry_value.source_sequence > self.covered_source_sequence) return error.CorruptedVectorBlock;
         if ((entry_value.flags & ~tombstone_flag) != 0) return error.CorruptedVectorBlock;
         const tombstone = (entry_value.flags & tombstone_flag) != 0;
@@ -1410,7 +1523,7 @@ pub const Reader = struct {
 
     fn entryAssumeValidated(self: Reader, index: usize) Entry {
         std.debug.assert(index < self.count);
-        const raw = self.data[self.index_offset + index * index_entry_size ..][0..index_entry_size];
+        const raw = self.data[self.directory_offset + index * index_entry_size ..][0..index_entry_size];
         return .{
             .hash = readU64(raw[0..8]),
             .key_offset = @intCast(readU64(raw[8..16])),

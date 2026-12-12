@@ -229,6 +229,48 @@ The compiler admits a bounded, explicit subset of PostgreSQL. Anything outside i
 
 Tables resolve as `table`, `namespace.table`, or `database.namespace.table`. The full boundary, including what is deliberately excluded, is in [COMPILER_SUPPORT.md](https://github.com/antflydb/antfly/blob/main/zig/pkg/antfly-embedded/src/sql/COMPILER_SUPPORT.md).
 
+### Encrypt an individual SQL value
+
+Use a bound passphrase to encrypt a value that the application will store in a
+`bytea` column. Each encryption draws fresh randomness. A caller who can read
+the ciphertext needs the passphrase to recover the value. The database process
+receives both arguments, so use TLS for remote connections and keep driver
+parameter tracing disabled when handling secrets.
+
+| Function | Returns |
+| --- | --- |
+| `pgp_sym_encrypt(text, text [, options text])` | `bytea` |
+| `pgp_sym_encrypt_bytea(bytea, text [, options text])` | `bytea` |
+| `pgp_sym_decrypt(bytea, text [, options text])` | `text` |
+| `pgp_sym_decrypt_bytea(bytea, text [, options text])` | `bytea` |
+
+For example, execute `SELECT pgp_sym_encrypt($1::text, $2::text)` with the
+message and passphrase as parameters. To read the result, bind the returned
+bytes and the same passphrase to `SELECT pgp_sym_decrypt($1::bytea, $2::text)`.
+Use the binary overloads for arbitrary bytes. A SQL NULL in any argument
+produces NULL. An empty passphrase, a wrong passphrase or damaged ciphertext
+raises SQLSTATE `39000`. Whitespace is part of the passphrase.
+
+The default uses AES-128, as in PostgreSQL. To encrypt a binary value with
+AES-256, call `pgp_sym_encrypt_bytea($1::bytea, $2::text, 'cipher-algo=aes256')`.
+The supported options are `cipher-algo` (`aes`, `aes128`, or `aes256`),
+`s2k-digest-algo` (`sha1` or `sha256`), `s2k-count`, `compress-algo`,
+`compress-level`, `unicode-mode` and `convert-crlf`. Set `unicode-mode=1` to mark text packets
+as UTF-8. Set `convert-crlf=1` to store each text line feed as CRLF during
+encryption and to convert CRLF back to line feeds during text decryption.
+Both options default to `0`. The binary overloads leave line endings
+untouched. Iterated salted passphrase derivation defaults to SHA-1 and a
+randomized work factor.
+An explicit `s2k-count` from 1,024 through 65,011,712 rounds up to the next
+representable OpenPGP count. Encryption uses `compress-algo=0` by default.
+Select `1` for ZIP or `2` for ZLIB. Compression levels range from `0`
+(disabled) to `9` and default to `6`. Decryption reads the cipher,
+derivation settings and compression algorithm from the message, and verifies
+integrity before decompressing. SQL execution limits apply to key derivation,
+compression, and the expanded value.
+The application owns passphrase distribution and rotation. Volume
+and backup encryption cover separate copies of the data. [PostgreSQL pgcrypto](https://www.postgresql.org/docs/18/pgcrypto.html)
+
 ### Typed SQL from TypeScript and Rust
 
 `@antfly/sdk/kysely` wires Kysely to the pgwire listener with Antfly's catalog for introspection, exact `BIGINT` and `NUMERIC` handling, type generation, and migrations guarded by a persistent lock:

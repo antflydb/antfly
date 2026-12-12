@@ -520,6 +520,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 } else try manager.awaitAdmission(.lsm_in_memory_state, projectedBatchLsmAdmissionBytes(req));
             }
             const preparation_timestamp_ns = if (req.document_version_scheme == .revision_v1 or req.timestamp_ns != 0) req.timestamp_ns else S.ownerField(self, "backend_runtime").*.clock().nowRealtimeNs();
+            const ordered_relational_version = if (opts.ordered_relational_version)
+                try @import("../ttl.zig").orderedRelationalVersion((opts.ordered_apply_receipt orelse return error.InvalidOrderedApplyReceipt).index)
+            else
+                null;
             const preparation_alloc = prepared_row_allocator.allocator();
             var reserved_document_versions = std.StringHashMapUnmanaged(u64).empty;
             defer reserved_document_versions.deinit(preparation_alloc);
@@ -860,6 +864,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         rows,
                         opts.durable_rows,
                         opts.restore_timestamps,
+                        opts.restore_ttl_sources,
                         historical_restore or opts.preserve_logical_values,
                     );
                     // Authorize the exact old/postimage pair before exposing
@@ -915,8 +920,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                     effect.store_key = try encodeStoreLookupKeyAlloc(self, effects_alloc, write.key);
                                     if (shouldWriteTimestamp(write.key)) {
                                         const write_timestamp_ns = try relational_row_codec.rowWriteTimestampNsTrusted(row.packed_row);
+                                        const restored_version = if (opts.restore_timestamps) |versions| versions.get(write.key) else null;
+                                        const restored_source = if (opts.restore_ttl_sources) |sources| sources.get(write.key) else null;
                                         effect.timestamp_key = try makeTimestampKey(effects_alloc, write.key);
-                                        effect.timestamp_value = try encodeTimestampValue(effects_alloc, write_timestamp_ns);
+                                        effect.timestamp_value = try @import("../ttl.zig").encodeTimestampAlloc(effects_alloc, ordered_relational_version orelse restored_version orelse write_timestamp_ns, restored_source orelse write_timestamp_ns);
                                     }
                                 }
                                 // Receipt validation ran against the pinned plan
@@ -2189,9 +2196,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     };
                     const restored_source = if (opts.restore_ttl_sources) |sources| sources.get(write.key) else null;
                     const restored_version = if (opts.restore_timestamps) |timestamps| timestamps.get(write.key) else null;
+                    const restored_row_timestamp = if (restored_source) |source| std.math.cast(u64, source) else null;
                     const resolved_write_timestamp_ns: ?i128 = if (!use_preprepared_rows and shouldWriteTimestamp(write.key))
                         if (prepared_relational) |*prepared|
-                            if (restored_version) |version| @as(i128, version) else try resolveWriteTimestampFromValue(self, batch_timestamp_ns, prepared.parsedValue())
+                            if (restored_row_timestamp orelse restored_version) |version| @as(i128, version) else try resolveWriteTimestampFromValue(self, batch_timestamp_ns, prepared.parsedValue())
                         else if (restored_source) |source| source else if (opts.restore_ttl_sources != null and restored_version != null and restored_version.? == 0) 0 else try resolveWriteTimestampNs(self, restored_version orelse batch_timestamp_ns, write.value)
                     else
                         null;
@@ -2274,7 +2282,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         errdefer if (!use_preprepared_rows) S.ownerField(self, "alloc").*.free(timestamp_key);
                         const timestamp_value = if (use_preprepared_rows) preparation.effects.?[i].timestamp_value.? else blk: {
                             break :blk if (prepared_relational != null)
-                                try encodeTimestampValue(S.ownerField(self, "alloc").*, @intCast(resolved_write_timestamp_ns.?))
+                                try @import("../ttl.zig").encodeTimestampAlloc(S.ownerField(self, "alloc").*, ordered_relational_version orelse restored_version orelse @intCast(resolved_write_timestamp_ns.?), restored_source orelse resolved_write_timestamp_ns.?)
                             else if (!document_revisions and restored_version == null)
                                 try encodeTimestampValue(S.ownerField(self, "alloc").*, std.math.cast(u64, resolved_write_timestamp_ns.?) orelse return error.InvalidArgument)
                             else
@@ -2499,7 +2507,63 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Scoped restore artifacts share the normal presence, source-index,
             // target-cardinality and journal transaction; extra control writes are
             // appended too late in the pipeline for those derived invariants.
-            for (opts.restore_artifacts) |artifact| {
+            const context_store = @import("enrichment/context_dependency_store.zig");
+            var restored_lineage = context_store.Plan.init(commit_alloc);
+            defer restored_lineage.deinit();
+            if (opts.restore_staging != null and opts.restore_staging.?.artifact_lineage_page) {
+                const staging = @import("restore_staging.zig");
+                const core = S.ownerField(self, "core").*;
+                // The audience check scans an ordered prefix as well as
+                // checking point keys. Probe transactions cannot open cursors.
+                var read = try core.store.beginReadTxn();
+                defer read.abort();
+                const current = (try staging.optional(&read)) orelse return error.RestoreStagingScopeChanged;
+                var progress = try staging.Progress.decode(commit_alloc, current);
+                defer progress.deinit();
+                const catalog = @import("catalog/enrichment_catalog.zig");
+                const encoded_configs = read.get(@import("artifact_inventory.zig").enrichment_key) catch |err| switch (err) {
+                    error.NotFound => null,
+                    else => return err,
+                };
+                const configs = if (encoded_configs) |bytes| try catalog.deserializeCatalog(commit_alloc, bytes) else &.{};
+                var declarations: std.StringHashMapUnmanaged([]const u8) = .empty;
+                defer declarations.deinit(commit_alloc);
+                for (configs) |cfg| {
+                    if (cfg.supportsRestoredLineage()) try declarations.put(commit_alloc, cfg.name, cfg.context_sources_json);
+                }
+                var reader: context_store.TxnReader(@TypeOf(read)) = .{ .txn = &read };
+                var scratch = std.heap.ArenaAllocator.init(commit_alloc);
+                defer scratch.deinit();
+                for (opts.restore_artifacts) |artifact| {
+                    _ = scratch.reset(.retain_capacity);
+                    const a = scratch.allocator();
+                    const archived = try context_store.parseArchivedLineageKey(a, artifact.key);
+                    const target = declarations.get(archived.artifact) orelse continue;
+                    const key = try internal_keys.artifactNamedPrefixAlloc(a, archived.doc, "asset", archived.artifact);
+                    const output = read.get(key) catch |err| switch (err) {
+                        error.NotFound => continue,
+                        else => return err,
+                    };
+                    const document: ?std.json.Value = if (opts.restore_staging.?.restore_query_lineage and
+                        try context_store.archivedManifestHasQueries(a, artifact.value))
+                    blk: {
+                        const row_key = if (relationalColumns(self) != null)
+                            try internal_keys.relationalRowKeyAlloc(a, archived.doc)
+                        else
+                            try internal_keys.documentKeyAlloc(a, archived.doc);
+                        const raw = read.get(row_key) catch |err| switch (err) {
+                            error.NotFound => continue,
+                            else => return err,
+                        };
+                        const logical = try core.index_manager.materializeStoredValueAlloc(a, row_key, raw);
+                        break :blk try std.json.parseFromSliceLeaky(std.json.Value, a, logical, .{});
+                    } else null;
+                    _ = try context_store.planRestoreBoundManifest(a, reader.reader(), &restored_lineage, archived.doc, archived.artifact, artifact.value, output, artifact.source_context_declaration orelse return error.InvalidRestoreStagingCommand, target, progress.value.scope, document);
+                }
+                for (restored_lineage.puts.items) |write| {
+                    try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = write.key, .value = write.value });
+                }
+            } else for (opts.restore_artifacts) |artifact| {
                 try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = artifact.key, .value = artifact.value });
             }
             for (effective_req.merge_artifacts) |row| {
@@ -3765,7 +3829,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             );
             try write_buffers.store_writes.appendSlice(S.ownerField(self, "alloc").*, opts.extra_store_writes);
             try write_buffers.store_writes.appendSlice(S.ownerField(self, "alloc").*, native_atomic_effects.writes);
-            if (opts.outcome_marker_write) |marker| try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, marker);
+            try write_buffers.store_writes.appendSlice(S.ownerField(self, "alloc").*, opts.outcome_marker_writes);
             if (req.merge_page) |page| if (page.integrity.len != 0) {
                 // Private page shape, exact generation/ownership and replay cursor
                 // have been checked under this same apply fence. The physical

@@ -151,6 +151,7 @@ pub fn syncJsonAlloc(a: Allocator, input: []const u8, output: []const u8, select
         var table_options = options;
         table_options.max_documents -= documents;
         const table = projection.tables[logical_tables.get(table_name) orelse return error.TableNotFound];
+        try table.storage.requireServerPrimaryAvailable();
         if (table.storage.engine != .local or table.storage_migration != null or table.lake_index_catalog_json.len != 0) return error.UnsupportedLiteInspectionLayout;
         if (!try jsonEqual(a, table.schema_json, schema_json) or !try emptyArray(a, table.replication_sources_json)) return error.InvalidBackupRequest;
         try requireIndexes(a, table.indexes_json, definition.indexes);

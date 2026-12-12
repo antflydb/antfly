@@ -280,6 +280,7 @@ const HbcCacheKind = enum {
 
 const hbc_cache_kind_count: usize = 4;
 const vector_cache_fill_stripe_count: usize = 4096;
+const VectorCacheFillEpochs = [vector_cache_fill_stripe_count]@import("antfly_platform").atomic.Value(u64);
 const vector_cache_fill_dirty_word_count: usize = vector_cache_fill_stripe_count / 64;
 const shared_vector_fill_stripe_count: usize = 256;
 
@@ -2546,15 +2547,44 @@ const PostingPatchEntry = struct {
     }
 };
 
+const PostingLeaseSlot = ?vectorindex_store.NamespaceReadTxn.ReadLease;
+
 const PostingValueReadLease = struct {
     alloc: Allocator,
     entries: std.AutoHashMapUnmanaged(u128, *PostingPatchEntry) = .empty,
+    quantized: vectorindex_quantized_directory.QueryViews = .{},
+    vectors: vectorindex_hbc_vector_directory.QueryRows = .{},
+
+    fn acquire(alloc: Allocator, slot: *PostingLeaseSlot) !*PostingValueReadLease {
+        if (slot.*) |held| {
+            if (held.release != releaseOpaque) return error.InvalidPostingReadLease;
+            return @ptrCast(@alignCast(held.ptr));
+        }
+        const values = try alloc.create(PostingValueReadLease);
+        values.* = .{ .alloc = alloc };
+        slot.* = .{ .ptr = values, .release = releaseOpaque };
+        return values;
+    }
+
+    fn view(alloc: Allocator, slot: ?*PostingLeaseSlot, reader: *vectorindex_quantized_directory.VerifiedReader, id: u64) !?vectorindex_quantized_directory.View {
+        if (reader.range == null) return reader.get(id);
+        const values = try acquire(alloc, slot orelse return error.QuantizedEntryRequiresLease);
+        return values.quantized.get(alloc, reader, id, vectorindex_quantized_directory.max_query_bytes -| values.vectors.charge());
+    }
+
+    fn vector(alloc: Allocator, slot: ?*PostingLeaseSlot, directory: vectorindex_hbc_vector_directory.Reader, kind: vectorindex_hbc_vector_directory.Kind, id: u64) !?[]const u8 {
+        if (directory.range == null) return directory.get(kind, id);
+        const owner = try acquire(alloc, slot orelse return error.VectorDirectoryRequiresLease);
+        return owner.vectors.get(alloc, directory, kind, id, vectorindex_hbc_vector_directory.max_query_bytes -| owner.quantized.charge());
+    }
 
     fn releaseOpaque(ptr: *anyopaque) void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         var entries = self.entries.valueIterator();
         while (entries.next()) |entry| entry.*.release();
         self.entries.deinit(self.alloc);
+        self.quantized.deinit(self.alloc);
+        self.vectors.deinit(self.alloc);
         self.alloc.destroy(self);
     }
     /// Consumes one entry reference, including on failure and duplicate hits.
@@ -2581,9 +2611,13 @@ const ExperimentalPostingPatchCacheShard = struct {
 const ExperimentalPostingResolvedValue = struct {
     bytes: []const u8,
     owned: ?[]u8 = null,
+    secret: bool = false,
 
     pub fn deinit(self: *ExperimentalPostingResolvedValue, alloc: Allocator) void {
-        if (self.owned) |bytes| alloc.free(bytes);
+        if (self.owned) |bytes| {
+            if (self.secret) std.crypto.secureZero(u8, bytes);
+            alloc.free(bytes);
+        }
         self.* = undefined;
     }
 };
@@ -2769,7 +2803,7 @@ const ExperimentalPostingReadState = struct {
                 if (try self.segments[index].getValue(posting_id, patch)) |_| return true;
         }
         if (kind == .quantized_checkpoint) if (self.quantized_directory) |*directory|
-            return (try directory.get(posting_id)) != null;
+            return if (directory.range != null) directory.resolveIndex(posting_id) != null else (try directory.get(posting_id)) != null;
         return false;
     }
 
@@ -2791,11 +2825,7 @@ const ExperimentalPostingReadState = struct {
                     if (try self.segments[index].getValue(posting_id, experimentalPostingSegmentKind(kind).?)) |value_bytes| return value_bytes;
                     if (try self.segments[index].getValue(posting_id, experimentalPostingSegmentTombstoneKind(kind).?)) |_| return error.NotFound;
                 }
-                return switch (kind) {
-                    .vector_leaf => try directory.get(.leaf, posting_id),
-                    .vector_metadata => try directory.get(.metadata, posting_id),
-                    else => unreachable,
-                };
+                return PostingValueReadLease.vector(self.alloc, values_lease, directory, if (kind == .vector_leaf) .leaf else .metadata, posting_id);
             },
             else => {},
         };
@@ -2847,14 +2877,9 @@ const ExperimentalPostingReadState = struct {
     }
 
     fn adoptPatch(self: *ExperimentalPostingReadState, lease: *?vectorindex_store.NamespaceReadTxn.ReadLease, key: u128, entry: *PostingPatchEntry) ![]const u8 {
-        const values: *PostingValueReadLease = if (lease.*) |held| @ptrCast(@alignCast(held.ptr)) else blk: {
-            const values = self.alloc.create(PostingValueReadLease) catch |err| {
-                entry.release();
-                return err;
-            };
-            values.* = .{ .alloc = self.alloc };
-            lease.* = .{ .ptr = values, .release = PostingValueReadLease.releaseOpaque };
-            break :blk values;
+        const values = PostingValueReadLease.acquire(self.alloc, lease) catch |err| {
+            entry.release();
+            return err;
         };
         return try values.adopt(key, entry);
     }
@@ -2874,8 +2899,10 @@ const ExperimentalPostingReadState = struct {
                 bytes = try std.math.add(u64, bytes, std.mem.readInt(u32, patch[12..16], .big));
             }
         }
+        var local_lease: PostingLeaseSlot = null;
+        defer if (local_lease) |held| held.release(held.ptr);
         if (kind == .quantized_checkpoint and (try self.segments[0].getValue(posting_id, full_kind)) == null) {
-            if (self.quantized_directory) |*directory| if (try directory.get(posting_id)) |view| {
+            if (self.quantized_directory) |*directory| if (try PostingValueReadLease.view(self.alloc, &local_lease, directory, posting_id)) |view| {
                 var borrowed = view.asProto();
                 bytes = try std.math.add(u64, bytes, borrowed.encodedLen());
                 bytes = try std.math.add(u64, bytes, view.canonicalScratchBytes());
@@ -2891,7 +2918,10 @@ const ExperimentalPostingReadState = struct {
         self.patch_cache_reclaimer = reclaimer;
         self.patch_cache_accounting.attach(manager);
         self.patch_cache_manager = manager;
-        if (manager.dense_compact_subgroup_routing and self.compact_subgroup_budget == null) {
+        // Compact hints key on a generation-stable center address. A paged
+        // row's address lives only until its query releases the leaf.
+        const stable_centers = if (self.quantized_directory) |directory| directory.range == null else true;
+        if (stable_centers and manager.dense_compact_subgroup_routing and self.compact_subgroup_budget == null) {
             self.compact_subgroup_budget = resource_manager_mod.BudgetedAllocator.init(manager, .hbc_node_metadata_cache, self.alloc, 1);
             var count: usize = if (self.quantized_directory) |directory| directory.reader.posting_count else 0;
             var directories = self.delta_scan_blocks.valueIterator();
@@ -2937,11 +2967,11 @@ const ExperimentalPostingReadState = struct {
         return true;
     }
 
-    fn quantizedViewIfUnmodified(self: *ExperimentalPostingReadState, posting_id: u64) !?vectorindex_quantized_directory.View {
-        if (try self.deltaScanBlockIfCurrent(posting_id)) |directory| return try directory.get(posting_id);
+    fn quantizedViewIfUnmodified(self: *ExperimentalPostingReadState, posting_id: u64, slot: ?*PostingLeaseSlot) !?vectorindex_quantized_directory.View {
+        if (try self.deltaScanBlockIfCurrent(posting_id)) |directory| return try PostingValueReadLease.view(self.alloc, slot, directory, posting_id);
         if (!try self.quantizedEntryUnmodified(posting_id)) return null;
         const directory = if (self.quantized_directory) |*stored_directory| stored_directory else return null;
-        return try directory.get(posting_id);
+        return try PostingValueReadLease.view(self.alloc, slot, directory, posting_id);
     }
 
     fn leafScanEntryUnmodified(self: *ExperimentalPostingReadState, posting_id: u64) !bool {
@@ -3000,8 +3030,12 @@ const ExperimentalPostingReadState = struct {
     }
 
     fn leafScanViewDiagnosed(self: *ExperimentalPostingReadState, posting_id: u64, reason: *vectorindex_search_types.NativeLeafMiss) !?vectorindex_quantized_directory.View {
+        return self.leafScanViewScoped(posting_id, reason, null);
+    }
+
+    fn leafScanViewScoped(self: *ExperimentalPostingReadState, posting_id: u64, reason: *vectorindex_search_types.NativeLeafMiss, slot: ?*PostingLeaseSlot) !?vectorindex_quantized_directory.View {
         const directory = (try self.resolveLeafScanDirectory(posting_id, reason)) orelse return null;
-        const view = (try directory.get(posting_id)) orelse {
+        const view = (try PostingValueReadLease.view(self.alloc, slot, directory, posting_id)) orelse {
             reason.* = .no_row;
             return null;
         };
@@ -3126,7 +3160,7 @@ const ExperimentalPostingReadState = struct {
             pending.clearRetainingCapacity();
         }
         var segment_bytes: u64 = 0;
-        for (self.retained_segments) |segment| segment_bytes +|= segment.bytes().len;
+        for (self.retained_segments) |segment| segment_bytes +|= segment.len();
         self.compact_obsolete_scans = shouldCompactObsoletePostingScans(segment_bytes, self.obsolete_delta_scan_bytes);
         self.leaf_scan_shadows_ready = true;
     }
@@ -3411,11 +3445,17 @@ const ExperimentalPostingReadState = struct {
         }
 
         if (self.vector_directory) |directory| switch (kind) {
-            .vector_leaf => return .{ .bytes = (try directory.get(.leaf, posting_id)) orelse return null },
-            .vector_metadata => return .{ .bytes = (try directory.get(.metadata, posting_id)) orelse return null },
+            .vector_leaf, .vector_metadata => {
+                const plane: vectorindex_hbc_vector_directory.Kind = if (kind == .vector_leaf) .leaf else .metadata;
+                if (directory.range == null) return .{ .bytes = (try directory.get(plane, posting_id)) orelse return null };
+                const owned = (try directory.readOwned(alloc, plane, posting_id)) orelse return null;
+                return .{ .bytes = owned, .owned = owned, .secret = true };
+            },
             else => {},
         };
 
+        var local_lease: PostingLeaseSlot = null;
+        defer if (local_lease) |held| held.release(held.ptr);
         // Full native checkpoints keep non-root quantized payloads only in
         // their compact mmap directory. Replacement patches remain encoded
         // against the logical protobuf value, so reconstruct that value only
@@ -3424,7 +3464,7 @@ const ExperimentalPostingReadState = struct {
         // pay this serialization cost.
         if (kind == .quantized_checkpoint) {
             if (self.quantized_directory) |*directory| {
-                if (try directory.get(posting_id)) |view| {
+                if (try PostingValueReadLease.view(alloc, &local_lease, directory, posting_id)) |view| {
                     var canonical = try view.canonical(alloc);
                     defer canonical.deinit(alloc);
                     const encoded = try canonical.value.encode(alloc);
@@ -3966,14 +4006,14 @@ const NativePostingRowResolver = struct {
 
     fn openSegment(self: *@This(), segment: posting_segment_store_mod.RetainedSegment, bytes: []const u8) !*posting_rows.Chunk {
         const alloc = self.alloc;
+        if (segment != .shared) return self.openCopy(bytes);
         const origin = try self.originForChunk(bytes);
-        const offset = @intFromPtr(bytes.ptr) - @intFromPtr(segment.bytes().ptr);
         var retained = try segment.retain(alloc);
         errdefer retained.deinit(alloc);
         const lease = try alloc.create(SegmentLease);
         errdefer alloc.destroy(lease);
         lease.* = .{ .alloc = alloc, .segment = retained };
-        return posting_rows.Chunk.open(alloc, retained.bytes()[offset..][0..bytes.len], .{ .leased = .{ .ptr = lease, .release = SegmentLease.release } }, origin);
+        return posting_rows.Chunk.open(alloc, bytes, .{ .leased = .{ .ptr = lease, .release = SegmentLease.release } }, origin);
     }
 
     fn openCopy(self: *@This(), bytes: []const u8) !*posting_rows.Chunk {
@@ -4513,12 +4553,12 @@ const ExperimentalPostingReadGeneration = struct {
         return error.Corrupted;
     }
 
-    fn quantizedViewIfUnmodified(self: *ExperimentalPostingReadGeneration, posting_id: u64) !?vectorindex_quantized_directory.View {
+    fn quantizedViewIfUnmodified(self: *ExperimentalPostingReadGeneration, posting_id: u64, slot: ?*PostingLeaseSlot) !?vectorindex_quantized_directory.View {
         const key = experimentalPostingValueKey(posting_id, .quantized_checkpoint);
         var generation: ?*ExperimentalPostingReadGeneration = self;
         while (generation) |current| : (generation = current.parent) {
             if (current.values.contains(key)) return null;
-            if (current.root) |state| return try state.quantizedViewIfUnmodified(posting_id);
+            if (current.root) |state| return try state.quantizedViewIfUnmodified(posting_id, slot);
         }
         return error.Corrupted;
     }
@@ -4539,13 +4579,17 @@ const ExperimentalPostingReadGeneration = struct {
     }
 
     fn leafScanViewDiagnosed(self: *ExperimentalPostingReadGeneration, posting_id: u64, reason: *vectorindex_search_types.NativeLeafMiss) !?vectorindex_quantized_directory.View {
+        return self.leafScanViewScoped(posting_id, reason, null);
+    }
+
+    fn leafScanViewScoped(self: *ExperimentalPostingReadGeneration, posting_id: u64, reason: *vectorindex_search_types.NativeLeafMiss, slot: ?*PostingLeaseSlot) !?vectorindex_quantized_directory.View {
         if (!try self.leafScanEntryUnmodified(posting_id)) {
             reason.* = .overlay;
             return null;
         }
         var generation: ?*ExperimentalPostingReadGeneration = self;
         while (generation) |current| : (generation = current.parent) {
-            if (current.root) |state| return try state.leafScanViewDiagnosed(posting_id, reason);
+            if (current.root) |state| return try state.leafScanViewScoped(posting_id, reason, slot);
         }
         return error.Corrupted;
     }
@@ -4898,6 +4942,11 @@ const ExperimentalVectorRowIterator = struct {
             .leaves = .init(directory, overrides[0..metadata_start], .leaf),
             .metadata = .init(directory, overrides[metadata_start..], .metadata),
         };
+    }
+
+    fn deinit(self: *ExperimentalVectorRowIterator) void {
+        self.leaves.base.deinit();
+        self.metadata.base.deinit();
     }
 
     fn next(self: *ExperimentalVectorRowIterator) !?ExperimentalVectorDirectoryRow {
@@ -5422,9 +5471,9 @@ fn shouldFoldPostingSuffix(state: ?*const ExperimentalPostingReadState, delta_co
     if (@import("dense_perf_experiments.zig").enabledOverride("ANTFLY_EXPERIMENT_COMPACT_POSTING_DELTAS")) |enabled| return enabled;
     if (delta_count != managedPostingMaxDeltaSegments or root.retained_segments.len != 1 + delta_count or
         root.compact_obsolete_scans) return false;
-    const limit = @min(root.retained_segments[0].bytes().len / managedPostingMaxDeltaSegments, managedPostingIdleCheckpointWalBytes);
+    const limit = @min(root.retained_segments[0].len() / managedPostingMaxDeltaSegments, managedPostingIdleCheckpointWalBytes);
     var suffix_bytes = wal_bytes;
-    for (root.retained_segments[1..]) |segment| suffix_bytes +|= segment.bytes().len;
+    for (root.retained_segments[1..]) |segment| suffix_bytes +|= segment.len();
     return suffix_bytes <= limit;
 }
 
@@ -5559,6 +5608,8 @@ pub const HBCIndex = struct {
         if (backend.sink.resumeMaintenance) |f| f(backend.sink.ptr);
     }
 
+    posting_scope: ?posting_segment_store_mod.DirectoryScope = null,
+    compatibility_key: ?*lsm_backend.WalProtection = null,
     idle_inline_writer: ?*HBCIndex = null,
     /// Borrowed only by private synchronous construction owners. close() joins
     /// any native work before the owner may release this callback.
@@ -5730,7 +5781,7 @@ pub const HBCIndex = struct {
     // without retaining one version record per vector. A dirty stripe is odd;
     // commit/abort publication returns it to even. Existing keys in the same
     // stripe remain usable because only miss admission consults this fence.
-    vector_cache_fill_epochs: [vector_cache_fill_stripe_count]@import("antfly_platform").atomic.Value(u64) = @splat(@import("antfly_platform").atomic.Value(u64).init(0)),
+    vector_cache_fill_epochs: *VectorCacheFillEpochs,
     vector_cache_fill_dirty: [vector_cache_fill_dirty_word_count]@import("antfly_platform").atomic.Value(u64) = @splat(@import("antfly_platform").atomic.Value(u64).init(0)),
     hbc_cache_bytes_accounted: u64 = 0,
     detached_hbc_accounting: HbcPhysicalAccounting = .{},
@@ -6302,6 +6353,7 @@ pub const HBCIndex = struct {
         storage: lsm_backend.Storage,
         root_dir: []u8,
         current_bytes: []u8,
+        authority: posting_segment_store_mod.AuthorityReceipt,
         segment_generations: []u64,
         wal_generation: u64,
         wal_committed_bytes: u64,
@@ -6337,8 +6389,7 @@ pub const HBCIndex = struct {
         // The manifest sequence describes the base, not the tip represented
         // by its WAL. Raising it would make retained older WAL batches overlap
         // the checkpoint during recovery.
-        const encoded = checkpoint.encode();
-        const current_bytes = try alloc.dupe(u8, &encoded);
+        const current_bytes = try store.encodeCheckpoint(alloc, checkpoint);
         errdefer alloc.free(current_bytes);
         const segment_generations = try alloc.alloc(u64, checkpoint.segmentCount());
         errdefer alloc.free(segment_generations);
@@ -6346,14 +6397,16 @@ pub const HBCIndex = struct {
             generation.* = checkpoint.segment(index).generation;
         }
         const root_dir = try alloc.dupe(u8, store.root_dir);
+        errdefer alloc.free(root_dir);
         return .{
             .alloc = alloc,
             .storage = store.storage,
             .root_dir = root_dir,
             .current_bytes = current_bytes,
+            .authority = posting_segment_store_mod.authorityReceipt(self.posting_scope),
             .segment_generations = segment_generations,
             .wal_generation = store.wal_generation,
-            .wal_committed_bytes = store.wal_committed_bytes - checkpoint.sealedWalBytes(),
+            .wal_committed_bytes = try store.activeWireBytes(store.wal_committed_bytes - checkpoint.sealedWalBytes()),
             .sealed_wal_count = checkpoint.sealed_wal_count,
             .sealed_wals = checkpoint.sealed_wals,
         };
@@ -6724,15 +6777,10 @@ pub const HBCIndex = struct {
         return try openWithLsmOptions(alloc, path, config, .{ .storage = lsm_storage });
     }
 
-    fn openNativePostingStartupSnapshot(alloc: Allocator, backend: *hbc_backend.NativeBackend, authoritative: bool) !posting_segment_store_mod.OpenedWithSegment {
+    fn openNativePostingStartupSnapshot(alloc: Allocator, backend: *hbc_backend.NativeBackend, authoritative: bool, scope: ?posting_segment_store_mod.DirectoryScope) !posting_segment_store_mod.OpenedWithSegment {
         const posting_root = try std.fs.path.join(alloc, &.{ backend.root_dir, "posting-segments" });
         defer alloc.free(posting_root);
-        var opened = if (authoritative)
-            try posting_segment_store_mod.Store.openAuthoritativeWithSegmentAlloc(alloc, backend.storage, posting_root, backend.read_only)
-        else if (backend.read_only)
-            try posting_segment_store_mod.Store.openReadOnlyWithSegmentAlloc(alloc, backend.storage, posting_root)
-        else
-            try posting_segment_store_mod.Store.openWithSegmentAlloc(alloc, backend.storage, posting_root);
+        var opened = try posting_segment_store_mod.Store.openScopedWithSegments(alloc, backend.storage, posting_root, backend.read_only, authoritative, scope);
         if (!backend.read_only) _ = opened.store.reclaimUnreferencedFiles() catch |err| {
             std.log.warn("posting startup cleanup deferred root={s} err={s}", .{ posting_root, @errorName(err) });
         };
@@ -6781,7 +6829,19 @@ pub const HBCIndex = struct {
     }
 
     pub fn openWithLsmOptions(alloc: Allocator, path: [*:0]const u8, config: HBCConfig, lsm_options: hbc_backend.LsmOptions) !HBCIndex {
-        var opened = try hbc_backend.openBackendWithLsmOptions(alloc, path, config, lsm_options);
+        var options = lsm_options;
+        var compatibility_key: ?*lsm_backend.WalProtection = null;
+        if (lsm_options.posting_scope) |scope| {
+            if (scope.parent.index_format.includes(.dense_lsm) and config.storage_backend == .lsm) {
+                if (options.backend_options.directory_key != null or options.backend_options.wal_protection != null) return error.InvalidArgument;
+                const child = try alloc.create(lsm_backend.WalProtection);
+                child.* = lsm_backend.IndexLsmScope.hbcCompatibility(scope.parent, &scope.name_hash);
+                compatibility_key = child;
+                options.backend_options.wal_protection = child;
+            }
+        }
+        errdefer releaseCompatibilityKey(alloc, compatibility_key);
+        var opened = try hbc_backend.openBackendWithLsmOptions(alloc, path, config, options);
         errdefer opened.close(alloc);
 
         var store = try openVectorIndexStore(alloc, opened);
@@ -6790,7 +6850,7 @@ pub const HBCIndex = struct {
         var posting_snapshot: ?posting_segment_store_mod.OpenedWithSegment = null;
         defer if (posting_snapshot) |*snapshot| snapshot.deinit();
         const metadata = if (opened == .native) blk: {
-            posting_snapshot = try openNativePostingStartupSnapshot(alloc, opened.native, lsm_options.retain_native_posting_startup_snapshot);
+            posting_snapshot = try openNativePostingStartupSnapshot(alloc, opened.native, lsm_options.retain_native_posting_startup_snapshot, lsm_options.posting_scope);
             break :blk try loadNativeIndexMetadata(alloc, &posting_snapshot.?);
         } else if (lsm_options.backend_options.backend.read_only) blk: {
             var txn = try store.beginRead();
@@ -6848,11 +6908,24 @@ pub const HBCIndex = struct {
         };
 
         var idx = try initOwnedRuntime(alloc, std.mem.span(path), config, opened, store, metadata);
+        idx.posting_scope = lsm_options.posting_scope;
+        if (opened == .lsm) {
+            idx.compatibility_key = compatibility_key;
+        } else {
+            releaseCompatibilityKey(alloc, compatibility_key);
+        }
         if (lsm_options.retain_native_posting_startup_snapshot) {
             idx.native_posting_startup_snapshot = posting_snapshot;
             posting_snapshot = null;
         }
         return idx;
+    }
+
+    fn releaseCompatibilityKey(alloc: Allocator, key: ?*lsm_backend.WalProtection) void {
+        if (key) |owned| {
+            owned.deinit();
+            alloc.destroy(owned);
+        }
     }
 
     /// A separate dense index runtime owns the queued catalog root, HBC
@@ -6993,7 +7066,13 @@ pub const HBCIndex = struct {
         errdefer alloc.destroy(published_spare_flight);
         published_spare_flight.* = .{};
 
+        // Opening a Lite connection nests DB and index constructors. Keep
+        // the 4096 epochs off those by-value index frames.
+        const fill_epochs = try alloc.create(VectorCacheFillEpochs);
+        errdefer alloc.destroy(fill_epochs);
+        @memset(fill_epochs, .init(0));
         var idx = HBCIndex{
+            .vector_cache_fill_epochs = fill_epochs,
             .alloc = alloc,
             .env_owner = opened,
             .store = store,
@@ -8946,12 +9025,14 @@ pub const HBCIndex = struct {
         self.rot.deinit();
         self.quantizer.deinit();
         self.alloc.free(self.cache_path);
+        self.alloc.destroy(self.vector_cache_fill_epochs);
         self.store.deinit();
         if (abandon_after_crash) {
             self.env_owner.abandonAfterCrash(self.alloc);
         } else {
             self.env_owner.close(self.alloc);
         }
+        releaseCompatibilityKey(self.alloc, self.compatibility_key);
         self.* = undefined;
     }
 
@@ -9049,6 +9130,12 @@ pub const HBCIndex = struct {
         if (lease.release != ExperimentalPostingReadGeneration.releaseOpaque) return null;
         const generation: *ExperimentalPostingReadGeneration = @ptrCast(@alignCast(lease.ptr));
         return generation.covered_source_sequence.load(.acquire);
+    }
+
+    fn postingLeaseSlot(self: *HBCIndex, txn: anytype) *PostingLeaseSlot {
+        const Txn = comptime txnLikeChild(@TypeOf(txn));
+        if (comptime @hasField(Txn, "value_lease")) return &@constCast(txn).value_lease;
+        return &self.experimental_posting_mutation_value_lease;
     }
 
     fn experimentalPostingGenerationFromTxn(txn: anytype) ?*ExperimentalPostingReadGeneration {
@@ -10001,7 +10088,7 @@ pub const HBCIndex = struct {
             return if (captured) |blob| blob.bytes() else null;
         }
         const generation = self.experimental_posting_mutation_base_generation orelse return null;
-        return generation.value(vector_id, .vector_metadata) catch |err| switch (err) {
+        return generation.valueWithValues(vector_id, .vector_metadata, &self.experimental_posting_mutation_value_lease) catch |err| switch (err) {
             error.NotFound => null,
             else => return err,
         };
@@ -10149,18 +10236,14 @@ pub const HBCIndex = struct {
         const location = try self.experimentalPostingStoreLocation();
         const posting_root = try std.fs.path.join(self.alloc, &.{ location.root_dir, "posting-segments" });
         defer self.alloc.free(posting_root);
-        if (location.read_only) return try posting_segment_store_mod.Store.openReadOnly(self.alloc, location.storage, posting_root);
-        return try posting_segment_store_mod.Store.open(self.alloc, location.storage, posting_root);
+        return posting_segment_store_mod.Store.openScoped(self.alloc, location.storage, posting_root, location.read_only, self.posting_scope);
     }
 
     fn openExperimentalPostingStoreWithSegment(self: *HBCIndex, authoritative: bool) !posting_segment_store_mod.OpenedWithSegment {
         const location = try self.experimentalPostingStoreLocation();
         const posting_root = try std.fs.path.join(self.alloc, &.{ location.root_dir, "posting-segments" });
         defer self.alloc.free(posting_root);
-        const read_only = location.read_only;
-        if (authoritative) return posting_segment_store_mod.Store.openAuthoritativeWithSegmentAlloc(self.alloc, location.storage, posting_root, read_only);
-        if (read_only) return posting_segment_store_mod.Store.openReadOnlyWithSegmentAlloc(self.alloc, location.storage, posting_root);
-        return try posting_segment_store_mod.Store.openWithSegmentAlloc(self.alloc, location.storage, posting_root);
+        return posting_segment_store_mod.Store.openScopedWithSegments(self.alloc, location.storage, posting_root, location.read_only, authoritative, self.posting_scope);
     }
 
     fn discardExperimentalPostingCheckpointBuild(self: *HBCIndex) void {
@@ -11753,10 +11836,12 @@ pub const HBCIndex = struct {
         try metadata_values.resize(alloc, count);
         try projection_values.resize(alloc, count);
         try payload_scratch.resize(alloc, payload_len);
+        var selected: PostingLeaseSlot = null;
+        defer if (selected) |held| held.release(held.ptr);
         for (vector_ids.items, metadata_values.items, projection_values.items, 0..) |*vector_id, *metadata_value, *projection, i| {
             const offset = i * @sizeOf(u64);
             vector_id.* = std.mem.readInt(u64, member_id_bytes[offset..][0..@sizeOf(u64)], .little);
-            metadata_value.* = generation.value(vector_id.*, .vector_metadata) catch |err| switch (err) {
+            metadata_value.* = generation.valueWithValues(vector_id.*, .vector_metadata, &selected) catch |err| switch (err) {
                 error.NotFound => null,
                 else => return err,
             };
@@ -12101,6 +12186,8 @@ pub const HBCIndex = struct {
 
         node_id = 1;
         while (node_id <= metadata.node_count) : (node_id = std.math.add(u64, node_id, 1) catch break) {
+            var leaf_lease: PostingLeaseSlot = null;
+            defer if (leaf_lease) |held| held.release(held.ptr);
             if (node_id % 256 == 0) {
                 base_reclaimer.reclaimObserved();
                 if (check) |active| try active(context.?);
@@ -12225,7 +12312,7 @@ pub const HBCIndex = struct {
                     leaf_projections,
                 );
                 quantized_directory_entry_written = true;
-            } else if (try generation.quantizedViewIfUnmodified(node_id)) |view| {
+            } else if (try generation.quantizedViewIfUnmodified(node_id, &leaf_lease)) |view| {
                 var canonical = try view.canonical(alloc);
                 defer canonical.deinit(alloc);
                 const borrowed_quantized = canonical.value;
@@ -12294,6 +12381,7 @@ pub const HBCIndex = struct {
             return error.OutOfMemory;
         try directory_writer.reserveEntries(directory_entry_bound);
         var rows = ExperimentalVectorRowIterator.init(base_directory, vector_overrides.items);
+        defer rows.deinit();
         var directory_items: usize = 0;
         while (try rows.next()) |row| {
             directory_items += 1;
@@ -12435,6 +12523,9 @@ pub const HBCIndex = struct {
         defer payload.deinit(alloc);
         var ids = changed.keyIterator();
         while (ids.next()) |id| {
+            var leaf_lease: PostingLeaseSlot = null;
+            defer if (leaf_lease) |held| held.release(held.ptr);
+            var miss: vectorindex_search_types.NativeLeafMiss = .no_row;
             try yieldExperimentalCheckpointForForeground(manager, pacing);
             if (try generation.rowView(id.*)) |_| continue;
             // A folded suffix retires its old files. Copy only a still-current
@@ -12443,7 +12534,7 @@ pub const HBCIndex = struct {
             // never certify a newer membership or payload revision.
             const retained_row = retained: {
                 if (!reuse_delta_rows) break :retained null;
-                const view = (try generation.leafScanViewIfUnmodified(id.*)) orelse break :retained null;
+                const view = (try generation.leafScanViewScoped(id.*, &miss, &leaf_lease)) orelse break :retained null;
                 const root = experimentalPostingRootState(generation) orelse return error.Corrupted;
                 const directory = (try root.deltaScanBlockIfCurrent(id.*)) orelse break :retained null;
                 break :retained .{ .bytes = directory.reader.data, .has_projection = view.projections != null };
@@ -12478,7 +12569,7 @@ pub const HBCIndex = struct {
                 defer if (owned_quantized) |*set| set.deinit(alloc);
                 var canonical_quantized: ?vectorindex_quantized_directory.View.CanonicalRead = null;
                 defer if (canonical_quantized) |*canonical| canonical.deinit(alloc);
-                var quantized = if (try generation.quantizedViewIfUnmodified(id.*)) |view| blk: {
+                var quantized = if (try generation.quantizedViewIfUnmodified(id.*, &leaf_lease)) |view| blk: {
                     canonical_quantized = try view.canonical(alloc);
                     break :blk canonical_quantized.?.value;
                 } else blk: {
@@ -12516,7 +12607,7 @@ pub const HBCIndex = struct {
                 // An unchanged, already-current quantized row is not improved by
                 // rewriting it without the same missing projection. New/dirty
                 // rows still publish their useful quantized-only acceleration.
-                if (leaf_projections.len == 0 and (try generation.leafScanViewIfUnmodified(id.*)) != null) break :rebuild;
+                if (leaf_projections.len == 0 and (try generation.leafScanViewScoped(id.*, &miss, &leaf_lease)) != null) break :rebuild;
                 var directory = try vectorindex_quantized_directory.Writer.init(alloc, metadata.dims, metadata.metric);
                 defer directory.deinit();
                 try appendExperimentalLeafDirectory(alloc, manager, source, &directory, null, id.*, &quantized, node.ids_bytes, leaf_projections);
@@ -13398,13 +13489,15 @@ pub const HBCIndex = struct {
         // block once when first touched. Avoid the generic segment payload CRC
         // here: hashing the entire nested container would fault every metadata
         // page on an otherwise cold mmap.
-        var vector_directory = if (try segments[0].getNestedContainer(0, .vector_directory)) |bytes|
+        var vector_directory = if (opened.store.paged_vectors) opened.segments[0].vectorDirectory() else if (try segments[0].getNestedContainer(0, .vector_directory)) |bytes|
             try vectorindex_hbc_vector_directory.Reader.init(alloc, bytes)
         else
             null;
         var vector_directory_owned = vector_directory != null;
         errdefer if (vector_directory_owned) if (vector_directory) |*directory| directory.deinit();
-        var quantized_directory = if (try segments[0].getNestedContainer(0, .quantized_directory)) |bytes|
+        var quantized_directory = if (opened.store.paged_quantized)
+            opened.segments[0].quantizedDirectory()
+        else if (try segments[0].getNestedContainer(0, .quantized_directory)) |bytes|
             try vectorindex_quantized_directory.VerifiedReader.init(alloc, bytes)
         else
             null;
@@ -13603,6 +13696,8 @@ pub const HBCIndex = struct {
         self.experimental_posting_write_store = null;
         self.store.deinit();
         self.env_owner.lsm.close();
+        releaseCompatibilityKey(self.alloc, self.compatibility_key);
+        self.compatibility_key = null;
         self.env_owner = .{ .native = native };
         self.store = nativeNamespaceStore(self.alloc, native);
         std.log.info("HBC native generation released legacy LSM backend", .{});
@@ -14006,7 +14101,7 @@ pub const HBCIndex = struct {
                         ids[i] = decoded.vector_id;
                     } else {
                         const generation: *ExperimentalPostingReadGeneration = @ptrCast(@alignCast(lease.ptr));
-                        return PostingMetadataSnapshot.readGenerationManySorted(generation, ids[0..keys.len], values, &txn.value_lease);
+                        return PostingMetadataSnapshot.readGenerationManySorted(generation, ids[0..keys.len], values, null, &txn.value_lease);
                     }
                 }
                 for (keys, values) |key, *value| {
@@ -14902,7 +14997,7 @@ pub const HBCIndex = struct {
         // rather than vector_cache_epoch. Advance every stripe by an even
         // generation so existing fills fail their guarded publication check
         // while newly-started fills still observe an admissible even epoch.
-        for (&self.vector_cache_fill_epochs) |*epoch| _ = epoch.fetchAdd(2, .acq_rel);
+        for (self.vector_cache_fill_epochs) |*epoch| _ = epoch.fetchAdd(2, .acq_rel);
         if (self.shared_cache) |cache| {
             cache.clearVectorNamespace(self.cache_namespace);
             return;
@@ -18257,7 +18352,7 @@ pub const HBCIndex = struct {
         const mutation = self.exactVectorReplayMutation(vector_id) orelse return error.NotFound;
         if (!mutation.previous_from_base) return error.NotFound;
         const base = self.experimental_posting_mutation_base_generation orelse return error.NotFound;
-        const old_metadata = (try base.value(vector_id, .vector_metadata)) orelse return error.NotFound;
+        const old_metadata = (try base.valueWithValues(vector_id, .vector_metadata, &self.experimental_posting_mutation_value_lease)) orelse return error.NotFound;
         if (!std.mem.eql(u8, old_metadata, mutation.metadata)) return error.NotFound;
         const loader = self.external_previous_vector_scratch_loader orelse return error.NotFound;
         return loader(self.external_vector_ctx orelse return error.NotFound, vector_id, mutation.metadata, scratch);
@@ -18818,7 +18913,7 @@ pub const HBCIndex = struct {
         {
             return null;
         }
-        const view = (try generation.quantizedViewIfUnmodified(node_id)) orelse return null;
+        const view = (try generation.quantizedViewIfUnmodified(node_id, self.postingLeaseSlot(txn))) orelse return null;
         // General node/patch consumers use canonical membership order. A
         // permuted scan row is borrowed only together with its leased IDs by
         // nativeLeafScanView; fall back to canonical reconstruction here.
@@ -18869,7 +18964,7 @@ pub const HBCIndex = struct {
                 }
             }
         }
-        if (try generation.leafScanViewDiagnosed(node_id, reason)) |view| return try self.nativeLeafScanView(view);
+        if (try generation.leafScanViewScoped(node_id, reason, self.postingLeaseSlot(txn))) |view| return try self.nativeLeafScanView(view);
         if (try generation.rowView(node_id)) |rows| return .{
             .member_ids = rows.members,
             .quantized = .{ .rabit = .{} },
@@ -18882,6 +18977,11 @@ pub const HBCIndex = struct {
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.Corrupted;
         if (handle.generation != @as(*const anyopaque, generation)) return error.StalePublishedSnapshot;
         const directory: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
+        if (directory.range != null) {
+            if (directory.resolveIndex(node_id) != handle.entry_index) return error.InvalidQuantizedDirectory;
+            const view = (try PostingValueReadLease.view(self.alloc, self.postingLeaseSlot(txn), directory, node_id)) orelse return error.InvalidQuantizedDirectory;
+            return try self.nativeLeafScanView(view);
+        }
         return try self.nativeLeafScanView(try directory.getAt(handle.entry_index, node_id));
     }
 
@@ -19633,20 +19733,34 @@ pub const HBCIndex = struct {
 
     /// Immutable metadata ownership for detached maintenance. This handle
     /// never stores an index pointer and remains valid after index retirement.
+    pub const MetadataRows = vectorindex_hbc_vector_directory.QueryRows;
     pub const PostingMetadataSnapshot = struct {
         generation: *ExperimentalPostingReadGeneration,
         source_sequence: u64,
+        rows: MetadataRows = .{},
+        rows_mutex: std.atomic.Mutex = .unlocked,
 
         pub fn deinit(self: *@This()) void {
+            self.rows.deinit(self.generation.alloc);
             self.generation.release();
             self.* = undefined;
         }
 
         pub fn getManySorted(self: *@This(), ids: []const u64, values: []?[]const u8) !void {
-            return readGenerationManySorted(self.generation, ids, values, null);
+            lockAtomic(&self.rows_mutex);
+            defer self.rows_mutex.unlock();
+            return self.getManySortedWithRows(&self.rows, ids, values);
         }
 
-        fn readGenerationManySorted(first: *ExperimentalPostingReadGeneration, ids: []const u64, values: []?[]const u8, value_lease: ?*?vectorindex_store.NamespaceReadTxn.ReadLease) !void {
+        pub fn releaseRows(self: *@This(), rows: *MetadataRows) void {
+            rows.deinit(self.generation.alloc);
+        }
+
+        pub fn getManySortedWithRows(self: *@This(), rows: *MetadataRows, ids: []const u64, values: []?[]const u8) !void {
+            return readGenerationManySorted(self.generation, ids, values, rows, null);
+        }
+
+        fn readGenerationManySorted(first: *ExperimentalPostingReadGeneration, ids: []const u64, values: []?[]const u8, rows: ?*MetadataRows, value_lease: ?*PostingLeaseSlot) !void {
             if (ids.len != values.len or ids.len > 256) return error.InvalidArgument;
             for (ids, 0..) |id, i| if (i != 0 and ids[i - 1] > id) return error.InvalidArgument;
             @memset(values, null);
@@ -19681,7 +19795,17 @@ pub const HBCIndex = struct {
                             positions[count] = i;
                             count += 1;
                         }
-                        try directory.getManySorted(.metadata, missing_ids[0..count], output[0..count]);
+                        if (count == 0) return;
+                        if (directory.range != null) {
+                            const retained_rows, const budget = if (rows) |pinned| .{
+                                pinned, vectorindex_hbc_vector_directory.max_query_bytes,
+                            } else blk: {
+                                const owner = try PostingValueReadLease.acquire(first.alloc, value_lease orelse return error.VectorDirectoryRequiresLease);
+                                break :blk .{ &owner.vectors, vectorindex_hbc_vector_directory.max_query_bytes -| owner.quantized.charge() };
+                            };
+                            for (missing_ids[0..count], output[0..count]) |id, *value|
+                                value.* = try retained_rows.get(first.alloc, directory, .metadata, id, budget);
+                        } else try directory.getManySorted(.metadata, missing_ids[0..count], output[0..count]);
                         for (positions[0..count], output[0..count]) |i, value| values[i] = value;
                     } else {
                         for (ids, 0..) |id, i| {
@@ -28246,7 +28370,7 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
             const root = experimentalPostingRootState(cut).?;
             // This WAL fits the base-relative budget on its own. The retained
             // delta files put the combined input over the limit.
-            const wal_budget = root.retained_segments[0].bytes().len / 8;
+            const wal_budget = root.retained_segments[0].len() / 8;
             try std.testing.expectEqual(fold_override orelse false, shouldFoldPostingSuffix(root, managedPostingMaxDeltaSegments, wal_budget));
             try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, null));
             const build = idx.experimental_posting_checkpoint_build.?;
@@ -39106,4 +39230,323 @@ test "full effort filtered recall matches eligible cosine oracle across dimensio
             }
         }
     }
+}
+
+test "enrolled HBC compatibility LSM replays its own encrypted log after a crash" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const path = try a.dupeSentinel(u8, root, 0);
+    defer a.free(path);
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(109), @splat(41));
+    defer parent.deinit();
+    parent.index_format = .dense_lsm;
+    const scope = posting_segment_store_mod.DirectoryScope.init(&parent, "profiles");
+    const options: hbc_backend.LsmOptions = .{ .posting_scope = scope, .backend_options = .{ .flush_threshold = 1 << 20 } };
+    const cfg: HBCConfig = .{ .dims = 2, .metric = .l2_squared, .storage_backend = .lsm };
+    const marker = "secret-patient-vector-measurement";
+    {
+        var live = try HBCIndex.openWithLsmOptions(a, path.ptr, cfg, options);
+        defer live.abandonAfterCrash();
+        try std.testing.expect(live.env_owner == .lsm);
+        try live.insertWithMetadata(7, &.{ 2.5, 7.5 }, marker);
+        // Leave one normal compatibility namespace mutation solely in the
+        // current log, independently of the vector writer's own checkpoints.
+        {
+            var txn = try live.store.beginWrite();
+            errdefer txn.abort();
+            try txn.put(.meta, "compatibility-replay-marker", marker);
+            try txn.commit();
+        }
+        const wal = try tmp.dir.readFileAlloc(io, "wal/00000000000000000001.log", a, .limited(4 * 1024 * 1024));
+        defer a.free(wal);
+        if (wal.len <= marker.len) return error.ExpectedNonemptyCompatibilityWal;
+        try std.testing.expect(std.mem.indexOf(u8, wal, marker) == null);
+    }
+    try std.testing.expectError(error.LsmWalKeyRequired, HBCIndex.open(a, path.ptr, cfg));
+    const other = posting_segment_store_mod.DirectoryScope.init(&parent, "other");
+    try std.testing.expectError(error.AuthenticationFailed, HBCIndex.openWithLsmOptions(a, path.ptr, cfg, .{ .posting_scope = other }));
+    {
+        var cold = try HBCIndex.openWithLsmOptions(a, path.ptr, cfg, options);
+        defer cold.close();
+        {
+            var txn = try cold.store.beginRead();
+            defer txn.abort();
+            try std.testing.expectEqualStrings(marker, try txn.get(.meta, "compatibility-replay-marker"));
+        }
+        var near = try cold.searchWithRequest(.{ .query = &.{ 2.5, 7.5 }, .k = 1 });
+        defer near.deinit();
+        try std.testing.expectEqual(@as(u64, 7), near.items.items[0].vector_id);
+        try std.testing.expectEqualStrings(marker, near.items.items[0].metadata.?);
+    }
+}
+
+test "enrolled large quantized posting directory cold-opens and leases individual scan rows" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    var owner = lsm_backend.WalProtection.initForDirectory(io, &@splat(82), @splat(24));
+    owner.index_format = .paged_postings;
+    defer owner.deinit();
+    const scope = posting_segment_store_mod.DirectoryScope.init(&owner, "enrolled-leaves");
+    const leaves = 144;
+    const dims = 512;
+    const count = 6000;
+    var tp: TestPath = .{};
+    const index_path = tp.init();
+    defer tp.cleanup();
+    var idx = try HBCIndex.open(a, index_path, .{ .dims = dims, .use_quantization = true });
+    defer idx.close();
+    var length: usize = 0;
+    {
+        var store = try posting_segment_store_mod.Store.openScoped(a, native.storage(), root, false, scope);
+        defer store.deinit();
+        var staged = try store.beginStagedCheckpointSegment(1);
+        defer staged.deinit();
+        var outer = vectorindex_posting_segment.StreamingWriter.init(a);
+        defer outer.deinit();
+        var metadata_buf: [IndexMetadata.encoded_size]u8 = undefined;
+        try outer.appendValueAt(staged.output(), 0, .index_metadata, 1, idx.metadata.encode(&metadata_buf));
+        try outer.alignForValue(staged.output(), .quantized_directory);
+        var nested = try vectorindex_quantized_directory.StreamingWriter.init(a, staged.output(), dims, idx.metadata.metric);
+        defer nested.deinit();
+        var centroid: [dims]f32 = @splat(0.125);
+        const codes = try a.alloc(u64, count * (dims / 64));
+        defer a.free(codes);
+        @memset(codes, 7);
+        const code_counts = try a.alloc(u32, count);
+        defer a.free(code_counts);
+        @memset(code_counts, 3);
+        const distances = try a.alloc(f32, count);
+        defer a.free(distances);
+        @memset(distances, 0.5);
+        const members = try a.alloc(u64, count);
+        defer a.free(members);
+        const set: proto.RaBitQuantizedVectorSet = .{
+            .metric = .l2_squared,
+            .centroid = &centroid,
+            .codes = .{ .count = count, .width = dims / 64, .data = codes },
+            .code_counts = code_counts,
+            .centroid_distances = distances,
+            .quantized_dot_products = distances,
+            .centroid_dot_products = distances,
+        };
+        for (1..leaves + 1) |id| {
+            for (members, 0..) |*member, row| member.* = id * count + row;
+            try nested.appendWithLeafPlanes(staged.output(), id, &set, std.mem.sliceAsBytes(members), &.{});
+        }
+        const body = try nested.finish(staged.output());
+        try outer.appendWrittenValueAt(staged.output(), 0, .quantized_directory, 1, body.offset, body.len, body.outer_checksum);
+        const finish = try outer.finish(staged.output());
+        length = staged.output().len();
+        try std.testing.expect(length > vectorindex_quantized_directory.max_query_bytes);
+        const receipt = try staged.finish(finish.admission_checksum);
+        var prepared = try store.prepareStagedCheckpoint(1, 1, receipt);
+        defer prepared.deinit();
+        try store.commitPrepared(&prepared);
+        try std.testing.expect(store.generation_retained_bytes < 16 * 1024);
+        // Oversized ordinary entries in a later delta still fail admission.
+        var delta = try store.beginStagedCheckpointSegment(2);
+        defer delta.deinit();
+        var delta_index = vectorindex_posting_segment.StreamingWriter.init(a);
+        defer delta_index.deinit();
+        const chunk = try a.alloc(u8, 1024 * 1024);
+        defer a.free(chunk);
+        @memset(chunk, 23);
+        for (0..64) |id| try delta_index.appendValueAt(delta.output(), id, .base, 2, chunk);
+        const delta_end = try delta_index.finish(delta.output());
+        const delta_receipt = try delta.finish(delta_end.admission_checksum);
+        try std.testing.expectError(error.ProtectedPostingGenerationTooLarge, store.openStagedReadersReusing(a, delta_receipt, 2, .delta, &.{}));
+        try std.testing.expectEqual(@as(u64, 1), store.checkpoint.?.segment_generation);
+    }
+    const start = std.Io.Clock.awake.now(io).nanoseconds;
+    const opened = try posting_segment_store_mod.Store.openScopedWithSegments(a, native.storage(), root, true, true, scope);
+    const charged = opened.store.generation_retained_bytes;
+    const state = try idx.loadExperimentalPostingStateFromOpened(opened, 1);
+    const generation = try ExperimentalPostingReadGeneration.createRoot(a, state);
+    idx.installExperimentalPostingReadGeneration(generation);
+    const activated = std.Io.Clock.awake.now(io).nanoseconds;
+    const range = state.quantized_directory.?.range.?;
+    var edge: [1]u8 = undefined;
+    try std.testing.expectError(error.CorruptedPostingSegment, range.readInto(range.len, &edge));
+    try std.testing.expectError(error.QuantizedEntryRequiresLease, state.segments[0].getNestedContainer(0, .quantized_directory));
+    {
+        var txn = try idx.beginRuntimeSearchTxnForCoverage(false);
+        defer txn.abort();
+        const handle = (try generation.resolveLeafScanHandle(37)).?;
+        const first = (try idx.loadNativeLeafScanViewFromHandle(&txn, 37, handle)).?;
+        const cold = std.Io.Clock.awake.now(io).nanoseconds;
+        try std.testing.expectEqual(@as(u64, 37 * count), first.member_ids[0]);
+        const lease: *PostingValueReadLease = @ptrCast(@alignCast(txn.value_lease.?.ptr));
+        const one = lease.quantized.resident_bytes;
+        try std.testing.expect(one < 1024 * 1024);
+        for (0..100) |_| {
+            const warm = (try idx.loadNativeLeafScanViewFromHandle(&txn, 37, handle)).?;
+            try std.testing.expectEqual(first.member_ids.ptr, warm.member_ids.ptr);
+        }
+        const warmed = std.Io.Clock.awake.now(io).nanoseconds;
+        try std.testing.expectEqual(one, lease.quantized.resident_bytes);
+        try std.testing.expectError(error.InvalidQuantizedDirectory, idx.loadNativeLeafScanViewFromHandle(&txn, 38, handle));
+        var other = try idx.beginRuntimeSearchTxnForCoverage(false);
+        defer other.abort();
+        const late = (try idx.loadNativeLeafScanView(&other, leaves)).?;
+        try std.testing.expectEqual(@as(u64, leaves * count), late.member_ids[0]);
+        try std.testing.expectEqual(@as(u64, 37 * count), first.member_ids[0]);
+        // The borrow contract keeps earlier rows stable up to the query budget.
+        var hits: usize = 0;
+        for (1..leaves + 1) |id| {
+            _ = idx.loadNativeLeafScanView(&txn, id) catch |err| {
+                try std.testing.expectEqual(error.ResourceBudgetExceeded, err);
+                break;
+            };
+            hits += 1;
+        }
+        try std.testing.expect(hits > 100 and hits < leaves);
+        try std.testing.expect(lease.quantized.resident_bytes <= vectorindex_quantized_directory.max_query_bytes);
+        try std.testing.expectEqual(@as(u64, 37 * count), first.member_ids[0]);
+        if (@import("dense_perf_experiments.zig").enabled("ANTFLY_DB_OPEN_PROFILE")) std.debug.print("encrypted posting bytes={} retained={} query={} activation_ns={} first_ns={} warm_ns={}\n", .{ length, charged, one, activated - start, cold - activated, @divTrunc(warmed - cold, 100) });
+    }
+    // A fresh query authenticates the on-disk page again. Earlier successful
+    // rows and another leaf's intact ciphertext cannot bless a changed leaf.
+    const file = try tmp.dir.openFile(io, "segment-1.afps", .{ .mode = .read_write });
+    defer file.close(io);
+    var changed: [1]u8 = undefined;
+    const position = 128 * 1024;
+    try std.testing.expectEqual(@as(usize, 1), try file.readPositionalAll(io, &changed, position));
+    changed[0] ^= 1;
+    try file.writePositionalAll(io, &changed, position);
+    try file.sync(io);
+    var txn = try idx.beginRuntimeSearchTxnForCoverage(false);
+    defer txn.abort();
+    try std.testing.expectError(error.AuthenticationFailed, idx.loadNativeLeafScanView(&txn, 1));
+    try std.testing.expectEqual(@as(u64, 37 * count), (try idx.loadNativeLeafScanView(&txn, 37)).?.member_ids[0]);
+}
+
+test "enrolled large vector metadata directory leases selected rows and streams checkpoints" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    var owner = lsm_backend.WalProtection.initForDirectory(io, &@splat(89), @splat(51));
+    owner.index_format = .paged_vector_metadata;
+    defer owner.deinit();
+    const scope = posting_segment_store_mod.DirectoryScope.init(&owner, "enrolled-vector-metadata");
+    const rows = 36_864;
+    const marker = "confidential-vector-metadata-patient";
+    var tp: TestPath = .{};
+    const index_path = tp.init();
+    defer tp.cleanup();
+    var idx = try HBCIndex.open(a, index_path, .{ .dims = 8, .use_quantization = false });
+    defer idx.close();
+    var length: usize = 0;
+    {
+        var store = try posting_segment_store_mod.Store.openScoped(a, native.storage(), root, false, scope);
+        defer store.deinit();
+        var staged = try store.beginStagedCheckpointSegment(1);
+        defer staged.deinit();
+        var outer = vectorindex_posting_segment.StreamingWriter.init(a);
+        defer outer.deinit();
+        var metadata_buf: [IndexMetadata.encoded_size]u8 = undefined;
+        try outer.appendValueAt(staged.output(), 0, .index_metadata, 1, idx.metadata.encode(&metadata_buf));
+        try outer.alignForValue(staged.output(), .vector_directory);
+        var body = try vectorindex_hbc_vector_directory.StreamingWriter.init(a, staged.output());
+        defer body.deinit();
+        var value: [2048]u8 = @splat(37);
+        @memcpy(value[8..][0..marker.len], marker);
+        for (1..rows + 1) |n| {
+            const id = n * 3;
+            std.mem.writeInt(u64, value[0..8], id, .little);
+            try body.appendRow(staged.output(), id, if (n % 2 == 0) value[0..8] else null, &value);
+        }
+        const nested = try body.finish(staged.output());
+        try outer.appendWrittenValueAt(staged.output(), 0, .vector_directory, 1, nested.offset, nested.len, nested.outer_checksum);
+        const ended = try outer.finish(staged.output());
+        length = staged.output().len();
+        try std.testing.expect(length > vectorindex_hbc_vector_directory.max_query_bytes);
+        const receipt = try staged.finish(ended.admission_checksum);
+        var prepared = try store.prepareStagedCheckpoint(1, 1, receipt);
+        defer prepared.deinit();
+        try store.commitPrepared(&prepared);
+    }
+    var old = owner;
+    old.index_format = .paged_postings;
+    defer old.deinit();
+    try std.testing.expectError(error.ProtectedPostingGenerationTooLarge, posting_segment_store_mod.Store.openScopedWithSegments(a, native.storage(), root, true, true, .init(&old, "enrolled-vector-metadata")));
+    const start = std.Io.Clock.awake.now(io).nanoseconds;
+    const opened = try posting_segment_store_mod.Store.openScopedWithSegments(a, native.storage(), root, true, true, scope);
+    const charged = opened.store.generation_retained_bytes;
+    try std.testing.expect(charged < 128 * 1024);
+    const state = try idx.loadExperimentalPostingStateFromOpened(opened, 1);
+    const generation = try ExperimentalPostingReadGeneration.createRoot(a, state);
+    idx.installExperimentalPostingReadGeneration(generation);
+    const activated = std.Io.Clock.awake.now(io).nanoseconds;
+    const directory = state.vector_directory.?;
+    try std.testing.expectEqual(@as(usize, rows), directory.entryCount());
+    try std.testing.expectError(error.VectorDirectoryRequiresLease, state.segments[0].getNestedContainer(0, .vector_directory));
+    try std.testing.expect(try directory.contains(.metadata, 3));
+    try std.testing.expect(!try directory.contains(.leaf, 3));
+    try std.testing.expect(!try directory.contains(.metadata, 4));
+    var first: PostingLeaseSlot = null;
+    defer if (first) |held| held.release(held.ptr);
+    const selected = (try generation.valueWithValues(96, .vector_metadata, &first)).?;
+    const cold = std.Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expectEqual(@as(u64, 96), std.mem.readInt(u64, selected[0..8], .little));
+    try std.testing.expectEqualStrings(marker, selected[8..][0..marker.len]);
+    for (0..100) |_| try std.testing.expectEqual(selected.ptr, (try generation.valueWithValues(96, .vector_metadata, &first)).?.ptr);
+    const warm = std.Io.Clock.awake.now(io).nanoseconds;
+    const held_values: *PostingValueReadLease = @ptrCast(@alignCast(first.?.ptr));
+    const first_charge = held_values.vectors.charge();
+    try std.testing.expect(first_charge < 80 * 1024);
+    var snapshot: HBCIndex.PostingMetadataSnapshot = .{ .generation = generation, .source_sequence = 1 };
+    generation.retain();
+    defer snapshot.deinit();
+    var ids: [256]u64 = undefined;
+    for (&ids, 0..) |*id, i| id.* = 3 * (1 + i * 139);
+    var values: [256]?[]const u8 = undefined;
+    try snapshot.getManySorted(&ids, &values);
+    for (ids, values) |id, value| try std.testing.expectEqual(id, std.mem.readInt(u64, value.?[0..8], .little));
+    try std.testing.expectEqual(@as(usize, 256 * 2048), snapshot.rows.selected_bytes);
+    try std.testing.expect(snapshot.rows.charge() < 700 * 1024);
+    try std.testing.expectEqual(@as(u64, 96), std.mem.readInt(u64, selected[0..8], .little));
+    var iterator = ExperimentalVectorRowIterator.init(directory, &.{});
+    defer iterator.deinit();
+    var peak: usize = 0;
+    var count: usize = 0;
+    while (try iterator.next()) |row| {
+        count += 1;
+        try std.testing.expectEqual(@as(u64, count * 3), row.id);
+        try std.testing.expectEqual(row.id, std.mem.readInt(u64, row.metadata.?[0..8], .little));
+        try std.testing.expectEqual(count % 2 == 0, row.leaf != null);
+        const leaf_bytes = if (iterator.leaves.base.active) |block| block.residentBytes() else 0;
+        const meta_bytes = if (iterator.metadata.base.active) |block| block.residentBytes() else 0;
+        peak = @max(peak, leaf_bytes + meta_bytes);
+    }
+    try std.testing.expectEqual(@as(usize, rows), count);
+    try std.testing.expect(peak > 60 * 1024 and peak < 80 * 1024);
+    try std.testing.expect(iterator.metadata.base.active == null and iterator.leaves.base.active == null);
+    if (@import("dense_perf_experiments.zig").enabled("ANTFLY_DB_OPEN_PROFILE")) std.debug.print("encrypted vector metadata bytes={} retained={} one={} batch={} iteration={} activation_ns={} first_ns={} warm_ns={}\n", .{ length, charged, first_charge, snapshot.rows.charge(), peak, activated - start, cold - activated, @divTrunc(warm - cold, 100) });
+    const file = try tmp.dir.openFile(io, "segment-1.afps", .{ .mode = .read_write });
+    defer file.close(io);
+    var changed: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try file.readPositionalAll(io, &changed, 16384));
+    changed[0] ^= 1;
+    try file.writePositionalAll(io, &changed, 16384);
+    try file.sync(io);
+    var independent: PostingLeaseSlot = null;
+    defer if (independent) |held| held.release(held.ptr);
+    try std.testing.expectError(error.AuthenticationFailed, generation.valueWithValues(3, .vector_metadata, &independent));
+    const last = (try generation.valueWithValues(rows * 3, .vector_metadata, &independent)).?;
+    try std.testing.expectEqual(@as(u64, rows * 3), std.mem.readInt(u64, last[0..8], .little));
 }

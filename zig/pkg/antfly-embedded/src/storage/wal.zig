@@ -59,7 +59,18 @@ pub const StorageBackend = enum {
     lsm_memory,
 };
 
+const directory_keys = @import("../common/directory_key_mount.zig");
+pub const DirectoryKeyringOptions = struct {
+    owner: []const u8,
+    keyring_path: []const u8,
+    wrapping_key_id: ?[]const u8 = null,
+    /// A persisted placement must authenticate its original WAL under the writer lease.
+    create_if_missing: bool = true,
+};
+
 pub const WalOptions = struct {
+    /// Node-local credentials for the physical WAL. The handle copies these at open.
+    directory_keyring: ?DirectoryKeyringOptions = null,
     map_size: usize = 64 * 1024 * 1024, // 64MB default
     no_sync: bool = false,
     artificial_sync_delay_ns: u64 = 0,
@@ -260,6 +271,7 @@ const StoreOwner = union(enum) {
 pub const WAL = struct {
     store: backend_erased.NamespaceStore,
     store_owner: StoreOwner,
+    directory_keys_mount: ?*directory_keys.Mount = null,
     next_lsn: std.atomic.Value(u64),
     // An ambiguous backend commit can leave both data and next-LSN metadata
     // ahead of the in-memory cursor. Reopen before admitting another writer.
@@ -411,7 +423,17 @@ pub const WAL = struct {
 
     /// Open or create a WAL at the given path.
     pub fn open(path: [*:0]const u8, opts: WalOptions) !WAL {
-        var store_owner = try openStoreOwner(std.heap.page_allocator, path, opts);
+        var physical = opts;
+        const mount = if (opts.directory_keyring) |keys| blk: {
+            if (opts.resolvedBackend() != .lsm or opts.no_sync or opts.lsm_options.directory_key != null or
+                opts.lsm_options.wal_protection != null) return error.UnsupportedKernelWalOptions;
+            const owned = try directory_keys.Mount.init(std.heap.page_allocator, .{ .owner = keys.owner, .keyring_path = keys.keyring_path, .wrapping_key_id = keys.wrapping_key_id });
+            physical.lsm_options.backend.create_if_missing = physical.lsm_options.backend.create_if_missing and keys.create_if_missing;
+            physical.lsm_options.directory_key = owned.root();
+            break :blk owned;
+        } else null;
+        errdefer if (mount) |owned| owned.deinit();
+        var store_owner = try openStoreOwner(std.heap.page_allocator, path, physical);
         errdefer store_owner.close(std.heap.page_allocator);
 
         var store = try store_owner.runtimeNamespaceStore(std.heap.page_allocator);
@@ -445,6 +467,7 @@ pub const WAL = struct {
         return .{
             .store = store,
             .store_owner = store_owner,
+            .directory_keys_mount = mount,
             .next_lsn = .init(next_lsn),
             .group_commit_window_ns = opts.group_commit_window_ns,
             .group_commit_max_requests = @max(@as(usize, 1), opts.group_commit_max_requests),
@@ -458,6 +481,7 @@ pub const WAL = struct {
     pub fn close(self: *WAL) void {
         self.store.deinit();
         self.store_owner.close(std.heap.page_allocator);
+        if (self.directory_keys_mount) |mount| mount.deinit();
         self.* = undefined;
     }
 
@@ -468,6 +492,7 @@ pub const WAL = struct {
     pub fn abandonAfterCrash(self: *WAL) void {
         self.store.deinit();
         self.store_owner.abandonAfterCrash(std.heap.page_allocator);
+        if (self.directory_keys_mount) |mount| mount.deinit();
         self.* = undefined;
     }
 
@@ -1239,7 +1264,7 @@ fn openStoreOwner(alloc: Allocator, path: [*:0]const u8, opts: WalOptions) !Stor
                     },
                 );
             }
-            if (opts.storage == null and !opts.read_only) {
+            if (opts.storage == null and !opts.read_only and opts.lsm_options.backend.create_if_missing) {
                 var io_impl = std.Io.Threaded.init(alloc, .{});
                 defer io_impl.deinit();
                 try fs_paths.createDirPathPortable(io_impl.io(), path_owned);

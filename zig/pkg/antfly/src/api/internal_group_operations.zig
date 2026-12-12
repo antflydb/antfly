@@ -213,6 +213,28 @@ pub const LookupInput = struct {
     consistency: raft_mod.ReadConsistency = .read_index,
 };
 
+const UploadJournalReadiness = @import("antfly_local_sources").storage_db_dag_activation_contract.UploadJournalReadiness;
+
+pub const GraphUploadJournalReadiness = struct {
+    ptr: *anyopaque,
+    check: *const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, []const u8, metadata_api.CatalogRouteFence, UploadJournalReadiness.Role) anyerror!bool,
+};
+
+test "graph upload readiness requires a canonical scoped proof request" {
+    const ops: Operations = .{};
+    const a = std.testing.allocator;
+    var input: LookupInput = .{ .group_id = 7, .table_name = "documents", .key = "" };
+    input.options.relational_topology_json = "{\"mode\":\"dag_upload_journal_readiness\",\"role\":\"source\",\"ignored\":true}";
+    try std.testing.expectError(error.InvalidArgument, ops.lookup(a, .{}, input));
+    input.options.relational_topology_json = "{\"role\":\"source\",\"mode\":\"dag_upload_journal_readiness\"}";
+    try std.testing.expectError(error.InvalidArgument, ops.lookup(a, .{}, input));
+    input.options.relational_topology_json = "{\"mode\":\"dag_upload_journal_readiness\",\"role\":\"source\"}";
+    input.key = "document";
+    try std.testing.expectError(error.InvalidArgument, ops.lookup(a, .{}, input));
+    input.key = "";
+    try std.testing.expectError(error.NotFound, ops.lookup(a, .{}, input));
+}
+
 fn validateHandoffReceiptLookup(input: LookupInput, request: operation.RequestContext) Error!void {
     const identity = std.mem.eql(u8, input.options.relational_topology_json, "{\"mode\":\"generation_handoff_identity\"}");
     const hidden_scoped = input.options.restore_staging_scope != null and input.options.restore_staging_plan_id != null and request.catalog_route_fence_json.len == 0;
@@ -296,6 +318,7 @@ pub const Operations = struct {
     txn_validator: ?TxnValidator = null,
     repair_cancellation_lookup: ?RepairCancellationLookup = null,
     routed_raft_batch_writer: ?RoutedRaftBatchWriter = null,
+    graph_upload_journal_readiness: ?GraphUploadJournalReadiness = null,
     sql_lock_validator: ?struct {
         ptr: *anyopaque,
         check: *const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, u64, []const u8, @import("antfly_local_sources").storage_pessimistic_lock_control.Command) anyerror!@import("antfly_local_sources").storage_pessimistic_lock_control.Command,
@@ -330,6 +353,7 @@ pub const Operations = struct {
         if (@import("relational_row_errors.zig").classify(err)) |reason| return reason;
         if (@import("relational_integrity_errors.zig").classify(err)) |reason| return reason;
         return switch (err) {
+            error.Forbidden => error.Forbidden,
             error.Timeout,
             error.DeadlineExceeded,
             error.CatalogRoutingSnapshotTimeout,
@@ -1237,6 +1261,18 @@ pub const Operations = struct {
                         input.options.relational_integrity_action or input.options.relational_integrity_jobs_json.len != 0 or
                         input.options.group_source_query_json.len != 0 or input.options.relational_index_status_json.len != 0 or
                         input.options.relational_activation_json.len != 0 or probe.value.transition_id != null) return error.InvalidArgument;
+                    if (std.mem.eql(u8, mode, "dag_upload_journal_readiness")) {
+                        if (input.options.sql_lock_query_json.len != 0 or input.options.include_json_null_fields) return error.InvalidArgument;
+                        const parsed = std.json.parseFromSlice(UploadJournalReadiness, alloc, input.options.relational_topology_json, .{}) catch return error.InvalidArgument;
+                        defer parsed.deinit();
+                        const reads = try self.routedReads(alloc, request, input.group_id);
+                        const fence = reads.route_fence orelse return error.InvalidArgument;
+                        if (fence.route.execution != .raft) return error.InvalidArgument;
+                        const readiness = self.graph_upload_journal_readiness orelse return error.Unsupported;
+                        const ready = readiness.check(readiness.ptr, alloc, request, input.table_name, fence, parsed.value.role) catch |err|
+                            return mapCommonReadError(err) orelse mapLookupError(err);
+                        return .{ .json = std.json.Stringify.valueAlloc(alloc, ready, .{}) catch return error.Internal, .version = 0 };
+                    }
                 }
             }
             if (probe.value.mode) |mode| if (std.mem.eql(u8, mode, "online_source_status")) {

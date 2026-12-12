@@ -125,10 +125,11 @@ def connect(
     *,
     autocommit: bool = False,
     no_sync: bool = False,
+    file_keyring: str | Path | None = None,
     busy_timeout: float | datetime.timedelta = 5.0,
 ) -> Connection:
     canonical = str(Path(path).resolve())
-    options = OpenOptions(no_sync=no_sync, busy_timeout=busy_timeout)
+    options = OpenOptions(no_sync=no_sync, busy_timeout=busy_timeout, file_keyring=file_keyring)
     try:
         database = open_with_options(canonical, options)
     except errors.NotFoundError:

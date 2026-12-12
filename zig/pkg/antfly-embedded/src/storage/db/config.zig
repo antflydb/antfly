@@ -312,6 +312,9 @@ pub const sparse_lsm_options_default = graph_reverse_lsm_options_default;
 pub const DenseNativeMigrationPolicySource = @import("runtime_callbacks.zig").DenseNativeMigrationPolicySource;
 
 pub const IndexBackendOptions = struct {
+    /// Borrowed from this database's mounted primary and rebound on every open.
+    directory_text_owner: ?*const lsm_backend_mod.WalProtection = null,
+    directory_primary_encrypted: bool = false,
     text_main_backend: persistent_mod.MainBackend = .lsm,
     /// Required when `text_main_backend == .native_catalog` (Lite only). See
     /// `storage/native_catalog_backend.zig:Sink`.
@@ -331,6 +334,7 @@ pub const IndexBackendOptions = struct {
     /// to the directory containing its own on-disk file. See
     /// `persistent.PersistentIndexOptions.scratch_dir`.
     native_catalog_scratch_dir: ?[]const u8 = null,
+    native_catalog_scratch_encrypted: bool = false,
     graph_reverse_backend: graph_mod.ReverseBackend = .lsm,
     /// Required when `graph_reverse_backend == .native_catalog` (Lite only).
     /// See `graph/graph.zig:NativeCatalogSink` and `storage/
@@ -580,6 +584,7 @@ pub fn indexBackendOptionsForPrimary(
         .graph_reverse_backend = if (graph_storage_override) overrides.graph_reverse_backend else graphReverseBackendForPrimary(kind),
         .graph_native_catalog_sink = overrides.graph_native_catalog_sink,
         .native_catalog_scratch_dir = overrides.native_catalog_scratch_dir,
+        .native_catalog_scratch_encrypted = overrides.native_catalog_scratch_encrypted,
         .text_lsm_storage = overrides.text_lsm_storage orelse if (kind == .lsm) primary_lsm_storage else null,
         .dense_lsm_storage = overrides.dense_lsm_storage orelse if (kind == .lsm) primary_lsm_storage else null,
         .vector_block_storage = overrides.vector_block_storage orelse if (kind == .lsm) primary_lsm_storage else null,

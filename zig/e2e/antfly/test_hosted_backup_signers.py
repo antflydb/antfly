@@ -1,0 +1,910 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Qualify native backup publication through independent post-quantum signers."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import secrets
+import select
+import socket
+import ssl
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+import requests
+from conftest import AUTH_BOOTSTRAP_PASSWORD, DEFAULT_ANTFLY_BIN, resolve_binary_path
+from helpers import wait_until
+from port_reservations import LoopbackPortReservations
+from test_backup_restore import BACKUP_CONNECTION
+from test_managed_enrollment import ManagedEnrollmentCluster, _write_keyring
+from test_post_quantum_ingress import _tls_certificate
+
+
+def _openssl(executable, *args):
+    return subprocess.run(
+        [executable, *map(str, args)], check=True, capture_output=True, timeout=15
+    ).stdout
+
+
+@contextmanager
+def unavailable_kms(openssl, root):
+    root.mkdir(mode=0o700)
+    ca, _, pem = _tls_certificate(root, openssl, "rsa:2048")
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            size = int(self.headers["Content-Length"])
+            assert 0 < size <= 8192
+            request = json.loads(self.rfile.read(size))
+            calls.append((self.headers["X-Amz-Target"], request["KeyId"]))
+            body = b'{"message":"test KMS is unavailable"}'
+            self.send_response(503)
+            self.send_header("Content-Type", "application/x-amz-json-1.1")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(pem)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            worker = executor.submit(server.serve_forever)
+            try:
+                yield f"https://localhost:{server.server_port}/", ca, calls
+            finally:
+                server.shutdown()
+                worker.result(timeout=5)
+
+
+class ManifestSigner:
+    def __init__(self, openssl, root, algorithm, key_bytes, port):
+        self.openssl = openssl
+        self.root = root
+        self.port = port
+        self.token = secrets.token_urlsafe(24)
+        self.uri = f"https://localhost:{port}/sign"
+        self.root.mkdir(mode=0o700)
+        self.ca, self.certificate, _ = _tls_certificate(root, openssl, "ML-DSA-87")
+        self.credential = root / "credential"
+        self.credential.touch(mode=0o600)
+        self.credential.write_text(self.token + "\n")
+        self.private_key = root / "signer.pem"
+        _openssl(openssl, "genpkey", "-algorithm", algorithm, "-out", self.private_key)
+        der = _openssl(
+            openssl, "pkey", "-in", self.private_key, "-pubout", "-outform", "DER"
+        )
+        self.public_key = der[-key_bytes:].hex()
+
+    def endpoint(self):
+        return {
+            "uri": self.uri,
+            "credential_file": str(self.credential),
+            "ca_file": str(self.ca),
+        }
+
+    def start(self, ports):
+        ports.ensure_reserved(self.port)
+        self.process = ports.handoff_to(
+            (self.port,),
+            lambda: subprocess.Popen(
+                [
+                    self.openssl,
+                    "s_server",
+                    "-quiet",
+                    "-naccept",
+                    "1",
+                    "-accept",
+                    f"127.0.0.1:{self.port}",
+                    "-cert",
+                    str(self.certificate),
+                    "-key",
+                    str(self.root / "private.pem"),
+                    "-tls1_3",
+                    "-groups",
+                    "SecP384r1MLKEM1024",
+                    "-sigalgs",
+                    "mldsa87",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            ),
+        )
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.terminate()
+        try:
+            self.process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.communicate(timeout=5)
+
+    def serve(self):
+        payload = self._read_statement()
+        statement = self.root / "statement"
+        statement.write_bytes(payload)
+        signature = _openssl(
+            self.openssl,
+            "pkeyutl",
+            "-sign",
+            "-rawin",
+            "-inkey",
+            self.private_key,
+            "-in",
+            statement,
+            "-pkeyopt",
+            "context-string:antfly-backup-manifest-v1",
+        )
+        self.process.stdin.write(
+            f"HTTP/1.1 200 OK\r\nContent-Length: {len(signature)}\r\n".encode()
+            + b"Content-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+            + signature
+        )
+        self.process.stdin.flush()
+        return payload
+
+    def _read_statement(self):
+        data = b""
+        fd = self.process.stdout.fileno()
+        deadline = time.monotonic() + 30
+        while (remaining := deadline - time.monotonic()) > 0:
+            readable, _, _ = select.select([fd], [], [], remaining)
+            if not readable:
+                break
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            data += chunk
+            assert len(data) <= 8192
+            if b"\r\n\r\n" not in data:
+                continue
+            head, body = data.split(b"\r\n\r\n", 1)
+            lines = head.split(b"\r\n")
+            assert lines[0] == b"POST /sign HTTP/1.1"
+            headers = {
+                name.strip().lower(): value.strip()
+                for name, _, value in (line.partition(b":") for line in lines[1:])
+            }
+            assert headers[b"content-type"] == b"application/octet-stream"
+            assert (
+                headers[b"x-antfly-signature-context"] == b"antfly-backup-manifest-v1"
+            )
+            authorized = headers[b"authorization"] == f"Bearer {self.token}".encode()
+            assert authorized, "signer received an invalid credential"
+            assert int(headers[b"content-length"]) == 173
+            if len(body) == 173:
+                return body
+        pytest.fail("signer did not receive its statement before the deadline")
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_hosted_cipher_policy_rejects_predecessor_at_startup(tmp_path):
+    previous = os.environ.get("ANTFLY_PRE_BACKUP_CIPHER_POLICY_BIN")
+    if previous is None:
+        pytest.skip("requires a package from before hosted cipher policy enrollment")
+    predecessor = resolve_binary_path(previous)
+    required = tmp_path / "required-writer-policy.json"
+    document = {
+        "version": 1,
+        "repository_id": "01" * 32,
+        "generation": 1,
+        "mldsa_public_key": "02" * 2592,
+        "slhdsa_public_key": "03" * 64,
+    }
+    env = {
+        key: value for key, value in os.environ.items() if not key.startswith("ANTFLY_")
+    }
+    env.update(
+        ANTFLY_NATIVE_BACKUP_MANIFEST_REQUIRED_POLICY=str(required),
+        ANTFLY_INTERNAL_SERVICE_SECRET=secrets.token_urlsafe(48),
+        ANTFLY_INTERNAL_SERVICE_ISSUER="cipher-policy-qualification",
+        TMPDIR=str(tmp_path),
+    )
+
+    def probe(ports, label, *, opens_listener):
+        raft, api = ports.reserve_many(2)
+        command = [
+            predecessor,
+            "metadata",
+            "--id",
+            "1",
+            "--data-dir",
+            tmp_path / label,
+            "--raft-host",
+            "127.0.0.1",
+            "--raft-port",
+            str(raft),
+            "--api-host",
+            "127.0.0.1",
+            "--api-port",
+            str(api),
+            "--auth",
+            "false",
+            "--health",
+            "false",
+        ]
+        process = ports.handoff_to(
+            (raft, api),
+            lambda: subprocess.Popen(
+                command,
+                cwd=tmp_path,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            ),
+        )
+
+        def ready_or_exited():
+            try:
+                with socket.create_connection(("127.0.0.1", api), timeout=0.25):
+                    return "listening"
+            except OSError:
+                return "exited" if process.poll() is not None else None
+
+        try:
+            state = wait_until(ready_or_exited, timeout_s=30)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            try:
+                output, _ = process.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                output, _ = process.communicate(timeout=10)
+        assert state == ("listening" if opens_listener else "exited"), output
+        if not opens_listener:
+            assert process.returncode != 0
+            assert "InvalidBackupAttestationPolicy" in output
+
+    with LoopbackPortReservations() as ports:
+        required.write_text(json.dumps(document))
+        env["ANTFLY_BACKUP_WRITE_CIPHER"] = "xchacha20-poly1305"
+        probe(ports, "predecessor-version-one", opens_listener=True)
+        required.write_text(
+            json.dumps({**document, "version": 2, "write_cipher": "aes256-gcm"})
+        )
+        probe(ports, "predecessor-version-two", opens_listener=False)
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("coordinator", ["data", "metadata"])
+def test_hosted_native_backup_round_trips_with_two_signatures(
+    tmp_path, monkeypatch, coordinator, record_property
+):
+    library = os.environ.get("ANTFLY_PQ_OPENSSL_LIBRARY")
+    if not library:
+        pytest.skip("set ANTFLY_PQ_OPENSSL_LIBRARY to the OpenSSL 3.5+ libcrypto path")
+    openssl = os.environ.get("ANTFLY_PQ_OPENSSL", "openssl")
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    monkeypatch.delenv("ANTFLY_BACKUP_WRITE_CIPHER", raising=False)
+    monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
+    if coordinator == "metadata":
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+        monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+        monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    with ExitStack() as resources:
+        ports = LoopbackPortReservations("127.0.0.1")
+        resources.callback(ports.close)
+        mldsa_port, slhdsa_port = ports.reserve_many(2)
+        mldsa = ManifestSigner(
+            openssl, tmp_path / "mldsa", "ML-DSA-87", 2592, mldsa_port
+        )
+        slhdsa = ManifestSigner(
+            openssl, tmp_path / "slhdsa", "SLH-DSA-SHA2-256s", 64, slhdsa_port
+        )
+        policy = tmp_path / "policy.json"
+        policy.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "repository_id": secrets.token_hex(32),
+                    "generation": 1,
+                    "mldsa_public_key": mldsa.public_key,
+                    "slhdsa_public_key": slhdsa.public_key,
+                }
+            )
+        )
+        required_policy = tmp_path / "required-writer-policy.json"
+        required_policy.write_bytes(policy.read_bytes())
+        config = tmp_path / "signers.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "policy_file": str(policy),
+                    "openssl_library": library,
+                    "mldsa": mldsa.endpoint(),
+                    "slhdsa": slhdsa.endpoint(),
+                }
+            )
+        )
+        monkeypatch.setenv("ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG", str(config))
+        monkeypatch.setenv("ANTFLY_REQUIRE_NATIVE_BACKUP_MANIFEST_SIGNING", "1")
+        monkeypatch.setenv(
+            "ANTFLY_NATIVE_BACKUP_MANIFEST_REQUIRED_POLICY", str(required_policy)
+        )
+        monkeypatch.setenv("ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY", str(policy))
+        monkeypatch.setenv("ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY", library)
+        cluster = ManagedEnrollmentCluster(
+            binary, root_parent=tmp_path, native_backup=True
+        )
+        failed = True
+        try:
+            mldsa.start(ports)
+            resources.callback(mldsa.close)
+            slhdsa.start(ports)
+            resources.callback(slhdsa.close)
+            cluster._enroll_store_roots(prepare_pq=True)
+            primary_key = secrets.token_hex(16)
+            _write_keyring(cluster.primary_keyrings / f"{primary_key}.json")
+            table_path = "/databases/default/namespaces/public/tables/signed"
+            table = cluster.data_api_urls[0] + table_path
+            auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+
+            def create():
+                reply = requests.post(
+                    table,
+                    auth=auth,
+                    json={
+                        "storage": {"primary_key_policy_id": primary_key},
+                        "num_shards": 1,
+                    },
+                    timeout=22,
+                )
+                if reply.status_code == 503:
+                    return None
+                assert reply.status_code == 201, (reply.text, cluster.debug_logs())
+                return reply.json()
+
+            assert wait_until(create, timeout_s=90) is not None, cluster.debug_logs()
+            row = requests.post(
+                table + "/batch",
+                auth=auth,
+                json={"inserts": {"row": {"value": 7}}},
+                timeout=15,
+            )
+            assert row.status_code == 201, (row.text, cluster.debug_logs())
+
+            def read(endpoint=table):
+                reply = requests.get(endpoint + "/documents/row", auth=auth, timeout=5)
+                if reply.status_code in (404, 503):
+                    return None
+                assert reply.status_code == 200, (reply.text, cluster.debug_logs())
+                return reply.json()
+
+            assert wait_until(read, timeout_s=30) == {"value": 7}, cluster.debug_logs()
+            repository = cluster.root / "signed-backups"
+            repository.mkdir()
+            endpoint = table
+            if coordinator == "metadata":
+                leader = cluster.current_metadata_leader()
+                endpoint = cluster.metadata_public_urls[leader - 1] + table_path
+
+            def publish(backup_id):
+                return requests.post(
+                    endpoint + "/backup",
+                    auth=auth,
+                    json={
+                        "backup_id": backup_id,
+                        "location": repository.as_uri(),
+                        "connection": BACKUP_CONNECTION,
+                    },
+                    timeout=50,
+                )
+
+            def publish_signed(backup_id):
+                with ThreadPoolExecutor(max_workers=1) as callers:
+                    request = callers.submit(publish, backup_id)
+                    first = mldsa.serve()
+                    second = slhdsa.serve()
+                    result = request.result(timeout=50)
+                assert first == second
+                assert result.status_code == 201, (result.text, cluster.debug_logs())
+                ref = json.loads((repository / "refs" / backup_id).read_bytes())
+                digest = ref["manifest_sha256"]
+                manifest = repository / "manifests" / digest
+                encoded = manifest.read_bytes()
+                assert hashlib.sha256(encoded).hexdigest() == digest
+                assert hashlib.sha512(encoded).digest() == first[-64:]
+                signatures = repository / "attestations" / "v1" / "1" / digest
+                reply = subprocess.run(
+                    [
+                        binary,
+                        "backup",
+                        "verify-manifest",
+                        "--manifest",
+                        str(manifest),
+                        "--policy",
+                        str(policy),
+                        "--manifest-sha256",
+                        digest,
+                        "--openssl-library",
+                        library,
+                        "--signature-set",
+                        str(signatures),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    timeout=20,
+                )
+                assert json.loads(reply.stdout)["backup_id"] == backup_id
+                return ref, json.loads(encoded)
+
+            ref, signed = publish_signed("signed")
+            if coordinator == "data":
+                digest = ref["manifest_sha256"]
+                copies = [
+                    dict(
+                        ref="signed",
+                        path=str(repository),
+                        format="native_repository",
+                        sha256=digest,
+                        policy=str(policy),
+                        signature_set=str(
+                            repository / "attestations" / "v1" / "1" / digest
+                        ),
+                    )
+                ]
+                orphan_keys = tmp_path / "orphan-keys.json"
+                _write_keyring(orphan_keys, "orphan-only")
+                profiles = tmp_path / "retention-profiles.json"
+                profiles.write_text(
+                    json.dumps({"orphan": {"keyring": orphan_keys.name}})
+                )
+                inventory = tmp_path / "retention.json"
+                script = (
+                    Path(__file__).resolve().parents[3]
+                    / "scripts/verify_retained_backup_keys.py"
+                )
+
+                def audit_repository(exit_code):
+                    inventory.write_text(json.dumps({"version": 1, "copies": copies}))
+                    audit = subprocess.run(
+                        [
+                            sys.executable,
+                            script,
+                            inventory,
+                            "--antfly",
+                            binary,
+                            "--manifest-openssl-library",
+                            library,
+                            "--native-catalog-keyring",
+                            cluster.backup_shard_keyring,
+                            "--archive-keyring",
+                            cluster.backup_shard_keyring,
+                            "--keyring-profiles",
+                            profiles,
+                            "--retiring-key",
+                            "orphan-only",
+                            "--require-complete-native-repositories",
+                        ],
+                        capture_output=True,
+                        timeout=40,
+                    )
+                    if audit.returncode != exit_code:
+                        pytest.fail(audit.stdout.decode() or audit.stderr.decode())
+                    return json.loads(audit.stdout)
+
+                complete = audit_repository(0)
+                assert complete["repository_coverage"][0]["status"] == "verified"
+                shard = next(
+                    entry
+                    for entry in signed["objects"]
+                    if entry["role"] == "encrypted_shard"
+                )
+                staged = tmp_path / "orphan.afe"
+                subprocess.run(
+                    [
+                        binary,
+                        "backup",
+                        "rekey",
+                        "--input",
+                        repository / "blobs" / "sha256" / shard["content_sha256"],
+                        "--out",
+                        staged,
+                        "--keyring",
+                        cluster.backup_shard_keyring,
+                        "--new-keyring",
+                        orphan_keys,
+                    ],
+                    check=True,
+                    capture_output=True,
+                    timeout=25,
+                )
+                orphan_digest = hashlib.sha256(staged.read_bytes()).hexdigest()
+                orphan = repository / "blobs" / "sha256" / orphan_digest
+                staged.rename(orphan)
+                missing = audit_repository(2)
+                assert missing["repository_coverage"][0]["reason"] == (
+                    "incomplete_repository_blobs"
+                )
+                copies.append(
+                    dict(
+                        ref="orphan",
+                        path=str(orphan),
+                        format="afe",
+                        sha256=orphan_digest,
+                        recovery_profile="orphan",
+                    )
+                )
+                accounted = audit_repository(1)
+                assert accounted["repository_coverage"][0]["status"] == "verified"
+                assert accounted["copies"][1]["status"] == "requires_key"
+                orphan.unlink()
+
+            cutover_started = None
+            if coordinator == "metadata":
+                enrolled = json.loads(required_policy.read_text())
+                enrolled.update(version=2, write_cipher="aes256-gcm")
+                cutover_started = time.monotonic()
+                required_policy.write_text(json.dumps(enrolled))
+                # An earlier process environment can be restored independently
+                # of the deployment-owned publication policy.
+                monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", "xchacha20-poly1305")
+                cluster.cold_restart_metadata_voters()
+                leader = cluster.current_metadata_leader()
+                endpoint = cluster.metadata_public_urls[leader - 1] + table_path
+                stale_launch = publish("withdrawn-launch-cipher")
+                assert stale_launch.status_code == 503, (
+                    stale_launch.text,
+                    cluster.debug_logs(),
+                )
+                assert "encrypted backup unavailable" in stale_launch.text
+                assert not (repository / "refs" / "withdrawn-launch-cipher").exists()
+
+                monkeypatch.delenv("ANTFLY_BACKUP_WRITE_CIPHER")
+                cluster.cold_restart_metadata_voters()
+                leader = cluster.current_metadata_leader()
+                endpoint = cluster.metadata_public_urls[leader - 1] + table_path
+                stale_shards = publish("withdrawn-shard-cipher")
+                assert stale_shards.status_code == 503, (
+                    stale_shards.text,
+                    cluster.debug_logs(),
+                )
+                assert (
+                    "no eligible shard backup matched the required archive cipher"
+                    in stale_shards.text
+                )
+                assert not (repository / "refs" / "withdrawn-shard-cipher").exists()
+                cluster.cold_restart_data_voters()
+                assert wait_until(read, timeout_s=45) == {"value": 7}, (
+                    cluster.debug_logs()
+                )
+                leader = cluster.current_metadata_leader()
+                endpoint = cluster.metadata_public_urls[leader - 1] + table_path
+                mldsa.close()
+                slhdsa.close()
+                mldsa.start(ports)
+                slhdsa.start(ports)
+                _, upgraded = publish_signed("signed-aes")
+                record_property(
+                    "cipher_cutover_to_publication_seconds",
+                    round(time.monotonic() - cutover_started, 3),
+                )
+                keyrings = {
+                    "catalog": cluster.backup_catalog_keyring,
+                    "encrypted_shard": cluster.backup_shard_keyring,
+                }
+                assert {entry["role"] for entry in upgraded["objects"]} == set(keyrings)
+                for entry in upgraded["objects"]:
+                    path = repository / "blobs" / "sha256" / entry["content_sha256"]
+                    report = subprocess.run(
+                        [
+                            binary,
+                            "backup",
+                            "verify",
+                            "--input",
+                            path,
+                            "--keyring",
+                            keyrings[entry["role"]],
+                        ],
+                        check=True,
+                        capture_output=True,
+                        timeout=20,
+                    )
+                    verified = json.loads(report.stdout)
+                    assert verified["sha256"] == entry["content_sha256"]
+                    assert verified["cipher"] == "aes256-gcm"
+
+                # Keep the predecessor's local wrapping key in the keyring.
+                # The selected KMS wrapper must fail closed when it is down.
+                catalog = cluster.backup_catalog_keyring
+                local_keyring = catalog.read_bytes()
+                arn = "arn:aws:kms:us-east-1:123456789012:key/test-cipher-cutover"
+                mldsa.close()
+                slhdsa.close()
+                mldsa.start(ports)
+                slhdsa.start(ports)
+                with unavailable_kms(openssl, tmp_path / "kms-outage") as (
+                    uri,
+                    ca,
+                    calls,
+                ):
+                    ring = json.loads(local_keyring)
+                    ring["active"] = arn
+                    ring["keys"].append(
+                        {"id": arn, "aws_kms": {"endpoint": uri, "ca_file": str(ca)}}
+                    )
+                    try:
+                        catalog.write_text(json.dumps(ring))
+                        refused = publish("kms-outage")
+                        assert refused.status_code >= 400, refused.text
+                        assert calls == [("TrentService.Encrypt", arn)]
+                        assert not (repository / "refs" / "kms-outage").exists()
+                        ready, _, _ = select.select(
+                            [mldsa.process.stdout, slhdsa.process.stdout], [], [], 0
+                        )
+                        assert not ready, (
+                            "publication requested signing after wrap failure"
+                        )
+                    finally:
+                        catalog.write_bytes(local_keyring)
+
+            # Neither signer can publish a new ref alone. The retained backup
+            # must then restore with both signer processes stopped.
+            mldsa.close()
+            slhdsa.close()
+            slhdsa.start(ports)
+            missing_mldsa = publish("missing-mldsa")
+            slhdsa.close()
+            mldsa.start(ports)
+            with ThreadPoolExecutor(max_workers=1) as callers:
+                request = callers.submit(publish, "missing-slhdsa")
+                mldsa.serve()
+                missing_slhdsa = request.result(timeout=50)
+            mldsa.close()
+            for rejected in (missing_mldsa, missing_slhdsa):
+                assert rejected.status_code == 503, (
+                    rejected.text,
+                    cluster.debug_logs(),
+                )
+                assert "encrypted backup unavailable" in rejected.text
+            assert not (repository / "refs" / "missing-mldsa").exists()
+            assert not (repository / "refs" / "missing-slhdsa").exists()
+            assert json.loads((repository / "refs" / "signed").read_bytes()) == ref
+
+            destination_name = "/databases/default/namespaces/public/tables/restored"
+            destination_key = secrets.token_hex(16)
+            _write_keyring(cluster.primary_keyrings / f"{destination_key}.json")
+
+            def metadata_url():
+                leader = cluster.metadata_leader_id_once(request_timeout_s=2)
+                return (
+                    None if leader is None else cluster.metadata_public_urls[leader - 1]
+                )
+
+            last_restore_response = None
+
+            def request_restore(backup_id, name, key):
+                nonlocal last_restore_response
+                owner = metadata_url()
+                if owner is None:
+                    return None
+                response = requests.post(
+                    owner + name + "/restore",
+                    auth=auth,
+                    json={
+                        "backup_id": backup_id,
+                        "location": repository.as_uri(),
+                        "connection": BACKUP_CONNECTION,
+                        "destination_primary_key_policy_id": key,
+                    },
+                    headers={"Idempotency-Key": f"restore-{backup_id}-signatures"},
+                    timeout=18,
+                )
+                last_restore_response = (response.status_code, response.text)
+                if response.status_code == 503:
+                    return None
+                return response.status_code, response.json()
+
+            def recover(backup_id, name, key):
+                admitted = wait_until(
+                    lambda: request_restore(backup_id, name, key), timeout_s=65
+                )
+                assert admitted is not None, (
+                    last_restore_response,
+                    cluster.debug_logs(),
+                )
+                status, job = admitted
+                assert status == 202, (job, cluster.debug_logs())
+                last_restore = job
+
+                def observe_restore():
+                    nonlocal last_restore
+                    owner = metadata_url()
+                    if owner is None:
+                        return None
+                    response = requests.get(
+                        owner + f"/restore/jobs/{job['job_id']}", auth=auth, timeout=8
+                    )
+                    if response.status_code in (404, 503):
+                        return None
+                    response.raise_for_status()
+                    state = response.json()
+                    last_restore = state
+                    assert state["phase"] not in ("failed", "cancelled"), (
+                        state,
+                        cluster.debug_logs(),
+                    )
+                    return state if state["phase"] == "succeeded" else None
+
+                restored = wait_until(observe_restore, timeout_s=100)
+                assert restored is not None, (last_restore, cluster.debug_logs())
+                assert restored["result"] == {
+                    "restore": "committed",
+                    "durability": "durable",
+                }
+                destination = cluster.data_api_urls[0] + name
+                assert wait_until(lambda: read(destination), timeout_s=30) == {
+                    "value": 7
+                }, cluster.debug_logs()
+
+            if cutover_started is not None:
+                aes_key = secrets.token_hex(16)
+                _write_keyring(cluster.primary_keyrings / f"{aes_key}.json")
+                recover("signed-aes", destination_name + "-aes", aes_key)
+                record_property(
+                    "cipher_cutover_to_verified_restore_seconds",
+                    round(time.monotonic() - cutover_started, 3),
+                )
+
+            signature_set = (
+                repository / "attestations" / "v1" / "1" / ref["manifest_sha256"]
+            )
+            original_signatures = signature_set.read_bytes()
+            magic = b"AFMS\x01"
+            assert original_signatures.startswith(magic)
+            assert len(original_signatures) == len(magic) + 4627 + 29792
+            # Change one signature at a time without changing the length or
+            # header so each request reaches cryptographic verification.
+            try:
+                for algorithm, offset in (
+                    ("ML-DSA-87", len(magic)),
+                    ("SLH-DSA-SHA2-256s", len(original_signatures) - 1),
+                ):
+                    damaged = bytearray(original_signatures)
+                    damaged[offset] ^= 1
+                    signature_set.write_bytes(damaged)
+                    rejected = wait_until(
+                        lambda: request_restore(
+                            "signed", destination_name, destination_key
+                        ),
+                        timeout_s=65,
+                    )
+                    assert rejected is not None, (
+                        algorithm,
+                        last_restore_response,
+                        cluster.debug_logs(),
+                    )
+                    status, body = rejected
+                    assert status == 400, (algorithm, body)
+                    assert body["error"] == "backup generation failed verification"
+                    assert "job_id" not in body
+            finally:
+                signature_set.write_bytes(original_signatures)
+
+            # The same destination and idempotency key remain available after
+            # both rejections. Cold recovery still needs neither live signer.
+            recover("signed", destination_name, destination_key)
+            destination = cluster.data_api_urls[0] + destination_name
+
+            def restart_coordinator():
+                nonlocal endpoint
+                if coordinator == "metadata":
+                    cluster.cold_restart_metadata_voters()
+                    leader = cluster.current_metadata_leader()
+                    endpoint = cluster.metadata_public_urls[leader - 1] + table_path
+                else:
+                    cluster.data_procs[0].kill()
+                    cluster.data_procs[0].wait(timeout=10)
+                    cluster.restart_crashed_node(metadata=False, index=0)
+                assert wait_until(read, timeout_s=30) == {"value": 7}, (
+                    cluster.debug_logs()
+                )
+
+            # Lose the signer configuration while retaining the trusted
+            # launch requirement. Reads and completed backups remain usable.
+            monkeypatch.delenv("ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG")
+            if coordinator == "metadata":
+                monkeypatch.delenv("ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY")
+                monkeypatch.delenv("ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY")
+            restart_coordinator()
+            if coordinator == "metadata":
+                denied_destination = destination_name + "-without-verifier"
+                denied_dest_key = secrets.token_hex(16)
+                _write_keyring(cluster.primary_keyrings / f"{denied_dest_key}.json")
+                last_denial = None
+
+                def admit_without_verifier():
+                    nonlocal last_denial
+                    owner = metadata_url()
+                    if owner is None:
+                        return None
+                    response = requests.post(
+                        owner + denied_destination + "/restore",
+                        auth=auth,
+                        json={
+                            "backup_id": "signed",
+                            "location": repository.as_uri(),
+                            "connection": BACKUP_CONNECTION,
+                            "destination_primary_key_policy_id": denied_dest_key,
+                        },
+                        headers={"Idempotency-Key": "restore-without-verifier"},
+                        timeout=18,
+                    )
+                    last_denial = response.text[:200]
+                    assert response.status_code == 503, (
+                        response.text,
+                        cluster.debug_logs(),
+                    )
+                    if (
+                        "native restores require a configured backup manifest verifier"
+                        in response.text
+                    ):
+                        return response.json()
+                    return None
+
+                refusal = wait_until(admit_without_verifier, timeout_s=45)
+                assert refusal is not None, (last_denial, cluster.debug_logs())
+                assert "job_id" not in refusal
+                assert wait_until(lambda: read(destination), timeout_s=30) == {
+                    "value": 7
+                }
+            denied = publish("missing-signer-config")
+            assert denied.status_code == 503, (denied.text, cluster.debug_logs())
+            assert (
+                "encrypted backup requires configured manifest signers" in denied.text
+            )
+            assert not (repository / "refs" / "missing-signer-config").exists()
+
+            newer = json.loads(required_policy.read_text())
+            newer["generation"] += 1
+            required_policy.write_text(json.dumps(newer))
+            monkeypatch.setenv(
+                "ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG", str(config)
+            )
+            monkeypatch.delenv("ANTFLY_REQUIRE_NATIVE_BACKUP_MANIFEST_SIGNING")
+            restart_coordinator()
+            denied = publish("stale-signer-config")
+            assert denied.status_code == 503, (denied.text, cluster.debug_logs())
+            assert (
+                "encrypted backup signer policy does not match the required policy"
+                in denied.text
+            )
+            assert not (repository / "refs" / "stale-signer-config").exists()
+            failed = False
+        finally:
+            cluster.stop(test_failed=failed)

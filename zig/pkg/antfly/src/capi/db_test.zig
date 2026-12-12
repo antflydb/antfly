@@ -215,6 +215,42 @@ const storageOwnerContextConfigureRemoteContentSecurity = server_api.storageOwne
 const storageOwnerContextCacheKindStats = server_api.storageOwnerContextCacheKindStats;
 const storageOwnerContextMetrics = server_api.storageOwnerContextMetrics;
 
+test "storage owner runtime status enforces standalone Lite file key enrollment" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"disk","keys":[{"id":"disk","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const key = try tmp.dir.realPathFileAlloc(io, "keys.json", a);
+    defer a.free(key);
+    const path = try std.fs.path.join(a, &.{ std.fs.path.dirname(key).?, "rows.aflite" });
+    defer a.free(path);
+    const request: kernel_runtime_services.Request = .{
+        .context = .{ .storage_kind = .lite, .storage_path = .fromSlice(path) },
+        .lite_file_keyring = .fromSlice(key),
+    };
+    var ptr: ?*anyopaque = null;
+    try std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerContextCreateWithRuntime(&request, &ptr));
+    try std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerContextDestroy(ptr));
+    // Even a current caller claiming the V1 layout cannot make the owner
+    // inspect its optional V2 keyring or silently adopt this encrypted file.
+    var previous = request;
+    previous.version = 1;
+    try std.testing.expect(storageOwnerContextCreateWithRuntime(&previous, &ptr) != .ok);
+    try std.testing.expectEqual(null, ptr);
+    try std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerContextCreateWithRuntime(&request, &ptr));
+    try std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerContextDestroy(ptr));
+    var malformed = request;
+    malformed.lite_file_keyring.ptr = null;
+    try std.testing.expectEqual(kernel_owner_abi.Status.invalid_argument, storageOwnerContextCreateWithRuntime(&malformed, &ptr));
+    try std.testing.expectEqual(null, ptr);
+    malformed.lite_file_keyring = .{ .ptr = key.ptr, .len = 0 };
+    try std.testing.expectEqual(kernel_owner_abi.Status.invalid_argument, storageOwnerContextCreateWithRuntime(&malformed, &ptr));
+    try std.testing.expectEqual(null, ptr);
+}
+
 test "storage owner context generates independent native relation execution epochs" {
     var first: ?*anyopaque = null;
     try std.testing.expectEqual(kernel_owner_abi.Status.ok, storageOwnerContextCreate(&.{}, &first));

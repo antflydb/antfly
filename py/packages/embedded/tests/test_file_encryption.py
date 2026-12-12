@@ -1,0 +1,364 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from __future__ import annotations
+
+import json
+import multiprocessing
+import os
+import secrets
+import subprocess
+import sys
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+import antfly_embedded as af
+from antfly_embedded import dbapi
+from antfly_embedded._sql import SQLStateError
+
+
+def write_ring(path):
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
+        stream.write(json.dumps({"active": "key", "keys": [{"id": "key", "key": secrets.token_hex(32)}]}))
+    return path
+
+
+def test_encrypted_owner_authenticates_each_open(require_native, tmp_path):
+    path = tmp_path / "source.aflite"
+    ring = write_ring(tmp_path / "source.json")
+    wrong = write_ring(tmp_path / "wrong.json")
+    snapshot = tmp_path / "snapshot.aflite"
+    marker = "protected-patient-value-1557"
+    with af.create(path, file_keyring=ring) as db:
+        with pytest.raises(af.errors.InvalidArgumentError, match="LiteFileKeyRequired"):
+            af.open(path)
+        with pytest.raises(af.errors.InvalidArgumentError, match="InvalidLiteFileCredentials"):
+            af.open(path, file_keyring=wrong)
+        with af.open(path, file_keyring=ring) as peer:
+            saved = ring.with_suffix(".offline")
+            ring.rename(saved)
+            db.batch_json({"inserts": {"patient": {"name": marker}}})
+            assert peer.lookup("patient")["name"] == marker
+            db.sql("CREATE TABLE patients (id BIGINT PRIMARY KEY, name TEXT)")
+            db.sql("INSERT INTO patients (_id,id,name) VALUES ('one',1,'protected-patient-value-1557')")
+            assert peer.sql("SELECT name FROM patients")["rows"] == [[marker]]
+            assert db.check()["valid"]
+            db.copy_stable_snapshot(str(snapshot))
+            backup = db.backup()
+            assert marker.encode() in backup
+    saved.rename(ring)
+    for file in (path, snapshot):
+        assert marker.encode() not in file.read_bytes()
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, antfly_embedded as af\n"
+                "with af.open(sys.argv[1], mode=af.OpenMode.READONLY, file_keyring=sys.argv[2]) as db:\n"
+                "    assert db.lookup('patient')['name'] == sys.argv[3]\n"
+                "    assert db.sql('SELECT name FROM patients')['rows'] == [[sys.argv[3]]]",
+                str(file),
+                str(ring),
+                marker,
+            ],
+            env={**os.environ, "PYTHONPATH": str(Path(af.__file__).resolve().parents[1])},
+            check=True,
+            timeout=90,
+        )
+    with pytest.raises(af.errors.InvalidArgumentError, match="LiteFileKeyRequired"):
+        af.restore(path, backup, replace=True)
+    with af.open(path, file_keyring=ring) as db:
+        assert db.lookup("patient")["name"] == marker
+    restored = tmp_path / "restored.aflite"
+    with af.create(restored, file_keyring=wrong) as dest:
+        dest.import_backup(backup)
+        assert dest.lookup("patient")["name"] == marker
+    with af.open(restored, file_keyring=wrong) as dest:
+        assert dest.sql("SELECT name FROM patients")["rows"] == [[marker]]
+    assert marker.encode() not in restored.read_bytes()
+    with closing(dbapi.connect(restored, file_keyring=wrong)) as conn, closing(conn.cursor()) as cursor:
+        cursor.execute("SELECT name FROM patients")
+        assert cursor.fetchone() == (marker,)
+
+
+def test_encrypted_writer_handoff(require_native, tmp_path):
+    path = tmp_path / "handoff.aflite"
+    ring = write_ring(tmp_path / "keys.json")
+    with af.create(path, file_keyring=ring, busy_timeout=10) as writer:
+        writer.batch_json({"inserts": {"parent": {"version": 1}}})
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """
+import sys
+import antfly_embedded as af
+with af.open(sys.argv[1], file_keyring=sys.argv[2], busy_timeout=10) as peer:
+    assert peer.lookup("parent") == {"version": 1}
+    peer.batch_json({"inserts": {"peer": {"version": 2}}})
+""",
+                str(path),
+                str(ring),
+            ],
+            env={**os.environ, "PYTHONPATH": str(Path(af.__file__).resolve().parents[1])},
+            check=True,
+            timeout=90,
+        )
+        assert writer.lookup("peer") == {"version": 2}
+        writer.batch_json({"inserts": {"parent": {"version": 3}}})
+    with af.open_readonly(path, file_keyring=ring) as reader:
+        assert reader.lookup("parent") == {"version": 3}
+        assert reader.lookup("peer") == {"version": 2}
+
+
+def _append_indexed_documents(path, ring, worker, ready):
+    with af.open(path, file_keyring=ring, busy_timeout=10) as db:
+        ready.wait(timeout=30)
+        for sequence in range(384):
+            db.batch_json({"inserts": {f"{worker}-{sequence}": {"text": "v" * 1024, "sequence": sequence}}})
+
+
+@pytest.mark.parametrize("pipeline", ["0", "1"])
+def test_concurrent_indexed_encrypted_writers(require_native, tmp_path, monkeypatch, pipeline):
+    monkeypatch.setenv("ANTFLY_LITE_PIPELINED_SEAL", pipeline)
+    path = tmp_path / "indexed.aflite"
+    ring = write_ring(tmp_path / "keys.json")
+    with af.create(path, file_keyring=ring) as db:
+        db.batch_json({"inserts": {f"seed-{i}": {"text": "s" * 4096} for i in range(16)}})
+        db.batch_json({"deletes": [f"seed-{i}" for i in range(1, 16, 2)]})
+        db.compact()
+    ctx = multiprocessing.get_context("spawn")
+    ready = ctx.Barrier(2)
+    writers = [ctx.Process(target=_append_indexed_documents, args=(path, ring, worker, ready)) for worker in range(2)]
+    try:
+        for writer in writers:
+            writer.start()
+        for writer in writers:
+            writer.join(timeout=60)
+            assert writer.exitcode == 0
+    finally:
+        for writer in writers:
+            if writer.is_alive():
+                writer.kill()
+                writer.join()
+    with af.open_readonly(path, file_keyring=ring) as reader:
+        assert reader.check()["valid"]
+        for worker in range(2):
+            for sequence in range(384):
+                assert reader.lookup(f"{worker}-{sequence}") == {"text": "v" * 1024, "sequence": sequence}
+
+
+def test_keyring_requires_synchronous_lite_storage(require_native, tmp_path):
+    ring = write_ring(tmp_path / "keys.json")
+    path = tmp_path / "plain.aflite"
+    with af.create(path):
+        with pytest.raises(af.errors.InvalidArgumentError, match="UnexpectedFileKeyring"):
+            af.open(path, file_keyring=ring)
+    for name, options in (("nosync.aflite", {"no_sync": True}), ("directory", {"storage": af.Storage.DIRECTORY})):
+        dest = tmp_path / name
+        with pytest.raises(af.errors.InvalidArgumentError):
+            af.create(dest, file_keyring=ring, **options)
+        assert not dest.exists()
+
+
+@pytest.mark.parametrize(("cipher", "format_version"), [("aes256-gcm", 2), ("xchacha20-poly1305", 1)])
+def test_encrypted_multitable_archive_recovers_under_independent_keys(
+    require_native, tmp_path, monkeypatch, cipher, format_version
+):
+    monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", cipher)
+    source = tmp_path / "original.aflite"
+    writer = write_ring(tmp_path / "writer.json")
+    archive_key = write_ring(tmp_path / "archive.json")
+    recovery = write_ring(tmp_path / "recovery.json")
+    archive = tmp_path / "complete.afe"
+    scoped = tmp_path / "patients.afe"
+    scratch = tmp_path / "stage"
+    # A regular file makes a temporary plaintext archive beneath it impossible.
+    scratch.write_bytes(b"unchanged")
+    marker = secrets.token_hex(300 * 1024)
+    with af.create(source, file_keyring=writer) as db:
+        db.create_table("patients", {})
+        db.create_table("billing", {})
+        for table in ("patients", "billing"):
+            with db.open_table(table) as child:
+                child.batch_json({"inserts": {"named": {"table": table, "note": marker}}})
+        db.sql("CREATE TABLE vitals (id BIGINT PRIMARY KEY, note TEXT)")
+        db.sql("INSERT INTO vitals (_id,id,note) VALUES ('one',1,'clinical-note')")
+        db.backup_to_file(archive, keyring=archive_key)
+        db.backup_to_file(scoped, keyring=archive_key, tables=["patients", "vitals"])
+        original = archive.read_bytes()
+        with pytest.raises(af.errors.AntflyError):
+            db.backup_to_file(archive, keyring=recovery)
+        assert archive.read_bytes() == original
+
+    writer.unlink()
+    source.unlink()
+    damaged = tmp_path / "incomplete.afe"
+    appended = tmp_path / "trailing.afe"
+    modified = tmp_path / "terminal.afe"
+    tampered = tmp_path / "body.afe"
+    destinations = []
+    for backup, has_billing in ((archive, True), (scoped, False)):
+        retained = backup.read_bytes()
+        assert retained[:8] == b"ANTFLYE\n"
+        assert int.from_bytes(retained[8:10], "little") == format_version
+        assert marker[:64].encode() not in retained
+        assert b"clinical-note" not in retained
+        assert len(retained) > 256 * 1024
+        damaged.write_bytes(retained[:-1])
+        appended.write_bytes(retained + b"extra")
+        modified.write_bytes(retained[:-1] + bytes([retained[-1] ^ 1]))
+        middle = len(retained) // 2
+        tampered.write_bytes(retained[:middle] + bytes([retained[middle] ^ 1]) + retained[middle + 1 :])
+        dest = tmp_path / f"{backup.stem}.aflite"
+        with af.create(dest, file_keyring=recovery) as target:
+            for artifact, keys in (
+                (damaged, archive_key),
+                (modified, archive_key),
+                (appended, archive_key),
+                (tampered, archive_key),
+                (backup, recovery),
+            ):
+                with pytest.raises(af.errors.InvalidArgumentError):
+                    target.import_encrypted_file(artifact, keyring=keys, staging_dir=scratch)
+                assert target.list_tables() == ["default"]
+                assert scratch.read_bytes() == b"unchanged"
+            with pytest.raises(af.errors.AntflyError):
+                target.import_encrypted_file(backup, keyring=tmp_path / "missing.json")
+            assert target.list_tables() == ["default"]
+            target.import_encrypted_file(backup, keyring=archive_key)
+            assert scratch.read_bytes() == b"unchanged"
+        destinations.append((dest, has_billing))
+
+    for path in (archive, scoped, damaged, appended, modified, tampered, archive_key):
+        path.unlink()
+    for dest, has_billing in destinations:
+        with pytest.raises(af.errors.AntflyError):
+            af.open_readonly(dest)
+        with af.open_readonly(dest, file_keyring=recovery) as reader:
+            assert reader.sql("SELECT note FROM vitals")["rows"] == [["clinical-note"]]
+            with reader.open_table("patients") as patients:
+                assert patients.lookup("named") == {"table": "patients", "note": marker}
+            if has_billing:
+                with reader.open_table("billing") as billing:
+                    assert billing.lookup("named") == {"table": "billing", "note": marker}
+            else:
+                assert "billing" not in reader.list_tables()
+            assert reader.check()["valid"]
+        assert marker[:64].encode() not in dest.read_bytes()
+
+
+def test_directory_keys_recover_root_and_table_primaries(require_native, tmp_path):
+    root = tmp_path / "directory"
+    ring = write_ring(tmp_path / "directory.json")
+    wrong = write_ring(tmp_path / "wrong.json")
+    owner = "fixture-cluster-831"
+    options = dict(storage=af.Storage.DIRECTORY, directory_owner=owner, directory_keyring=ring)
+    marker = secrets.token_hex(32)
+    with af.open(root, **options) as db:
+        db.batch_json({"inserts": {"root": {"note": marker}}})
+        db.create_table("notes", {})
+        with db.open_table("notes") as table:
+            table.batch_json({"inserts": {"entry": {"note": marker}}})
+        db.sql("CREATE TABLE vitals (id BIGINT PRIMARY KEY, note TEXT)")
+        db.sql(f"INSERT INTO vitals (_id,id,note) VALUES ('one',1,'{marker}')")
+        offline = ring.with_suffix(".offline")
+        ring.rename(offline)
+        try:
+            with db.open_table("notes") as table:
+                assert table.lookup("entry")["note"] == marker
+                table.batch_json({"inserts": {"later": {"note": marker}}})
+            assert db.sql("SELECT note FROM vitals")["rows"] == [[marker]]
+        finally:
+            offline.rename(ring)
+
+    envelopes = list(root.rglob("directory.key"))
+    assert len(envelopes) >= 2
+    assert len({file.read_bytes() for file in envelopes}) == len(envelopes)
+    for envelope in envelopes:
+        for run in (envelope.parent / "runs").glob("*.tbl"):
+            assert marker.encode() not in run.read_bytes()
+    for credentials in (
+        {},
+        {"directory_keyring": wrong, "directory_owner": owner},
+        {"directory_keyring": ring, "directory_owner": "different-owner"},
+    ):
+        with pytest.raises(af.errors.AntflyError):
+            af.open(root, storage=af.Storage.DIRECTORY, **credentials)
+    with af.open(root, **options) as db:
+        assert db.lookup("root")["note"] == marker
+        with db.open_table("notes") as table:
+            assert table.lookup("entry")["note"] == marker
+        assert db.sql("SELECT note FROM vitals")["rows"] == [[marker]]
+
+
+@pytest.mark.parametrize("protected", [False, True], ids=["unprotected-control", "directory-keyring"])
+def test_directory_relational_index_and_text_segment_at_rest(require_native, tmp_path, protected):
+    root = tmp_path / "db"
+    options = {"storage": af.Storage.DIRECTORY}
+    if protected:
+        options.update(directory_owner="directory-index-test", directory_keyring=write_ring(tmp_path / "keyring"))
+    code = "code" + secrets.token_hex(25)
+    summary = "summary" + secrets.token_hex(25)
+    with af.open(root, **options) as db:
+        db.sql("CREATE TABLE entries (id BIGINT PRIMARY KEY, code TEXT, summary TEXT)")
+        db.sql(f"INSERT INTO entries (_id,id,code,summary) VALUES ('first',1,'{code}','{summary}')")
+        db.sql("CREATE INDEX by_code ON entries(code) INCLUDE (summary)")
+        db.sql("CREATE UNIQUE INDEX unique_code ON entries(code)")
+        assert db.sql(f"SELECT summary FROM entries WHERE code='{code}'")["rows"] == [[summary]]
+    with af.open(root, **options) as db:
+        with db.open_table("entries") as table:
+            result = table.search({"full_text_search": {"match": code, "field": "code"}, "limit": 4})
+            assert [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]] == ["first"]
+        assert db.sql(f"SELECT summary FROM entries WHERE code='{code}'")["rows"] == [[summary]]
+        with pytest.raises(SQLStateError) as duplicate:
+            db.sql(f"INSERT INTO entries (_id,id,code,summary) VALUES ('second',2,'{code}','other')")
+        assert duplicate.value.sqlstate == "23505"
+    segments = list(root.rglob("*.seg"))
+    assert segments
+    markers = [value.encode() for value in (code, summary)]
+    exposed = {}
+    for path in root.rglob("*"):
+        if path.is_file():
+            data = path.read_bytes()
+            if any(marker in data for marker in markers):
+                exposed[path.relative_to(root)] = [marker in data for marker in markers]
+    if protected:
+        assert not exposed, exposed
+    else:
+        assert any(exposed.get(path.relative_to(root)) == [True, True] for path in segments)
+
+
+def test_directory_full_text_survives_background_merge_and_cold_reopen(require_native, tmp_path):
+    root = tmp_path / "merged"
+    options = dict(
+        storage=af.Storage.DIRECTORY,
+        directory_owner="merge",
+        directory_keyring=write_ring(tmp_path / "ring"),
+    )
+    with af.open(root, **options) as db:
+        db.add_index({"name": "full_text_index_v0", "type": "full_text", "config_json": {"field": "term"}})
+        for batch in range(32):
+            rows = {f"row{i}": {"term": f"confidentialterm{i}"} for i in range(batch * 32, (batch + 1) * 32)}
+            db.batch_json({"inserts": rows})
+    with af.open(root, mode=af.OpenMode.READONLY, **options) as db:
+        for i in (0, 512, 1023):
+            result = db.search({"full_text_search": {"match": f"confidentialterm{i}", "field": "term"}, "limit": 2})
+            assert [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]] == [f"row{i}"]
+    segments = list(root.rglob("*.seg"))
+    assert segments
+    assert all(b"confidentialterm" not in path.read_bytes() for path in segments)

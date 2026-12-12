@@ -302,6 +302,17 @@ fn appendFrame(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), record: Recor
     std.mem.writeInt(u32, frame[12..16], Crc32.hash(frame[16..]), .big);
 }
 
+/// Byte extent of the next complete canonical transaction in a validated WAL.
+pub fn committedTransactionLen(bytes: []const u8) !usize {
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const frame = (try decodeFrame(bytes[offset..])) orelse return error.InvalidVectorWalCommit;
+        offset += frame.frame_len;
+        if (frame.record.kind == .commit) return offset;
+    }
+    return error.InvalidVectorWalCommit;
+}
+
 fn decodeFrame(bytes: []const u8) !?DecodedFrame {
     if (bytes.len < 16) return null;
     if (std.mem.readInt(u32, bytes[0..4], .big) != magic) return error.BadVectorWalMagic;

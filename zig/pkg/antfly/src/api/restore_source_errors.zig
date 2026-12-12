@@ -63,6 +63,8 @@ pub fn normalize(err: anyerror) anyerror {
 
 pub const TargetMode = enum { restore, schema_rewrite };
 
+pub const owner_key_unavailable_response = "{\"protocol\":\"restore-owner-error-v1\",\"code\":\"key_unavailable\"}";
+
 /// Closed private transport contract: do not turn arbitrary remote strings
 /// into runtime errors or mistake transport failure for constraint rejection.
 pub const OwnerFailure = struct {

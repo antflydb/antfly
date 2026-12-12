@@ -331,6 +331,12 @@ antfly_error_code antfly_db_open_with_options(
     const antfly_open_options *options,
     antfly_db **out_db
 );
+/* Encrypt the root and named table directory primaries. A writer enrolls a
+ * fresh directory. Every reopen requires the same stable opaque owner and
+ * a keyring containing the pinned wrapping key. The caller owns the strings
+ * for the duration of this call. NULL options select a directory writer.
+ * Explicit options must select synchronous directory storage. */
+antfly_error_code antfly_db_open_with_keyring(const char *path, const char *owner, const char *keyring, const antfly_open_options *options, antfly_db **out_db);
 antfly_error_code antfly_db_create_with_options(
     const char *path,
     const antfly_open_options *options,
@@ -344,6 +350,11 @@ void antfly_db_close(antfly_db *db);
  * opens an existing one and never creates a missing file or migrates a
  * pre-release layout.
  */
+/* Encrypted Lite files. The keyring path is borrowed only for this call.
+ * NULL options select the default Lite writer. Explicit options must select
+ * ANTFLY_STORAGE_KIND_LITE with synchronous storage. */
+antfly_error_code antfly_lite_open_with_keyring(const char *path, const char *file_keyring, const antfly_open_options *options, antfly_db **out_db);
+antfly_error_code antfly_lite_create_with_keyring(const char *path, const char *file_keyring, const antfly_open_options *options, antfly_db **out_db);
 antfly_error_code antfly_lite_open(const char *path, antfly_db **out_db);
 antfly_error_code antfly_lite_create(const char *path, antfly_db **out_db);
 antfly_error_code antfly_lite_open_hosted(const char *path, antfly_db **out_db);
@@ -371,6 +382,15 @@ antfly_error_code antfly_db_backup(antfly_db *db, antfly_buffer *out);
  * Explicit scope includes default and exactly the named tables. Full backup
  * fails closed if any table is unavailable; it never silently omits data. */
 antfly_error_code antfly_db_backup_json(antfly_db *db, antfly_slice options_json, antfly_buffer *out);
+/** Stream a database archive to a new .afe file with an independent keyring.
+ * options_json may be empty or contain the same tables array as backup_json. */
+antfly_error_code antfly_db_backup_encrypted_file(antfly_db *db, const char *path,
+    const char *keyring, antfly_slice options_json);
+/** Stream an archive into an unpublished generation of the empty mounted database.
+ * Publish after validation under the destination storage policy. staging_dir is
+ * optional and may be NULL. Older libraries require protected plaintext scratch. */
+antfly_error_code antfly_db_import_encrypted_file(antfly_db *db, const char *path,
+    const char *keyring, const char *staging_dir);
 antfly_error_code antfly_db_import_backup(antfly_db *db, antfly_slice backup);
 antfly_error_code antfly_restore_backup_json(
     const char *dest_path,
@@ -688,6 +708,37 @@ antfly_error_code antfly_db_graph_write_status_json(antfly_db *db, antfly_slice 
 
 /* Logical tables have independent schemas, indexes, and document identities.
  * Dropped table IDs are never reused. The root document table is "default". */
+/* Install trusted, process-local authority on a directory database. Options
+ * carry database, issuer, file_keyring, optional field_keyring, auth_revision
+ * and catalog_epoch. Keep the signer secret outside ordinary request data.
+ * Publish credential revocations before admitting a new statement. */
+antfly_error_code antfly_db_set_protected_table_authority(antfly_db *db, antfly_slice options_json, antfly_slice signing_secret);
+antfly_error_code antfly_db_set_protected_table_revisions(antfly_db *db, uint64_t auth_revision, uint64_t catalog_epoch);
+antfly_error_code antfly_db_protected_table_policy(antfly_db *db, antfly_slice table_name, antfly_buffer *out_enrollment);
+/* For documents, JSON carries the complete document and private_bytes is
+ * empty. For relational rows, JSON carries public values and private_bytes is
+ * the binary column. Release decrypted buffers with antfly_buffer_free_zero. */
+antfly_error_code antfly_db_protected_put(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice row_key, antfly_slice json, antfly_slice private_bytes);
+/* Atomically insert/replace and delete distinct keys in a protected document table.
+ * A write carries document JSON including the enrolled field. Deletes have empty values. */
+antfly_error_code antfly_db_protected_document_batch(antfly_db *db, antfly_slice table_name, antfly_slice proof, const antfly_write_intent *writes, size_t write_count);
+/* Apply scalar native document transform operations to this existing key.
+ * A null expected_version omits the caller's version precondition. */
+antfly_error_code antfly_db_protected_document_patch(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice row_key, antfly_slice operations_json, const uint64_t *expected_version);
+/* Read a protected document and its version from the same snapshot. */
+antfly_error_code antfly_db_protected_document_get_versioned(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice row_key, bool decrypt, uint64_t *out_version, antfly_buffer *out_json);
+antfly_error_code antfly_db_protected_get(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice row_key, bool decrypt, antfly_buffer *out_json, antfly_buffer *out_private_bytes);
+antfly_error_code antfly_db_protected_delete(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice row_key);
+antfly_error_code antfly_db_protected_select_json(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice sql, antfly_slice parameters_json, antfly_buffer *out_result);
+/* Reauthenticate a named table's active file and field wrapping keys and
+ * report their IDs together with the enrolled file and policy IDs. */
+antfly_error_code antfly_db_protected_key_dependencies(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_buffer *out_json);
+/* Operator-only rotation. request_json specifies scope "file" or "field"
+ * and the active key_id in the corresponding mounted keyring. Returns a
+ * JSON boolean. A verified, already completed rotation returns false. */
+antfly_error_code antfly_db_protected_rewrap_key(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice request_json, antfly_buffer *out_changed_json);
+/* Advance a bounded, restartable managed field data-key replacement. */
+antfly_error_code antfly_db_protected_rekey_field(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice request_json, antfly_buffer *out_progress_json);
 antfly_error_code antfly_db_create_table_json(antfly_db *db, antfly_slice table_name, antfly_slice schema_json);
 /* A table handle supports the document/schema/index/enrichment APIs. Close it
  * with antfly_db_close. Database close invalidates all its table handles. DROP

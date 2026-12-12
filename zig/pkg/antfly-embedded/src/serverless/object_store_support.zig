@@ -31,6 +31,7 @@ const AwsCredentialContext = @import("aws_credential_context.zig").AwsCredential
 
 pub const S3Options = struct {
     endpoint: ?[]const u8 = null,
+    sse_kms_key_id: ?[]const u8 = null,
     region: ?[]const u8 = null,
     access_key_id: ?[]const u8 = null,
     secret_access_key: ?[]const u8 = null,
@@ -57,7 +58,7 @@ pub const GcsOptions = struct {
 
 pub fn s3ConfigAlloc(alloc: Allocator, options: ?S3Options) !object_storage.S3.Config {
     const opts = options orelse S3Options{};
-    return try object_storage.S3.fromEnvAlloc(
+    var config = try object_storage.S3.fromEnvAlloc(
         alloc,
         opts.endpoint,
         opts.use_ssl,
@@ -67,6 +68,9 @@ pub fn s3ConfigAlloc(alloc: Allocator, options: ?S3Options) !object_storage.S3.C
         opts.region,
         opts.addressing_style,
     );
+    errdefer config.deinit(alloc);
+    try config.setSseKmsKeyId(alloc, opts.sse_kms_key_id);
+    return config;
 }
 
 pub fn gcsConfigAlloc(alloc: Allocator, maybe_options: ?GcsOptions) !object_storage.Gcs.JsonApiConfig {
@@ -339,6 +343,7 @@ pub const OpenedObjectStore = struct {
 
     pub const S3Overrides = struct {
         endpoint: ?[]const u8 = null,
+        sse_kms_key_id: ?[]const u8 = null,
         use_ssl: bool = true,
         access_key_id: ?[]const u8 = null,
         secret_access_key: ?[]const u8 = null,
@@ -360,6 +365,7 @@ pub const OpenedObjectStore = struct {
     ) !OpenedObjectStore {
         return try initS3UriWithS3AndOpenOptions(alloc, bucket, prefix, .{
             .endpoint = overrides.endpoint,
+            .sse_kms_key_id = overrides.sse_kms_key_id,
             .region = overrides.region,
             .access_key_id = overrides.access_key_id,
             .secret_access_key = overrides.secret_access_key,

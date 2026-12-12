@@ -24,6 +24,7 @@ pub fn requireSchema(alloc: std.mem.Allocator, bytes: []const u8) !void {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidTableSchema;
+    if (@import("antfly_local_sources").schema_table_schema_impl.requestsManagedEncryption(parsed.value.object)) return error.InvalidTableSchema;
     if (parsed.value.object.get("storage_mode")) |mode| {
         if (mode != .string) return error.InvalidTableSchema;
         if (std.mem.eql(u8, mode.string, "relational")) {

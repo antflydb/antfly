@@ -805,6 +805,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "filesystem backup listing is bounded and cursor stable",
             "legacy cluster restore pins child manifests under an unchanged aggregate",
             "native backup directory copy preserves nested files",
+            "legacy native checkpoint identity is captured from the verified tree",
             "native artifact verification consistently rejects empty directories",
             "native verification receipt rejects membership changes after exact pass",
             "remote portable file transfer uses objectstore file paths",

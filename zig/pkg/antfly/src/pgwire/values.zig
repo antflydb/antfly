@@ -405,6 +405,7 @@ const HistorySchema = history_sources.storage_schema;
 pub fn historicalColumn(column: HistorySchema.RelationalColumn) !Column {
     const kind: Type = switch (column.column_type) {
         .string => if (column.sql_element_type == .uuid) .uuid else .string,
+        .blob => .bytea,
         .boolean => .boolean,
         .datetime => .datetime,
         .integer => .integer,
@@ -434,6 +435,8 @@ fn historicalCells(a: std.mem.Allocator, schema: HistorySchema.TableSchema, layo
         };
         if (stored.is_null) {
             cell.* = .{ .sql_null = true };
+        } else if (column.column_type == .blob) {
+            cell.* = .{ .sql_null = false, .bytea = try history_sources.sql_scalar.Bytea.fromStorageAlloc(a, stored.value.bytes_val, @import("pgoutput.zig").max_message_bytes) };
         } else if (column.column_type == .json) {
             const bytes = stored.value.bytes_val;
             cell.* = .{ .sql_null = false, .json_bytes = if (copy_json) try a.dupe(u8, bytes) else bytes };
@@ -516,7 +519,10 @@ pub fn historicalCatalogPage(alloc: std.mem.Allocator, page: history_sources.api
         var object: std.json.ObjectMap = .{};
         const sql_nulls = try a.alloc(bool, cells.len);
         for (decoded.columns, cells, sql_nulls) |column, cell, *sql_null| {
-            const value = if (cell.json_bytes) |raw|
+            const value: std.json.Value = if (cell.bytea) |bytes| blob: {
+                const encoder = std.base64.standard.Encoder;
+                break :blob .{ .string = encoder.encode(try a.alloc(u8, encoder.calcSize(bytes.len)), bytes) };
+            } else if (cell.json_bytes) |raw|
                 try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{ .allocate = .alloc_always, .parse_numbers = false })
             else
                 cell.value;

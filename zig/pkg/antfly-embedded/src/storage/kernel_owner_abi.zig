@@ -88,7 +88,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 146 carries pre-compute artifact work authority across the owner ABI.
 // Version 147 holds a recovery context for one transaction record across the owner ABI.
 // Version 148 combines startup publication fencing with replica-local repair controls.
-pub const abi_version: u32 = 148;
+// Version 150 combines the QuePaxa layouts with encrypted restore and per-generation wrapping keys.
+pub const abi_version: u32 = 150;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -123,7 +124,13 @@ pub const WalOpenRequest = extern struct {
     no_sync: u8 = 0,
     read_only: u8 = 0,
     model_commit_backend_completions: u8 = 0,
-    _reserved0: [5]u8 = @splat(0),
+    /// 0 plain, 1 managed enrollment or reopen, 2 managed existing only.
+    /// Previous owners reject values greater than one before opening a WAL.
+    has_directory_keyring: u8 = 0,
+    _reserved0: [4]u8 = @splat(0),
+    directory_owner: BorrowedBytes = .{},
+    keyring_path: BorrowedBytes = .{},
+    wrapping_key_id: BorrowedBytes = .{},
 };
 
 pub const WalOpenResult = extern struct {
@@ -437,6 +444,194 @@ pub const DataApplyOpenRequest = extern struct {
     root_dir: BorrowedBytes = .{},
 };
 
+/// Local, single-group admission. A distinct entry point prevents an older
+/// storage owner from ignoring the credentials and opening plaintext.
+pub const ManagedDataApplyOpenRequest = extern struct {
+    base: DataApplyOpenRequest,
+    require_existing: u8 = 0,
+    group_id: u64,
+    node_scope: [16]u8,
+    keyring_path: BorrowedBytes,
+    wrapping_key_id: BorrowedBytes = .{},
+};
+
+/// Node-local creation or cold verification of a bound native primary.
+pub const NativePrimaryPrepareRequest = extern struct {
+    version: u32 = abi_version,
+    create: u8,
+    context: ?*anyopaque,
+    metadata_incarnation: [32]u8,
+    root_incarnation: [16]u8,
+    group_id: u64,
+    table_id: u64,
+    shard_id: u64,
+    range_id: u64,
+    policy_id: [16]u8,
+    path: BorrowedBytes,
+    keyring_path: BorrowedBytes,
+    range_start: BorrowedBytes,
+    range_end: BorrowedBytes,
+    schema_json: BorrowedBytes,
+};
+
+/// Open the exact prepared directory as an ordered data-Raft writer.
+pub const NativePrimaryOpenRequest = extern struct {
+    primary: NativePrimaryPrepareRequest,
+    table_name: BorrowedBytes,
+    lsm_root_generation: u64,
+};
+
+/// Reopen a native writer under the restore plan from its admitted metadata cut.
+pub const NativePrimaryResumeRequest = extern struct {
+    writer: NativePrimaryOpenRequest,
+    restore_plan_digest: [32]u8,
+};
+
+/// Separate symbol and request keep previously compiled owners from accepting
+/// a projected store while silently discarding its transfer authority.
+pub const ScopedDataApplyOpenRequest = extern struct {
+    /// Group zero requests the node-wide store, with the local scope derived
+    /// inside the storage owner from the replica root's durable identity.
+    managed: ManagedDataApplyOpenRequest,
+    snapshot_scope: [16]u8,
+    snapshot_keyring_path: BorrowedBytes,
+};
+
+/// Private node-local encrypted Lite enrollment. Keys and paths remain
+/// borrowed in process. Only the signed result can leave the data node.
+pub const ManagedFilePrepareRequest = extern struct {
+    version: u32 = abi_version,
+    has_selection_generation: u8 = 0,
+    context: ?*anyopaque,
+    selection_generation: u64 = 0,
+    node_id: u64,
+    store_id: u64,
+    replica_root: BorrowedBytes,
+    primary_keyring_registry: BorrowedBytes,
+    field_keyring: BorrowedBytes,
+    operator_secret: BorrowedBytes,
+    ticket: BorrowedBytes,
+};
+
+/// Sign from an already mounted file. The caller supplies the exact current
+/// ticket and the selection it will publish in its store report.
+pub const ManagedFileAcknowledgeRequest = extern struct {
+    version: u32 = abi_version,
+    selection_generation: u64,
+    ticket: BorrowedBytes,
+    operator_secret: BorrowedBytes,
+};
+
+pub const ManagedFileAuthorizeRowsRequest = extern struct {
+    version: u32 = abi_version,
+    command: BorrowedBytes,
+    token: BorrowedBytes,
+};
+
+pub const ManagedFileReadRequest = extern struct {
+    version: u32 = abi_version,
+    decrypt: u8 = 0,
+    token: BorrowedBytes,
+    key: BorrowedBytes,
+};
+
+pub const ManagedFileReadResult = extern struct {
+    found: u8 = 0,
+    has_private_value: u8 = 0,
+    json: OwnedBytes = .{},
+    private_value: OwnedBytes = .{},
+};
+
+pub const ManagedFileReadVersion = extern struct {
+    present: u8 = 0,
+    value: u64 = 0,
+};
+
+pub const ManagedFileOperationReadRequest = extern struct {
+    version: u32 = abi_version,
+    token: BorrowedBytes,
+    applied_index: u64,
+    operation: [72]u8,
+};
+
+pub const ManagedFileOperationReadResult = extern struct {
+    bytes: [26]u8,
+};
+
+pub const ManagedFileApplyRowsRequest = extern struct {
+    version: u32 = abi_version,
+    term: u64,
+    index: u64,
+    command: BorrowedBytes,
+};
+
+pub const ManagedFileApplyResult = extern struct {
+    digest: [32]u8 = @splat(0),
+    outcome: u8 = 0,
+};
+
+pub const ManagedFileAppliedReceipt = extern struct {
+    term: u64 = 0,
+    index: u64 = 0,
+    proof: ManagedFileApplyResult = .{},
+};
+
+pub const ManagedFileArchiveRequest = extern struct {
+    version: u32 = abi_version,
+    /// Both zero select a primary without an ordered receipt.
+    term: u64 = 0,
+    index: u64 = 0,
+    destination: BorrowedBytes,
+    operator_secret: BorrowedBytes,
+};
+
+pub const ManagedFileCheckpointRequest = extern struct {
+    archive: ManagedFileArchiveRequest,
+    group_id: u64,
+    cut_term: u64,
+    cut_index: u64,
+    donor: u64,
+    cohort: [32]u8,
+    snapshot_scope: [16]u8,
+    snapshot_keyring: BorrowedBytes,
+};
+
+pub const ManagedFileStageCheckpointRequest = extern struct {
+    checkpoint: ManagedFileCheckpointRequest,
+    primary_path: BorrowedBytes,
+    primary_bytes: u64,
+    primary_sha256: [32]u8,
+    receipt_proof: ManagedFileApplyResult = .{},
+};
+
+pub const ManagedFileStageRotationRequest = extern struct {
+    checkpoint: ManagedFileCheckpointRequest,
+    sequence: u64,
+    ticket: BorrowedBytes,
+    sealed_manifest: BorrowedBytes,
+    primary_path: BorrowedBytes,
+    file_key_id: BorrowedBytes,
+    field_key_id: BorrowedBytes,
+};
+
+pub const ManagedFileVerifyCheckpointRequest = extern struct {
+    version: u32 = abi_version,
+    path: BorrowedBytes,
+    operator_secret: BorrowedBytes,
+};
+
+pub const ManagedFileVerifyRotationRequest = extern struct {
+    checkpoint: ManagedFileVerifyCheckpointRequest,
+    file_key_id: BorrowedBytes,
+    field_key_id: BorrowedBytes,
+};
+
+pub const ManagedFileWrappingDigestRequest = extern struct {
+    version: u32 = abi_version,
+    operator_secret: BorrowedBytes,
+    digest: [32]u8,
+};
+
 /// Process-owned metadata-Raft apply/projection store. Projection requests are
 /// complete control-plane reads (one list/get/stats operation), never backend
 /// cursor or record-level calls.
@@ -449,6 +644,14 @@ pub const MetadataApplyOpenRequest = extern struct {
     root_dir: BorrowedBytes = .{},
     /// Existing process-owned durable system keyspace. Retained by the callee.
     system_store: ?*anyopaque = null,
+};
+
+pub const ManagedMetadataApplyOpenRequest = extern struct {
+    base: MetadataApplyOpenRequest,
+    create_if_missing: u8 = 0,
+    _reserved: [7]u8 = @splat(0),
+    owner: BorrowedBytes = .{},
+    keyring_path: BorrowedBytes = .{},
 };
 
 pub const MetadataApplyBatchRequest = extern struct {
@@ -596,6 +799,7 @@ pub const MetadataProjectionKind = enum(u32) {
     catalog_table_definition = 84,
     next_active_split_transition = 85,
     shard_placement_intents = 86,
+    raft_snapshot_policy = 87,
 };
 
 pub const MetadataHABindRequest = extern struct {
@@ -749,6 +953,16 @@ pub const DataApplyPrepareSnapshotRequest = extern struct {
     flags: u32 = 0,
     group_id: u64 = 0,
     applied_index: u64 = 0,
+};
+
+pub const DataApplyStageCohortRequest = extern struct {
+    version: u32 = abi_version,
+    group_id: u64,
+    term: u64,
+    index: u64,
+    projection: BorrowedBytes,
+    projection_bytes: u64,
+    projection_sha256: [32]u8,
 };
 
 pub const DataApplyPreparedSnapshotResult = extern struct {
@@ -1699,7 +1913,18 @@ pub const HASeedOperation = enum(u32) {
 /// Private owner discovery is physical metadata, not public catalog routing.
 pub const HiddenRestoreRequest = extern struct {
     version: u32 = abi_version,
-    operation: enum(u32) { read_bootstrap = 0, capture_snapshot = 1, capture_public_snapshot = 2, read_initial_child = 3, cancel_initial_child_retirement = 4, inspect_native_root = 5, replace_native_empty = 6 },
+    operation: enum(u32) {
+        read_bootstrap = 0,
+        capture_snapshot = 1,
+        capture_public_snapshot = 2,
+        read_initial_child = 3,
+        cancel_initial_child_retirement = 4,
+        inspect_native_root = 5,
+        replace_native_empty = 6,
+        /// Returns the exact stored restore cursor bytes for a live encrypted
+        /// native primary, or an empty buffer before admission.
+        read_native_progress = 7,
+    },
     context: ?*anyopaque = null,
     path: BorrowedBytes = .{},
     table_name: BorrowedBytes = .{},
@@ -2079,6 +2304,31 @@ pub const BackupPinReclaimRequest = extern struct {
     group_id: u64,
 };
 
+/// Pin the exact qualified receipt. A zero term and index select an empty
+/// primary receipt. The storage owner must outlive the returned handle.
+pub const NativePrimaryBackupPinRequest = extern struct {
+    version: u32 = abi_version,
+    table_name: BorrowedBytes = .{},
+    document_term: u64 = 0,
+    document_index: u64 = 0,
+};
+
+/// Destination and wrapping keyring are local operator paths.
+pub const NativePrimaryBackupWriteRequest = extern struct {
+    version: u32 = abi_version,
+    backup_id: BorrowedBytes = .{},
+    output_path: BorrowedBytes = .{},
+    wrapping_keyring_path: BorrowedBytes = .{},
+    execution_deadline_ns: u64 = @import("std").math.maxInt(u64),
+    cancellation_ctx: ?*anyopaque = null,
+    cancellation_fn: ?CancellationCheckFn = null,
+};
+
+pub const NativePrimaryBackupArtifact = extern struct {
+    size_bytes: u64 = 0,
+    sha256: [32]u8 = @splat(0),
+};
+
 pub const SnapshotPrepareRequest = extern struct {
     version: u32 = abi_version,
     _reserved0: u32 = 0,
@@ -2144,6 +2394,10 @@ pub const RestoreBootstrapRequest = extern struct {
     required_capability: BorrowedBytes = .{},
     secret_store: ?*anyopaque = null,
     node_config: ?*const anyopaque = null,
+    destination_table_name: BorrowedBytes = .{},
+    destination_table_id: u64 = 0,
+    destination_shard_id: u64 = 0,
+    destination_range_id: u64 = 0,
 };
 
 pub const RestorePrepareState = enum(u32) {
@@ -2235,6 +2489,7 @@ pub extern fn antfly_storage_context_attach_inference_provider(
 /// Borrows the runtime secret facade until context destruction. Configure before
 /// opening any table owner; the caller retains ownership and controls its lifetime.
 pub extern fn antfly_storage_context_configure_secrets(context: ?*anyopaque, store: ?*anyopaque) callconv(.c) Status;
+pub extern fn antfly_storage_context_configure_table_directory_keys(context: ?*anyopaque, root: BorrowedBytes, keyring: BorrowedBytes) callconv(.c) Status;
 pub extern fn antfly_storage_context_configure_native_queries(context: ?*anyopaque, setup: BorrowedBytes) callconv(.c) Status;
 
 /// Copies the node-level default inference endpoint and credential that
@@ -2317,6 +2572,10 @@ pub extern fn antfly_storage_context_maintenance_run(
 
 pub extern fn antfly_metadata_apply_store_open(
     request: *const MetadataApplyOpenRequest,
+    out_store: *?*anyopaque,
+) callconv(.c) Status;
+pub extern fn antfly_metadata_apply_store_open_managed(
+    request: *const ManagedMetadataApplyOpenRequest,
     out_store: *?*anyopaque,
 ) callconv(.c) Status;
 pub extern fn antfly_metadata_apply_store_close(store: ?*anyopaque) callconv(.c) void;
@@ -2409,6 +2668,156 @@ pub extern fn antfly_data_apply_store_open(
     out_store: *?*anyopaque,
 ) callconv(.c) Status;
 
+pub extern fn antfly_data_apply_store_open_managed(
+    request: *const ManagedDataApplyOpenRequest,
+    out_store: *?*anyopaque,
+) callconv(.c) Status;
+
+pub extern fn antfly_native_primary_prepare(
+    request: *const NativePrimaryPrepareRequest,
+) callconv(.c) Status;
+
+pub extern fn antfly_native_primary_resume(
+    request: *const NativePrimaryResumeRequest,
+    out_owner: *?*anyopaque,
+) Status;
+
+pub extern fn antfly_native_primary_open(
+    request: *const NativePrimaryOpenRequest,
+    out_owner: *?*anyopaque,
+) callconv(.c) Status;
+
+pub extern fn antfly_data_apply_store_open_scoped(
+    request: *const ScopedDataApplyOpenRequest,
+    out_store: *?*anyopaque,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_prepare(
+    request: *const ManagedFilePrepareRequest,
+    out_receipt: *OwnedBytes,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_open(
+    request: *const ManagedFilePrepareRequest,
+    out_owner: *?*anyopaque,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_open_with_grant(
+    request: *const ManagedFilePrepareRequest,
+    grant_secret: BorrowedBytes,
+    out_owner: *?*anyopaque,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_open_checkpoint(
+    request: *const ManagedFilePrepareRequest,
+    checkpoint_path: BorrowedBytes,
+    grant_secret: BorrowedBytes,
+    out_owner: *?*anyopaque,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_acknowledge(
+    owner: ?*anyopaque,
+    request: *const ManagedFileAcknowledgeRequest,
+    out_receipt: *OwnedBytes,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_advance_grant(owner: ?*anyopaque, revision: u64) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_authorize_rows(
+    owner: ?*anyopaque,
+    request: *const ManagedFileAuthorizeRowsRequest,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_apply_rows(
+    owner: ?*anyopaque,
+    request: *const ManagedFileApplyRowsRequest,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_apply_versioned_rows(
+    owner: ?*anyopaque,
+    request: *const ManagedFileApplyRowsRequest,
+    durable_applied: u64,
+    out_result: *ManagedFileApplyResult,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_applied_receipt(
+    owner: ?*anyopaque,
+    out_receipt: *ManagedFileAppliedReceipt,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_copy_archive(
+    owner: ?*anyopaque,
+    request: *const ManagedFileArchiveRequest,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_export_checkpoint(
+    owner: ?*anyopaque,
+    request: *const ManagedFileCheckpointRequest,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_stage_checkpoint(
+    owner: ?*anyopaque,
+    request: *const ManagedFileStageCheckpointRequest,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_stage_inherited_checkpoint(
+    owner: ?*anyopaque,
+    request: *const ManagedFileStageCheckpointRequest,
+    wrapping_digest: *const [32]u8,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_stage_rotation(
+    owner: ?*anyopaque,
+    request: *const ManagedFileStageRotationRequest,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_verify_checkpoint(
+    owner: ?*anyopaque,
+    request: *const ManagedFileVerifyCheckpointRequest,
+    out_receipt: *ManagedFileAppliedReceipt,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_verify_inherited_checkpoint(
+    owner: ?*anyopaque,
+    request: *const ManagedFileVerifyCheckpointRequest,
+    wrapping_digest: *const [32]u8,
+    out_receipt: *ManagedFileAppliedReceipt,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_verify_rotation(
+    owner: ?*anyopaque,
+    request: *const ManagedFileVerifyRotationRequest,
+    out_receipt: *ManagedFileAppliedReceipt,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_require_wrapping_digest(
+    owner: ?*anyopaque,
+    request: *const ManagedFileWrappingDigestRequest,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_read(
+    owner: ?*anyopaque,
+    request: *const ManagedFileReadRequest,
+    out_row: *ManagedFileReadResult,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_read_versioned(
+    owner: ?*anyopaque,
+    request: *const ManagedFileReadRequest,
+    out_row: *ManagedFileReadResult,
+    out_version: *ManagedFileReadVersion,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_read_result_destroy(out_row: *ManagedFileReadResult) callconv(.c) void;
+
+pub extern fn antfly_managed_file_read_operation(
+    owner: ?*anyopaque,
+    request: *const ManagedFileOperationReadRequest,
+    result: *ManagedFileOperationReadResult,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_close(owner: ?*anyopaque) callconv(.c) void;
+
 pub extern fn antfly_data_apply_store_close(store: ?*anyopaque) callconv(.c) void;
 
 pub extern fn antfly_data_apply_store_apply_batch(
@@ -2433,7 +2842,18 @@ pub extern fn antfly_data_apply_store_install_snapshot(
     request: *const DataApplySnapshotRequest,
 ) callconv(.c) Status;
 
+pub extern fn antfly_data_apply_store_stage_cohort(
+    store: ?*anyopaque,
+    request: *const DataApplyStageCohortRequest,
+) callconv(.c) Status;
+
 pub extern fn antfly_data_apply_store_prepare_snapshot(
+    store: ?*anyopaque,
+    request: *const DataApplyPrepareSnapshotRequest,
+    out_prepared: *?*anyopaque,
+) callconv(.c) Status;
+
+pub extern fn antfly_data_apply_store_pin_snapshot(
     store: ?*anyopaque,
     request: *const DataApplyPrepareSnapshotRequest,
     out_prepared: *?*anyopaque,
@@ -2764,6 +3184,11 @@ pub extern fn antfly_storage_owner_backup_json(
     request: *const BackupRequest,
     out_response: *OwnedBytes,
 ) callconv(.c) Status;
+
+pub extern fn antfly_native_primary_backup_pin(owner: ?*anyopaque, request: *const NativePrimaryBackupPinRequest, out: *?*anyopaque) callconv(.c) Status;
+pub extern fn antfly_native_primary_backup_write_afe(pin: ?*anyopaque, request: *const NativePrimaryBackupWriteRequest, artifact: *NativePrimaryBackupArtifact) callconv(.c) Status;
+pub extern fn antfly_native_primary_backup_write_afe_with_cipher(pin: ?*anyopaque, request: *const NativePrimaryBackupWriteRequest, cipher: u16, artifact: *NativePrimaryBackupArtifact) callconv(.c) Status;
+pub extern fn antfly_native_primary_backup_release(pin: ?*anyopaque) callconv(.c) void;
 
 pub extern fn antfly_storage_owner_backup_pin_control_json(
     owner: ?*anyopaque,

@@ -27,6 +27,185 @@ const replication_effects_mod = ha_effects_mod;
 const ha_replication_record_mod = @import("antfly_local_sources").storage_db_replication_record;
 const replication_ingress = @import("antfly_local_sources").storage_db_replication_ingress;
 const publisher_adapter = @import("db_commit.zig");
+test "storage.hot_standby DAG control records require qualified journal readers" {
+    const alloc = std.testing.allocator;
+    const api = @import("../../replication/hot_standby/replication_api.zig");
+    var primary_dir = try TestDirectory.init("ha-dag-fence-primary");
+    defer primary_dir.cleanup();
+    var replica_dir = try TestDirectory.init("ha-dag-fence-replica");
+    defer replica_dir.cleanup();
+    var log_dir = try TestDirectory.init("ha-dag-fence-log");
+    defer log_dir.cleanup();
+    var slots_dir = try TestDirectory.init("ha-dag-fence-slots");
+    defer slots_dir.cleanup();
+    var stream = try ha_primary_mod.Primary.open(alloc, log_dir.path().ptr, slots_dir.path().ptr, .{
+        .cluster_id = 200,
+        .shard_id = 3,
+        .table_id = 9,
+        .timeline_id = 1,
+        .epoch = 1,
+    }, .{});
+    defer stream.close();
+    try stream.createSlot("standby-a", 0);
+
+    const options: OpenOptions = .{
+        .identity_namespace = .{ .table_id = 9, .shard_id = 3, .range_id = 3 },
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+        .start_independent_maintenance = false,
+    };
+    var primary = try DB.open(alloc, primary_dir.path(), options);
+    defer primary.close();
+    var replica = try DB.open(alloc, replica_dir.path(), options);
+    defer replica.close();
+    primary.local_execution.replication_async_batch_mirror = publisher_adapter.bindMirror(&stream, .{});
+    defer primary.local_execution.replication_async_batch_mirror = null;
+    const ns = @import("antfly_local_sources").storage_db_online_source_contract.namespaceBytes(options.identity_namespace.?);
+    const entry: @import("antfly_local_sources").storage_db_types.OrderedApplyReceipt = .{ .term = 2, .index = 7 };
+    try primary.applyOrderedCommittedMutation(.{ .dag_source_fence = .{
+        .namespace = ns,
+        .action = .acquire,
+        .fence = .{ .activation = @splat(2), .snapshot = @splat(3) },
+    } }, entry, false);
+
+    var fetch: api.StartReplicationRequest = .{
+        .slot_name = "standby-a",
+        .from_lsn = 1,
+        .artifact_journal_format = api.artifact_upload_journal_reader,
+    };
+    try std.testing.expectError(error.ArtifactJournalFormatUpgradeRequired, api.startReplication(alloc, &stream, fetch));
+    fetch.artifact_journal_format = api.artifact_journal_format;
+    var response = try api.startReplication(alloc, &stream, fetch);
+    defer response.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), response.records.len);
+    const record = try ha_replication_record_mod.decode(response.records[0].encoded);
+    try replication_ingress.applyRecord(&replica, record);
+    try std.testing.expectEqual(entry.term, (try replica.orderedApplyReceipt()).?.term);
+    try std.testing.expectEqual(entry.index, (try replica.orderedApplyReceipt()).?.index);
+    try std.testing.expectEqual(record.lsn, try replica.replicationAppliedSequence());
+
+    const resolution = try ha_effects_mod.encodeDagPublicationResolutionAlloc(alloc, .{
+        .entry = .{ .term = 2, .index = 9 },
+        .owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(4), .admission_digest = @splat(5), .expires_at_unix_ns = 200 },
+        .seal = .{
+            .upload = .{ .namespace = ns, .digest = @splat(6), .root = @splat(7), .created_index = 5 },
+            .source_binding_digest = @splat(8),
+        },
+        .outcome = .aborted,
+        .commit_version = 100,
+        .resolved_participant = null,
+        .acceptances = &.{},
+    });
+    defer alloc.free(resolution);
+    const terminal_lsn = try @import("effects.zig").appendEncodedBatchMutationRequest(&stream, resolution, .{ .table_id = 9, .shard_id = 3 });
+    fetch.from_lsn = terminal_lsn;
+    fetch.artifact_journal_format = replication_effects_mod.dag_publication_activation_journal_version;
+    try std.testing.expectError(error.ArtifactJournalFormatUpgradeRequired, api.startReplication(alloc, &stream, fetch));
+    fetch.artifact_journal_format = api.dag_publication_resolution_journal_reader;
+    var terminal_response = try api.startReplication(alloc, &stream, fetch);
+    defer terminal_response.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), terminal_response.records.len);
+    const terminal_record = try ha_replication_record_mod.decode(terminal_response.records[0].encoded);
+    try std.testing.expectEqualSlices(u8, resolution, terminal_record.payload);
+
+    const abort = try ha_effects_mod.encodeDagPublicationPresealAbortAlloc(alloc, .{
+        .entry = .{ .term = 2, .index = 10 },
+        .owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(4), .admission_digest = @splat(5), .expires_at_unix_ns = 200 },
+        .upload = .{ .namespace = ns, .digest = @splat(6), .root = @splat(7), .created_index = 8 },
+        .commit_version = 101,
+        .resolved_participant = "source",
+    });
+    defer alloc.free(abort);
+    fetch.from_lsn = try @import("effects.zig").appendEncodedBatchMutationRequest(&stream, abort, .{ .table_id = 9, .shard_id = 3 });
+    try std.testing.expectError(error.ArtifactJournalFormatUpgradeRequired, api.startReplication(alloc, &stream, fetch));
+    fetch.artifact_journal_format = api.dag_publication_preseal_abort_journal_reader;
+    var cleanup_response = try api.startReplication(alloc, &stream, fetch);
+    defer cleanup_response.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), cleanup_response.records.len);
+    const cleanup_record = try ha_replication_record_mod.decode(cleanup_response.records[0].encoded);
+    try std.testing.expectEqualSlices(u8, abort, cleanup_record.payload);
+
+    const activation = try ha_effects_mod.encodeDagAuthorityActivationAlloc(alloc, .{
+        .entry = .{ .term = 2, .index = 11 },
+        .owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(4), .admission_digest = @splat(5), .expires_at_unix_ns = 200 },
+        .namespace = options.identity_namespace.?,
+        .transaction = @splat(7),
+        .seal = null,
+        .vote_digest = @splat(8),
+    });
+    defer alloc.free(activation);
+    fetch.from_lsn = try @import("effects.zig").appendEncodedBatchMutationRequest(&stream, activation, .{ .table_id = 9, .shard_id = 3 });
+    fetch.artifact_journal_format = api.dag_authority_vote_journal_reader;
+    try std.testing.expectError(error.ArtifactJournalFormatUpgradeRequired, api.startReplication(alloc, &stream, fetch));
+    fetch.artifact_journal_format = api.dag_authority_activation_journal_reader;
+    var activation_response = try api.startReplication(alloc, &stream, fetch);
+    defer activation_response.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), activation_response.records.len);
+    const activation_record = try ha_replication_record_mod.decode(activation_response.records[0].encoded);
+    try std.testing.expectEqualSlices(u8, activation, activation_record.payload);
+
+    const authority_terminal = try ha_effects_mod.encodeDagAuthorityTerminalAlloc(alloc, .{
+        .entry = .{ .term = 2, .index = 12 },
+        .owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(4), .admission_digest = @splat(5), .expires_at_unix_ns = 200 },
+        .namespace = options.identity_namespace.?,
+        .transaction = @splat(7),
+        .outcome = .committed,
+        .commit_version = 102,
+        .resolved_participant = "authority",
+        .vote_digest = @splat(8),
+    });
+    defer alloc.free(authority_terminal);
+    fetch.from_lsn = try @import("effects.zig").appendEncodedBatchMutationRequest(&stream, authority_terminal, .{ .table_id = 9, .shard_id = 3 });
+    try std.testing.expectError(error.ArtifactJournalFormatUpgradeRequired, api.startReplication(alloc, &stream, fetch));
+    fetch.artifact_journal_format = api.dag_authority_terminal_journal_reader;
+    var authority_response = try api.startReplication(alloc, &stream, fetch);
+    defer authority_response.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), authority_response.records.len);
+    const authority_record = try ha_replication_record_mod.decode(authority_response.records[0].encoded);
+    try std.testing.expectEqualSlices(u8, authority_terminal, authority_record.payload);
+
+    const release = try ha_effects_mod.encodeDagReceiptReleaseAlloc(alloc, .{
+        .entry = .{ .term = 2, .index = 13 },
+        .owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(4), .admission_digest = @splat(5), .expires_at_unix_ns = 200 },
+        .namespace = options.identity_namespace.?,
+        .transaction = @splat(7),
+        .commit_version = 102,
+        .scope = .{ .authority = @splat(8) },
+        .participants = &.{"authority"},
+    });
+    defer alloc.free(release);
+    fetch.from_lsn = try @import("effects.zig").appendEncodedBatchMutationRequest(&stream, release, .{ .table_id = 9, .shard_id = 3 });
+    try std.testing.expectError(error.ArtifactJournalFormatUpgradeRequired, api.startReplication(alloc, &stream, fetch));
+    fetch.artifact_journal_format = api.dag_receipt_release_journal_reader;
+    var release_response = try api.startReplication(alloc, &stream, fetch);
+    defer release_response.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), release_response.records.len);
+    const release_record = try ha_replication_record_mod.decode(release_response.records[0].encoded);
+    try std.testing.expectEqualSlices(u8, release, release_record.payload);
+
+    const graph_begin = try ha_effects_mod.encodeArtifactPublicationTransportMutationRequestAlloc(alloc, .{
+        .artifact_publication_transport = .{
+            .action = .begin,
+            .namespace = ns,
+            .publication_digest = @splat(11),
+            .command_digest = @splat(11),
+            .encoded_len = 12,
+            .chunk_hashes = &.{@splat(12)},
+            .standby_journal = true,
+            .graph_journal = true,
+        },
+    }, .{ .term = 2, .index = 14 });
+    defer alloc.free(graph_begin);
+    fetch.from_lsn = try @import("effects.zig").appendEncodedBatchMutationRequest(&stream, graph_begin, .{ .table_id = 9, .shard_id = 3 });
+    try std.testing.expectError(error.ArtifactJournalFormatUpgradeRequired, api.startReplication(alloc, &stream, fetch));
+    fetch.artifact_journal_format = api.graph_upload_begin_journal_reader;
+    var begin_response = try api.startReplication(alloc, &stream, fetch);
+    defer begin_response.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), begin_response.records.len);
+    const begin_record = try ha_replication_record_mod.decode(begin_response.records[0].encoded);
+    try std.testing.expectEqualSlices(u8, graph_begin, begin_record.payload);
+}
+
 test "db graph endpoint cleanup pages HA mirrors exact effects across directory progress" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |sync_mirror| {

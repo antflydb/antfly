@@ -295,16 +295,20 @@ fn typedValuesSource(allocator: std.mem.Allocator, source: *const ast.Select, in
 /// Read only the authenticated target binding before choosing the existing
 /// SQL session/read-set owner. No scalar, default or trigger executes here.
 pub fn requiresMutationCoordination(a: std.mem.Allocator, backend: catalog.Backend, statement: ast.Statement) !bool {
+    return (try mutationCoordination(a, backend, statement)).required;
+}
+
+pub fn mutationCoordination(a: std.mem.Allocator, backend: catalog.Backend, statement: ast.Statement) !struct { required: bool = false, managed_relational: bool = false } {
     const target: ast.Name = switch (statement) {
         .insert => |v| v.table,
         .update => |v| v.table,
         .delete => |v| v.table,
         .merge => |v| v.table,
-        else => return false,
+        else => return .{},
     };
     const action: catalog.Action = if (statement == .merge or @import("mutation_policy.zig").selectRequired(statement)) .read_write else .write;
     const table = try backend.vtable.resolve(backend.ptr, a, target, action);
-    return @import("statement_effects.zig").requiresCoordination(table);
+    return .{ .required = @import("statement_effects.zig").requiresCoordination(table), .managed_relational = table.managed_relational != null };
 }
 
 pub fn bind(allocator: std.mem.Allocator, backend: catalog.Backend, compiled: *const compiler.Compiled, explicit_parameter_types: []const ?ast.ColumnType) anyerror!BoundStatement {
@@ -1350,6 +1354,13 @@ fn bindOrder(alloc: std.mem.Allocator, table: catalog.Table, statement: ast.Sele
 pub fn assignDatum(alloc: std.mem.Allocator, raw: @import("scalar.zig").Datum, source_identity: ?@import("array/value.zig").ElementType, kind: ast.ColumnType, element_type: ?@import("array/value.zig").ElementType, limits: @import("scalar.zig").EvalLimits) !@import("scalar.zig").Datum {
     const assigned = if (kind == .string) try @import("scalar.zig").assignText(alloc, raw, source_identity, limits) else if (kind == .array) try @import("scalar.zig").assignArray(alloc, raw, element_type orelse return error.SqlAssignmentTypeMismatch, limits) else if (kind == .integer or kind == .number) try @import("scalar.zig").assignNumeric(alloc, raw, source_identity, element_type orelse (if (kind == .integer) .int64 else .float64), limits) else raw;
     return coerceDatum(alloc, assigned, kind, element_type);
+}
+
+/// Convert physical table values while the source page is pinned. Other
+/// SQL inputs (including bound parameters) have distinct wire semantics.
+pub fn coerceStorageDatumTyped(alloc: std.mem.Allocator, raw: @import("scalar.zig").Datum, descriptor: @import("scalar.zig").Type) !@import("scalar.zig").Datum {
+    if (descriptor.kind == .bytea) return @import("document_row.zig").storageBytes(alloc, raw);
+    return coerceDatumTyped(alloc, raw, descriptor);
 }
 
 /// Logical row/derived relation boundary retains the complete SQL domain.

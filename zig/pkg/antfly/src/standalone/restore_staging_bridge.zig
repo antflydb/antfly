@@ -50,6 +50,12 @@ pub const Status = struct {
     pub const source_file_changed: c_int = 17;
     pub const file_not_found: c_int = 18;
     pub const operation_unsupported: c_int = 19;
+    pub const invalid_encrypted_backup: c_int = 20;
+    pub const backup_key_required: c_int = 21;
+    pub const unsupported_backup_encryption: c_int = 22;
+    pub const key_unavailable: c_int = 23;
+    pub const corrupt_input: c_int = 24;
+    pub const backup_integrity_mismatch: c_int = 25;
 };
 
 pub const Result = extern struct {
@@ -73,10 +79,13 @@ pub const CreateContext = extern struct {
     backup_id_len: usize,
     location_ptr: [*]const u8,
     location_len: usize,
+    staging_dir_ptr: ?[*]const u8,
+    staging_dir_len: usize,
     result: *Result,
 };
 
 extern fn antfly_restore_staging_create(context: *const CreateContext) callconv(.c) c_int;
+extern fn antfly_restore_staging_create_archive(context: *const CreateContext, key: [*]const u8, len: usize) callconv(.c) c_int;
 extern fn antfly_restore_staging_destroy(handle: *anyopaque) callconv(.c) void;
 
 pub const StagedRestore = struct {
@@ -128,11 +137,16 @@ pub fn stageInputRestoreBackup(
     table_name: []const u8,
     backup_id: []const u8,
     location: []const u8,
+    staging_dir: ?[]const u8,
 ) !StagedRestore {
+    return stageInputRestoreBackupWithKey(allocator, input_path, table_name, backup_id, location, staging_dir, null);
+}
+
+pub fn stageInputRestoreBackupWithKey(allocator: std.mem.Allocator, input_path: []const u8, table_name: []const u8, backup_id: []const u8, location: []const u8, staging_dir: ?[]const u8, archive_keyring: ?[]const u8) !StagedRestore {
     if (comptime use_direct_implementation) {
         const state = try allocator.create(DirectState);
         errdefer allocator.destroy(state);
-        state.* = .{ .staged = try direct_impl.stageInputRestoreBackup(allocator, input_path, table_name, backup_id, location) };
+        state.* = .{ .staged = try direct_impl.stageInputRestoreBackupWithOptions(allocator, input_path, table_name, backup_id, location, .{ .staging_dir = staging_dir, .archive_keyring = archive_keyring }) };
         return .{
             .handle = state,
             .backup_id = state.staged.backup_id,
@@ -143,7 +157,7 @@ pub fn stageInputRestoreBackup(
     }
 
     var result = Result{};
-    const status = antfly_restore_staging_create(&.{
+    const context: CreateContext = .{
         .input_path_ptr = input_path.ptr,
         .input_path_len = input_path.len,
         .table_name_ptr = table_name.ptr,
@@ -152,8 +166,11 @@ pub fn stageInputRestoreBackup(
         .backup_id_len = backup_id.len,
         .location_ptr = location.ptr,
         .location_len = location.len,
+        .staging_dir_ptr = if (staging_dir) |path| path.ptr else null,
+        .staging_dir_len = if (staging_dir) |path| path.len else 0,
         .result = &result,
-    });
+    };
+    const status = if (archive_keyring) |key| antfly_restore_staging_create_archive(&context, key.ptr, key.len) else antfly_restore_staging_create(&context);
     switch (status) {
         Status.ok => {},
         Status.out_of_memory => return error.OutOfMemory,
@@ -161,7 +178,8 @@ pub fn stageInputRestoreBackup(
         Status.unsupported_index => return error.UnsupportedEmbeddedLiteIndex,
         Status.unsupported_schema => return error.UnsupportedEmbeddedLiteSchema,
         Status.unsupported_migration => return error.UnsupportedBackupMigrationState,
-        else => return error.RestoreStagingFailed,
+        Status.failed => return error.RestoreStagingFailed,
+        else => try checkSyncStatus(status),
     }
     return .{
         .handle = result.handle orelse return error.RestoreStagingFailed,
@@ -178,19 +196,46 @@ pub const InspectContext = extern struct {
     input_len: usize,
     destination_ptr: ?[*]const u8,
     destination_len: usize,
+    file_keyring_ptr: ?[*]const u8,
+    file_keyring_len: usize,
+    staging_dir_ptr: ?[*]const u8,
+    staging_dir_len: usize,
     max_input_bytes: u64,
     max_expanded_bytes: u64,
     result_ptr: *?[*]u8,
     result_len: *usize,
 };
 extern fn antfly_backup_preflight(context: *const InspectContext) callconv(.c) c_int;
+extern fn antfly_backup_preflight_archive(context: *const InspectContext, archive_keyring: [*]const u8, len: usize) callconv(.c) c_int;
 extern fn antfly_backup_preflight_free(ptr: [*]u8, len: usize) callconv(.c) void;
 
 pub fn inspectInputJsonAlloc(allocator: std.mem.Allocator, input: []const u8, destination: ?[]const u8, max_input_bytes: u64, max_expanded_bytes: u64) ![]u8 {
-    if (comptime use_direct_implementation) return @import("backup_inspection.zig").inspectInputJsonAlloc(allocator, input, destination, .{ .max_input_bytes = max_input_bytes, .max_expanded_bytes = max_expanded_bytes });
+    return inspectInputWithKeysJsonAlloc(allocator, input, destination, max_input_bytes, max_expanded_bytes, null, null);
+}
+
+pub fn inspectInputWithKeysJsonAlloc(allocator: std.mem.Allocator, input: []const u8, destination: ?[]const u8, max_input_bytes: u64, max_expanded_bytes: u64, file_keyring: ?[]const u8, staging_dir: ?[]const u8) ![]u8 {
+    return inspectInputWithArchiveKeysJsonAlloc(allocator, input, destination, max_input_bytes, max_expanded_bytes, file_keyring, staging_dir, null);
+}
+
+pub fn inspectInputWithArchiveKeysJsonAlloc(allocator: std.mem.Allocator, input: []const u8, destination: ?[]const u8, max_input_bytes: u64, max_expanded_bytes: u64, file_keyring: ?[]const u8, staging_dir: ?[]const u8, archive_keyring: ?[]const u8) ![]u8 {
+    if (comptime use_direct_implementation) return @import("backup_inspection.zig").inspectInputJsonAlloc(allocator, input, destination, .{ .max_input_bytes = max_input_bytes, .max_expanded_bytes = max_expanded_bytes, .file_keyring = file_keyring, .staging_dir = staging_dir, .archive_keyring = archive_keyring });
     var ptr: ?[*]u8 = null;
     var len: usize = 0;
-    const status = antfly_backup_preflight(&.{ .input_ptr = input.ptr, .input_len = input.len, .destination_ptr = if (destination) |d| d.ptr else null, .destination_len = if (destination) |d| d.len else 0, .max_input_bytes = max_input_bytes, .max_expanded_bytes = max_expanded_bytes, .result_ptr = &ptr, .result_len = &len });
+    const context: InspectContext = .{
+        .input_ptr = input.ptr,
+        .input_len = input.len,
+        .destination_ptr = if (destination) |d| d.ptr else null,
+        .destination_len = if (destination) |d| d.len else 0,
+        .file_keyring_ptr = if (file_keyring) |path| path.ptr else null,
+        .file_keyring_len = if (file_keyring) |path| path.len else 0,
+        .staging_dir_ptr = if (staging_dir) |path| path.ptr else null,
+        .staging_dir_len = if (staging_dir) |path| path.len else 0,
+        .max_input_bytes = max_input_bytes,
+        .max_expanded_bytes = max_expanded_bytes,
+        .result_ptr = &ptr,
+        .result_len = &len,
+    };
+    const status = if (archive_keyring) |key| antfly_backup_preflight_archive(&context, key.ptr, key.len) else antfly_backup_preflight(&context);
     if (status != Status.ok) return if (status == Status.out_of_memory) error.OutOfMemory else error.InvalidPreflightRequest;
     const bytes = (ptr orelse return error.InvalidPreflightResponse)[0..len];
     defer antfly_backup_preflight_free(bytes.ptr, bytes.len);
@@ -256,6 +301,12 @@ pub fn syncErrorStatus(err: anyerror) c_int {
         error.SourceFileChanged => Status.source_file_changed,
         error.FileNotFound => Status.file_not_found,
         error.OperationUnsupported => Status.operation_unsupported,
+        error.InvalidEncryptedBackup => Status.invalid_encrypted_backup,
+        error.BackupKeyRequired => Status.backup_key_required,
+        error.UnsupportedBackupEncryption => Status.unsupported_backup_encryption,
+        error.Unavailable => Status.key_unavailable,
+        error.CorruptInput => Status.corrupt_input,
+        error.BackupArtifactIntegrityMismatch => Status.backup_integrity_mismatch,
         else => Status.failed,
     };
 }
@@ -277,6 +328,12 @@ pub fn checkSyncStatus(status: c_int) !void {
         Status.source_file_changed => error.SourceFileChanged,
         Status.file_not_found => error.FileNotFound,
         Status.operation_unsupported => error.OperationUnsupported,
+        Status.invalid_encrypted_backup => error.InvalidEncryptedBackup,
+        Status.backup_key_required => error.BackupKeyRequired,
+        Status.unsupported_backup_encryption => error.UnsupportedBackupEncryption,
+        Status.key_unavailable => error.Unavailable,
+        Status.corrupt_input => error.CorruptInput,
+        Status.backup_integrity_mismatch => error.BackupArtifactIntegrityMismatch,
         else => error.InvalidBackupRequest,
     };
 }

@@ -540,3 +540,39 @@ fn sqlx_errors_identify_statement_and_nul_parameter() {
         std::fs::remove_dir_all(directory).unwrap();
     });
 }
+
+#[test]
+fn sqlx_keyring_url_opens_encrypted_database() {
+    run_with_stack(|| {
+        let dir =
+            std::env::temp_dir().join(format!("antfly-sqlx-encrypted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.aflite");
+        let keyring = dir.join("key ring.json");
+        let fixture = format!(
+            r#"{{"active":"k","keys":[{{"id":"k","key":"{}"}}]}}"#,
+            "ab".repeat(32)
+        );
+        std::fs::write(&keyring, fixture).unwrap();
+        let url = AntflyConnectOptions::new(&path)
+            .file_keyring(&keyring)
+            .to_url_lossy();
+        let options = AntflyConnectOptions::from_url(&url).unwrap();
+        assert_eq!(options.file_keyring.as_ref(), Some(&keyring));
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut db = options.connect().await.unwrap();
+                let row = query::<Antfly>("SELECT 7")
+                    .fetch_one(&mut db)
+                    .await
+                    .unwrap();
+                assert_eq!(row.get::<i64, _>(0), 7);
+                assert!(AntflyConnectOptions::new(&path).connect().await.is_err());
+                db.close().await.unwrap();
+            });
+        std::fs::remove_dir_all(dir).unwrap();
+    });
+}

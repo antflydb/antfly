@@ -1847,12 +1847,30 @@ fn stringifyJsonValue(alloc: std.mem.Allocator, value: std.json.Value) ![]u8 {
     return try std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(value, .{})});
 }
 
+/// The embedded protected-table owner consumes these directives before it
+/// supplies a physical schema. A generic owner cannot honor them.
+pub fn requestsManagedEncryption(root: std.json.ObjectMap) bool {
+    var object = root;
+    while (true) {
+        if (object.contains("managed_encryption")) return true;
+        if (object.get("storage_mode")) |mode| {
+            if (mode == .string and (std.mem.eql(u8, mode.string, "protected_document") or std.mem.eql(u8, mode.string, "protected_relational"))) return true;
+        }
+        // Some generic schema setters also accept a create-request wrapper.
+        // Only descend through its schema member, never through user fields.
+        const wrapped = object.get("schema") orelse return false;
+        if (wrapped != .object) return false;
+        object = wrapped.object;
+    }
+}
+
 fn validateSchemaValue(value: std.json.Value, strict_native_keywords: bool) !void {
     const root = switch (value) {
         .object => |object| object,
         else => return error.InvalidSchemaUpdateRequest,
     };
 
+    if (requestsManagedEncryption(root)) return error.InvalidSchemaUpdateRequest;
     if (strict_native_keywords and (root.contains("sql_triggers") or root.contains(@import("table_partitions.zig").field))) return error.InvalidSchemaUpdateRequest;
     if (root.get("version")) |version| if (version != .null) try validateNonNegativeInteger(version);
     if (root.get("storage_mode")) |storage_mode| if (storage_mode != .null) switch (storage_mode) {

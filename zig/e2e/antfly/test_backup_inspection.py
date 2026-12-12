@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import subprocess
+from pathlib import Path
 
 import pytest
 import requests
@@ -188,3 +189,411 @@ def test_inspect_postgres_source_requires_exact_future_ingestion_evidence(tmp_pa
         failed = False
     finally:
         server.stop(test_failed=failed)
+
+
+def test_encrypted_backup_recovery_after_wrapping_key_rotation(tmp_path):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    fixture = (
+        Path(__file__).resolve().parents[2]
+        / "pkg/antfly-embedded/src/storage/testdata/v02-server/portable.afb"
+    )
+    original = tmp_path / "original.afe"
+    rotated = tmp_path / "rotated.afe"
+    damaged = tmp_path / "damaged.afe"
+
+    def recovery_key(name):
+        path = tmp_path / f"{name}.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "active": name,
+                    "keys": [{"id": name, "key": os.urandom(32).hex()}],
+                }
+            )
+        )
+        path.chmod(0o600)
+        return path
+
+    def backup(*args, check=True):
+        return subprocess.run(
+            [binary, "backup", *map(str, args)],
+            cwd=tmp_path,
+            capture_output=True,
+            check=check,
+            timeout=30,
+        )
+
+    def inspect(path, *args):
+        return json.loads(backup("inspect", "--input", path, *args).stdout)
+
+    old = recovery_key("old")
+    new = recovery_key("new")
+    baseline = inspect(fixture)
+    assert baseline["completeness"]["scan_complete"]
+    backup("encrypt", "--input", fixture, "--out", original, "--keyring", old)
+    assert inspect(original)["completeness"]["failure_code"] == "backup_key_required"
+    backup(
+        "rewrap",
+        "--input",
+        original,
+        "--out",
+        rotated,
+        "--keyring",
+        old,
+        "--new-keyring",
+        new,
+    )
+    assert (
+        inspect(rotated, "--keyring", old)["completeness"]["failure_code"]
+        == "backup_key_unavailable"
+    )
+    rekeyed = tmp_path / "rekeyed.afe"
+    backup(
+        "rekey",
+        "--input",
+        original,
+        "--out",
+        rekeyed,
+        "--keyring",
+        old,
+        "--new-keyring",
+        new,
+        "--cipher",
+        "aes256-gcm",
+    )
+
+    def cipher(path, key):
+        return json.loads(backup("verify", "--input", path, "--keyring", key).stdout)[
+            "cipher"
+        ]
+
+    assert cipher(original, old) == "xchacha20-poly1305"
+    assert cipher(rekeyed, new) == "aes256-gcm"
+
+    def frames(path):
+        raw = path.read_bytes()
+        envelope_len = int.from_bytes(raw[26:30], "little")
+        return raw[10:26], raw[30 + envelope_len :]
+
+    assert frames(original) == frames(rotated)
+    assert all(
+        before != after
+        for before, after in zip(frames(original), frames(rekeyed), strict=True)
+    )
+    assert (
+        inspect(rekeyed, "--keyring", old)["completeness"]["failure_code"]
+        == "backup_key_unavailable"
+    )
+    no_scratch = tmp_path / "scratch-unavailable"
+    no_scratch.write_bytes(b"reserved")
+    assert inspect(rekeyed, "--keyring", new, "--staging-dir", no_scratch) == baseline
+    old.unlink()
+    assert inspect(rotated, "--keyring", new, "--staging-dir", no_scratch) == baseline
+    assert no_scratch.read_bytes() == b"reserved"
+
+    blob = bytearray(rotated.read_bytes())
+    blob[-1] ^= 0x40
+    damaged.write_bytes(blob)
+    invalid = inspect(damaged, "--keyring", new)
+    assert invalid["completeness"]["failure_code"] == "encrypted_input_invalid"
+    assert not invalid["completeness"]["scan_complete"]
+    unpublished = tmp_path / "unpublished.afe"
+    assert (
+        backup(
+            "rewrap",
+            "--input",
+            damaged,
+            "--out",
+            unpublished,
+            "--keyring",
+            new,
+            "--new-keyring",
+            new,
+            check=False,
+        ).returncode
+        != 0
+    )
+    assert not unpublished.exists()
+    assert (
+        backup(
+            "rekey",
+            "--input",
+            damaged,
+            "--out",
+            unpublished,
+            "--keyring",
+            new,
+            "--new-keyring",
+            new,
+            check=False,
+        ).returncode
+        != 0
+    )
+    assert not unpublished.exists()
+    assert not list(tmp_path.glob(".antfly-restore-*"))
+    assert not list(tmp_path.glob("*.partial-*"))
+
+
+def test_lite_encrypted_export_restore_and_import(tmp_path):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+
+    def lite(*args, check=True):
+        return subprocess.run(
+            [binary, "lite", *map(str, args)],
+            cwd=tmp_path,
+            capture_output=True,
+            check=check,
+            timeout=30,
+        )
+
+    key = tmp_path / "key.json"
+    key.write_text(
+        json.dumps(
+            {"active": "lite", "keys": [{"id": "lite", "key": os.urandom(32).hex()}]}
+        )
+    )
+    key.chmod(0o600)
+    source = tmp_path / "source.aflite"
+    archive = tmp_path / "backup.afe"
+    batch = tmp_path / "batch.json"
+    query = tmp_path / "query.json"
+    value = "private-document-marker-459"
+    batch.write_text(json.dumps({"inserts": {"doc": {"message": value}}}))
+    query.write_text(json.dumps({"full_text_search": {"match_all": {}}}))
+    lite("init", source)
+    lite("batch", source, "--file", batch)
+    lite("run-until-idle", source)
+    result = lite("backup", source, "--out", archive, "--keyring", key)
+    assert json.loads(result.stdout)["format"] == "afe"
+    assert value.encode() not in archive.read_bytes()
+    assert (
+        lite(
+            "backup", source, "--out", archive, "--keyring", key, check=False
+        ).returncode
+        != 0
+    )
+    source.unlink()
+    restored = tmp_path / "restored.aflite"
+    imported = tmp_path / "imported.aflite"
+    # A regular file cannot contain plaintext staging files or a companion.
+    scratch = tmp_path / "scratch"
+    scratch.write_bytes(b"reserved")
+    restore_args = ("--keyring", key, "--staging-dir", scratch)
+    lite("restore", archive, "--out", restored, *restore_args)
+    lite("init", imported)
+    lite("import", imported, "--from", archive, *restore_args)
+    for db in (restored, imported):
+        result = json.loads(lite("query", db, "--file", query).stdout)
+        assert result["responses"][0]["hits"]["hits"][0]["_id"] == "doc"
+    damaged = tmp_path / "bad.afe"
+    before = hashlib.sha256(restored.read_bytes()).digest()
+    ciphertext = archive.read_bytes()
+    for malformed in (
+        ciphertext[:-1],
+        ciphertext + b"x",
+        ciphertext[:-1] + bytes([ciphertext[-1] ^ 1]),
+    ):
+        damaged.write_bytes(malformed)
+        failed = lite(
+            "restore",
+            damaged,
+            "--out",
+            restored,
+            "--replace",
+            *restore_args,
+            check=False,
+        )
+        assert failed.returncode != 0
+        assert hashlib.sha256(restored.read_bytes()).digest() == before
+    assert scratch.read_bytes() == b"reserved"
+    assert not list(tmp_path.glob(".antfly-restore-*"))
+
+
+def test_offline_repository_manifest_signatures(tmp_path):
+    openssl_library = os.environ.get("ANTFLY_PQ_OPENSSL_LIBRARY")
+    if not openssl_library:
+        pytest.skip("set ANTFLY_PQ_OPENSSL_LIBRARY to the OpenSSL 3.5+ libcrypto path")
+    openssl = os.environ.get("ANTFLY_PQ_OPENSSL", "openssl")
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+
+    def crypto(*args):
+        return subprocess.run(
+            [openssl, *map(str, args)], check=True, capture_output=True, timeout=60
+        ).stdout
+
+    def cli(*args, check=True):
+        return subprocess.run(
+            [binary, "backup", *map(str, args)],
+            check=check,
+            capture_output=True,
+            timeout=60,
+            env={**os.environ, "ANTFLY_URL": "://invalid-server-url"},
+        )
+
+    policy = {"version": 1, "repository_id": "a4" * 32, "generation": 42}
+    schemes = (
+        ("mldsa", "ML-DSA-87", 2592),
+        ("slhdsa", "SLH-DSA-SHA2-256s", 64),
+    )
+    for name, algorithm, public_bytes in schemes:
+        key = tmp_path / f"{name}.pem"
+        crypto("genpkey", "-algorithm", algorithm, "-out", key)
+        der = crypto("pkey", "-in", key, "-pubout", "-outform", "DER")
+        policy[f"{name}_public_key"] = der[-public_bytes:].hex()
+
+    object_digest = hashlib.sha256(b"inventory test").hexdigest()
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "backup_id": "retained",
+                "table_id": 1,
+                "table_name": "patients",
+                "catalog_sha256": object_digest,
+                "representation": "portable",
+                "mode": "full",
+                "parent_manifest_sha256": None,
+                "created_at_unix_ns": 42,
+                "compatibility": {
+                    "min_afb_reader": 2,
+                    "storage_engine": "",
+                    "min_antfly_version": "",
+                },
+                "compression": "none",
+                "encryption": None,
+                "shards": [
+                    {
+                        "group_id": 7,
+                        "start_key_base64": "",
+                        "end_key_base64": None,
+                        "object_paths": ["catalog.afe"],
+                        "capture_revision": 8,
+                        "checkpoint_revision": 7,
+                    }
+                ],
+                "objects": [
+                    {
+                        "logical_path": "catalog.afe",
+                        "role": "catalog",
+                        "content_sha256": object_digest,
+                        "logical_size_bytes": 14,
+                    }
+                ],
+                "blobs": [
+                    {
+                        "content_sha256": object_digest,
+                        "storage_sha256": object_digest,
+                        "representative_object_path": "catalog.afe",
+                        "logical_size_bytes": 14,
+                        "stored_size_bytes": 14,
+                        "compression": "none",
+                        "encryption_key_id": None,
+                    }
+                ],
+            },
+            separators=(",", ":"),
+        )
+    )
+    manifest_digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    trusted_policy = tmp_path / "trusted-policy.json"
+    trusted_policy.write_text(json.dumps(policy))
+    common = (
+        "--manifest",
+        manifest,
+        "--policy",
+        trusted_policy,
+        "--manifest-sha256",
+        manifest_digest,
+    )
+    statement = tmp_path / "statement"
+    cli("manifest-statement", *common, "--out", statement)
+    for name, _, _ in schemes:
+        crypto(
+            "pkeyutl",
+            "-sign",
+            "-rawin",
+            "-inkey",
+            tmp_path / f"{name}.pem",
+            "-in",
+            statement,
+            "-out",
+            tmp_path / f"{name}.sig",
+            "-pkeyopt",
+            "context-string:antfly-backup-manifest-v1",
+        )
+        (tmp_path / f"{name}.pem").unlink()
+
+    verify = ("verify-manifest", *common, "--openssl-library", openssl_library)
+    signature_set = tmp_path / "manifest.sigset"
+    mldsa_signature = tmp_path / "mldsa.sig"
+    slhdsa_signature = tmp_path / "slhdsa.sig"
+    result = cli(
+        *verify,
+        "--mldsa-signature",
+        mldsa_signature,
+        "--slhdsa-signature",
+        slhdsa_signature,
+        "--out",
+        signature_set,
+    )
+    assert json.loads(result.stdout) == {
+        "manifest_sha256": manifest_digest,
+        "backup_id": "retained",
+        "policy_generation": 42,
+    }
+    assert cli(*verify, "--signature-set", signature_set).stdout == result.stdout
+
+    assert cli(*verify, "--mldsa-signature", mldsa_signature, check=False).returncode
+    raw = signature_set.read_bytes()
+    repository = tmp_path / "repository"
+    for name in ("refs", "manifests", "seals"):
+        (repository / name).mkdir(parents=True, exist_ok=True)
+    (repository / "manifests" / manifest_digest).write_bytes(manifest.read_bytes())
+    (repository / "refs" / "retained").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "backup_id": "retained",
+                "manifest_sha256": manifest_digest,
+                "generation": 1,
+                "updated_at_unix_ns": 42,
+            },
+            separators=(",", ":"),
+        )
+    )
+    install = (
+        *verify,
+        "--signature-set",
+        signature_set,
+        "--install-repository",
+        repository,
+    )
+    installed = repository / "attestations" / "v1" / "2a" / manifest_digest
+    assert cli(*install, check=False).returncode
+    assert not installed.exists()
+    (repository / "seals" / manifest_digest).write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "manifest_sha256": manifest_digest,
+                "blob_count": 1,
+                "representation": "portable",
+            },
+            separators=(",", ":"),
+        )
+    )
+
+    signature_set.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+    assert cli(*install, check=False).returncode
+    assert not installed.exists()
+    signature_set.write_bytes(raw)
+    assert cli(*install).stdout == result.stdout
+    assert installed.read_bytes() == raw
+    assert cli(*install).stdout == result.stdout
+
+    trusted_policy.write_text(json.dumps({**policy, "generation": 43}))
+    assert cli(*verify, "--signature-set", signature_set, check=False).returncode
+    trusted_policy.write_text(json.dumps(policy))
+    manifest.write_bytes(manifest.read_bytes().replace(b"patients", b"subjects"))
+    assert cli(*verify, "--signature-set", signature_set, check=False).returncode

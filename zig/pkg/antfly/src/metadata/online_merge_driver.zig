@@ -411,7 +411,10 @@ const Adapter = struct {
         }
         const request: operation.RequestContext = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() + 2 * std.time.ns_per_s };
         const context = try self.catalog.vtable.context(self.catalog.ptr, arena.allocator(), state, request);
-        const resolved = try self.catalog.vtable.routes(self.catalog.ptr, arena.allocator(), state.scope.fence.namespace.table_id, state.scope.fence.owner_group_id, if (state.needsReceiver()) state.scope.fence.peer_group_id else null, request);
+        // Raft probes both decoder capabilities before admitting context
+        // audiences, even when observation reads only the donor.
+        const needs_receiver_route = state.needsReceiver() or (state.phase == .admit and context.authority == .raft);
+        const resolved = try self.catalog.vtable.routes(self.catalog.ptr, arena.allocator(), state.scope.fence.namespace.table_id, state.scope.fence.owner_group_id, if (needs_receiver_route) state.scope.fence.peer_group_id else null, request);
         return .{ .arena = arena, .context = context, .request = request, .donor_uri = resolved.donor_uri, .receiver_uri = resolved.receiver_uri, .donor_replica_uris = resolved.donor_replica_uris, .donor_work = resolved.donor_work, .receiver_work = resolved.receiver_work };
     }
     fn client(self: *Self, alloc: Allocator) api.ApiHttpClient {
@@ -510,6 +513,13 @@ const Adapter = struct {
             }, owned.request);
         }
         var cancellation: http.RequestCancellation = .{ .borrowed_context = owned.request.cancellation.ptr, .borrowed_is_cancelled = owned.request.cancellation.is_cancelled_fn };
+        if (proposed.online_source) |command| if (command.capturesContextAudiences()) {
+            const minimum = @import("../common/data_raft_protocol.zig").batch_merge_context_audience_tail_protocol_version;
+            for ([_][]const u8{ owned.donor_uri, owned.receiver_uri }) |uri| {
+                if (try transport.fetchDataRaftBatchProtocolVersion(uri, try timeout(owned.request), &cancellation) < minimum)
+                    return error.OnlineMergeUnavailable;
+            }
+        };
         const timeout_ms = try timeout(owned.request);
         var response = try transport.fetchGroupBatchWithForwarding(try owned.uri(group), group, owned.context.record.table_contract.table_name, body, timeout_ms, .{ .remaining_ms = timeout_ms, .forwards_remaining = 2, .campaign_allowed = true }, &cancellation, null);
         defer response.deinit(alloc);

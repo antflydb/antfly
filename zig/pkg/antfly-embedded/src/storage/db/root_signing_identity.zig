@@ -41,7 +41,6 @@ pub fn rootSelectionForAttestedGeneration(epoch: u64) !u64 {
 const file_name = "root_signing_identity.checkpoint";
 const lock_name = "root_signing_identity.checkpoint.lock";
 const magic = "AFROOTS1";
-const version: u32 = 1;
 const encoded_len = magic.len + 4 + 16 + 32 + 32 + 4;
 
 pub const State = struct {
@@ -50,7 +49,8 @@ pub const State = struct {
     public_key: [32]u8,
 
     pub fn sign(self: @This(), message: []const u8) ![64]u8 {
-        const pair = try Ed25519.KeyPair.generateDeterministic(self.seed);
+        var pair = try Ed25519.KeyPair.generateDeterministic(self.seed);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
         const derived_public = pair.public_key.toBytes();
         if (!std.mem.eql(u8, &self.public_key, &derived_public)) return error.InvalidRootSigningIdentity;
         return (try pair.sign(message, null)).toBytes();
@@ -65,6 +65,86 @@ pub fn verify(public_key: [32]u8, message: []const u8, signature: [64]u8) !void 
     try verifier.verify();
 }
 
+pub const MLDSA87 = std.crypto.sign.mldsa.MLDSA87;
+pub const PqIdentity = struct {
+    root_incarnation: u128,
+    seed: [32]u8,
+    key_id: [32]u8,
+
+    pub fn sign(self: *const @This(), message: []const u8, context: []const u8) !PqSignature {
+        var pair = try MLDSA87.KeyPair.generateDeterministic(self.seed);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
+        const public = pair.public_key.toBytes();
+        if (!std.crypto.timing_safe.eql([32]u8, self.key_id, pqKeyId(&public)))
+            return error.InvalidRootSigningIdentity;
+        return (try pair.signWithContext(message, null, context)).toBytes();
+    }
+};
+
+pub const PqPublicKey = [MLDSA87.PublicKey.encoded_length]u8;
+pub const PqSignature = [MLDSA87.Signature.encoded_length]u8;
+
+/// Verify a purpose-bound proof using an already authenticated root verifier.
+pub fn verifyPq(public: *const PqPublicKey, message: []const u8, context: []const u8, encoded: *const PqSignature) !void {
+    const key = try MLDSA87.PublicKey.fromBytes(public.*);
+    const signature = try MLDSA87.Signature.fromBytes(encoded.*);
+    try signature.verifyWithContext(message, key, context);
+}
+
+pub fn pqKeyId(public: *const PqPublicKey) [32]u8 {
+    var digest = std.crypto.hash.sha2.Sha256.init(.{});
+    digest.update("antfly/root-key/v2/ml-dsa-87");
+    digest.update(public);
+    return digest.finalResult();
+}
+
+const Format = enum(u32) {
+    ed25519 = 1,
+    mldsa87 = 2,
+
+    fn verifier(format: Format, seed: *const [32]u8) ![32]u8 {
+        return switch (format) {
+            .ed25519 => blk: {
+                var pair = try Ed25519.KeyPair.generateDeterministic(seed.*);
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
+                break :blk pair.public_key.toBytes();
+            },
+            .mldsa87 => blk: {
+                var pair = try MLDSA87.KeyPair.generateDeterministic(seed.*);
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
+                break :blk pqKeyId(&pair.public_key.toBytes());
+            },
+        };
+    }
+};
+
+/// Prepare an independent, root-local verifier during the rolling upgrade.
+/// Existing nodes continue to read their original checkpoint until cutover.
+pub fn preparePqIdentity(alloc: Allocator, io: std.Io, root_dir: []const u8) !PqIdentity {
+    const root = try root_identity.load(alloc, io, root_dir);
+    const path = try std.fs.path.join(alloc, &.{ root_dir, "root_signing_identity.v2.checkpoint" });
+    defer alloc.free(path);
+    var record = loadPath(.mldsa87, io, path, root.incarnation) catch |err| switch (err) {
+        error.FileNotFound => try createLocked(.mldsa87, alloc, io, root_dir, path, root.incarnation),
+        else => return err,
+    };
+    defer std.crypto.secureZero(u8, &record.seed);
+    return .{ .root_incarnation = record.root_incarnation, .seed = record.seed, .key_id = record.public_key };
+}
+
+/// Open only a prepared key. A missing checkpoint must never mint a replacement
+/// for an already-enrolled physical root.
+pub fn loadPqIdentity(alloc: Allocator, io: std.Io, root_dir: []const u8, expected_root: u128) !?PqIdentity {
+    const path = try std.fs.path.join(alloc, &.{ root_dir, "root_signing_identity.v2.checkpoint" });
+    defer alloc.free(path);
+    var record = loadPath(.mldsa87, io, path, expected_root) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer std.crypto.secureZero(u8, &record.seed);
+    return .{ .root_incarnation = record.root_incarnation, .seed = record.seed, .key_id = record.public_key };
+}
+
 pub fn checkpointPathAlloc(alloc: Allocator, root_dir: []const u8) ![]u8 {
     return std.fmt.allocPrint(alloc, "{s}/{s}", .{ root_dir, file_name });
 }
@@ -73,8 +153,8 @@ pub fn loadOrCreate(alloc: Allocator, io: std.Io, root_dir: []const u8) !State {
     const root = try root_identity.loadOrCreate(alloc, io, root_dir);
     const path = try checkpointPathAlloc(alloc, root_dir);
     defer alloc.free(path);
-    return loadPath(alloc, io, path, root.incarnation) catch |err| switch (err) {
-        error.FileNotFound => try createLocked(alloc, io, root_dir, path, root.incarnation),
+    return loadPath(.ed25519, io, path, root.incarnation) catch |err| switch (err) {
+        error.FileNotFound => try createLocked(.ed25519, alloc, io, root_dir, path, root.incarnation),
         else => return err,
     };
 }
@@ -83,19 +163,17 @@ pub fn load(alloc: Allocator, io: std.Io, root_dir: []const u8) !State {
     const root = try root_identity.load(alloc, io, root_dir);
     const path = try checkpointPathAlloc(alloc, root_dir);
     defer alloc.free(path);
-    return loadPath(alloc, io, path, root.incarnation);
+    return loadPath(.ed25519, io, path, root.incarnation);
 }
 
-fn newState(io: std.Io, root_incarnation: u128) !State {
+fn newState(format: Format, io: std.Io, root_incarnation: u128) !State {
     var seed: [32]u8 = undefined;
-    while (true) {
-        try io.randomSecure(&seed);
-        const pair = Ed25519.KeyPair.generateDeterministic(seed) catch continue;
-        return .{ .root_incarnation = root_incarnation, .seed = seed, .public_key = pair.public_key.toBytes() };
-    }
+    defer std.crypto.secureZero(u8, &seed);
+    try io.randomSecure(&seed);
+    return .{ .root_incarnation = root_incarnation, .seed = seed, .public_key = try format.verifier(&seed) };
 }
 
-fn createLocked(alloc: Allocator, io: std.Io, root_dir: []const u8, path: []const u8, root_incarnation: u128) !State {
+fn createLocked(format: Format, alloc: Allocator, io: std.Io, root_dir: []const u8, path: []const u8, root_incarnation: u128) !State {
     const lock_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root_dir, lock_name });
     defer alloc.free(lock_path);
     if (fs_paths.createFilePortable(io, lock_path, .{ .truncate = false, .exclusive = true, .permissions = privateFilePermissions() })) |seed_file| {
@@ -111,11 +189,12 @@ fn createLocked(alloc: Allocator, io: std.Io, root_dir: []const u8, path: []cons
         .lock_nonblocking = false,
     });
     defer lock_file.close(io);
-    return loadPath(alloc, io, path, root_incarnation) catch |err| switch (err) {
+    return loadPath(format, io, path, root_incarnation) catch |err| switch (err) {
         error.FileNotFound => {
-            const created = try newState(io, root_incarnation);
-            writePath(alloc, io, path, created) catch |write_err| switch (write_err) {
-                error.PathAlreadyExists => return try loadPath(alloc, io, path, root_incarnation),
+            var created = try newState(format, io, root_incarnation);
+            defer std.crypto.secureZero(u8, &created.seed);
+            writePath(format, alloc, io, path, &created) catch |write_err| switch (write_err) {
+                error.PathAlreadyExists => return try loadPath(format, io, path, root_incarnation),
                 else => return write_err,
             };
             return created;
@@ -129,7 +208,7 @@ fn privateFilePermissions() std.Io.File.Permissions {
     return @fromBackingInt(0o600);
 }
 
-fn loadPath(alloc: Allocator, io: std.Io, path: []const u8, expected_root: u128) !State {
+fn loadPath(format: Format, io: std.Io, path: []const u8, expected_root: u128) !State {
     // Open the exact inode we inspect. Never follow a symlink to an attacker-
     // controlled seed, and reject restored checkpoints with permissive mode.
     const file = try std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false });
@@ -139,17 +218,20 @@ fn loadPath(alloc: Allocator, io: std.Io, path: []const u8, expected_root: u128)
     if (comptime @import("builtin").os.tag != .windows) {
         if ((stat.permissions.toMode() & 0o077) != 0) return error.InsecureRootSigningIdentity;
     }
-    var buffer: [encoded_len + 1]u8 = undefined;
-    var reader = file.reader(io, &buffer);
-    const raw = try reader.interface.allocRemaining(alloc, .limited(encoded_len + 1));
-    defer alloc.free(raw);
-    const state = try decode(raw);
+    // Allow one extra byte in the bounded read to detect trailing data
+    // without materializing an oversized checkpoint or allocating its seed.
+    var raw: [encoded_len + 1]u8 = undefined;
+    defer std.crypto.secureZero(u8, &raw);
+    const count = try file.readPositionalAll(io, &raw, 0);
+    var state = try decode(format, raw[0..count]);
+    errdefer std.crypto.secureZero(u8, &state.seed);
     if (state.root_incarnation != expected_root) return error.RootSigningIdentityRootChanged;
     return state;
 }
 
-fn writePath(alloc: Allocator, io: std.Io, path: []const u8, state: State) !void {
-    const encoded = encode(state);
+fn writePath(format: Format, alloc: Allocator, io: std.Io, path: []const u8, state: *const State) !void {
+    var encoded = encode(format, state);
+    defer std.crypto.secureZero(u8, &encoded);
     const tmp_path = try std.fmt.allocPrint(alloc, "{s}.tmp-{x}", .{ path, state.root_incarnation });
     defer alloc.free(tmp_path);
     // Called only while holding the creation lock. A crash after writing the
@@ -166,10 +248,7 @@ fn writePath(alloc: Allocator, io: std.Io, path: []const u8, state: State) !void
         });
         defer file.close(io);
         errdefer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
-        var buffer: [encoded_len]u8 = undefined;
-        var writer = file.writer(io, &buffer);
-        try writer.interface.writeAll(&encoded);
-        try writer.end();
+        try file.writePositionalAll(io, &encoded, 0);
         try file.sync(io);
     }
     const cwd = std.Io.Dir.cwd();
@@ -186,10 +265,10 @@ fn writePath(alloc: Allocator, io: std.Io, path: []const u8, state: State) !void
     try fs_paths.syncDirPortable(io, std.fs.path.dirname(path) orelse ".");
 }
 
-fn encode(state: State) [encoded_len]u8 {
+fn encode(format: Format, state: *const State) [encoded_len]u8 {
     var bytes: [encoded_len]u8 = undefined;
     @memcpy(bytes[0..magic.len], magic);
-    std.mem.writeInt(u32, bytes[magic.len..][0..4], version, .little);
+    std.mem.writeInt(u32, bytes[magic.len..][0..4], @backingInt(format), .little);
     std.mem.writeInt(u128, bytes[magic.len + 4 ..][0..16], state.root_incarnation, .little);
     @memcpy(bytes[magic.len + 20 ..][0..32], &state.seed);
     @memcpy(bytes[magic.len + 52 ..][0..32], &state.public_key);
@@ -197,19 +276,19 @@ fn encode(state: State) [encoded_len]u8 {
     return bytes;
 }
 
-fn decode(bytes: []const u8) !State {
+fn decode(format: Format, bytes: []const u8) !State {
     if (bytes.len != encoded_len or !std.mem.eql(u8, bytes[0..magic.len], magic) or
-        std.mem.readInt(u32, bytes[magic.len..][0..4], .little) != version or
+        std.mem.readInt(u32, bytes[magic.len..][0..4], .little) != @backingInt(format) or
         Crc32.hash(bytes[0 .. encoded_len - 4]) != std.mem.readInt(u32, bytes[encoded_len - 4 ..][0..4], .little))
         return error.InvalidRootSigningIdentity;
     const root_incarnation = std.mem.readInt(u128, bytes[magic.len + 4 ..][0..16], .little);
     if (root_incarnation == 0) return error.InvalidRootSigningIdentity;
     var seed: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &seed);
     var public_key: [32]u8 = undefined;
     @memcpy(&seed, bytes[magic.len + 20 ..][0..32]);
     @memcpy(&public_key, bytes[magic.len + 52 ..][0..32]);
-    const pair = Ed25519.KeyPair.generateDeterministic(seed) catch return error.InvalidRootSigningIdentity;
-    const derived_public = pair.public_key.toBytes();
+    const derived_public = format.verifier(&seed) catch return error.InvalidRootSigningIdentity;
     if (!std.mem.eql(u8, &public_key, &derived_public)) return error.InvalidRootSigningIdentity;
     return .{ .root_incarnation = root_incarnation, .seed = seed, .public_key = public_key };
 }
@@ -225,8 +304,8 @@ test "root signing identity survives reopen, rotates with root, and rejects corr
     const first = try loadOrCreate(alloc, std.testing.io, first_path);
     const checkpoint = try checkpointPathAlloc(alloc, first_path);
     defer alloc.free(checkpoint);
-    const competing = try newState(std.testing.io, first.root_incarnation);
-    try std.testing.expectError(error.PathAlreadyExists, writePath(alloc, std.testing.io, checkpoint, competing));
+    const competing = try newState(.ed25519, std.testing.io, first.root_incarnation);
+    try std.testing.expectError(error.PathAlreadyExists, writePath(.ed25519, alloc, std.testing.io, checkpoint, &competing));
     const reopened = try load(alloc, std.testing.io, first_path);
     try std.testing.expectEqualDeep(first, reopened);
     const second = try loadOrCreate(alloc, std.testing.io, second_path);
@@ -236,9 +315,9 @@ test "root signing identity survives reopen, rotates with root, and rejects corr
     const signature = try first.sign(message);
     try verify(first.public_key, message, signature);
     try std.testing.expectError(error.SignatureVerificationFailed, verify(second.public_key, message, signature));
-    var corrupt = encode(first);
+    var corrupt = encode(.ed25519, &first);
     corrupt[magic.len + 20] ^= 1;
-    try std.testing.expectError(error.InvalidRootSigningIdentity, decode(&corrupt));
+    try std.testing.expectError(error.InvalidRootSigningIdentity, decode(.ed25519, &corrupt));
 }
 
 test "root signing identity recovers an interrupted temporary checkpoint" {
@@ -293,4 +372,53 @@ test "root signing identity refuses a symlinked checkpoint" {
     defer alloc.free(source_checkpoint);
     try std.Io.Dir.cwd().symLink(std.testing.io, source_checkpoint, target_checkpoint, .{});
     try std.testing.expectError(error.SymLinkLoop, load(alloc, std.testing.io, target_path));
+}
+
+test "preparing a PQ root preserves the legacy checkpoint and reloads the same independent key" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(path);
+    const legacy = try loadOrCreate(alloc, io, path);
+    try std.testing.expect(try loadPqIdentity(alloc, io, path, legacy.root_incarnation) == null);
+    const pq = try preparePqIdentity(alloc, io, path);
+    try std.testing.expectEqual(legacy.root_incarnation, pq.root_incarnation);
+    try std.testing.expect(!std.mem.eql(u8, &legacy.seed, &pq.seed));
+    try std.testing.expectEqualDeep(legacy, try load(alloc, io, path));
+    try std.testing.expectEqualDeep(pq, try preparePqIdentity(alloc, io, path));
+    try std.testing.expectEqualDeep(pq, (try loadPqIdentity(alloc, io, path, legacy.root_incarnation)).?);
+    try std.testing.expectError(error.RootSigningIdentityRootChanged, loadPqIdentity(alloc, io, path, legacy.root_incarnation ^ 1));
+    const old_path = try checkpointPathAlloc(alloc, path);
+    defer alloc.free(old_path);
+    try std.testing.expectError(error.InvalidRootSigningIdentity, loadPath(.mldsa87, io, old_path, pq.root_incarnation));
+
+    const pq_path = try std.fs.path.join(alloc, &.{ path, "root_signing_identity.v2.checkpoint" });
+    defer alloc.free(pq_path);
+    const file = try std.Io.Dir.cwd().openFile(io, pq_path, .{ .mode = .read_write });
+    defer file.close(io);
+    try file.writePositionalAll(io, "x", encoded_len);
+    try std.testing.expectError(error.InvalidRootSigningIdentity, loadPqIdentity(alloc, io, path, pq.root_incarnation));
+    try std.testing.expectError(error.InvalidRootSigningIdentity, preparePqIdentity(alloc, io, path));
+    try file.setLength(io, encoded_len - 1);
+    try std.testing.expectError(error.InvalidRootSigningIdentity, loadPqIdentity(alloc, io, path, pq.root_incarnation));
+    try std.testing.expectEqualDeep(legacy, try load(alloc, io, path));
+}
+
+test "PQ root proof binds the enrolled verifier, message, and purpose" {
+    const seed: [32]u8 = @splat(7);
+    const public = (try MLDSA87.KeyPair.generateDeterministic(seed)).public_key.toBytes();
+    const other_public = (try MLDSA87.KeyPair.generateDeterministic(@splat(8))).public_key.toBytes();
+    const root: PqIdentity = .{ .root_incarnation = 19, .seed = seed, .key_id = pqKeyId(&public) };
+    const message = "checkpoint proof";
+    const context = "antfly/test/checkpoint/v1";
+    const signed = try root.sign(message, context);
+    try verifyPq(&public, message, context, &signed);
+    try std.testing.expectError(error.SignatureVerificationFailed, verifyPq(&public, "modified checkpoint", context, &signed));
+    try std.testing.expectError(error.SignatureVerificationFailed, verifyPq(&public, message, "antfly/test/retirement/v1", &signed));
+    try std.testing.expectError(error.SignatureVerificationFailed, verifyPq(&other_public, message, context, &signed));
+    var wrong_root = root;
+    wrong_root.key_id = pqKeyId(&other_public);
+    try std.testing.expectError(error.InvalidRootSigningIdentity, wrong_root.sign(message, context));
 }

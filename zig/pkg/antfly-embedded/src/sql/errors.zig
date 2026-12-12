@@ -150,6 +150,12 @@ pub fn describe(err: anyerror) Diagnostic {
             std.debug.print("SQL catalog conflict cause={s}\n", .{@errorName(err)});
     }
     return switch (err) {
+        error.InvalidPgpMessage, error.UnsupportedPgpProfile => .{ .code = "39000", .message = "Wrong key, corrupt data, or unsupported OpenPGP message." },
+        error.PgpUnsupportedDigest => .{ .code = "39000", .message = "Unsupported digest algorithm" },
+        error.PgpUnsupportedCipher => .{ .code = "39000", .message = "Unsupported cipher algorithm" },
+        error.PgpInvalidOption, error.PgpEmptyPassphrase => .{ .code = "39000", .message = "Illegal argument to function" },
+        error.PgpBinaryData, error.InvalidPgpText => .{ .code = "39000", .message = "The encrypted value cannot be returned as text." },
+        error.PgpValueTooLarge => .{ .code = "54000", .message = "The encrypted value exceeds the SQL value limit." },
         error.InvalidSqlRelationPersistence => .{ .code = "22023", .message = "The relation persistence binding is invalid.", .retryable = false },
         error.SqlRelationOwnerChanged => .{ .code = "40001", .message = "The native relation owner changed during this operation.", .hint = "Refresh the table binding and check the previous request outcome before retrying.", .retryable = true },
         error.SqlTemporaryRelationNotOwned => .{ .code = "42501", .message = "The temporary relation requires its owning SQL connection.", .hint = "Open or use the connection that owns this temporary relation.", .retryable = false },
@@ -289,7 +295,7 @@ pub fn describe(err: anyerror) Diagnostic {
         error.TemporalOutOfRange => .{ .code = "22008", .message = "The temporal value is outside the supported range." },
         error.InvalidTemporalBinary => .{ .code = "22P03", .message = "The temporal binary representation is invalid." },
         error.InvalidTemporalText => .{ .code = "22007", .message = "The temporal input is invalid." },
-        error.SqlEntropyUnavailable => .{ .code = "55000", .message = "Secure entropy is unavailable for this execution.", .hint = "Execute UUID generation through an I/O-capable invocation." },
+        error.SqlEntropyUnavailable => .{ .code = "55000", .message = "Secure entropy is unavailable for this execution.", .hint = "Execute this function through an I/O-capable invocation." },
         error.SqlArrayAggregateNull => .{ .code = "22004", .message = "Cannot accumulate null arrays." },
         error.SqlArrayAggregateEmpty => .{ .code = "2202E", .message = "Cannot accumulate empty arrays." },
         error.SqlArrayAggregateDimensions => .{ .code = "2202E", .message = "Cannot accumulate arrays of different dimensionality." },
@@ -493,6 +499,8 @@ pub fn describe(err: anyerror) Diagnostic {
         error.SqlSerializationFailure => .{ .code = "40001", .message = "Could not serialize access due to concurrent update.", .retryable = false },
         error.CatalogGenerationChanged, error.PreparedGenerationChanged, error.GenerationRetired, error.IntegrityCatalogChanged => .{ .code = "40001", .message = "The table or policy definition changed before the statement could complete.", .hint = "Prepare the statement again against the current schema and policies.", .retryable = true },
         error.SqlWriteConflict, error.PreparedReadSetChanged, error.VersionConflict, error.IntentConflict => .{ .code = "40001", .message = "The mutation conflicted with a concurrent change and was not committed.", .hint = "Read the current rows before retrying the complete statement.", .retryable = true },
+        error.ManagedOperationIdConflict => .{ .code = "22023", .message = "The operation ID belongs to a different write.", .retryable = false },
+        error.ManagedOperationIdExpired => .{ .code = "22023", .message = "The operation ID is outside the retained Raft window.", .retryable = false },
         error.SqlLockNotAvailable => .{ .code = "55P03", .message = "The requested SQL lock is held by another transaction.", .hint = "Wait for the competing transaction or use SKIP LOCKED where appropriate.", .retryable = false },
         error.FileBusy, error.WouldBlock => .{ .code = "55P03", .message = "The database resource is temporarily locked.", .hint = "Retry the complete statement after the competing operation finishes.", .retryable = true },
         // These identities are assigned only at a commit boundary that has

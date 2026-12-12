@@ -143,6 +143,49 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
     try std.testing.expectEqual(null, try store.getRange(tmp, group, range_id));
 }
 
+test "QuePaxa HTTP restore audience activation requires every catalog voter" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const topology = antfly.metadata.topology_protocol;
+    const group = 41;
+    const incarnation: antfly.metadata.MetadataClusterIncarnation = @splat('1');
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, incarnation);
+    defer cluster.deinit();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog", .{cluster.dir.sub_path});
+    defer a.free(path);
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+
+    const setVersion = struct {
+        fn run(peer: *fixture.Group, version: u16) void {
+            peer.mutex.lockUncancelable(peer.io);
+            defer peer.mutex.unlock(peer.io);
+            peer.config.decoder_version = version;
+        }
+    }.run;
+    for (cluster.peers[0..2]) |*peer| setVersion(peer, topology.restore_single_audience_binding_version);
+    setVersion(&cluster.peers[2], 281);
+
+    var mounted = try catalog.Group(fixture.Group).open(&cluster.peers[0], &store, .enroll);
+    try mounted.activate();
+    try antfly.metadata.quepaxa_catalog_http.ensureRestoreAdmissionReady(&mounted);
+    const baseline = mounted.topologyActivation(catalog.restore_topology_version);
+    try std.testing.expectEqualDeep(baseline, (try store.topologyActivation(group)).?);
+
+    const audience = mounted.topologyActivation(topology.restore_audience_bindings_version);
+    const activation = try std.json.Stringify.valueAlloc(a, audience, .{});
+    defer a.free(activation);
+    const command: antfly.metadata.TransitionCommand = .{ .activate_topology_protocol = activation };
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.proposeAfter(try mounted.readCut(), 1, command));
+    try std.testing.expectEqualDeep(baseline, (try store.topologyActivation(group)).?);
+
+    setVersion(&cluster.peers[2], topology.restore_single_audience_binding_version);
+    _ = try mounted.waitForApplied(try mounted.proposeAfter(try mounted.readCut(), 1, command));
+    try std.testing.expectEqualDeep(audience, (try store.topologyActivation(group)).?);
+    try antfly.metadata.quepaxa_catalog_http.ensureRestoreAdmissionReady(&mounted);
+}
+
 test "QuePaxa HTTP private placement requires every catalog voter to decode it" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;

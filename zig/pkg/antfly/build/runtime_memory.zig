@@ -78,6 +78,17 @@ pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProf
     if (unit == .local_query) return @as(usize, if (profile.optimize == .debug) 8 else 12) * 1024 * 1024 * 1024;
     const target = profile.target;
     const baseline_cpu = std.Target.Cpu.baseline(target.cpu.arch, target.os);
+    if ((unit == .api_kernel or unit == .distributed) and std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
+        profile.host.os.tag == .macos and profile.host.cpu.arch == .aarch64 and
+        target.os.tag == .linux and target.cpu.arch == .aarch64 and target.abi == .musl and
+        target.cpu.model == baseline_cpu.model and target.cpu.features.eql(baseline_cpu.features) and
+        profile.optimize == .fast and profile.strip and profile.cpu_inference and !profile.sanitize_thread)
+    {
+        // ARM64 macOS cross-build peaks: API 18,141,855,744 bytes, distributed
+        // 11,879,612,416 bytes. Keep at least 10% headroom in both steps.
+        const gib = 1024 * 1024 * 1024;
+        return if (unit == .api_kernel) 20 * gib else 13 * gib;
+    }
     // Native Linux shared-owner CI peaked at 10,896,760,832 bytes.
     if (unit == .serverless and profile.host.os.tag == .linux and !profile.strip and baselineLinuxDebug(profile)) return 12 * 1024 * 1024 * 1024;
     if (profile.linux_cpu_debug_archives and baselineLinuxDebug(profile)) {
@@ -919,6 +930,18 @@ test "native ARM64 GNU release reservations cover compiler peaks" {
     try std.testing.expect(measured >= peak + peak / 10);
     try std.testing.expect(measured + runtimeCompileMaxRss(.serverless, profile) < 25 * 1024 * 1024 * 1024);
     try std.testing.expectEqual(22 * 1024 * 1024 * 1024, runtimeCompileMaxRss(.api_kernel, profile));
+}
+
+test "macOS cross-compiled Linux recovery reservations cover observed compiler peaks" {
+    const host = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos });
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl, .cpu_model = .baseline });
+    var profile: CompileMemoryProfile = .{ .host = host, .target = target, .optimize = .fast, .strip = true, .cpu_inference = true };
+    const peak: usize = 18_141_855_744;
+    try std.testing.expect(runtimeCompileMaxRss(.api_kernel, profile) >= peak + peak / 10);
+    const distributed_peak: usize = 11_879_612_416;
+    try std.testing.expect(runtimeCompileMaxRss(.distributed, profile) >= distributed_peak + distributed_peak / 10);
+    profile.strip = false;
+    try std.testing.expectEqual(15 * 1024 * 1024 * 1024, runtimeCompileMaxRss(.api_kernel, profile));
 }
 
 test "Linux release API reservations cover ARM64 GNU and musl peaks within the release budget" {

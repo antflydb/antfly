@@ -73,6 +73,8 @@ pub const BlockType = enum(u8) {
     source_proof_batch = 0x1D,
     /// Exact versioned relationship artifact keys and portable edge values.
     graph_relationship_batch = 0x1E,
+    /// Output-bound lineage staged as evidence, without restoring a grant.
+    artifact_lineage_batch = 0x1F,
     blob_header = 0x20,
     blob_chunk = 0x21,
     footer_index = 0x22,
@@ -343,9 +345,17 @@ pub const SliceReader = struct {
 /// not mutate its descriptor offset.
 pub const FileReader = struct {
     pub const Fingerprint = [Blake3.digest_length]u8;
+    pub const View = struct {
+        context: *anyopaque,
+        read: *const fn (*anyopaque, []u8, u64) anyerror!usize,
+    };
 
     io: std.Io,
     file: std.Io.File,
+    encrypted: ?*@import("encrypted_backup.zig").IndexedFile = null,
+    view: ?View = null,
+    /// Offset of the payload after the most recent verified uncompressed frame.
+    plain_payload_offset: ?u64 = null,
     size: u64,
     pos: u64 = 0,
     hasher: Blake3 = Blake3.init(.{}),
@@ -355,6 +365,16 @@ pub const FileReader = struct {
 
     pub fn init(io: std.Io, file: std.Io.File, size: u64) FileReader {
         return .{ .io = io, .file = file, .size = size };
+    }
+
+    pub fn initEncrypted(source: *@import("encrypted_backup.zig").IndexedFile) FileReader {
+        return .{ .io = source.io, .file = source.file, .size = source.size, .encrypted = source };
+    }
+
+    pub fn readAt(self: *const FileReader, out: []u8, offset: u64) !usize {
+        if (self.view) |view| return view.read(view.context, out, offset);
+        if (self.encrypted) |source| return source.readAt(out, offset);
+        return self.file.readPositionalAll(self.io, out, offset);
     }
 
     pub fn reset(self: *FileReader) void {
@@ -374,7 +394,7 @@ pub const FileReader = struct {
 
     fn readExact(self: *FileReader, out: []u8) !void {
         if (out.len > self.size -| self.pos) return error.EndOfStream;
-        const n = try self.file.readPositionalAll(self.io, out, self.pos);
+        const n = try self.readAt(out, self.pos);
         if (n != out.len) return error.EndOfStream;
         self.pos += out.len;
         self.hasher.update(out);
@@ -477,6 +497,7 @@ pub const FileReader = struct {
     }
 
     fn readFrame(self: *FileReader, alloc: Allocator, max_bytes: usize, plain_kind: ?BlockType) !Block {
+        self.plain_payload_offset = null;
         const limit = @min(max_bytes, self.max_block_bytes);
         var env: [6]u8 = undefined;
         try self.readExact(&env);
@@ -507,6 +528,7 @@ pub const FileReader = struct {
             alloc.free(payload);
             return .{ .block_type = block_type, .payload = decompressed };
         }
+        self.plain_payload_offset = self.pos - @sizeOf(u32) - payload_len;
         return .{ .block_type = block_type, .payload = payload };
     }
 

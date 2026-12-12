@@ -33,6 +33,7 @@ const generation_publication = @import("generation_publication.zig");
 const vectorindex = @import("antfly_vectorindex");
 const vector_block = vectorindex.vector_block;
 const vector_wal = vectorindex.vector_block_wal;
+const protected_wal = @import("protected_vector_wal.zig");
 const vector_manifest = vectorindex.vector_block_manifest;
 const wal_view = @import("vector_wal_view.zig");
 const resource_manager_mod = @import("resource_manager.zig");
@@ -56,16 +57,14 @@ fn scorePrecisionForEncoding(encoding: Encoding) vector_manifest.ScorePrecision 
 }
 
 const current_name = "CURRENT";
-// A maximally admitted 1024-shard, 64-delta manifest is roughly 2.7 MiB
-// before scoped coverage certificates. Keep the local recovery read bounded
-// while permitting every layout accepted by vector_block_manifest.validate.
-const max_manifest_bytes: usize = 4 * 1024 * 1024;
+const max_manifest_bytes = protected_wal.max_vector_manifest_bytes;
 const max_wal_bytes: usize = 512 * 1024 * 1024;
 const wal_checkpoint_bytes: usize = 64 * 1024 * 1024;
 // Ordinary WAL checkpoints should not recursively carry a multi-GiB
 // delta tier. Large backlogs merge bounded newest suffixes; complete base
 // publication/collection performs the full streaming consolidation.
 const checkpoint_merge_input_bytes: u64 = 4 * wal_checkpoint_bytes;
+const protected_block = @import("protected_vector_block.zig");
 const max_block_bytes: usize = if (@sizeOf(usize) >= 8) 8 * 1024 * 1024 * 1024 else std.math.maxInt(usize);
 var positional_read_test_nonce: @import("antfly_platform").atomic.Value(u64) = .init(0);
 var retained_block_identity: @import("antfly_platform").atomic.Value(u64) = .init(1);
@@ -85,11 +84,45 @@ pub fn checkpointWalPathAlloc(alloc: Allocator, root_dir: []const u8, generation
 pub const RetainedBlock = struct {
     shared: *Shared,
 
-    const MappedPayload = @import("../segment_source.zig").MappedArtifact;
+    const segment_source = @import("../segment_source.zig");
+    const MappedPayload = segment_source.MappedArtifact;
+
+    const RangeBlock = struct {
+        source: segment_source.Source,
+        directory: vector_block.Reader.OwnedDirectory,
+
+        fn open(alloc: Allocator, storage: lsm_backend.Storage, path: []const u8, length: u64) !*RangeBlock {
+            var source = try storage.openLeasedImmutableSource(alloc, path);
+            errdefer source.close();
+            if (source.len() != length) return error.VectorBlockDescriptorMismatch;
+            const self = try alloc.create(RangeBlock);
+            errdefer alloc.destroy(self);
+            self.source = source;
+            self.directory = try vector_block.Reader.initRange(alloc, .{
+                .context = self,
+                .logical_len = std.math.cast(usize, length) orelse return error.FileTooBig,
+                .read_into = read,
+            });
+            return self;
+        }
+
+        fn read(ptr: *anyopaque, offset: usize, out: []u8) !void {
+            const self: *RangeBlock = @ptrCast(@alignCast(ptr));
+            try self.source.readInto(offset, out);
+        }
+
+        fn destroy(self: *RangeBlock, alloc: Allocator) void {
+            self.directory.deinit(alloc);
+            self.source.close();
+            alloc.destroy(self);
+        }
+    };
 
     const Payload = union(enum) {
         mapped: MappedPayload,
         heap: []u8,
+        protected: *protected_block.Block,
+        ranges: *RangeBlock,
     };
 
     const Shared = struct {
@@ -116,6 +149,15 @@ pub const RetainedBlock = struct {
         return switch (self.shared.payload) {
             .mapped => |value| value.bytes,
             .heap => |bytes_value| bytes_value,
+            .protected, .ranges => unreachable, // Range-backed files never expose one contiguous plaintext image.
+        };
+    }
+
+    pub fn len(self: RetainedBlock) usize {
+        return switch (self.shared.payload) {
+            .protected => |owner| @intCast(owner.pages.length),
+            .ranges => |owner| @intCast(owner.source.len()),
+            else => self.bytes().len,
         };
     }
 
@@ -126,6 +168,8 @@ pub const RetainedBlock = struct {
                 @memcpy(out, bytes_value[offset..][0..out.len]);
             },
             .mapped => |value| try value.readAllAt(out, offset),
+            .protected => |owner| try owner.pages.readInto(offset, out),
+            .ranges => |owner| try owner.source.readInto(offset, out),
         }
     }
 
@@ -136,7 +180,7 @@ pub const RetainedBlock = struct {
         if (self.shared.refs.load(.acquire) != 1) return null;
         return switch (self.shared.payload) {
             .mapped => |mapped| mapped.bytes,
-            .heap => null,
+            .heap, .protected, .ranges => null,
         };
     }
 
@@ -161,6 +205,8 @@ pub const RetainedBlock = struct {
                 }
             },
             .heap => |heap| shared.alloc.free(heap),
+            .protected => |owner| owner.destroy(shared.alloc),
+            .ranges => |owner| owner.destroy(shared.alloc),
         }
         shared.alloc.destroy(shared);
     }
@@ -399,10 +445,96 @@ const RecoveredWal = struct {
     bytes: []u8,
     replay: vector_wal.Replay,
 
+    protected: bool,
+
     pub fn deinit(self: *RecoveredWal) void {
         self.replay.deinit();
+        if (self.protected) std.crypto.secureZero(u8, self.bytes);
         self.alloc.free(self.bytes);
         self.* = undefined;
+    }
+};
+
+/// Build and reshard spills are disposable, without any recovery authority.
+/// A private ephemeral key also prevents a shard or earlier build from being
+/// substituted, even while its ciphertext survives an interrupted build.
+const BuildSpools = struct {
+    store: *const Store,
+    paths: [][]u8,
+    lengths: []usize,
+    scope: ?lsm_backend.WalProtection,
+
+    fn init(store: *const Store, count: usize, generation: ?u64) !BuildSpools {
+        const a = store.alloc;
+        var scope: ?lsm_backend.WalProtection = null;
+        var build_id: [16]u8 = undefined;
+        if (store.blockOwner()) |owner| {
+            var secret: [32]u8 = undefined;
+            defer std.crypto.secureZero(u8, &secret);
+            try owner.io.randomSecure(&secret);
+            try owner.io.randomSecure(&build_id);
+            scope = .initForDirectory(owner.io, &secret, build_id);
+        }
+        errdefer if (scope) |*value| value.deinit();
+        const paths = try a.alloc([]u8, count);
+        errdefer a.free(paths);
+        var assigned: usize = 0;
+        errdefer for (paths[0..assigned]) |path| a.free(path);
+        const lengths = try a.alloc(usize, count);
+        errdefer a.free(lengths);
+        @memset(lengths, 0);
+        for (paths, 0..) |*path, shard| {
+            const name = if (scope != null)
+                try std.fmt.allocPrint(a, "spool-{x}-{d}.tmp", .{ &build_id, shard })
+            else if (generation) |gen|
+                try std.fmt.allocPrint(a, "compact-{d}-{d}.tmp", .{ gen, shard })
+            else
+                try std.fmt.allocPrint(a, "spool-{d}.tmp", .{shard});
+            defer a.free(name);
+            path.* = try std.fs.path.join(a, &.{ store.root_dir, name });
+            assigned += 1;
+        }
+        return .{ .store = store, .paths = paths, .lengths = lengths, .scope = scope };
+    }
+
+    fn deinit(self: *BuildSpools) void {
+        if (self.scope) |*scope| scope.deinit();
+        for (self.paths) |path| {
+            self.store.storage.deleteFileAbsolute(path) catch {};
+            self.store.alloc.free(path);
+        }
+        self.store.alloc.free(self.paths);
+        self.store.alloc.free(self.lengths);
+    }
+
+    fn flush(self: *BuildSpools, shard: usize, buffer: *std.ArrayListUnmanaged(u8)) !void {
+        if (buffer.items.len == 0) return;
+        const path = self.paths[shard];
+        const offset = self.lengths[shard];
+        if (offset == 0) try atomicReplace(self.store.alloc, self.store.storage, path, &.{});
+        const next = try std.math.add(usize, offset, buffer.items.len);
+        if (next > max_block_bytes) return error.VectorBlockTooLarge;
+        if (self.scope) |*scope| {
+            var ambiguous: bool = false;
+            try protected_wal.append(self.store.alloc, self.store.storage, path, scope, shard, offset, buffer.items, false, &ambiguous);
+            std.crypto.secureZero(u8, buffer.items);
+        } else try self.store.storage.appendFileAbsolute(self.store.alloc, path, buffer.items, false);
+        self.lengths[shard] = next;
+        buffer.clearRetainingCapacity();
+    }
+
+    fn sync(self: *const BuildSpools, shard: usize) !void {
+        if (self.lengths[shard] != 0) try self.store.storage.syncFileContentsAbsolute(self.paths[shard]);
+    }
+
+    fn read(self: *const BuildSpools, shard: usize) ![]u8 {
+        if (self.lengths[shard] == 0) return self.store.alloc.alloc(u8, 0);
+        if (self.scope) |*scope| return (try protected_wal.read(self.store.alloc, scope, self.paths[shard], shard, .{ .exact = self.lengths[shard] }, true)).bytes;
+        return self.store.storage.readFileAlloc(self.store.alloc, self.paths[shard], boundedReadLimit(max_block_bytes));
+    }
+    fn free(self: *const BuildSpools, bytes: []u8) void {
+        if (self.scope != null) std.crypto.secureZero(u8, bytes);
+        self.store.alloc.free(bytes);
     }
 };
 
@@ -410,6 +542,9 @@ pub const Store = struct {
     alloc: Allocator,
     storage: lsm_backend.Storage,
     root_dir: []u8,
+    // Each writer or reader generation owns its key copy. Snapshot clones can
+    // outlive the source payload service that issued them.
+    directory_owner: ?lsm_backend.WalProtection = null,
     manifest: ?vector_manifest.Manifest = null,
     manifest_segments: []vector_manifest.Segment = &.{},
     manifest_coverages: []vector_manifest.Coverage = &.{},
@@ -443,6 +578,15 @@ pub const Store = struct {
             alloc.destroy(self);
         }
     };
+
+    pub fn directoryScope(self: *const Store) ?*const lsm_backend.WalProtection {
+        return if (self.directory_owner) |*scope| scope else null;
+    }
+
+    fn blockOwner(self: *const Store) ?*const lsm_backend.WalProtection {
+        const owner = self.directoryScope() orelse return null;
+        return if (owner.index_format.includes(.vector_blocks)) owner else null;
+    }
 
     fn shareManifest(self: *Store) !void {
         if (self.shared_manifest != null) return;
@@ -493,7 +637,11 @@ pub const Store = struct {
     }
 
     pub fn open(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8) !Store {
-        var opened = try openInternal(alloc, storage, root_dir, false, null);
+        return openWriter(alloc, storage, root_dir, null);
+    }
+
+    pub fn openWriter(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, directory_owner: ?*const lsm_backend.WalProtection) !Store {
+        var opened = try openInternalWithState(alloc, storage, root_dir, false, null, null, null, false, &.{}, directory_owner);
         defer for (opened.blocks) |*block| block.deinit(alloc);
         alloc.free(opened.blocks);
         opened.blocks = &.{};
@@ -504,19 +652,19 @@ pub const Store = struct {
         alloc.free(opened.shard_offsets);
         opened.shard_offsets = &.{};
         opened.wal.deinit();
-        alloc.free(opened.wal_bytes);
+        opened.store.freeWalBytes(opened.wal_bytes);
         opened.wal_bytes = &.{};
         opened.wal_order.deinit(alloc);
         return opened.store;
     }
 
     pub fn openWithBlocks(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8) !Opened {
-        return try openInternal(alloc, storage, root_dir, true, null);
+        return openReaders(alloc, storage, root_dir, null, false, null);
     }
 
     /// Reader opens never create missing authority or repair a writer's tail.
     pub fn openReadOnlyWithBlocks(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8) !Opened {
-        return openInternalWithState(alloc, storage, root_dir, true, null, null, null, true, &.{});
+        return openReaders(alloc, storage, root_dir, null, true, null);
     }
 
     /// Opens the latest CURRENT/WAL while sharing unchanged immutable mmap
@@ -529,10 +677,15 @@ pub const Store = struct {
         root_dir: []const u8,
         previous: *const Opened,
     ) !Opened {
-        return try openInternal(alloc, storage, root_dir, true, previous);
+        return openReaders(alloc, storage, root_dir, previous.store.directoryScope(), false, previous);
+    }
+
+    pub fn openReaders(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, directory_owner: ?*const lsm_backend.WalProtection, read_only: bool, previous: ?*const Opened) !Opened {
+        return openInternalWithState(alloc, storage, root_dir, true, previous, null, null, read_only, &.{}, directory_owner);
     }
 
     pub fn deinit(self: *Store) void {
+        if (self.directory_owner) |*scope| scope.deinit();
         if (self.shared_manifest) |shared| shared.release() else {
             if (self.manifest_segments.len != 0) self.alloc.free(self.manifest_segments);
             if (self.manifest_coverages.len != 0) self.alloc.free(self.manifest_coverages);
@@ -662,9 +815,9 @@ pub const Store = struct {
         manifest.wal_committed_bytes = self.wal_committed_bytes;
         // Preserve the base source floor, especially for an omitted physical
         // base. The sealed WAL itself proves the newer applied watermark.
-        const encoded = try manifest.encodeAlloc(self.alloc);
+        const encoded = try self.encodeManifest(self.alloc, manifest);
         defer self.alloc.free(encoded);
-        if (try self.storage.fileSize(active_path) != self.wal_committed_bytes - sealed_bytes)
+        if (try self.activeWalWireBytes(active_path, self.wal_committed_bytes - sealed_bytes) != try self.storage.fileSize(active_path))
             return error.InvalidVectorBlockPublicationBoundary;
         try self.storage.syncFileContentsAbsolute(active_path);
         try atomicReplace(self.alloc, self.storage, next_path, &.{});
@@ -814,7 +967,7 @@ pub const Store = struct {
         var next = manifest;
         next.coverages = owned;
         try next.validate();
-        const encoded = try next.encodeAlloc(self.alloc);
+        const encoded = try self.encodeManifest(self.alloc, next);
         defer self.alloc.free(encoded);
         const current_path = try self.currentPathAlloc();
         defer self.alloc.free(current_path);
@@ -836,7 +989,11 @@ pub const Store = struct {
         const path = try self.walPathAlloc(self.wal_generation);
         defer self.alloc.free(path);
         var may_have_appended: bool = undefined;
-        self.storage.appendFileAbsoluteChecked(self.alloc, path, bytes, options.sync, &may_have_appended) catch |err| {
+        const written = if (self.directory_owner) |*scope|
+            protected_wal.append(self.alloc, self.storage, path, scope, self.wal_generation, self.wal_committed_bytes - try self.manifest.?.sealed_wals.bytes(), bytes, options.sync, &may_have_appended)
+        else
+            self.storage.appendFileAbsoluteChecked(self.alloc, path, bytes, options.sync, &may_have_appended);
+        written catch |err| {
             self.poisoned = may_have_appended;
             return err;
         };
@@ -897,7 +1054,12 @@ pub const Store = struct {
         for (0..reader.count) |i| _ = try reader.entryAt(i);
         const path = try self.blockPathAlloc(generation, shard_id);
         defer self.alloc.free(path);
-        try generation_publication.replaceColdImmutable(self.alloc, self.storage, path, bytes);
+        if (self.blockOwner()) |owner| {
+            var sink = try protected_block.Sink.init(self.alloc, self.storage, path, owner, generation, shard_id, .cold_sequential);
+            defer sink.deinit();
+            try sink.appendSlice(bytes);
+            try sink.finish();
+        } else try generation_publication.replaceColdImmutable(self.alloc, self.storage, path, bytes);
         return self.verifyStagedReceipt(.{
             .generation = generation,
             .covered_source_sequence = covered_source_sequence,
@@ -925,8 +1087,13 @@ pub const Store = struct {
         defer self.alloc.free(path);
         errdefer self.storage.deleteFileAbsolute(path) catch {};
         try cancellation.check();
-        if (try self.storage.fileSize(path) != receipt.bytes) return error.VectorBlockDescriptorMismatch;
-        var mapped = self.storage.mapFreshImmutableArtifact(self.alloc, path, .preserve_cached) catch |err| switch (err) {
+        const encrypted = if (self.blockOwner()) |owner|
+            try protected_block.Block.openFresh(self.alloc, self.storage, path, owner, receipt.generation, receipt.shard_id, receipt.bytes)
+        else
+            null;
+        defer if (encrypted) |block| block.destroy(self.alloc);
+        if (encrypted == null and try self.storage.fileSize(path) != receipt.bytes) return error.VectorBlockDescriptorMismatch;
+        var mapped = if (encrypted != null) null else self.storage.mapFreshImmutableArtifact(self.alloc, path, .preserve_cached) catch |err| switch (err) {
             error.MappedArtifactUnsupported, error.MappedArtifactUnavailable => null,
             else => return err,
         };
@@ -935,7 +1102,10 @@ pub const Store = struct {
         const window = 256 * 1024;
         const size: usize = @intCast(receipt.bytes);
         const scratch = if (mapped == null) try self.alloc.alloc(u8, @min(size, window)) else null;
-        defer if (scratch) |buf| self.alloc.free(buf);
+        defer if (scratch) |buf| {
+            if (encrypted != null) std.crypto.secureZero(u8, buf);
+            self.alloc.free(buf);
+        };
         var hash = std.hash.XxHash64.init(0);
         var offset: usize = 0;
         while (offset < size) {
@@ -943,7 +1113,7 @@ pub const Store = struct {
             const len = @min(size - offset, window);
             const bytes = if (mapped) |artifact| artifact.bytes[offset..][0..len] else blk: {
                 const buf = scratch.?[0..len];
-                try self.storage.readFileRangeInto(self.alloc, path, offset, buf);
+                if (encrypted) |block| try block.pages.readInto(offset, buf) else try self.storage.readFileRangeInto(self.alloc, path, offset, buf);
                 break :blk buf;
             };
             hash.update(bytes);
@@ -972,12 +1142,11 @@ pub const Store = struct {
 
     pub const StreamingBlock = struct {
         store: *const Store,
-        sink: lsm_backend.storage_io.AtomicWriteSink,
+        sink: protected_block.Sink,
         writer: vector_block.StreamingWriter,
-        active: bool = true,
 
         pub fn deinit(self: *StreamingBlock) void {
-            if (self.active) self.sink.abort();
+            self.sink.deinit();
             self.writer.deinit();
         }
         pub fn flushIfNeeded(self: *StreamingBlock) !void {
@@ -997,7 +1166,6 @@ pub const Store = struct {
 
         fn sealForGeneration(self: *StreamingBlock, pending_parent: ?*bool) !SealedBlock {
             const sealed = try self.encodeReceipt();
-            self.active = false; // finish consumes the sink on failure as well
             if (pending_parent) |pending| {
                 if (try self.sink.finishBeforeParentSync()) pending.* = true;
             } else try self.sink.finish();
@@ -1040,9 +1208,8 @@ pub const Store = struct {
         try self.checkNewGeneration(generation);
         const path = try self.blockPathAlloc(generation, shard);
         defer self.alloc.free(path);
-        var sink = try self.storage.beginAtomicWrite(self.alloc, path);
-        errdefer sink.abort();
-        sink.setCacheIntent(if (warmVectorWritePolicy("all")) .normal else cache_intent);
+        var sink = try protected_block.Sink.init(self.alloc, self.storage, path, self.blockOwner(), generation, shard, if (warmVectorWritePolicy("all")) .normal else cache_intent);
+        errdefer sink.deinit();
         var writer = try vector_block.StreamingWriter.init(self.alloc, &sink, generation, shard, shards, sequence, encoding);
         writer.cluster_projections = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_PROJECTION_CLUSTERING");
         return .{ .store = self, .sink = sink, .writer = writer };
@@ -1213,7 +1380,7 @@ pub const Store = struct {
                     std.meta.eql(old.store.walPrefixBoundary(), self.boundary)) self.wal_reuse else null
             else
                 null;
-            return openInternalWithState(alloc, self.next.storage, self.next.root_dir, true, previous, &self.next, reuse_after, false, validated);
+            return openInternalWithState(alloc, self.next.storage, self.next.root_dir, true, previous, &self.next, reuse_after, false, validated, self.next.directoryScope());
         }
         /// Only immutable names known obsolete at preparation time are
         /// reclaimed here. A directory sweep would race another staged build.
@@ -1379,7 +1546,8 @@ pub const Store = struct {
             if (replace_base and receipt.shard_id != i) return error.IncompleteVectorBlockBase;
             const path = try self.blockPathAlloc(generation, receipt.shard_id);
             defer self.alloc.free(path);
-            if (try self.storage.fileSize(path) != receipt.bytes) return error.MissingVectorBlock;
+            const wire_len = if (self.blockOwner() != null) try protected_block.physicalSize(receipt.bytes) else receipt.bytes;
+            if (try self.storage.fileSize(path) != wire_len) return error.MissingVectorBlock;
             previous_shard = receipt.shard_id;
         }
 
@@ -1499,14 +1667,14 @@ pub const Store = struct {
                 .bounded_float16,
         };
         try next_manifest.validate();
-        const encoded = try next_manifest.encodeAlloc(self.alloc);
+        const encoded = try self.encodeManifest(self.alloc, next_manifest);
         errdefer self.alloc.free(encoded);
         const next_wal_path = try self.walPathAlloc(next_wal_generation);
         defer self.alloc.free(next_wal_path);
         // Allocate post-publication cleanup state before the CURRENT commit
         // point so no allocator failure can make a committed generation look
         // retryable to the caller.
-        if (retained_wals == null) try atomicReplace(self.alloc, self.storage, next_wal_path, next_wal_bytes);
+        if (retained_wals == null) try self.replaceWal(next_wal_path, next_wal_generation, next_wal_bytes);
         const current_path = try self.currentPathAlloc();
         errdefer self.alloc.free(current_path);
         const owned_root = try self.alloc.dupe(u8, self.root_dir);
@@ -1534,6 +1702,7 @@ pub const Store = struct {
             .next = .{
                 .alloc = self.alloc,
                 .storage = self.storage,
+                .directory_owner = self.directory_owner,
                 .root_dir = owned_root,
                 .manifest = next_manifest,
                 .manifest_segments = next_segments,
@@ -1709,33 +1878,14 @@ pub const Store = struct {
         // Create a spool only when its shard receives a record. This removes
         // the 128-file create+sync tax from empty tables and avoids physical
         // files for untouched shards during sparse builds.
-        const spool_initialized = try self.alloc.alloc(bool, options.shard_count);
-        defer self.alloc.free(spool_initialized);
-        @memset(spool_initialized, false);
-
-        const spool_paths = try self.alloc.alloc([]u8, options.shard_count);
-        var path_count: usize = 0;
-        defer {
-            for (spool_paths[0..path_count]) |path| {
-                self.storage.deleteFileAbsolute(path) catch {};
-                self.alloc.free(path);
-            }
-            self.alloc.free(spool_paths);
-        }
-        for (0..options.shard_count) |shard| {
-            const name = try std.fmt.allocPrint(self.alloc, "spool-{d}.tmp", .{shard});
-            defer self.alloc.free(name);
-            spool_paths[shard] = try std.fs.path.join(self.alloc, &.{ self.root_dir, name });
-            path_count += 1;
-        }
+        var build_spools = try BuildSpools.init(self, options.shard_count, null);
+        defer build_spools.deinit();
 
         var stats: BaseBuildStats = .{};
         const ScanContext = struct {
             alloc: Allocator,
-            storage: lsm_backend.Storage,
             buffers: []std.ArrayListUnmanaged(u8),
-            paths: []const []u8,
-            initialized: []bool,
+            spools: *BuildSpools,
             shard_count: u32,
             flush_bytes: usize,
             encoding: vector_block.Encoding,
@@ -1755,15 +1905,7 @@ pub const Store = struct {
             }
 
             fn flush(ctx: *@This(), shard: usize) !void {
-                const buffer = &ctx.buffers[shard];
-                if (buffer.items.len == 0) return;
-                if (!ctx.initialized[shard]) {
-                    // Replace, rather than append to, a stale crash artifact.
-                    try atomicReplace(ctx.alloc, ctx.storage, ctx.paths[shard], &.{});
-                    ctx.initialized[shard] = true;
-                }
-                try ctx.storage.appendFileAbsolute(ctx.alloc, ctx.paths[shard], buffer.items, false);
-                buffer.clearRetainingCapacity();
+                try ctx.spools.flush(shard, &ctx.buffers[shard]);
             }
 
             fn appendVectorRecord(
@@ -1859,10 +2001,8 @@ pub const Store = struct {
         };
         var scan_context: ScanContext = .{
             .alloc = self.alloc,
-            .storage = self.storage,
             .buffers = buffers,
-            .paths = spool_paths,
-            .initialized = spool_initialized,
+            .spools = &build_spools,
             .shard_count = options.shard_count,
             .flush_bytes = options.spool_buffer_bytes,
             .encoding = options.encoding,
@@ -1873,7 +2013,7 @@ pub const Store = struct {
         try doc_store.scanReadTxnWithContext(txn, "", "", .{ .physical_payloads = options.encoding == .artifact_reference }, &scan_context, ScanContext.scan);
         for (0..options.shard_count) |shard| {
             try scan_context.flush(shard);
-            if (spool_initialized[shard]) try self.storage.syncFileContentsAbsolute(spool_paths[shard]);
+            try build_spools.sync(shard);
             // ArrayList.clearRetainingCapacity deliberately made the scan
             // fast, but retaining every shard buffer through the build would
             // add shard_count * spool_buffer_bytes to peak anonymous memory.
@@ -1891,11 +2031,8 @@ pub const Store = struct {
         var staged_count: usize = 0;
         errdefer self.discardStagedBlocks(staged[0..staged_count]);
         for (0..physical_shard_count) |shard| {
-            const spool = if (spool_initialized[shard])
-                try self.storage.readFileAlloc(self.alloc, spool_paths[shard], boundedReadLimit(max_block_bytes))
-            else
-                try self.alloc.alloc(u8, 0);
-            defer self.alloc.free(spool);
+            const spool = try build_spools.read(shard);
+            defer build_spools.free(spool);
             var entries = try parseSpoolEntries(self.alloc, spool, options.encoding);
             defer entries.deinit(self.alloc);
             std.mem.sortUnstable(SpoolEntry, entries.items, {}, SpoolEntry.lessThan);
@@ -1957,12 +2094,41 @@ pub const Store = struct {
         return try std.fs.path.join(self.alloc, &.{ self.root_dir, current_name });
     }
 
+    pub fn encodeManifest(self: *const Store, alloc: Allocator, manifest: vector_manifest.Manifest) ![]u8 {
+        const raw = try manifest.encodeAlloc(alloc);
+        const scope = self.directoryScope() orelse return raw;
+        defer alloc.free(raw);
+        return protected_wal.sealManifest(alloc, scope, raw);
+    }
+
+    pub fn activeWalWireBytes(self: *const Store, path: []const u8, logical: u64) !u64 {
+        return self.walWireBytes(path, self.wal_generation, logical, false);
+    }
+
+    pub fn walWireBytes(self: *const Store, path: []const u8, generation: u64, logical: u64, sealed: bool) !u64 {
+        const scope = self.directoryScope() orelse return logical;
+        const n = std.math.cast(usize, logical) orelse return error.VectorWalTooLarge;
+        const receipt = try protected_wal.read(self.alloc, scope, path, generation, if (sealed) .{ .exact = n } else .{ .prefix = n }, false);
+        defer self.alloc.free(receipt.bytes);
+        return receipt.wire_bytes;
+    }
+
+    fn replaceWal(self: *const Store, path: []const u8, generation: u64, bytes: []const u8) !void {
+        if (self.directory_owner) |*scope| return protected_wal.replace(self.alloc, self.storage, path, scope, generation, bytes);
+        return atomicReplace(self.alloc, self.storage, path, bytes);
+    }
+
     fn walPathAlloc(self: *const Store, generation: u64) ![]u8 {
         return try checkpointWalPathAlloc(self.alloc, self.root_dir, generation);
     }
 
     fn blockPathAlloc(self: *const Store, generation: u64, shard_id: u32) ![]u8 {
         return try checkpointBlockPathAlloc(self.alloc, self.root_dir, generation, shard_id);
+    }
+
+    fn freeWalBytes(self: *const Store, bytes: []u8) void {
+        if (self.directory_owner != null) std.crypto.secureZero(u8, bytes);
+        self.alloc.free(bytes);
     }
 
     fn recoverWal(self: *const Store) !RecoveredWal {
@@ -1982,7 +2148,14 @@ pub const Store = struct {
         if (sealed_bytes > self.wal_committed_bytes or self.wal_committed_bytes > max_wal_bytes) return error.VectorWalTooLarge;
         const active_path = try self.walPathAlloc(self.wal_generation);
         defer self.alloc.free(active_path);
-        const active = if (recover_active)
+        const active = if (self.directory_owner) |*scope| blk: {
+            const mode: protected_wal.ReadMode = if (recover_active) .{ .recover = max_wal_bytes - @as(usize, @intCast(sealed_bytes)) } else .{ .prefix = @intCast(self.wal_committed_bytes - sealed_bytes) };
+            const result = protected_wal.readSource(self.alloc, scope, self.storage, active_path, self.wal_generation, mode) catch |err| switch (err) {
+                error.FileNotFound => if (self.wal_committed_bytes == sealed_bytes) break :blk try self.alloc.alloc(u8, 0) else return err,
+                else => return err,
+            };
+            break :blk result.bytes;
+        } else if (recover_active)
             self.storage.readFileAlloc(self.alloc, active_path, max_wal_bytes - @as(usize, @intCast(sealed_bytes)) + 1) catch |err| switch (err) {
                 error.FileNotFound => if (self.wal_committed_bytes == sealed_bytes) try self.alloc.alloc(u8, 0) else return error.MissingVectorWal,
                 else => return err,
@@ -1990,21 +2163,27 @@ pub const Store = struct {
         else
             try self.storage.readFileRangeAlloc(self.alloc, active_path, 0, @intCast(self.wal_committed_bytes - sealed_bytes));
         if (extents.count == 0) {
-            errdefer self.alloc.free(active);
-            return .{ .alloc = self.alloc, .bytes = active, .replay = try vector_wal.Replay.parse(self.alloc, active) };
+            errdefer self.freeWalBytes(active);
+            return .{ .alloc = self.alloc, .bytes = active, .replay = try vector_wal.Replay.parse(self.alloc, active), .protected = self.directory_owner != null };
         }
-        defer self.alloc.free(active);
+        defer self.freeWalBytes(active);
         const bytes = try self.alloc.alloc(u8, try std.math.add(usize, @intCast(sealed_bytes), active.len));
-        errdefer self.alloc.free(bytes);
+        errdefer self.freeWalBytes(bytes);
         var replay: vector_wal.Replay = .{ .alloc = self.alloc };
         errdefer replay.deinit();
         var pos: usize = 0;
         for (extents.slice()) |extent| {
             const path = try self.walPathAlloc(extent.generation);
             defer self.alloc.free(path);
-            if (try self.storage.fileSize(path) != extent.committed_bytes) return error.InvalidVectorWalExtent;
             const chunk = bytes[pos..][0..@intCast(extent.committed_bytes)];
-            try self.storage.readFileRangeInto(self.alloc, path, 0, chunk);
+            if (self.directory_owner) |*scope| {
+                const plain = (try protected_wal.readSource(self.alloc, scope, self.storage, path, extent.generation, .{ .exact = chunk.len })).bytes;
+                defer self.freeWalBytes(plain);
+                @memcpy(chunk, plain);
+            } else {
+                if (try self.storage.fileSize(path) != extent.committed_bytes) return error.InvalidVectorWalExtent;
+                try self.storage.readFileRangeInto(self.alloc, path, 0, chunk);
+            }
             const first_record = replay.records.items.len;
             try replay.appendExtent(chunk);
             if (replay.committed_bytes != pos + chunk.len or
@@ -2019,7 +2198,7 @@ pub const Store = struct {
         }
         @memcpy(bytes[pos..], active);
         try replay.appendExtent(bytes[pos..]);
-        return .{ .alloc = self.alloc, .bytes = bytes, .replay = replay };
+        return .{ .alloc = self.alloc, .bytes = bytes, .replay = replay, .protected = self.directory_owner != null };
     }
 };
 
@@ -2505,6 +2684,7 @@ pub const Opened = struct {
             // Locations in a reference map address the pinned source blocks.
             // Open those files while retaining the caller's I/O admission.
             const opened = logical.external_payloads orelse logical;
+            if (opened.store.blockOwner() != null) return error.DescriptorAdmissionUnavailable;
             if (opened.blocks.len > opened.store.storage.coldSequentialReaderCapacity())
                 return error.DescriptorAdmissionCapacityTooSmall;
             const paths = try opened.store.alloc.alloc([]const u8, opened.readers.len);
@@ -2613,6 +2793,7 @@ pub const Opened = struct {
 
     pub fn deinit(self: *Opened) void {
         const alloc = self.store.alloc;
+        self.store.freeWalBytes(self.wal_bytes);
         self.store.deinit();
         if (self.shared_catalog) |catalog| catalog.release() else {
             for (self.blocks) |*block| block.deinit(alloc);
@@ -2622,7 +2803,6 @@ pub const Opened = struct {
             alloc.free(self.shard_offsets);
         }
         self.wal.deinit();
-        alloc.free(self.wal_bytes);
         self.wal_order.deinit(alloc);
         if (self.wal_tree) |tree| tree.release();
         self.* = undefined;
@@ -2872,24 +3052,8 @@ pub const Opened = struct {
         defer self.store.alloc.free(buffers);
         for (buffers) |*buffer| buffer.* = .empty;
         defer for (buffers) |*buffer| buffer.deinit(self.store.alloc);
-        const spool_initialized = try self.store.alloc.alloc(bool, destination_count);
-        defer self.store.alloc.free(spool_initialized);
-        @memset(spool_initialized, false);
-        const spool_paths = try self.store.alloc.alloc([]u8, destination_count);
-        var path_count: usize = 0;
-        defer {
-            for (spool_paths[0..path_count]) |path| {
-                self.store.storage.deleteFileAbsolute(path) catch {};
-                self.store.alloc.free(path);
-            }
-            self.store.alloc.free(spool_paths);
-        }
-        for (0..destination_count) |shard| {
-            const name = try std.fmt.allocPrint(self.store.alloc, "compact-{d}-{d}.tmp", .{ generation, shard });
-            defer self.store.alloc.free(name);
-            spool_paths[shard] = try std.fs.path.join(self.store.alloc, &.{ self.store.root_dir, name });
-            path_count += 1;
-        }
+        var build_spools = try BuildSpools.init(&self.store, destination_count, generation);
+        defer build_spools.deinit();
 
         const coverages = try self.store.alloc.alloc(vector_manifest.Coverage, manifest.coverages.len);
         errdefer self.store.alloc.free(coverages);
@@ -2904,24 +3068,15 @@ pub const Opened = struct {
 
         const SpoolContext = struct {
             alloc: Allocator,
-            storage: lsm_backend.Storage,
             buffers: []std.ArrayListUnmanaged(u8),
-            paths: []const []u8,
-            initialized: []bool,
+            spools: *BuildSpools,
             shard_count: u32,
             flush_bytes: usize,
             encoding: vector_block.Encoding,
             decode_scratch: *std.ArrayListUnmanaged(f32),
 
             fn flush(ctx: *@This(), shard: usize) !void {
-                const buffer = &ctx.buffers[shard];
-                if (buffer.items.len == 0) return;
-                if (!ctx.initialized[shard]) {
-                    try atomicReplace(ctx.alloc, ctx.storage, ctx.paths[shard], &.{});
-                    ctx.initialized[shard] = true;
-                }
-                try ctx.storage.appendFileAbsolute(ctx.alloc, ctx.paths[shard], buffer.items, false);
-                buffer.clearRetainingCapacity();
+                try ctx.spools.flush(shard, &ctx.buffers[shard]);
             }
 
             fn append(ctx: *@This(), record: CompactionRecord) !void {
@@ -3005,10 +3160,8 @@ pub const Opened = struct {
         };
         var spool: SpoolContext = .{
             .alloc = self.store.alloc,
-            .storage = self.store.storage,
             .buffers = buffers,
-            .paths = spool_paths,
-            .initialized = spool_initialized,
+            .spools = &build_spools,
             .shard_count = target_shard_count,
             .flush_bytes = spool_buffer_bytes,
             .encoding = encoding,
@@ -3038,7 +3191,7 @@ pub const Opened = struct {
         for (0..destination_count) |shard| {
             try cancellation.check();
             try spool.flush(shard);
-            if (spool_initialized[shard]) try self.store.storage.syncFileContentsAbsolute(spool_paths[shard]);
+            try build_spools.sync(shard);
             buffers[shard].deinit(self.store.alloc);
             buffers[shard] = .empty;
         }
@@ -3049,11 +3202,8 @@ pub const Opened = struct {
         errdefer self.store.discardStagedBlocks(staged[0..staged_count]);
         for (0..destination_count) |shard| {
             try cancellation.check();
-            const spool_bytes = if (spool_initialized[shard])
-                try self.store.storage.readFileAlloc(self.store.alloc, spool_paths[shard], boundedReadLimit(max_block_bytes))
-            else
-                try self.store.alloc.alloc(u8, 0);
-            defer self.store.alloc.free(spool_bytes);
+            const spool_bytes = try build_spools.read(shard);
+            defer build_spools.free(spool_bytes);
             var entries = try parseSpoolEntries(self.store.alloc, spool_bytes, encoding);
             defer entries.deinit(self.store.alloc);
             std.mem.sortUnstable(SpoolEntry, entries.items, {}, SpoolEntry.lessThan);
@@ -3142,7 +3292,7 @@ pub const Opened = struct {
             var previous = manifest.base_generation;
             for (self.readers, self.blocks) |reader, block| {
                 if (reader.generation == manifest.base_generation) continue;
-                delta_bytes += block.bytes().len;
+                delta_bytes += block.len();
                 if (reader.generation != previous) generations += 1;
                 previous = reader.generation;
             }
@@ -3233,12 +3383,10 @@ pub const Opened = struct {
             const encoded = if (profile) clock() else 0;
             if (profile) encode_ns += encoded -| begin;
             if (!serial_control and self.store.storage.vtable.sync_parent_absolute != null and
-                output.sink.vtable.start_file_sync != null and output.sink.vtable.finish_before_parent_sync != null)
+                output.sink.raw.vtable.start_file_sync != null and output.sink.raw.vtable.finish_before_parent_sync != null)
             {
                 const receipt = try output.encodeReceipt();
-                try output.sink.startFileSync();
-                syncing.append(output.sink, receipt);
-                output.active = false;
+                syncing.append(try output.sink.startFileSync(), receipt);
                 if (profile) seal_ns += clock() -| encoded;
                 if (syncing.full()) try syncing.finish(&self.store, &staged, &parent_pending, profile, &seal_ns, &verify_ns);
             } else {
@@ -3307,9 +3455,9 @@ pub const Opened = struct {
             // Reader arrays follow the validated manifest's generation order.
             // Aggregate once, avoiding an O(runs² * shards) directory walk.
             if (runs.items.len != 0 and runs.items[runs.items.len - 1].generation == reader.generation)
-                runs.items[runs.items.len - 1].bytes += block.bytes().len
+                runs.items[runs.items.len - 1].bytes += block.len()
             else
-                try runs.append(self.store.alloc, .{ .generation = reader.generation, .bytes = block.bytes().len });
+                try runs.append(self.store.alloc, .{ .generation = reader.generation, .bytes = block.len() });
         }
         var cut = runs.items.len;
         var size = self.store.wal_committed_bytes;
@@ -3456,6 +3604,33 @@ pub const Opened = struct {
         };
     }
 
+    /// Grow one caller-owned buffer to the largest exact candidate seen by this
+    /// operation. Existing contiguous generations preserve their borrowed view.
+    pub fn getWithReadBuffer(self: *const Opened, key: []const u8, hash: u64, sequence: u64, expected_revision: ?u64, buffer: *std.ArrayList(u8), alloc: Allocator) !vector_block.Lookup {
+        if (self.store.blockOwner() == null and !self.store.storage.vtable.authenticated_immutable_ranges)
+            return self.getHashed(key, hash, sequence, expected_revision);
+        const found = try self.locateHashed(key, hash, sequence, expected_revision);
+        return switch (found) {
+            .missing => .missing,
+            .tombstone => |value| .{ .tombstone = value },
+            .vector => |located| .{ .vector = try self.viewExactWithReadBuffer(located, buffer, alloc) },
+        };
+    }
+
+    /// Resolves an already located value, borrowing resident bytes or reusing
+    /// caller-owned scratch when the backing requires an authenticated range read.
+    pub fn viewExactWithReadBuffer(self: *const Opened, located: LocatedValue, buffer: *std.ArrayList(u8), alloc: Allocator) !vector_block.Value {
+        return self.viewExact(located) catch |err| switch (err) {
+            error.VectorPayloadRequiresScratch => blk: {
+                const needed = try located.exactScratchBytes();
+                if (needed > buffer.capacity) std.crypto.secureZero(u8, buffer.allocatedSlice());
+                try buffer.resize(alloc, needed);
+                break :blk try self.readExactInto(located, buffer.items);
+            },
+            else => return err,
+        };
+    }
+
     /// Resolves a key once without touching either immutable payload plane.
     /// The returned location is valid only while this Opened generation is
     /// retained; read methods reject accidental use with a different reader.
@@ -3468,7 +3643,8 @@ pub const Opened = struct {
         };
         if (encoding != .artifact_reference) return found;
         // Only the small authenticated identity touches the reference map's mmap.
-        const ref = try self.viewExact(found.vector);
+        var reference: [32]u8 = undefined;
+        const ref = try self.readExactInto(found.vector, &reference);
         const source = self.external_payloads.?;
         if (ref.bytes.len != 32) return error.InvalidVectorReference;
         const digest_hash = vector_block.keyHash(ref.bytes);
@@ -3752,7 +3928,7 @@ pub const Opened = struct {
         if (result != .hit) {
             const fill = result == .admit or group.items.len > 1;
             origin = if (fill) first.page else start;
-            const read_end = if (fill) @min(first.block.bytes().len, first.page + page.len) else end;
+            const read_end = if (fill) @min(first.block.len(), first.page + page.len) else end;
             first.block.readAllAt(page[0 .. read_end - origin], origin) catch |err| {
                 for (group.items) |item| item.request.err = err;
                 return;
@@ -3781,7 +3957,7 @@ pub const Opened = struct {
         const location = located.location;
         if (request.scratch.len < location.vector_len) return error.BufferTooSmall;
         const block = self.blocks[located.reader_index];
-        if (location.vector_offset > block.bytes().len or location.vector_len > block.bytes().len - location.vector_offset) return error.EndOfStream;
+        if (location.vector_offset > block.len() or location.vector_len > block.len() - location.vector_offset) return error.EndOfStream;
         const page = location.vector_offset / resource_manager_mod.ProjectionPageCache.page_size * resource_manager_mod.ProjectionPageCache.page_size;
         if (location.vector_len > resource_manager_mod.ProjectionPageCache.page_size - (location.vector_offset - page)) return null;
         return .{ .request = request, .block = block, .location = location, .page = page };
@@ -3860,13 +4036,7 @@ pub const Opened = struct {
             .wal => |value| .{ .located = located, .value = value },
             .block => |block| blk: {
                 _ = try self.readerForLocated(block.reader_index, block.reader_generation, block.reader_shard_id);
-                const payload = self.blocks[block.reader_index].bytes();
-                if (block.location.vector_offset > payload.len or
-                    block.location.vector_len > payload.len - block.location.vector_offset)
-                {
-                    return error.CorruptedVectorBlock;
-                }
-                const vector_bytes = payload[block.location.vector_offset..][0..block.location.vector_len];
+                const vector_bytes = try self.readers[block.reader_index].borrowPayload(block.location.vector_offset, block.location.vector_len);
                 break :blk .{
                     .located = located,
                     .value = try block.location.projectionValueFromPayload(vector_bytes),
@@ -3995,16 +4165,7 @@ pub const Opened = struct {
             .wal => projection.value,
             .block => |block| blk: {
                 _ = try self.readerForLocated(block.reader_index, block.reader_generation, block.reader_shard_id);
-                const payload = self.blocks[block.reader_index].bytes();
-                if (block.location.residual_offset > payload.len or
-                    block.location.residual_len > payload.len - block.location.residual_offset)
-                {
-                    return error.CorruptedVectorBlock;
-                }
-                const residual_bytes = if (block.location.residual_len == 0)
-                    &.{}
-                else
-                    payload[block.location.residual_offset..][0..block.location.residual_len];
+                const residual_bytes = try self.readers[block.reader_index].borrowPayload(block.location.residual_offset, block.location.residual_len);
                 break :blk try block.location.completeProjection(projection.value, residual_bytes);
             },
         };
@@ -4058,7 +4219,9 @@ pub const Opened = struct {
 
     fn exactMappedEnabled(self: *const Opened, located: LocatedValue) bool {
         const manager = self.resource_manager orelse return false;
-        return manager.dense_exact_mapped and located == .block and located.block.location.encoding == .float32;
+        if (!manager.dense_exact_mapped or located != .block or located.block.location.encoding != .float32) return false;
+        const store = &(located.block.owner orelse self).store;
+        return store.blockOwner() == null and !store.storage.vtable.authenticated_immutable_ranges;
     }
 
     // Mapped float32 batches can range from already resident to one fault per
@@ -4987,7 +5150,7 @@ const CompactionMerge = struct {
         pub fn read(self: *ReadWindow, alloc: Allocator, block: RetainedBlock, offset: usize, len: usize, target: usize) ![]const u8 {
             if (self.identity == block.shared.identity and offset >= self.start and offset - self.start <= self.valid and len <= self.valid - (offset - self.start))
                 return self.bytes[offset - self.start ..][0..len];
-            const block_len = block.bytes().len;
+            const block_len = block.len();
             if (offset > block_len or len > block_len - offset) return error.EndOfStream;
             const start = std.mem.alignBackward(usize, offset, 4096);
             const needed = offset - start + len;
@@ -5335,16 +5498,6 @@ fn baseSegmentCount(manifest: vector_manifest.Manifest) usize {
     return if (manifest.hasPhysicalBase()) @intCast(manifest.shard_count) else 0;
 }
 
-fn openInternal(
-    alloc: Allocator,
-    storage: lsm_backend.Storage,
-    root_dir: []const u8,
-    retain_blocks: bool,
-    previous: ?*const Opened,
-) !Opened {
-    return openInternalWithState(alloc, storage, root_dir, retain_blocks, previous, null, null, false, &.{});
-}
-
 fn openInternalWithState(
     alloc: Allocator,
     storage: lsm_backend.Storage,
@@ -5355,31 +5508,48 @@ fn openInternalWithState(
     reuse_wal: ?Store.WalReuse,
     read_only: bool,
     validated: []const ValidatedBlock,
+    directory_owner: ?*const lsm_backend.WalProtection,
 ) !Opened {
+    if (directory_owner != null and !storage.supportsHostPathGenerationPublication() and
+        (!read_only or !storage.vtable.authenticated_immutable_ranges)) return error.UnsupportedVectorBlockStorage;
     var store: Store = if (prepared) |state| try state.clone(alloc) else blk: {
         const owned_root = try alloc.dupe(u8, root_dir);
         errdefer alloc.free(owned_root);
         if (!read_only) try storage.createDirPath(owned_root);
-        break :blk .{ .alloc = alloc, .storage = storage, .root_dir = owned_root };
+        break :blk .{ .alloc = alloc, .storage = storage, .root_dir = owned_root, .directory_owner = if (directory_owner) |scope| scope.* else null };
     };
     errdefer store.deinit();
 
     if (prepared == null) {
         const current_path = try store.currentPathAlloc();
         defer alloc.free(current_path);
-        const current = storage.readFileAlloc(alloc, current_path, max_manifest_bytes) catch |err| switch (err) {
+        var fresh = false;
+        const current = storage.readFileAlloc(alloc, current_path, max_manifest_bytes + if (directory_owner != null) protected_wal.manifest_overhead else @as(usize, 0)) catch |err| switch (err) {
             error.FileNotFound => blk: {
                 if (read_only) return error.MissingVectorBlockManifest;
                 const wal_path = try store.walPathAlloc(1);
                 defer alloc.free(wal_path);
+                // A concurrent initial build can already have staged blocks or
+                // empty WAL generations before the first CURRENT publication.
+                // Preserve any existing transaction log at the initial path.
+                if (directory_owner != null) {
+                    const initial = storage.fileSize(wal_path) catch |size_err| switch (size_err) {
+                        error.FileNotFound => 0,
+                        else => return size_err,
+                    };
+                    if (initial != 0) return error.MissingVectorBlockManifest;
+                }
                 try atomicReplace(alloc, storage, wal_path, &.{});
+                fresh = true;
                 break :blk try alloc.alloc(u8, 0);
             },
             else => return err,
         };
-        defer alloc.free(current);
+        defer store.freeWalBytes(current);
+        if (directory_owner != null and !fresh and current.len == 0) return error.InvalidVectorBlockManifest;
         if (current.len != 0) {
-            var decoded = try vector_manifest.decodeAlloc(alloc, current);
+            const manifest = if (directory_owner) |scope| try protected_wal.openManifest(scope, current) else current;
+            var decoded = try vector_manifest.decodeAlloc(alloc, manifest);
             store.manifest_segments = decoded.owned_segments;
             decoded.owned_segments = &.{};
             store.manifest_coverages = decoded.owned_coverages;
@@ -5478,7 +5648,7 @@ fn openInternalWithState(
     defer alloc.free(wal_path);
     const recovered = try store.readWal(true);
     var wal_bytes = recovered.bytes;
-    errdefer alloc.free(wal_bytes);
+    errdefer store.freeWalBytes(wal_bytes);
     var wal = recovered.replay;
     var wal_owned = true;
     errdefer if (wal_owned) wal.deinit();
@@ -5499,6 +5669,7 @@ fn openInternalWithState(
     }
     if (wal_bytes.len != wal.committed_bytes) {
         const len = wal.committed_bytes;
+        if (store.directory_owner != null) std.crypto.secureZero(u8, wal_bytes[len..]);
         if (alloc.resize(wal_bytes, len)) {
             wal_bytes = if (len == 0) &.{} else wal_bytes[0..len];
             wal.valid_bytes = len;
@@ -5506,12 +5677,12 @@ fn openInternalWithState(
             wal.deinit();
             wal_owned = false;
             const committed = try alloc.dupe(u8, wal_bytes[0..len]);
-            alloc.free(wal_bytes);
+            store.freeWalBytes(wal_bytes);
             wal_bytes = committed;
             wal = try vector_wal.Replay.parse(alloc, wal_bytes);
             wal_owned = true;
         }
-        if (!read_only) try atomicReplace(alloc, storage, wal_path, wal_bytes[sealed_bytes..]);
+        if (!read_only) try store.replaceWal(wal_path, store.wal_generation, wal_bytes[sealed_bytes..]);
     } else if (prepared == null and !read_only and wal.committed_bytes > sealed_bytes) {
         // A complete frame may still be in the page cache after failed sync.
         // Establish durability before a writable owner can reuse that payload.
@@ -5615,7 +5786,7 @@ fn reusableBlockIndex(previous: *const Opened, descriptor: vector_manifest.Segme
     const index = previous.readerIndexForGenerationShard(descriptor.generation, descriptor.shard_id) orelse return null;
     const reader = previous.readers[index];
     if (reader.covered_source_sequence != descriptor.covered_source_sequence or
-        previous.blocks[index].bytes().len != descriptor.bytes or
+        previous.blocks[index].len() != descriptor.bytes or
         reader.admissionChecksum() != descriptor.admission_checksum) return null;
     return index;
 }
@@ -5731,7 +5902,7 @@ pub const ValidatedBlock = struct {
     reader: vector_block.Reader,
 
     fn matches(self: @This(), descriptor: vector_manifest.Segment) bool {
-        return self.block.bytes().len == descriptor.bytes and
+        return self.block.len() == descriptor.bytes and
             self.reader.generation == descriptor.generation and self.reader.shard_id == descriptor.shard_id and
             self.reader.covered_source_sequence == descriptor.covered_source_sequence and
             self.reader.admissionChecksum() == descriptor.admission_checksum;
@@ -5750,6 +5921,7 @@ pub fn validateStagedBlock(store: *const Store, staged: StagedBlock) !ValidatedB
 /// Workers only inspect pinned immutable bytes and write disjoint reader slots.
 /// A stale descriptor or unavailable mapping takes the normal refresh/read path.
 fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vector_block.Reader) !bool {
+    if (store.blockOwner() != null) return false;
     var mapped: usize = 0;
     var admitted = false;
     defer if (!admitted) {
@@ -5789,6 +5961,26 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
 fn readBlockValidated(store: *const Store, descriptor: vector_manifest.Segment) !ValidatedBlock {
     const path = try store.blockPathAlloc(descriptor.generation, descriptor.shard_id);
     defer store.alloc.free(path);
+    if (store.blockOwner()) |owner| {
+        if (descriptor.bytes > max_block_bytes) return error.VectorBlockTooLarge;
+        const protected = try protected_block.Block.open(store.alloc, store.storage, path, owner, descriptor.generation, descriptor.shard_id, descriptor.bytes);
+        errdefer protected.destroy(store.alloc);
+        const reader = protected.directory.reader;
+        if (reader.generation != descriptor.generation or reader.shard_id != descriptor.shard_id or
+            reader.covered_source_sequence != descriptor.covered_source_sequence or reader.admissionChecksum() != descriptor.admission_checksum)
+            return error.VectorBlockDescriptorMismatch;
+        return .{ .block = try RetainedBlock.init(store.alloc, .{ .protected = protected }), .reader = reader };
+    }
+    if (store.storage.vtable.authenticated_immutable_ranges) {
+        if (descriptor.bytes > max_block_bytes) return error.VectorBlockTooLarge;
+        const range = try RetainedBlock.RangeBlock.open(store.alloc, store.storage, path, descriptor.bytes);
+        errdefer range.destroy(store.alloc);
+        const reader = range.directory.reader;
+        if (reader.generation != descriptor.generation or reader.shard_id != descriptor.shard_id or
+            reader.covered_source_sequence != descriptor.covered_source_sequence or reader.admissionChecksum() != descriptor.admission_checksum)
+            return error.VectorBlockDescriptorMismatch;
+        return .{ .block = try RetainedBlock.init(store.alloc, .{ .ranges = range }), .reader = reader };
+    }
     const mapped = store.storage.mapValidatedImmutableArtifact(store.alloc, path, false, descriptor, vector_block.Reader, validateBlockBytes) catch |err| switch (err) {
         error.FileNotFound => return error.MissingVectorBlock,
         error.EmptySegment => return error.VectorBlockDescriptorMismatch,
@@ -6204,7 +6396,7 @@ test "vector block positional lookup reads mmap payload through admitted descrip
     defer opened.deinit();
     switch (opened.blocks[0].shared.payload) {
         .mapped => {},
-        .heap => return error.ExpectedMappedVectorBlock,
+        .heap, .protected, .ranges => return error.ExpectedMappedVectorBlock,
     }
     var payload_scratch: [256]u8 = undefined;
     const located = (try opened.locateHashed(
@@ -7812,7 +8004,7 @@ test "vector block streaming delta merge skips superseded corruption and preserv
     var old = try Store.openWithBlocks(a, memory.storage(), root);
     defer old.deinit();
     var input_budget = old.store.wal_committed_bytes;
-    for (old.blocks[old.blocks.len - 3 ..]) |block| input_budget += block.bytes().len;
+    for (old.blocks[old.blocks.len - 3 ..]) |block| input_budget += block.len();
     const selected = (try old.selectCheckpointTierSuffix(input_budget)).?;
     defer a.free(selected);
     try std.testing.expectEqual(@as(usize, 3), selected.len);
@@ -8257,6 +8449,252 @@ test "storage.vector_block_store offline recovery requires the original artifact
     try std.testing.expectError(error.BlockAlreadyHealthy, recovery.recover(no_heap.allocator(), io, output, dir, dir, input));
     try tmp.dir.writeFile(io, .{ .sub_path = "damaged.afvb", .data = "" });
     try std.testing.expectError(error.CorruptedVectorBlock, recovery.recover(a, io, input, dir, dir, output));
+}
+
+test "enrolled vector WAL protects sealed and active vectors and restores an exact ciphertext prefix" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "live", .default_dir);
+    try tmp.dir.createDir(io, "cut", .default_dir);
+    const root = try tmp.dir.realPathFileAlloc(io, "live", a);
+    defer a.free(root);
+    const cut = try tmp.dir.realPathFileAlloc(io, "cut", a);
+    defer a.free(cut);
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(83), @splat(71));
+    defer parent.deinit();
+    parent.write_suite = .aes256_gcm;
+    var other = lsm_backend.WalProtection.initForDirectory(io, &@splat(82), @splat(71));
+    defer other.deinit();
+    const marker = "private-vector-patient-unique";
+    const values = try a.alloc(f32, 20_000);
+    defer a.free(values);
+    for (values, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i + 1)) * 0.731;
+    {
+        var writer = try Store.openWriter(a, storage, root, &parent);
+        defer writer.deinit();
+        try writer.publishEmptyBase(1, 0, .{ .shard_count = 1 });
+        try writer.appendBatch(0, &.{.{ .kind = .upsert, .key = marker, .source_sequence = 1, .revision = 1, .vector = values }}, 1, .{});
+        const logical = writer.wal_committed_bytes;
+        const path = try writer.walPathAlloc(writer.wal_generation);
+        defer a.free(path);
+        const wire = try writer.activeWalWireBytes(path, logical);
+        try std.testing.expect(wire > logical);
+        try writer.appendBatch(1, &.{.{ .kind = .upsert, .key = "later-patient", .source_sequence = 2, .revision = 1, .vector = &.{7} }}, 2, .{});
+        try std.testing.expect(try storage.fileSize(path) > wire);
+        try std.testing.expectEqual(wire, try writer.activeWalWireBytes(path, logical));
+        const captured = try storage.readFileRangeAlloc(a, path, 0, @intCast(wire));
+        defer a.free(captured);
+        try std.testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, captured[4..6], .little));
+        try std.testing.expect(std.mem.indexOf(u8, captured, marker) == null);
+        try std.testing.expect(std.mem.indexOf(u8, captured, std.mem.sliceAsBytes(values[0..8])) == null);
+        var receipt = writer.manifest.?;
+        receipt.wal_committed_bytes = logical;
+        const current = try writer.encodeManifest(a, receipt);
+        defer a.free(current);
+        try tmp.dir.writeFile(io, .{ .sub_path = "cut/CURRENT", .data = current });
+        const cut_wal = try checkpointWalPathAlloc(a, cut, writer.wal_generation);
+        defer a.free(cut_wal);
+        try storage.writeFileAbsolute(cut_wal, captured);
+        for (receipt.segments) |segment| {
+            const from = try checkpointBlockPathAlloc(a, root, segment.generation, segment.shard_id);
+            defer a.free(from);
+            const to = try checkpointBlockPathAlloc(a, cut, segment.generation, segment.shard_id);
+            defer a.free(to);
+            try std.Io.Dir.hardLink(.cwd(), from, .cwd(), to, io, .{});
+        }
+        try std.testing.expect(try writer.sealWal());
+        try writer.appendCoverage(2, 3, .{});
+        const active = try writer.walPathAlloc(writer.wal_generation);
+        defer a.free(active);
+        try storage.appendFileAbsolute(a, active, "AFV", false);
+    }
+    try std.testing.expectError(error.AuthenticationFailed, Store.openReaders(a, storage, cut, &other, true, null));
+    {
+        var snap = try Store.openReaders(a, storage, cut, &parent, true, null);
+        defer snap.deinit();
+        try std.testing.expectEqual(@as(u64, 1), snap.store.covered_source_sequence);
+        try std.testing.expectEqualSlices(f32, values, (try snap.get(marker, 1, 1)).vector.vectorView().?);
+    }
+    {
+        var live = try Store.openReaders(a, storage, root, &parent, false, null);
+        defer live.deinit();
+        try std.testing.expectEqual(@as(u64, 3), live.store.covered_source_sequence);
+        try std.testing.expectEqualSlices(f32, &.{7}, (try live.get("later-patient", 3, 1)).vector.vectorView().?);
+        const extent = live.store.manifest.?.sealed_wals.slice()[0];
+        const path = try live.store.walPathAlloc(extent.generation);
+        defer a.free(path);
+        var file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+        defer file.close(io);
+        var byte: [1]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 1), try file.readPositionalAll(io, &byte, 79));
+        byte[0] ^= 1;
+        try file.writePositionalAll(io, &byte, 79);
+    }
+    try std.testing.expectError(error.AuthenticationFailed, Store.openReaders(a, storage, root, &parent, true, null));
+}
+
+test "enrolled immutable vector blocks authenticate compact metadata and decode only selected payload pages" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    var owner = lsm_backend.WalProtection.initForDirectory(io, &@splat(69), @splat(13));
+    defer owner.deinit();
+    owner.index_format = .vector_blocks;
+    const marker = "private-patient-immutable-dense-vector";
+    const vector = try a.alloc(f32, 65536);
+    defer a.free(vector);
+    for (vector, 0..) |*v, i| v.* = @floatFromInt(i);
+    {
+        var store = try Store.openWriter(a, storage, root, &owner);
+        defer store.deinit();
+        var block = try store.beginStreamingBlock(1, 0, 0, 1, .float32);
+        defer block.deinit();
+        try block.writer.page.appendVector(marker, 0, 1, vector);
+        const staged = try block.finish();
+        try store.publishStagedGeneration(1, 0, &.{staged}, true);
+    }
+    const path = try checkpointBlockPathAlloc(a, root, 1, 0);
+    defer a.free(path);
+    {
+        const wire = try storage.readFileAlloc(a, path, 1024 * 1024);
+        defer a.free(wire);
+        try std.testing.expect(std.mem.indexOf(u8, wire, marker) == null);
+        try std.testing.expect(std.mem.indexOf(u8, wire, std.mem.sliceAsBytes(vector[100..128])) == null);
+    }
+    var wrong = lsm_backend.WalProtection.initForDirectory(io, &@splat(68), @splat(13));
+    defer wrong.deinit();
+    const logical_size = blk: {
+        var valid = try Store.openReaders(a, storage, root, &owner, true, null);
+        defer valid.deinit();
+        const block = valid.blocks[0].shared.payload.protected;
+        try std.testing.expect(block.directory.bytes.len < 1024);
+        try std.testing.expectEqual(@as(usize, 0), block.tiny.len);
+        try std.testing.expectEqualStrings(marker, valid.readers[0].sourceIdentityAt(0).key);
+        var buffer: std.ArrayList(u8) = .empty;
+        defer buffer.deinit(a);
+        const found = (try valid.getWithReadBuffer(marker, vector_block.keyHash(marker), 0, 1, &buffer, a)).vector;
+        try std.testing.expectEqualSlices(f32, vector, found.vectorView().?);
+        break :blk block.pages.length;
+    };
+    try std.testing.expectError(error.AuthenticationFailed, protected_block.Block.open(a, storage, path, &wrong, 1, 0, logical_size));
+    try std.testing.expectError(error.AuthenticationFailed, protected_block.Block.open(a, storage, path, &owner, 2, 0, logical_size));
+    try std.testing.expectError(error.AuthenticationFailed, protected_block.Block.open(a, storage, path, &owner, 1, 1, logical_size));
+    {
+        const wire = try storage.readFileAlloc(a, path, 1024 * 1024);
+        defer a.free(wire);
+        wire[64 * 1024] ^= 1;
+        try tmp.dir.writeFile(io, .{ .sub_path = "block-1-0.afvb", .data = wire });
+    }
+    var damaged = try Store.openReaders(a, storage, root, &owner, true, null);
+    defer damaged.deinit();
+    var buffer: std.ArrayList(u8) = .empty;
+    defer buffer.deinit(a);
+    try std.testing.expectError(error.AuthenticationFailed, damaged.getWithReadBuffer(marker, vector_block.keyHash(marker), 0, 1, &buffer, a));
+}
+
+test "enrolled vector block tiered checkpoint seals both shards before publication" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    var owner = lsm_backend.WalProtection.initForDirectory(io, &@splat(61), @splat(13));
+    defer owner.deinit();
+    owner.index_format = .vector_blocks;
+
+    const first = "checkpoint-private-vector-first";
+    const second = for ([_][]const u8{ "checkpoint-private-vector-second", "checkpoint-private-vector-third", "checkpoint-private-vector-fourth" }) |candidate| {
+        if ((vector_block.keyHash(first) ^ vector_block.keyHash(candidate)) & 1 != 0) break candidate;
+    } else return error.TestUnexpectedResult;
+    {
+        var writer = try Store.openWriter(a, storage, root, &owner);
+        defer writer.deinit();
+        try writer.publishEmptyBase(1, 0, .{ .shard_count = 2, .encoding = .float32 });
+        try writer.appendBatch(1, &.{
+            .{ .kind = .upsert, .key = first, .source_sequence = 1, .revision = 1, .vector = &.{ 3, 5 } },
+            .{ .kind = .upsert, .key = second, .source_sequence = 1, .revision = 1, .vector = &.{ 7, 11 } },
+        }, 1, .{});
+    }
+    {
+        var opened = try Store.openReaders(a, storage, root, &owner, false, null);
+        defer opened.deinit();
+        try std.testing.expect(try opened.checkpointWalToDelta(true));
+    }
+    var reopened = try Store.openReaders(a, storage, root, &owner, true, null);
+    defer reopened.deinit();
+    const manifest = reopened.store.manifest.?;
+    try std.testing.expectEqual(@as(u64, 2), manifest.latest_generation);
+    var buffer: std.ArrayList(u8) = .empty;
+    defer {
+        std.crypto.secureZero(u8, buffer.allocatedSlice());
+        buffer.deinit(a);
+    }
+    for ([_][]const u8{ first, second }, [_][]const f32{ &.{ 3, 5 }, &.{ 7, 11 } }) |key, expected| {
+        const hash = vector_block.keyHash(key);
+        const shard: u32 = @intCast(hash & 1);
+        const path = try checkpointBlockPathAlloc(a, root, manifest.latest_generation, shard);
+        defer a.free(path);
+        const wire = try storage.readFileAlloc(a, path, 1024 * 1024);
+        defer a.free(wire);
+        try std.testing.expect(std.mem.indexOf(u8, wire, key) == null);
+        const lookup = try reopened.getWithReadBuffer(key, hash, 1, 1, &buffer, a);
+        try std.testing.expectEqualSlices(f32, expected, lookup.vector.vectorView().?);
+    }
+}
+
+test "enrolled immutable vector builds seal concurrent shard spools and fail on a modified spill" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    var owner = lsm_backend.WalProtection.initForDirectory(io, &@splat(63), @splat(9));
+    defer owner.deinit();
+    owner.index_format = .vector_blocks;
+    var store = try Store.openWriter(a, storage, root, &owner);
+    defer store.deinit();
+    var first = try BuildSpools.init(&store, 2, null);
+    defer first.deinit();
+    var second = try BuildSpools.init(&store, 2, 17);
+    defer second.deinit();
+    try std.testing.expect(!std.mem.eql(u8, first.paths[0], second.paths[0]));
+    const marker = "vector-build-private-row";
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(a);
+    try data.appendNTimes(a, 55, 72000);
+    try data.appendSlice(a, marker);
+    try first.flush(0, &data);
+    try data.appendSlice(a, marker);
+    try first.flush(0, &data);
+    try first.sync(0);
+    const wire = try storage.readFileAlloc(a, first.paths[0], 1024 * 1024);
+    defer a.free(wire);
+    try std.testing.expect(std.mem.indexOf(u8, wire, marker) == null);
+    const recovered = try first.read(0);
+    defer first.free(recovered);
+    try std.testing.expectEqualStrings(marker ++ marker, recovered[72000..]);
+    wire[512] ^= 1;
+    try atomicReplace(a, storage, first.paths[0], wire);
+    try std.testing.expectError(error.AuthenticationFailed, first.read(0));
 }
 
 test "vector block streaming rejects damaged payload before replacing the committed WAL" {

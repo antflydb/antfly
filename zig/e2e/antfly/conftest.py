@@ -1313,8 +1313,10 @@ class StatefulAntflyServer:
         auth_enabled: bool = False,
         data_config: dict | None = None,
         metadata_config: dict | None = None,
+        metadata_binary: str | None = None,
     ):
         self.binary = binary
+        self.metadata_binary = metadata_binary
         self.host = host
         self.auth_enabled = auth_enabled
         self.metadata_admin_url: str | None = None
@@ -1385,7 +1387,7 @@ class StatefulAntflyServer:
             self.metadata_log_file = self.metadata_log_path.open("w")
             self.data_log_file = self.data_log_path.open("w")
         metadata_command = _metadata_command(
-            self.binary,
+            self.metadata_binary or self.binary,
             host=self.host,
             raft_port=self.metadata_port,
             admin_port=self.metadata_admin_port,

@@ -704,6 +704,18 @@ fn appendFrame(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), record: Recor
     std.mem.writeInt(u32, frame[checksum_offset..checksum_body_offset], Crc32.hash(frame[checksum_body_offset..]), .big);
 }
 
+/// A rebased sealed WAL must still end each encrypted extent at a commit
+/// boundary so a native checkpoint can pin any complete transaction prefix.
+pub fn committedTransactionLen(bytes: []const u8) !usize {
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const frame = (try decodeFrame(bytes[offset..])) orelse return error.InvalidPostingWalBoundary;
+        offset += frame.frame_len;
+        if (frame.record.kind == .commit) return offset;
+    }
+    return error.InvalidPostingWalBoundary;
+}
+
 fn decodeFrame(bytes: []const u8) !?DecodedFrame {
     if (bytes.len < checksum_body_offset) return null;
     if (std.mem.readInt(u32, bytes[0..4], .big) != magic) return error.BadPostingWalMagic;

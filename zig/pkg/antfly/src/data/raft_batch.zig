@@ -151,6 +151,7 @@ fn encodeWithStorageOwnerDescriptorOwned(
     req: db_mod.types.BatchRequest,
     descriptor: ?descriptor_contract.Descriptor,
 ) ![]u8 {
+    if (descriptor) |owner| if (owner.table_storage) |settings| try settings.requireServerPrimaryAvailable();
     if (internal_batch_forwarding.graphTransactionProtocol(req)) |required| {
         if (protocol_version < required) return error.UnsupportedRaftBatchProtocolVersion;
     }
@@ -158,6 +159,9 @@ fn encodeWithStorageOwnerDescriptorOwned(
         return error.UnsupportedRaftBatchProtocolVersion;
     if (try @import("../common/data_raft_protocol.zig").completionProtocolVersion(alloc, req)) |required| if (protocol_version < required)
         return error.UnsupportedRaftBatchProtocolVersion;
+    if (@import("../common/data_raft_protocol.zig").contextArtifactProtocolVersion(req)) |required| {
+        if (protocol_version < required) return error.UnsupportedRaftBatchProtocolVersion;
+    }
     if (req.commit_requires == .direct_enrichments and req.prepared_enrichments_json == null) return error.InvalidBatchRequest;
     const batch_json = try batch_api.encodeBatchRequest(alloc, req);
     defer alloc.free(batch_json);
@@ -193,6 +197,7 @@ fn cloneStorageOwnerDescriptor(
     alloc: std.mem.Allocator,
     descriptor: descriptor_contract.Descriptor,
 ) !OwnedStorageOwnerDescriptor {
+    if (descriptor.table_storage) |settings| try settings.requireServerPrimaryAvailable();
     const schema_json = try alloc.dupe(u8, descriptor.schema_json);
     errdefer alloc.free(schema_json);
     const indexes_json = try alloc.dupe(u8, descriptor.indexes_json);
@@ -322,6 +327,9 @@ fn decodeBatchValue(alloc: std.mem.Allocator, value: std.json.Value) !OwnedRepli
         try batch_api.parseInternalBatchValue(alloc, batch_value);
     errdefer batch.deinit(alloc);
     if (exact_prepare and !isFrozenPrepare(batch.req)) return error.InvalidReplicatedBatch;
+    if (@import("../common/data_raft_protocol.zig").contextArtifactProtocolVersion(batch.req)) |required| {
+        if (protocol_version < required) return error.UnsupportedRaftBatchProtocolVersion;
+    }
     if (try @import("../common/data_raft_protocol.zig").completionProtocolVersion(alloc, batch.req)) |required| if (protocol_version < required)
         return error.UnsupportedRaftBatchProtocolVersion;
     if (internal_batch_forwarding.graphTransactionProtocol(batch.req)) |required| {
@@ -808,6 +816,22 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u64, 42), transition.receiver_group_id);
         }
 
+        test "raft protocol barrier rejects a managed primary key policy before encoding row values" {
+            const descriptor: descriptor_contract.Descriptor = .{
+                .lsm_root_generation = 1,
+                .table_storage = .{ .primary_key_policy_id = .{ .bytes = @splat(1) } },
+                .identity = .{ .table_id = 7, .shard_id = 42, .range_id = 4200 },
+            };
+            try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, encodeWithStorageOwnerDescriptor(
+                std.testing.allocator,
+                "docs",
+                .{ .writes = &.{.{ .key = "private", .value = "private" }} },
+                descriptor,
+            ));
+            try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, descriptor.requireRaftLocalPrimary());
+            try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, cloneStorageOwnerDescriptor(std.testing.allocator, descriptor));
+        }
+
         test "raft batch round trips deterministic storage owner descriptor" {
             const descriptor = descriptor_contract.Descriptor{
                 .lsm_root_generation = 9,
@@ -925,6 +949,77 @@ test "raft protocol barrier source replication rejects an older encoder" {
     try std.testing.expectEqual(@as(?u16, required), internal_batch_forwarding.externalTransactionProtocol(req));
     if (protocol_version < required)
         try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, encode(a, "rows", req));
+}
+
+test "raft protocol barrier classifies inherited context publication intents" {
+    const a = std.testing.allocator;
+    const protocol = @import("../common/data_raft_protocol.zig");
+    var req: db_mod.types.BatchRequest = .{ .context_dependency = .{
+        .puts = &.{.{ .key = "01", .value = "02" }},
+    } };
+    try std.testing.expectEqual(@as(?u16, null), protocol.contextArtifactProtocolVersion(req));
+    req.context_dependency.?.carries_inherited_audience = true;
+    const required = protocol.batch_inherited_context_audience_protocol_version;
+    try std.testing.expectEqual(@as(?u16, required), protocol.contextArtifactProtocolVersion(req));
+    if (protocol_version < required) {
+        try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, encode(a, "rows", req));
+        return;
+    }
+    const raw = try encode(a, "rows", req);
+    defer a.free(raw);
+    var decoded = try decode(a, raw);
+    defer decoded.deinit(a);
+    try std.testing.expect(decoded.batch.req.context_dependency.?.carries_inherited_audience);
+    req.context_dependency.?.carries_row_digests = true;
+    const row_version = protocol.batch_context_row_evidence_protocol_version;
+    try std.testing.expectEqual(@as(?u16, row_version), protocol.contextArtifactProtocolVersion(req));
+    if (protocol_version < row_version) {
+        try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, encode(a, "rows", req));
+    } else {
+        const row_wire = try encode(a, "rows", req);
+        defer a.free(row_wire);
+        var row_entry = try decode(a, row_wire);
+        defer row_entry.deinit(a);
+        try std.testing.expect(row_entry.batch.req.context_dependency.?.carries_row_digests);
+    }
+
+    req.context_dependency.?.carries_inherited_rows = true;
+    const inherited_rows_version = protocol.batch_context_inherited_rows_protocol_version;
+    try std.testing.expectEqual(@as(?u16, inherited_rows_version), protocol.contextArtifactProtocolVersion(req));
+    if (protocol_version < inherited_rows_version) {
+        try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, encode(a, "rows", req));
+        return;
+    }
+    const inherited_wire = try encode(a, "rows", req);
+    defer a.free(inherited_wire);
+    var inherited_entry = try decode(a, inherited_wire);
+    defer inherited_entry.deinit(a);
+    try std.testing.expect(inherited_entry.batch.req.context_dependency.?.carries_inherited_rows);
+}
+
+test "raft protocol barrier classifies journaled artifact upload stages" {
+    const alloc = std.testing.allocator;
+    const protocol = @import("../common/data_raft_protocol.zig");
+    var req: db_mod.types.BatchRequest = .{ .artifact_publication_transport = .{
+        .action = .chunk,
+        .namespace = @splat(1),
+        .publication_digest = @splat(2),
+        .manifest_root = @splat(3),
+        .chunk_base64 = "YQ==",
+    } };
+    try std.testing.expectEqual(@as(?u16, null), protocol.contextArtifactProtocolVersion(req));
+    req.artifact_publication_transport.?.standby_journal = true;
+    const required = protocol.batch_artifact_standby_journal_protocol_version;
+    try std.testing.expectEqual(@as(?u16, required), protocol.contextArtifactProtocolVersion(req));
+    if (protocol_version < required) {
+        try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, encode(alloc, "rows", req));
+        return;
+    }
+    const raw = try encode(alloc, "rows", req);
+    defer alloc.free(raw);
+    var decoded = try decode(alloc, raw);
+    defer decoded.deinit(alloc);
+    try std.testing.expectEqualDeep(req.artifact_publication_transport, decoded.batch.req.artifact_publication_transport);
 }
 
 test "raft protocol barrier external transaction admission expires only new votes and stamps at the leader" {

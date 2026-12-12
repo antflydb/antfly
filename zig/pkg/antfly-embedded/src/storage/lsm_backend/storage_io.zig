@@ -275,6 +275,13 @@ pub const ColdSequentialReader = struct {
     }
 };
 
+/// A windowed reader whose logical length and contents belong to a single
+/// immutable generation. It holds no persistent descriptor permit.
+pub const PinnedWindowedFile = struct {
+    reader: ColdSequentialReader,
+    length: u64,
+};
+
 pub const RangeReadFuture = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -625,6 +632,8 @@ pub const Storage = struct {
         map_immutable_artifact: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!@import("../../segment_source.zig").MappedArtifact = null,
         /// Mapping pins the existing backing file without copying it to scratch.
         direct_immutable_mapping: bool = false,
+        /// The provider authenticates every range against an immutable file identity.
+        authenticated_immutable_ranges: bool = false,
         /// Bypasses cached descriptors and resolves the current pathname.
         map_fresh_immutable_artifact: ?*const fn (*anyopaque, Allocator, []const u8, FreshMappingCachePolicy) anyerror!@import("../../segment_source.zig").MappedArtifact = null,
         open_immutable_source: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!@import("../../segment_source.zig").Source = null,
@@ -651,6 +660,9 @@ pub const Storage = struct {
         append_file_absolute: ?*const fn (*anyopaque, []const u8, []const u8, bool) anyerror!void = null,
         begin_atomic_write: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!AtomicWriteSink = null,
         begin_cold_sequential_read: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!ColdSequentialReader = null,
+        /// A cursor with no persistent file-descriptor permit. An immutable
+        /// mapping may supply this directly and survive pathname replacement.
+        open_pinned_windowed_file: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!PinnedWindowedFile = null,
         begin_cold_random_read: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!ColdSequentialReader = null,
         try_begin_cold_random_reads: ?*const fn (*anyopaque, Allocator, []const []const u8) anyerror!?[]ColdSequentialReader = null,
         cold_sequential_reader_capacity: ?*const fn (*anyopaque) usize = null,
@@ -930,11 +942,17 @@ pub const Storage = struct {
         return try GenericColdSequentialReader.create(allocator, self, path);
     }
 
+    pub fn openPinnedWindowedFile(self: Storage, allocator: Allocator, path: []const u8) !?PinnedWindowedFile {
+        const open = self.vtable.open_pinned_windowed_file orelse return null;
+        return try BoundaryAbi.call("open_pinned_windowed_file", self.boundary_dispatch, open, .{ self.ptr, allocator, path });
+    }
+
     /// A cursor over an immutable path pinned by the caller's run snapshot.
     /// Private cold descriptors live only for one read window, never across
     /// admission for another input or the output writer. Unlike a stable file
     /// lease, this must not be used for replaceable WAL or CURRENT paths.
     pub fn beginWindowedColdRead(self: Storage, allocator: Allocator, path: []const u8) !ColdSequentialReader {
+        if (try self.openPinnedWindowedFile(allocator, path)) |file| return file.reader;
         return try GenericColdSequentialReader.createWithPolicy(allocator, self, path, self.coldSequentialReaderCapacity() != 0);
     }
 
@@ -3583,7 +3601,22 @@ fn closeFd(fd: std.posix.fd_t) void {
 pub const NativeFileIdentity = struct {
     device: u64,
     inode: u64,
+
+    pub fn verifyLink(self: NativeFileIdentity, io: std.Io, path: []const u8) !void {
+        if (comptime !supports_posix_fd_cache) return error.MappedArtifactUnsupported;
+        const stat = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+        if (stat.kind != .file or !std.meta.eql(self, try nativePathIdentity(path))) return error.SourceFileChanged;
+    }
 };
+
+/// Identity of the descriptor that supplied the mapping, retained across
+/// rename and replacement. Only the native mapping owner carries this proof.
+pub fn mappedFileIdentity(mapping: @import("../../segment_source.zig").MappedArtifact) !NativeFileIdentity {
+    if (comptime !supports_posix_fd_cache) return error.MappedArtifactUnsupported;
+    if (mapping.release != NativeMappedArtifact.release or mapping.context == null) return error.MappedArtifactUnsupported;
+    const pinned: *NativeMappedArtifact = @ptrCast(@alignCast(mapping.context.?));
+    return pinned.identity;
+}
 
 pub fn nativeFileIdentity(fd: std.posix.fd_t) !NativeFileIdentity {
     if (comptime builtin.os.tag == .linux) {

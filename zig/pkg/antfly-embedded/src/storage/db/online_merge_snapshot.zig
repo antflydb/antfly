@@ -190,6 +190,7 @@ pub fn executeJson(db: *DB, alloc: Allocator, scope: source.Scope, receipt: page
     var integrity: std.ArrayList(pages.IntegrityEffect) = .empty;
     var vectors: std.ArrayList(pages.IntegrityEffect) = .empty;
     var proofs: std.ArrayList(pages.IntegrityEffect) = .empty;
+    var audience: std.ArrayList([]const u8) = .empty;
     var position = cache.position;
     var last_row_position: ?pages.SnapshotPosition = null;
     var bytes: usize = 0;
@@ -207,9 +208,45 @@ pub fn executeJson(db: *DB, alloc: Allocator, scope: source.Scope, receipt: page
     const graph_copy = vector_copy and effect_protocol >= 15;
     // Even a row-only receiver must inspect the certified object kinds: a
     // protocol-14 source cannot silently discard private graph ownership.
-    while (receipt.phase == .artifacts and position.object < reader.objectCount() and integrity.items.len + vectors.items.len + proofs.items.len < pages.max_rows and work < pages.max_rows) : (work += 1) {
+    while (receipt.phase == .artifacts and position.object < reader.objectCount() and integrity.items.len + vectors.items.len + proofs.items.len + audience.items.len < pages.max_rows and work < pages.max_rows) : (work += 1) {
         try cancellation.check();
         const object = try reader.object(position.object);
+        if (object.kind == .metadata_batch) {
+            const deps = @import("enrichment/context_dependency_store.zig");
+            var candidate = position;
+            if (candidate.offset == 0) {
+                candidate.remaining = try number(u32, &reader, candidate.object, 0);
+                candidate.offset = 4;
+            }
+            if (candidate.remaining != 0) {
+                const key_len = try number(u32, &reader, candidate.object, candidate.offset);
+                const key_offset = try std.math.add(u64, candidate.offset, 4);
+                var prefix: @TypeOf(deps.publication_audience_prefix) = undefined;
+                if (key_len >= prefix.len) try exact(&reader, candidate.object, key_offset, &prefix);
+                if (key_len >= prefix.len and std.mem.eql(u8, &prefix, &deps.publication_audience_prefix)) {
+                    if (integrity.items.len != 0 or vectors.items.len != 0 or proofs.items.len != 0) break;
+                    if (key_len > pages.max_cursor_bytes) return error.SourceSnapshotCorrupt;
+                    if (key_len > pages.max_bytes -| bytes) break;
+                    const length_offset = try std.math.add(u64, key_offset, key_len);
+                    if (try number(u32, &reader, candidate.object, length_offset) != 0) return error.SourceSnapshotCorrupt;
+                    candidate.offset = try std.math.add(u64, length_offset, 4);
+                    if (candidate.offset > object.size) return error.SourceSnapshotCorrupt;
+                    const key = try owned.alloc(u8, key_len);
+                    try exact(&reader, candidate.object, key_offset, key);
+                    try deps.validatePublicationAudienceEntry(key, "");
+                    if (audience.items.len != 0 and std.mem.order(u8, audience.items[audience.items.len - 1], key) != .lt) return error.SourceSnapshotCorrupt;
+                    try audience.append(owned, key);
+                    bytes += key.len;
+                    candidate.remaining -= 1;
+                    position = candidate;
+                    last_row_position = position;
+                    continue;
+                }
+            } else if (candidate.offset != object.size) return error.SourceSnapshotCorrupt;
+        }
+        // Keep audience writes separate so the page cursor names the last
+        // membership of this certified metadata object.
+        if (audience.items.len != 0) break;
         if (object.kind == .source_proof_batch) {
             if (integrity.items.len != 0 or vectors.items.len != 0) break;
             const proof_batch = @import("source_proof_batch.zig");
@@ -444,17 +481,18 @@ pub fn executeJson(db: *DB, alloc: Allocator, scope: source.Scope, receipt: page
         last_row_position = position;
         if (bytes >= pages.max_bytes) break;
     }
-    if ((receipt.phase == .rows or receipt.phase == .artifacts) and writes.items.len == 0 and integrity.items.len == 0 and vectors.items.len == 0 and proofs.items.len == 0 and position.object < reader.objectCount()) {
+    const exhausted = writes.items.len == 0 and integrity.items.len == 0 and vectors.items.len == 0 and proofs.items.len == 0 and audience.items.len == 0;
+    if ((receipt.phase == .rows or receipt.phase == .artifacts) and exhausted and position.object < reader.objectCount()) {
         cache.position = position;
         arena.deinit();
         arena_owned = false;
         return output(alloc, scope, cache, receipt);
     }
-    const last = if (writes.items.len != 0) writes.items[writes.items.len - 1].key else if (integrity.items.len != 0) integrity.items[integrity.items.len - 1].key else if (vectors.items.len != 0) vectors.items[vectors.items.len - 1].key else if (proofs.items.len != 0) proofs.items[proofs.items.len - 1].key else "";
+    const last = if (writes.items.len != 0) writes.items[writes.items.len - 1].key else if (integrity.items.len != 0) integrity.items[integrity.items.len - 1].key else if (vectors.items.len != 0) vectors.items[vectors.items.len - 1].key else if (proofs.items.len != 0) proofs.items[proofs.items.len - 1].key else if (audience.items.len != 0) audience.items[audience.items.len - 1] else "";
     var request: types.BatchRequest = .{
         .merge_replication = .{ .transition_id = scope.fence.transition_id, .donor_group_id = scope.fence.owner_group_id, .receiver_group_id = scope.fence.peer_group_id, .identity_namespace = scope.receiver_namespace, .copy_attempt = scope.copy_attempt },
         .writes = writes.items,
-        .merge_page = .{ .source = receipt.source, .sequence = try std.math.add(u64, receipt.sequence, 1), .phase = receipt.phase, .after = try owned.dupe(u8, receipt.cursor), .next = last, .exhausted = writes.items.len == 0 and integrity.items.len == 0 and vectors.items.len == 0 and proofs.items.len == 0, .digest = @splat(0), .timestamps = timestamps.items, .ttl_sources = if (has_ttl_sources) ttl_sources.items else &.{}, .document_version_floor = cache.document_version_floor, .next_snapshot_position = last_row_position, .integrity = integrity.items, .artifact_effects = vectors.items, .provenance_effects = proofs.items },
+        .merge_page = .{ .source = receipt.source, .sequence = try std.math.add(u64, receipt.sequence, 1), .phase = receipt.phase, .after = try owned.dupe(u8, receipt.cursor), .next = last, .exhausted = exhausted, .digest = @splat(0), .timestamps = timestamps.items, .ttl_sources = if (has_ttl_sources) ttl_sources.items else &.{}, .document_version_floor = cache.document_version_floor, .next_snapshot_position = last_row_position, .integrity = integrity.items, .artifact_effects = vectors.items, .provenance_effects = proofs.items, .context_audience_keys = audience.items },
     };
     // Artifact phase is permitted only by the row-derived schema capability
     // admission guard; authoritative graph/vector artifacts are not discarded.
@@ -608,8 +646,10 @@ fn testVectorReceiver(active_vectors: bool, full_sync: bool, transfer_proof: boo
         try writer.commit();
     }
     const identity = try donor.relationalTopologyIdentity();
+    const audience_key = @import("enrichment/context_dependency_store.zig").publication_audience_prefix ++ "summary\x00\x00srv:41";
+    try donor.core.store.put(audience_key, "");
     const scope: source.Scope = .{ .fence = .{ .role = .merge_source, .transition_id = 77, .attempt = 1, .admission_epoch = identity.next_epoch, .peer_group_id = 3, .owner_group_id = 2, .namespace = identity.namespace, .catalog_digest = identity.catalog_digest }, .receiver_namespace = receiver_options.identity_namespace.?, .consumer_epoch = 1, .copy_attempt = .{ .donor_term = 1, .sequence = 1 } };
-    try server_test_adapter.applyOrdered(&donor, .{ .artifact_catalog = donor_catalog, .online_source = .{ .admit = .{ .scope = scope, .artifact_catalog = donor_catalog.binding } } }, .{ .term = 1, .index = 2 });
+    try server_test_adapter.applyOrdered(&donor, .{ .artifact_catalog = donor_catalog, .online_source = .{ .admit = .{ .scope = scope, .artifact_catalog = donor_catalog.binding, .context_audiences = true } } }, .{ .term = 1, .index = 2 });
     const certificate = try donor.prepareOnlineSourcePublication(scope, .none);
     if (late_authority == .before_publication) {
         var namespace: @import("artifact_publication.zig").Namespace = undefined;
@@ -622,6 +662,19 @@ fn testVectorReceiver(active_vectors: bool, full_sync: bool, transfer_proof: boo
     try server_test_adapter.applyOrdered(&donor, .{ .online_source = .{ .publish_certificate = .{ .scope = scope, .certificate = certificate } } }, .{ .term = 1, .index = 3 });
     try server_test_adapter.applyOrdered(&donor, .{ .writes = &.{.{ .key = "a", .value = "{\"v\":[3,4],\"s\":{\"indices\":[1],\"values\":[9]},\"_embeddings\":{\"retired\":[9,10]}}" }}, .sync_level = .full_index }, .{ .term = 1, .index = 4 });
     try server_test_adapter.applyOrdered(&donor, .{ .deletes = &.{"b"}, .sync_level = .full_index }, .{ .term = 1, .index = 5 });
+    const tail_audience_key = @import("enrichment/context_dependency_store.zig").publication_audience_prefix ++ "summary\x00\x00srv:42";
+    {
+        // Exercise the same batch-transaction capture used by ordered
+        // publication, using a synthetic audience and no producer fixture.
+        const receipts = @import("apply_receipts.zig");
+        var txn = try donor.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try txn.put(tail_audience_key, "");
+        var marker_bytes: [receipts.ordered_apply_receipt_value_len]u8 = undefined;
+        const marker = receipts.orderedApplyReceiptWrite(.{ .term = 1, .index = 5 }, &marker_bytes);
+        try txn.put(marker.key, marker.value);
+        try txn.commit();
+    }
     if (active_vectors) try expectSparseSourceHits(&donor, "updated", 1);
     const retained_head = head: {
         const status_raw = try online_io.executeJson(&donor, alloc, .{ .scope = scope, .operation = .{ .status = .donor } }, .none);
@@ -661,6 +714,7 @@ fn testVectorReceiver(active_vectors: bool, full_sync: bool, transfer_proof: boo
     var complete = false;
     var final_applied_index: u64 = 0;
     var proof_pages: usize = 0;
+    var saw_audience_tail = false;
     for (0..200) |_| {
         const status_raw = try online_io.executeJson(&receiver, alloc, .{ .scope = scope, .operation = .{ .status = .receiver } }, .none);
         defer alloc.free(status_raw);
@@ -714,6 +768,12 @@ fn testVectorReceiver(active_vectors: bool, full_sync: bool, transfer_proof: boo
         }
         try server_test_adapter.applyOrdered(&receiver, request, .{ .term = 1, .index = index });
         const page = request.merge_page.?;
+        if (page.phase == .tail and page.context_audience_keys.len != 0) {
+            try std.testing.expect(!saw_audience_tail);
+            try std.testing.expectEqual(@as(usize, 1), page.context_audience_keys.len);
+            try std.testing.expectEqualStrings(tail_audience_key, page.context_audience_keys[0]);
+            saw_audience_tail = true;
+        }
         if (page.provenance_effects.len != 0 or (if (page.chunk) |chunk| chunk.payload == .provenance and chunk.complete() else false)) proof_pages += 1;
         if (page.artifact_effects.len != 0 or (if (page.chunk) |chunk| chunk.payload == .artifact and chunk.complete() else false)) {
             const entries = try @import("derived/replay_stream.zig").iterateFrom(alloc, receiver.core.store, receiver.core.store.lastReplaySequence(0));
@@ -788,6 +848,13 @@ fn testVectorReceiver(active_vectors: bool, full_sync: bool, transfer_proof: boo
     try server_test_adapter.applyOrdered(&receiver, .{ .merge_replication = context, .merge_checkpoint = checkpoint }, .{ .term = 1, .index = index });
     try std.testing.expectEqualStrings("a", receiver.getRange().start);
     try std.testing.expectEqualStrings("z", receiver.getRange().end);
+    const audience = try receiver.core.store.get(alloc, audience_key);
+    defer alloc.free(audience);
+    try std.testing.expectEqualStrings("", audience);
+    try std.testing.expect(saw_audience_tail);
+    const tail_audience = try receiver.core.store.get(alloc, tail_audience_key);
+    defer alloc.free(tail_audience);
+    try std.testing.expectEqualStrings("", tail_audience);
     for ([_]struct { key: []const u8, digest: pages.Digest }{ .{ .key = large_key, .digest = large_digest }, .{ .key = wide_key, .digest = wide_digest } }) |expected| {
         const value = try receiver.core.store.get(alloc, expected.key);
         defer alloc.free(value);

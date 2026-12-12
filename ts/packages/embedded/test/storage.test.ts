@@ -21,13 +21,14 @@
  * directory_storage.json and backup_across_storage.json for the shared
  * cases this complements).
  */
-import { mkdtempSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { createWithOptions, openWithOptions } from "../src/database.js";
 import { restore } from "../src/files.js";
-import { Storage } from "../src/types.js";
+import { OpenMode, Storage } from "../src/types.js";
 import { describeWithLibrary } from "./helpers.js";
 
 describeWithLibrary("restore into directory storage", () => {
@@ -72,6 +73,106 @@ describeWithLibrary("restore into directory storage", () => {
       }
     } finally {
       await liteDb.close();
+    }
+  });
+});
+
+describeWithLibrary("encrypted directory storage", () => {
+  it("recovers a named table with the directory owner and keyring", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "antfly-managed-directory-"));
+    try {
+      const path = join(directory, "db");
+      const directoryKeyring = join(directory, "ring.json");
+      writeFileSync(
+        directoryKeyring,
+        JSON.stringify({ active: "k", keys: [{ id: "k", key: randomBytes(32).toString("hex") }] }),
+        { mode: 0o600 }
+      );
+      const options = {
+        storage: Storage.Directory,
+        directoryKeyring,
+        directoryOwner: "tenant/123",
+      };
+      // JavaScript callers can pass open options to a path-only restore. Refuse
+      // that request before a plaintext destination can be published.
+      // @ts-expect-error RestoreOptions also rejects these credentials statically.
+      await expect(restore(path, Uint8Array.of(1), options)).rejects.toThrow(
+        "empty encrypted database"
+      );
+      const writer = await openWithOptions(path, options);
+      try {
+        await writer.createTable("orders", {});
+        const table = await writer.openTable("orders");
+        try {
+          await table.batch([{ key: "invoice", value: { total: 1729 } }], 1);
+        } finally {
+          await table.close();
+        }
+      } finally {
+        await writer.close();
+      }
+      const readonly = { ...options, mode: OpenMode.Readonly };
+      await expect(
+        openWithOptions(path, { storage: Storage.Directory, mode: OpenMode.Readonly })
+      ).rejects.toThrow();
+      await expect(
+        openWithOptions(path, { ...readonly, directoryOwner: "tenant/456" })
+      ).rejects.toThrow();
+      await expect(
+        openWithOptions(path, { ...readonly, directoryOwner: undefined })
+      ).rejects.toThrow();
+      const reader = await openWithOptions(path, readonly);
+      try {
+        const table = await reader.openTable("orders");
+        try {
+          expect(await table.lookup("invoice")).toMatchObject({ total: 1729 });
+        } finally {
+          await table.close();
+        }
+      } finally {
+        await reader.close();
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+describeWithLibrary("encrypted Lite storage", () => {
+  it("requires a keyring for every connection to a mounted file", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "antfly-encrypted-"));
+    const path = join(dir, "db.aflite");
+    const fileKeyring = join(dir, "ring.json");
+    try {
+      writeFileSync(
+        fileKeyring,
+        JSON.stringify({ active: "k", keys: [{ id: "k", key: randomBytes(32).toString("hex") }] }),
+        { mode: 0o600 }
+      );
+      const db = await createWithOptions(path, { fileKeyring });
+      try {
+        await expect(openWithOptions(path, {})).rejects.toThrow();
+        const reader = await openWithOptions(path, { fileKeyring });
+        try {
+          await db.batch([{ key: "doc", value: { title: "encrypted" } }], 1);
+          expect(await reader.lookup("doc")).toEqual({ title: "encrypted" });
+        } finally {
+          await reader.close();
+        }
+        const archive = join(dir, "logical.afe");
+        await db.backupEncryptedFile(archive, fileKeyring);
+        const recovered = await createWithOptions(join(dir, "restored.aflite"), { fileKeyring });
+        try {
+          await recovered.importEncryptedFile(archive, fileKeyring);
+          expect(await recovered.lookup("doc")).toEqual({ title: "encrypted" });
+        } finally {
+          await recovered.close();
+        }
+      } finally {
+        await db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

@@ -34,7 +34,7 @@ pub const CatalogCoverage = @import("antfly_local_sources").schema_relational_de
 fn writeCoverageFields(value: anytype, writer: anytype) !void {
     try writer.beginObject();
     inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |field| {
-        const include = if (comptime std.mem.eql(u8, field, "document_source")) value.document_source else if (comptime std.mem.eql(u8, field, "sql_drop_control")) value.sql_drop_control else if (comptime std.mem.eql(u8, field, "catalog_coverage")) value.catalog_coverage != .legacy else if (comptime std.mem.eql(u8, field, "historical_reference_coverage")) value.historical_reference_coverage else if (comptime std.mem.eql(u8, field, "reference_coverage_ready")) value.reference_coverage_ready else true;
+        const include = if (comptime std.mem.eql(u8, field, "document_source")) value.document_source else if (comptime std.mem.eql(u8, field, "sql_drop_control")) value.sql_drop_control else if (comptime std.mem.eql(u8, field, "catalog_coverage")) value.catalog_coverage != .legacy else if (comptime std.mem.eql(u8, field, "historical_reference_coverage")) value.historical_reference_coverage else if (comptime std.mem.eql(u8, field, "reference_coverage_ready")) value.reference_coverage_ready else if (comptime std.mem.eql(u8, field, "request_mldsa87")) value.request_mldsa87 else true;
         if (include) {
             try writer.objectField(field);
             try writer.write(@field(value, field));
@@ -1193,6 +1193,12 @@ pub const InitialCommand = struct {
         try writeCoverageFields(self, writer);
     }
 
+    pub fn hasHybridChildProof(self: InitialCommand) bool {
+        const receipt = self.child_receipt orelse return false;
+        const proof = receipt.root_attestation orelse return false;
+        return proof.mldsa87 != null;
+    }
+
     pub fn validateShape(self: InitialCommand) !void {
         if (std.mem.allEqual(u8, &self.plan_id, 0) or self.child_table_id == 0) return error.InvalidGenerationPublication;
         if (self.plan) |plan| if (plan.catalog_coverage != self.catalog_coverage) return error.InvalidGenerationPublication;
@@ -1543,6 +1549,7 @@ pub const InitialWork = struct {
     revision: u64,
     phase: InitialPhase,
     target: Target,
+    request_mldsa87: bool = false,
 
     pub fn jsonStringify(self: InitialWork, writer: anytype) !void {
         try writeCoverageFields(self, writer);

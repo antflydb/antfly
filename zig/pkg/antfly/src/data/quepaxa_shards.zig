@@ -52,6 +52,7 @@ pub const Host = struct {
     };
 
     pub fn init(a: std.mem.Allocator, io: std.Io, key: [32]u8) !*Host {
+        const executor_config = try @import("../raft/host.zig").peerHttpExecutorConfig(.{ .resolve_before_connect = true });
         const host = try a.create(Host);
         errdefer a.destroy(host);
         host.* = .{
@@ -60,7 +61,7 @@ pub const Host = struct {
             .key = key,
             .router = .{ .alloc = a, .io = io },
             .endpoints = .init(a),
-            .executor = transport.StdHttpExecutor.init(a, .{ .resolve_before_connect = true }),
+            .executor = transport.StdHttpExecutor.init(a, executor_config),
             .followers = .{ .io = io },
         };
         errdefer host.executor.deinit();

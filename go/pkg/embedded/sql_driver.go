@@ -55,24 +55,31 @@ func (sqlDriver) Open(dsn string) (driver.Conn, error) {
 	} else if parent, resolveErr := filepath.EvalSymlinks(filepath.Dir(path)); resolveErr == nil {
 		path = filepath.Join(parent, filepath.Base(path))
 	}
-	for name := range u.Query() {
-		if name != "no_sync" && name != "busy_timeout_ms" {
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return nil, err
+	}
+	for name := range query {
+		if name != "no_sync" && name != "busy_timeout_ms" && name != "file_keyring" {
 			return nil, fmt.Errorf("antfly: unknown DSN option %q", name)
 		}
 	}
-	noSync := u.Query().Get("no_sync") == "1"
-	if value := u.Query().Get("no_sync"); value != "" && value != "0" && value != "1" {
+	noSync := query.Get("no_sync") == "1"
+	if value := query.Get("no_sync"); value != "" && value != "0" && value != "1" {
 		return nil, fmt.Errorf("antfly: no_sync must be 0 or 1")
 	}
 	timeout := 5 * time.Second
-	if value := u.Query().Get("busy_timeout_ms"); value != "" {
+	if value := query.Get("busy_timeout_ms"); value != "" {
 		milliseconds, err := strconv.ParseUint(value, 10, 64)
 		if err != nil || milliseconds > uint64((1<<63-1)/int64(time.Millisecond)) {
 			return nil, fmt.Errorf("antfly: invalid busy_timeout_ms")
 		}
 		timeout = time.Duration(milliseconds) * time.Millisecond
 	}
-	options := OpenOptions{NoSync: noSync, BusyTimeout: timeout}
+	if rings, specified := query["file_keyring"]; specified && (len(rings) != 1 || rings[0] == "") {
+		return nil, fmt.Errorf("antfly: file_keyring must name one keyring")
+	}
+	options := OpenOptions{NoSync: noSync, BusyTimeout: timeout, FileKeyring: query.Get("file_keyring")}
 	db, err := OpenWithOptions(path, options)
 	if errors.Is(err, NotFound) {
 		db, err = CreateWithOptions(path, options)

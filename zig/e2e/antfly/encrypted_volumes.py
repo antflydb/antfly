@@ -1,0 +1,296 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Disposable encrypted filesystems for the opt-in recovery drills."""
+
+import os
+import plistlib
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+
+_SYS_DEV_BLOCK = Path("/sys/dev/block")
+
+
+def volume_skip_reason():
+    if os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") != "1":
+        return "set ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 to mount disposable volumes"
+    if sys.platform == "darwin":
+        return None if shutil.which("hdiutil") else "requires hdiutil"
+    if sys.platform != "linux":
+        return "requires macOS APFS or Linux LUKS2"
+    for tool in ("cryptsetup", "mkfs.ext4", "mount", "umount"):
+        if not shutil.which(tool):
+            return f"Linux encrypted volumes require {tool}"
+    for path in ("/dev/loop-control", "/dev/mapper/control"):
+        if not os.access(path, os.R_OK | os.W_OK):
+            return f"Linux encrypted volumes require access to {path}"
+    for line in Path("/proc/self/status").read_text().splitlines():
+        if line.startswith("CapEff:") and int(line.split()[1], 16) & (1 << 21):
+            return None
+    return "mounting disposable LUKS2 volumes requires CAP_SYS_ADMIN"
+
+
+def encrypted_disk(name):
+    if not name or name in (".", "..") or Path(name).name != name:
+        raise ValueError("expected a volume name")
+    reason = volume_skip_reason()
+    if reason:
+        pytest.skip(reason)
+    return _apfs_disk(name) if sys.platform == "darwin" else _luks_disk(name)
+
+
+@contextmanager
+def encrypted_image(name):
+    with encrypted_disk(name) as (mount, _):
+        yield mount
+
+
+@contextmanager
+def _apfs_disk(name):
+    # Keep mountpoints out of pytest's recursive tmp_path cleanup. A failed
+    # detach leaves the image and mount available for operator inspection.
+    root = Path(tempfile.mkdtemp(prefix="antfly-af-", dir="/private/tmp"))
+    mount = root / name
+    image = root / "disk.sparseimage"
+    mount.mkdir()
+    secret = secrets.token_hex(32).encode() + b"\0"
+
+    def disk(*args, password=None):
+        return subprocess.run(
+            ["hdiutil", *map(str, args)],
+            input=password,
+            capture_output=True,
+            timeout=90,
+            check=True,
+        ).stdout
+
+    try:
+        disk(
+            "create",
+            "-quiet",
+            "-type",
+            "SPARSE",
+            "-size",
+            "4g",
+            "-fs",
+            "APFS",
+            "-encryption",
+            "AES-256",
+            "-volname",
+            name,
+            "-stdinpass",
+            image,
+            password=secret,
+        )
+        assert plistlib.loads(disk("isencrypted", "-plist", image))["encrypted"]
+
+        def attach():
+            disk(
+                "attach",
+                "-plist",
+                "-nobrowse",
+                "-noautoopen",
+                "-mountpoint",
+                mount,
+                "-stdinpass",
+                image,
+                password=secret,
+            )
+            assert mount.is_mount()
+
+        @contextmanager
+        def offline():
+            disk("detach", mount)
+            try:
+                assert not mount.is_mount()
+                assert not any(mount.iterdir())
+                yield
+                assert not any(mount.iterdir()), (
+                    "writes reached the unmounted directory"
+                )
+            finally:
+                attach()
+
+        attach()
+        try:
+            yield mount, offline
+        finally:
+            if mount.is_mount():
+                disk("detach", mount)
+    finally:
+        if not mount.is_mount():
+            mount.rmdir()
+            image.unlink(missing_ok=True)
+            root.rmdir()
+
+
+def _mapped_device(mapper, image):
+    """Verify the sole underlying loop device is backed by our private file."""
+    try:
+        device = mapper.stat()
+    except FileNotFoundError:
+        if mapper.is_symlink():
+            raise RuntimeError(f"unexpected dangling mapper link at {mapper}")
+        return None
+    if stat.S_ISBLK(device.st_mode):
+        number = f"{os.major(device.st_rdev)}:{os.minor(device.st_rdev)}"
+        slaves = list((_SYS_DEV_BLOCK / number / "slaves").iterdir())
+        if len(slaves) == 1:
+            backing = slaves[0] / "loop" / "backing_file"
+            if backing.is_file() and image.samefile(backing.read_text().rstrip("\n")):
+                return device.st_rdev
+    raise RuntimeError(f"refusing unexpected device at {mapper} for {image}")
+
+
+def _volume_command(*args, key=None, check=True):
+    try:
+        return subprocess.run(
+            list(map(str, args)),
+            input=key,
+            capture_output=True,
+            check=check,
+            timeout=90,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        if key:
+            if exc.stdout:
+                exc.stdout = exc.stdout.replace(key, b"[redacted]")
+            if exc.stderr:
+                exc.stderr = exc.stderr.replace(key, b"[redacted]")
+        if exc.stderr:
+            exc.add_note(exc.stderr[-4000:].decode(errors="replace"))
+        raise
+
+
+@contextmanager
+def _luks_disk(name):
+    # Keep images outside pytest cleanup and the caller's redirected TMPDIR.
+    root = Path(tempfile.mkdtemp(prefix="antfly-luks-", dir="/tmp"))
+    image = root / "disk.luks"
+    mount = root / name
+    mapper = Path("/dev/mapper") / ("antfly-test-" + secrets.token_hex(16))
+    key = secrets.token_hex(32).encode()
+    attempted_open = False
+
+    def open_mapping():
+        nonlocal attempted_open
+        if os.path.lexists(mapper):
+            raise RuntimeError(f"mapper already exists: {mapper}")
+        # cryptsetup creates and autoclears the loop device for a regular file.
+        attempted_open = True
+        _volume_command(
+            "cryptsetup",
+            "open",
+            "--type",
+            "luks2",
+            # Keep this disposable key in the dm-crypt target. A container
+            # can own its mapping without access to kernel keyring syscalls.
+            "--disable-keyring",
+            "--key-file",
+            "-",
+            image,
+            mapper.name,
+            key=key,
+        )
+        if _mapped_device(mapper, image) is None:
+            raise RuntimeError(f"mapping did not appear: {mapper}")
+
+    def mount_volume():
+        _volume_command("mount", "-t", "ext4", "-o", "nodev,nosuid", mapper, mount)
+        if not mount.is_mount() or mount.stat().st_dev != _mapped_device(mapper, image):
+            raise RuntimeError(f"unexpected mounted filesystem at {mount}")
+
+    def detach():
+        nonlocal attempted_open
+        # Also recover an open/mount that took effect before the process failed.
+        device = _mapped_device(mapper, image) if attempted_open else None
+        if mount.is_mount():
+            if device != mount.stat().st_dev:
+                raise RuntimeError(f"refusing to unmount unexpected device at {mount}")
+            _volume_command("umount", mount)
+        if device is not None:
+            _volume_command("cryptsetup", "close", mapper.name)
+        attempted_open = False
+
+    @contextmanager
+    def offline():
+        detach()
+        if mount.is_mount() or any(mount.iterdir()):
+            raise RuntimeError(f"expected an empty, unmounted directory at {mount}")
+        try:
+            yield
+        finally:
+            if any(mount.iterdir()):
+                raise RuntimeError(f"writes reached the unmounted directory at {mount}")
+            open_mapping()
+            mount_volume()
+
+    try:
+        mount.mkdir(mode=0o700)
+        with image.open("xb") as out:
+            out.truncate(4 * 1024**3)
+        # Only this freshly created regular file may be passed to luksFormat.
+        # The disposable key has 256 bits of entropy. Fix work per volume so a
+        # six-volume drill does not calibrate or compete for a large Argon2 heap.
+        _volume_command(
+            "cryptsetup",
+            "luksFormat",
+            "--type",
+            "luks2",
+            "--batch-mode",
+            "--pbkdf",
+            "pbkdf2",
+            "--pbkdf-force-iterations",
+            "200000",
+            "--key-file",
+            "-",
+            image,
+            key=key,
+        )
+        denied = _volume_command(
+            "cryptsetup",
+            "open",
+            "--type",
+            "luks2",
+            "--test-passphrase",
+            "--key-file",
+            "-",
+            image,
+            key=secrets.token_hex(32).encode(),
+            check=False,
+        )
+        if denied.returncode != 2:
+            raise RuntimeError(
+                f"expected wrong LUKS key refusal, got {denied.returncode}"
+            )
+        open_mapping()
+        _volume_command("mkfs.ext4", "-q", mapper)
+        mount_volume()
+        yield mount, offline
+    finally:
+        # Preserve the backing file if releasing the mount or mapping fails.
+        detach()
+        if mount.exists():
+            mount.rmdir()
+        image.unlink(missing_ok=True)
+        root.rmdir()

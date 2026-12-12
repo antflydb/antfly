@@ -34,8 +34,26 @@ pub fn open(
     out_result.* = .{};
     if (request.version != abi.abi_version) return .invalid_abi;
     if (!validBool(request.no_sync) or !validBool(request.read_only) or
-        !validBool(request.model_commit_backend_completions) or request.path.len == 0)
+        !validBool(request.model_commit_backend_completions) or request.has_directory_keyring > 2 or
+        request.path.ptr == null or request.path.len == 0 or request.path.len > std.math.maxInt(usize))
         return .invalid_argument;
+
+    const directory_keyring: ?wal_mod.DirectoryKeyringOptions = if (request.has_directory_keyring != 0) blk: {
+        if (request.directory_owner.ptr == null or request.directory_owner.len == 0 or
+            request.keyring_path.ptr == null or request.keyring_path.len == 0 or
+            request.directory_owner.len > std.math.maxInt(usize) or request.keyring_path.len > std.math.maxInt(usize)) return .invalid_argument;
+        if (request.wrapping_key_id.len != 0 and
+            (request.wrapping_key_id.ptr == null or request.wrapping_key_id.len > @import("antfly_local_sources").common_secret_contract.max_identity_bytes)) return .invalid_argument;
+        break :blk .{
+            .owner = request.directory_owner.slice(),
+            .keyring_path = request.keyring_path.slice(),
+            .wrapping_key_id = if (request.wrapping_key_id.len == 0) null else request.wrapping_key_id.slice(),
+            .create_if_missing = request.has_directory_keyring == 1,
+        };
+    } else blk: {
+        if (request.directory_owner.len != 0 or request.keyring_path.len != 0 or request.wrapping_key_id.len != 0) return .invalid_argument;
+        break :blk null;
+    };
 
     const path = alloc.dupeSentinel(u8, request.path.slice(), 0) catch return .out_of_memory;
     defer alloc.free(path);
@@ -49,6 +67,7 @@ pub fn open(
     handle.* = .{
         .wal = wal_mod.WAL.open(path.ptr, .{
             .backend = .lsm,
+            .directory_keyring = directory_keyring,
             .no_sync = request.no_sync != 0,
             .read_only = request.read_only != 0,
             .artificial_sync_delay_ns = request.artificial_sync_delay_ns,

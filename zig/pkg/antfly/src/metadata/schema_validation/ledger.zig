@@ -3018,6 +3018,77 @@ test "schema validation publication Raft replay adopts promoted and pre-job snap
     }
 }
 
+/// File-backed ledger for the data-node worker test. Every operation opens a
+/// fresh database handle so a lost reply cannot be resolved from process memory.
+pub const ManagedSourceWorkerLedger = if (@import("builtin").is_test) struct {
+    a: A,
+    path: [:0]const u8,
+    control: @import("read.zig").ReplayControl,
+
+    pub fn init(a: A, path: [:0]const u8) !@This() {
+        var fixture = try plan_mod.test_support.PlanFixture.init(a);
+        defer fixture.deinit();
+        const input = try contract.encodeInputs(a, .{ fixture.plan().before.schema_json, fixture.plan().after.schema_json, "fixture-catalog", "[\"id\"]" });
+        defer a.free(input);
+        for (&fixture.intents) |*intent| {
+            intent.binding.inputs = contract.hash(input);
+            intent.binding.fence.catalog_digest = contract.hash("fixture-catalog");
+        }
+        var prepared = try plan_mod.Prepared.init(a, fixture.plan());
+        defer prepared.deinit();
+        const preps = [_]evidence.SignedPreparation{ try TestProofs.preparation(prepared.head, prepared.owners[0]), try TestProofs.preparation(prepared.head, prepared.owners[1]) };
+        var context: TestContext = .{};
+        var store = try local.storage_docstore.DocStore.open(a, path, .{});
+        defer store.close();
+        try store.put(TestContext.table_key, fixture.plan().before.schema_json);
+        var write = try store.beginWriteTxn();
+        errdefer write.abort();
+        try begin(a, &write, &prepared, &preps, &.{input}, &context);
+        try write.commit();
+        return .{ .a = a, .path = path, .control = .{ .head = prepared.head, .owner = prepared.owners[1] } };
+    }
+
+    pub fn submit(self: @This(), bytes: []const u8) !void {
+        var command = try parseCommand(self.a, bytes);
+        defer command.deinit();
+        var context: TestContext = .{};
+        var store = try local.storage_docstore.DocStore.open(self.a, self.path, .{});
+        defer store.close();
+        var write = try store.beginWriteTxn();
+        errdefer write.abort();
+        _ = try authorizeParent(&write, command.value.authorize_parent, &context);
+        try write.commit();
+        try std.testing.expectEqual(@as(usize, 1), context.parent_verifies);
+    }
+
+    pub fn observe(self: @This(), expected: receipts.Request) !receipts.Observation {
+        var store = try local.storage_docstore.DocStore.open(self.a, self.path, .{});
+        defer store.close();
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        return observeReceipt(&read, expected);
+    }
+
+    pub fn cancelCohort(self: @This()) !void {
+        var store = try local.storage_docstore.DocStore.open(self.a, self.path, .{});
+        defer store.close();
+        var write = try store.beginWriteTxn();
+        errdefer write.abort();
+        var context: TestContext = .{};
+        const lookup = Lookup.fromHead(self.control.head);
+        var head = try cancel(&write, lookup, self.control.head.revision, .requested);
+        for (0..head.owner_count) |i| {
+            const owner = try readOwner(&write, head, @intCast(i));
+            const header: contract.Header = .{ .binding = owner.binding, .phase = .canceled, .admitted = null, .updated = TestProofs.position(owner, 2), .revision = 1, .cursor_digest = contract.hash(""), .chain = @splat(21), .last_effect = @splat(22) };
+            head = try acknowledge(&write, lookup, owner.ordinal, head.revision, try TestProofs.signed(head, owner, header), &context);
+        }
+        try std.testing.expectEqual(barriers.Phase.canceled, head.phase);
+        try write.commit();
+    }
+
+    const receipts = @import("receipt.zig");
+} else struct {};
+
 test "schema validation publication parent authorization survives lost replies source loss and cold restart" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

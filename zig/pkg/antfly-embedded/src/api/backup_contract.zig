@@ -205,6 +205,9 @@ pub const TableBackupManifest = struct {
     backup_id: []const u8,
     table_name: []const u8,
     table_id: u64 = 0,
+    /// Native primary snapshots keep their physical dense payload authority.
+    /// Unspecified v2/v3 manifests use their historical primary-LSM default.
+    native_dense_embeddings: ?@import("../common/table_storage.zig").DenseEmbeddings = null,
     /// Private destination admission witness. Repository readers clear this;
     /// only the restore coordinator may attach it to an internal publication.
     restore_admission_fingerprint: ?[32]u8 = null,
@@ -220,7 +223,8 @@ pub const TableBackupManifest = struct {
     shards: []const ShardSnapshot,
 
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
-        return (std.mem.eql(u8, field, "content_policy") and self.content_policy == .complete and self.persistence_kind == null) or
+        return (std.mem.eql(u8, field, "native_dense_embeddings") and self.native_dense_embeddings == null) or
+            (std.mem.eql(u8, field, "content_policy") and self.content_policy == .complete and self.persistence_kind == null) or
             (std.mem.eql(u8, field, "persistence_kind") and self.persistence_kind == null) or
             (std.mem.eql(u8, field, "sql_native_indexes_json") and self.sql_native_indexes_json.len == 0) or
             (std.mem.eql(u8, field, "sql_column_identities_json") and self.sql_column_identities_json.len == 0);

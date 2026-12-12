@@ -1105,6 +1105,12 @@ components:
         protocol: { type: string, enum: [s3] }
         endpoint: { type: string, description: S3-compatible endpoint override. }
         region: { type: string }
+        sse_kms_key_id:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          pattern: '^[!-~]+$'
+          description: KMS key to request for all object writes through this connection. Use HTTPS and a full key ARN for cross-account writes.
         addressing_style:
           type: string
           enum: [path, virtual_hosted]
@@ -1367,6 +1373,40 @@ components:
           default: "antflydb"
           minLength: 1
           example: "antflydb"
+        primary_keyring_dir:
+          type: string
+          minLength: 1
+          description: >-
+            Absolute directory on this node for primary encryption policy keyrings.
+            Each operator-provisioned file is named with its 32-character lowercase
+            hexadecimal policy ID and the .json suffix.
+        snapshot_keyring_dir:
+          type: string
+          minLength: 1
+          description: >-
+            Absolute directory for portable data-Raft snapshot keyrings shared by
+            authorized replicas. The filename is the 32-character lowercase
+            hexadecimal primary policy ID followed by .json.
+        managed_field_keyring:
+          type: string
+          minLength: 1
+          description: >-
+            Absolute path to this data node's managed-field wrapping keyring.
+            Requires primary_keyring_dir and managed_operator_secret_file.
+        managed_operator_secret_file:
+          type: string
+          minLength: 1
+          description: >-
+            Absolute path to a local file containing the exact operator-secret
+            bytes for managed range enrollment. Requires managed_field_keyring.
+        managed_grant_secret_file:
+          type: string
+          minLength: 1
+          description: >-
+            Absolute path to the separate managed row-grant secret. Configure
+            the same secret on API servers that issue grants and data nodes that
+            verify them. Metadata-only API servers can load it independently
+            of the field keyring and enrollment operator secret.
 
     StorageEngine:
       type: string
@@ -1607,6 +1647,10 @@ components:
           default: true
           x-go-type-skip-optional-pointer: false
           description: "Synchronize committed Lite state before acknowledging it."
+        file_keyring:
+          type: string
+          minLength: 1
+          description: "Trusted path to the wrapping keyring for the encrypted Lite file."
 
     ObjectStorageConfig:
       type: object

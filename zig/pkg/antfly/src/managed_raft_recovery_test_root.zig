@@ -1,0 +1,47 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+test {
+    _ = @import("metadata/storage/raft_apply_store.zig");
+    _ = @import("metadata/service.zig");
+    _ = @import("metadata/managed_table_birth.zig");
+    _ = @import("api/sql/catalog/managed_create.zig");
+    _ = @import("api/httpx_handler.zig");
+    _ = @import("api/managed_point_client.zig");
+    _ = @import("storage/metadata_raft_apply_client.zig").consumer_tests;
+    _ = @import("raft/host.zig");
+    _ = @import("data/managed_replica.zig");
+    _ = @import("data/runtime.zig");
+    _ = @import("raft/transport/managed_cohort.zig");
+    _ = @import("raft/transport/managed_snapshot_peer.zig");
+    _ = @import("raft/transport/managed_checkpoint_activation.zig");
+    _ = @import("raft/transport/managed_checkpoint_signer.zig");
+    _ = @import("raft/transport/managed_checkpoint_read_capability.zig");
+    _ = @import("metadata/managed_checkpoint_policy.zig");
+    _ = @import("metadata/managed_checkpoint_rollout.zig");
+    _ = @import("metadata/http_client.zig");
+    _ = @import("raft/vopr_harness.zig");
+    _ = @import("raft/storage/wal_replica_state.zig");
+    _ = @import("raft/storage/managed_rollback_fixture.zig");
+    _ = @import("raft/storage/ordinary_snapshot_upgrade_test.zig");
+    _ = @import("raft/storage/retained_cohort_evidence.zig");
+    _ = @import("raft/storage/retained_physical_generation.zig");
+}
+
+/// Implementation source choices for this compilation root.
+pub const antfly_sources = @import("source_owner_physical.zig");
+
+/// Server fixtures retain this compilation root's source and type identity.
+pub const local_test_sources = if (@import("builtin").is_test) @import("local_test_sources.zig") else struct {};

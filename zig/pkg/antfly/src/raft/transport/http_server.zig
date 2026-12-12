@@ -21,8 +21,15 @@ const common = @import("http_common.zig");
 const http_snapshot = @import("http_snapshot.zig");
 const routes = @import("routes.zig");
 const snapshot_transfer = @import("snapshot_transfer.zig");
+const managed_peer = @import("managed_snapshot_peer.zig");
+const managed_cohort = @import("managed_cohort.zig");
+const cohort_snapshot = @import("../../data/storage/managed_apply_snapshot.zig");
+const local = @import("antfly_local_sources");
 
 pub const HttpServerConfig = struct {
+    managed_cohort_router: ?*managed_cohort.Router = null,
+    managed_peer_authority: ?managed_peer.Authority = null,
+    max_managed_checkpoint_bytes: usize = http_snapshot.default_max_snapshot_bytes,
     max_request_bytes: usize = common_http.default_max_request_bytes,
 };
 
@@ -90,6 +97,90 @@ pub const SnapshotStore = struct {
             @min(server_max_request_bytes, store_max),
         );
     }
+
+    /// Publish an already captured pair without assembling either image in
+    /// memory. The store verifies the final digest before exposing the ID.
+    /// The owner must recheck leadership before sending the returned offer.
+    pub fn publishCohortCheckpoint(self: SnapshotStore, a: std.mem.Allocator, payload: cohort_snapshot.CohortPayload, leader_term: u64, voters: []const u64, max_bytes: usize, max_chunk_bytes: usize, context: local.api_operation.RequestContext) !managed_cohort.CheckpointOffer {
+        if (!self.supportsChunkedTransfer()) return error.SnapshotTransferProtocolUpgradeRequired;
+        const bytes = try payload.transferBytes();
+        if (bytes > max_bytes) return error.SnapshotTooLarge;
+        const cut = payload.files.manifest.cut;
+        if (!local.common_group_ids.isDataGroupId(cut.group) or cut.term > leader_term or
+            std.mem.indexOfScalar(u64, voters, cut.donor) == null) return error.InvalidSnapshotRetention;
+        _ = try managed_peer.membershipDigest(voters, leader_term);
+        const chunk_size = @min(self.maxChunkBytes(max_chunk_bytes), 64 * 1024);
+        if (chunk_size < snapshot_transfer.min_chunk_bytes) return error.InvalidSnapshotChunkSize;
+
+        const Sha256 = std.crypto.hash.sha2.Sha256;
+        var hashing = std.Io.Writer.Hashing(Sha256).init(&.{});
+        try payload.writeTransfer(&hashing.writer, context);
+        try hashing.writer.flush();
+        const members = try a.dupe(u64, voters);
+        defer a.free(members);
+        const published = try managed_peer.checkpointManifest(a, cut.group, cut.donor, .{
+            .index = cut.index,
+            .term = cut.term,
+            .conf_state = .{ .voters = members },
+        }, bytes, hashing.hasher.finalResult());
+        const id = managed_peer.cohortArtifactId(published.id);
+        try context.ensureActive();
+        try self.vtable.begin_chunked_snapshot.?(self.ptr, published.manifest, &id);
+        errdefer self.vtable.abort_chunked_snapshot.?(self.ptr, &id, published.id) catch {};
+        // Bounded positional writes go directly into the store's unpublished
+        // file. A second read also detects changes to either captured inode.
+        var sink: CohortChunkWriter = .{
+            .store = self,
+            .id = &id,
+            .generation = published.id,
+            .chunk_size = chunk_size,
+        };
+        payload.writeTransfer(&sink.writer, context) catch |err| return sink.failure orelse err;
+        if (sink.offset != bytes) return error.SnapshotArtifactSizeMismatch;
+        try context.ensureActive();
+        if (try self.vtable.commit_chunked_snapshot.?(self.ptr, a, &id, published.id, false)) |unexpected| {
+            var owned = unexpected;
+            owned.deinit(a);
+        }
+        return .{
+            .leader_term = leader_term,
+            .term = cut.term,
+            .index = cut.index,
+            .bytes = bytes,
+            .generation = published.id,
+            .manifest_sha256 = snapshot_transfer.digest(payload.sealed_manifest),
+        };
+    }
+};
+
+const CohortChunkWriter = struct {
+    store: SnapshotStore,
+    id: []const u8,
+    generation: snapshot_transfer.Generation,
+    chunk_size: usize,
+    offset: u64 = 0,
+    failure: ?anyerror = null,
+    writer: std.Io.Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+
+    fn drain(writer: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *CohortChunkWriter = @alignCast(@fieldParentPtr("writer", writer));
+        for (data[0 .. data.len - 1]) |part| try self.push(part);
+        for (0..splat) |_| try self.push(data[data.len - 1]);
+        return std.Io.Writer.countSplat(data, splat);
+    }
+
+    fn push(self: *CohortChunkWriter, bytes: []const u8) std.Io.Writer.Error!void {
+        var left = bytes;
+        while (left.len != 0) {
+            const chunk = left[0..@min(left.len, self.chunk_size)];
+            self.store.vtable.put_snapshot_chunk.?(self.store.ptr, self.id, self.generation, self.offset, chunk) catch |err| {
+                self.failure = err;
+                return error.WriteFailed;
+            };
+            self.offset += chunk.len;
+            left = left[chunk.len..];
+        }
+    }
 };
 
 pub const SnapshotUpload = struct {
@@ -152,6 +243,7 @@ pub const HttpServer = struct {
     quepaxa_peer: ?common.RequestExecutor = null,
     snapshot_store: ?SnapshotStore = null,
     snapshot_upload_handler: ?SnapshotUploadHandler = null,
+    managed_checkpoint_mutex: std.atomic.Mutex = .unlocked,
 
     pub fn init(
         alloc: std.mem.Allocator,
@@ -184,7 +276,87 @@ pub const HttpServer = struct {
         };
     }
 
+    /// Materialize a missing immutable pull artifact from a verified WAL inode.
+    /// The existing v2 artifact store validates and atomically publishes chunks.
+    fn prepareManagedRead(self: *HttpServer, authority: managed_peer.Authority, transfer: managed_peer.Transfer) !void {
+        if (!self.managed_checkpoint_mutex.tryLock()) return error.ReadUnavailable;
+        defer self.managed_checkpoint_mutex.unlock();
+        const store = self.snapshot_store orelse return error.MissingSnapshotStore;
+        if (!store.supportsChunkedTransfer() or authority.local_node_id != transfer.from) return error.ManagedSnapshotPeerRejected;
+        const pinned_id = managed_peer.artifactId(transfer.generation);
+        const cohort_id = managed_peer.cohortArtifactId(transfer.generation);
+        const id: []const u8 = if (transfer.cohort == null) &pinned_id else &cohort_id;
+        if (store.vtable.get_snapshot_manifest.?(store.ptr, self.alloc, id)) |stored| {
+            var manifest = stored;
+            defer manifest.deinit(self.alloc);
+            const encoded = try snapshot_transfer.encode(self.alloc, manifest);
+            defer self.alloc.free(encoded);
+            if (manifest.group_id != transfer.group or manifest.from != 0 or manifest.to != transfer.from or !std.mem.eql(u8, &transfer.generation, &try snapshot_transfer.generationFromEncodedManifest(encoded))) return error.ManagedSnapshotPeerRejected;
+            try authority.requireDonorCheckpoint(self.alloc, transfer, manifest.metadata);
+            return;
+        } else |err| if (err != error.FileNotFound) return err;
+
+        // Cohort images are published as an immutable pair before they are
+        // offered. Only a placement-pinned read can build from the common WAL.
+        if (transfer.cohort != null) return error.ReadUnavailable;
+        const open = authority.open_checkpoint orelse return error.ManagedSnapshotPeerRejected;
+        var source = try open(authority.ptr, self.alloc, transfer);
+        defer source.deinit(self.alloc);
+        try authority.requireDonorCheckpoint(self.alloc, transfer, source.metadata);
+        const chunk_size = @min(store.maxChunkBytes(self.cfg.max_request_bytes), 64 * 1024);
+        if (chunk_size < snapshot_transfer.min_chunk_bytes) return error.InvalidSnapshotChunkSize;
+        const buf = try self.alloc.alloc(u8, chunk_size);
+        defer self.alloc.free(buf);
+
+        const published = try managed_peer.describeCheckpoint(self.alloc, &source, transfer.group, transfer.from, self.cfg.max_managed_checkpoint_bytes, buf, .{});
+        const manifest = published.manifest;
+        const generation = published.id;
+        const size = manifest.data_len;
+        if (!std.mem.eql(u8, &transfer.generation, &generation)) return error.ManagedSnapshotPeerRejected;
+        try store.vtable.begin_chunked_snapshot.?(store.ptr, manifest, id);
+        errdefer store.vtable.abort_chunked_snapshot.?(store.ptr, id, generation) catch {};
+        const reader = try source.reader(self.alloc, .{});
+        defer reader.deinit();
+        var offset: u64 = 0;
+        while (offset < size) {
+            const part = buf[0..@min(size - offset, buf.len)];
+            reader.interface.readSliceAll(part) catch |err| return reader.failure orelse err;
+            try store.vtable.put_snapshot_chunk.?(store.ptr, id, generation, offset, part);
+            offset += part.len;
+        }
+        try reader.finish();
+        try authority.requireDonorCheckpoint(self.alloc, transfer, source.metadata);
+        if (try store.vtable.commit_chunked_snapshot.?(store.ptr, self.alloc, id, generation, false)) |unexpected| {
+            var owned = unexpected;
+            owned.deinit(self.alloc);
+        }
+    }
+
     pub fn handle(self: *HttpServer, req: common.HttpRequest) !common.HttpResponse {
+        if (std.mem.eql(u8, req.uri, managed_cohort.open_path) or std.mem.eql(u8, req.uri, managed_cohort.batch_path) or
+            std.mem.eql(u8, req.uri, managed_cohort.checkpoint_path) or
+            std.mem.eql(u8, req.uri, managed_cohort.checkpoint_activation_path) or
+            std.mem.eql(u8, req.uri, managed_cohort.rotation_readiness_path) or
+            managed_cohort.rowActivationProtocol(req.uri) != null)
+        {
+            const router = self.cfg.managed_cohort_router orelse return self.textResponse(404, "managed cohort unavailable");
+            if (req.body.len > self.cfg.max_request_bytes) return self.textResponse(413, "request too large");
+            return router.handle(self.alloc, req);
+        }
+        if (req.method == .POST and std.mem.eql(u8, req.uri, managed_peer.path)) {
+            const authority = managed_peer.Authority.withCredentials(self.cfg.managed_peer_authority) orelse return self.textResponse(404, "managed snapshot negotiation unavailable");
+            if (req.body.len > managed_peer.limit) return self.textResponse(413, "request too large");
+            const answer = authority.respond(self.alloc, req.body) catch |err| switch (err) {
+                error.OutOfMemory, error.ReadUnavailable, error.MetadataUnavailable => return err,
+                else => return self.textResponse(403, "managed snapshot negotiation rejected"),
+            };
+            errdefer self.alloc.free(answer.body);
+            if (answer.read) |t| self.prepareManagedRead(authority, t) catch |err| switch (err) {
+                error.OutOfMemory, error.ReadUnavailable, error.MetadataUnavailable => return err,
+                else => return error.ManagedSnapshotPeerRejected,
+            };
+            return .{ .status = 200, .content_type = try self.alloc.dupe(u8, "application/octet-stream"), .body = answer.body };
+        }
         if (std.mem.eql(u8, req.uri, routes.Routes.quepaxa_peer)) {
             const endpoint = self.quepaxa_peer orelse return .{ .status = 404 };
             if (req.body.len > self.cfg.max_request_bytes) return .{ .status = 413 };
@@ -247,7 +419,13 @@ pub const HttpServer = struct {
             });
             defer self.codec.freeDecoded(self.alloc, decoded);
             switch (decoded) {
-                .raft_peer_batch => |batch| try self.batch_handler.handlePeerBatch(batch),
+                .raft_peer_batch => |batch| {
+                    for (batch.groups) |group| for (group.messages) |msg| {
+                        if (msg.msg_type == .snapshot and (try self.managedGroup(group.group_id) or
+                            (if (msg.snapshot) |image| managed_peer.protected(image.data) else false))) return error.ManagedSnapshotPeerRejected;
+                    };
+                    try self.batch_handler.handlePeerBatch(batch);
+                },
                 else => return error.UnsupportedFrame,
             }
             return .{
@@ -258,6 +436,7 @@ pub const HttpServer = struct {
         }
         if (req.method == .POST) {
             if (routes.Routes.matchSnapshotUpload(req.uri)) |snapshot_id| {
+                if (managed_peer.reservesArtifactId(snapshot_id)) return error.ManagedSnapshotPeerRejected;
                 const header_state = snapshotUploadHeaderState(req);
                 if (self.snapshot_upload_handler != null and
                     (header_state == .partial or (header_state == .absent and self.snapshot_store == null)))
@@ -269,6 +448,7 @@ pub const HttpServer = struct {
                     if (header_state == .complete) {
                         var live_upload = (try parseSnapshotUpload(self.alloc, req)) orelse unreachable;
                         errdefer live_upload.snapshot.deinit(self.alloc);
+                        if (try self.managedGroup(live_upload.group_id) or managed_peer.protected(live_upload.snapshot.data)) return error.ManagedSnapshotPeerRejected;
                         const upload = live_upload;
                         live_upload.snapshot = .{};
                         try handler.handleSnapshotUpload(upload);
@@ -289,6 +469,7 @@ pub const HttpServer = struct {
         }
         if (req.method == .GET) {
             if (routes.Routes.matchSnapshotFetch(req.uri)) |snapshot_id| {
+                if (managed_peer.reservesArtifactId(snapshot_id)) return error.ManagedSnapshotPeerRejected;
                 const store = self.snapshot_store orelse return error.MissingSnapshotStore;
                 const body = store.getSnapshot(self.alloc, snapshot_id) catch |err| switch (err) {
                     error.FileNotFound => return try self.textResponse(404, "snapshot artifact not found"),
@@ -304,6 +485,7 @@ pub const HttpServer = struct {
         }
         if (req.method == .DELETE) {
             if (routes.Routes.matchSnapshotFetch(req.uri)) |snapshot_id| {
+                if (managed_peer.reservesArtifactId(snapshot_id)) return error.ManagedSnapshotPeerRejected;
                 const store = self.snapshot_store orelse return error.MissingSnapshotStore;
                 // Legacy snapshot release was added after the v1 fetch
                 // contract. Older or minimal stores intentionally rely on
@@ -336,6 +518,7 @@ pub const HttpServer = struct {
         const operation = req.header(snapshot_operation_header) orelse return error.InvalidSnapshotTransferOperation;
 
         if (routes.Routes.matchSnapshotUploadV2(req.uri)) |snapshot_id| {
+            if (managed_peer.reservesArtifactId(snapshot_id)) return error.ManagedSnapshotPeerRejected;
             if (std.mem.eql(u8, operation, "begin") and req.method == .POST) {
                 if (req.body.len > self.cfg.max_request_bytes) return error.RequestTooLarge;
                 var manifest = try snapshot_transfer.decode(self.alloc, req.body);
@@ -348,6 +531,7 @@ pub const HttpServer = struct {
                     &generation,
                     &body_generation,
                 )) return error.SnapshotGenerationMismatch;
+                try self.requireManagedGrant(manifest, generation, req.header(managed_peer.grant_header));
                 try store.vtable.begin_chunked_snapshot.?(store.ptr, manifest, snapshot_id);
                 return try self.textResponse(201, "snapshot upload initialized");
             }
@@ -377,6 +561,8 @@ pub const HttpServer = struct {
                 // artifact must remain committed for a later bootstrap fetch;
                 // only a live delivery is materialized into the local host.
                 const handler = self.commitHandlerForManifest(manifest);
+                const managed_grant = req.header(managed_peer.grant_header);
+                try self.requireManagedGrant(manifest, generation, managed_grant);
                 const admission: SnapshotUploadAdmission = .{
                     .group_id = manifest.group_id,
                     .to = manifest.to,
@@ -396,6 +582,11 @@ pub const HttpServer = struct {
                 );
                 errdefer if (snapshot) |*owned| owned.deinit(self.alloc);
                 if (handler) |live_handler| {
+                    const materialized = snapshot orelse return error.SnapshotMaterializationMissing;
+                    if (managed_peer.protected(materialized.data) != (managed_grant != null)) {
+                        try store.vtable.release_chunked_snapshot.?(store.ptr, snapshot_id, generation);
+                        return error.ManagedSnapshotPeerRejected;
+                    }
                     const upload: SnapshotUpload = .{
                         .group_id = manifest.group_id,
                         .from = manifest.from,
@@ -436,6 +627,7 @@ pub const HttpServer = struct {
         }
 
         if (routes.Routes.matchSnapshotFetchV2(req.uri)) |snapshot_id| {
+            const approved = try self.authorizeManagedRead(snapshot_id, req.header(managed_peer.read_grant_header));
             if (std.mem.eql(u8, operation, "manifest") and req.method == .GET) {
                 var manifest = store.vtable.get_snapshot_manifest.?(store.ptr, self.alloc, snapshot_id) catch |err| switch (err) {
                     error.FileNotFound => return try self.textResponse(404, "snapshot artifact not found"),
@@ -445,6 +637,7 @@ pub const HttpServer = struct {
                 const body = try snapshot_transfer.encode(self.alloc, manifest);
                 errdefer self.alloc.free(body);
                 const generation = try snapshot_transfer.generationFromEncodedManifest(body);
+                try self.requireManagedRead(manifest, generation, approved);
                 const encoded_generation = snapshot_transfer.encodeGeneration(generation);
                 const headers = try self.alloc.alloc(common.Header, 1);
                 errdefer self.alloc.free(headers);
@@ -469,6 +662,14 @@ pub const HttpServer = struct {
                 const max_len = std.math.cast(usize, requested_len) orelse return error.InvalidSnapshotChunkLength;
                 if (max_len == 0 or max_len > snapshot_transfer.max_chunk_bytes)
                     return error.InvalidSnapshotChunkLength;
+                if (self.cfg.managed_peer_authority != null or managed_peer.reservesArtifactId(snapshot_id)) {
+                    var manifest = store.vtable.get_snapshot_manifest.?(store.ptr, self.alloc, snapshot_id) catch |err| switch (err) {
+                        error.FileNotFound => return try self.textResponse(404, "snapshot artifact not found"),
+                        else => return err,
+                    };
+                    defer manifest.deinit(self.alloc);
+                    try self.requireManagedRead(manifest, generation, approved);
+                }
                 const body = store.vtable.get_snapshot_chunk.?(store.ptr, self.alloc, snapshot_id, generation, offset, max_len) catch |err| switch (err) {
                     error.FileNotFound => return try self.textResponse(404, "snapshot artifact not found"),
                     else => return err,
@@ -482,6 +683,15 @@ pub const HttpServer = struct {
             }
             if (std.mem.eql(u8, operation, "release") and req.method == .DELETE) {
                 const generation = try parseRequiredGenerationHeader(req);
+                if (self.cfg.managed_peer_authority != null or managed_peer.reservesArtifactId(snapshot_id)) {
+                    var manifest = store.vtable.get_snapshot_manifest.?(store.ptr, self.alloc, snapshot_id) catch |err| switch (err) {
+                        error.FileNotFound => return try self.textResponse(204, ""),
+                        else => return err,
+                    };
+                    defer manifest.deinit(self.alloc);
+                    try self.requireManagedRead(manifest, generation, approved);
+                    if (managed_peer.reservesArtifactId(snapshot_id)) return try self.textResponse(204, "");
+                }
                 store.vtable.release_chunked_snapshot.?(store.ptr, snapshot_id, generation) catch |err| switch (err) {
                     error.FileNotFound => {},
                     else => return err,
@@ -501,6 +711,49 @@ pub const HttpServer = struct {
             .content_type = content_type,
             .body = try self.alloc.dupe(u8, body),
         };
+    }
+
+    fn managedGroup(self: *HttpServer, group: u64) !bool {
+        const authority = self.cfg.managed_peer_authority orelse return false;
+        return authority.requires_protection(authority.ptr, group);
+    }
+
+    // Authenticate before any artifact lookup, including the lease renewal
+    // performed by get_snapshot_manifest.
+    fn authorizeManagedRead(self: *HttpServer, snapshot_id: []const u8, grant: ?[]const u8) !?managed_peer.Transfer {
+        if (!managed_peer.reservesArtifactId(snapshot_id)) {
+            if (grant != null) return error.ManagedSnapshotPeerRejected;
+            return null;
+        }
+        const proof = grant orelse return error.ManagedSnapshotPeerRejected;
+        const authority = self.cfg.managed_peer_authority orelse return error.ManagedSnapshotPeerRejected;
+        const cohort = managed_peer.isCohortArtifact(snapshot_id);
+        const generation = if (cohort) try managed_peer.cohortArtifactGeneration(snapshot_id) else try managed_peer.artifactGeneration(snapshot_id);
+        const transfer = try managed_peer.ReadGrant.transferFromHeader(proof, authority.local_node_id, generation);
+        if (cohort != (transfer.cohort != null)) return error.ManagedSnapshotPeerRejected;
+        authority.admit(self.alloc, transfer, proof[managed_peer.ReadGrant.proofOffset(transfer)..]) catch |err| switch (err) {
+            error.OutOfMemory, error.ReadUnavailable, error.MetadataUnavailable => return err,
+            else => return error.ManagedSnapshotPeerRejected,
+        };
+        return transfer;
+    }
+
+    fn requireManagedRead(self: *HttpServer, manifest: snapshot_transfer.Manifest, generation: snapshot_transfer.Generation, approved: ?managed_peer.Transfer) !void {
+        if (approved) |t| {
+            if (manifest.group_id != t.group or manifest.from != 0 or manifest.to != t.from or !std.mem.eql(u8, &t.generation, &generation)) return error.ManagedSnapshotPeerRejected;
+        } else if (try self.managedGroup(manifest.group_id)) return error.ManagedSnapshotPeerRejected;
+    }
+
+    fn requireManagedGrant(self: *HttpServer, manifest: snapshot_transfer.Manifest, id: snapshot_transfer.Generation, grant: ?[]const u8) !void {
+        if (try self.managedGroup(manifest.group_id) != (grant != null)) return error.ManagedSnapshotPeerRejected;
+        if (grant) |signature| {
+            if (self.commitHandlerForManifest(manifest) == null) return error.ManagedSnapshotPeerRejected;
+            const authority = self.cfg.managed_peer_authority orelse return error.ManagedSnapshotPeerRejected;
+            authority.verifyGrantAndCheckpoint(self.alloc, .{ .group = manifest.group_id, .from = manifest.from, .to = manifest.to, .generation = id }, signature, .recipient, .{ .metadata = manifest.metadata, .leader_term = manifest.request_term }) catch |err| switch (err) {
+                error.OutOfMemory, error.ReadUnavailable, error.MetadataUnavailable => return err,
+                else => return error.ManagedSnapshotPeerRejected,
+            };
+        }
     }
 
     fn commitHandlerForManifest(
@@ -540,6 +793,8 @@ pub const HttpServer = struct {
             error.SnapshotAdmissionBackpressure => try self.textResponse(503, "snapshot admission temporarily unavailable"),
             error.SnapshotArtifactTooLarge => try self.textResponse(413, "snapshot artifact exceeds configured capacity"),
             error.SnapshotArtifactPressure => try self.textResponse(429, "snapshot artifact capacity temporarily unavailable; retry later"),
+            error.ManagedSnapshotPeerRejected => try self.textResponse(403, "managed snapshot authorization rejected"),
+            error.ReadUnavailable, error.MetadataUnavailable => try self.textResponse(503, "snapshot authority temporarily unavailable"),
             error.SnapshotGenerationMismatch => try self.textResponse(409, "snapshot artifact generation changed"),
             error.RequestTooLarge, error.SnapshotTooLarge => try self.textResponse(413, "snapshot request too large"),
             else => return err,

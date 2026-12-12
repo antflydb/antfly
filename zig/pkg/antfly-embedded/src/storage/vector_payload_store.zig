@@ -19,6 +19,8 @@
 const std = @import("std");
 const payload = @import("artifact_payload.zig");
 const native = @import("vector_block_store.zig");
+const source_control = @import("source_vector_control.zig");
+const SourceControl = source_control.Buffer;
 const lsm = @import("lsm_backend/mod.zig");
 const codec = @import("db/enrichment/artifact_codec.zig");
 const erased = @import("backend_erased.zig");
@@ -171,6 +173,7 @@ pub const Store = struct {
     budget: ?*resources.BudgetedAllocator = null,
     wal_admission_bytes: u64 = 64 * 1024 * 1024,
     ann_reference_root: ?[]u8 = null,
+    ann_owner: ?lsm.WalProtection = null,
     ann_scopes: ?[]u64 = null,
     location_cache: ?*native.ReferenceLocationCache = null,
     segment_sizing: SegmentSizing = .{},
@@ -692,8 +695,9 @@ pub const Store = struct {
         if (!self.checkpoint_receipts) return false;
         const path = try std.fs.path.join(self.alloc, &.{ self.opened.store.root_dir, "SOURCE_CHECKPOINT" });
         defer self.alloc.free(path);
-        const bytes = self.opened.store.storage.readFileAlloc(self.alloc, path, 4096) catch return false;
-        defer self.alloc.free(bytes);
+        var data = SourceControl.read(self.alloc, self.opened.store.storage, path, self.opened.store.directoryScope(), source_control.Name.SOURCE_CHECKPOINT.maxPayloadBytes()) catch return false;
+        defer data.deinit();
+        const bytes = data.bytes;
         if (bytes.len < 40 or !std.mem.eql(u8, bytes[0..8], "AFVSCP01")) return false;
         var checksum: payload.Digest = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes[40..], &checksum, .{});
@@ -724,15 +728,20 @@ pub const Store = struct {
             .ann = ann,
         };
         const json = try std.json.Stringify.valueAlloc(self.alloc, receipt, .{});
-        defer self.alloc.free(json);
-        const bytes = try self.alloc.alloc(u8, 40 + json.len);
-        defer self.alloc.free(bytes);
+        const owner = self.opened.store.directoryScope();
+        defer {
+            if (owner != null) std.crypto.secureZero(u8, json);
+            self.alloc.free(json);
+        }
+        var data = try SourceControl.init(self.alloc, owner, 40 + json.len);
+        defer data.deinit();
+        const bytes = data.bytes;
         @memcpy(bytes[0..8], "AFVSCP01");
         std.crypto.hash.sha2.Sha256.hash(json, bytes[8..40], .{});
         @memcpy(bytes[40..], json);
         const path = try std.fs.path.join(self.alloc, &.{ self.opened.store.root_dir, "SOURCE_CHECKPOINT" });
         defer self.alloc.free(path);
-        try generation_publication.publishControlFile(self.alloc, self.opened.store.storage, path, bytes);
+        try data.publish(self.opened.store.storage, path, owner);
         self.stats.checkpoint_receipt_bytes_written += bytes.len;
         self.receipt = receipt;
     }
@@ -763,6 +772,7 @@ pub const Store = struct {
         output: ?native.Store.StreamingBlock = null,
         sealed: ?native.SealedBlock = null,
         scratch: std.ArrayListUnmanaged(f32) = .empty,
+        read_buffer: ReadBuffer = .{},
         pos: usize = 0,
         shard: u32 = 0,
         bytes_read: u64 = 0,
@@ -796,6 +806,7 @@ pub const Store = struct {
             if (self.sealed) |sealed| sealed.discard(&self.input.store);
             if (!self.publication_attempted) self.input.store.discardStagedBlocks(self.staged.items);
             self.staged.deinit(alloc);
+            self.read_buffer.deinit(alloc);
             self.scratch.deinit(alloc);
             alloc.free(self.items);
             if (self.selected) |selected| alloc.free(selected);
@@ -898,10 +909,17 @@ pub const Store = struct {
             }
         }
         const opened = &marking.ann.?;
-        const row = try opened.get(key, opened.store.covered_source_sequence, null);
-        if (row != .vector or row.vector.encoding != .artifact_reference) return;
-        if (row.vector.bytes.len != 32) return error.InvalidVectorReference;
-        try marking.putLive(row.vector.bytes[0..32].*, row.vector.dims);
+        const found = try opened.locateHashed(key, vector_block.keyHash(key), opened.store.covered_source_sequence, null);
+        if (found != .vector) return;
+        const encoding = switch (found.vector) {
+            .wal => |value| value.encoding,
+            .block => |block| block.location.encoding,
+        };
+        if (encoding != .artifact_reference) return;
+        var ref_bytes: [32]u8 = undefined;
+        const row = try opened.readExactInto(found.vector, &ref_bytes);
+        if (row.bytes.len != 32) return error.InvalidVectorReference;
+        try marking.putLive(row.bytes[0..32].*, row.dims);
     }
 
     fn markBudgetExpired(started: u64, budget_ns: u64, limit: usize, progress: *ScanProgress) bool {
@@ -1397,6 +1415,7 @@ pub const Store = struct {
         if (!self.append_only) return;
         const directory = try @import("source_location_directory.zig").Directory.create(self.alloc);
         self.directory = directory;
+        directory.owner = self.opened.store.directory_owner;
         directory.load(self.opened.store.storage, self.opened.store.root_dir) catch {};
         try directory.update(&self.opened, directory.generation > self.opened.store.manifest.?.latest_generation);
         self.opened.source_directory = directory;
@@ -1421,6 +1440,7 @@ pub const Store = struct {
     }
 
     pub const OpenPolicy = struct {
+        directory_parent: ?*const lsm.WalProtection = null,
         checkpoint_receipts: bool = false,
         inventory_read_only: bool = true,
         managed_checkpoint: bool = false,
@@ -1468,10 +1488,13 @@ pub const Store = struct {
     }
 
     fn openWithPolicy(alloc: Allocator, storage: lsm.Storage, root: []const u8, read_only: bool, encoding: vector_block.Encoding, policy: OpenPolicy) !Store {
+        var scope = if (policy.directory_parent) |parent| parent.deriveSourceVectors() else null;
+        defer if (scope) |*key| key.deinit();
+        const owner = if (scope) |*key| key else null;
         const sizing = try SegmentSizing.fromEnvironment();
         const snapshot_reads = experimentEnabled("ANTFLY_SOURCE_VECTOR_SNAPSHOT_READS");
         if (read_only) {
-            var result: Store = .{ .alloc = alloc, .opened = try native.Store.openReadOnlyWithBlocks(alloc, storage, root), .read_only = true, .segment_sizing = sizing, .snapshot_reads = snapshot_reads, .checkpoint_receipts = policy.checkpoint_receipts };
+            var result: Store = .{ .alloc = alloc, .opened = try native.Store.openReaders(alloc, storage, root, owner, true, null), .read_only = true, .segment_sizing = sizing, .snapshot_reads = snapshot_reads, .checkpoint_receipts = policy.checkpoint_receipts, .ann_owner = if (policy.directory_parent) |parent| if (parent.index_format.includes(.vector_wal)) parent.* else null else null };
             errdefer result.deinit();
             if (policy.inventory_read_only and !try result.loadCheckpointReceipt() and !experimentEnabled("ANTFLY_SOURCE_VECTOR_INCREMENTAL_INVENTORY")) try result.inventoryRetainedPayloads();
             try result.configureLocationCache();
@@ -1481,13 +1504,13 @@ pub const Store = struct {
         const profile_open = @import("dense_perf_experiments.zig").enabled("ANTFLY_DB_OPEN_PROFILE");
         const start = if (profile_open) time.monotonicNs() else 0;
         const opened = blk: {
-            var current = try native.Store.openWithBlocks(alloc, storage, root);
+            var current = try native.Store.openReaders(alloc, storage, root, owner, false, null);
             if (current.store.manifest != null) break :blk current;
             defer current.deinit();
             try current.store.publishEmptyBase(1, 0, .{ .shard_count = if (sizing.target_bytes == 0) 128 else sizing.min_shards, .encoding = encoding });
-            break :blk try native.Store.openWithBlocks(alloc, storage, root);
+            break :blk try native.Store.openReaders(alloc, storage, root, owner, false, null);
         };
-        var result: Store = .{ .alloc = alloc, .opened = opened, .read_only = false, .segment_sizing = sizing, .snapshot_reads = snapshot_reads, .checkpoint_receipts = policy.checkpoint_receipts };
+        var result: Store = .{ .alloc = alloc, .opened = opened, .read_only = false, .segment_sizing = sizing, .snapshot_reads = snapshot_reads, .checkpoint_receipts = policy.checkpoint_receipts, .ann_owner = if (policy.directory_parent) |parent| if (parent.index_format.includes(.vector_wal)) parent.* else null else null };
         errdefer result.deinit();
         const blocks_end = if (profile_open) time.monotonicNs() else 0;
         const has_receipt = try result.loadCheckpointReceipt();
@@ -1644,6 +1667,7 @@ pub const Store = struct {
         if (self.directory) |directory| directory.deinit();
         if (self.location_cache) |cache| cache.deinit();
         if (self.ann_reference_root) |root| self.alloc.free(root);
+        if (self.ann_owner) |*parent| parent.deinit();
         if (self.ann_scopes) |scopes| self.alloc.free(scopes);
         if (self.budget) |budget| {
             const backing = budget.backing;
@@ -1666,7 +1690,10 @@ pub const Store = struct {
         const store = &self.opened.store;
         var manifest = store.manifest orelse return error.MissingVectorPayloadStore;
         var active_bytes = store.wal_committed_bytes - try manifest.sealed_wals.bytes();
-        if (active_bytes > remaining_wal.*) {
+        // Physical bytes cannot be smaller than this logical prefix. When it
+        // already exceeds the budget, sealWal authenticates it during rollover.
+        var active_wire = if (active_bytes > remaining_wal.*) active_bytes else try queryCutActiveWire(store, active_bytes);
+        if (active_wire > remaining_wal.*) {
             // Retain a large active WAL as an immutable extent instead of
             // copying it under the query-cut fence or rewriting all vectors.
             // Existing reader views remain valid across this authority update.
@@ -1676,8 +1703,9 @@ pub const Store = struct {
             };
             manifest = store.manifest orelse return error.MissingVectorPayloadStore;
             active_bytes = store.wal_committed_bytes - try manifest.sealed_wals.bytes();
+            active_wire = try queryCutActiveWire(store, active_bytes);
         }
-        remaining_wal.* = std.math.sub(u64, remaining_wal.*, active_bytes) catch return error.QueryCandidateBudgetExceeded;
+        remaining_wal.* = std.math.sub(u64, remaining_wal.*, active_wire) catch return error.QueryCandidateBudgetExceeded;
         const paths = @import("antfly_runtime_fs").fs_paths;
         const backup = @import("db/native_backup.zig");
         try paths.createDirPathPortable(io, target);
@@ -1698,24 +1726,32 @@ pub const Store = struct {
             const target_path = try native.checkpointWalPathAlloc(self.alloc, target, extent.generation);
             defer self.alloc.free(target_path);
             try std.Io.Dir.hardLink(.cwd(), source_path, .cwd(), target_path, io, .{});
-            if ((try backup.statRegularFile(io, target_path)).size != extent.committed_bytes) return error.SourceFileChanged;
-            total = std.math.add(u64, total, extent.committed_bytes) catch return error.FileTooBig;
+            const wire = try store.walWireBytes(target_path, extent.generation, extent.committed_bytes, true);
+            if ((try backup.statRegularFile(io, target_path)).size != wire) return error.SourceFileChanged;
+            total = std.math.add(u64, total, wire) catch return error.FileTooBig;
         }
         const source_wal = try native.checkpointWalPathAlloc(self.alloc, store.root_dir, store.wal_generation);
         defer self.alloc.free(source_wal);
         const target_wal = try native.checkpointWalPathAlloc(self.alloc, target, store.wal_generation);
         defer self.alloc.free(target_wal);
-        if ((try backup.statRegularFile(io, source_wal)).size != active_bytes) return error.SourceFileChanged;
+        if ((try backup.statRegularFile(io, source_wal)).size != active_wire) return error.SourceFileChanged;
         total = std.math.add(u64, total, try backup.copyFileDurableCancellableWithSink(io, source_wal, target_wal, cancellation, null)) catch return error.FileTooBig;
         manifest.wal_generation = store.wal_generation;
         manifest.wal_committed_bytes = store.wal_committed_bytes;
-        const bytes = try manifest.encodeAlloc(self.alloc);
+        const bytes = try store.encodeManifest(self.alloc, manifest);
         defer self.alloc.free(bytes);
         const current = try std.fs.path.join(self.alloc, &.{ target, "CURRENT" });
         defer self.alloc.free(current);
         total = std.math.add(u64, total, try backup.writeFileDurable(io, current, bytes)) catch return error.FileTooBig;
         try paths.syncDirPortable(io, target);
         return total;
+    }
+
+    fn queryCutActiveWire(store: *const native.Store, logical: u64) !u64 {
+        if (store.directoryScope() == null) return logical;
+        const path = try native.checkpointWalPathAlloc(store.alloc, store.root_dir, store.wal_generation);
+        defer store.alloc.free(path);
+        return store.activeWalWireBytes(path, logical);
     }
 
     /// Immutable ANN leases share native blocks and persistent WAL nodes.
@@ -2241,6 +2277,19 @@ pub const Store = struct {
         return result;
     }
 
+    const ReadBuffer = struct {
+        data: std.ArrayList(u8) = .empty,
+
+        fn get(self: *ReadBuffer, opened: *const native.Opened, a: Allocator, digest: *const payload.Digest) !vector_block.Lookup {
+            return opened.getWithReadBuffer(digest, vector_block.keyHash(digest), std.math.maxInt(u64), 1, &self.data, a);
+        }
+
+        fn deinit(self: *ReadBuffer, a: Allocator) void {
+            std.crypto.secureZero(u8, self.data.allocatedSlice());
+            self.data.deinit(a);
+        }
+    };
+
     fn resolveDenseBatch(ptr: *anyopaque, reads: []const payload.DenseRead, dims: usize, vectors: []f32, io: ?std.Io) !payload.DenseReadStats {
         if (dims == 0 or vectors.len != try std.math.mul(usize, reads.len, dims)) return error.InvalidVectorDimensions;
         const self = cast(ptr);
@@ -2254,9 +2303,11 @@ pub const Store = struct {
         const locked = time.monotonicNs();
         defer self.mutex.unlock();
         if (self.poisoned) return error.VectorPayloadStorePoisoned;
+        var buffer: ReadBuffer = .{};
+        defer buffer.deinit(self.alloc);
         for (reads, 0..) |read, i| {
             if (read.reference.dims != dims) return error.InvalidVectorDimensions;
-            const found = try self.opened.get(&read.reference.digest, std.math.maxInt(u64), 1);
+            const found = try buffer.get(&self.opened, self.alloc, &read.reference.digest);
             if (found != .vector) return error.MissingCommittedVectorPayload;
             if (found.vector.dims != dims) return error.VectorReferenceIdentityMismatch;
             const destination = vectors[i * dims ..][0..dims];
@@ -2286,9 +2337,11 @@ pub const Store = struct {
         defer view.release();
         const lease = &view.opened;
         if (!self.positional_batch_reads or lease.payloadEncoding() != .float32) {
+            var buffer: ReadBuffer = .{};
+            defer buffer.deinit(self.alloc);
             for (reads, 0..) |read, i| {
                 if (read.reference.dims != dims) return error.InvalidVectorDimensions;
-                const found = try lease.get(&read.reference.digest, std.math.maxInt(u64), 1);
+                const found = try buffer.get(lease, self.alloc, &read.reference.digest);
                 if (found != .vector) return error.MissingCommittedVectorPayload;
                 if (found.vector.dims != dims) return error.VectorReferenceIdentityMismatch;
                 const destination = vectors[i * dims ..][0..dims];
@@ -2334,7 +2387,9 @@ pub const Store = struct {
     }
 
     fn resolveFrom(opened: *const native.Opened, alloc: Allocator, key: []const u8, reference: payload.Reference) ![]u8 {
-        const found = try opened.get(&reference.digest, std.math.maxInt(u64), 1);
+        var buffer: ReadBuffer = .{};
+        defer buffer.deinit(alloc);
+        const found = try buffer.get(opened, alloc, &reference.digest);
         if (found != .vector) return error.MissingCommittedVectorPayload;
         const value = found.vector;
         if (value.dims != reference.dims) return error.VectorReferenceIdentityMismatch;
@@ -2431,7 +2486,7 @@ pub const Store = struct {
         }
         if (self.opened.readers.len == 0) return true;
         var input_bytes: u64 = 0;
-        for (self.opened.blocks) |block| input_bytes += block.bytes().len;
+        for (self.opened.blocks) |block| input_bytes += block.len();
         const current_shards = self.opened.store.manifest.?.shard_count;
         const target_shards = self.segment_sizing.shardCount(input_bytes, current_shards);
         const bootstrap = self.opened.baseVectorCount() == 0;
@@ -2460,7 +2515,7 @@ pub const Store = struct {
         };
         self.refreshDirectory(false, false);
         self.stats.checkpoint_bytes_read += input_bytes;
-        for (self.opened.blocks) |block| self.stats.checkpoint_bytes_written += block.bytes().len;
+        for (self.opened.blocks) |block| self.stats.checkpoint_bytes_written += block.len();
         return true;
     }
 
@@ -2497,7 +2552,7 @@ pub const Store = struct {
         };
         self.refreshDirectory(false, false);
         for (self.opened.readers, self.opened.blocks) |reader, block| {
-            if (reader.generation > prior_generation) self.stats.checkpoint_bytes_written += block.bytes().len;
+            if (reader.generation > prior_generation) self.stats.checkpoint_bytes_written += block.len();
         }
     }
 
@@ -2539,7 +2594,7 @@ pub const Store = struct {
         const generation = input.store.manifest.?.latest_generation;
         const input_bytes = if (base_shards != null) blk: {
             var total = input.store.wal_committed_bytes;
-            for (input.blocks) |block| total += block.bytes().len;
+            for (input.blocks) |block| total += block.len();
             break :blk total;
         } else input.store.wal_committed_bytes;
         self.checkpoint_running = true;
@@ -2751,7 +2806,7 @@ pub const Store = struct {
             stats.heap_bytes += cache.resident_bytes.load(.monotonic);
         };
         stats.active_wal_bytes = self.opened.store.wal_committed_bytes;
-        for (self.opened.blocks) |block| stats.immutable_block_bytes += block.bytes().len;
+        for (self.opened.blocks) |block| stats.immutable_block_bytes += block.len();
         return stats;
     }
 
@@ -2987,7 +3042,7 @@ pub const Store = struct {
         var cursor = try txn.openCursor();
         errdefer cursor.close();
         var ann: ?native.Opened = if (self.ann_reference_root) |root|
-            native.Store.openReadOnlyWithBlocks(self.alloc, self.opened.store.storage, root) catch |err| switch (err) {
+            native.Store.openReaders(self.alloc, self.opened.store.storage, root, if (self.ann_owner) |*parent| parent else null, true, null) catch |err| switch (err) {
                 error.FileNotFound, error.MissingVectorBlockManifest => null,
                 else => return err,
             }
@@ -3091,11 +3146,12 @@ pub const Store = struct {
     fn loadGarbageDeadline(self: *Store) !void {
         const path = try std.fs.path.join(self.alloc, &.{ self.opened.store.root_dir, "GC_DEADLINE" });
         defer self.alloc.free(path);
-        const bytes = self.opened.store.storage.readFileAlloc(self.alloc, path, 20) catch |err| switch (err) {
+        var data = SourceControl.read(self.alloc, self.opened.store.storage, path, self.opened.store.directoryScope(), source_control.Name.GC_DEADLINE.maxPayloadBytes()) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
         };
-        defer self.alloc.free(bytes);
+        defer data.deinit();
+        const bytes = data.bytes;
         if (bytes.len != 20 or !std.mem.eql(u8, bytes[0..8], "AFVSGC01") or
             @import("antfly_hash").Crc32.hash(bytes[0..16]) != std.mem.readInt(u32, bytes[16..20], .little)) return error.InvalidGarbageDeadline;
         self.garbage_deadline_seconds = std.mem.readInt(u64, bytes[8..16], .little);
@@ -3107,13 +3163,16 @@ pub const Store = struct {
     fn establishGarbageDeadline(self: *Store) !void {
         if (self.garbage_deadline_seconds != null) return;
         const deadline = (time.realtimeNs() / std.time.ns_per_s) +| self.garbage_max_age_ns / std.time.ns_per_s;
-        var bytes: [20]u8 = undefined;
+        const owner = self.opened.store.directoryScope();
+        var data = try SourceControl.init(self.alloc, owner, 20);
+        defer data.deinit();
+        const bytes = data.bytes;
         @memcpy(bytes[0..8], "AFVSGC01");
         std.mem.writeInt(u64, bytes[8..16], deadline, .little);
         std.mem.writeInt(u32, bytes[16..20], @import("antfly_hash").Crc32.hash(bytes[0..16]), .little);
         const path = try std.fs.path.join(self.alloc, &.{ self.opened.store.root_dir, "GC_DEADLINE" });
         defer self.alloc.free(path);
-        try generation_publication.publishControlFile(self.alloc, self.opened.store.storage, path, &bytes);
+        try data.publish(self.opened.store.storage, path, owner);
         self.garbage_deadline_seconds = deadline;
     }
 
@@ -3414,7 +3473,7 @@ pub const Store = struct {
             const output = &collection.output.?;
             while (collection.pos < collection.items.len and collection.items[collection.pos].shard == collection.shard) {
                 const item = collection.items[collection.pos];
-                const found = try collection.input.get(&item.digest, std.math.maxInt(u64), 1);
+                const found = try collection.read_buffer.get(&collection.input, self.alloc, &item.digest);
                 if (found != .vector or found.vector.dims != item.dims) return error.MissingCommittedVectorPayload;
                 try collection.scratch.resize(self.alloc, item.dims);
                 const exact = try found.vector.decodeExactInto(collection.scratch.items);
@@ -4635,7 +4694,7 @@ test "source vector payloads retain online consolidation output for serving" {
         defer alloc.free(prior);
         try std.testing.expectEqualSlices(u8, artifact, prior);
         var output_bytes = @as(u64, shards) * 4096 + source.opened.store.wal_committed_bytes;
-        for (source.opened.blocks) |block| output_bytes += block.bytes().len;
+        for (source.opened.blocks) |block| output_bytes += block.len();
         available = manager.disk_safety_floor_bytes + output_bytes;
         if (reshard) {
             // One output fits, but its temporary reshard spools do not.
@@ -8184,6 +8243,154 @@ test "source vector payloads session duplicate insertion at capacity does not gr
     for (0..256) |_| _ = try session.put(first, artifact);
     try std.testing.expectEqual(capacity, session.prepared.capacity());
     try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
+}
+
+test "enrolled source vector payloads reopen encrypted maintenance controls and recover an exact query cut" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    const root = try std.fs.path.join(a, &.{ base, "store" });
+    defer a.free(root);
+    const target = try std.fs.path.join(a, &.{ base, "cut" });
+    defer a.free(target);
+    const sealed = try std.fs.path.join(a, &.{ base, "sealed" });
+    defer a.free(sealed);
+    var storage_owner = try lsm.NativeStorage.init(a, .threaded);
+    defer storage_owner.deinit();
+    const storage = storage_owner.storage();
+    var parent = lsm.WalProtection.initForDirectory(io, &@splat(17), @splat(41));
+    defer parent.deinit();
+    parent.index_format = .source_vectors;
+    const opts: Store.OpenPolicy = .{ .directory_parent = &parent, .checkpoint_receipts = true };
+    var vector: [1536]f32 = undefined;
+    for (&vector, 0..) |*value, i| value.* = @as(f32, @floatFromInt(i)) * 0.13 + 0.14;
+    const art = try codec.encodeDenseEmbeddingAlloc(a, 17, &vector);
+    defer a.free(art);
+    vector[0] = -12.5;
+    const second = try codec.encodeDenseEmbeddingAlloc(a, 19, &vector);
+    defer a.free(second);
+    vector[0] = 81.25;
+    const third = try codec.encodeDenseEmbeddingAlloc(a, 23, &vector);
+    defer a.free(third);
+    const key = try @import("internal_keys.zig").embeddingArtifactKeyForDocumentAlloc(a, "private-document", "model");
+    defer a.free(key);
+    const Put = struct {
+        fn commit(alloc: Allocator, store: *Store, k: []const u8, value: []const u8) !payload.Reference {
+            const session = try payload.Session.create(alloc, store.interface());
+            defer session.release();
+            const ref = try payload.Reference.decode(try session.put(k, value));
+            try session.prepareCommit();
+            session.committed = true;
+            return ref;
+        }
+        fn check(alloc: Allocator, store: *Store, k: []const u8, ref: payload.Reference, expected: []const u8) !void {
+            const session = try payload.Session.create(alloc, store.interface());
+            defer session.release();
+            const got = try session.getAlloc(alloc, k, &ref.encode());
+            defer alloc.free(got);
+            try std.testing.expectEqualSlices(u8, expected, got);
+        }
+    };
+    var refs: [3]payload.Reference = undefined;
+    {
+        var live = try Store.openWithPolicy(a, storage, root, false, .float32, opts);
+        defer live.deinit();
+        refs[0] = try Put.commit(a, &live, key, art);
+        try live.checkpoint();
+        try Put.check(a, &live, key, refs[0], art);
+        const Directory = @import("source_location_directory.zig").Directory;
+        const directory = try Directory.create(a);
+        defer directory.deinit();
+        directory.owner = live.opened.store.directory_owner;
+        try directory.update(&live.opened, true);
+        try directory.save(storage, root);
+        {
+            const loaded = try Directory.create(a);
+            defer loaded.deinit();
+            loaded.owner = directory.owner;
+            try loaded.load(storage, root);
+            try std.testing.expect(loaded.get(&refs[0].digest) != null);
+        }
+        refs[1] = try Put.commit(a, &live, key, second);
+        var budget: u64 = 1024 * 1024;
+        _ = try live.sealQuerySnapshot(io, target, &budget, .none);
+        try std.testing.expect(budget < 1024 * 1024);
+        budget = 0;
+        _ = try live.sealQuerySnapshot(io, sealed, &budget, .none);
+        refs[2] = try Put.commit(a, &live, key, third);
+        try live.saveCheckpointReceipt(null, null);
+        try std.testing.expect(try live.loadCheckpointReceipt());
+        try live.establishGarbageDeadline();
+        const checkpoint_path = try std.fs.path.join(a, &.{ root, "SOURCE_CHECKPOINT" });
+        defer a.free(checkpoint_path);
+        const saved = try storage.readFileAlloc(a, checkpoint_path, 4096);
+        defer a.free(saved);
+        const alias = try std.fs.path.join(a, &.{ root, "wrong-control" });
+        defer a.free(alias);
+        try storage.writeFileAbsolute(alias, saved);
+        try std.testing.expectError(error.AuthenticationFailed, SourceControl.read(a, storage, alias, live.opened.store.directoryScope(), 4096));
+        try storage.deleteFileAbsolute(alias);
+        saved[saved.len - 1] ^= 1;
+        try storage.writeFileAbsolute(checkpoint_path, saved);
+        try std.testing.expect(!try live.loadCheckpointReceipt());
+        try live.saveCheckpointReceipt(null, null);
+        var dir = try tmp.dir.openDir(io, "store", .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        var saw_block = false;
+        var saw_wal = false;
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            const data = try dir.readFileAlloc(io, entry.name, a, .limited(512 * 1024));
+            defer a.free(data);
+            if (std.mem.endsWith(u8, entry.name, ".afvb")) saw_block = true;
+            if (std.mem.endsWith(u8, entry.name, ".afvw") and data.len > 0) {
+                saw_wal = true;
+                try std.testing.expect(std.mem.startsWith(u8, data, "AFVE"));
+            }
+            try std.testing.expect(std.mem.indexOf(u8, data, art[art.len - 80 ..]) == null);
+            try std.testing.expect(std.mem.indexOf(u8, data, &refs[0].digest) == null);
+        }
+        try std.testing.expect(saw_block and saw_wal);
+        inline for (.{ "SOURCE_CHECKPOINT", "SOURCE_DIRECTORY", "GC_DEADLINE" }) |name| {
+            const data = try dir.readFileAlloc(io, name, a, .limited(65536));
+            defer a.free(data);
+            try std.testing.expect(std.mem.startsWith(u8, data, "AFSC"));
+        }
+    }
+    for ([_][]const u8{ target, sealed }) |cut| {
+        var restored = try Store.openWithPolicy(a, storage, cut, true, .float32, opts);
+        defer restored.deinit();
+        try Put.check(a, &restored, key, refs[0], art);
+        try Put.check(a, &restored, key, refs[1], second);
+        try std.testing.expectError(error.MissingCommittedVectorPayload, Put.check(a, &restored, key, refs[2], third));
+    }
+    var cold = try Store.openWithPolicy(a, storage, root, false, .float32, opts);
+    defer cold.deinit();
+    try Put.check(a, &cold, key, refs[2], third);
+    try std.testing.expect(try cold.loadCheckpointReceipt());
+    var wrong = lsm.WalProtection.initForDirectory(io, &@splat(18), @splat(41));
+    defer wrong.deinit();
+    wrong.index_format = .source_vectors;
+    try std.testing.expectError(error.AuthenticationFailed, Store.openWithPolicy(a, storage, target, true, .float32, .{ .directory_parent = &wrong }));
+    // A table enrolled before source-vector protection retains its legacy layout.
+    const legacy_path = try std.fs.path.join(a, &.{ base, "legacy" });
+    defer a.free(legacy_path);
+    wrong.index_format = .dense_lsm;
+    const historical: Store.OpenPolicy = .{ .directory_parent = &wrong };
+    {
+        var legacy = try Store.openWithPolicy(a, storage, legacy_path, false, .float32, historical);
+        defer legacy.deinit();
+        _ = try Put.commit(a, &legacy, key, art);
+        try std.testing.expect(legacy.opened.store.directoryScope() == null);
+    }
+    var old = try Store.openWithPolicy(a, storage, legacy_path, true, .float32, historical);
+    defer old.deinit();
+    try Put.check(a, &old, key, refs[0], art);
+    try std.testing.expectError(error.InvalidVectorBlockManifest, Store.openWithPolicy(a, storage, legacy_path, false, .float32, opts));
 }
 
 test "source checkpoint foreground write latency benchmark" {

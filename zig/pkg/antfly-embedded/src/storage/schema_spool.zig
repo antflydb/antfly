@@ -14,22 +14,26 @@
 // limitations under the License.
 
 //! Private backing for archive schema history. Only a compact offset directory
-//! stays in memory; serialized schemas spill to a task-owned file on hosts.
+//! stays in memory; hosts seal serialized schemas with a task-local key.
 //! Freestanding callers have no filesystem and use the same interface in memory.
 const std = @import("std");
 const builtin = @import("builtin");
 const platform = @import("antfly_platform");
+const FileCipher = @import("lite/file_cipher.zig").FileCipher;
+const domain = "antfly/portable-schema-spool/v1";
 
 pub const Spool = struct {
     pub const Ref = struct { offset: u64, len: usize };
     alloc: std.mem.Allocator,
     io_impl: ?*std.Io.Threaded = null,
     file: ?std.Io.File = null,
+    cipher: ?FileCipher = null,
     path: ?[]u8 = null,
     size: u64 = 0,
     memory: std.ArrayListUnmanaged(u8) = .empty,
 
     pub fn deinit(self: *Spool) void {
+        if (self.cipher) |*cipher| cipher.deinit();
         if (comptime builtin.os.tag != .freestanding) if (self.io_impl) |impl| {
             if (self.file) |file| file.close(impl.io());
             if (self.path) |path| {
@@ -50,15 +54,16 @@ pub const Spool = struct {
         impl.* = std.Io.Threaded.init(self.alloc, .{});
         errdefer impl.deinit();
         const io = impl.io();
-        var random: [16]u8 = undefined;
-        try @import("antfly_platform").entropy.fill(io, &random);
+        var cipher = try FileCipher.create(io);
+        defer cipher.deinit();
         const directory = platform.env.getenv("TMPDIR") orelse platform.env.getenv("TEMP") orelse "/tmp";
-        const path = try std.fmt.allocPrint(self.alloc, "{s}/antfly-schema-{x}.tmp", .{ directory, random });
+        const path = try std.fmt.allocPrint(self.alloc, "{s}/antfly-schema-{x}.tmp", .{ directory, cipher.file_id });
         errdefer self.alloc.free(path);
         const file = try std.Io.Dir.cwd().createFile(io, path, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
         self.io_impl = impl;
         self.path = path;
         self.file = file;
+        self.cipher = cipher;
         // POSIX permits unlinking an open file: cancellation and process death
         // then reclaim it without requiring an orphan-file scavenger.
         if (comptime builtin.os.tag != .windows) {
@@ -69,27 +74,77 @@ pub const Spool = struct {
     }
 
     pub fn append(self: *Spool, bytes: []const u8) !Ref {
-        const next = try std.math.add(u64, self.size, bytes.len);
+        const ref: Ref = .{ .offset = self.size, .len = bytes.len };
         if (comptime builtin.os.tag == .freestanding) {
+            const next = try std.math.add(u64, self.size, bytes.len);
             try self.memory.appendSlice(self.alloc, bytes);
+            self.size = next;
         } else {
+            const wire_len = try std.math.add(usize, bytes.len, FileCipher.overhead);
+            const next = try std.math.add(u64, self.size, wire_len);
             try self.ensureFile();
-            try self.file.?.writePositionalAll(self.io_impl.?.io(), bytes, self.size);
+            const io = self.io_impl.?.io();
+            const wire = try self.alloc.alloc(u8, wire_len);
+            defer self.alloc.free(wire);
+            try self.cipher.?.sealAt(io, domain, ref.offset, &[0]u8{}, bytes, wire);
+            try self.file.?.writePositionalAll(io, wire, ref.offset);
+            self.size = next;
         }
-        const result: Ref = .{ .offset = self.size, .len = bytes.len };
-        self.size = next;
-        return result;
+        return ref;
     }
 
     pub fn read(self: *Spool, alloc: std.mem.Allocator, ref: Ref) ![]u8 {
+        const overhead = if (comptime builtin.os.tag == .freestanding) 0 else FileCipher.overhead;
+        const wire_len = std.math.add(usize, ref.len, overhead) catch return error.InvalidMetadataBatch;
+        if (ref.offset > self.size or wire_len > self.size - ref.offset) return error.InvalidMetadataBatch;
         const bytes = try alloc.alloc(u8, ref.len);
         errdefer alloc.free(bytes);
         if (comptime builtin.os.tag == .freestanding) {
             @memcpy(bytes, self.memory.items[@intCast(ref.offset)..][0..ref.len]);
         } else {
-            if (try self.file.?.readPositionalAll(self.io_impl.?.io(), bytes, ref.offset) != bytes.len)
+            const wire = try self.alloc.alloc(u8, wire_len);
+            defer self.alloc.free(wire);
+            if (try self.file.?.readPositionalAll(self.io_impl.?.io(), wire, ref.offset) != wire.len)
                 return error.InvalidMetadataBatch;
+            self.cipher.?.openAt(domain, ref.offset, &[0]u8{}, wire, bytes) catch return error.InvalidMetadataBatch;
         }
         return bytes;
     }
 };
+
+test "portable archive schema scratch authenticates ciphertext and record positions" {
+    if (comptime builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const schema = "private layout definition";
+    const other_schema = "another layout definition";
+    var spool: Spool = .{ .alloc = alloc };
+    defer spool.deinit();
+    var other: Spool = .{ .alloc = alloc };
+    defer other.deinit();
+
+    const first = try spool.append(schema);
+    const second = try spool.append(other_schema);
+    const independent = try other.append(schema);
+    const io = spool.io_impl.?.io();
+    const file = spool.file.?;
+    var wire: [schema.len + FileCipher.overhead]u8 = undefined;
+    try std.testing.expectEqual(wire.len, try file.readPositionalAll(io, &wire, first.offset));
+    try std.testing.expect(std.mem.indexOf(u8, &wire, schema) == null);
+
+    for ([_]Spool.Ref{ second, first, second }, [_][]const u8{ other_schema, schema, other_schema }) |ref, expected| {
+        const actual = try spool.read(alloc, ref);
+        defer alloc.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+
+    wire[0] ^= 1;
+    try file.writePositionalAll(io, &wire, first.offset);
+    try std.testing.expectError(error.InvalidMetadataBatch, spool.read(alloc, first));
+    wire[0] ^= 1;
+    try file.writePositionalAll(io, &wire, second.offset);
+    try std.testing.expectError(error.InvalidMetadataBatch, spool.read(alloc, second));
+    try other.file.?.writePositionalAll(other.io_impl.?.io(), &wire, independent.offset);
+    try std.testing.expectError(error.InvalidMetadataBatch, other.read(alloc, independent));
+    try file.setLength(io, second.offset - 1);
+    try std.testing.expectError(error.InvalidMetadataBatch, spool.read(alloc, first));
+}

@@ -1278,6 +1278,29 @@ pub fn validateCreateSchemaVersion(value: std.json.Value, comptime allow_normali
     }
 }
 
+/// Public, internal and forwarded requests all reach an ordinary shard
+/// owner. Reject policy declarations before permissive compatibility parsing.
+pub fn requireOrdinaryCreateEnvelope(alloc: std.mem.Allocator, root: std.json.ObjectMap) !void {
+    const schema = @import("antfly_local_sources").schema_table_schema_impl;
+    if (root.get("schema")) |value| if (value == .object and schema.requestsManagedEncryption(value.object))
+        return error.InvalidCreateTableSchemaRequest;
+    if (schema.requestsManagedEncryption(root)) return error.InvalidCreateTableRequest;
+    // Some clients send the object-store API's read or serialized schema
+    // aliases. Generic compatibility decoders otherwise discard them.
+    inline for (.{ "schema_json", "read_schema", "read_schema_json" }) |name| {
+        if (root.get(name)) |value| switch (value) {
+            .object => |object| if (schema.requestsManagedEncryption(object)) return error.InvalidCreateTableSchemaRequest,
+            .string => |bytes| {
+                if (std.json.parseFromSlice(std.json.Value, alloc, bytes, .{ .parse_numbers = false })) |decoded| {
+                    defer decoded.deinit();
+                    if (decoded.value == .object and schema.requestsManagedEncryption(decoded.value.object)) return error.InvalidCreateTableSchemaRequest;
+                } else |err| if (err == error.OutOfMemory) return err;
+            },
+            else => {},
+        };
+    }
+}
+
 fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []const u8, comptime allow_private_index_fields: bool) !CreateTableRequest {
     if (body.len == 0) return .{};
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -1292,6 +1315,7 @@ fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []const u8
         else => return error.InvalidCreateTableRequest,
     };
 
+    try requireOrdinaryCreateEnvelope(alloc, root);
     var req: CreateTableRequest = .{};
     errdefer req.deinit(alloc);
 
@@ -1329,7 +1353,11 @@ fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []const u8
         const kind = source.object.get("kind") orelse break :external false;
         break :external kind == .string and std.mem.eql(u8, kind.string, "external");
     } else false;
-    const implicit_indexes = if (external_source) "{}" else default_indexes_json;
+    // A native encrypted primary currently serves only base documents.
+    // Its public CREATE can omit indexes without admitting a default index
+    // the mounted owner cannot maintain.
+    const native_primary = !allow_private_index_fields and if (req.storage) |storage| storage.primary_key_policy_id != null else false;
+    const implicit_indexes = if (external_source or native_primary) "{}" else default_indexes_json;
     if (root.get("indexes")) |value| {
         if (value != .null) {
             try validateIndexesValue(value, allow_private_index_fields);
@@ -1620,54 +1648,49 @@ pub fn deriveInitialRangesForGeneration(
     if (table.min_ranges == 0) return error.InvalidCreateTableRequest;
     if (table.min_ranges > max_table_initial_ranges)
         return error.CreateTableShardCountOutOfRange;
-    if (table.min_ranges <= 1) {
-        const initial_range = deriveInitialRangeForGeneration(table, transition_generation);
-        const out = try alloc.alloc(metadata_table_manager.RangeRecord, 1);
-        out[0] = .{
-            .group_id = initial_range.group_id,
-            .range_id = initial_range.range_id,
-            .table_id = table.table_id,
-            .start_key = try alloc.dupe(u8, ""),
-            .end_key = null,
-        };
-        return out;
-    }
-
-    const shard_count = table.min_ranges;
-    const out = try alloc.alloc(metadata_table_manager.RangeRecord, shard_count);
-
-    var i: u32 = 0;
+    const out = try alloc.alloc(metadata_table_manager.RangeRecord, table.min_ranges);
+    var initialized: u32 = 0;
     errdefer {
-        var cleanup_index: u32 = 0;
-        while (cleanup_index < i) : (cleanup_index += 1) {
-            metadata_table_manager.freeRange(alloc, out[cleanup_index]);
-        }
+        for (out[0..initialized]) |range| metadata_table_manager.freeRange(alloc, range);
         alloc.free(out);
     }
-    while (i < shard_count) : (i += 1) {
-        const start_key = if (i == 0)
-            try alloc.dupe(u8, "")
-        else
-            try deriveShardBoundaryKey(alloc, i, shard_count);
-        errdefer alloc.free(start_key);
-
-        const end_key = if (i + 1 == shard_count)
-            null
-        else
-            try deriveShardBoundaryKey(alloc, i + 1, shard_count);
-        errdefer if (end_key) |value| alloc.free(value);
-
-        const group_id = deriveShardGroupIdForGeneration(table.name, i, transition_generation);
-        out[i] = .{
-            .group_id = group_id,
-            .range_id = group_id,
-            .table_id = table.table_id,
-            .start_key = start_key,
-            .end_key = end_key,
-        };
+    while (initialized < table.min_ranges) : (initialized += 1) {
+        out[initialized] = try deriveInitialRangeForShard(alloc, table, transition_generation, initialized);
     }
-
     return out;
+}
+
+/// Find the same byte-ordered shard as the initial range records without
+/// materializing the range list. An exact boundary belongs to its successor.
+pub fn initialShardForKey(shard_count: u32, key: []const u8) !u32 {
+    if (shard_count == 0 or shard_count > max_table_initial_ranges) return error.InvalidCreateTableRequest;
+    var low: u32 = 0;
+    var high = shard_count;
+    var boundary: [4]u8 = undefined;
+    while (low + 1 < high) {
+        const middle = low + (high - low) / 2;
+        if (std.mem.order(u8, key, encodeShardBoundaryKey(&boundary, middle, shard_count)) == .lt) {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    return low;
+}
+
+/// Derive one owned shard directly from the same layout used for full creates.
+pub fn deriveInitialRangeForShard(
+    alloc: std.mem.Allocator,
+    table: metadata_table_manager.TableRecord,
+    transition_generation: u64,
+    shard: u32,
+) !metadata_table_manager.RangeRecord {
+    if (table.storage.engine == .object) return error.ObjectTablePlacementUnsupported;
+    const group = try deriveInitialRangeGroupIdForGeneration(table.name, shard, table.min_ranges, transition_generation);
+    const start = if (shard == 0) try alloc.dupe(u8, "") else try deriveShardBoundaryKey(alloc, shard, table.min_ranges);
+    errdefer alloc.free(start);
+    const end = if (shard + 1 == table.min_ranges) null else try deriveShardBoundaryKey(alloc, shard + 1, table.min_ranges);
+    return .{ .group_id = group, .range_id = group, .table_id = table.table_id, .start_key = start, .end_key = end };
 }
 
 /// Returns the physical Raft group for one initial table range incarnation.
@@ -1739,6 +1762,7 @@ pub fn mergeSchemaPatchDocumentAlloc(
         return error.InvalidSchemaUpdateRequest;
     if (current != .object or patch != .object) return error.InvalidSchemaUpdateRequest;
     const schema_impl = @import("antfly_local_sources").schema_table_schema_impl;
+    if (schema_impl.requestsManagedEncryption(current.object) or schema_impl.requestsManagedEncryption(patch.object)) return error.InvalidSchemaUpdateRequest;
     if (schema_impl.hasFlatTtlFields(patch)) return error.InvalidSchemaUpdateRequest;
     try schema_impl.normalizeStoredTtl(arena, &current);
     try schema_mod.table_triggers.rejectPublic(patch);
@@ -2441,6 +2465,7 @@ fn buildTableStatusWithRanges(
     ranges: []const *const metadata_table_manager.RangeRecord,
     definition: ?*const DefinitionCache.Entry,
 ) !metadata_openapi.TableStatus {
+    const native_primary = table.storage.primary_key_policy_id != null;
     var shards = std.json.ArrayHashMap(metadata_openapi.ShardConfig){};
     for (ranges) |range_ref| {
         const key = try std.fmt.allocPrint(alloc, "{d}", .{range_ref.group_id});
@@ -2450,7 +2475,7 @@ fn buildTableStatusWithRanges(
         try shards.map.put(alloc, key, .{ .byte_range = byte_range });
     }
 
-    const empty = if (storage_status) |status| status.empty else ranges.len == 0;
+    const empty: ?bool = if (storage_status) |status| status.empty else if (native_primary) null else ranges.len == 0;
     const lsm_status = if (storage_status) |status|
         if (status.lsm) |lsm| generatedLsmStorageStatus(lsm) else null
     else
@@ -2459,7 +2484,11 @@ fn buildTableStatusWithRanges(
         .name = table.name,
         .table_id = try std.fmt.allocPrint(alloc, "{d}", .{table.table_id}),
         .description = if (table.description.len > 0) table.description else null,
-        .storage = .{ .engine = @tagName(table.storage.engine), .dense_embeddings = @tagName(table.storage.dense_embeddings) },
+        .storage = .{
+            .engine = @tagName(table.storage.engine),
+            .dense_embeddings = @tagName(table.storage.dense_embeddings),
+            .primary_key_policy_id = if (table.storage.primary_key_policy_id) |id| try alloc.dupe(u8, &std.fmt.bytesToHex(id.bytes, .lower)) else null,
+        },
         .indexes = try parseTableIndexes(alloc, table.indexes_json),
         .shards = shards,
         .schema = if (definition) |value| value.schema else try parseOptionalTableSchema(alloc, table.schema_json),
@@ -4272,7 +4301,7 @@ fn antflyTypeName(value: runtime_schema_mod.AntflyType) []const u8 {
     };
 }
 
-fn queryNeedsPrimaryTextIndex(req: db_mod.types.SearchRequest) bool {
+pub fn queryNeedsPrimaryTextIndex(req: db_mod.types.SearchRequest) bool {
     if (req.hierarchy_children != null) return false;
     if (req.full_text != null) return true;
     if (req.filter_query_json.len > 0 or req.exclusion_query_json.len > 0) return true;
@@ -4580,9 +4609,11 @@ fn normalizeSchemaRecord(alloc: std.mem.Allocator, schema_json: []const u8, vers
     const source = if (schema_json.len > 0) schema_json else "{}";
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, source, .{ .parse_numbers = false });
     defer parsed.deinit();
-    try @import("relational_expression_contract.zig").canonicalizeSchemaValue(parsed.arena.allocator(), &parsed.value);
-
     if (parsed.value != .object) return error.InvalidSchemaUpdateRequest;
+    // Schema comparison normally permits a replacement to repair obsolete
+    // annotations. An unenforced protection declaration needs explicit recovery.
+    if (@import("antfly_local_sources").schema_table_schema_impl.requestsManagedEncryption(parsed.value.object)) return error.InvalidSchemaUpdateRequest;
+    try @import("relational_expression_contract.zig").canonicalizeSchemaValue(parsed.arena.allocator(), &parsed.value);
     const root = &parsed.value.object;
     if (format == .lineage_v1) {
         removeBindingHistory(root);
@@ -4819,13 +4850,18 @@ fn deriveShardGroupIdForGeneration(
 }
 
 fn deriveShardBoundaryKey(alloc: std.mem.Allocator, shard_index: u32, shard_count: u32) ![]u8 {
-    const pos = (@as(u32, shard_index) * 65536) / shard_count;
+    var buf: [4]u8 = undefined;
+    return alloc.dupe(u8, encodeShardBoundaryKey(&buf, shard_index, shard_count));
+}
+
+fn encodeShardBoundaryKey(buf: *[4]u8, shard_index: u32, shard_count: u32) []const u8 {
+    const pos = shard_index * 65536 / shard_count;
     const hi: u8 = @truncate(pos >> 8);
-    const lo: u8 = @truncate(pos & 0xff);
-    if (lo == 0) {
-        return try std.fmt.allocPrint(alloc, "{x:0>2}", .{hi});
-    }
-    return try std.fmt.allocPrint(alloc, "{x:0>2}{x:0>2}", .{ hi, lo });
+    const lo: u8 = @truncate(pos);
+    return if (lo == 0)
+        std.fmt.bufPrint(buf, "{x:0>2}", .{hi}) catch unreachable
+    else
+        std.fmt.bufPrint(buf, "{x:0>2}{x:0>2}", .{ hi, lo }) catch unreachable;
 }
 
 test "metadata.table status encoder emits antfly-style shard map" {

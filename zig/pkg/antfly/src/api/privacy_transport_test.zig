@@ -45,6 +45,49 @@ test "privacy HTTP reads reject peers that omit or mismatch the policy acknowled
     try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupQuery("http://peer", 7, "docs", body));
 }
 
+test "privacy transport context audience HTTP query rejects missing or mismatched peer receipts" {
+    const a = std.testing.allocator;
+    const client_api = @import("http_client.zig");
+    const Fake = struct {
+        receipt: ?[64]u8 = null,
+        status: u16 = 200,
+
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, _: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var result: http.HttpResponse = .{ .status = self.status };
+            if (self.receipt) |receipt| {
+                const name = try alloc.dupe(u8, client_api.context_audience_ack_header);
+                errdefer alloc.free(name);
+                const value = try alloc.dupe(u8, &receipt);
+                errdefer alloc.free(value);
+                result.headers = try alloc.alloc(http.Header, 1);
+                result.headers[0] = .{ .name = name, .value = value };
+            }
+            return result;
+        }
+    };
+    const body =
+        \\{"_recorded_context_audience":{"artifacts":["summary"],"allowed_source_ids":["t:1"]}}
+    ;
+    const stats_body = try std.fmt.allocPrint(a, "{{\"query_request\":{s}}}", .{body});
+    defer a.free(stats_body);
+    var fake: Fake = .{};
+    var client = client_api.ApiHttpClient.init(a, .{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } });
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupQuery("http://peer", 7, "docs", body));
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupTextStatsWithControl("http://peer", 7, "docs", stats_body, null, null));
+
+    fake.receipt = try client_api.contextAudienceDigest(a, .{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"t:2"} });
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupQuery("http://peer", 7, "docs", body));
+    fake.receipt = try client_api.contextAudienceDigest(a, .{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"t:1"} });
+    var query = try client.fetchGroupQuery("http://peer", 7, "docs", body);
+    query.deinit(a);
+    var stats = try client.fetchGroupTextStatsWithControl("http://peer", 7, "docs", stats_body, null, null);
+    stats.deinit(a);
+
+    fake.status = 403;
+    try std.testing.expectError(error.Forbidden, client.fetchGroupQuery("http://peer", 7, "docs", body));
+}
+
 test "privacy receivers fence legacy lookups and reject superseded assertions before reading" {
     const source = local.api_table_read_source;
     const types = local.storage_db_types;

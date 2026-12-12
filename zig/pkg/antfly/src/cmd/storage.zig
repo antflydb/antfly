@@ -34,6 +34,276 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         printUsage();
         return;
     }
+    const evidence = @import("../raft/storage/retained_cohort_evidence.zig");
+    if (std.mem.eql(u8, kind, "verify-raft-cohort-selection")) {
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        const group = try readPositiveId(iterator);
+        const enrollment = try readHexIdentity(32, iterator);
+        const cohort = try readHexIdentity(32, iterator);
+        const file_id = try readHexIdentity(16, iterator);
+        const report = try evidence.verifySelection(init.gpa, init.io, .{
+            .path = path,
+            .keyring = keyring,
+            .binding = .{ .group = group, .enrollment = enrollment, .cohort = cohort, .file_id = file_id },
+            .max_bytes = try parseInputLimit(iterator),
+        });
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
+    if (std.mem.eql(u8, kind, "verify-raft-rotation-capture")) {
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        const cut = try readCohortCut(iterator);
+        const scope = try readHexIdentity(16, iterator);
+        const sequence = try readPositiveId(iterator);
+        const report = try evidence.verifyCapture(init.gpa, init.io, .{
+            .path = path,
+            .keyring = keyring,
+            .cut = cut,
+            .scope = scope,
+            .sequence = sequence,
+            .max_bytes = try parseInputLimit(iterator),
+        });
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
+    if (std.mem.eql(u8, kind, "verify-raft-cohort-snapshot")) {
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const owner = iterator.next() orelse return error.InvalidArguments;
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        const transfer_keyring = iterator.next() orelse return error.InvalidArguments;
+        const cut = try readCohortCut(iterator);
+        const scope = try readHexIdentity(16, iterator);
+        const report = try evidence.verify(init.gpa, init.io, .{
+            .path = path,
+            .owner = owner,
+            .keyring = keyring,
+            .transfer_keyring = transfer_keyring,
+            .cut = cut,
+            .scope = scope,
+            .max_bytes = try parseInputLimit(iterator),
+        });
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
+    if (std.mem.eql(u8, kind, "verify-raft-managed-primary")) {
+        const physical = @import("../raft/storage/retained_physical_generation.zig");
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const directory_keyring = iterator.next() orelse return error.InvalidArguments;
+        const field_keyring = iterator.next() orelse return error.InvalidArguments;
+        const primary_kind = std.meta.stringToEnum(physical.PrimaryKind, iterator.next() orelse return error.InvalidArguments) orelse return error.InvalidArguments;
+        const binding = try readHexIdentity(32, iterator);
+        const file_id = try readHexIdentity(16, iterator);
+        const report = try physical.verifyPrimary(init.gpa, init.io, .{
+            .path = path,
+            .primary_binding = binding,
+            .file_id = file_id,
+            .kind = primary_kind,
+            .directory_keyring = directory_keyring,
+            .field_keyring = field_keyring,
+            .max_bytes = try parseInputLimit(iterator),
+        });
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
+    const verify_ordinary_raft = std.mem.eql(u8, kind, "verify-raft-ordinary-state");
+    if (verify_ordinary_raft or std.mem.eql(u8, kind, "verify-raft-physical-generation")) {
+        const physical = @import("../raft/storage/retained_physical_generation.zig");
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const directory_keyring = iterator.next() orelse return error.InvalidArguments;
+        const field_keyring = if (verify_ordinary_raft) null else iterator.next() orelse return error.InvalidArguments;
+        const transfer_keyring = iterator.next() orelse return error.InvalidArguments;
+        const options = try parseRaftAuditOptions(iterator);
+        var buffer: [4096]u8 = undefined;
+        var reader = std.Io.File.stdin().readerStreaming(init.io, &buffer);
+        const json = try reader.interface.allocRemaining(init.gpa, .limited(physical.descriptor_limit));
+        defer init.gpa.free(json);
+        const report = if (verify_ordinary_raft) report: {
+            const parsed = try std.json.parseFromSlice(physical.OrdinaryDescriptor, init.gpa, json, .{});
+            defer parsed.deinit();
+            break :report try physical.verifyOrdinary(init.gpa, init.io, .{
+                .path = path,
+                .descriptor = parsed.value,
+                .directory_keyring = directory_keyring,
+                .transfer_keyring = if (std.mem.eql(u8, transfer_keyring, "-")) null else transfer_keyring,
+                .max_bytes = options.limit,
+                .audit_wal_ciphers = options.audit_wal_ciphers,
+                .audit_manifest_ciphers = options.audit_manifest_ciphers,
+                .audit_run_ciphers = options.audit_run_ciphers,
+            });
+        } else report: {
+            const parsed = try std.json.parseFromSlice(physical.Descriptor, init.gpa, json, .{});
+            defer parsed.deinit();
+            break :report try physical.verify(init.gpa, init.io, .{
+                .path = path,
+                .descriptor = parsed.value,
+                .directory_keyring = directory_keyring,
+                .field_keyring = field_keyring.?,
+                .transfer_keyring = transfer_keyring,
+                .max_bytes = options.limit,
+                .audit_wal_ciphers = options.audit_wal_ciphers,
+                .audit_manifest_ciphers = options.audit_manifest_ciphers,
+                .audit_run_ciphers = options.audit_run_ciphers,
+            });
+        };
+        defer init.gpa.free(report);
+        return printVerification(init.io, report);
+    }
+    const verify_checkpoint = std.mem.eql(u8, kind, "verify-directory-checkpoint");
+    const verify_index_checkpoint = std.mem.eql(u8, kind, "verify-directory-index-checkpoint");
+    const verify_wal = std.mem.eql(u8, kind, "verify-directory-wal-segment");
+    const verify_index_wal = std.mem.eql(u8, kind, "verify-directory-index-wal");
+    const verify_index_control = std.mem.eql(u8, kind, "verify-directory-index-control");
+    const verify_source_control = std.mem.eql(u8, kind, "verify-directory-source-control");
+    const verify_manifest = std.mem.eql(u8, kind, "verify-directory-manifest");
+    const verify_index = std.mem.eql(u8, kind, "verify-directory-index-artifact");
+    if (verify_checkpoint or verify_index_checkpoint or verify_wal or verify_index_wal or verify_index_control or verify_source_control or verify_manifest or verify_index or std.mem.eql(u8, kind, "verify-directory-key")) {
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const envelope_path = if (verify_index_checkpoint or verify_wal or verify_index_wal or verify_index_control or verify_source_control or verify_manifest or verify_index) iterator.next() orelse return error.InvalidArguments else null;
+        const owner = iterator.next() orelse return error.InvalidArguments;
+        const keyring = iterator.next() orelse return error.InvalidArguments;
+        if (path.len == 0 or owner.len == 0 or keyring.len == 0) return error.InvalidArguments;
+        const local = @import("antfly_local_sources");
+        const json = if (verify_checkpoint or verify_index_checkpoint) checkpoint: {
+            var ring: local.common_secret_keyring.Keyring = .{ .alloc = init.gpa, .io = init.io, .path = keyring };
+            const managed: local.storage_lsm_backend.DirectoryKey = .{ .io = init.io, .owner = owner, .provider = ring.provider() };
+            if (verify_index_checkpoint) {
+                const options = try parseArtifactOptions(iterator);
+                const scope = options.lsm_scope orelse return error.InvalidArguments;
+                const name = options.index_name orelse return error.InvalidArguments;
+                if (envelope_path.?.len == 0) return error.InvalidArguments;
+                break :checkpoint try local.storage_db_native_backup.verifyManagedIndexCheckpoint(init.gpa, init.io, path, managed, options.limit, .{
+                    .envelope = envelope_path.?,
+                    .lsm_scope = scope,
+                    .index_name = name,
+                });
+            }
+            const limit = try parseInputLimit(iterator);
+            break :checkpoint try local.storage_db_native_backup.verifyManagedPrimaryCheckpoint(init.gpa, init.io, path, managed, limit);
+        } else if (envelope_path) |envelope| artifact: {
+            const variant = iterator.next() orelse return error.InvalidArguments;
+            if (verify_source_control) {
+                const name = std.meta.stringToEnum(local.common_backup_files.DirectorySourceControl.Name, variant) orelse return error.InvalidArguments;
+                if (envelope.len == 0) return error.InvalidArguments;
+                break :artifact try local.common_backup_files.verifyDirectorySourceControl(init.gpa, init.io, .{
+                    .path = path,
+                    .envelope = envelope,
+                    .owner = owner,
+                    .keyring = keyring,
+                    .control_name = name,
+                }, try parseInputLimit(iterator));
+            }
+            if (verify_index_control) {
+                const control_kind = std.meta.stringToEnum(local.common_backup_files.DirectoryIndexWal.Kind, variant) orelse return error.InvalidArguments;
+                const options = try parseArtifactOptions(iterator);
+                if (options.lsm_scope != null or envelope.len == 0) return error.InvalidArguments;
+                break :artifact try local.common_backup_files.verifyDirectoryIndexControl(init.gpa, init.io, .{
+                    .path = path,
+                    .envelope = envelope,
+                    .owner = owner,
+                    .keyring = keyring,
+                    .kind = control_kind,
+                    .index_name = options.index_name,
+                }, options.limit);
+            }
+            const identity = std.fmt.parseInt(u64, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
+            if (envelope.len == 0 or (!verify_index and identity == 0)) return error.InvalidArguments;
+            if (verify_index_wal) {
+                const wal_kind = std.meta.stringToEnum(local.common_backup_files.DirectoryIndexWal.Kind, variant) orelse return error.InvalidArguments;
+                const committed = std.fmt.parseInt(usize, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
+                const options = try parseArtifactOptions(iterator);
+                if (options.lsm_scope != null) return error.InvalidArguments;
+                break :artifact try local.common_backup_files.verifyDirectoryIndexWal(init.gpa, init.io, .{
+                    .path = path,
+                    .envelope = envelope,
+                    .owner = owner,
+                    .keyring = keyring,
+                    .kind = wal_kind,
+                    .generation = identity,
+                    .committed_bytes = committed,
+                    .index_name = options.index_name,
+                }, options.limit);
+            }
+            if (verify_index) {
+                const artifact_kind = std.meta.stringToEnum(local.common_backup_files.DirectoryIndexArtifact.Kind, variant) orelse return error.InvalidArguments;
+                const selector = iterator.next() orelse return error.InvalidArguments;
+                const shard = if (artifact_kind.usesShard())
+                    std.fmt.parseInt(u32, selector, 10) catch return error.InvalidArguments
+                else
+                    null;
+                const options = try parseArtifactOptions(iterator);
+                if (options.index_name != null) return error.InvalidArguments;
+                break :artifact try local.common_backup_files.verifyDirectoryIndexArtifact(init.gpa, init.io, .{
+                    .path = path,
+                    .envelope = envelope,
+                    .owner = owner,
+                    .keyring = keyring,
+                    .kind = artifact_kind,
+                    .artifact_id = identity,
+                    .index_name = if (shard == null) selector else null,
+                    .shard = shard,
+                    .lsm_scope = options.lsm_scope,
+                }, options.limit);
+            }
+            if (verify_manifest) {
+                const artifact_kind = std.meta.stringToEnum(local.common_backup_files.DirectoryManifestArtifact.Kind, variant) orelse return error.InvalidArguments;
+                const sequence = std.fmt.parseInt(u64, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
+                const options = try parseArtifactOptions(iterator);
+                break :artifact try local.common_backup_files.verifyDirectoryManifestArtifact(init.gpa, init.io, .{
+                    .path = path,
+                    .envelope = envelope,
+                    .owner = owner,
+                    .keyring = keyring,
+                    .kind = artifact_kind,
+                    .manifest_id = identity,
+                    .sequence = sequence,
+                    .lsm_scope = options.lsm_scope,
+                    .index_name = options.index_name,
+                }, options.limit);
+            }
+            const lane = std.meta.stringToEnum(local.storage_lsm_backend_wal.Lane, variant) orelse return error.InvalidArguments;
+            const options = try parseArtifactOptions(iterator);
+            break :artifact try local.common_backup_files.verifyDirectoryWalSegment(init.gpa, init.io, .{
+                .path = path,
+                .envelope = envelope,
+                .owner = owner,
+                .keyring = keyring,
+                .lane = lane,
+                .segment = identity,
+                .lsm_scope = options.lsm_scope,
+                .index_name = options.index_name,
+            }, options.limit);
+        } else envelope: {
+            if (iterator.next() != null) return error.InvalidArguments;
+            break :envelope try local.common_backup_files.verifyDirectoryKey(init.gpa, init.io, path, owner, keyring);
+        };
+        defer init.gpa.free(json);
+        return printVerification(init.io, json);
+    }
+    if (std.mem.eql(u8, kind, "rewrap-directory-primary")) {
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const owner = iterator.next() orelse return error.InvalidArguments;
+        const current_path = iterator.next() orelse return error.InvalidArguments;
+        const replacement_path = iterator.next() orelse return error.InvalidArguments;
+        if (iterator.next() != null or path.len == 0 or owner.len == 0 or current_path.len == 0 or replacement_path.len == 0)
+            return error.InvalidArguments;
+        const local = @import("antfly_local_sources");
+        const Keyring = local.common_secret_keyring.Keyring;
+        var current: Keyring = .{ .alloc = init.gpa, .io = init.io, .path = current_path };
+        var replacement: Keyring = .{ .alloc = init.gpa, .io = init.io, .path = replacement_path };
+        const absolute = try std.Io.Dir.cwd().realPathFileAlloc(init.io, path, init.gpa);
+        defer init.gpa.free(absolute);
+        const recipient_id = try replacement.activeIdAlloc(init.gpa);
+        defer init.gpa.free(recipient_id);
+        try local.storage_lsm_backend.Backend.rewrapClosedDirectoryKeyTo(init.gpa, absolute, .{
+            .io = init.io,
+            .provider = current.provider(),
+            .owner = owner,
+        }, replacement.provider(), recipient_id);
+        std.debug.print("Verified the directory primary wrapping key. Retained backups keep their original wrapping keys.\n", .{});
+        return;
+    }
     if (std.mem.eql(u8, kind, "recover-vector-block")) {
         const damaged = iterator.next() orelse return error.InvalidArguments;
         const references = iterator.next() orelse return error.InvalidArguments;
@@ -120,6 +390,7 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
     }
     var table = try std.json.parseFromSlice(antfly.metadata.TableRecord, alloc, table_json, .{ .ignore_unknown_fields = true });
     defer table.deinit();
+    try table.value.storage.requireServerPrimaryAvailable();
     if (table.value.desired_replica_count != 1 or table.value.min_ranges != 1 or
         table.value.read_schema_json.len != 0 or table.value.restore_backup_id.len != 0) return error.VectorStoreRequiresLocalSingleShardTable;
     var replication = try std.json.parseFromSlice(std.json.Value, alloc, table.value.replication_sources_json, .{});
@@ -190,7 +461,112 @@ fn printProgress(_: ?*anyopaque, raw: []const u8) !void {
     std.debug.print("{s}\n", .{raw});
 }
 
+fn readCohortCut(iterator: *std.process.Args.Iterator) !@import("../data/storage/managed_apply_snapshot.zig").CohortCut {
+    const group = try readPositiveId(iterator);
+    const term = try readPositiveId(iterator);
+    const index = try readPositiveId(iterator);
+    const donor = try readPositiveId(iterator);
+    return .{ .group = group, .term = term, .index = index, .donor = donor, .cohort = try readHexIdentity(32, iterator) };
+}
+
+fn readHexIdentity(comptime len: usize, iterator: *std.process.Args.Iterator) ![len]u8 {
+    const encoded = iterator.next() orelse return error.InvalidArguments;
+    if (encoded.len != len * 2) return error.InvalidArguments;
+    var result: [len]u8 = undefined;
+    _ = std.fmt.hexToBytes(&result, encoded) catch return error.InvalidArguments;
+    return result;
+}
+
+fn readPositiveId(iterator: *std.process.Args.Iterator) !u64 {
+    const id = std.fmt.parseUnsigned(u64, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
+    if (id == 0) return error.InvalidArguments;
+    return id;
+}
+
+fn printVerification(io: std.Io, json: []const u8) !void {
+    var buffer: [2048]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(io, &buffer);
+    try stdout.interface.print("{s}\n", .{json});
+    try stdout.interface.flush();
+}
+
+fn parseInputLimit(iterator: *std.process.Args.Iterator) !u64 {
+    const flag = iterator.next() orelse return @import("antfly_local_sources").common_backup_files.default_input_limit;
+    if (!std.mem.eql(u8, flag, "--max-input-bytes")) return error.InvalidArguments;
+    const limit = std.fmt.parseInt(u64, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
+    if (iterator.next() != null or limit == 0) return error.InvalidArguments;
+    return limit;
+}
+
+const RaftAuditOptions = struct {
+    limit: u64 = @import("antfly_local_sources").common_backup_files.default_input_limit,
+    audit_wal_ciphers: bool = false,
+    audit_manifest_ciphers: bool = false,
+    audit_run_ciphers: bool = false,
+};
+
+fn parseRaftAuditOptions(iterator: *std.process.Args.Iterator) !RaftAuditOptions {
+    var options: RaftAuditOptions = .{};
+    var seen_limit = false;
+    while (iterator.next()) |flag| {
+        if (std.mem.eql(u8, flag, "--audit-wal-ciphers") and !options.audit_wal_ciphers) {
+            options.audit_wal_ciphers = true;
+        } else if (std.mem.eql(u8, flag, "--audit-manifest-ciphers") and !options.audit_manifest_ciphers) {
+            options.audit_manifest_ciphers = true;
+        } else if (std.mem.eql(u8, flag, "--audit-run-ciphers") and !options.audit_run_ciphers) {
+            options.audit_run_ciphers = true;
+        } else if (std.mem.eql(u8, flag, "--max-input-bytes") and !seen_limit) {
+            options.limit = std.fmt.parseInt(u64, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
+            if (options.limit == 0) return error.InvalidArguments;
+            seen_limit = true;
+        } else return error.InvalidArguments;
+    }
+    return options;
+}
+
+const ArtifactOptions = struct {
+    const files = @import("antfly_local_sources").common_backup_files;
+    limit: u64 = files.default_input_limit,
+    lsm_scope: ?files.IndexLsmScope = null,
+    index_name: ?[]const u8 = null,
+};
+
+fn parseArtifactOptions(iterator: *std.process.Args.Iterator) !ArtifactOptions {
+    var options: ArtifactOptions = .{};
+    var seen_limit = false;
+    while (iterator.next()) |flag| {
+        const value = iterator.next() orelse return error.InvalidArguments;
+        if (std.mem.eql(u8, flag, "--max-input-bytes") and !seen_limit) {
+            options.limit = std.fmt.parseInt(u64, value, 10) catch return error.InvalidArguments;
+            if (options.limit == 0) return error.InvalidArguments;
+            seen_limit = true;
+        } else if (std.mem.eql(u8, flag, "--lsm-scope") and options.lsm_scope == null) {
+            options.lsm_scope = std.meta.stringToEnum(ArtifactOptions.files.IndexLsmScope, value) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, flag, "--index-name") and options.index_name == null) {
+            if (value.len == 0) return error.InvalidArguments;
+            options.index_name = value;
+        } else return error.InvalidArguments;
+    }
+    return options;
+}
+
 fn printUsage() void {
+    std.debug.print("Usage: antfly storage verify-raft-cohort-selection <record> <keyring> <group> <enrollment-hex> <cohort-hex> <file-id-hex> [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-raft-rotation-capture <capture-dir> <transfer-keyring> <group> <term> <index> <donor> <cohort-hex> <scope-hex> <sequence> [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-raft-managed-primary <file> <directory-keyring> <field-keyring> <document|relational> <primary-binding-hex> <file-id-hex> [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-raft-ordinary-state <node> <directory-keyring> <transfer-keyring|-> [--audit-wal-ciphers] [--audit-manifest-ciphers] [--audit-run-ciphers] [--max-input-bytes N] < descriptor.json\n", .{});
+    std.debug.print("Usage: antfly storage verify-raft-physical-generation <generation> <directory-keyring> <field-keyring> <transfer-keyring> [--audit-wal-ciphers] [--audit-manifest-ciphers] [--audit-run-ciphers] [--max-input-bytes N] < descriptor.json\n", .{});
+    std.debug.print("Usage: antfly storage verify-raft-cohort-snapshot <snapshot> <owner> <keyring> <transfer-keyring> <group> <term> <index> <donor> <cohort-hex> <scope-hex> [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-key <retained-directory.key> <owner-id> <keyring>\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-checkpoint <sealed-primary-directory> <owner-id> <keyring> [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-index-checkpoint <sealed-index-directory> <parent-directory.key> <owner-id> <keyring> --lsm-scope S --index-name N [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-index-wal <extent-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|source_vector|hbc_posting> <generation> <committed-bytes> [--index-name N] [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-index-control <control-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|source_vector|hbc_posting> [--index-name N] [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-source-control <control-file> <parent-directory.key> <owner-id> <keyring> <SOURCE_CHECKPOINT|SOURCE_DIRECTORY|GC_DEADLINE> [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-wal-segment <segment-file> <directory.key> <owner-id> <keyring> <main|changefeed> <segment> [--lsm-scope S --index-name N] [--max-input-bytes BYTES]\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-manifest <manifest-file> <directory.key> <owner-id> <keyring> <journal|checkpoint> <id> <sequence> [--lsm-scope S --index-name N] [--max-input-bytes BYTES]\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-index-artifact <artifact-file> <directory.key> <owner-id> <keyring> <kind> <id> <index-name-or-shard> [--lsm-scope S] [--max-input-bytes BYTES]\n", .{});
+    std.debug.print("Usage: antfly storage rewrap-directory-primary <stopped-primary-directory> <owner-id> <current-keyring> <new-keyring>\n", .{});
     std.debug.print("Usage: antfly storage recover-vector-block <damaged.afvb> <vector-blocks-dir> <source-vectors-dir> <new-output-file>\n", .{});
     std.debug.print("Usage: antfly storage provision-pgwire-spool <absolute-directory>\n", .{});
     std.debug.print(
@@ -232,7 +608,10 @@ fn runOnline(init: std.process.Init, base: []const u8, table: []const u8, reques
     const authorization = if (token) |key| try std.fmt.allocPrint(alloc, "Bearer {s}", .{key}) else null;
     defer if (authorization) |value| alloc.free(value);
     const headers: [1][2][]const u8 = .{.{ "Authorization", authorization orelse "" }};
-    var http = @import("httpx").Client.initWithConfig(alloc, init.io, .{});
+    var http = @import("httpx").Client.initWithConfig(alloc, init.io, .{
+        .tls_key_exchange = try @import("antfly_local_sources").cmd_cli_io.apiTlsKeyExchange(),
+        .tls_ca_file = try @import("antfly_local_sources").cmd_cli_io.apiTlsCaFile(),
+    });
     defer http.deinit();
     while (true) {
         // Free each response before the next bounded step: a long migration

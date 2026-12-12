@@ -3085,6 +3085,9 @@ test "lite allocator v4 releasing the last old reader starts idle retirement" {
 }
 
 pub const OpenOptions = struct {
+    file_key_provider: ?native.FileKeyProvider = null,
+    file_cipher: ?native.FileCipherSuite = null,
+    mounted_file_key: ?*const native.FileKey = null,
     redo_recovery_base: ?native.RedoRecoveryCursor = null,
     externally_locked: bool = false,
     require_versioned_text: bool = false,
@@ -3109,6 +3112,9 @@ pub const OpenOptions = struct {
 };
 
 pub const CreateOptions = struct {
+    generation_key: ?*const native.GenerationKey = null,
+    file_key_provider: ?native.FileKeyProvider = null,
+    file_cipher: ?native.FileCipherSuite = null,
     externally_locked: bool = false,
     require_versioned_text: bool = false,
     reclamation: reclamation.Options = .{},
@@ -3885,6 +3891,9 @@ pub const Store = struct {
     pub fn openWithOptions(allocator: Allocator, path: []const u8, opts: OpenOptions) !Store {
         const policy = try reclamation.Policy.init(opts.reclamation);
         const native_opts = native.OpenOptions{
+            .file_key_provider = opts.file_key_provider,
+            .file_cipher = opts.file_cipher,
+            .mounted_file_key = opts.mounted_file_key,
             .redo_recovery_base = opts.redo_recovery_base,
             .externally_locked = opts.externally_locked,
             .read_only = opts.read_only,
@@ -3895,7 +3904,7 @@ pub const Store = struct {
             // comment: this top-level open is exactly the "fresh,
             // standalone, read immediately after open" case it exists
             // for, unlike `initializeReadGenerationAssumeLocked`'s own
-            // direct `native.NativeFile.openWithIo` call below, which
+            // generation reader below, which
             // never sets it.
             .pin_read_checkpoint = opts.read_only,
         };
@@ -3956,6 +3965,9 @@ pub const Store = struct {
     pub fn createWithOptions(allocator: Allocator, path: []const u8, opts: CreateOptions) !Store {
         const policy = try reclamation.Policy.init(opts.reclamation);
         const native_opts = native.CreateOptions{
+            .generation_key = opts.generation_key,
+            .file_key_provider = opts.file_key_provider,
+            .file_cipher = opts.file_cipher,
             .versioned_text_required = opts.require_versioned_text,
             .exclusive = opts.exclusive,
             .no_sync = opts.no_sync,
@@ -4430,7 +4442,7 @@ pub const Store = struct {
         if (self.read_generation != null) return;
         const generation = try self.allocator.create(ReadGeneration);
         errdefer self.allocator.destroy(generation);
-        generation.* = .{ .owner_generation = self.assessment_generation, .checkpoint = self.file.servingCheckpoint(), .scoped_reader_lock = self.file.externally_locked, .file = try native.NativeFile.openWithIo(self.allocator, io, self.file.path, .{ .read_only = true, .internal_reader = self.file.header.indexed_reclamation or self.file.externally_locked, .reader_coordinator = self.file.reader_coordinator, .resource_manager = self.resource_manager }) };
+        generation.* = .{ .owner_generation = self.assessment_generation, .checkpoint = self.file.servingCheckpoint(), .scoped_reader_lock = self.file.externally_locked, .file = try self.file.openGenerationReader(self.allocator, io, .{ .read_only = true, .internal_reader = self.file.header.indexed_reclamation or self.file.externally_locked, .reader_coordinator = self.file.reader_coordinator, .resource_manager = self.resource_manager }, null) };
         self.read_generation = generation;
         self.file.secondary_page_cache = &generation.file.page_cache;
         self.file.reader_frontier = &self.reader_frontier;
@@ -5414,9 +5426,17 @@ pub const Store = struct {
     }
 
     pub fn copyStableSnapshot(self: *Store, dest_path: []const u8, replace: bool) !native.StableSnapshotReport {
+        return self.copyStableSnapshotWithProvider(dest_path, replace, null);
+    }
+
+    pub fn copyStableSnapshotWithProvider(self: *Store, dest_path: []const u8, replace: bool, provider: ?native.FileKeyProvider) !native.StableSnapshotReport {
+        return self.copyStableSnapshotWithKeys(dest_path, replace, .{ .existing_file_provider = provider });
+    }
+
+    pub fn copyStableSnapshotWithKeys(self: *Store, dest_path: []const u8, replace: bool, keys: native.SnapshotKeyOptions) !native.StableSnapshotReport {
         lockStoreExclusive(self);
         defer self.mutex.unlock();
-        return self.file.copyStableSnapshotToPath(dest_path, replace);
+        return self.file.copyStableSnapshotWithKeys(dest_path, replace, std.math.maxInt(u64), null, keys);
     }
 
     pub fn copyStableSnapshotBounded(self: *Store, dest_path: []const u8, replace: bool, limit: u64, token: @import("antfly_cancellation").CancellationToken) !native.StableSnapshotReport {
@@ -5433,13 +5453,13 @@ pub const Store = struct {
             try token.check();
             if (self.secret_store_uncertain or self.file.redo_frontier_uncertain or self.file.checkpoint_publication_uncertain) return error.OutcomeUnknown;
             if (!self.read_only and self.file.durable_header != null) try self.file.sync();
-            break :blk try native.NativeFile.openWithIo(self.allocator, self.file.runtime(), self.file.path, .{
+            break :blk try self.file.openGenerationReader(self.allocator, self.file.runtime(), .{
                 .read_only = true,
                 .pin_read_checkpoint = true,
                 .reader_coordinator = self.file.reader_coordinator,
                 .no_sync = self.file.no_sync,
                 .resource_manager = self.resource_manager,
-            });
+            }, null);
         };
         defer reader.close();
         const cancel: maintenance.CancelToken = .{ .parent = token };
@@ -5519,7 +5539,7 @@ pub const Store = struct {
             defer self.mutex.unlock();
             if (self.secret_store_uncertain) return error.OutcomeReconciliationRequired;
             if (self.file.checkpoint_publication_uncertain) try self.file.reconcilePublicationUncertainty();
-            var file = try native.NativeFile.openWithIo(self.allocator, self.file.runtime(), self.file.path, .{ .read_only = true, .resource_manager = self.resource_manager });
+            var file = try self.file.openGenerationReader(self.allocator, self.file.runtime(), .{ .read_only = true, .resource_manager = self.resource_manager }, null);
             errdefer file.close();
             file.page_cache_policy = .metadata_only;
             file.header = self.file.header;
@@ -5961,6 +5981,12 @@ pub const Store = struct {
             self.* = undefined;
         }
     };
+
+    pub fn captureGenerationKey(self: *Store, allocator: Allocator) !?native.GenerationKey {
+        lockStore(self);
+        defer self.mutex.unlock();
+        return self.file.captureGenerationKey(allocator);
+    }
 
     pub fn reserveGenerationWorkspace(self: *Store) !GenerationWorkspace {
         if (self.read_only) return error.ReadOnly;
@@ -7650,10 +7676,13 @@ pub const Store = struct {
         if (self.background_write_admission == null and !self.has_writer_admission.load(.acquire)) return false;
         if (self.file.pipelined_seal) return true;
         if (self.pipelined_seal_allowed == null) {
-            self.pipelined_seal_allowed = if (std.c.getenv("ANTFLY_LITE_PIPELINED_SEAL")) |value|
-                !std.mem.eql(u8, std.mem.span(value), "0")
+            const setting: ?[]const u8 = if (std.c.getenv("ANTFLY_LITE_PIPELINED_SEAL")) |v| std.mem.span(v) else null;
+            // Older encrypted writers cannot adopt a published, unsealed
+            // group. Enable sharing only after all writers have upgraded.
+            self.pipelined_seal_allowed = if (self.file.page_cipher != null)
+                std.mem.eql(u8, setting orelse "", "1")
             else
-                true;
+                !std.mem.eql(u8, setting orelse "", "0");
         }
         if (!self.pipelined_seal_allowed.?) return false;
         self.file.enablePipelinedSeal() catch return false;
@@ -8238,7 +8267,7 @@ const RuntimeStore = struct {
         const io = store.file.runtime();
         if (!store.generation_lock.tryLockShared(io)) return error.WouldBlock;
         defer store.generation_lock.unlockShared(io);
-        var file = try native.NativeFile.openWithIo(store.allocator, io, store.file.path, .{ .read_only = true });
+        var file = try store.file.openGenerationReader(store.allocator, io, .{ .read_only = true }, null);
         errdefer file.close();
         // An independently restored path can reuse a replay generation. Its
         // checkpoint cannot certify visibility for the retained namespace.
@@ -11280,6 +11309,78 @@ test "lite native docstore persists replay lanes across reopen and truncation" {
         const stats = try runtime.forEachReplayLaneFrom(replayHintOrdinal(.full_text), 1, 0, &empty_ctx, EmptyContext.handle);
         try std.testing.expectEqual(@as(u64, 0), stats.matched_entries);
     }
+}
+
+test "lite encrypted document store reads artifacts and exports snapshots with the mounted file key" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "owner.aflite");
+    defer a.free(path);
+    const snapshot = try testPath(a, tmp, "snapshot.aflite");
+    defer a.free(snapshot);
+    const key_path = try testPath(a, tmp, "keyring");
+    defer a.free(key_path);
+    var segment: [16 * 1024]u8 = undefined;
+    for (&segment, 0..) |*byte, i| byte.* = @truncate(i);
+    const offset = 8150;
+    const credentials = "{\"active\":\"owner\",\"keys\":[{\"id\":\"owner\",\"key\":\"abababababababababababababababababababababababababababababababab\"}]}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring", .data = credentials });
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    {
+        var store = try Store.createWithOptions(a, path, .{ .io = io, .file_key_provider = ring.provider(), .reclamation = .{ .enabled = false } });
+        defer store.close();
+        {
+            const peer_path = try testPath(a, tmp, "other.aflite");
+            defer a.free(peer_path);
+            var peer = try native.NativeFile.createWithIo(a, io, peer_path, .{ .file_key_provider = ring.provider() });
+            defer peer.close();
+            const shared = try native.SharedReadHandle.create(a, io, peer_path);
+            defer shared.release(io);
+            try std.testing.expectError(error.InvalidNativeKeyEnvelope, store.file.openGenerationReader(a, io, .{ .read_only = true, .internal_reader = true }, shared));
+        }
+        try tmp.dir.deleteFile(io, "keyring");
+        {
+            var txn = try store.beginWrite();
+            errdefer txn.abort();
+            try txn.put("doc", "private contents");
+            try txn.commit();
+        }
+        try store.file.putIndexCatalogRecord("index/run", &segment);
+        {
+            var txn = try store.beginRead();
+            defer txn.abort();
+            try std.testing.expectEqualStrings("private contents", try txn.get("doc"));
+        }
+        {
+            var source = try store.openArtifactSource("index/run");
+            defer source.close();
+            var bytes: [128]u8 = undefined;
+            try source.readInto(offset, &bytes);
+            try std.testing.expectEqualStrings(segment[offset..][0..bytes.len], &bytes);
+        }
+        {
+            var runtime = RuntimeStore{ .store = &store };
+            var probe = try runtime.beginAuthorityProbe();
+            defer probe.abort();
+            try std.testing.expectEqualStrings("private contents", try probe.get("doc"));
+        }
+        try std.testing.expect((try store.checkWithCancel(null)).valid);
+        _ = try store.copyStableSnapshot(snapshot, false);
+    }
+    try std.testing.expectError(error.LiteFileKeyRequired, Store.openWithOptions(a, snapshot, .{ .io = io, .read_only = true }));
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring", .data = credentials });
+    var recovered = try Store.openWithOptions(a, snapshot, .{ .io = io, .read_only = true, .file_key_provider = ring.provider() });
+    defer recovered.close();
+    var txn = try recovered.beginRead();
+    defer txn.abort();
+    try std.testing.expectEqualStrings("private contents", try txn.get("doc"));
+    var source = try recovered.openArtifactSource("index/run");
+    defer source.close();
+    var bytes: [128]u8 = undefined;
+    try source.readInto(offset, &bytes);
+    try std.testing.expectEqualStrings(segment[offset..][0..bytes.len], &bytes);
 }
 
 test "lite externally locked artifact capture publishes under its generation lease" {

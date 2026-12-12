@@ -646,6 +646,7 @@ fn prepareRestoreSnapshot(
             restore,
             &location,
             shard,
+            manifest,
             options,
         );
         std.log.info("native restore staged generation phase=prepared", .{});
@@ -705,6 +706,7 @@ fn applyManifestNativeRestore(
     restore: RestoreSource,
     location: *backups_api.BackupLocation,
     shard: *const backups_api.ShardSnapshot,
+    manifest: *const backups_api.TableBackupManifest,
     options: RestoreOptions,
 ) !db_mod.NativeRestoreOpenPlan {
     if (shard.native_manifest_size_bytes > db_mod.native_backup.max_manifest_bytes)
@@ -748,6 +750,7 @@ fn applyManifestNativeRestore(
         staged_generation.livePath(),
         .{
             .identity_namespace = options.expected_identity_namespace,
+            .table_storage = .{ .dense_embeddings = manifest.native_dense_embeddings orelse .primary_lsm },
             // The isolated candidate is rebound after integrity validation.
             // Ordinary restore/repair opens keep exact namespace validation.
             .prefer_existing_identity_namespace = if (options.expected_table_name) |name| try system_catalog.isRestoreTarget(name) else false,
@@ -863,15 +866,13 @@ fn copyNativeManifestArtifact(
     try restore.cancellation.check();
     const source_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ snapshot_path, artifact.path });
     defer alloc.free(source_path);
-    const materialized_path = if (artifact.role == .primary and physical_primary)
-        artifact.path["primary-lsm/".len..]
-    else
-        artifact.path;
-    const destination_root = if (artifact.role == .primary and !physical_primary)
-        logical_primary_root
-    else
-        staged_path;
-    const destination_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ destination_root, materialized_path });
+    // Logical primary streams are imported into the live engine. All other
+    // artifacts already have a validated runtime-relative install path,
+    // including source-vectors beside the LSM and shared index acceleration.
+    const logical_stream = !physical_primary and artifact.role == .primary and
+        (std.mem.eql(u8, artifact.path, "store.bin") or std.mem.eql(u8, artifact.path, "change-journal.bin"));
+    const destination_root = if (logical_stream) logical_primary_root else staged_path;
+    const destination_path = try std.fs.path.join(alloc, &.{ destination_root, artifact.install_path });
     defer alloc.free(destination_path);
     backups_api.copyFileFromLocationVerifiedUsingIo(
         alloc,
@@ -911,6 +912,11 @@ fn applyPortableRestore(
 ) !void {
     const embedding_source_fields = try portableEmbeddingSourceFieldsFromIndexesJson(alloc, manifest.indexes_json);
     defer freePortableEmbeddingSourceFields(alloc, embedding_source_fields);
+    const context_producers = try @import("../system_catalog/index_metadata.zig").contextProducerNamesFromIndexesJson(alloc, manifest.indexes_json);
+    defer {
+        for (context_producers) |name| alloc.free(name);
+        alloc.free(context_producers);
+    }
     const afb_path = try stageRestoreFile(alloc, io, path, location, shard.snapshot_path);
     defer {
         if (std.fs.path.dirname(afb_path)) |staging_dir| destroyPathIfExistsWithIo(io, staging_dir);
@@ -935,6 +941,7 @@ fn applyPortableRestore(
     try db.importPortableRestoreFileIntoUnpublishedEmpty(alloc, io, afb_file, afb_stat.size, .{
         .identity_namespace = options.expected_identity_namespace,
         .embedding_source_fields = embedding_source_fields,
+        .context_producers = context_producers,
         .cancellation = restore.cancellation,
     });
     // Go portable AFBs may contain portable logical artifacts (for example

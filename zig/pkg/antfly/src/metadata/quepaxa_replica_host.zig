@@ -19,6 +19,7 @@ const qp = @import("quepaxa");
 const quepaxa = @import("../quepaxa/mod.zig");
 const transport = @import("../raft/transport/mod.zig");
 const wal = @import("../storage/wal_runtime.zig");
+const replica_wal = @import("../quepaxa/replica_wal.zig");
 const storage = @import("storage/mod.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
@@ -53,6 +54,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
         /// A shared listener keeps its router alive until this host drains.
         pub fn openOnRouter(a: std.mem.Allocator, io: std.Io, profile: Profile, node: u64, peers: anytype, root: []const u8, key: [32]u8, context: ?*anyopaque, shared: ?*Router) !*Self {
             if (peers.len != voters or profile.group == 0 or !incarnation.isValid(profile.incarnation)) return Application.invalid_profile;
+            const executor_config = try @import("../raft/host.zig").peerHttpExecutorConfig(.{ .resolve_before_connect = true });
             const self = try a.create(Self);
             errdefer a.destroy(self);
             self.a = a;
@@ -75,7 +77,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             errdefer self.genesis.deinit();
             const path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{root}, 0);
             defer a.free(path);
-            self.journal = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
+            self.journal = try replica_wal.open(path.ptr, cfg, self.genesis.pending);
             errdefer self.journal.close();
             self.log = try self.genesis.openLog(a, &self.journal);
             errdefer self.log.deinit();
@@ -83,9 +85,17 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             defer a.free(projection);
             var store_cfg: storage.ApplyStoreConfig = .{ .root_dir = projection };
             if (@hasField(storage.ApplyStoreConfig, "context")) store_cfg.context = context;
+            var projection_owner: [192]u8 = undefined;
+            if (try replica_wal.keyringPath("ANTFLY_QUEPAXA_METADATA_KEYRING")) |keyring_path| {
+                store_cfg.directory_keyring = .{
+                    .owner = try replica_wal.directoryOwner(&projection_owner, "quepaxa-metadata", cfg),
+                    .keyring_path = keyring_path,
+                    .create_if_missing = self.genesis.pending,
+                };
+            }
             self.store = try storage.ApplyStore.init(a, store_cfg);
             errdefer self.store.deinit();
-            self.http = transport.StdHttpExecutor.init(a, .{ .resolve_before_connect = true });
+            self.http = transport.StdHttpExecutor.init(a, executor_config);
             errdefer self.http.deinit();
             try self.voter.init(a, &self.genesis, &self.log, &self.store, self.http.executor(), .{
                 .key = key,

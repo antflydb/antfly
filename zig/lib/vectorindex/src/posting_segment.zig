@@ -461,10 +461,38 @@ fn updateSegmentChecksum(crc: *Crc32, bytes: []const u8, mapped: bool) void {
 pub const Reader = struct {
     data: []const u8,
     index_offset: usize,
+    directory_offset: usize,
+    range: ?Range = null,
     index_crc: Crc32,
     entry_count: usize,
-
     mapped_checksums: bool = false,
+
+    pub const Range = struct {
+        context: *anyopaque,
+        length: usize,
+        read_into: *const fn (*anyopaque, usize, []u8) anyerror!void,
+        max_index_bytes: usize = std.math.maxInt(usize),
+        borrow_value: *const fn (*anyopaque, usize, usize, usize) anyerror![]const u8,
+    };
+
+    /// The compact buffer retains only the verified index and footer. Payload
+    /// views keep their normal generation lifetime through the owning source.
+    pub fn initRange(alloc: Allocator, range: Range) !Reader {
+        if (range.length < footer_size) return error.CorruptedPostingSegment;
+        var footer: [footer_size]u8 = undefined;
+        try range.read_into(range.context, range.length - footer_size, &footer);
+        if (readU32(footer[24..28]) != Crc32.hash(footer[0..24])) return error.PostingSegmentChecksumMismatch;
+        const region = checked_region.exactTail(range.length, footer_size, 0, readU64(footer[0..8]), readU64(footer[8..16]), index_entry_size) catch return error.CorruptedPostingSegment;
+        if (region.len + footer_size > range.max_index_bytes) return error.ProtectedPostingGenerationTooLarge;
+        const data = try alloc.alloc(u8, region.len + footer_size);
+        errdefer {
+            std.crypto.secureZero(u8, data);
+            alloc.free(data);
+        }
+        try range.read_into(range.context, region.offset, data[0..region.len]);
+        @memcpy(data[region.len..], &footer);
+        return initParts(data, range, false);
+    }
 
     pub fn init(data: []const u8) !Reader {
         return initWithMappedChecksums(data, false);
@@ -472,6 +500,10 @@ pub const Reader = struct {
 
     /// Set mapped only for pinned, immutable file-backed bytes.
     pub fn initWithMappedChecksums(data: []const u8, mapped: bool) !Reader {
+        return initParts(data, null, mapped);
+    }
+
+    fn initParts(data: []const u8, range: ?Range, mapped: bool) !Reader {
         if (data.len < footer_size) return error.CorruptedPostingSegment;
         const footer = data[data.len - footer_size ..];
         if (!std.mem.eql(u8, footer[footer_size - magic.len ..], &magic)) return error.BadPostingSegmentMagic;
@@ -482,7 +514,7 @@ pub const Reader = struct {
         const entry_count_u64 = readU64(footer[8..16]);
         const entry_count = std.math.cast(usize, entry_count_u64) orelse return error.CorruptedPostingSegment;
         const index_region = checked_region.exactTail(
-            data.len,
+            if (range) |source| source.length else data.len,
             footer_size,
             0,
             readU64(footer[0..8]),
@@ -490,17 +522,31 @@ pub const Reader = struct {
             index_entry_size,
         ) catch return error.CorruptedPostingSegment;
         var index_crc = Crc32.init();
-        updateSegmentChecksum(&index_crc, index_region.slice(data), mapped);
+        const directory_offset = data.len - footer_size - index_region.len;
+        updateSegmentChecksum(&index_crc, data[directory_offset..][0..index_region.len], mapped);
         if (readU32(footer[16..20]) != index_crc.final()) return error.PostingSegmentChecksumMismatch;
         const reader: Reader = .{
             .data = data,
             .index_offset = index_region.offset,
+            .directory_offset = directory_offset,
+            .range = range,
             .index_crc = index_crc,
             .mapped_checksums = mapped,
             .entry_count = entry_count,
         };
         try reader.validateIndex();
         return reader;
+    }
+
+    fn rawValue(self: Reader, index: usize, entry: IndexEntry) ![]const u8 {
+        if (self.range) |source| return source.borrow_value(source.context, index, entry.offset, entry.len);
+        return entry.rawValue(self.data);
+    }
+
+    fn value(self: Reader, index: usize, entry: IndexEntry) ![]const u8 {
+        const bytes = try self.rawValue(index, entry);
+        if (Crc32.hash(bytes) != entry.checksum) return error.PostingSegmentChecksumMismatch;
+        return bytes;
     }
 
     pub fn getBase(self: Reader, posting_id: PostingId) !?[]const u8 {
@@ -549,6 +595,21 @@ pub const Reader = struct {
         return crc.final();
     }
 
+    /// The admission checksum covers the contiguous index and footer. Locate
+    /// that range before a bounded pass over authenticated plaintext pages.
+    pub fn readAdmissionOffset(source: anytype) !usize {
+        const length = std.math.cast(usize, source.length) orelse return error.CorruptedPostingSegment;
+        if (length < footer_size) return error.CorruptedPostingSegment;
+        var footer: [footer_size]u8 = undefined;
+        try source.readInto(length - footer_size, &footer);
+        if (!std.mem.eql(u8, footer[footer_size - magic.len ..], &magic)) return error.BadPostingSegmentMagic;
+        if (readU16(footer[20..22]) != version) return error.UnsupportedPostingSegmentVersion;
+        if (readU16(footer[22..24]) != 0) return error.UnsupportedPostingSegmentFlags;
+        if (readU32(footer[24..28]) != Crc32.hash(footer[0..24])) return error.PostingSegmentChecksumMismatch;
+        const region = checked_region.exactTail(length, footer_size, 0, readU64(footer[0..8]), readU64(footer[8..16]), index_entry_size) catch return error.CorruptedPostingSegment;
+        return region.offset;
+    }
+
     pub fn deltas(self: Reader, posting_id: PostingId) DeltaIterator {
         return .{
             .reader = self,
@@ -560,7 +621,7 @@ pub const Reader = struct {
     fn getLatest(self: Reader, posting_id: PostingId, kind: EntryKind) !?SequencedValue {
         const index = (try self.latestIndex(posting_id, kind)) orelse return null;
         const found = try self.indexEntry(index);
-        return .{ .sequence = found.sequence, .value = try found.value(self.data) };
+        return .{ .sequence = found.sequence, .value = try self.value(index, found) };
     }
 
     fn latestIndex(self: Reader, posting_id: PostingId, kind: EntryKind) !?usize {
@@ -594,7 +655,7 @@ pub const Reader = struct {
 
     fn indexEntry(self: Reader, index: usize) !IndexEntry {
         if (index >= self.entry_count) return error.CorruptedPostingSegment;
-        const pos = self.index_offset + index * index_entry_size;
+        const pos = self.directory_offset + index * index_entry_size;
         const raw = self.data[pos .. pos + index_entry_size];
         const kind: EntryKind = switch (raw[8]) {
             @backingInt(EntryKind.base) => .base,
@@ -635,11 +696,18 @@ pub const Reader = struct {
 
     fn validateIndex(self: Reader) !void {
         var previous: ?IndexEntry = null;
+        var referenced: usize = 0;
         var index: usize = 0;
         while (index < self.entry_count) : (index += 1) {
             const entry = try self.indexEntry(index);
             const end = std.math.add(usize, entry.offset, entry.len) catch return error.CorruptedPostingSegment;
             if (end > self.index_offset) return error.CorruptedPostingSegment;
+            if (self.range != null) {
+                // Cap generation-lifetime borrowed payload allocations at the
+                // physical logical payload size even for malformed aliasing.
+                if (entry.len > self.index_offset - referenced) return error.CorruptedPostingSegment;
+                referenced += entry.len;
+            }
             if (previous) |prev| {
                 if (compareEntryKey(prev.posting_id, prev.kind, prev.sequence, entry.posting_id, entry.kind, entry.sequence) != .lt) {
                     return error.CorruptedPostingSegment;
@@ -759,7 +827,33 @@ pub const VerifiedReader = struct {
     /// residency after a one-pass compaction scan without making subsequent
     /// point lookups refault the binary-search index.
     pub fn payloadBytes(self: *const VerifiedReader) []const u8 {
-        return self.reader.data[0..self.reader.index_offset];
+        return self.reader.data[0..self.reader.directory_offset];
+    }
+
+    pub const ValueRange = struct {
+        source: Reader,
+        offset: usize,
+        len: usize,
+
+        /// The outer index has already authenticated this value's extent. A
+        /// nested reader can never address bytes from the next posting.
+        pub fn readInto(self: ValueRange, relative: usize, out: []u8) !void {
+            if (relative > self.len or out.len > self.len - relative) return error.CorruptedPostingSegment;
+            const start = try std.math.add(usize, self.offset, relative);
+            if (self.source.range) |range| return range.read_into(range.context, start, out);
+            @memcpy(out, self.source.data[start..][0..out.len]);
+        }
+    };
+
+    pub fn nestedValueRange(self: *const VerifiedReader, id: PostingId, kind: EntryKind) !?ValueRange {
+        if (kind != .quantized_directory and kind != .vector_directory) return error.NotNestedPostingContainer;
+        const index = (try self.reader.latestIndex(id, kind)) orelse return null;
+        return try self.valueRangeAt(index);
+    }
+
+    fn valueRangeAt(self: *const VerifiedReader, index: usize) !ValueRange {
+        const entry = try self.reader.indexEntry(index);
+        return .{ .source = self.reader, .offset = entry.offset, .len = entry.len };
     }
 
     /// Returns a nested container without checksumming its complete payload.
@@ -776,7 +870,7 @@ pub const VerifiedReader = struct {
     pub fn nestedContainerAt(self: *VerifiedReader, index: usize) ![]const u8 {
         const entry = try self.reader.indexEntry(index);
         if (entry.kind != .vector_directory and entry.kind != .quantized_directory) return error.NotNestedPostingContainer;
-        return entry.rawValue(self.reader.data);
+        return self.reader.rawValue(index, entry);
     }
 
     pub fn valueAt(self: *VerifiedReader, index: usize) ![]const u8 {
@@ -790,7 +884,7 @@ pub const VerifiedReader = struct {
     }
 
     fn verifiedValue(self: *VerifiedReader, index: usize, entry: IndexEntry) ![]const u8 {
-        const bytes = try entry.rawValue(self.reader.data);
+        const bytes = try self.reader.rawValue(index, entry);
         switch (self.verification[index].load(.acquire)) {
             valid => return bytes,
             corrupt => return error.PostingSegmentChecksumMismatch,
@@ -855,7 +949,7 @@ pub const EntryKeyIterator = struct {
             if (self.order == .latest) {
                 // Adjacent versions share the encoded posting ID and kind.
                 const prefix_len = @sizeOf(PostingId) + 1;
-                var pos = reader.index_offset + self.index * index_entry_size;
+                var pos = reader.directory_offset + self.index * index_entry_size;
                 while (self.index + 1 < reader.entry_count) {
                     const next_pos = pos + index_entry_size;
                     if (!std.mem.eql(u8, reader.data[pos..][0..prefix_len], reader.data[next_pos..][0..prefix_len])) break;
@@ -883,7 +977,7 @@ pub const DeltaIterator = struct {
         self.index += 1;
         return .{
             .sequence = entry.sequence,
-            .value = try entry.value(self.reader.data),
+            .value = try self.reader.value(self.index - 1, entry),
         };
     }
 };

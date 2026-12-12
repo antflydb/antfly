@@ -1,0 +1,1079 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import hashlib
+import json
+import os
+import secrets
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from verify_aws_storage_encryption import (
+    VerificationError,
+    main,
+    verify_kms_tls,
+    verify_node,
+    verify_object,
+    verify_restored_volume,
+    verify_s3_recovery,
+    verify_s3_tls,
+)
+
+
+class AwsEncryptionTest(unittest.TestCase):
+    def test_s3_hybrid_tls_checks_scoped_write_and_read(self):
+        writer = ("91235988-eb87-476a-ac2c-0cdc244e6dca", "writer-arn")
+        recovery = ("abcde202-ba1a-467c-b4ba-f729d45ae521", "recovery-arn")
+
+        def event(operation, scope, group):
+            return {
+                "eventID": scope[0],
+                "eventSource": "s3.amazonaws.com",
+                "eventName": operation,
+                "eventType": "AwsApiCall",
+                "eventCategory": "Data",
+                "awsRegion": "us-west-2",
+                "userIdentity": {"arn": scope[1]},
+                "requestParameters": {"bucketName": "backups", "key": "drill.afe"},
+                "tlsDetails": {"tlsVersion": "TLSv1.3", "keyExchange": group},
+            }
+
+        write = event("PutObject", writer, "X25519MLKEM768")
+        read = event("GetObject", recovery, "SecP384r1MLKEM1024")
+
+        def check(*records, policy="require_hybrid", version=None):
+            return verify_s3_tls(
+                records,
+                "us-west-2",
+                "backups",
+                "drill.afe",
+                writer,
+                recovery,
+                policy,
+                recovery_version=version,
+            )
+
+        result = check(read, write, read)
+        self.assertEqual(result["write"]["event_id"], writer[0])
+        self.assertEqual(result["read"]["key_exchange"], "SecP384r1MLKEM1024")
+        self.assertEqual(result["object_key"], "drill.afe")
+        pinned = {
+            **read,
+            "requestParameters": {**read["requestParameters"], "versionId": "v/1+"},
+        }
+        self.assertEqual(
+            check(write, pinned, version="v/1+")["read"]["version"], "v/1+"
+        )
+        for read_event in (read, pinned):
+            with (
+                self.subTest(read_event=read_event),
+                self.assertRaisesRegex(
+                    VerificationError, "did not request the expected version"
+                ),
+            ):
+                check(write, read_event, version="other")
+        with self.assertRaisesRegex(VerificationError, "non-null"):
+            check(write, pinned, version="null")
+        with self.assertRaisesRegex(VerificationError, "required hybrid TLS"):
+            check(write, read, policy="require_mlkem1024")
+        with self.assertRaisesRegex(VerificationError, "missing CloudTrail record"):
+            check(write)
+        with self.assertRaisesRegex(
+            VerificationError, "conflicting CloudTrail records"
+        ):
+            check(write, read, {**read, "eventName": "HeadObject"})
+
+        for field, value in {
+            "eventSource": "kms.amazonaws.com",
+            "eventName": "HeadObject",
+            "eventCategory": "Management",
+            "awsRegion": "us-east-1",
+            "errorCode": "AccessDenied",
+            "userIdentity": {"arn": recovery[1], "invokedBy": "s3.amazonaws.com"},
+            "requestParameters": {"bucketName": "backups", "key": "other.afe"},
+            "tlsDetails": {"tlsVersion": "TLSv1.3", "keyExchange": "x25519"},
+        }.items():
+            with self.subTest(field=field), self.assertRaises(VerificationError):
+                check(write, {**read, field: value})
+
+    def test_s3_multipart_tls_checks_every_part_and_retry(self):
+        writer = ("complete", "writer-arn")
+        recovery = ("get", "recovery-arn")
+        upload_id = "drill-upload"
+        group = "SecP384r1MLKEM1024"
+
+        def event(operation, event_id, principal, **params):
+            return {
+                "eventID": event_id,
+                "eventSource": "s3.amazonaws.com",
+                "eventName": operation,
+                "eventType": "AwsApiCall",
+                "eventCategory": "Data",
+                "awsRegion": "us-west-2",
+                "userIdentity": {"arn": principal},
+                "requestParameters": {
+                    "bucketName": "backups",
+                    "key": "drill.afe",
+                    **params,
+                },
+                "tlsDetails": {"tlsVersion": "TLSv1.3", "keyExchange": group},
+            }
+
+        complete = event("CompleteMultipartUpload", *writer, uploadId=upload_id)
+        read = event("GetObject", *recovery)
+        first = event(
+            "UploadPart", "part-1", writer[1], uploadId=upload_id, partNumber="1"
+        )
+        second = event(
+            "UploadPart", "part-2", writer[1], uploadId=upload_id, partNumber=2
+        )
+        retry = {**second, "eventID": "part-2-retry", "errorCode": "SlowDown"}
+        unrelated = event(
+            "UploadPart", "other", writer[1], uploadId="other", partNumber=2
+        )
+
+        def check(*parts, completion=complete):
+            return verify_s3_tls(
+                [read, completion, *parts],
+                "us-west-2",
+                "backups",
+                "drill.afe",
+                writer,
+                recovery,
+                "require_mlkem1024",
+                multipart=(upload_id, 2),
+            )
+
+        result = check(retry, unrelated, first, second, first)
+        self.assertEqual(result["write"]["event_id"], writer[0])
+        self.assertEqual(
+            [(part["part_number"], part["succeeded"]) for part in result["parts"]],
+            [(1, True), (2, True), (2, False)],
+        )
+        with self.assertRaisesRegex(VerificationError, "missing successful"):
+            check(first, unrelated, retry)
+        with self.assertRaisesRegex(VerificationError, "required hybrid TLS"):
+            check(
+                first,
+                second,
+                {
+                    **retry,
+                    "tlsDetails": {**retry["tlsDetails"], "keyExchange": "x25519"},
+                },
+            )
+        with self.assertRaisesRegex(VerificationError, "expected direct S3 call"):
+            check(first, second, {**retry, "eventName": "UploadPartCopy"})
+        with self.assertRaisesRegex(VerificationError, "expected part range"):
+            check(
+                first,
+                second,
+                {
+                    **retry,
+                    "requestParameters": {
+                        **retry["requestParameters"],
+                        "partNumber": "3",
+                    },
+                },
+            )
+        with self.assertRaisesRegex(
+            VerificationError, "conflicting CloudTrail records"
+        ):
+            check(first, second, {**second, "errorCode": "SlowDown"})
+        with self.assertRaisesRegex(VerificationError, "expected upload ID"):
+            check(
+                first,
+                second,
+                completion={
+                    **complete,
+                    "requestParameters": {
+                        **complete["requestParameters"],
+                        "uploadId": "other",
+                    },
+                },
+            )
+
+    def test_kms_hybrid_tls_checks_exact_pair_and_context(self):
+        key = "arn:aws:kms:us-west-2:123456789012:key/example"
+        writer = ("91235988-eb87-476a-ac2c-0cdc244e6dca", "writer-arn")
+        recovery = ("abcde202-ba1a-467c-b4ba-f729d45ae521", "recovery-arn")
+
+        def event(operation, scope, group):
+            return {
+                "eventID": scope[0],
+                "eventSource": "kms.amazonaws.com",
+                "eventName": operation,
+                "eventType": "AwsApiCall",
+                "awsRegion": "us-west-2",
+                "userIdentity": {"arn": scope[1]},
+                "resources": [{"ARN": key}],
+                "requestParameters": {
+                    "encryptionAlgorithm": "SYMMETRIC_DEFAULT",
+                    "encryptionContext": {"antfly-envelope-v1": "a" * 64},
+                },
+                "tlsDetails": {"tlsVersion": "TLSv1.3", "keyExchange": group},
+            }
+
+        def page(record):
+            return {
+                "Events": [
+                    {
+                        "EventId": record["eventID"],
+                        "CloudTrailEvent": json.dumps(record),
+                    }
+                ],
+            }
+
+        wrap = event("Encrypt", writer, "SecP384r1MLKEM1024")
+        unwrap = event("Decrypt", recovery, "X25519MLKEM768")
+
+        def check(*pages, policy="require_hybrid"):
+            audit = Mock(side_effect=pages)
+            result = verify_kms_tls(audit, "us-west-2", key, writer, recovery, policy)
+            self.assertEqual(audit.call_count, 2)
+            for call, scope in zip(audit.call_args_list, (writer, recovery)):
+                self.assertEqual(
+                    call.args[:3],
+                    (
+                        "cloudtrail",
+                        "lookup-events",
+                        "--lookup-attributes",
+                    ),
+                )
+                self.assertEqual(
+                    json.loads(call.args[3]),
+                    [{"AttributeKey": "EventId", "AttributeValue": scope[0]}],
+                )
+                self.assertEqual(call.args[4:], ("--no-paginate",))
+            return result
+
+        result = check(page(wrap), page(unwrap))
+        self.assertEqual(result["wrap"]["key_exchange"], "SecP384r1MLKEM1024")
+        self.assertEqual(result["unwrap"]["key_exchange"], "X25519MLKEM768")
+        self.assertNotIn("a" * 64, json.dumps(result))
+        with self.assertRaisesRegex(VerificationError, "required hybrid TLS"):
+            check(page(wrap), page(unwrap), policy="require_mlkem1024")
+        stronger_unwrap = event("Decrypt", recovery, "SecP384r1MLKEM1024")
+        check(page(wrap), page(stronger_unwrap), policy="require_mlkem1024")
+
+        for key_name, wrong in {
+            "eventSource": "s3.amazonaws.com",
+            "eventName": "Encrypt",
+            "eventType": "AwsServiceEvent",
+            "eventID": writer[0],
+            "awsRegion": "us-east-1",
+            "errorCode": "AccessDenied",
+            "resources": [{"ARN": "different-key"}],
+            "userIdentity": {"arn": writer[1]},
+            "requestParameters": {},
+            "tlsDetails": {},
+        }.items():
+            with self.subTest(field=key_name), self.assertRaises(VerificationError):
+                check(page(wrap), page({**unwrap, key_name: wrong}))
+        for tls in (
+            {"tlsVersion": "TLSv1.2", "keyExchange": "X25519MLKEM768"},
+            {"tlsVersion": "TLSv1.3", "keyExchange": "X25519"},
+        ):
+            with (
+                self.subTest(tls=tls),
+                self.assertRaisesRegex(VerificationError, "required hybrid TLS"),
+            ):
+                check(page(wrap), page({**unwrap, "tlsDetails": tls}))
+        service_call = {
+            **unwrap,
+            "userIdentity": {"arn": recovery[1], "invokedBy": "s3.amazonaws.com"},
+        }
+        with self.assertRaisesRegex(VerificationError, "expected direct KMS call"):
+            check(page(wrap), page(service_call))
+        with self.assertRaisesRegex(VerificationError, "different Antfly envelope"):
+            other_context = {
+                **unwrap["requestParameters"],
+                "encryptionContext": {"antfly-envelope-v1": "b" * 64},
+            }
+            check(page(wrap), page({**unwrap, "requestParameters": other_context}))
+        with self.assertRaisesRegex(
+            VerificationError, "expected one CloudTrail record"
+        ):
+            check(page(wrap), {"Events": []})
+
+    def test_node_checks_each_disk_and_rechecks_attachment(self):
+        attachments = {
+            "Reservations": [
+                {
+                    "Instances": [
+                        {
+                            "InstanceId": "i-node",
+                            "State": {"Name": "running"},
+                            "BlockDeviceMappings": [
+                                {
+                                    "DeviceName": dev,
+                                    "Ebs": {"Status": "attached", "VolumeId": vol},
+                                }
+                                for vol, dev in [
+                                    ("vol-a", "/dev/a"),
+                                    ("vol-b", "/dev/b"),
+                                ]
+                            ],
+                        }
+                    ]
+                }
+            ]
+        }
+        volumes = {
+            "Volumes": [
+                {
+                    "VolumeId": vol,
+                    "State": "in-use",
+                    "KmsKeyId": key,
+                    "Encrypted": True,
+                    "Attachments": [
+                        {"InstanceId": "i-node", "State": "attached", "Device": dev}
+                    ],
+                }
+                for vol, dev, key in [
+                    ("vol-b", "/dev/b", "scratch-key"),
+                    ("vol-a", "/dev/a", "data-key"),
+                ]
+            ]
+        }
+        keys = {"data-key", "scratch-key"}
+        run = Mock(side_effect=[attachments, volumes, attachments])
+        report = verify_node(run, "i-node", keys)
+        self.assertEqual(report["verified_ebs_volumes"], ["vol-a", "vol-b"])
+        self.assertEqual(
+            report["ebs_volume_evidence"],
+            [
+                {"volume_id": "vol-a", "device": "/dev/a", "kms_key_arn": "data-key"},
+                {
+                    "volume_id": "vol-b",
+                    "device": "/dev/b",
+                    "kms_key_arn": "scratch-key",
+                },
+            ],
+        )
+        duplicate = {**volumes["Volumes"][0], "Encrypted": False}
+        ambiguous = {"Volumes": [duplicate, *volumes["Volumes"]]}
+        with self.assertRaisesRegex(VerificationError, "volume inventory differs"):
+            verify_node(Mock(side_effect=[attachments, ambiguous]), "i-node", keys)
+        run = Mock(side_effect=[attachments, volumes, {"Reservations": []}])
+        with self.assertRaises(VerificationError):
+            verify_node(run, "i-node", keys)
+        volumes["Volumes"][1]["Encrypted"] = False
+        with self.assertRaises(VerificationError):
+            verify_node(Mock(side_effect=[attachments, volumes]), "i-node", keys)
+
+    def test_restored_volume_from_retained_copy_after_key_rotation(self):
+        snapshot = {
+            "SnapshotId": "snap-copy",
+            "OwnerId": "backup-account",
+            "Encrypted": True,
+            "KmsKeyId": "retained",
+            "State": "completed",
+            "VolumeId": "unrelated-source",
+        }
+        volume = {
+            "VolumeId": "vol-new",
+            "SnapshotId": "snap-copy",
+            "Encrypted": True,
+            "KmsKeyId": "replacement",
+            "State": "in-use",
+            "Attachments": [
+                {"InstanceId": "i-recovery", "State": "attached", "Device": "/dev/sdf"}
+            ],
+        }
+
+        def instance(device="/dev/sdf", attachment="attached", state="running"):
+            return {
+                "Reservations": [
+                    {
+                        "Instances": [
+                            {
+                                "InstanceId": "i-recovery",
+                                "State": {"Name": state},
+                                "BlockDeviceMappings": [
+                                    {
+                                        "DeviceName": device,
+                                        "Ebs": {
+                                            "VolumeId": "vol-new",
+                                            "Status": attachment,
+                                        },
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                ]
+            }
+
+        def check(snapshots, volumes, first=None, last=None):
+            request = Mock(
+                side_effect=[
+                    first or instance(),
+                    {"Snapshots": snapshots},
+                    {"Volumes": volumes},
+                    last or instance(),
+                ]
+            )
+            result = verify_restored_volume(
+                request,
+                "i-recovery",
+                "vol-new",
+                "replacement",
+                "snap-copy",
+                "backup-account",
+                "retained",
+            )
+            self.assertEqual(
+                request.call_args_list[1].args,
+                (
+                    "ec2",
+                    "describe-snapshots",
+                    "--snapshot-ids",
+                    "snap-copy",
+                    "--owner-ids",
+                    "backup-account",
+                ),
+            )
+            self.assertEqual(
+                request.call_args_list[2].args,
+                ("ec2", "describe-volumes", "--volume-ids", "vol-new"),
+            )
+            for index in (0, 3):
+                self.assertEqual(
+                    request.call_args_list[index].args,
+                    ("ec2", "describe-instances", "--instance-ids", "i-recovery"),
+                )
+            return result
+
+        result = check([snapshot], [volume])
+        self.assertEqual(result["snapshot_key_arn"], "retained")
+        self.assertEqual(result["volume_key_arn"], "replacement")
+        for field, value in (
+            ("SnapshotId", "snap-other"),
+            ("OwnerId", "other"),
+            ("Encrypted", False),
+            ("KmsKeyId", "other"),
+            ("State", "pending"),
+        ):
+            with (
+                self.subTest(snapshot_field=field),
+                self.assertRaises(VerificationError),
+            ):
+                check([{**snapshot, field: value}], [volume])
+        for field, value in (
+            ("VolumeId", "vol-other"),
+            ("SnapshotId", "snap-other"),
+            ("Encrypted", False),
+            ("KmsKeyId", "retained"),
+            ("State", "available"),
+            ("Attachments", []),
+            ("Attachments", [{"InstanceId": "i-other", "State": "attached"}]),
+            ("Attachments", [{"InstanceId": "i-recovery", "State": "detaching"}]),
+            (
+                "Attachments",
+                [
+                    {
+                        "InstanceId": "i-recovery",
+                        "State": "attached",
+                        "Device": "/dev/sdg",
+                    }
+                ],
+            ),
+        ):
+            with self.subTest(volume_field=field), self.assertRaises(VerificationError):
+                check([snapshot], [{**volume, field: value}])
+        for snapshots, volumes in (([], [volume]), ([snapshot], [])):
+            with self.assertRaises(VerificationError):
+                check(snapshots, volumes)
+        with self.assertRaisesRegex(VerificationError, "single running instance"):
+            check([snapshot], [volume], first=instance(state="stopped"))
+        with self.assertRaisesRegex(VerificationError, "not attached on the instance"):
+            check([snapshot], [volume], last=instance(attachment="detaching"))
+        with self.assertRaisesRegex(VerificationError, "attachment changed"):
+            check([snapshot], [volume], last=instance(device="/dev/sdg"))
+
+    def test_s3_checks_existing_version_and_recovery_authorization(self):
+        default = {
+            "ServerSideEncryptionConfiguration": {
+                "Rules": [
+                    {
+                        "ApplyServerSideEncryptionByDefault": {
+                            "SSEAlgorithm": "aws:kms",
+                            "KMSMasterKeyID": "current",
+                        }
+                    }
+                ]
+            }
+        }
+        head = {
+            "ContentLength": 52,
+            "ETag": '"etag"',
+            "VersionId": "v2",
+            "ServerSideEncryption": "aws:kms",
+            "SSEKMSKeyId": "historical",
+        }
+        read = {**head, "ContentLength": 1, "ContentRange": "bytes 0-0/52"}
+
+        def check(recovery):
+            return verify_object(
+                Mock(return_value=default),
+                recovery,
+                "bucket",
+                "owner",
+                "a/backup.afe",
+                None,
+                "current",
+                "historical",
+            )
+
+        recovery = Mock(side_effect=[head, read])
+        report = check(recovery)
+        self.assertEqual(report["version"], "v2")
+        self.assertEqual(report["object_key"], "a/backup.afe")
+        self.assertEqual(report["bucket_owner"], "owner")
+        self.assertEqual(report["etag"], '"etag"')
+        self.assertEqual(report["bucket_key_arn"], "current")
+        self.assertEqual(report["object_key_arn"], "historical")
+        recovery.assert_called_with(
+            "s3api",
+            "get-object",
+            "--bucket",
+            "bucket",
+            "--expected-bucket-owner",
+            "owner",
+            "--key",
+            "a/backup.afe",
+            "--version-id",
+            "v2",
+            "--range",
+            "bytes=0-0",
+            "--if-match",
+            '"etag"',
+            os.devnull,
+        )
+        for invalid in (
+            {**head, "SSEKMSKeyId": "current"},
+            {**head, "ContentLength": 0},
+        ):
+            with self.assertRaises(VerificationError):
+                check(Mock(side_effect=[invalid]))
+        with self.assertRaises(VerificationError):
+            check(Mock(side_effect=[head, VerificationError("get denied")]))
+        with self.assertRaises(VerificationError):
+            check(Mock(side_effect=[head, {**read, "VersionId": "v3"}]))
+
+        role_id = "AROAEXAMPLERECOVERY"
+        identity = {
+            "Arn": "arn:aws:sts::123456789012:assumed-role/recovery/restore-job",
+            "Account": "123456789012",
+            "UserId": f"{role_id}:restore-job",
+        }
+
+        def check_role(*responses):
+            recovery = Mock(side_effect=responses)
+            audit = Mock(return_value=default)
+            return verify_s3_recovery(
+                audit,
+                recovery,
+                "bucket",
+                "owner",
+                "a/backup.afe",
+                "v2",
+                "current",
+                "historical",
+                role_id=role_id,
+            )
+
+        report = check_role(identity, head, read, identity)
+        self.assertEqual(report["recovery_principal"], identity["Arn"])
+        self.assertEqual(report["recovery_role_id"], role_id)
+        for other in (
+            {**identity, "UserId": "AROARECREATEDROLE:restore-job"},
+            {**identity, "Arn": "arn:aws:iam::123456789012:user/recovery"},
+            {**identity, "Account": "234567890123"},
+        ):
+            # Wrong or malformed credentials stop before any S3 request.
+            with (
+                self.subTest(identity=other),
+                self.assertRaisesRegex(
+                    VerificationError, "do not match the expected IAM role"
+                ),
+            ):
+                check_role(other)
+        with self.assertRaisesRegex(VerificationError, "identity changed"):
+            check_role(
+                identity,
+                head,
+                read,
+                {
+                    **identity,
+                    "Arn": identity["Arn"].replace("/restore-job", "/another-session"),
+                },
+            )
+
+        argv = [
+            "verify_aws_storage_encryption.py",
+            "--region",
+            "us-west-2",
+            "--profile",
+            "audit",
+            "s3",
+            "--bucket",
+            "bucket",
+            "--bucket-owner",
+            "owner",
+            "--object-key",
+            "a/backup.afe",
+            "--version-id",
+            "v2",
+            "--bucket-key-arn",
+            "current",
+            "--object-key-arn",
+            "historical",
+            "--ambient-recovery",
+            "--recovery-role-id",
+            role_id,
+        ]
+        with (
+            patch("sys.argv", argv),
+            patch(
+                "verify_aws_storage_encryption.aws",
+                side_effect=[identity, default, head, read, identity],
+            ) as invoke,
+            patch("builtins.print") as output,
+        ):
+            self.assertEqual(main(), 0)
+            self.assertEqual(
+                [(call.args[1], call.args[2:4]) for call in invoke.call_args_list],
+                [
+                    (None, ("sts", "get-caller-identity")),
+                    ("audit", ("s3api", "get-bucket-encryption")),
+                    (None, ("s3api", "head-object")),
+                    (None, ("s3api", "get-object")),
+                    (None, ("sts", "get-caller-identity")),
+                ],
+            )
+            self.assertEqual(
+                json.loads(output.call_args.args[0])["recovery_role_id"], role_id
+            )
+
+    @unittest.skipUnless(
+        os.environ.get("ANTFLY_BIN"), "requires the packaged Antfly CLI"
+    )
+    def test_pinned_s3_restore_reopens_real_protected_lite(self):
+        cli = Path(os.environ["ANTFLY_BIN"]).resolve()
+        role_id = "AROAEXAMPLERECOVERY"
+        identity = {
+            "Arn": "arn:aws:sts::123456789012:assumed-role/recovery/restore-job",
+            "Account": "123456789012",
+            "UserId": f"{role_id}:restore-job",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scratch = root / "scratch"
+            scratch.mkdir()
+            marker = secrets.token_hex(24)
+            document = {"z": marker, "a": "café"}
+            document_hash = hashlib.sha256(
+                json.dumps(
+                    document, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+                ).encode()
+            ).hexdigest()
+
+            def new_keyring(name):
+                path = root / f"{name}.json"
+                path.touch(mode=0o600)
+                path.write_text(
+                    json.dumps(
+                        {
+                            "active": name,
+                            "keys": [{"id": name, "key": secrets.token_hex(32)}],
+                        }
+                    )
+                )
+                return path
+
+            writer, archive_keyring, file_keyring = map(
+                new_keyring, ("writer", "archive", "destination")
+            )
+            source = root / "source.aflite"
+            backup = root / "retained.afe"
+            write = root / "write.json"
+            write.write_text(json.dumps({"inserts": {"canary": document}}))
+            for command in (
+                ("init", source),
+                ("batch", source, "--file", write),
+                (
+                    "backup",
+                    source,
+                    "--out",
+                    backup,
+                    "--keyring",
+                    archive_keyring,
+                    "--cipher",
+                    "aes256-gcm",
+                ),
+            ):
+                subprocess.run(
+                    [
+                        str(cli),
+                        "lite",
+                        "--file-keyring",
+                        str(writer),
+                        *map(str, command),
+                    ],
+                    capture_output=True,
+                    check=True,
+                    cwd=root,
+                    timeout=30,
+                )
+            retained = backup.read_bytes()
+            digest = hashlib.sha256(retained).hexdigest()
+            for path in (source, writer, backup, write):
+                path.unlink()
+
+            def run(
+                drill_archive,
+                *,
+                archive_hash=digest,
+                row_hash=document_hash,
+                version="v2",
+            ):
+                argv = [
+                    "--region",
+                    "us-west-2",
+                    "--profile",
+                    "audit",
+                    "s3-restore",
+                    "--bucket",
+                    "backups",
+                    "--bucket-owner",
+                    "123456789012",
+                    "--object-key",
+                    "retained.afe",
+                    "--version-id",
+                    "v2",
+                    "--bucket-key-arn",
+                    "current",
+                    "--object-key-arn",
+                    "historical",
+                    "--recovery-role-id",
+                    role_id,
+                    "--antfly",
+                    str(cli),
+                    "--archive-keyring",
+                    str(archive_keyring),
+                    "--file-keyring",
+                    str(file_keyring),
+                    "--scratch-dir",
+                    str(scratch),
+                    "--archive-sha256",
+                    archive_hash,
+                    "--archive-size",
+                    str(len(retained)),
+                    "--document-key",
+                    "canary",
+                    "--document-sha256",
+                    row_hash,
+                ]
+                read = {
+                    "ContentLength": len(drill_archive),
+                    "VersionId": version,
+                    "ETag": '"etag"',
+                    "ServerSideEncryption": "aws:kms",
+                    "SSEKMSKeyId": "historical",
+                }
+
+                def fake_aws(
+                    region, profile, service, operation, *arguments, timeout=90
+                ):
+                    self.assertEqual(region, "us-west-2")
+                    if operation == "get-caller-identity":
+                        self.assertIsNone(profile)
+                        return identity
+                    if operation == "get-bucket-encryption":
+                        self.assertEqual(profile, "audit")
+                        return {
+                            "ServerSideEncryptionConfiguration": {
+                                "Rules": [
+                                    {
+                                        "ApplyServerSideEncryptionByDefault": {
+                                            "SSEAlgorithm": "aws:kms",
+                                            "KMSMasterKeyID": "current",
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    self.assertEqual(service, "s3api")
+                    self.assertIsNone(profile)
+                    self.assertEqual(
+                        arguments[arguments.index("--version-id") + 1], "v2"
+                    )
+                    if operation == "head-object":
+                        return {**read, "VersionId": "v2"}
+                    self.assertEqual(operation, "get-object")
+                    self.assertNotIn("--range", arguments)
+                    self.assertEqual(
+                        arguments[arguments.index("--if-match") + 1], '"etag"'
+                    )
+                    destination = Path(arguments[-1])
+                    self.assertEqual(destination.parent.parent, scratch.resolve())
+                    self.assertEqual(destination.parent.stat().st_mode & 0o777, 0o700)
+                    destination.write_bytes(drill_archive)
+                    return read
+
+                with (
+                    patch("verify_aws_storage_encryption.aws", side_effect=fake_aws),
+                    patch("builtins.print") as output,
+                ):
+                    status = main(argv)
+                self.assertEqual(list(scratch.iterdir()), [])
+                message = output.call_args.args[0]
+                self.assertNotIn(marker, message)
+                return status, message
+
+            status, message = run(retained)
+            self.assertEqual(status, 0, message)
+            report = json.loads(message)
+            self.assertEqual(report["version"], "v2")
+            self.assertEqual(report["verified_recovery_bytes"], len(retained))
+            self.assertEqual(
+                report["archive"],
+                {
+                    "sha256": digest,
+                    "cipher": "aes256-gcm",
+                    "wrapping_key_id": "archive",
+                },
+            )
+            self.assertEqual(
+                report["lite_restore"],
+                {
+                    "document_sha256": document_hash,
+                    "file_key_required": True,
+                },
+            )
+
+            damaged = retained[:-1] + bytes([retained[-1] ^ 1])
+            for invalid, options, error in (
+                (damaged, {}, "could not authenticate"),
+                (
+                    retained,
+                    {"archive_hash": "0" * 64},
+                    "differs from the retained inventory",
+                ),
+                (retained, {"row_hash": "0" * 64}, "document differs"),
+                (retained, {"version": "v3"}, "object changed"),
+            ):
+                with self.subTest(error=error):
+                    status, message = run(invalid, **options)
+                    self.assertEqual(status, 1, message)
+                    self.assertIn(error, message)
+
+            object_key = "vault/café%25.afe"
+            current_key = "arn:aws:kms:us-west-2:123456789012:key/current"
+            historical_key = "arn:aws:kms:us-west-2:123456789012:key/historical"
+            entries = {
+                version: {
+                    "object_key": object_key,
+                    "version_id": version,
+                    "size_bytes": len(retained),
+                    "sha256": digest,
+                    "kms_key_arn": key,
+                }
+                for version, key in (("v/1+", historical_key), ("v2", current_key))
+            }
+            listing = {
+                "Versions": [
+                    {
+                        "Key": object_key,
+                        "VersionId": version,
+                        "IsLatest": False,
+                        "Size": len(retained),
+                        "ETag": f'"etag-{version}"',
+                    }
+                    for version in entries
+                ],
+                "DeleteMarkers": [
+                    {"Key": object_key, "VersionId": "delete-3", "IsLatest": True}
+                ],
+            }
+            inventory = root / "inventory.json"
+            argv = [
+                "--region",
+                "us-west-2",
+                "--profile",
+                "audit",
+                "s3-retirement",
+                "--bucket",
+                "backups",
+                "--bucket-owner",
+                "123456789012",
+                "--prefix",
+                "vault/",
+                "--bucket-key-arn",
+                current_key,
+                "--inventory",
+                str(inventory),
+                "--recovery-role-id",
+                role_id,
+                "--antfly",
+                str(cli),
+                "--archive-keyring",
+                str(archive_keyring),
+                "--scratch-dir",
+                str(scratch),
+            ]
+
+            def retire(
+                *options,
+                copies=tuple(entries.values()),
+                initial=listing,
+                final=listing,
+                old_bytes=retained,
+                final_identity=identity,
+            ):
+                inventory.write_text(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "bucket": "backups",
+                            "bucket_owner": "123456789012",
+                            "prefix": "vault/",
+                            "copies": copies,
+                        }
+                    )
+                )
+                lists = iter((initial, final))
+                identities = iter((identity, final_identity))
+                downloads = []
+
+                def fake_aws(
+                    region, profile, service, operation, *arguments, timeout=90
+                ):
+                    self.assertEqual(region, "us-west-2")
+                    if operation == "get-caller-identity":
+                        self.assertIsNone(profile)
+                        return next(identities)
+                    self.assertEqual(service, "s3api")
+                    self.assertIn("123456789012", arguments)
+                    if operation == "get-bucket-encryption":
+                        self.assertEqual(profile, "audit")
+                        return {
+                            "ServerSideEncryptionConfiguration": {
+                                "Rules": [
+                                    {
+                                        "ApplyServerSideEncryptionByDefault": {
+                                            "SSEAlgorithm": "aws:kms",
+                                            "KMSMasterKeyID": current_key,
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    if operation == "get-bucket-versioning":
+                        self.assertEqual(profile, "audit")
+                        return {"Status": "Enabled"}
+                    if operation == "list-object-versions":
+                        self.assertEqual(profile, "audit")
+                        self.assertEqual(arguments[-2:], ("--prefix", "vault/"))
+                        for flag in ("--no-paginate", "--delimiter", "--max-items"):
+                            self.assertNotIn(flag, arguments)
+                        return next(lists)
+
+                    self.assertIsNone(profile)
+                    self.assertEqual(
+                        arguments[arguments.index("--key") + 1], object_key
+                    )
+                    version = arguments[arguments.index("--version-id") + 1]
+                    etag = f'"etag-{version}"'
+                    transfer = {
+                        "ContentLength": len(retained),
+                        "VersionId": version,
+                        "ETag": etag,
+                        "ServerSideEncryption": "aws:kms",
+                        "SSEKMSKeyId": entries[version]["kms_key_arn"],
+                    }
+                    if operation == "get-object":
+                        self.assertEqual(
+                            arguments[arguments.index("--if-match") + 1], etag
+                        )
+                        self.assertNotIn("--range", arguments)
+                        target = Path(arguments[-1])
+                        self.assertFalse(target.exists())
+                        self.assertEqual(target.parent.parent, scratch.resolve())
+                        self.assertEqual(target.parent.stat().st_mode & 0o777, 0o700)
+                        target.write_bytes(old_bytes if version == "v/1+" else retained)
+                        downloads.append(version)
+                    else:
+                        self.assertEqual(operation, "head-object")
+                    return transfer
+
+                with (
+                    patch("verify_aws_storage_encryption.aws", side_effect=fake_aws),
+                    patch("builtins.print") as output,
+                ):
+                    status = main([*argv, *options])
+                self.assertEqual(list(scratch.iterdir()), [])
+                message = output.call_args.args[0]
+                self.assertNotIn(marker, message)
+                return status, json.loads(message), downloads
+
+            status, report, downloads = retire("--retiring-key", historical_key)
+            self.assertEqual((status, report["status"]), (1, "retirement_dependency"))
+            self.assertEqual(downloads, ["v/1+", "v2"])
+            self.assertEqual(report["delete_marker_count"], 1)
+            self.assertEqual(
+                report["copies"][0]["required_retiring_keys"], [historical_key]
+            )
+            self.assertEqual(report["copies"][1]["required_retiring_keys"], [])
+            status, report, _ = retire("--retiring-key", "archive")
+            self.assertEqual(status, 1)
+            self.assertTrue(
+                all(
+                    copy["required_retiring_keys"] == ["archive"]
+                    for copy in report["copies"]
+                )
+            )
+            status, report, _ = retire("--retiring-archive-cipher", "aes256-gcm")
+            self.assertEqual(status, 1)
+            self.assertTrue(
+                all(copy["uses_retiring_archive_cipher"] for copy in report["copies"])
+            )
+            status, report, _ = retire(
+                "--retiring-archive-cipher", "xchacha20-poly1305"
+            )
+            self.assertEqual((status, report["status"]), (0, "verified_clear"))
+            empty = {"Versions": [], "DeleteMarkers": []}
+            status, report, _ = retire(
+                "--retiring-key", current_key, copies=(), initial=empty, final=empty
+            )
+            self.assertEqual(status, 1)
+            self.assertTrue(report["bucket_default_uses_retiring_key"])
+            self.assertEqual(report["copies"], [])
+
+            for options in (
+                {"copies": (entries["v2"],)},
+                {"final": {**listing, "DeleteMarkers": []}},
+                {"initial": {**listing, "NextToken": "truncated"}},
+                {"initial": {**listing, "Versions": listing["Versions"] * 2}},
+                {"old_bytes": damaged},
+                {"final_identity": {**identity, "UserId": f"{role_id}:other-session"}},
+            ):
+                with self.subTest(options=tuple(options)):
+                    status, report, _ = retire("--retiring-key", "unused", **options)
+                    self.assertEqual((status, report), (2, {"status": "unverified"}))

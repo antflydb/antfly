@@ -325,6 +325,8 @@ test "storage.hot_standby engine shared admission pins generation across role ch
 }
 
 pub fn requiresDurableLifecycleReplication(req: @import("types.zig").BatchRequest) bool {
+    if (req.context_dependency) |command| return command.requiresExactReplay();
+    if (req.artifact_publication_transport) |upload| return upload.standby_journal;
     return req.artifact_catalog != null or req.online_source != null or req.restore_staging != null or req.restore_staging_scope != null or
         req.relational_topology != null or req.relational_generation_gc != null or req.split_transition != null or
         req.split_checkpoint != null or req.split_replication != null or

@@ -39,7 +39,7 @@ pub const Command = struct {
     hidden: bool = false,
 };
 
-const backup_subcommands = [_][]const u8{"inspect"};
+const backup_subcommands = [_][]const u8{ "inspect", "encrypt", "verify", "rewrap", "rekey", "manifest-statement", "verify-manifest" };
 const table_subcommands = [_][]const u8{ "create", "drop", "list", "get" };
 const index_subcommands = [_][]const u8{ "create", "drop", "list", "get", "wait", "maintenance" };
 const standby_subcommands = [_][]const u8{ "status", "slot", "seed", "fence", "promote", "rejoin", "follow", "switchover", "stream", "commit", "artifact" };
@@ -61,6 +61,7 @@ const lite_subcommands = [_][]const u8{
     "scan",           "query",   "index",  "enrichment", "schema",
     "run-until-idle", "backup",  "export", "snapshot",   "restore",
     "import",         "promote", "check",  "compact",    "vacuum",
+    "rewrap",         "rekey",
 };
 const serverless_subcommands = [_][]const u8{ "api", "query", "maintenance", "combined" };
 const internal_subcommands = [_][]const u8{"metadata"};

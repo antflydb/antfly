@@ -171,6 +171,11 @@ activation or renewal from briefly looking like a complete namespace.
   partial.
 - Native and portable are manifest values, never inferred from file extension
   or CLI flags during restore.
+- A native table manifest uses version 4 when the primary snapshot stores
+  dense payloads in the local vector store. Restore creates the destination
+  with that storage setting and checks the staged primary before publication.
+  Readers of versions 2 and 3 expect the primary LSM to own dense payloads.
+  A portable backup can move logical rows between storage layouts.
 - The AFB2 root manifest is sealed source identity. Import validates it before
   copying any artifact and never rewrites it for a renamed restore. Native
   staging instead derives a target-scoped restore envelope: the target table
@@ -178,10 +183,365 @@ activation or renewal from briefly looking like a complete namespace.
   compatibility facts remain identical. The ordinary table-restore path then
   consumes that envelope, so restoring `source_docs` as `restored_docs` has the
   same atomic publication and identity checks as a repository restore.
-- Compression and encryption are declared capabilities, not hints. Current
-  writers emit uncompressed, unencrypted payloads and current restore paths
-  fail closed on any other declaration until the corresponding streaming
-  codec/key-provider implementation is installed.
+- AFB2 repository payloads declare their compression and encryption. Writers
+  currently emit plain payloads. Restore rejects unsupported declarations.
+  A file export can wrap the completed logical bundle in the following
+  authenticated stream while packing it.
+
+### Encrypted AFB exports
+
+Version 1 starts with eight bytes `ANTFLYE\n`, a little-endian u16 version
+and a random 16-byte archive ID. A little-endian u32 gives the byte length
+of an AFSE envelope. Its plaintext is a fresh 32-byte archive key. The AFSE
+identity uses scope `antfly/backup-stream-key/v1`, the lowercase hexadecimal
+archive ID as its key name, and revision 1. The wrapping key ID is visible to the recovery reader. A mounted keyring can
+name an AWS KMS key for archive encryption, verification and rotation.
+[AWS KMS keyring](ENCRYPTION.md#using-an-aws-kms-wrapping-key)
+
+Each frame consists of a little-endian u32 ciphertext length, a 16-byte
+XChaCha20-Poly1305 tag and that many ciphertext bytes. Associated data is the
+26-byte immutable prefix through the archive ID. Each 24-byte nonce starts
+with the little-endian u64 frame ordinal followed by 16 zero bytes. Frame 0
+holds the optional portable companion manifest (zero bytes when absent,
+16 MiB maximum). Subsequent frames hold up to 256 KiB each. A zero-length
+authenticated frame ends the archive and must coincide with physical EOF.
+File size, frame lengths and the key ID are observable. Archive contents and
+the companion manifest require the archive key.
+
+For a portable server table that spans several ranges, the CLI streams one
+AFB2 file bundle into the encrypted frames. Its representation is
+`portable_shards` and its minimum AFB reader version is 9. The bundle holds
+the table manifest and one independently verifiable portable file per range.
+The manifest preserves range boundaries, shard IDs and artifact digests. A
+single-range portable export keeps its existing AFB payload and companion.
+Use `antfly restore --input` to restore the file bundle to a server table.
+
+Lite CLI `restore` and `import` authenticate the AFE terminator and physical EOF,
+then read the AFB directly from the original ciphertext. A sparse offset index
+lets AFB2 seek to its footer and lets older AFB1 archives rewind. Each cache
+refill verifies the frame tags and the digest recorded during the first pass.
+The CLI checks the embedded companion against the recovered payload and stages
+the database under the destination's file policy. It accepts the legacy
+`--staging-dir` argument without creating plaintext scratch.
+
+For a single portable shard, offline inspection and server input restore read
+the AFB and its companion from authenticated frames. Server restore writes the
+ordinary portable shard and manifest to the configured backup repository. Use
+an encrypted filesystem or an encrypted object-store destination for that copy.
+For encrypted portable multi-shard bundles, Antfly verifies every blob and the
+footer index, then reads each logical shard directly from authenticated frames.
+Server restore validates every shard before publishing any to the repository.
+Native bundles materialize their component files under
+`--staging-dir` (the working directory by default for AFE). Put that directory
+on an encrypted volume. Before publishing the restore manifest, Antfly checks
+each complete native shard against the table manifest's SHA-256 tree digest.
+For a local repository on the same filesystem, it moves the verified directory
+into place atomically. Across filesystems, it copies into a private directory
+beside the destination, verifies the copy and publishes it with the same
+no-replace rename. A remote repository stores each native shard generation
+under its tree digest so competing imports cannot overwrite each other's files.
+A native backup of an UNLOGGED table contains its definition and no shard
+payload. Encrypted export, inspection and restore preserve that distinction.
+
+The embedded SDK importer streams a multi-table
+AFE into an unpublished generation and starts index and enrichment work after
+the full archive authenticates.
+
+`backup rewrap` verifies and copies the original
+frames and wraps their archive key under the new recovery key. `backup rekey`
+generates a new archive ID and data key, authenticates each source frame, and
+streams the recovered bytes into the new ciphertext. Both operations publish
+the destination after the authenticated end frame and physical EOF. They use
+an exclusive temporary file, file sync and a no-replace link at the destination.
+
+For a retained AFE, `antfly backup verify --input FILE.afe --keyring FILE`
+authenticates the complete ciphertext in one read without staging plaintext.
+Its JSON binds the wrapping key ID and stream ID to the ciphertext SHA-256.
+
+The Lite CLI's portable archive contains one table. `antfly lite backup` checks
+the embedded table catalog in the same snapshot it exports and rejects a
+database with named tables. The same check applies when preparing a Lite file
+for promotion or server restore into a single destination table.
+Importing into a file with named tables requires
+explicit replacement, even if its root table is empty. For a complete physical
+copy, use `antfly lite snapshot`. The copy retains the source file's encryption
+key. For a logical multi-table backup, use the embedded database backup API.
+It can stream a full or table-scoped archive directly to an independent
+wrapping key. Restore that archive through the embedded import API.
+[Embedded backup and recovery](CAPI.md)
+
+On macOS arm64, cold reads recovered a named document table and a SQL relation from
+each of an encrypted physical snapshot, a rewrapped copy and a rekeyed copy.
+
+See [offline inspection and recovery](../docs/reference/backup-preflight.md#encrypted-backup-exports).
+
+To compare Lite export and restore costs, run the benchmark from the repository
+root with an existing directory on the volume being measured. It builds one
+synthetic Lite database, alternates plaintext and encrypted trials, and checks
+generated document values after each restore. Its JSON output records wall
+time, per-process peak RSS and total archive bytes, including sidecars.
+
+```sh
+python3 scripts/bench/lite_backup_encryption.py --binary zig/zig-out/bin/antfly \
+  --work-dir /mnt/encrypted/bench --rows 512 --value-bytes 32768 --repeats 4
+```
+
+Add `--inspect` to measure offline inventory and verify the document count.
+Add `--verify-all` to compare every restored document value against the
+seeded fixture in bounded pages outside the measured operations.
+Add `--encrypted-files` to benchmark an encrypted source and destination
+with independent file keys. The benchmark checks that the restored file
+requires its destination key. AFE restore and inspection receive a regular
+file as the staging path so they must succeed without scratch.
+Add `--cipher aes256-gcm` to measure AES-256-GCM for AFE archives, mounted
+Lite files and local key wrappers. The source and restored Lite files use
+separate keys when running with `--encrypted-files`.
+AES-GCM archive readers and writers reuse the derived key for each existing
+4,096-frame epoch. They clear that key when replacing it or closing the
+stream. Frame authentication, nonces and the archive format are unchanged.
+
+Use `--compare-archive-ciphers` to compare AFB, XChaCha20-Poly1305 AFE
+and AES-256-GCM AFE with the same source data and Lite file encryption
+settings. The benchmark creates independent encrypted source and
+destination files, rotates the trial order, verifies every restored
+value, and checks that the destination requires its own key. Both AFE
+restores run with scratch unavailable. The command measures offline AFE
+authentication after the timed restore and checks the cipher, size and
+SHA-256 against the retained file. Use `--without-text-index` to measure
+the archive and primary storage paths without rebuilding the default
+full-text index. The benchmark checks that the source and restored files
+contain no configured index in that mode.
+
+```sh
+python3 scripts/bench/lite_backup_encryption.py --binary zig/zig-out/bin/antfly \
+  --work-dir /mnt/encrypted/bench --compare-archive-ciphers --without-text-index \
+  --rows 2048 --value-bytes 65536 --repeats 3
+```
+
+The JSON reports median elapsed time and archive MiB per second, along
+with the highest process RSS for each operation. Fixture setup and
+restored-value validation run outside the timed operations.
+
+Three trials per format on encrypted APFS used the stripped macOS arm64
+Debug CLI `c2935ef189f2`. The 256-document fixture used 16 KiB of seeded
+random input per document and produced archives of about 5.38 MiB. Restore
+includes building the configured full-text index. Each elapsed time is a
+median. Peak RSS is the highest observed for the restore process.
+
+| Text index | Archive | Export | Restore | Verify | Restore peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Default | AFB | 0.74 s | 7.18 s | — | 315 MiB |
+| Default | XChaCha20-Poly1305 AFE | 0.68 s | 7.43 s | 0.12 s | 315 MiB |
+| Default | AES-256-GCM AFE | 0.64 s | 7.34 s | 0.12 s | 314 MiB |
+| None | AFB | 0.46 s | 0.91 s | — | 130 MiB |
+| None | XChaCha20-Poly1305 AFE | 0.41 s | 1.25 s | 0.12 s | 133 MiB |
+| None | AES-256-GCM AFE | 0.41 s | 1.27 s | 0.12 s | 131 MiB |
+
+The larger fixture used 2,048 documents with 64 KiB of seeded random input
+per document, with the index disabled. The plain AFB archive and companion
+totaled 171.04 MiB. The two AFE files were about 14.5 KiB larger. The
+restores checked all 2,048 values on every trial.
+
+| Archive | Export MiB/s | Restore MiB/s | Verify MiB/s | Export peak RSS | Restore peak RSS | Verify peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| AFB | 10.68 | 6.52 | — | 556 MiB | 274 MiB | — |
+| XChaCha20-Poly1305 AFE | 14.10 | 4.68 | 50.78 | 389 MiB | 218 MiB | 20 MiB |
+| AES-256-GCM AFE | 14.44 | 4.49 | 47.77 | 390 MiB | 275 MiB | 20 MiB |
+
+Compare restore performance across builds with `--restore-baseline`. The
+candidate exports one encrypted archive. Both builds restore that archive
+in alternating order to fresh encrypted Lite files with an independent
+destination key and an unavailable scratch path. The benchmark verifies
+every restored value and checks that neither build can open its output
+without the destination key. Fixture setup and verification run outside
+the timed restore. The JSON includes each sample and each build's median.
+Add `--without-text-index` to isolate archive and primary storage costs.
+
+```sh
+python3 scripts/bench/lite_backup_encryption.py --binary zig/zig-out/bin/antfly \
+  --restore-baseline /opt/previous/antfly --work-dir /mnt/encrypted/bench \
+  --cipher aes256-gcm --without-text-index --rows 1536 --value-bytes 65536 \
+  --repeats 3
+```
+
+Two experiments compared the stripped Debug CLI `c2935ef189f2` with a
+candidate on the same 128.29 MiB AES-256-GCM archive on encrypted APFS.
+Each run verified every restored value and the archive's SHA-256 across
+all six trials. Both experiments increased median CPU time. The archive
+reader uses an independent SHA-256 pin for each reread group. An engine
+regression rewrites an already authenticated frame with a different
+plaintext and a valid tag and verifies that the reader rejects the
+change before returning bytes.
+
+| Candidate | Baseline CPU | Candidate CPU | Baseline elapsed | Candidate elapsed |
+| --- | ---: | ---: | ---: | ---: |
+| BLAKE3 reread pins | 25.23 s | 26.97 s | 27.94 s | 29.89 s |
+| Aligned SHA-256 checkpoints | 25.31 s | 26.05 s | 28.18 s | 29.15 s |
+
+Two macOS arm64 Debug runs used 1,024 documents with 32 KiB of seeded random
+input per document. Three alternating trials per format in each run verified
+the complete archive inventory and checked restored values at three row
+positions. The encrypted-file run used independent file keys and rejected
+opens without the destination key. Other builds shared the host. Peak RSS
+covers the whole CLI process, including index finalization during restore.
+
+| Lite files | Archive | Bytes | Median export | Median restore | Median inspect | Highest export RSS | Highest restore RSS | Highest inspect RSS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Plaintext | AFB | 44,925,112 | 2.70 s | 41.55 s | 3.32 s | 601.0 MiB | 729.2 MiB | 104.7 MiB |
+| Plaintext | AFE | 44,929,080 | 2.29 s | 44.07 s | 7.12 s | 559.9 MiB | 901.4 MiB | 105.7 MiB |
+| Encrypted | AFB | 44,925,112 | 6.81 s | 60.18 s | 3.34 s | 600.8 MiB | 788.7 MiB | 104.7 MiB |
+| Encrypted | AFE | 44,929,082 | 6.52 s | 63.11 s | 7.09 s | 555.9 MiB | 862.6 MiB | 105.5 MiB |
+
+A larger macOS arm64 Debug run used 1,536 documents with 32 KiB of seeded
+random input per document and independent source and destination file keys.
+Two alternating trials per format inspected each archive and verified all
+1,536 restored values. Both AFE trials restored with a regular file supplied
+as the staging directory. Other builds shared the host.
+
+| Archive | Bytes | Median export | Median restore | Median inspect | Highest export RSS | Highest restore RSS | Highest inspect RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| AFB | 67,388,002 | 10.67 s | 96.98 s | 5.08 s | 705.3 MiB | 985.6 MiB | 105.2 MiB |
+| AFE | 67,393,772 | 10.79 s | 109.96 s | 10.74 s | 646.2 MiB | 944.2 MiB | 95.3 MiB |
+
+A macOS arm64 Debug comparison used 64 rows, 16,384 random bytes per row and
+three trials per format per binary. The encrypted archive was 1,414,206 bytes.
+Median encrypted inspection took 0.39 s with the temporary decrypted file
+and 0.88 s with the first sparse positional reader. Highest process RSS was
+100.6 and 101.1 MiB, respectively. Plain AFB inspection medians were 0.43
+and 0.45 s. Other builds were active, and the binaries ran in separate series.
+The measured benefit at this size is eliminating the plaintext scratch file.
+
+Offline inspection and Lite restore retain authenticated body frames in
+memory when their wire representation fits in 2 MiB. They verify the
+terminal frame and EOF and clear the cache when the reader closes. Larger
+inputs use sparse positional reads. Lite restore computes the whole-body
+SHA-256 when the archive carries a companion manifest. With an empty
+manifest it still authenticates every frame and the terminal marker and
+pins each sparse group before rereading it.
+
+On macOS arm64, six alternating trials per path measured the positional
+reader opening an AFE archive with an empty manifest, seeking to its
+trailer, then reading the body. In ReleaseFast, the median fell from 5.99
+to 2.34 ms for 1,409,024 bytes and from 185.08 to 169.13 ms for 44,933,120
+bytes. These trials measured archive reading before database import and
+index finalization.
+
+Separate packaged macOS Debug runs each restored 64 documents with 16 KiB
+of seeded random input per document. The median encrypted archive restore
+was 1.09 s before the change and 0.99 s after it, over three trials per
+build. Both runs verified every restored value, used independent source,
+archive and destination keys, and passed a regular file as the staging path.
+Peak process RSS was 217 and 219 MiB, respectively. Other builds shared the
+host during the runs.
+
+Five interleaved native Debug inspection trials on the same 1,414,206-byte
+archive returned identical 64-document inventories.
+Median inspection time was 0.856 s with sparse reads and 0.528 s with the
+resident cache. A separate comparison through the packaged CLI discarded one
+warmup per build and alternated their order across five trials. The medians
+were 0.822 s and 0.525 s respectively. Highest process RSS was 103.8 MiB for
+the sparse reader and 102.2 MiB for the cached reader. Each trial used a
+regular file as the staging path and returned the same complete inventory.
+
+A separate packaged Debug run compared the staged and direct multi-shard
+readers on the same 2,832,868-byte AFE bundle. Its two shards held 128 documents
+with 16 KiB of seeded random input per document. Both readers returned the
+same complete inventory. Five alternating trials after warmup took 0.848 s
+median with private staging and 1.382 s with direct reads. Peak process RSS
+was 104.9 MiB and 104.5 MiB respectively. Direct inspection succeeded with
+a regular file supplied as the staging directory. It removed plaintext
+scratch and took longer on this fixture.
+[Paired CLI benchmark](../scripts/bench/portable_backup_inspect.py)
+
+On a 22,480,522-byte bundle with 512 documents across two shards, the same
+packaged Debug readers took 5.91 s with staging and 8.66 s with direct reads
+(medians of three trials per reader). A subsequent change lets inspection
+retain up to 256 KiB of metadata and slice descriptors from the validation
+pass. After validation, inspection presents this metadata before the documents.
+When the catalog exceeds the budget, the reader streams a separate metadata
+pass. In five paired runs on that larger fixture, the native Debug inspection
+entry point took 5.37 s before the change and 4.17 s with metadata reuse.
+The same entry point built with ReleaseFast took 0.475 s before the change
+and 0.389 s afterward across 15 alternating pairs after warmup. Both optimized
+builds inspected the same retained ciphertext with the same limits. These
+entry-point timings exclude CLI initialization.
+
+Five alternating trials with the rebuilt Debug CLI measured the full inspection
+command, including initialization. Median elapsed time on the 128-document
+fixture was 1.098 s with staging and 0.953 s with the bounded metadata reader.
+On the 512-document fixture it was 8.336 s and 6.428 s respectively. The two
+commands reported identical inventories for each archive. Peak RSS on the
+larger fixture was 104.7 MiB with staging and 105.0 MiB with direct reads.
+
+After validating every document against the expansion limits, encrypted
+inspection reuses that admission when it rereads the same authenticated
+blocks for the inventory. The source and each reloaded group still have to
+match the validated archive. Five paired Debug CLI trials on macOS arm64
+measured 0.966 s before the change and 0.700 s afterward on a 39,754-byte
+AES-encrypted AFB1 fixture with 512 individually compressed documents of
+about 256 KiB each after expansion. On a 22,467,435-byte XChaCha20 archive
+with 512 documents written by the current Lite exporter, the medians were
+3.607 s and 3.619 s. Each pair produced identical inventory reports with
+peak process RSS within 0.1 MiB of the previous build on both fixtures.
+
+The pinned AFB2 reader also reuses the validated manifest and bounded
+payload offsets during replay. Five paired packaged Debug trials on macOS
+arm64 inspected the same 22,556,627-byte XChaCha20 archive with 1,024
+documents. Both builds returned identical complete reports. Median elapsed
+time was 4.69 s before the change and 4.01 s with reuse. Median process
+CPU time was 3.91 s and 3.83 s, and the highest RSS was 109.8 MiB and
+111.5 MiB, respectively. Concurrent builds shared the host during the
+measurements.
+
+Five paired trials on a 126,112,085-byte archive with 1,440 documents
+returned identical complete reports with scratch unavailable to either
+build. Median elapsed times were 20.98 s before the change and 20.11 s with
+reuse. Median process CPU was about 19.8 s for both builds, and peak RSS
+was 104.7 MiB and 102.9 MiB, respectively.
+
+To compare inspection of a retained portable archive on two CLI builds, run
+the command below on the host that holds the recovery keyring. The earlier
+CLI receives a private scratch directory on the selected volume. The current
+CLI receives a regular file as its staging path. The benchmark requires
+identical complete reports, discards one warmup per build, alternates the
+remaining trials and records elapsed time, process CPU time, peak RSS and the
+unchanged ciphertext SHA-256. Add `--baseline-no-scratch` when both
+builds support inspection directly from encrypted frames.
+
+```sh
+python3 scripts/bench/portable_backup_inspect.py --baseline /opt/previous/antfly \
+  --binary zig/zig-out/bin/antfly --archive /mnt/encrypted/retained.afe \
+  --keyring /mnt/keys/recovery.json --work-dir /mnt/encrypted/bench
+```
+
+The server recovery regression also accepts `ANTFLY_RECOVERY_SERVER_BIN` for
+testing a new CLI against an earlier server. It supplies an unusable scratch
+path, checks a wrong key before publication, restores a row, removes the
+archive and its key, restarts the server and reads the row again. The same
+CLI and earlier server also passed all four replacement-volume drills on
+encrypted APFS, recovering portable and native backups after both rewrap
+and rekey. The rebuilt CLI and server containing the catalog encoding fix
+(`c06b1fd9c5`) subsequently passed the cold restart and all four replacement
+drills together on macOS arm64. The integrated arm64 package with SHA-256
+prefix `7abef20537fa` passed the same no-scratch recovery and all four
+encrypted APFS replacement drills. These runs used the same packaged
+executable for the CLI, original server and recovery server.
+[Recovery test](e2e/antfly/test_encrypted_volume_recovery.py)
+
+For native file-key rotation, add `--rotation` to that command. The benchmark creates an encrypted source, measures physical snapshot, rewrap and rekey in rotating order, and reopens each output with its expected keyring. The JSON includes output bytes, elapsed time and peak process RSS for each trial.
+
+To exercise cold recovery, build the Antfly binary and run this from the
+`zig/` directory. The test mounts disposable APFS images on macOS or LUKS2
+images with ext4 on Linux for the standalone source, retained export,
+recovery key and replacement node. It removes the writer key and source
+repository before restoring the original document on the replacement node.
+The Linux run requires an isolated host with loop and device-mapper access.
+[Volume requirements and qualification results](ENCRYPTION.md#exercise-failover-with-an-encrypted-data-volume-offline)
+
+```sh
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 \
+  uv run --project e2e/antfly pytest e2e/antfly/test_encrypted_volume_recovery.py
+```
 
 Remote repositories stay unpacked for deduplication, range access, and
 incremental capture. The repository backend contract has streamed file upload

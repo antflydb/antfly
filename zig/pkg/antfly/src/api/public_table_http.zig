@@ -97,6 +97,7 @@ pub const TableApi = struct {
     /// Required transport-neutral context. Detached and test callers must opt
     /// into `.none` explicitly via an empty RequestContext.
     request: operation.RequestContext,
+    native_primary_backup: bool = false,
 
     fn ensureActive(self: TableApi) error{ Canceled, DeadlineExceeded }!void {
         self.request.ensureActive() catch |err| switch (err) {
@@ -268,6 +269,11 @@ pub const TableApi = struct {
         UnsupportedBackupFormat,
         UnsupportedBackupMigrationState,
         UnsupportedMultiRangeTable,
+        NativeBackupUnavailable,
+        NativeBackupManifestSigningRequired,
+        NativeBackupManifestPolicyChanged,
+        NativeBackupCipherPolicyMismatch,
+        NativeBackupRequiresPortableFormat,
         InternalFailure,
     };
 
@@ -534,6 +540,15 @@ pub const TableApi = struct {
             receipt: *BackupExecutionReceipt,
             request: operation.RequestContext,
         ) ExecuteBackupError!void,
+        execute_native_primary_backup: ?*const fn (
+            ptr: *anyopaque,
+            table_name: []const u8,
+            backup_id: []const u8,
+            format: backups_api.BackupFormat,
+            expected_fence: ?backups_api.TableBackupFence,
+            location: *backups_api.BackupLocation,
+            request: operation.RequestContext,
+        ) ExecuteBackupError!void = null,
         execute_table_restore: *const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
@@ -688,6 +703,11 @@ pub const TableApi = struct {
         receipt: *BackupExecutionReceipt,
     ) ExecuteBackupError!void {
         try self.ensureActive();
+        if (self.native_primary_backup) {
+            const execute = self.vtable.execute_native_primary_backup orelse return error.NativeBackupUnavailable;
+            receipt.recordArtifactBackupId(backup_id);
+            return execute(self.ptr, table_name, backup_id, format, expected_fence, location, self.request);
+        }
         return try self.vtable.execute_table_backup(self.ptr, alloc, table_name, backup_id, format, expected_fence, location_uri, connection, location, receipt, self.request);
     }
 
@@ -2490,6 +2510,11 @@ pub fn handleTableBackupExpectedFence(
             .json = true,
         },
         error.UnsupportedMultiRangeTable => return .{ .status = 400, .body = try alloc.dupe(u8, "backup does not support multi-range tables") },
+        error.NativeBackupUnavailable => return .{ .status = 503, .body = try alloc.dupe(u8, "encrypted backup unavailable") },
+        error.NativeBackupManifestSigningRequired => return .{ .status = 503, .body = try alloc.dupe(u8, "encrypted backup requires configured manifest signers") },
+        error.NativeBackupManifestPolicyChanged => return .{ .status = 503, .body = try alloc.dupe(u8, "encrypted backup signer policy does not match the required policy") },
+        error.NativeBackupCipherPolicyMismatch => return .{ .status = 503, .body = try alloc.dupe(u8, "no eligible shard backup matched the required archive cipher") },
+        error.NativeBackupRequiresPortableFormat => return .{ .status = 400, .body = try alloc.dupe(u8, "encrypted table backup requires portable format") },
         error.InternalFailure => return .{ .status = 500, .body = try alloc.dupe(u8, "backup failed") },
     };
 

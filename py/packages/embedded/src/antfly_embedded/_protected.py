@@ -1,0 +1,343 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Named protected tables in an embedded directory database."""
+
+from __future__ import annotations
+
+import ctypes
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
+
+from . import _ffi, errors
+from ._json import JSONInput, decode_json_response, encode_json_input, encode_text
+
+if TYPE_CHECKING:
+    from ._database import Database, WriteLike
+
+
+def protected_call(
+    root: Database,
+    operation: str,
+    *inputs: bytes | int | bool | ctypes.Array | ctypes.c_uint64 | None,
+    outputs: int = 0,
+) -> list[bytes | None]:
+    function = getattr(root._lib, "antfly_db_" + operation, None)
+    wipe = getattr(root._lib, "antfly_buffer_free_zero", None)
+    if function is None or wipe is None:
+        raise errors.UnsupportedError(message="This native library does not expose named protected tables")
+    handle = root._acquire()
+    buffers = []
+    owners = []
+    try:
+        args = []
+        for value in inputs:
+            if isinstance(value, bytes):
+                view, owner = _ffi.make_slice(value)
+                if owner is not None:
+                    owners.append(owner)
+                args.append(view)
+            elif isinstance(value, ctypes.c_uint64):
+                args.append(ctypes.byref(value))
+            else:
+                args.append(value)
+        buffers = [_ffi.AntflyBuffer() for _ in range(outputs)]
+        errors.raise_for_code(function(ctypes.c_void_p(handle), *args, *(ctypes.byref(buf) for buf in buffers)))
+        return [ctypes.string_at(buf.ptr, buf.len) if buf.ptr else None for buf in buffers]
+    finally:
+        for buf in buffers:
+            wipe(ctypes.byref(buf))
+        for owner in owners:
+            ctypes.memset(owner, 0, ctypes.sizeof(owner))
+        root._release()
+
+
+class ProtectedTable:
+    """A named view borrowing its database. Keep the root open while using it."""
+
+    def __init__(self, root: Database, name: str):
+        self._root = root
+        self._name = encode_text(name)
+
+    def policy(self) -> dict:
+        """Return the durable enrollment for a trusted proof issuer."""
+        (value,) = protected_call(self._root, "protected_table_policy", self._name, outputs=1)
+        return decode_json_response(value, False)
+
+    def put(self, proof: str | bytes, key: str | bytes, value: JSONInput, *, private_bytes: bytes = b"") -> None:
+        """Write document JSON, or public relational JSON with its separate binary value."""
+        if not isinstance(private_bytes, bytes):
+            raise TypeError("private_bytes must be bytes")
+        protected_call(
+            self._root,
+            "protected_put",
+            self._name,
+            encode_text(proof),
+            encode_text(key),
+            encode_json_input(value),
+            private_bytes,
+        )
+
+    def _relational_policy(self) -> dict:
+        enrollment = self.policy()
+        if enrollment.get("relational_schema") is None:
+            raise ValueError("protected column operations require a relational table")
+        return enrollment["policy"]
+
+    def put_columns(
+        self, proof: str | bytes, key: str | bytes, value: JSONInput, *, private_columns: Mapping[str, bytes]
+    ) -> None:
+        """Write a public row and every enrolled private column as one mutation."""
+        policy = self._relational_policy()
+        names = policy.get("fields") or [policy["field"]]
+        if private_columns.keys() != set(names):
+            raise ValueError("private_columns must match the enrolled columns exactly")
+        if any(not isinstance(cell, bytes) for cell in private_columns.values()):
+            raise TypeError("protected column values must be bytes")
+        if "fields" not in policy:
+            self.put(proof, key, value, private_bytes=private_columns[names[0]])
+            return
+        parts = [b"AFPC1"]
+        size = len(parts[0])
+        for name in names:
+            label = name.encode("ascii")
+            cell = private_columns[name]
+            size += 3 + len(label) + len(cell)
+            if size > 64 * 1024:
+                raise ValueError("private column payload exceeds the size limit")
+            parts.extend((bytes((len(label),)), len(cell).to_bytes(2, "big"), label, cell))
+        self.put(proof, key, value, private_bytes=b"".join(parts))
+
+    def get_columns(
+        self, proof: str | bytes, key: str | bytes, *, decrypt: bool = False, raw: bool = False
+    ) -> tuple[Any, dict[str, bytes] | None]:
+        """Return a public row and its private columns by name when requested and authorized."""
+        policy = self._relational_policy()
+        row, private = self.get(proof, key, decrypt=decrypt, raw=raw)
+        if private is None:
+            return row, None
+        if "fields" not in policy:
+            return row, {policy["field"]: private}
+        if not private.startswith(b"AFPC1") or len(private) > 64 * 1024:
+            raise ValueError("invalid private column payload")
+        values = {}
+        offset = 5
+        for name in policy["fields"]:
+            if offset == len(private):
+                break
+            label = name.encode("ascii")
+            if offset + 3 > len(private):
+                raise ValueError("invalid private column payload")
+            label_end = offset + 3 + private[offset]
+            if label_end > len(private):
+                raise ValueError("invalid private column payload")
+            if private[offset + 3 : label_end] != label:
+                continue
+            size = int.from_bytes(private[offset + 1 : offset + 3], "big")
+            end = label_end + size
+            if end > len(private):
+                raise ValueError("invalid private column payload")
+            values[name] = private[label_end:end]
+            offset = end
+        if (
+            offset != len(private)
+            or not values
+            or ("decrypt_roles" not in policy and len(values) != len(policy["fields"]))
+        ):
+            raise ValueError("invalid private column payload")
+        return row, values
+
+    def batch(self, proof: str | bytes, writes: Sequence[WriteLike]) -> None:
+        """Atomically insert, replace or delete distinct protected document keys."""
+        from ._database import _build_write_intents, _normalize_write
+
+        if len(writes) > 1024:
+            raise ValueError("protected document batches accept at most 1024 keys")
+        normalized = []
+        size = 0
+        for write in writes:
+            try:
+                item = _normalize_write(write)
+            except TypeError:
+                raise TypeError("expected a WriteIntent or a write tuple") from None
+            value_size = 0 if item.delete else len(item.value)
+            size += len(encode_text(item.key)) + value_size
+            if value_size > 256 * 1024 or size > 16 * 1024 * 1024:
+                raise ValueError("protected document batch exceeds the size limit")
+            normalized.append(item)
+        intents, owners = _build_write_intents(normalized)
+        try:
+            protected_call(
+                self._root, "protected_document_batch", self._name, encode_text(proof), intents, len(normalized)
+            )
+        finally:
+            for owner in owners or ():
+                if owner is not None:
+                    ctypes.memset(owner, 0, ctypes.sizeof(owner))
+
+    def patch(
+        self, proof: str | bytes, key: str | bytes, operations: JSONInput, *, expected_version: int | None = None
+    ) -> None:
+        """Apply a sequence of scalar transforms to an existing managed document."""
+        expected = None
+        if expected_version is not None:
+            if type(expected_version) is not int or not 0 <= expected_version < 2**64:
+                raise ValueError("expected_version must fit in an unsigned 64-bit integer")
+            expected = ctypes.c_uint64(expected_version)
+        protected_call(
+            self._root,
+            "protected_document_patch",
+            self._name,
+            encode_text(proof),
+            encode_text(key),
+            encode_json_input(operations),
+            expected,
+        )
+
+    def get_versioned(
+        self, proof: str | bytes, key: str | bytes, *, decrypt: bool = False, raw: bool = False
+    ) -> tuple[Any, int]:
+        """Return a managed document and its native version from one snapshot."""
+        version = ctypes.c_uint64()
+        (value,) = protected_call(
+            self._root,
+            "protected_document_get_versioned",
+            self._name,
+            encode_text(proof),
+            encode_text(key),
+            decrypt,
+            version,
+            outputs=1,
+        )
+        return decode_json_response(value, raw), version.value
+
+    def get(
+        self, proof: str | bytes, key: str | bytes, *, decrypt: bool = False, raw: bool = False
+    ) -> tuple[Any, bytes | None]:
+        """Return (document or public row, private bytes). Missing keys raise NotFoundError."""
+        value, private_bytes = protected_call(
+            self._root, "protected_get", self._name, encode_text(proof), encode_text(key), decrypt, outputs=2
+        )
+        return decode_json_response(value, raw), private_bytes
+
+    def key_dependencies(self, *, operator_secret: bytes) -> dict:
+        """Report the authenticated file cipher and both wrapping keys for this generation."""
+        if not isinstance(operator_secret, bytes):
+            raise TypeError("operator_secret must be bytes")
+        (result,) = protected_call(self._root, "protected_key_dependencies", self._name, operator_secret, outputs=1)
+        return decode_json_response(result, False)
+
+    def file_inventory(self, *, operator_secret: bytes) -> dict:
+        """Reconcile this table's catalog generations with local directory entries."""
+        if not isinstance(operator_secret, bytes):
+            raise TypeError("operator_secret must be bytes")
+        (result,) = protected_call(self._root, "protected_inventory_files", self._name, operator_secret, outputs=1)
+        return decode_json_response(result, False)
+
+    def verify_retired_file(self, version: str | None, *, operator_secret: bytes) -> None:
+        """Authenticate a recorded predecessor and its historical file and field wrappers."""
+        if not isinstance(operator_secret, bytes):
+            raise TypeError("operator_secret must be bytes")
+        suffix = b"" if version is None else encode_text(version)
+        protected_call(self._root, "protected_verify_retired_file", self._name, operator_secret, suffix)
+
+    def reclaim_retired_file(
+        self, version: str | None, *, envelope_sha256: bytes | None = None, operator_secret: bytes
+    ) -> bool:
+        """Remove an idle predecessor by digest or a cancelled file rewrap by suffix."""
+        if not isinstance(operator_secret, bytes):
+            raise TypeError("operator_secret must be bytes")
+        if envelope_sha256 is not None and (not isinstance(envelope_sha256, bytes) or len(envelope_sha256) != 32):
+            raise ValueError("envelope_sha256 must be 32 bytes")
+        suffix = b"" if version is None else encode_text(version)
+        (result,) = protected_call(
+            self._root,
+            "protected_reclaim_retired_file",
+            self._name,
+            operator_secret,
+            suffix,
+            b"" if envelope_sha256 is None else envelope_sha256,
+            outputs=1,
+        )
+        return decode_json_response(result, False)
+
+    def rekey_field(
+        self,
+        operation_id: str,
+        expected_file_id: str,
+        *,
+        file_key_id: str,
+        field_key_id: str,
+        operator_secret: bytes,
+        max_rows: int = 128,
+        cancel: bool = False,
+    ) -> dict:
+        """Advance one bounded page. Retry with the same IDs until complete, or cancel before publication."""
+        if not isinstance(operator_secret, bytes):
+            raise TypeError("operator_secret must be bytes")
+        request = dict(
+            operation_id=operation_id,
+            expected_file_id=expected_file_id,
+            file_key_id=file_key_id,
+            field_key_id=field_key_id,
+            max_rows=max_rows,
+            cancel=cancel,
+        )
+        (result,) = protected_call(
+            self._root,
+            "protected_rekey_field",
+            self._name,
+            operator_secret,
+            encode_json_input(request),
+            outputs=1,
+        )
+        return decode_json_response(result, False)
+
+    def rewrap_key(self, scope: str, key_id: str, *, operator_secret: bytes, cancel: bool = False) -> bool:
+        """Rotate a wrapping key or cancel a file rewrap before cutover.
+
+        Retry an interrupted file rewrap with the same key ID. A completed
+        retry returns False once the file or field already uses that key.
+        """
+        if scope not in {"file", "field"} or not isinstance(operator_secret, bytes):
+            raise ValueError("specify a file or field scope and an operator secret in bytes")
+        request: dict[str, str | bool] = {"scope": scope, "key_id": key_id}
+        if cancel:
+            request["cancel"] = True
+        (result,) = protected_call(
+            self._root,
+            "protected_rewrap_key",
+            self._name,
+            operator_secret,
+            encode_json_input(request),
+            outputs=1,
+        )
+        return decode_json_response(result, False)
+
+    def delete(self, proof: str | bytes, key: str | bytes) -> None:
+        protected_call(self._root, "protected_delete", self._name, encode_text(proof), encode_text(key))
+
+    def select(self, proof: str | bytes, sql: str, parameters: Sequence[Any] = (), *, raw: bool = False) -> Any:
+        """Query the public relational columns using a signed read proof."""
+        (value,) = protected_call(
+            self._root,
+            "protected_select_json",
+            self._name,
+            encode_text(proof),
+            encode_text(sql),
+            encode_json_input(list(parameters)),
+            outputs=1,
+        )
+        return decode_json_response(value, raw)

@@ -1263,8 +1263,12 @@ test "opaque owner exports exact backup seals and reclaims pins without opening 
     defer alloc.free(root);
     const path = try std.fmt.allocPrint(alloc, "{s}/group-7105/table-db", .{root});
     defer alloc.free(path);
+    // The owner uses the caller allocator internally. ABI responses
+    // must still be releasable through the C buffer destructor.
+    const services = @import("kernel_runtime_services.zig");
+    var allocator_bridge = services.memory.Allocator.fromStd(&alloc);
     var context = client.Context{};
-    try context.ensure();
+    try context.ensureWithRuntime(.{ .allocator = &allocator_bridge });
     defer context.deinit();
     var owner = try client.Owner.open(.{
         .context = context.handle,
@@ -1873,6 +1877,281 @@ test "opaque schema owner acknowledgement owns bounded diagnostics without chang
     result.copyDiagnostic("");
     try std.testing.expect(result.errorName() == null and !result.failure_name_truncated);
     try std.testing.expectEqual(@as(u64, 4), result.position.sequence);
+}
+
+test "compiled native primary preparation verifies its encrypted binding on reopen" {
+    // Exercise the linked Raft apply path on a worker stack, as the data
+    // runtime does. macOS gives the standalone test runner an 8 MiB main stack.
+    const Worker = struct {
+        fn run(result: *anyerror!void) void {
+            result.* = exerciseNativePrimaryReopen();
+        }
+    };
+    var result: anyerror!void = error.TestUnexpectedResult;
+    const worker = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Worker.run, .{&result});
+    worker.join();
+    try result;
+}
+
+fn exerciseNativePrimaryReopen() !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const primary_path = try std.fs.path.join(a, &.{ root, "primary" });
+    defer a.free(primary_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "wrap.json", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "wrap.json", a);
+    defer a.free(key_path);
+
+    var context: client.Context = .{};
+    try context.ensure();
+    defer context.deinit();
+    var request: abi.NativePrimaryPrepareRequest = .{
+        .create = 1,
+        .context = context.handle,
+        .metadata_incarnation = @splat('a'),
+        .root_incarnation = @splat(1),
+        .group_id = 19,
+        .table_id = 3,
+        .shard_id = 19,
+        .range_id = 5,
+        .policy_id = @splat(7),
+        .path = .fromSlice(primary_path),
+        .keyring_path = .fromSlice(key_path),
+        .range_start = .fromSlice("a"),
+        .range_end = .fromSlice("z"),
+        .schema_json = .fromSlice("{}"),
+    };
+    var bad = request;
+    bad.range_start = .{ .len = 1 };
+    try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_native_primary_prepare(&bad));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "primary", .{}));
+
+    try client.statusToError(abi.antfly_native_primary_prepare(&request));
+    try std.testing.expectEqual(.file, (try tmp.dir.statFile(io, "primary/directory.key", .{})).kind);
+    try std.testing.expectEqual(.file, (try tmp.dir.statFile(io, "primary/change_journal/directory.key", .{})).kind);
+    try std.testing.expect(abi.antfly_native_primary_prepare(&request) != .ok);
+    request.create = 0;
+    try client.statusToError(abi.antfly_native_primary_prepare(&request));
+
+    bad = request;
+    bad.range_id += 1;
+    try std.testing.expect(abi.antfly_native_primary_prepare(&bad) != .ok);
+    bad = request;
+    bad.range_end = .fromSlice("y");
+    try std.testing.expect(abi.antfly_native_primary_prepare(&bad) != .ok);
+    bad = request;
+    bad.schema_json = .fromSlice("{ }");
+    try std.testing.expect(abi.antfly_native_primary_prepare(&bad) != .ok);
+    try client.statusToError(abi.antfly_native_primary_prepare(&request));
+
+    const open: abi.NativePrimaryOpenRequest = .{
+        .primary = request,
+        .table_name = .fromSlice("encrypted-docs"),
+        .lsm_root_generation = 1,
+    };
+    var wrong = open;
+    wrong.primary.schema_json = .fromSlice("{ }");
+    var missing_owner: ?*anyopaque = null;
+    try std.testing.expect(abi.antfly_native_primary_open(&wrong, &missing_owner) != .ok);
+    try std.testing.expect(missing_owner == null);
+    const absent_path = try std.fs.path.join(a, &.{ root, "missing-native-primary" });
+    defer a.free(absent_path);
+    wrong = open;
+    wrong.primary.path = .fromSlice(absent_path);
+    try std.testing.expect(abi.antfly_native_primary_open(&wrong, &missing_owner) != .ok);
+    try std.testing.expect(missing_owner == null);
+
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "missing-native-primary", .{}));
+
+    const batch_api = @import("antfly_local_sources").api_internal_batch;
+    const doc_key = "b-sensitive-primary-key";
+    const batch = try batch_api.encodeBatchRequest(a, .{ .writes = &.{.{ .key = doc_key, .value = "{\"v\":\"secret-ordered-primary-record\"}" }} });
+    defer a.free(batch);
+    {
+        var writer = try client.Owner.openNativePrimary(open);
+        defer writer.deinit();
+        var inserted = try applyCommittedOwnerEntry(&writer, "encrypted-docs", batch, 3, 11);
+        defer inserted.deinit();
+        try writer.waitForSync("encrypted-docs", .write);
+    }
+    {
+        var writer = try client.Owner.openNativePrimary(open);
+        defer writer.deinit();
+        var replay = try applyCommittedOwnerEntry(&writer, "encrypted-docs", batch, 3, 11);
+        defer replay.deinit();
+        var row = try writer.lookupJson("encrypted-docs", "{\"key\":\"b-sensitive-primary-key\"}");
+        defer row.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, row.bytes(), "secret-ordered-primary-record") != null);
+        const altered = try batch_api.encodeBatchRequest(a, .{ .writes = &.{.{ .key = doc_key, .value = "{\"v\":\"changed\"}" }} });
+        defer a.free(altered);
+        try std.testing.expectError(error.ConflictingOrderedApplyReceipt, applyCommittedOwnerEntry(&writer, "encrypted-docs", altered, 4, 11));
+    }
+
+    const restore_path = try std.fs.path.join(a, &.{ root, "restored-primary" });
+    defer a.free(restore_path);
+    var reopen: abi.NativePrimaryResumeRequest = .{ .writer = open, .restore_plan_digest = undefined };
+    reopen.writer.primary.path = .fromSlice(restore_path);
+    reopen.writer.primary.create = 1;
+    try client.statusToError(abi.antfly_native_primary_prepare(&reopen.writer.primary));
+    reopen.writer.primary.create = 0;
+
+    const replay_api = @import("../api/native_restore_replay.zig");
+    const birth = @import("../metadata/native_primary_birth.zig");
+    const replay: replay_api.Request = .{
+        .expected = .{
+            .request = .{ .source = .{ .table_id = 27, .manifest_sha256 = @splat(0x15) }, .table_id = 3, .ordinal = 0 },
+            .authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') },
+            .reservation = @splat(0x31),
+            .transition_generation = 0,
+            .group_id = 19,
+            .range_id = 5,
+            .plan = @splat(0x28),
+        },
+        .rows = &.{},
+        .archive = .{
+            .source_group_id = 41,
+            .source_range_id = 42,
+            .ciphertext_sha256 = @splat(0x73),
+            .row_count = 0,
+            .version_floor = 1,
+            .logical_digest = @import("../api/native_restore_transcript.zig").empty,
+            .start = .{},
+            .next = .{},
+            .complete = true,
+        },
+    };
+    try replay.validate();
+    var schema = try @import("antfly_local_sources").api_local_tables.parseValidatedTableSchema(a, "{}");
+    defer schema.deinit(a);
+    const scope = replay.archive.?.scope(replay.expected, try birth.restoreSchemaDigest(a, schema));
+    reopen.restore_plan_digest = scope.plan_digest;
+    {
+        var raw: ?*anyopaque = null;
+        var rejected = reopen;
+        rejected.writer.primary.version -= 1;
+        rejected.restore_plan_digest = @splat(0);
+        try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_native_primary_resume(&rejected, &raw));
+        try std.testing.expect(raw == null);
+        rejected.writer.primary.version = abi.abi_version;
+        try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_native_primary_resume(&rejected, &raw));
+        try std.testing.expect(raw == null);
+        try client.statusToError(abi.antfly_native_primary_resume(&reopen, &raw));
+        var writer: client.Owner = .{ .handle = raw orelse return error.TestUnexpectedResult };
+        defer writer.deinit();
+        const begin = try batch_api.encodeBatchRequest(a, .{ .restore_staging = .{ .begin = scope } });
+        defer a.free(begin);
+        var result = try applyCommittedOwnerEntry(&writer, "encrypted-docs", begin, 1, 1);
+        defer result.deinit();
+        try writer.waitForSync("encrypted-docs", .write);
+    }
+    {
+        var raw: ?*anyopaque = null;
+        try std.testing.expectEqual(abi.Status.restore_staging_scope_changed, abi.antfly_native_primary_open(&reopen.writer, &raw));
+        try std.testing.expect(raw == null);
+        var stale = reopen;
+        stale.restore_plan_digest[0] ^= 1;
+        try std.testing.expectEqual(abi.Status.restore_staging_scope_changed, abi.antfly_native_primary_resume(&stale, &raw));
+        try std.testing.expect(raw == null);
+        try client.statusToError(abi.antfly_native_primary_resume(&reopen, &raw));
+        var writer: client.Owner = .{ .handle = raw orelse return error.TestUnexpectedResult };
+        defer writer.deinit();
+        var checkpoint: abi.OwnedBytes = .{};
+        defer abi.antfly_storage_owner_buffer_destroy(&checkpoint);
+        try client.statusToError(abi.antfly_storage_owner_hidden_restore_json(writer.handle, &.{
+            .operation = .read_native_progress,
+            .table_name = .fromSlice("encrypted-docs"),
+            .table_id = 3,
+            .scope = scope.digest(),
+        }, &checkpoint));
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const completion = try replay.admitPage(arena.allocator(), checkpoint.slice(), scope, &.{}, .{ .term = 2, .index = 2 });
+        try std.testing.expect(completion == .batch);
+        const payload = try batch_api.encodeBatchRequest(arena.allocator(), completion.batch);
+        var applied = try applyCommittedOwnerEntry(&writer, "encrypted-docs", payload, 2, 2);
+        defer applied.deinit();
+        // The private owner can apply normal Raft entries after import
+        // completion. Public routing still requires metadata publication.
+        var inserted = try applyCommittedOwnerEntry(&writer, "encrypted-docs", batch, 2, 3);
+        defer inserted.deinit();
+        try writer.waitForSync("encrypted-docs", .write);
+    }
+    {
+        var raw: ?*anyopaque = null;
+        try client.statusToError(abi.antfly_native_primary_resume(&reopen, &raw));
+        var writer: client.Owner = .{ .handle = raw orelse return error.TestUnexpectedResult };
+        defer writer.deinit();
+        var row = try writer.lookupJson("encrypted-docs", "{\"key\":\"b-sensitive-primary-key\"}");
+        defer row.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, row.bytes(), "secret-ordered-primary-record") != null);
+    }
+
+    const envelope = "primary/change_journal/directory.key";
+    const moved_envelope = "primary/change_journal/directory.key.saved";
+    try tmp.dir.rename(envelope, tmp.dir, moved_envelope, io);
+    try std.testing.expectError(error.LsmDirectoryKeyMissing, client.Owner.openNativePrimary(open));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, envelope, .{}));
+    try tmp.dir.rename(moved_envelope, tmp.dir, envelope, io);
+
+    var tree = try tmp.dir.openDir(io, "primary", .{ .iterate = true });
+    defer tree.close(io);
+    var files = try tree.walk(a);
+    defer files.deinit();
+    while (try files.next(io)) |file| {
+        if (file.kind != .file) continue;
+        const bytes = try file.dir.readFileAlloc(io, file.basename, a, .limited(16 * 1024 * 1024));
+        defer a.free(bytes);
+        try std.testing.expect(std.mem.indexOf(u8, bytes, "b-sensitive-primary-key") == null);
+        try std.testing.expect(std.mem.indexOf(u8, bytes, "secret-ordered-primary-record") == null);
+    }
+}
+
+test "opaque WAL copies managed credentials and refuses plaintext fallback" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "wrap.json", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "wrap.json", a);
+    defer a.free(key_path);
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{std.fs.path.dirname(key_path).?}, 0);
+    defer a.free(path);
+    var opts: wal_client.WalOptions = .{ .directory_keyring = .{ .owner = "consensus-197-3", .keyring_path = key_path } };
+    const marker = "important-encrypted-consensus-payload";
+    {
+        const temporary_path = try a.dupe(u8, key_path);
+        defer a.free(temporary_path);
+        var temporary_owner = "consensus-197-3".*;
+        var transient = opts;
+        transient.directory_keyring = .{ .owner = &temporary_owner, .keyring_path = temporary_path };
+        var wal = try wal_client.WAL.open(path.ptr, transient);
+        defer wal.close();
+        @memset(temporary_path, 'z');
+        @memset(&temporary_owner, 'z');
+        try std.testing.expectEqual(@as(u64, 1), try wal.append(marker));
+        try wal.sync(true);
+    }
+    {
+        opts.read_only = true;
+        var wal = try wal_client.WAL.open(path.ptr, opts);
+        defer wal.close();
+        const entry = (try wal.readAt(a, 1)).?;
+        defer a.free(@constCast(entry.data));
+        try std.testing.expectEqualStrings(marker, entry.data);
+    }
+    try std.testing.expectError(error.LsmDirectoryKeyRequired, wal_client.WAL.open(path.ptr, wal_client.WalOptions{ .read_only = true }));
+    opts.directory_keyring.?.owner = "another-replica";
+    try std.testing.expectError(error.CorruptInput, wal_client.WAL.open(path.ptr, opts));
+    opts.directory_keyring = .{ .owner = "", .keyring_path = "" };
+    try std.testing.expectError(error.InvalidArgument, wal_client.WAL.open(path.ptr, opts));
 }
 
 test "opaque WAL preserves durable operations and exact failure identity" {
@@ -3273,6 +3552,15 @@ test "opaque storage owner validates ABI and destruction is idempotent" {
     invalid_restore_bootstrap.version = abi.abi_version + 1;
     try std.testing.expectEqual(
         abi.Status.invalid_abi,
+        abi.antfly_storage_restore_apply_bootstrap(&invalid_restore_bootstrap),
+    );
+    invalid_restore_bootstrap = .{
+        .replica_root_dir = .fromSlice("."),
+        .group_id = 7,
+        .destination_table_name = .{ .len = 1 },
+    };
+    try std.testing.expectEqual(
+        abi.Status.invalid_argument,
         abi.antfly_storage_restore_apply_bootstrap(&invalid_restore_bootstrap),
     );
     try std.testing.expectEqual(
@@ -5646,7 +5934,7 @@ test "opaque metadata secret collection preserves binary ciphertext across owner
     defer alloc.free(keyring_path);
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(path);
-    var keys = @import("../common/secret_keyring.zig").Keyring{ .alloc = alloc, .io = std.testing.io, .path = keyring_path };
+    var keys = @import("antfly_local_sources").common_secret_keyring.Keyring{ .alloc = alloc, .io = std.testing.io, .path = keyring_path };
     const identity = records.Identity{ .scope = "scope", .key = "token", .revision = 1 };
     const envelope = try records.seal(alloc, std.testing.io, keys.provider(), identity, "\x00\xff\xfe\x01");
     defer alloc.free(envelope);

@@ -29,10 +29,14 @@ const db_mod = antfly.db;
 const db_types = db_mod.types;
 const batch_api = antfly.public_api.batch;
 const query_api = antfly.public_api.query;
+const backup_files = @import("../common/backup_files.zig");
+const backup_encryption = @import("../storage/encrypted_backup.zig");
+const Keyring = @import("../common/secret_keyring.zig").Keyring;
 const backup_codec = antfly.backup_codec;
 const portable_backup = antfly.portable_backup;
 const lite_paths = antfly.lite.paths;
 const lite_restore_staging = @import("../storage/lite/restore_staging.zig");
+const FileKeyProvider = antfly.lite.native.FileKeyProvider;
 const LiteDb = antfly.lite.connection.Connection;
 const full_text_index_defaults = @import("../common/full_text_index_defaults.zig");
 
@@ -82,40 +86,48 @@ const OwnedScanRequest = struct {
 };
 
 pub fn runFromIterator(init: std.process.Init, argv0: []const u8, args: *std.process.Args.Iterator) !void {
-    const subcommand = args.next() orelse {
+    var subcommand: []const u8 = args.next() orelse {
         printUsage(argv0);
         return error.InvalidArguments;
     };
 
+    var keyring: ?Keyring = null;
+    if (std.mem.eql(u8, subcommand, "--file-keyring")) {
+        keyring = .{ .alloc = init.gpa, .io = init.io, .path = try nextRequiredArg(args) };
+        subcommand = try nextRequiredArg(args);
+    }
     if (std.mem.eql(u8, subcommand, "--help") or std.mem.eql(u8, subcommand, "-h") or std.mem.eql(u8, subcommand, "help")) {
         printUsage(argv0);
         return;
     }
 
-    return try dispatchSubcommand(init, argv0, subcommand, args);
+    return try dispatchSubcommand(if (keyring) |*ring| ring.provider() else null, init, argv0, subcommand, args);
 }
 
-fn dispatchSubcommand(init: std.process.Init, argv0: []const u8, subcommand: []const u8, args: *std.process.Args.Iterator) !void {
+fn dispatchSubcommand(file_key: ?FileKeyProvider, init: std.process.Init, argv0: []const u8, subcommand: []const u8, args: *std.process.Args.Iterator) !void {
     const allocator = init.gpa;
     const io = init.io;
-    if (std.mem.eql(u8, subcommand, "init")) return try initLite(allocator, io, args);
-    if (isStatusSubcommand(subcommand)) return try status(allocator, io, args);
-    if (std.mem.eql(u8, subcommand, "batch")) return try batch(allocator, io, args);
-    if (std.mem.eql(u8, subcommand, "lookup")) return try lookup(allocator, io, args);
-    if (std.mem.eql(u8, subcommand, "scan")) return try scan(allocator, io, args);
-    if (std.mem.eql(u8, subcommand, "query")) return try query(allocator, io, args);
-    if (std.mem.eql(u8, subcommand, "index")) return try indexCommand(allocator, io, args);
-    if (std.mem.eql(u8, subcommand, "enrichment")) return try enrichmentCommand(allocator, io, args);
-    if (std.mem.eql(u8, subcommand, "schema")) return try schemaCommand(allocator, io, args);
-    if (std.mem.eql(u8, subcommand, "run-until-idle")) return try runUntilIdle(allocator, io, args);
-    if (std.mem.eql(u8, subcommand, "backup") or std.mem.eql(u8, subcommand, "export")) return try backup(allocator, io, args);
-    if (std.mem.eql(u8, subcommand, "snapshot")) return try snapshot(allocator, io, args);
-    if (std.mem.eql(u8, subcommand, "restore")) return try restore(allocator, io, args);
-    if (std.mem.eql(u8, subcommand, "import")) return try importBackup(allocator, io, args);
-    if (std.mem.eql(u8, subcommand, "promote")) return try promote(allocator, io, args);
-    if (std.mem.eql(u8, subcommand, "check")) return try check(allocator, io, args);
-    if (std.mem.eql(u8, subcommand, "compact")) return try compact(allocator, io, args);
-    if (std.mem.eql(u8, subcommand, "vacuum")) return try vacuum(allocator, io, args);
+    if (std.mem.eql(u8, subcommand, "init")) return try initLite(file_key, allocator, io, args);
+    if (isStatusSubcommand(subcommand)) return try status(file_key, allocator, io, args);
+    if (std.mem.eql(u8, subcommand, "batch")) return try batch(file_key, allocator, io, args);
+    if (std.mem.eql(u8, subcommand, "lookup")) return try lookup(file_key, allocator, io, args);
+    if (std.mem.eql(u8, subcommand, "scan")) return try scan(file_key, allocator, io, args);
+    if (std.mem.eql(u8, subcommand, "query")) return try query(file_key, allocator, io, args);
+    if (std.mem.eql(u8, subcommand, "index")) return try indexCommand(file_key, allocator, io, args);
+    if (std.mem.eql(u8, subcommand, "enrichment")) return try enrichmentCommand(file_key, allocator, io, args);
+    if (std.mem.eql(u8, subcommand, "schema")) return try schemaCommand(file_key, allocator, io, args);
+    if (std.mem.eql(u8, subcommand, "run-until-idle")) return try runUntilIdle(file_key, allocator, io, args);
+    if (std.mem.eql(u8, subcommand, "backup") or std.mem.eql(u8, subcommand, "export")) return try backupWithFileKey(file_key, allocator, io, args);
+    inline for (std.meta.tags(antfly.lite.native.FileKeyRotation)) |mode| {
+        if (std.mem.eql(u8, subcommand, @tagName(mode))) return rotateFileKey(file_key, allocator, io, args, mode);
+    }
+    if (std.mem.eql(u8, subcommand, "snapshot")) return try snapshot(file_key, allocator, io, args);
+    if (std.mem.eql(u8, subcommand, "restore")) return try restoreWithFileKey(file_key, allocator, io, args);
+    if (std.mem.eql(u8, subcommand, "import")) return try importBackup(file_key, allocator, io, args);
+    if (std.mem.eql(u8, subcommand, "promote")) return try promote(file_key, allocator, io, args);
+    if (std.mem.eql(u8, subcommand, "check")) return try check(file_key, allocator, io, args);
+    if (std.mem.eql(u8, subcommand, "compact")) return try compact(file_key, allocator, io, args);
+    if (std.mem.eql(u8, subcommand, "vacuum")) return try vacuum(file_key, allocator, io, args);
 
     std.debug.print("unknown lite subcommand: {s}\n", .{subcommand});
     printUsage(argv0);
@@ -126,15 +138,27 @@ fn isStatusSubcommand(subcommand: []const u8) bool {
     return std.mem.eql(u8, subcommand, "status") or std.mem.eql(u8, subcommand, "info");
 }
 
-fn initLite(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn parseFileCipher(value: []const u8) !antfly.lite.native.FileCipherSuite {
+    if (std.mem.eql(u8, value, "aes256-gcm")) return .aes256_gcm;
+    if (std.mem.eql(u8, value, "xchacha20-poly1305")) return .xchacha20_poly1305;
+    return error.InvalidArguments;
+}
+
+fn initLite(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
+    var cipher: ?antfly.lite.native.FileCipherSuite = null;
+    if (args.next()) |arg| {
+        if (!std.mem.eql(u8, arg, "--cipher")) return error.UnknownArgument;
+        cipher = try parseFileCipher(try nextRequiredArg(args));
+        if (file_key == null) return error.LiteFileKeyRequired;
+    }
     requireNoMoreArgs(args);
     if (initTargetExists(io, path)) {
         cli.fatal("database already exists: {s}", .{path});
     }
 
-    var lite = try LiteDb.create(allocator, path, true);
+    var lite = try LiteDb.createWithOptions(allocator, path, true, .{ .file_key_provider = file_key, .file_cipher = cipher });
     defer lite.close();
 
     cli.writeStdout(io, "{\"format\":\"aflite\",\"path\":");
@@ -142,12 +166,12 @@ fn initLite(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) 
     cli.writeStdout(io, "}\n");
 }
 
-fn status(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn status(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
     requireNoMoreArgs(args);
 
-    var lite = try LiteDb.open(allocator, path, .status_only);
+    var lite = try LiteDb.openWithOptions(allocator, path, .status_only, .{ .file_key_provider = file_key });
     defer lite.close();
 
     const json = try statusJson(allocator, &lite, .native);
@@ -155,8 +179,8 @@ fn status(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !v
     writeJsonLine(io, json);
 }
 
-fn openEmbeddedDataSurface(allocator: Allocator, path: []const u8, mode: db_mod.OpenOptions.OpenMode) !LiteDb {
-    var lite = try LiteDb.open(allocator, path, mode);
+fn openEmbeddedDataSurface(file_key: ?FileKeyProvider, allocator: Allocator, path: []const u8, mode: db_mod.OpenOptions.OpenMode) !LiteDb {
+    var lite = try LiteDb.openWithOptions(allocator, path, mode, .{ .file_key_provider = file_key });
     errdefer lite.close();
     if (try lite.backend.isStandaloneArtifact() and !lite.backend.hasStandaloneRootAdoption()) {
         std.debug.print("error: this Lite artifact contains standalone table namespaces; use antfly standalone --storage-engine lite --storage-path <db.aflite> and the /db/v1 API\n", .{});
@@ -165,7 +189,7 @@ fn openEmbeddedDataSurface(allocator: Allocator, path: []const u8, mode: db_mod.
     return lite;
 }
 
-fn batch(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn batch(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
     const file_path = parseFileFlag(args);
@@ -173,7 +197,7 @@ fn batch(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !vo
     const body = try cli.readFileAlloc(io, allocator, file_path, max_json_file_bytes);
     defer allocator.free(body);
 
-    var lite = try openEmbeddedDataSurface(allocator, path, .writer);
+    var lite = try openEmbeddedDataSurface(file_key, allocator, path, .writer);
     defer lite.close();
 
     const json = try batchJson(allocator, &lite.db, body);
@@ -181,7 +205,7 @@ fn batch(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !vo
     writeJsonLine(io, json);
 }
 
-fn lookup(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn lookup(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
 
@@ -209,7 +233,7 @@ fn lookup(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !v
         try allocator.dupe(u8, "");
     defer allocator.free(body);
 
-    var lite = try openEmbeddedDataSurface(allocator, path, .query_readonly);
+    var lite = try openEmbeddedDataSurface(file_key, allocator, path, .query_readonly);
     defer lite.close();
 
     const json = try lookupJson(allocator, &lite.db, resolved_key, body);
@@ -217,7 +241,7 @@ fn lookup(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !v
     writeJsonLine(io, json);
 }
 
-fn scan(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn scan(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
     const file_path = parseReadFileFlag(args);
@@ -225,7 +249,7 @@ fn scan(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !voi
     const body = try cli.readFileAlloc(io, allocator, file_path, max_json_file_bytes);
     defer allocator.free(body);
 
-    var lite = try openEmbeddedDataSurface(allocator, path, .query_readonly);
+    var lite = try openEmbeddedDataSurface(file_key, allocator, path, .query_readonly);
     defer lite.close();
 
     const json = try scanJson(allocator, &lite.db, body);
@@ -233,7 +257,7 @@ fn scan(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !voi
     writeJsonLine(io, json);
 }
 
-fn query(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn query(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
     const file_path = parseReadFileFlag(args);
@@ -241,7 +265,7 @@ fn query(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !vo
     const body = try cli.readFileAlloc(io, allocator, file_path, max_json_file_bytes);
     defer allocator.free(body);
 
-    var lite = try openEmbeddedDataSurface(allocator, path, .query_readonly);
+    var lite = try openEmbeddedDataSurface(file_key, allocator, path, .query_readonly);
     defer lite.close();
 
     const json = try searchJson(allocator, &lite.db, body);
@@ -249,20 +273,20 @@ fn query(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !vo
     writeJsonLine(io, json);
 }
 
-fn indexCommand(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn indexCommand(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const action = args.next() orelse cli.fatal("index subcommand is required", .{});
-    if (std.mem.eql(u8, action, "list")) return try indexList(allocator, io, args);
-    if (std.mem.eql(u8, action, "create")) return try indexCreate(allocator, io, args);
-    if (std.mem.eql(u8, action, "drop")) return try indexDrop(allocator, io, args);
+    if (std.mem.eql(u8, action, "list")) return try indexList(file_key, allocator, io, args);
+    if (std.mem.eql(u8, action, "create")) return try indexCreate(file_key, allocator, io, args);
+    if (std.mem.eql(u8, action, "drop")) return try indexDrop(file_key, allocator, io, args);
     cli.fatal("unknown index subcommand: {s}", .{action});
 }
 
-fn indexList(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn indexList(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
     requireNoMoreArgs(args);
 
-    var lite = try openEmbeddedDataSurface(allocator, path, .status_only);
+    var lite = try openEmbeddedDataSurface(file_key, allocator, path, .status_only);
     defer lite.close();
 
     const configs = try lite.db.listIndexes(allocator);
@@ -274,7 +298,7 @@ fn indexList(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator)
     writeJsonLine(io, json);
 }
 
-fn indexCreate(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn indexCreate(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
     const file_path = parseFileFlag(args);
@@ -288,7 +312,7 @@ fn indexCreate(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterato
     defer parsed.deinit();
     parsed.value.coverage_generation = 0;
 
-    var lite = try openEmbeddedDataSurface(allocator, path, .writer);
+    var lite = try openEmbeddedDataSurface(file_key, allocator, path, .writer);
     defer lite.close();
     try ensureOfflineRootOnlyOperationSupported(&lite);
 
@@ -298,12 +322,12 @@ fn indexCreate(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterato
     writeJsonLine(io, json);
 }
 
-fn indexDrop(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn indexDrop(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
     const name = parseNameFlag(args, "--index");
 
-    var lite = try openEmbeddedDataSurface(allocator, path, .writer);
+    var lite = try openEmbeddedDataSurface(file_key, allocator, path, .writer);
     defer lite.close();
     try ensureOfflineRootOnlyOperationSupported(&lite);
 
@@ -313,20 +337,20 @@ fn indexDrop(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator)
     writeJsonLine(io, json);
 }
 
-fn enrichmentCommand(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn enrichmentCommand(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const action = args.next() orelse cli.fatal("enrichment subcommand is required", .{});
-    if (std.mem.eql(u8, action, "list")) return try enrichmentList(allocator, io, args);
-    if (std.mem.eql(u8, action, "create")) return try enrichmentCreate(allocator, io, args);
-    if (std.mem.eql(u8, action, "drop")) return try enrichmentDrop(allocator, io, args);
+    if (std.mem.eql(u8, action, "list")) return try enrichmentList(file_key, allocator, io, args);
+    if (std.mem.eql(u8, action, "create")) return try enrichmentCreate(file_key, allocator, io, args);
+    if (std.mem.eql(u8, action, "drop")) return try enrichmentDrop(file_key, allocator, io, args);
     cli.fatal("unknown enrichment subcommand: {s}", .{action});
 }
 
-fn enrichmentList(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn enrichmentList(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
     requireNoMoreArgs(args);
 
-    var lite = try openEmbeddedDataSurface(allocator, path, .status_only);
+    var lite = try openEmbeddedDataSurface(file_key, allocator, path, .status_only);
     defer lite.close();
 
     const configs = try lite.db.listEnrichments(allocator);
@@ -336,7 +360,7 @@ fn enrichmentList(allocator: Allocator, io: std.Io, args: *std.process.Args.Iter
     writeJsonLine(io, json);
 }
 
-fn enrichmentCreate(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn enrichmentCreate(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
     const file_path = parseFileFlag(args);
@@ -349,7 +373,7 @@ fn enrichmentCreate(allocator: Allocator, io: std.Io, args: *std.process.Args.It
     });
     defer parsed.deinit();
 
-    var lite = try openEmbeddedDataSurface(allocator, path, .writer);
+    var lite = try openEmbeddedDataSurface(file_key, allocator, path, .writer);
     defer lite.close();
     try ensureOfflineRootOnlyOperationSupported(&lite);
 
@@ -359,7 +383,7 @@ fn enrichmentCreate(allocator: Allocator, io: std.Io, args: *std.process.Args.It
     writeJsonLine(io, json);
 }
 
-fn enrichmentDrop(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn enrichmentDrop(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
 
@@ -378,7 +402,7 @@ fn enrichmentDrop(allocator: Allocator, io: std.Io, args: *std.process.Args.Iter
     const resolved_kind = kind orelse cli.fatal("--kind is required", .{});
     const resolved_name = name orelse cli.fatal("--name is required", .{});
 
-    var lite = try openEmbeddedDataSurface(allocator, path, .writer);
+    var lite = try openEmbeddedDataSurface(file_key, allocator, path, .writer);
     defer lite.close();
     try ensureOfflineRootOnlyOperationSupported(&lite);
 
@@ -388,19 +412,19 @@ fn enrichmentDrop(allocator: Allocator, io: std.Io, args: *std.process.Args.Iter
     writeJsonLine(io, json);
 }
 
-fn schemaCommand(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn schemaCommand(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const action = args.next() orelse cli.fatal("schema subcommand is required", .{});
-    if (std.mem.eql(u8, action, "get")) return try schemaGet(allocator, io, args);
-    if (std.mem.eql(u8, action, "set")) return try schemaSet(allocator, io, args);
+    if (std.mem.eql(u8, action, "get")) return try schemaGet(file_key, allocator, io, args);
+    if (std.mem.eql(u8, action, "set")) return try schemaSet(file_key, allocator, io, args);
     cli.fatal("unknown schema subcommand: {s}", .{action});
 }
 
-fn schemaGet(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn schemaGet(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
     requireNoMoreArgs(args);
 
-    var lite = try openEmbeddedDataSurface(allocator, path, .status_only);
+    var lite = try openEmbeddedDataSurface(file_key, allocator, path, .status_only);
     defer lite.close();
 
     const schema_json = try lite.db.getSchemaJson(allocator);
@@ -412,7 +436,7 @@ fn schemaGet(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator)
     }
 }
 
-fn schemaSet(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn schemaSet(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
     const file_path = parseFileFlag(args);
@@ -420,7 +444,7 @@ fn schemaSet(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator)
     const body = try cli.readFileAlloc(io, allocator, file_path, max_json_file_bytes);
     defer allocator.free(body);
 
-    var lite = try openEmbeddedDataSurface(allocator, path, .writer);
+    var lite = try openEmbeddedDataSurface(file_key, allocator, path, .writer);
     defer lite.close();
     try ensureOfflineRootOnlyOperationSupported(&lite);
 
@@ -428,12 +452,12 @@ fn schemaSet(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator)
     writeJsonLine(io, "{\"updated\":true}");
 }
 
-fn runUntilIdle(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn runUntilIdle(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
     requireNoMoreArgs(args);
 
-    var lite = try openEmbeddedDataSurface(allocator, path, .writer);
+    var lite = try openEmbeddedDataSurface(file_key, allocator, path, .writer);
     defer lite.close();
 
     try lite.db.maintenanceDriver().runUntilIdle();
@@ -443,27 +467,61 @@ fn runUntilIdle(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterat
 }
 
 pub fn backup(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+    return backupWithFileKey(null, allocator, io, args);
+}
+
+fn backupWithFileKey(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
-    const out_path = parseOutFlag(args);
-    try requireAfbPath(out_path);
+    const options = try parseArchiveOptions(args, .backup);
+    const out_path = options.path;
+    if (options.keyring == null and (options.cipher != null or std.mem.endsWith(u8, out_path, ".afe"))) return error.BackupKeyRequired;
+    if (options.keyring != null) {
+        if (!std.mem.endsWith(u8, out_path, ".afe")) return error.InvalidArguments;
+    } else try requireAfbPath(out_path);
 
-    var lite = try LiteDb.open(allocator, path, .query_readonly);
+    var lite = try LiteDb.openWithOptions(allocator, path, .query_readonly, .{ .file_key_provider = file_key });
     defer lite.close();
     ensureOfflinePortableBackupSupported(&lite) catch |err| {
         std.debug.print("error: standalone Lite databases must use the authenticated /db/v1 backup API; use 'antfly lite snapshot' for a complete physical copy\n", .{});
         return err;
     };
 
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(allocator);
-    try portable_backup.exportPortable(allocator, lite.db.core.store, &out);
-    try portable_backup.validatePortable(allocator, out.items);
-    try writeFileAtomically(allocator, io, out_path, out.items);
-
-    cli.writeStdout(io, "{\"format\":\"afb\",\"path\":");
+    if (options.keyring) |keyring_path| {
+        var staged = try backup_files.StagedOutput.create(allocator, io, out_path);
+        defer staged.deinit(allocator, io);
+        var buffer: [8192]u8 = undefined;
+        var writer = staged.file.writer(io, &buffer);
+        var keyring: Keyring = .{ .alloc = allocator, .io = io, .path = keyring_path };
+        const cipher: ?backup_encryption.Cipher = if (options.cipher) |requested| switch (requested) {
+            .xchacha20_poly1305 => .xchacha20_poly1305,
+            .aes256_gcm => .aes256_gcm,
+        } else null;
+        var sealer = try backup_encryption.Sealer.initWithCipher(allocator, io, keyring.provider(), cipher, "", &writer.interface);
+        defer sealer.deinit(allocator);
+        try exportSingleTableArchive(allocator, &lite, &sealer.interface);
+        try sealer.finish();
+        try writer.end();
+        try staged.publish(io);
+        cli.writeStdout(io, "{\"format\":\"afe\",\"path\":");
+    } else {
+        var out = std.Io.Writer.Allocating.init(allocator);
+        defer out.deinit();
+        try exportSingleTableArchive(allocator, &lite, &out.writer);
+        try portable_backup.validatePortable(allocator, out.written());
+        try writeFileAtomically(allocator, io, out_path, out.written());
+        cli.writeStdout(io, "{\"format\":\"afb\",\"path\":");
+    }
     try writeJsonString(allocator, io, out_path);
     cli.writeStdout(io, "}\n");
+}
+
+fn exportSingleTableArchive(allocator: Allocator, lite: *LiteDb, writer: *std.Io.Writer) !void {
+    portable_backup.exportPortableToWriterWithOptions(allocator, lite.db.core.store, writer, .{ .require_single_embedded_table = true }) catch |err| {
+        if (err == error.UnsupportedEmbeddedLiteTables)
+            std.debug.print("error: this Lite database contains named tables. Use 'antfly lite snapshot' to copy the complete database, or export all tables through the embedded database backup API.\n", .{});
+        return err;
+    };
 }
 
 fn ensureOfflinePortableBackupSupported(lite: *const LiteDb) !void {
@@ -481,11 +539,11 @@ const SnapshotOptions = struct {
     replace: bool = false,
 };
 
-fn snapshot(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn snapshot(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
     const opts = parseSnapshotOptions(args);
-    try snapshotStableAflite(allocator, io, path, opts.out_path, opts.replace);
+    try snapshotStableAflite(file_key, allocator, io, path, opts.out_path, opts.replace);
 }
 
 fn parseSnapshotOptions(args: *std.process.Args.Iterator) SnapshotOptions {
@@ -506,14 +564,50 @@ fn parseSnapshotOptions(args: *std.process.Args.Iterator) SnapshotOptions {
     };
 }
 
-fn snapshotStableAflite(allocator: Allocator, io: std.Io, path: []const u8, out_path: []const u8, replace: bool) !void {
-    const report = try copyStableAfliteToPath(allocator, io, path, out_path, replace);
+fn snapshotStableAflite(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, path: []const u8, out_path: []const u8, replace: bool) !void {
+    const report = try copyStableAfliteToPath(file_key, allocator, io, path, out_path, replace);
     const json = try std.json.Stringify.valueAlloc(allocator, report, .{});
     defer allocator.free(json);
     writeJsonLine(io, json);
 }
 
-fn copyStableAfliteToPath(allocator: Allocator, io: std.Io, path: []const u8, out_path: []const u8, replace: bool) !antfly.lite.backend.StableSnapshotReport {
+fn rotateFileKey(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator, mode: antfly.lite.native.FileKeyRotation) !void {
+    const provider = file_key orelse return error.LiteFileKeyRequired;
+    const path = try nextRequiredArg(args);
+    var out_path: ?[]const u8 = null;
+    var keyring_path: ?[]const u8 = null;
+    var cipher: ?antfly.lite.native.FileCipherSuite = null;
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--cipher")) {
+            if (mode != .rekey) return error.InvalidArguments;
+            if (cipher != null) return error.DuplicateArgument;
+            cipher = try parseFileCipher(try nextRequiredArg(args));
+            continue;
+        }
+        const field = if (std.mem.eql(u8, arg, "--out") or std.mem.eql(u8, arg, "-o"))
+            &out_path
+        else if (std.mem.eql(u8, arg, "--new-keyring"))
+            &keyring_path
+        else
+            return error.UnknownArgument;
+        if (field.* != null) return error.DuplicateArgument;
+        field.* = try nextRequiredArg(args);
+    }
+    var ring = Keyring{ .alloc = allocator, .io = io, .path = keyring_path orelse return error.MissingArgument };
+    const report = try copyStableAfliteWithKeys(allocator, io, path, out_path orelse return error.MissingArgument, false, .{
+        .existing_file_provider = provider,
+        .rotation = .{ .mode = mode, .provider = ring.provider(), .cipher = cipher },
+    });
+    const json = try std.json.Stringify.valueAlloc(allocator, report, .{});
+    defer allocator.free(json);
+    writeJsonLine(io, json);
+}
+
+fn copyStableAfliteToPath(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, path: []const u8, out_path: []const u8, replace: bool) !antfly.lite.backend.StableSnapshotReport {
+    return copyStableAfliteWithKeys(allocator, io, path, out_path, replace, .{ .existing_file_provider = file_key });
+}
+
+fn copyStableAfliteWithKeys(allocator: Allocator, io: std.Io, path: []const u8, out_path: []const u8, replace: bool, keys: antfly.lite.native.SnapshotKeyOptions) !antfly.lite.backend.StableSnapshotReport {
     try requireAflitePath(path);
     try requireAflitePath(out_path);
     if (std.mem.eql(u8, path, out_path) or try pathsReferToSameExistingFile(allocator, io, path, out_path)) {
@@ -521,81 +615,70 @@ fn copyStableAfliteToPath(allocator: Allocator, io: std.Io, path: []const u8, ou
         return error.InvalidArguments;
     }
     if (pathExists(io, out_path) and !replace) {
+        if (keys.rotation != null) return error.PathAlreadyExists;
         cli.fatal("output snapshot already exists; pass --replace to overwrite: {s}", .{out_path});
     }
 
-    var backend = try antfly.lite.backend.Handle.open(allocator, path, .{ .read_only = true });
+    var backend = try antfly.lite.backend.Handle.open(allocator, path, .{ .read_only = true, .file_key_provider = keys.existing_file_provider });
     defer backend.deinit();
-
-    return try backend.copyStableSnapshot(out_path, replace);
+    return backend.copyStableSnapshotWithKeys(out_path, replace, keys);
 }
 
 pub fn restore(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
-    const source_path = args.next() orelse cli.fatal("backup path is required", .{});
-    try requireRestoreSourcePath(source_path);
-    var out_path: ?[]const u8 = null;
-    var replace = false;
-    while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--out") or std.mem.eql(u8, arg, "-o")) {
-            out_path = args.next();
-        } else if (std.mem.eql(u8, arg, "--replace")) {
-            replace = true;
-        } else {
-            cli.fatal("unknown restore argument: {s}", .{arg});
-        }
-    }
-    const resolved_out = out_path orelse cli.fatal("--out is required", .{});
-    try restoreFromSourceFile(allocator, io, source_path, resolved_out, replace);
+    return restoreWithFileKey(null, allocator, io, args);
 }
 
-fn importBackup(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn restoreWithFileKey(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+    const source_path = args.next() orelse cli.fatal("backup path is required", .{});
+    const options = try parseArchiveOptions(args, .restore);
+    try restoreFromSourceFile(.{ .file_key = file_key, .archive_keyring = options.keyring, .cipher = options.cipher }, allocator, io, source_path, options.path, options.replace);
+}
+
+fn importBackup(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
-    var from_path: ?[]const u8 = null;
-    var replace = false;
-    while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--from")) {
-            from_path = args.next();
-        } else if (std.mem.eql(u8, arg, "--replace")) {
-            replace = true;
-        } else {
-            cli.fatal("unknown import argument: {s}", .{arg});
-        }
-    }
-    const resolved_from = from_path orelse cli.fatal("--from is required", .{});
-    importFromSourceFile(allocator, io, resolved_from, path, replace) catch |err| switch (err) {
+    const options = try parseArchiveOptions(args, .import);
+    importFromSourceFile(.{ .file_key = file_key, .archive_keyring = options.keyring, .cipher = options.cipher }, allocator, io, options.path, path, options.replace) catch |err| switch (err) {
         error.AfliteImportRequiresReplace => cli.fatal("importing a .aflite snapshot over an existing target requires --replace", .{}),
         error.LiteImportTargetNotEmpty => cli.fatal("target database is not empty; pass --replace to replace it: {s}", .{path}),
         else => return err,
     };
 }
 
+const RestoreProtection = struct {
+    file_key: ?FileKeyProvider = null,
+    archive_keyring: ?[]const u8 = null,
+    cipher: ?antfly.lite.native.FileCipherSuite = null,
+};
+
 fn importFromSourceFile(
+    protection: RestoreProtection,
     allocator: Allocator,
     io: std.Io,
     source_path: []const u8,
     target_path: []const u8,
     replace: bool,
 ) !void {
-    try requireRestoreSourcePath(source_path);
+    try requireRestoreArchive(source_path, protection.archive_keyring);
     try requireAflitePath(target_path);
     if (!replace and pathExists(io, target_path)) {
-        if (!std.mem.endsWith(u8, source_path, ".afb")) {
+        if (protection.archive_keyring == null and !std.mem.endsWith(u8, source_path, ".afb")) {
             return error.AfliteImportRequiresReplace;
         }
-        try importPortableIntoExistingLite(allocator, io, source_path, target_path);
+        try importPortableIntoExistingLite(protection, allocator, io, source_path, target_path);
         return;
     }
-    try restoreFromSourceFile(allocator, io, source_path, target_path, replace);
+    try restoreFromSourceFile(protection, allocator, io, source_path, target_path, replace);
 }
 
 fn importPortableIntoExistingLite(
+    protection: RestoreProtection,
     allocator: Allocator,
     io: std.Io,
     source_path: []const u8,
     target_path: []const u8,
 ) !void {
-    try requireAfbPath(source_path);
+    if (protection.archive_keyring == null) try requireAfbPath(source_path);
     try requireAflitePath(target_path);
     if (try pathsReferToSameExistingFile(allocator, io, source_path, target_path)) {
         std.debug.print("error: source and target database paths must be different: {s}\n", .{source_path});
@@ -606,7 +689,7 @@ fn importPortableIntoExistingLite(
     defer target_lock.close();
 
     {
-        var lite = try LiteDb.open(allocator, target_path, .status_only);
+        var lite = try LiteDb.openWithOptions(allocator, target_path, .status_only, .{ .file_key_provider = protection.file_key });
         defer lite.close();
         try ensureOfflineRootOnlyOperationSupported(&lite);
         // Offline publication renames the staged file directly, bypassing the
@@ -620,17 +703,18 @@ fn importPortableIntoExistingLite(
         }
     }
 
-    try publishRestoreFromSourceFileLocked(allocator, io, source_path, target_path);
+    try publishRestoreFromSourceFileLocked(protection, allocator, io, source_path, target_path);
 }
 
 fn restoreFromSourceFile(
+    protection: RestoreProtection,
     allocator: Allocator,
     io: std.Io,
     source_path: []const u8,
     out_path: []const u8,
     replace: bool,
 ) !void {
-    try requireRestoreSourcePath(source_path);
+    try requireRestoreArchive(source_path, protection.archive_keyring);
     try requireAflitePath(out_path);
     if (std.mem.eql(u8, source_path, out_path) or try pathsReferToSameExistingFile(allocator, io, source_path, out_path)) {
         std.debug.print("error: source and output database paths must be different: {s}\n", .{source_path});
@@ -647,16 +731,21 @@ fn restoreFromSourceFile(
         cli.fatal("output database already exists; pass --replace to overwrite: {s}", .{out_path});
     }
 
-    try publishRestoreFromSourceFileLocked(allocator, io, source_path, out_path);
+    try publishRestoreFromSourceFileLocked(protection, allocator, io, source_path, out_path);
 }
 
 fn publishRestoreFromSourceFileLocked(
+    protection: RestoreProtection,
     allocator: Allocator,
     io: std.Io,
     source_path: []const u8,
     out_path: []const u8,
 ) !void {
-    if (std.mem.endsWith(u8, source_path, ".aflite")) {
+    if (protection.cipher != null and protection.file_key == null) return error.LiteFileKeyRequired;
+    var target_key = try antfly.lite.native.replacementGenerationKey(allocator, io, out_path, protection.file_key);
+    defer if (target_key) |*key| key.deinit(allocator);
+    if (protection.archive_keyring == null and std.mem.endsWith(u8, source_path, ".aflite")) {
+        if (protection.cipher != null) return error.InvalidArguments;
         const json = try restoreResultJsonAlloc(allocator, "snapshot", "aflite", out_path);
         defer allocator.free(json);
         const tmp_path = try restoreTempPathAlloc(allocator, out_path);
@@ -664,7 +753,7 @@ fn publishRestoreFromSourceFileLocked(
         try deleteFileIfExists(io, tmp_path);
         errdefer deleteFilePath(io, tmp_path) catch {};
 
-        _ = try copyStableAfliteToPath(allocator, io, source_path, tmp_path, true);
+        _ = try copyStableAfliteToPath(protection.file_key, allocator, io, source_path, tmp_path, true);
         renameFilePath(io, tmp_path, out_path) catch |err| {
             deleteFilePath(io, tmp_path) catch {};
             return err;
@@ -673,6 +762,12 @@ fn publishRestoreFromSourceFileLocked(
 
         writeJsonLine(io, json);
         return;
+    }
+
+    if (protection.cipher) |cipher| {
+        if (target_key) |*key| {
+            if (key.cipher.suite != cipher) return error.UnexpectedLiteFileCipher;
+        }
     }
 
     const json = try restoreResultJsonAlloc(allocator, "portable_restore", "afb", out_path);
@@ -684,17 +779,21 @@ fn publishRestoreFromSourceFileLocked(
         try std.Io.Dir.cwd().openFile(io, source_path, .{});
     defer source_file.close(io);
     const source_stat = try source_file.stat(io);
-    if (source_stat.size > max_afb_file_bytes) return error.StreamTooLong;
+    if (protection.archive_keyring == null) {
+        if (source_stat.size > max_afb_file_bytes) return error.StreamTooLong;
+        try lite_restore_staging.validateLiteRestoreCompanion(allocator, io, source_path, source_file, source_stat);
+    }
 
-    const tmp_path = try restoreTempPathAlloc(allocator, out_path);
-    defer allocator.free(tmp_path);
-    try deleteFileIfExists(io, tmp_path);
-    errdefer deleteFilePath(io, tmp_path) catch {};
+    const staged = try lite_restore_staging.PrivateRestoreFile.create(allocator, io, out_path);
+    defer staged.deinit(allocator, io);
 
     {
-        var lite = try LiteDb.create(allocator, tmp_path, true);
+        var lite = try LiteDb.createGeneration(allocator, staged.path, true, .{ .file_key_provider = protection.file_key, .file_cipher = protection.cipher }, if (target_key) |*key| key else null);
         defer lite.close();
-        try lite_restore_staging.populateUnpublishedLiteDbFromPortableFile(
+        if (protection.archive_keyring) |key_path| {
+            try lite.db.importEncryptedPortableFileIntoUnpublishedEmpty(allocator, io, source_file, key_path, backup_files.default_input_limit, max_afb_file_bytes, antfly.lite.connection.embeddedRootIdentity());
+            try lite_restore_staging.finalizeRestoredLiteDb(allocator, &lite.db);
+        } else try lite_restore_staging.populateUnpublishedLiteDbFromPortableFile(
             allocator,
             &lite.db,
             io,
@@ -703,10 +802,7 @@ fn publishRestoreFromSourceFileLocked(
         );
     }
 
-    renameFilePath(io, tmp_path, out_path) catch |err| {
-        deleteFilePath(io, tmp_path) catch {};
-        return err;
-    };
+    try renameFilePath(io, staged.path, out_path);
     try confirmRestorePublicationDurability(io, out_path);
 
     writeJsonLine(io, json);
@@ -742,6 +838,7 @@ fn restoreResultJsonAlloc(
 }
 
 const PromoteOptions = struct {
+    staging_dir: ?[]const u8 = null,
     target: []const u8,
     table: []const u8,
     backup_id: []const u8,
@@ -778,12 +875,12 @@ const PromoteSubmission = struct {
     }
 };
 
-fn promote(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn promote(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
 
     {
-        var lite = try LiteDb.open(allocator, path, .status_only);
+        var lite = try LiteDb.openWithOptions(allocator, path, .status_only, .{ .file_key_provider = file_key });
         defer lite.close();
         try ensureOfflineRootOnlyOperationSupported(&lite);
     }
@@ -795,13 +892,18 @@ fn promote(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !
     }
 
     const global_config = cli.parseGlobalFlags();
-    var http = httpx.Client.initWithConfig(allocator, io, .{});
+    const tls_policy = try cli.apiTlsKeyExchange();
+    if (tls_policy != .compatible and !(try httpx.Uri.parse(opts.target)).isTls()) return error.TlsKeyExchangePolicyMismatch;
+    var http = httpx.Client.initWithConfig(allocator, io, .{
+        .tls_key_exchange = tls_policy,
+        .tls_ca_file = try cli.apiTlsCaFile(),
+    });
     defer http.deinit();
     var client = try cli.initClient(allocator, &http, global_config);
     defer client.deinit();
     try client.setBaseUrl(opts.target);
 
-    var submission = try promoteWithRestore(allocator, path, opts, &client, promoteRestoreWithClient);
+    var submission = try promoteWithRestore(file_key, allocator, path, opts, &client, promoteRestoreWithClient);
     defer submission.deinit(allocator);
 
     if (!opts.wait) {
@@ -817,13 +919,14 @@ fn promote(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !
 }
 
 fn promoteWithRestore(
+    file_key: ?FileKeyProvider,
     allocator: Allocator,
     path: []const u8,
     opts: PromoteOptions,
     restore_ctx: *anyopaque,
     restore_fn: PromoteRestoreFn,
 ) !PromoteSubmission {
-    var staged = try lite_restore_staging.stageAfliteRestoreBackup(allocator, path, opts.table, opts.backup_id, opts.location);
+    var staged = try lite_restore_staging.stageAfliteRestoreBackupWithOptions(allocator, path, opts.table, opts.backup_id, opts.location, .{ .file_key_provider = file_key, .staging_dir = opts.staging_dir });
     errdefer staged.deinit(allocator);
 
     const accepted = try restore_fn(restore_ctx, allocator, opts.table, .{
@@ -852,6 +955,7 @@ fn promoteRestoreWithClient(ctx: *anyopaque, allocator: Allocator, table: []cons
 }
 
 fn parsePromoteOptions(allocator: Allocator, path: []const u8, args: *std.process.Args.Iterator) !PromoteOptions {
+    var staging_dir: ?[]const u8 = null;
     var target: ?[]const u8 = null;
     var table: ?[]const u8 = null;
     var backup_id: ?[]const u8 = null;
@@ -863,6 +967,8 @@ fn parsePromoteOptions(allocator: Allocator, path: []const u8, args: *std.proces
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--target") or std.mem.eql(u8, arg, "--url")) {
             target = try nextRequiredArg(args);
+        } else if (std.mem.eql(u8, arg, "--staging-dir")) {
+            staging_dir = try nextRequiredArg(args);
         } else if (std.mem.eql(u8, arg, "--table") or std.mem.eql(u8, arg, "-t")) {
             table = try nextRequiredArg(args);
         } else if (std.mem.eql(u8, arg, "--backup-id")) {
@@ -889,6 +995,7 @@ fn parsePromoteOptions(allocator: Allocator, path: []const u8, args: *std.proces
     errdefer allocator.free(resolved_backup_id);
     const resolved_location = try allocator.dupe(u8, location orelse return error.MissingArgument);
     return .{
+        .staging_dir = staging_dir,
         .target = resolved_target,
         .table = resolved_table,
         .backup_id = resolved_backup_id,
@@ -904,36 +1011,36 @@ fn nextRequiredArg(args: *std.process.Args.Iterator) ![]const u8 {
     return args.next() orelse error.MissingArgument;
 }
 
-fn check(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn check(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
     requireNoMoreArgs(args);
 
-    const report = try antfly.lite.backend.checkFile(allocator, path);
+    const report = try antfly.lite.native.checkFileWithProvider(allocator, path, file_key);
     const json = try std.json.Stringify.valueAlloc(allocator, report, .{});
     defer allocator.free(json);
     writeJsonLine(io, json);
     if (!report.valid) return error.LiteCheckFailed;
 }
 
-fn vacuum(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn vacuum(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
     requireNoMoreArgs(args);
 
-    const report = try vacuumAflitePath(allocator, path);
+    const report = try vacuumAflitePath(file_key, allocator, path);
     const json = try std.json.Stringify.valueAlloc(allocator, report, .{});
     defer allocator.free(json);
     writeJsonLine(io, json);
 }
 
-fn compact(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn compact(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
     requireNoMoreArgs(args);
 
     {
-        var lite = try LiteDb.open(allocator, path, .writer);
+        var lite = try LiteDb.openWithOptions(allocator, path, .writer, .{ .file_key_provider = file_key });
         defer lite.close();
         try ensureOfflineRootOnlyOperationSupported(&lite);
         try prepareCompactLite(&lite);
@@ -941,15 +1048,15 @@ fn compact(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !
 
     const report = CompactReport{
         .compacted = true,
-        .vacuum = try vacuumAflitePath(allocator, path),
+        .vacuum = try vacuumAflitePath(file_key, allocator, path),
     };
     const json = try std.json.Stringify.valueAlloc(allocator, report, .{});
     defer allocator.free(json);
     writeJsonLine(io, json);
 }
 
-fn vacuumAflitePath(allocator: Allocator, path: []const u8) !antfly.lite.backend.VacuumReport {
-    var backend = try antfly.lite.backend.Handle.open(allocator, path, .{});
+fn vacuumAflitePath(file_key: ?FileKeyProvider, allocator: Allocator, path: []const u8) !antfly.lite.backend.VacuumReport {
+    var backend = try antfly.lite.backend.Handle.open(allocator, path, .{ .file_key_provider = file_key });
     defer backend.deinit();
     return try backend.vacuum();
 }
@@ -1188,16 +1295,44 @@ fn parseReadFileFlag(args: *std.process.Args.Iterator) []const u8 {
     return file_path orelse cli.fatal("--file is required", .{});
 }
 
-fn parseOutFlag(args: *std.process.Args.Iterator) []const u8 {
-    var out_path: ?[]const u8 = null;
+const ArchiveOptions = struct {
+    path: []const u8,
+    keyring: ?[]const u8,
+    replace: bool,
+    cipher: ?antfly.lite.native.FileCipherSuite = null,
+};
+
+fn parseArchiveOptions(args: *std.process.Args.Iterator, operation: enum { backup, restore, import }) !ArchiveOptions {
+    var path: ?[]const u8 = null;
+    var keyring: ?[]const u8 = null;
+    // Older clients may still pass a staging directory for encrypted imports.
+    var legacy_staging_dir: ?[]const u8 = null;
+    var replace = false;
+    var cipher: ?antfly.lite.native.FileCipherSuite = null;
     while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--out") or std.mem.eql(u8, arg, "-o")) {
-            out_path = args.next();
-        } else {
-            cli.fatal("unknown argument: {s}", .{arg});
+        if (std.mem.eql(u8, arg, "--replace") and operation != .backup) {
+            replace = true;
+            continue;
         }
+        if (std.mem.eql(u8, arg, "--cipher")) {
+            if (cipher != null) return error.DuplicateArgument;
+            cipher = try parseFileCipher(try nextRequiredArg(args));
+            continue;
+        }
+        const field = if (std.mem.eql(u8, arg, "--keyring"))
+            &keyring
+        else if (std.mem.eql(u8, arg, "--staging-dir") and operation != .backup)
+            &legacy_staging_dir
+        else if (operation == .import and std.mem.eql(u8, arg, "--from"))
+            &path
+        else if (operation != .import and (std.mem.eql(u8, arg, "--out") or std.mem.eql(u8, arg, "-o")))
+            &path
+        else
+            return error.UnknownArgument;
+        if (field.* != null) return error.DuplicateArgument;
+        field.* = args.next() orelse return error.MissingArgument;
     }
-    return out_path orelse cli.fatal("--out is required", .{});
+    return .{ .path = path orelse return error.MissingArgument, .keyring = keyring, .replace = replace, .cipher = cipher };
 }
 
 fn parseNameFlag(args: *std.process.Args.Iterator, flag_name: []const u8) []const u8 {
@@ -1239,6 +1374,14 @@ fn requireAfbPath(path: []const u8) !void {
         std.debug.print("error: Antfly portable backup paths must end in .afb: {s}\n", .{path});
         return error.InvalidArguments;
     }
+}
+
+fn requireRestoreArchive(path: []const u8, keyring: ?[]const u8) !void {
+    if (std.mem.endsWith(u8, path, ".afe")) {
+        if (keyring == null) return error.BackupKeyRequired;
+        return;
+    }
+    try requireRestoreSourcePath(path);
 }
 
 fn requireRestoreSourcePath(path: []const u8) !void {
@@ -1368,10 +1511,10 @@ fn mutationJson(allocator: Allocator, field_name: []const u8, name: []const u8, 
 
 fn printUsage(argv0: []const u8) void {
     std.debug.print(
-        \\usage: {s} <subcommand> [options]
+        \\usage: {s} [--file-keyring FILE] <subcommand> [options]
         \\
         \\subcommands:
-        \\  init <db.aflite>
+        \\  init <db.aflite> [--cipher aes256-gcm|xchacha20-poly1305]
         \\  status <db.aflite>
         \\  info <db.aflite> (alias for status)
         \\  batch <db.aflite> --file request.json
@@ -1387,13 +1530,15 @@ fn printUsage(argv0: []const u8) void {
         \\  schema get <db.aflite>
         \\  schema set <db.aflite> --file schema.json
         \\  run-until-idle <db.aflite>
-        \\  backup <db.aflite> --out backup.afb
+        \\  backup <db.aflite> --out <backup.afb|backup.afe> [--keyring FILE] [--cipher SUITE]
         \\  export <db.aflite> --out backup.afb
         \\  snapshot <db.aflite> --out copy.aflite [--replace]
-        \\  restore <backup.afb> --out <db.aflite> [--replace]
+        \\  rewrap <db.aflite> --out <new.aflite> --new-keyring FILE
+        \\  rekey <db.aflite> --out <new.aflite> --new-keyring FILE [--cipher aes256-gcm|xchacha20-poly1305]
+        \\  restore <backup.afb|backup.afe> --out <db.aflite> [--keyring FILE] [--cipher SUITE] [--replace]
         \\  restore <source.aflite> --out <db.aflite> [--replace] (stable snapshot copy)
-        \\  import <db.aflite> --from <backup.afb|source.aflite> [--replace]
-        \\  promote <db.aflite> --target <url> --table <name> --connection <reader> --location <shared-uri> [--backup-id <id>] [--idempotency-key <key>] [--no-wait] [--wait-timeout <seconds>]
+        \\  import <db.aflite> --from <backup.afb|backup.afe|source.aflite> [--keyring FILE] [--cipher SUITE] [--replace]
+        \\  promote <db.aflite> --target <url> --table <name> --connection <reader> --location <shared-uri> [--backup-id <id>] [--idempotency-key <key>] [--staging-dir DIR] [--no-wait] [--wait-timeout <seconds>]
         \\  check <db.aflite>
         \\  compact <db.aflite>
         \\  vacuum <db.aflite>
@@ -1505,7 +1650,7 @@ test "lite schema index and enrichment commands round trip catalogs" {
     {
         const argv = [_][*:0]const u8{path_z.ptr};
         var args = std.process.Args.Iterator.init(.{ .vector = argv[0..] });
-        try initLite(allocator, io, &args);
+        try initLite(null, allocator, io, &args);
     }
 
     const schema_json =
@@ -1515,12 +1660,12 @@ test "lite schema index and enrichment commands round trip catalogs" {
     {
         const argv = [_][*:0]const u8{ "set", path_z.ptr, "--file", schema_path_z.ptr };
         var args = std.process.Args.Iterator.init(.{ .vector = argv[0..] });
-        try schemaCommand(allocator, io, &args);
+        try schemaCommand(null, allocator, io, &args);
     }
     {
         const argv = [_][*:0]const u8{ "get", path_z.ptr };
         var args = std.process.Args.Iterator.init(.{ .vector = argv[0..] });
-        try schemaCommand(allocator, io, &args);
+        try schemaCommand(null, allocator, io, &args);
     }
 
     try writeFileAtomically(allocator, io, index_path,
@@ -1529,12 +1674,12 @@ test "lite schema index and enrichment commands round trip catalogs" {
     {
         const argv = [_][*:0]const u8{ "create", path_z.ptr, "--file", index_path_z.ptr };
         var args = std.process.Args.Iterator.init(.{ .vector = argv[0..] });
-        try indexCommand(allocator, io, &args);
+        try indexCommand(null, allocator, io, &args);
     }
     {
         const argv = [_][*:0]const u8{ "list", path_z.ptr };
         var args = std.process.Args.Iterator.init(.{ .vector = argv[0..] });
-        try indexCommand(allocator, io, &args);
+        try indexCommand(null, allocator, io, &args);
     }
 
     try writeFileAtomically(allocator, io, enrichment_path,
@@ -1543,12 +1688,12 @@ test "lite schema index and enrichment commands round trip catalogs" {
     {
         const argv = [_][*:0]const u8{ "create", path_z.ptr, "--file", enrichment_path_z.ptr };
         var args = std.process.Args.Iterator.init(.{ .vector = argv[0..] });
-        try enrichmentCommand(allocator, io, &args);
+        try enrichmentCommand(null, allocator, io, &args);
     }
     {
         const argv = [_][*:0]const u8{ "list", path_z.ptr };
         var args = std.process.Args.Iterator.init(.{ .vector = argv[0..] });
-        try enrichmentCommand(allocator, io, &args);
+        try enrichmentCommand(null, allocator, io, &args);
     }
 
     {
@@ -1577,12 +1722,12 @@ test "lite schema index and enrichment commands round trip catalogs" {
     {
         const argv = [_][*:0]const u8{ "drop", path_z.ptr, "--index", "cmd_ft_body" };
         var args = std.process.Args.Iterator.init(.{ .vector = argv[0..] });
-        try indexCommand(allocator, io, &args);
+        try indexCommand(null, allocator, io, &args);
     }
     {
         const argv = [_][*:0]const u8{ "drop", path_z.ptr, "--kind", "chunk", "--name", "cmd_body_chunks" };
         var args = std.process.Args.Iterator.init(.{ .vector = argv[0..] });
-        try enrichmentCommand(allocator, io, &args);
+        try enrichmentCommand(null, allocator, io, &args);
     }
 
     {
@@ -1642,7 +1787,7 @@ test "lite query readonly runs while writer handle is open" {
 
     const argv = [_][*:0]const u8{ path_z.ptr, "--readonly", "--file", query_path_z.ptr };
     var args = std.process.Args.Iterator.init(.{ .vector = argv[0..] });
-    try query(allocator, io, &args);
+    try query(null, allocator, io, &args);
 }
 
 test "lite init target check treats existing aflite as occupied" {
@@ -1734,7 +1879,7 @@ test "lite backup command exports stable data while writer has open transaction"
     defer allocator.free(body);
     try portable_backup.validatePortable(allocator, body);
 
-    try restoreFromSourceFile(allocator, io, backup_path, restored_path, false);
+    try restoreFromSourceFile(.{}, allocator, io, backup_path, restored_path, false);
 
     var restored = try LiteDb.open(allocator, restored_path, .query_readonly);
     defer restored.close();
@@ -1785,13 +1930,13 @@ test "lite export subcommand dispatches portable backup alias" {
     var init: std.process.Init = undefined;
     init.gpa = allocator;
     init.io = io;
-    try dispatchSubcommand(init, "antfly lite", "export", &args);
+    try dispatchSubcommand(null, init, "antfly lite", "export", &args);
 
     const body = try std.Io.Dir.cwd().readFileAlloc(io, backup_path, allocator, .limited(lite_restore_staging.max_afb_file_bytes));
     defer allocator.free(body);
     try portable_backup.validatePortable(allocator, body);
 
-    try restoreFromSourceFile(allocator, io, backup_path, restored_path, false);
+    try restoreFromSourceFile(.{}, allocator, io, backup_path, restored_path, false);
 
     var restored = try LiteDb.open(allocator, restored_path, .query_readonly);
     defer restored.close();
@@ -1824,7 +1969,7 @@ test "lite restore source can be an aflite database" {
         try std.testing.expect(std.mem.indexOf(u8, json, "\"inserted\":1") != null);
     }
 
-    try restoreFromSourceFile(allocator, io, src_path, dst_path, false);
+    try restoreFromSourceFile(.{}, allocator, io, src_path, dst_path, false);
 
     {
         var reopened = try LiteDb.open(allocator, dst_path, .query_readonly);
@@ -1864,7 +2009,7 @@ test "lite restore target writer lock is held before staging" {
     var target_lock = try antfly.lite.native.lockWriterPath(allocator, dst_path);
     defer target_lock.close();
 
-    try std.testing.expectError(error.WouldBlock, restoreFromSourceFile(allocator, io, src_path, dst_path, false));
+    try std.testing.expectError(error.WouldBlock, restoreFromSourceFile(.{}, allocator, io, src_path, dst_path, false));
     try std.testing.expect(!pathExists(io, dst_path));
     try std.testing.expect(!pathExists(io, tmp_path));
 }
@@ -1909,7 +2054,7 @@ test "lite check returns an error for invalid aflite files after writing report"
     defer allocator.free(path_z);
     const argv = [_][*:0]const u8{path_z.ptr};
     var args = std.process.Args.Iterator.init(.{ .vector = argv[0..] });
-    try std.testing.expectError(error.LiteCheckFailed, check(allocator, io, &args));
+    try std.testing.expectError(error.LiteCheckFailed, check(null, allocator, io, &args));
 }
 
 test "lite restore publishes staged aflite from aflite source" {
@@ -1937,7 +2082,7 @@ test "lite restore publishes staged aflite from aflite source" {
         try std.testing.expect(std.mem.indexOf(u8, json, "\"inserted\":1") != null);
     }
 
-    try restoreFromSourceFile(allocator, io, src_path, dst_path, false);
+    try restoreFromSourceFile(.{}, allocator, io, src_path, dst_path, false);
     try std.testing.expect(pathExists(io, dst_path));
     try std.testing.expect(!pathExists(io, tmp_path));
 
@@ -2037,7 +2182,7 @@ test "lite backup output restores schema indexes enrichments and documents" {
     try backup(allocator, io, &backup_args);
     try std.testing.expect(pathExists(io, backup_path));
 
-    try restoreFromSourceFile(allocator, io, backup_path, dst_path, false);
+    try restoreFromSourceFile(.{}, allocator, io, backup_path, dst_path, false);
 
     {
         var restored = try LiteDb.open(allocator, dst_path, .status_only);
@@ -2133,7 +2278,7 @@ test "lite backup output restores schema indexes enrichments and documents" {
         var empty_target = try LiteDb.create(allocator, import_path, true);
         empty_target.close();
     }
-    try importPortableIntoExistingLite(allocator, io, backup_path, import_path);
+    try importPortableIntoExistingLite(.{}, allocator, io, backup_path, import_path);
 
     {
         var imported = try LiteDb.open(allocator, import_path, .status_only);
@@ -2166,7 +2311,7 @@ test "lite backup output restores schema indexes enrichments and documents" {
         var target_lock = try antfly.lite.native.lockWriterPath(allocator, locked_import_path);
         defer target_lock.close();
 
-        try std.testing.expectError(error.WouldBlock, importPortableIntoExistingLite(allocator, io, backup_path, locked_import_path));
+        try std.testing.expectError(error.WouldBlock, importPortableIntoExistingLite(.{}, allocator, io, backup_path, locked_import_path));
     }
     try std.testing.expect(!pathExists(io, locked_tmp_path));
     {
@@ -2182,7 +2327,7 @@ test "lite backup output restores schema indexes enrichments and documents" {
         defer allocator.free(json);
         try std.testing.expect(std.mem.indexOf(u8, json, "\"inserted\":1") != null);
     }
-    try std.testing.expectError(error.LiteImportTargetNotEmpty, importPortableIntoExistingLite(allocator, io, backup_path, nonempty_import_path));
+    try std.testing.expectError(error.LiteImportTargetNotEmpty, importPortableIntoExistingLite(.{}, allocator, io, backup_path, nonempty_import_path));
 
     {
         var nonempty = try LiteDb.open(allocator, nonempty_import_path, .query_readonly);
@@ -2222,7 +2367,7 @@ test "lite restore replace fails before truncating active writer target" {
         defer allocator.free(json);
     }
 
-    try std.testing.expectError(error.WouldBlock, restoreFromSourceFile(allocator, io, src_path, dst_path, true));
+    try std.testing.expectError(error.WouldBlock, restoreFromSourceFile(.{}, allocator, io, src_path, dst_path, true));
 
     const live_json = try lookupJson(allocator, &target.db, "doc:target", "");
     defer allocator.free(live_json);
@@ -2265,7 +2410,7 @@ test "lite import from aflite requires replace for existing target" {
         defer allocator.free(json);
     }
 
-    try std.testing.expectError(error.AfliteImportRequiresReplace, importFromSourceFile(allocator, io, src_path, dst_path, false));
+    try std.testing.expectError(error.AfliteImportRequiresReplace, importFromSourceFile(.{}, allocator, io, src_path, dst_path, false));
 
     {
         var target = try LiteDb.open(allocator, dst_path, .query_readonly);
@@ -2275,7 +2420,7 @@ test "lite import from aflite requires replace for existing target" {
         try std.testing.expect(std.mem.indexOf(u8, json, "\"target import survives\"") != null);
     }
 
-    try importFromSourceFile(allocator, io, src_path, dst_path, true);
+    try importFromSourceFile(.{}, allocator, io, src_path, dst_path, true);
 
     {
         var replaced = try LiteDb.open(allocator, dst_path, .query_readonly);
@@ -2315,7 +2460,7 @@ test "lite restore rejects same existing aflite through different path spelling"
         defer allocator.free(json);
     }
 
-    try std.testing.expectError(error.InvalidArguments, restoreFromSourceFile(allocator, io, src_path, alias_path, true));
+    try std.testing.expectError(error.InvalidArguments, restoreFromSourceFile(.{}, allocator, io, src_path, alias_path, true));
 
     var reopened = try LiteDb.open(allocator, src_path, .query_readonly);
     defer reopened.close();
@@ -2349,13 +2494,72 @@ test "lite snapshot rejects same existing aflite through different path spelling
         defer allocator.free(json);
     }
 
-    try std.testing.expectError(error.InvalidArguments, copyStableAfliteToPath(allocator, io, src_path, alias_path, true));
+    try std.testing.expectError(error.InvalidArguments, copyStableAfliteToPath(null, allocator, io, src_path, alias_path, true));
 
     var reopened = try LiteDb.open(allocator, src_path, .query_readonly);
     defer reopened.close();
     const json = try lookupJson(allocator, &reopened.db, "doc:self-snapshot", "");
     defer allocator.free(json);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"self snapshot rejected\"") != null);
+}
+
+test "lite backup refuses to publish a partial database with named tables" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/named.aflite", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    const keyring = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/keys.json", .{tmp.sub_path}, 0);
+    defer a.free(keyring);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"test","keys":[{"id":"test","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const incoming = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/incoming.afb", .{tmp.sub_path});
+    defer a.free(incoming);
+    {
+        var source = try LiteDb.create(a, path, true);
+        defer source.close();
+        var archive: std.ArrayList(u8) = .empty;
+        defer archive.deinit(a);
+        try portable_backup.exportPortable(a, source.db.core.store, &archive);
+        try tmp.dir.writeFile(io, .{ .sub_path = "incoming.afb", .data = archive.items });
+        // Keep the root empty; every user document lives in the named table.
+        const named = try source.backend.runtimeStoreForNamespace("embedded/tables/2");
+        const document_key = try @import("../storage/internal_keys.zig").documentKeyAlloc(a, "confidential");
+        defer a.free(document_key);
+        {
+            var rows = try named.beginWrite();
+            errdefer rows.abort();
+            try rows.put(document_key, "{\"value\":\"preserve\"}");
+            try rows.commit();
+        }
+        var write = try source.backend.native_runtime_store.?.beginWrite();
+        errdefer write.abort();
+        try write.put(@import("../storage/lite/embedded_catalog.zig").key,
+            \\{"next_id":3,"tables":[{"id":2,"name":"patients"}]}
+        );
+        try write.commit();
+        try std.testing.expect(!(try lite_restore_staging.isImportTargetEmpty(a, &source.db)));
+    }
+    try std.testing.expectError(error.LiteImportTargetNotEmpty, importPortableIntoExistingLite(.{}, a, io, incoming, path));
+    try std.testing.expectError(error.UnsupportedEmbeddedLiteTables, lite_restore_staging.stageAfliteRestoreBackupWithOptions(
+        a,
+        path,
+        "destination",
+        "copy",
+        "file:///unused",
+        .{ .staging_dir = std.fs.path.dirname(path) },
+    ));
+    for ([_]bool{ false, true }) |encrypted| {
+        const suffix = if (encrypted) "afe" else "afb";
+        const output = try std.fmt.allocPrintSentinel(a, "{s}.{s}", .{ path, suffix }, 0);
+        defer a.free(output);
+        const argv = [_][*:0]const u8{ path.ptr, "--out", output.ptr, "--keyring", keyring.ptr };
+        var args = std.process.Args.Iterator.init(.{ .vector = argv[0..if (encrypted) @as(usize, 5) else 3] });
+        try std.testing.expectError(error.UnsupportedEmbeddedLiteTables, backup(a, io, &args));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, output, .{}));
+    }
 }
 
 test "lite offline portable backup rejects standalone-adopted artifacts" {
@@ -2443,7 +2647,7 @@ test "lite restore malformed backup leaves target untouched" {
         defer allocator.free(json);
     }
 
-    try std.testing.expectError(error.EndOfStream, restoreFromSourceFile(allocator, io, backup_path, dst_path, true));
+    try std.testing.expectError(error.EndOfStream, restoreFromSourceFile(.{}, allocator, io, backup_path, dst_path, true));
     try std.testing.expect(!pathExists(io, dst_tmp_path));
 
     {
@@ -2454,7 +2658,7 @@ test "lite restore malformed backup leaves target untouched" {
         try std.testing.expect(std.mem.indexOf(u8, json, "\"target survives malformed restore\"") != null);
     }
 
-    try std.testing.expectError(error.Truncated, restoreFromSourceFile(allocator, io, logical_malformed_path, dst_path, true));
+    try std.testing.expectError(error.Truncated, restoreFromSourceFile(.{}, allocator, io, logical_malformed_path, dst_path, true));
     try std.testing.expect(!pathExists(io, dst_tmp_path));
 
     {
@@ -2465,7 +2669,7 @@ test "lite restore malformed backup leaves target untouched" {
         try std.testing.expect(std.mem.indexOf(u8, json, "\"target survives malformed restore\"") != null);
     }
 
-    try std.testing.expectError(error.EndOfStream, restoreFromSourceFile(allocator, io, backup_path, missing_dst_path, false));
+    try std.testing.expectError(error.EndOfStream, restoreFromSourceFile(.{}, allocator, io, backup_path, missing_dst_path, false));
     try std.testing.expect(!pathExists(io, missing_dst_path));
     try std.testing.expect(!pathExists(io, missing_tmp_path));
 }
@@ -2558,7 +2762,7 @@ test "lite status rejects internal bridge aflite files" {
 
     var argv = [_][*:0]const u8{path_z.ptr};
     var args = std.process.Args.Iterator.init(.{ .vector = argv[0..] });
-    try std.testing.expectError(error.TruncatedNativeHeader, status(allocator, std.testing.io, &args));
+    try std.testing.expectError(error.TruncatedNativeHeader, status(null, allocator, std.testing.io, &args));
 }
 
 test "lite writer close syncs unsynced batch before readonly reopen" {
@@ -2715,7 +2919,7 @@ test "lite snapshot copies stable aflite prefix without source tail" {
     try std.testing.expect(!source_report.valid);
     try std.testing.expectEqualStrings("tail_bytes", source_report.issue.?);
 
-    try snapshotStableAflite(allocator, io, src_path, snapshot_path, false);
+    try snapshotStableAflite(null, allocator, io, src_path, snapshot_path, false);
 
     const snapshot_report = try antfly.lite.backend.checkFile(allocator, snapshot_path);
     try std.testing.expect(snapshot_report.valid);
@@ -2865,7 +3069,7 @@ test "lite promote helper stages backup then submits normal restore request" {
     };
 
     var capture = Capture{};
-    var submission = try promoteWithRestore(allocator, src_path, opts, &capture, Capture.restore);
+    var submission = try promoteWithRestore(null, allocator, src_path, opts, &capture, Capture.restore);
     defer submission.deinit(allocator);
     const staged = submission.staged;
 
@@ -2958,7 +3162,7 @@ test "lite import without replace preserves live secrets and deleted scope revis
             if (deleted) _ = try writer.removeOverride("scope", "token", .{ .exact = 1 });
         }
         // CLI dispatch, explicitly without --replace, must reject before staging.
-        try std.testing.expectError(error.LiteImportTargetNotEmpty, importFromSourceFile(alloc, io, backup_path, target_path, false));
+        try std.testing.expectError(error.LiteImportTargetNotEmpty, importFromSourceFile(.{}, alloc, io, backup_path, target_path, false));
         const staged = try restoreTempPathAlloc(alloc, target_path);
         defer alloc.free(staged);
         try std.testing.expect(!pathExists(io, staged));
@@ -2978,7 +3182,7 @@ test "lite import without replace preserves live secrets and deleted scope revis
             try std.testing.expect((try target.db.lookup(alloc, "document", .{})) == null);
         }
         // Deliberate whole-file replacement retains its existing CLI semantics.
-        try importFromSourceFile(alloc, io, backup_path, target_path, true);
+        try importFromSourceFile(.{}, alloc, io, backup_path, target_path, true);
         var replaced = try LiteDb.open(alloc, target_path, .status_only);
         defer replaced.close();
         try std.testing.expect(!try replaced.backend.native_docstore.?.file.hasSecretState());

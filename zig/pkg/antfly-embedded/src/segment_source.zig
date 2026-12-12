@@ -296,6 +296,20 @@ pub const Source = union(enum) {
         };
     }
 
+    /// Single-reader, buffered access to one open file. The caller owns the
+    /// reader, its buffer and its file until all reads finish.
+    pub fn borrowedFileReader(reader: *std.Io.File.Reader, length: u64) Source {
+        return .{ .ranges = .{ .ptr = reader, .length = length, .read_into = readFileRange, .close = closeBorrowedFile } };
+    }
+
+    fn readFileRange(ptr: *anyopaque, offset: u64, bytes: []u8) anyerror!void {
+        const reader: *std.Io.File.Reader = @ptrCast(@alignCast(ptr));
+        try reader.seekTo(offset);
+        try reader.interface.readSliceAll(bytes);
+    }
+
+    fn closeBorrowedFile(_: *anyopaque) void {}
+
     pub fn close(self: *Source) void {
         switch (self.*) {
             .contiguous => {},

@@ -65,7 +65,7 @@ pub const Bound = struct {
         @memset(out, .{});
         for (self.required) |ordinal| {
             const cell = try row.cell(self.columns[ordinal].name);
-            out[ordinal] = try @import("describe.zig").coerceDatumTyped(alloc, cell, scalar.columnType(self.columns[ordinal]));
+            out[ordinal] = try @import("describe.zig").coerceStorageDatumTyped(alloc, cell, scalar.columnType(self.columns[ordinal]));
         }
         return out;
     }
@@ -78,7 +78,7 @@ pub const Bound = struct {
         @memset(out, .{});
         for (self.required) |ordinal| {
             const cell = try page.cell(alloc, index, self.columns[ordinal].name);
-            out[ordinal] = try @import("describe.zig").coerceDatumTyped(alloc, cell, scalar.columnType(self.columns[ordinal]));
+            out[ordinal] = try @import("describe.zig").coerceStorageDatumTyped(alloc, cell, scalar.columnType(self.columns[ordinal]));
         }
         return out;
     }
@@ -383,7 +383,7 @@ fn bindDescriptors(alloc: Allocator, table: ?catalog.Table, statement: ast.State
 }
 
 fn needsAssignmentProgram(column: catalog.Column, literal: ast.Value, expression: ?*const ast.Scalar, typed_parameters: bool) bool {
-    return expression != null or (typed_parameters and literal == .parameter) or
+    return expression != null or (literal == .parameter and (typed_parameters or column.type == .bytea)) or
         (column.type == .array and literal == .string) or
         (column.type == .number and column.element_type == .numeric);
 }
@@ -680,6 +680,28 @@ test "SQL NUMERIC target context preserves integral expression errors before ass
 
 test "SQL array assignments prepare unknown literals and precise parameters once with no row scratch" {
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, arrayAssignmentBindingScenario, .{});
+}
+
+test "SQL BYTEA update retains the typed payload from the parameter frame" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const table: catalog.Table = .{ .id = 1, .physical_name = "items", .schema_version = 1, .columns = &.{
+        .{ .name = "payload", .path = "payload", .type = .bytea, .nullable = false },
+    } };
+    var compiled = try @import("compiler.zig").compile(a, "UPDATE items SET payload=$1 WHERE _id='row'", .{});
+    defer compiled.deinit();
+    const invocation = try @import("parameter_binding.zig").Invocation.initLeaky(scratch, 1);
+    defer if (invocation.frame) |*frame| frame.deinit();
+    var parameters = [_]?ast.ColumnType{.bytea};
+    const bound = try bindWithInvocation(scratch, table, compiled.statement, &parameters, null, &.{}, invocation);
+    const bytes: scalar.ByteaValue = .{ .bytes = "\x00\xff\x80" };
+    try invocation.prepareNativeOrJson(a, &.{.null}, &.{scalar.Datum.typedBytes(&bytes)}, .{});
+    const program = bound.assignments[0] orelse return error.TestUnexpectedResult;
+    const result = try program.evaluate(scratch, &.{}, &.{}, .{});
+    try std.testing.expect(!result.sql_null);
+    try std.testing.expectEqualStrings(bytes.bytes, result.bytes().?);
 }
 
 test "SQL undeclared repeated array assignment parameters retain one consistent target identity" {

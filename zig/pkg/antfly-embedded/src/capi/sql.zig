@@ -107,7 +107,8 @@ pub fn Adapter(comptime native: type) type {
         graph_parameters: []const std.json.Value = &.{},
 
         pub fn backend(self: *Self) catalog.Backend {
-            return .{ .execution_io = self.db.backend_runtime.io(), .ptr = self, .supports_search_relations = true, .supports_expression_access_hints = self.transaction == null or !self.transaction.?.active, .predicate_only_mutations = true, .vtable = &.{ .resolve_conflict_owners = resolveConflictOwners, .generate_row_id = generateRowId, .resolve = resolve, .resolve_graph = resolveGraph, .scan = scan, .supports_scan_order = true, .open_scan = open, .open_statement = openStatement, .mutate = mutate, .mutate_prepared = mutate, .prepare_mutations = prepareMutations, .checkpoint = checkpoint, .ddl = ddl } };
+            const managed_enrollment = if (self.handle) |root| root.owned_lite_backend == null and root.protected_authority != null else false;
+            return .{ .execution_io = self.db.backend_runtime.io(), .ptr = self, .supports_managed_table_enrollment = managed_enrollment, .supports_search_relations = true, .supports_expression_access_hints = self.transaction == null or !self.transaction.?.active, .predicate_only_mutations = true, .vtable = &.{ .resolve_conflict_owners = resolveConflictOwners, .generate_row_id = generateRowId, .resolve = resolve, .resolve_graph = resolveGraph, .scan = scan, .supports_scan_order = true, .open_scan = open, .open_statement = openStatement, .mutate = mutate, .mutate_prepared = mutate, .prepare_mutations = prepareMutations, .checkpoint = checkpoint, .ddl = ddl } };
         }
 
         fn selected(self: *Self, name: []const u8) !Self {
@@ -125,6 +126,8 @@ pub fn Adapter(comptime native: type) type {
             switch (request) {
                 .create_table => |create| {
                     if (create.name.database != null or (create.name.namespace != null and !std.mem.eql(u8, create.name.namespace.?, "public")) or create.tablespace != null) return error.UnsupportedSqlExecution;
+                    if (create.managed_cluster_enrollment != null) return error.UnsupportedSqlExecution;
+                    if (create.managed_enrollment) return createEnrolledTable(handle, allocators.result, create);
                     @import("tables.zig").create(handle, create.name.table, create.schema_json, create.if_not_exists) catch |err| switch (err) {
                         error.SqlDdlPending => return .{ .mutation_outcome = .committed_pending },
                         else => return err,
@@ -141,6 +144,31 @@ pub fn Adapter(comptime native: type) type {
                 else => return error.UnsupportedSqlExecution,
             }
             return .{};
+        }
+
+        fn createEnrolledTable(handle: *@import("handles.zig").Handle, a: std.mem.Allocator, create: catalog.CreateTableDefinition) !catalog.DdlOutcome {
+            const tables = @import("tables.zig");
+            const authority = handle.protected_authority orelse return error.Forbidden;
+            try tables.loadCatalog(handle);
+            const id = if (handle.pending_enrollments.get(create.name.table)) |reserved| reserved.value.protection.policy.table_id else handle.embedded_next_table_id;
+            // Allocate the complete client receipt before submitting CREATE.
+            var receipt = try catalog.DdlReceipt.initPending(a, authority.options.database, "public", create.name.table, id, 0);
+            errdefer {
+                a.free(receipt.database);
+                a.free(receipt.namespace);
+                a.free(receipt.table);
+                a.free(receipt.table_id);
+            }
+            const hex = try a.alloc(u8, 32);
+            errdefer a.free(hex);
+            try tables.create(handle, create.name.table, create.schema_json, create.if_not_exists);
+            const record = handle.protected_records.get(id) orelse return error.SqlMutationOutcomeUnknown;
+            const pinned = record.value.enrolled_file_id orelse return error.SqlMutationOutcomeUnknown;
+            @memcpy(hex, &std.fmt.bytesToHex(pinned, .lower));
+            receipt.enrolled_file_id = hex;
+            receipt.schema_version = if (record.value.relational_schema != null) 1 else 0;
+            receipt.state = .ready;
+            return .{ .receipt = receipt };
         }
 
         fn ownsIndex(db: *DB, alloc: std.mem.Allocator, name: []const u8) !bool {

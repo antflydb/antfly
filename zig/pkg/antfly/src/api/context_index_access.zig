@@ -1,0 +1,256 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+const std = @import("std");
+const context_host = @import("context_host.zig");
+const indexes = @import("indexes.zig");
+const tables_api = @import("tables.zig");
+const local = @import("antfly_local_sources");
+const db = local.storage_db_types;
+const ctx = local.storage_db_enrichment_context_sources;
+const Allocator = std.mem.Allocator;
+
+fn same(lhs: []const u8, rhs: []const u8) bool {
+    return std.mem.eql(u8, lhs, rhs);
+}
+
+fn usesIndex(request: db.SearchRequest, name: []const u8, config: std.json.Value) bool {
+    return switch (indexes.inferIndexType(name, config) orelse return false) {
+        .full_text => blk: {
+            for (request.full_text_queries) |search| if (same(name, search.index_name)) break :blk true;
+            if (!tables_api.queryNeedsPrimaryTextIndex(request) and request.filter_text == null and request.exclusion_text == null and request.doc_filter_bindings.len == 0) break :blk false;
+            const requested = request.index_name orelse request.primary_text_index_name orelse break :blk true;
+            break :blk same(name, requested) or same(name, request.primary_text_index_name orelse requested);
+        },
+        .embeddings => blk: {
+            for (request.dense_queries) |search| if (same(name, search.index_name)) break :blk true;
+            for (request.sparse_queries) |search| if (same(name, search.index_name)) break :blk true;
+            if (request.dense == null and request.sparse == null) break :blk false;
+            break :blk same(name, request.index_name orelse name);
+        },
+        .graph => blk: {
+            if (request.query == .graph and same(name, request.query.graph.index_name)) break :blk true;
+            for (request.graph_queries) |search| if (same(name, search.query.index_name)) break :blk true;
+            for (request.graph_metric_queries) |search| if (same(name, search.query.index_name)) break :blk true;
+            if (request.graph_metric_rerank) |search| if (same(name, search.index_name)) break :blk true;
+            break :blk false;
+        },
+        .algebraic, .relational => false,
+    };
+}
+
+pub const Selection = struct {
+    roots: []const []const u8 = &.{},
+    index_fences: []const db.IndexAliasFence = &.{},
+};
+
+/// Root producers selected by the already bound public search request. The
+/// request's active text index and resolved physical alias names are used
+/// instead of interpreting public index selectors a second time.
+pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchRequest) !Selection {
+    if (indexes_json.len == 0) return .{};
+    const catalog = try std.json.parseFromSliceLeaky(std.json.Value, a, indexes_json, .{});
+    if (catalog != .object) return error.InvalidTableIndexMetadata;
+    var roots: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var fences: std.ArrayListUnmanaged(db.IndexAliasFence) = .empty;
+    var configs = catalog.object.iterator();
+    while (configs.next()) |entry| {
+        const name = entry.key_ptr.*;
+        const config = entry.value_ptr.*;
+        if (!usesIndex(request, name, config)) continue;
+        const kind = indexes.inferIndexType(name, config) orelse continue;
+        var names: [64][]const u8 = undefined;
+        const sources = indexes.configuredArtifactSourceNames(name, config, kind, &names);
+        for (sources) |artifact| try roots.put(a, artifact, {});
+        if (sources.len == 0) continue;
+        const incarnation = local.api_coverage_policy.incarnation(config) orelse continue;
+        for (request.index_alias_fences) |existing| {
+            if (!same(existing.name, name)) continue;
+            if (existing.incarnation != incarnation) return error.CatalogGenerationChanged;
+            break;
+        } else try fences.append(a, .{ .name = name, .incarnation = incarnation });
+    }
+
+    const projection = local.storage_db_query_projection.buildSearchFieldSelectionPlan(request).special;
+    if (projection.all_artifacts or projection.all_chunks or projection.all_embeddings or request.hierarchy_children != null) {
+        const declarations = try indexes.collectArtifactEnrichmentsFromTableIndexesJson(a, indexes_json);
+        for (declarations) |config| {
+            const all = projection.all_artifacts or projection.all_chunks or projection.all_embeddings;
+            if (all or same(config.name, request.hierarchy_children.?.artifact_name orelse config.name))
+                try roots.put(a, config.name, {});
+        }
+    }
+    return .{ .roots = roots.keys(), .index_fences = fences.items };
+}
+
+const Visit = struct { table: u64, name: []const u8 };
+pub const ProducerArtifacts = struct {
+    table: context_host.TableInfo,
+    artifacts: []const []const u8,
+};
+
+pub const ProducerScope = struct {
+    source_tables: []const []const u8,
+    upstream_source_tables: []const []const u8,
+    owner_artifacts: []const []const u8,
+    upstream: []const ProducerArtifacts,
+};
+
+/// Collect the current source audience of selected producers. A resource can
+/// be reached via a local producer input, a contextual artifact reference,
+/// or a source's ranked retrieval or generated graph. Mark nodes when
+/// queued to bound work even if declarations span cycles.
+pub fn producerScopeAlloc(
+    a: Allocator,
+    tables: []const context_host.TableInfo,
+    owner: context_host.TableInfo,
+    roots: []const []const u8,
+) !ProducerScope {
+    const Walk = struct {
+        alloc: Allocator,
+        visited: std.AutoHashMapUnmanaged(u64, std.StringHashMapUnmanaged(void)) = .empty,
+        pending: std.ArrayListUnmanaged(Visit) = .empty,
+        configs: std.AutoHashMapUnmanaged(u64, []const db.EnrichmentConfig) = .empty,
+
+        fn push(self: *@This(), table: u64, name: []const u8) !void {
+            const entry = try self.visited.getOrPut(self.alloc, table);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            if ((try entry.value_ptr.getOrPut(self.alloc, name)).found_existing) return;
+            try self.pending.append(self.alloc, .{ .table = table, .name = name });
+        }
+
+        fn declarations(self: *@This(), table: context_host.TableInfo) ![]const db.EnrichmentConfig {
+            const entry = try self.configs.getOrPut(self.alloc, table.table_id);
+            if (!entry.found_existing)
+                entry.value_ptr.* = try indexes.collectArtifactEnrichmentsFromTableIndexesJson(self.alloc, table.indexes_json);
+            return entry.value_ptr.*;
+        }
+    };
+    var walk: Walk = .{ .alloc = a };
+    var source_tables: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var upstream_source_tables: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var by_id: std.AutoHashMapUnmanaged(u64, context_host.TableInfo) = .empty;
+    for (tables) |table| try by_id.put(a, table.table_id, table);
+    for (roots) |name| try walk.push(owner.table_id, name);
+
+    while (walk.pending.pop()) |node| {
+        const table = by_id.get(node.table) orelse return error.ContextSourceTableUnavailable;
+        const is_root = node.table == owner.table_id and for (roots) |name| {
+            if (same(name, node.name)) break true;
+        } else false;
+        for (try walk.declarations(table)) |config| {
+            if (!same(config.name, node.name)) continue;
+            if (config.source_artifact_name.len != 0) try walk.push(node.table, config.source_artifact_name);
+            if (config.context_sources_json.len == 0) continue;
+            var declaration = try ctx.parseStoredJson(a, config.context_sources_json);
+            defer declaration.deinit();
+            for (declaration.sources) |source| {
+                const target_id = if (source.table_id.len == 0) node.table else context_host.parseIdentity(source.table_id) orelse return error.ContextSourceTableUnavailable;
+                const target = by_id.get(target_id) orelse return error.ContextSourceTableUnavailable;
+                try source_tables.put(a, target.name, {});
+                if (!is_root) try upstream_source_tables.put(a, target.name, {});
+                for (source.artifact_names) |artifact| try walk.push(target_id, try a.dupe(u8, artifact));
+                if (source.kind == .search or (source.kind == .graph and source.graph.include_generated)) {
+                    // Ranked and generated-edge contexts can read through an
+                    // index. Include its table's producer audience until those
+                    // requests carry an exact upstream publication set.
+                    for (try walk.declarations(target)) |upstream| try walk.push(target_id, upstream.name);
+                }
+            }
+        }
+    }
+    var owner_artifacts: []const []const u8 = &.{};
+    var upstream: std.ArrayListUnmanaged(ProducerArtifacts) = .empty;
+    // Catalog order is stable for a captured table set. Each shard read
+    // receives that table's own sorted set of physical producer names.
+    for (tables) |table| {
+        const visited = walk.visited.get(table.table_id) orelse continue;
+        const artifacts = try a.alloc([]const u8, visited.count());
+        var keys = visited.keyIterator();
+        for (artifacts) |*name| name.* = keys.next().?.*;
+        std.mem.sort([]const u8, artifacts, {}, lessThan);
+        if (table.table_id == owner.table_id) {
+            owner_artifacts = artifacts;
+        } else try upstream.append(a, .{ .table = table, .artifacts = artifacts });
+    }
+    return .{ .source_tables = source_tables.keys(), .upstream_source_tables = upstream_source_tables.keys(), .owner_artifacts = owner_artifacts, .upstream = upstream.items };
+}
+
+pub fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+    return std.mem.lessThan(u8, lhs, rhs);
+}
+
+test "auth row filter search scopes follow registered artifact producer inputs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var context = try ctx.parsePublicJson(a,
+        \\{"peer":{"document":{"key_from":"/peer"},"fields":["body"]}}
+    , "");
+    defer context.deinit();
+    const stored = try context.canonicalJsonAlloc(a);
+    const catalog = try std.fmt.allocPrint(a,
+        \\{{"plain":{{"type":"full_text","field":"body"}},"derived":{{"type":"full_text","sources":[{{"artifact":"chunks","field":"text"}}]}},
+        \\"enrichments":[{{"name":"chunks","kind":"chunk","source_artifact_name":"summary","field":"body","chunk_size":64}},
+        \\{{"name":"summary","kind":"asset","field":"body","context_sources_json":{f}}}]}}
+    , .{std.json.fmt(stored, .{})});
+    const table: context_host.TableInfo = .{ .table_id = 10, .name = "docs", .indexes_json = catalog };
+    var query: db.SearchRequest = .{
+        .index_name = "derived",
+        .full_text = .{ .match = .{ .field = "text", .text = "example" } },
+    };
+    const selected = try selectAlloc(a, catalog, query);
+    try std.testing.expectEqual(@as(usize, 1), selected.roots.len);
+    try std.testing.expectEqualStrings("chunks", selected.roots[0]);
+    const producers = try producerScopeAlloc(a, &.{table}, table, selected.roots);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"docs"}), producers.source_tables);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "chunks", "summary" }), producers.owner_artifacts);
+    try std.testing.expectEqual(@as(usize, 0), producers.upstream.len);
+
+    query.index_name = "plain";
+    const ordinary = try selectAlloc(a, catalog, query);
+    try std.testing.expectEqual(@as(usize, 0), ordinary.roots.len);
+}
+
+test "auth row filter search scopes retain historical producer names on upstream tables" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var declaration = try ctx.parsePublicJson(a,
+        \\{"peer":{"document":{"table":"peers","key_from":"/peer"},"fields":["_artifacts.upstream-summary"]}}
+    , "");
+    defer declaration.deinit();
+    @constCast(&declaration.sources[0]).table_id = "srv:20";
+    const stored = try declaration.canonicalJsonAlloc(a);
+    const table: context_host.TableInfo = .{
+        .table_id = 10,
+        .name = "docs",
+        .indexes_json = try std.fmt.allocPrint(a, "{{\"enrichments\":[{{\"name\":\"summary\",\"kind\":\"asset\",\"field\":\"body\",\"context_sources_json\":{f}}}]}}", .{std.json.fmt(stored, .{})}),
+    };
+    const peer: context_host.TableInfo = .{
+        .table_id = 20,
+        .name = "peers",
+        .indexes_json =
+        \\{"enrichments":[{"name":"upstream-summary","kind":"asset","field":"body","source_artifact_name":"legacy-summary"}]}
+        ,
+    };
+    const producers = try producerScopeAlloc(a, &.{ table, peer }, table, &.{"summary"});
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"peers"}), producers.source_tables);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"summary"}), producers.owner_artifacts);
+    try std.testing.expectEqual(@as(usize, 1), producers.upstream.len);
+    try std.testing.expectEqual(@as(u64, 20), producers.upstream[0].table.table_id);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "legacy-summary", "upstream-summary" }), producers.upstream[0].artifacts);
+}

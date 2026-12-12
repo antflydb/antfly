@@ -26,6 +26,8 @@ const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const native_artifact_sink = @import("../native_artifact_sink.zig");
 const lsm_backend = @import("../lsm_backend/mod.zig");
+const wal_checkpoint = @import("../lsm_backend/wal_checkpoint.zig");
+const directory_key = @import("../../common/directory_key.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -66,6 +68,11 @@ pub const ProjectionArtifactState = enum {
     complete,
     repair_required,
 };
+
+pub const writeUnpublishedManagedPrimary = @import("managed_primary_transfer.zig").writeUnpublished;
+pub const republishManagedPrimary = @import("managed_primary_transfer.zig").republish;
+pub const verifyManagedPrimaryCheckpoint = @import("managed_primary_transfer.zig").verifyCheckpoint;
+pub const verifyManagedIndexCheckpoint = @import("managed_primary_transfer.zig").verifyIndexCheckpoint;
 
 pub const Origin = @import("native_backup_origin.zig").Origin;
 pub const InstalledOrigin = @import("native_backup_origin.zig").Installation;
@@ -204,6 +211,7 @@ pub const LoadedManifest = struct {
 /// occurs only after mutation admission reopens.
 pub const ExplicitPinSpec = struct {
     relative_path: []const u8,
+    expected_immutable_file: ?lsm_backend.storage_io.NativeFileIdentity = null,
     source: union(enum) {
         immutable_file: []const u8,
         committed_prefix: struct {
@@ -550,7 +558,9 @@ pub fn pinExplicitArtifacts(
             .immutable_file => |source_path| blk: {
                 const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ pin_root, relative });
                 pinned_path = path;
-                break :blk .{ .pinned_file = .{ .path = path, .stat = try pinArtifactFile(io, source_path, path) } };
+                const stat = try pinArtifactFile(io, source_path, path);
+                if (spec.expected_immutable_file) |expected| try expected.verifyLink(io, path);
+                break :blk .{ .pinned_file = .{ .path = path, .stat = stat } };
             },
             .committed_prefix => |prefix| blk: {
                 const reader = try prefix.storage.beginStableSequentialRead(alloc, prefix.path);
@@ -842,13 +852,15 @@ fn writeManifestFromArtifacts(
             .projection_name = artifact.projection_name,
         };
     }
-    const encoded = try std.json.Stringify.valueAlloc(alloc, Manifest{
+    const manifest = Manifest{
         .format_version = format_version,
         .capture_target_sequence = capture_target_sequence,
         .artifacts = manifest_artifacts,
         .projections = projections,
         .primary = primary,
-    }, .{});
+    };
+    try validatePrimaryInventory(&manifest);
+    const encoded = try std.json.Stringify.valueAlloc(alloc, manifest, .{});
     defer alloc.free(encoded);
     try ensureActive(cancellation);
     if (encoded.len > max_manifest_bytes) return error.NativeBackupManifestTooLarge;
@@ -938,7 +950,7 @@ pub fn validateAndMaterializeWithCancellation(
         defer alloc.free(source);
         const destination = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ destination_root, artifact.install_path });
         defer alloc.free(destination);
-        _ = try copyFileDurableCancellable(io, source, destination, cancellation);
+        _ = try copyArtifact(io, source, destination, cancellation, null, artifact);
     }
     return loaded;
 }
@@ -1121,7 +1133,7 @@ fn validatePrimary(primary: Primary) !void {
     const supported = (std.mem.eql(u8, primary.artifact_format, "antfly-kv-stream") and
         primary.artifact_version == 2) or
         (std.mem.eql(u8, primary.artifact_format, "antfly-lsm-checkpoint") and
-            primary.artifact_version == 1);
+            (primary.artifact_version >= 1 and primary.artifact_version <= wal_checkpoint.directory_aes_version));
     if (!supported or primary.source_backend.len == 0 or
         (std.mem.eql(u8, primary.artifact_format, "antfly-lsm-checkpoint") and
             !std.mem.eql(u8, primary.source_backend, "lsm")))
@@ -1130,10 +1142,28 @@ fn validatePrimary(primary: Primary) !void {
     }
 }
 
+pub fn isLogical(manifest: *const Manifest) bool {
+    return std.mem.eql(u8, manifest.primary.artifact_format, "antfly-kv-stream");
+}
+
+pub fn isSourceVectorPath(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "source-vectors/");
+}
+
+pub fn hasSourceVectors(manifest: *const Manifest) bool {
+    for (manifest.artifacts) |artifact| {
+        if (isSourceVectorPath(artifact.path)) return true;
+    }
+    return false;
+}
+
 fn validatePrimaryInventory(manifest: *const Manifest) !void {
     const physical = std.mem.eql(u8, manifest.primary.artifact_format, "antfly-lsm-checkpoint");
     const has_store = manifestContainsArtifact(manifest, "store.bin");
     const has_lsm_manifest = manifestContainsArtifact(manifest, primary_lsm_directory_name ++ "/manifest.bin");
+    const key_path = primary_lsm_directory_name ++ "/" ++ directory_key.basename;
+    const managed = physical and wal_checkpoint.isManagedVersion(manifest.primary.artifact_version);
+    if (manifestContainsArtifact(manifest, key_path) != managed) return error.InvalidNativeBackupManifest;
     if (physical) {
         if (has_store or !has_lsm_manifest) return error.InvalidNativeBackupManifest;
     } else if (!has_store or has_lsm_manifest) {
@@ -1142,9 +1172,34 @@ fn validatePrimaryInventory(manifest: *const Manifest) !void {
 
     for (manifest.artifacts) |artifact| {
         if (!std.mem.startsWith(u8, artifact.path, primary_lsm_directory_name ++ "/")) continue;
+        if (std.mem.eql(u8, artifact.path, key_path)) {
+            if (artifact.size_bytes == 0 or artifact.size_bytes > directory_key.max_envelope_bytes) return error.InvalidNativeBackupManifest;
+            continue;
+        }
         if (!physical or !validLsmCheckpointArtifactPath(artifact.path))
             return error.InvalidNativeBackupManifest;
     }
+}
+
+test "directory native checkpoint inventory requires the bounded wrapped key for managed versions" {
+    var files = [_]Artifact{
+        .{ .path = "primary-lsm/" ++ directory_key.basename, .role = .primary, .size_bytes = 256, .sha256 = "", .projection_name = "" },
+        .{ .path = "primary-lsm/manifest.bin", .role = .primary, .size_bytes = 128, .sha256 = "", .projection_name = "" },
+    };
+    var manifest = Manifest{ .format_version = format_version, .capture_target_sequence = 0, .artifacts = &files, .projections = &.{}, .primary = .{ .source_backend = "lsm", .artifact_format = "antfly-lsm-checkpoint", .artifact_version = wal_checkpoint.managed_directory_version } };
+    try validatePrimaryInventory(&manifest);
+    files[0].size_bytes = directory_key.max_envelope_bytes + 1;
+    try std.testing.expectError(error.InvalidNativeBackupManifest, validatePrimaryInventory(&manifest));
+    files[0].size_bytes = 256;
+    manifest.artifacts = files[1..];
+    try std.testing.expectError(error.InvalidNativeBackupManifest, validatePrimaryInventory(&manifest));
+    manifest.primary.artifact_version = 4;
+    try validatePrimaryInventory(&manifest);
+    manifest.primary.artifact_version = wal_checkpoint.directory_aes_version;
+    try validatePrimary(manifest.primary);
+    try validatePrimaryInventory(&manifest);
+    manifest.artifacts = &files;
+    try std.testing.expectError(error.InvalidNativeBackupManifest, validatePrimaryInventory(&manifest));
 }
 
 fn validLsmCheckpointArtifactPath(path: []const u8) bool {
@@ -1376,21 +1431,23 @@ fn ensureActive(cancellation: CancellationToken) !void {
     if (cancellation.isCancelled()) return error.Canceled;
 }
 
-fn copyFileDurableCancellable(
-    io: Io,
-    source_path: []const u8,
-    destination_path: []const u8,
-    cancellation: CancellationToken,
-) !u64 {
-    return try copyFileDurableCancellableWithSink(io, source_path, destination_path, cancellation, null);
-}
-
 pub fn copyFileDurableCancellableWithSink(
     io: Io,
     source_path: []const u8,
     destination_path: []const u8,
     cancellation: CancellationToken,
     sink: ?native_artifact_sink.Sink,
+) !u64 {
+    return copyArtifact(io, source_path, destination_path, cancellation, sink, null);
+}
+
+fn copyArtifact(
+    io: Io,
+    source_path: []const u8,
+    destination_path: []const u8,
+    cancellation: CancellationToken,
+    sink: ?native_artifact_sink.Sink,
+    expected: ?Artifact,
 ) !u64 {
     if (std.fs.path.dirname(destination_path)) |parent| try fs_paths.createDirPathPortable(io, parent);
     var source = if (std.fs.path.isAbsolute(source_path))
@@ -1400,8 +1457,10 @@ pub fn copyFileDurableCancellableWithSink(
     defer source.close(io);
     const initial = try source.stat(io);
     if (initial.kind != .file) return error.UnsupportedFileType;
+    if (expected) |artifact| if (initial.size != artifact.size_bytes) return error.NativeBackupArtifactIntegrityMismatch;
 
     var destination = try fs_paths.createFilePortable(io, destination_path, .{ .truncate = true });
+    errdefer if (expected != null) std.Io.Dir.cwd().deleteFile(io, destination_path) catch {};
     defer destination.close(io);
     var writer_buffer: [64 * 1024]u8 = undefined;
     var writer = destination.writer(io, &writer_buffer);
@@ -1414,7 +1473,7 @@ pub fn copyFileDurableCancellableWithSink(
         const read = try source.readPositionalAll(io, buffer[0..wanted], offset);
         if (read != wanted) return error.SourceFileChanged;
         try writer.interface.writeAll(buffer[0..read]);
-        hasher.update(buffer[0..read]);
+        if (sink != null or expected != null) hasher.update(buffer[0..read]);
         offset += read;
     }
     try writer.end();
@@ -1422,12 +1481,16 @@ pub fn copyFileDurableCancellableWithSink(
     const final = try source.stat(io);
     if (final.size != initial.size or !std.meta.eql(final.mtime, initial.mtime))
         return error.SourceFileChanged;
-    try destination.sync(io);
-    if (sink) |active| {
-        var digest: [Sha256.digest_length]u8 = undefined;
+    var digest: [Sha256.digest_length]u8 = undefined;
+    if (sink != null or expected != null) {
         hasher.final(&digest);
-        try active.record(destination_path, initial.size, digest);
+        // The copy opens the source again after inventory preflight. Compare
+        // the bytes actually written before accepting the staged artifact.
+        if (expected) |artifact| if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), artifact.sha256))
+            return error.NativeBackupArtifactIntegrityMismatch;
     }
+    try destination.sync(io);
+    if (sink) |active| try active.record(destination_path, initial.size, digest);
     const parent = std.fs.path.dirname(destination_path) orelse if (std.fs.path.isAbsolute(destination_path)) "/" else ".";
     try fs_paths.syncDirPortable(io, parent);
     return initial.size;
@@ -1613,6 +1676,9 @@ test "explicit native generation pin keeps immutable files and exact WAL prefix"
     _ = try writeFileDurable(std.testing.io, segment, "immutable-generation");
     _ = try writeFileDurable(std.testing.io, wal, "committed-uncommitted-tail");
 
+    var mapping = try native_storage.storage().mapFreshImmutableArtifact(alloc, segment, .preserve_cached);
+    defer mapping.deinit();
+    const expected_inode = try lsm_backend.storage_io.mappedFileIdentity(mapping);
     var pinned = try pinExplicitArtifacts(alloc, std.testing.io, pin_root, &.{
         .{
             .relative_path = "indexes/dense/posting-segments/CURRENT",
@@ -1621,6 +1687,7 @@ test "explicit native generation pin keeps immutable files and exact WAL prefix"
         .{
             .relative_path = "indexes/dense/posting-segments/segment-1.afps",
             .source = .{ .immutable_file = segment },
+            .expected_immutable_file = expected_inode,
         },
         .{
             .relative_path = "indexes/dense/posting-segments/wal-1.afpw",
@@ -1643,6 +1710,14 @@ test "explicit native generation pin keeps immutable files and exact WAL prefix"
     // the selected inode while corpus copying runs outside admission.
     try std.Io.Dir.cwd().deleteFile(std.testing.io, segment);
     _ = try writeFileDurable(std.testing.io, segment, "replacement");
+    const late_pin = try std.fmt.allocPrint(alloc, "{s}/late-pin", .{root});
+    defer alloc.free(late_pin);
+    try std.testing.expectError(error.SourceFileChanged, pinExplicitArtifacts(alloc, std.testing.io, late_pin, &.{.{
+        .relative_path = "indexes/segment",
+        .source = .{ .immutable_file = segment },
+        .expected_immutable_file = expected_inode,
+    }}, .none));
+    try std.testing.expect(!try pathExists(std.testing.io, late_pin));
     try std.Io.Dir.cwd().deleteFile(std.testing.io, wal);
     _ = try writeFileDurable(std.testing.io, wal, "replacement-wal");
     _ = try pinned.materialize(snapshot, .none);
@@ -1926,6 +2001,29 @@ test "native materialization receipts construct the manifest in one corpus pass"
     Sha256.hash("dense-receipt", &expected_digest, .{});
     const expected_hex = std.fmt.bytesToHex(expected_digest, .lower);
     try std.testing.expectEqualStrings(&expected_hex, loaded.value().artifacts[0].sha256);
+}
+
+test "native restore verifies the artifact digest of the bytes copied into staging" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const source = try std.fs.path.join(a, &.{ root, "source" });
+    defer a.free(source);
+    const destination = try std.fs.path.join(a, &.{ root, "staged" });
+    defer a.free(destination);
+    const payload = "retained bytes";
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(payload, &digest, .{});
+    const sha256 = std.fmt.bytesToHex(digest, .lower);
+    const artifact = Artifact{ .path = "source", .size_bytes = payload.len, .sha256 = &sha256, .role = .primary, .projection_name = "" };
+    try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = payload });
+    try std.testing.expectEqual(@as(u64, payload.len), try copyArtifact(io, source, destination, .none, null, artifact));
+    try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = "replaced bytes" });
+    try std.testing.expectError(error.NativeBackupArtifactIntegrityMismatch, copyArtifact(io, source, destination, .none, null, artifact));
+    try std.testing.expect(!try pathExists(io, destination));
 }
 
 test "native generation projection inventory is complete and revision exact" {

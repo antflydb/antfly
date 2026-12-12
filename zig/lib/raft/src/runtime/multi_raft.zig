@@ -67,6 +67,7 @@ pub const RuntimeConfig = struct {
     max_apply_tasks_per_round: usize = std.math.maxInt(usize),
     applied_log_retained_entries: u64 = 4096,
     applied_log_compaction_min_interval_entries: u64 = 4096,
+    /// Only compact a stable group with one replica, including no learners.
     applied_log_compaction_single_node_only: bool = true,
 };
 
@@ -670,7 +671,7 @@ pub const MultiRaft = struct {
         // failure intentionally leaves retryable admission debt for restart or
         // reconciliation instead of an untracked live replica.
         try self.persistReplicaRecord(desc);
-        return try self.installReplicaDescriptor(desc);
+        return try self.installReplicaDescriptor(desc, null);
     }
 
     /// Publishes a descriptor whose admission is owned by an outer durable
@@ -678,8 +679,99 @@ pub const MultiRaft = struct {
     /// it deliberately cannot write the runtime's optional standalone catalog.
     pub fn installDurableReplica(self: *MultiRaft, desc: replica_mod.ReplicaDescriptor) !replica_mod.EnsureReplicaResult {
         try self.validateReplicaAdmission(desc);
-        return try self.installReplicaDescriptor(desc);
+        return try self.installReplicaDescriptor(desc, null);
     }
+
+    /// Downloads a checkpoint before a durable catalog publishes its replica.
+    /// Only atomic byte admission and the transport are used during this phase.
+    /// The result owns the locator used to qualify its downloaded bytes.
+    pub fn prepareBootstrapSnapshot(self: *MultiRaft, desc: replica_mod.ReplicaDescriptor) !PreparedBootstrap {
+        const bootstrap = switch (desc.bootstrap) {
+            .fetch_snapshot => |value| value,
+            else => return error.InvalidSnapshotBootstrap,
+        };
+        if (!bootstrap.fetch_immediately) return error.InvalidSnapshotBootstrap;
+        const pinned = try bootstrap.clone(self.alloc);
+        var prepared: PreparedBootstrap = .{
+            .owner = self,
+            .to = desc.group.local_node_id,
+            .request = .{ .group_id = desc.group.group_id, .from = pinned.from, .term = pinned.term, .locator = pinned.locator },
+        };
+        errdefer prepared.deinit();
+        const transport = self.hooks.snapshot_transport orelse return error.MissingSnapshotTransport;
+        try transport.fetchSnapshot(prepared.request, prepared.receiver());
+        if (prepared.snapshot == null) return error.InvalidSnapshotBootstrap;
+        return prepared;
+    }
+
+    /// Install only the checkpoint downloaded for this exact catalog record.
+    /// A rejected or superseded preparation releases its budget on deinit.
+    pub fn installPreparedBootstrap(self: *MultiRaft, desc: replica_mod.ReplicaDescriptor, prepared: *const PreparedBootstrap) !replica_mod.EnsureReplicaResult {
+        try self.validateReplicaAdmission(desc);
+        if (prepared.owner != self or prepared.to != desc.group.local_node_id or prepared.snapshot == null) return error.InvalidSnapshotBootstrap;
+        const b = switch (desc.bootstrap) {
+            .fetch_snapshot => |value| value,
+            else => return error.InvalidSnapshotBootstrap,
+        };
+        if (!b.fetch_immediately or !prepared.matches(.{ .group_id = desc.group.group_id, .from = b.from, .term = b.term, .locator = b.locator })) return error.InvalidSnapshotBootstrap;
+        return self.installReplicaDescriptor(desc, prepared);
+    }
+
+    pub const PreparedBootstrap = struct {
+        owner: *MultiRaft,
+        to: u64,
+        request: snapshot_transport_iface.SnapshotFetchRequest,
+        reserved: ?usize = null,
+        snapshot: ?core.types.Snapshot = null,
+        authorization: []const u8 = &.{},
+
+        pub fn deinit(self: *@This()) void {
+            if (self.snapshot) |*snapshot| snapshot.deinit(self.owner.alloc);
+            if (self.reserved) |bytes| self.owner.releaseSnapshotBytes(bytes);
+            self.owner.alloc.free(self.authorization);
+            self.owner.alloc.free(self.request.locator.snapshot_id);
+            self.owner.alloc.free(self.request.locator.uri);
+            self.* = undefined;
+        }
+
+        fn matches(self: *const @This(), req: snapshot_transport_iface.SnapshotFetchRequest) bool {
+            const expected = self.request;
+            return req.group_id == expected.group_id and req.from == expected.from and req.term == expected.term and
+                req.locator.format == expected.locator.format and std.mem.eql(u8, req.locator.uri, expected.locator.uri) and std.mem.eql(u8, req.locator.snapshot_id, expected.locator.snapshot_id);
+        }
+
+        fn receiver(self: *@This()) snapshot_transport_iface.SnapshotReceiver {
+            return .{ .ptr = self, .vtable = &.{ .admit_snapshot = admit, .cancel_snapshot_admission = cancel, .receive_snapshot = receive } };
+        }
+
+        fn admit(raw: *anyopaque, req: snapshot_transport_iface.SnapshotFetchRequest, bytes: usize) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (!self.matches(req) or self.snapshot != null or self.reserved != null) return error.InvalidSnapshotBootstrap;
+            try self.owner.reserveSnapshotBytes(bytes);
+            self.reserved = bytes;
+        }
+
+        fn cancel(raw: *anyopaque, bytes: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            std.debug.assert(self.reserved == bytes);
+            self.owner.releaseSnapshotBytes(bytes);
+            self.reserved = null;
+        }
+
+        fn receive(raw: *anyopaque, req: snapshot_transport_iface.SnapshotFetchRequest, snapshot: core.types.Snapshot) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var owned = snapshot;
+            errdefer owned.deinit(self.owner.alloc);
+            if (!self.matches(req) or self.snapshot != null or self.reserved != owned.data.len or
+                !req.admission_reserved or req.admitted_snapshot_bytes != owned.data.len or owned.metadata.index == 0) return error.InvalidSnapshotBootstrap;
+            const authorization = try self.owner.alloc.dupe(u8, req.authorization);
+            errdefer self.owner.alloc.free(authorization);
+            try self.owner.attachSnapshotAdmission(&owned);
+            self.reserved = null;
+            self.snapshot = owned;
+            self.authorization = authorization;
+        }
+    };
 
     /// Validates both the descriptor and its idempotence against any live
     /// replica. Durable catalog owners call this before committing admission.
@@ -708,7 +800,7 @@ pub const MultiRaft = struct {
         return try self.installDurableReplica(desc);
     }
 
-    fn installReplicaDescriptor(self: *MultiRaft, desc: replica_mod.ReplicaDescriptor) !replica_mod.EnsureReplicaResult {
+    fn installReplicaDescriptor(self: *MultiRaft, desc: replica_mod.ReplicaDescriptor, prepared: ?*const PreparedBootstrap) !replica_mod.EnsureReplicaResult {
         var result: replica_mod.EnsureReplicaResult = .{};
         errdefer if (result.created) std.debug.assert(self.removeGroup(desc.group.group_id));
 
@@ -755,7 +847,9 @@ pub const MultiRaft = struct {
             .empty, .persisted => {},
             .fetch_snapshot => |bootstrap| {
                 if (bootstrap.fetch_immediately) {
-                    try self.fetchSnapshot(.{
+                    if (prepared) |cut| {
+                        try self.step(desc.group.group_id, .{ .msg_type = .snapshot, .from = bootstrap.from, .to = desc.group.local_node_id, .term = bootstrap.term, .snapshot = cut.snapshot.? });
+                    } else try self.fetchSnapshot(.{
                         .group_id = desc.group.group_id,
                         .from = bootstrap.from,
                         .term = bootstrap.term,
@@ -2297,6 +2391,12 @@ pub const MultiRaft = struct {
         self.snapshot_candidates.clearRetainingCapacity();
     }
 
+    fn snapshotCompactionAllowed(self: *const MultiRaft, conf_state: core.types.ConfState) bool {
+        return !self.cfg.applied_log_compaction_single_node_only or
+            (conf_state.voters.len == 1 and conf_state.voters_outgoing.len == 0 and
+                conf_state.learners.len == 0 and conf_state.learners_next.len == 0 and !conf_state.auto_leave);
+    }
+
     fn dispatchNextSnapshotCompaction(self: *MultiRaft) !void {
         if (self.cfg.applied_log_retained_entries == 0 or self.snapshot_candidates.count() == 0) return;
         defer self.metrics.snapshot_compaction_candidates = self.snapshot_candidates.count();
@@ -2341,7 +2441,13 @@ pub const MultiRaft = struct {
                 continue;
             }
             const compact_index = last_applied - self.cfg.applied_log_retained_entries;
-            if (self.cfg.applied_log_compaction_single_node_only and grp.status().conf_state.voters.len != 1) {
+            const current_conf_state = grp.status().conf_state;
+            if (!selected.conf_state.eql(current_conf_state)) {
+                self.removeSnapshotCandidate(group_id);
+                self.metrics.snapshot_compaction_stale_drops += 1;
+                continue;
+            }
+            if (!self.snapshotCompactionAllowed(current_conf_state)) {
                 self.removeSnapshotCandidate(group_id);
                 continue;
             }
@@ -2463,6 +2569,16 @@ pub const MultiRaft = struct {
                     self.clearSnapshotPublish(result);
                     return;
                 };
+                // Building a checkpoint runs off-thread. Membership can change
+                // before it is safe to make the older log prefix unavailable.
+                const current_conf_state = grp.status().conf_state;
+                if (!completed.metadata.conf_state.eql(current_conf_state) or
+                    !self.snapshotCompactionAllowed(current_conf_state))
+                {
+                    self.metrics.snapshot_compaction_stale_drops += 1;
+                    self.clearSnapshotPublish(result);
+                    return;
+                }
                 const current_compacted_index = grp.raw_node.raft.log.firstIndex() - 1;
                 if (completed.metadata.index < current_compacted_index or
                     completed.compact_index < current_compacted_index)

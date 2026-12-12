@@ -91,7 +91,7 @@ pub const TableRecord = struct {
     /// Default legacy tables retain their exact durable record bytes. Storage
     /// ownership or an admitted migration requires the versioned extension.
     pub fn requiresStorageMetadataExtension(self: TableRecord) bool {
-        return self.sql_persistence != null or self.sql_materialized_view_id != null or self.full_text_read_index != null or self.schema_reader_requirements != null or self.storage.engine != .local or self.storage.dense_embeddings != .primary_lsm or self.storage_migration != null;
+        return self.storage.primary_key_policy_id != null or self.sql_persistence != null or self.sql_materialized_view_id != null or self.full_text_read_index != null or self.schema_reader_requirements != null or self.storage.engine != .local or self.storage.dense_embeddings != .primary_lsm or self.storage_migration != null;
     }
 
     pub fn migrationState(self: *const TableRecord) TableMigrationState {
@@ -188,6 +188,10 @@ pub fn tableStorageBinding(table: anytype) [32]u8 {
     var output = std.Io.Writer.Hashed(std.crypto.hash.sha2.Sha256).initHasher(&sink.writer, .init(.{}), &buffer);
     std.json.Stringify.value(.{ .domain = "antfly:changefeed-table-binding:v1", .table_id = table.table_id, .engine = table.storage.engine, .object_generation = table.object_storage_generation, .object_identity = table.object_storage_identity, .restore_backup_id = table.restore_backup_id, .restore_location = table.restore_location }, .{}, &output.writer) catch unreachable;
     output.writer.flush() catch unreachable;
+    if (table.storage.primary_key_policy_id) |id| {
+        output.hasher.update("\x00managed-primary-key-policy-v1");
+        output.hasher.update(&id.bytes);
+    }
     return output.hasher.finalResult();
 }
 

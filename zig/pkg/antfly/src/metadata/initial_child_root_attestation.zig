@@ -20,6 +20,11 @@ const std = @import("std");
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
 
 pub const Attestation = @import("owner_root_attestation.zig").Proof("antfly/initial-child-root-receipt/v1");
+pub const pq_required_marker = "mldsa87";
+
+pub fn pqRequiredKey(buf: []u8, group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "metadata:{x:0>16}:initial-child-mldsa87", .{group});
+}
 
 test "initial child physical attestation binds logical receipt and replica generation" {
     const seed: [32]u8 = @splat(9);
@@ -51,4 +56,52 @@ test "initial child physical attestation binds logical receipt and replica gener
     var replaced = proof;
     replaced.root_generation += 1;
     try std.testing.expectError(error.InvalidGenerationPublication, replaced.verify(@splat(8)));
+}
+
+test "initial child hybrid attestation requires the enrolled verifier and exact classical receipt" {
+    const alloc = std.testing.allocator;
+    const seed: [32]u8 = @splat(7);
+    const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+    const root: signing.State = .{ .seed = seed, .root_incarnation = 7, .public_key = pair.public_key.toBytes() };
+    const digest: [32]u8 = @splat(8);
+    var proof = try (Attestation{
+        .identity = .{ .metadata_incarnation = @splat('1'), .node_id = 2, .store_id = 3, .root_incarnation = 7, .public_key = root.public_key },
+        .reporter_incarnation = 4,
+        .replica_id = 5,
+        .root_generation = 6,
+        .signature = undefined,
+    }).sign(root, digest);
+    const legacy = try std.json.Stringify.valueAlloc(alloc, proof, .{});
+    defer alloc.free(legacy);
+    try std.testing.expect(std.mem.indexOf(u8, legacy, "mldsa87") == null);
+    const decoded_legacy = try std.json.parseFromSlice(Attestation, alloc, legacy, .{});
+    defer decoded_legacy.deinit();
+    try decoded_legacy.value.verify(digest);
+
+    var pq_pair = try signing.MLDSA87.KeyPair.generateDeterministic(@splat(11));
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pq_pair.secret_key));
+    const public = pq_pair.public_key.toBytes();
+    var other_pair = try signing.MLDSA87.KeyPair.generateDeterministic(@splat(12));
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&other_pair.secret_key));
+    const other_public = other_pair.public_key.toBytes();
+    const pq: signing.PqIdentity = .{ .root_incarnation = root.root_incarnation, .seed = @splat(11), .key_id = signing.pqKeyId(&public) };
+    try std.testing.expectError(error.InvalidGenerationPublication, proof.verifyPq(&public, digest));
+    try proof.countersign(&pq, digest);
+    const encoded = try std.json.Stringify.valueAlloc(alloc, proof, .{});
+    defer alloc.free(encoded);
+    const parsed = try std.json.parseFromSlice(Attestation, alloc, encoded, .{});
+    defer parsed.deinit();
+    try parsed.value.verifyPq(&public, digest);
+    try std.testing.expectError(error.InvalidGenerationPublication, parsed.value.verifyPq(&other_public, digest));
+    try std.testing.expectError(error.InvalidGenerationPublication, parsed.value.verifyPq(&public, @splat(9)));
+
+    var changed = proof;
+    changed.root_generation += 1;
+    changed = try changed.sign(root, digest);
+    changed.mldsa87 = proof.mldsa87;
+    try changed.verify(digest);
+    try std.testing.expectError(error.InvalidGenerationPublication, changed.verifyPq(&public, digest));
+    changed = proof;
+    changed.mldsa87.?[0] = '!';
+    try std.testing.expectError(error.InvalidGenerationPublication, changed.verifyPq(&public, digest));
 }

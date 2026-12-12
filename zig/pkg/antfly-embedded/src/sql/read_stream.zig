@@ -27,6 +27,7 @@ const Json = std.json.Value;
 /// Named columns require their prepared domain. Ordinary columns retain the
 /// physical input normalization used by native timestamp and numeric pages.
 fn coerceDeclaredDatum(a: std.mem.Allocator, cell: @import("scalar.zig").Datum, column: anytype) !@import("scalar.zig").Datum {
+    if (column.type == .bytea) return @import("document_row.zig").storageBytes(a, cell);
     if (column.enum_view != null) return describe.coerceDatumTyped(a, cell, @import("scalar.zig").columnType(column));
     return describe.coerceDatum(a, cell, column.type, column.element_type);
 }

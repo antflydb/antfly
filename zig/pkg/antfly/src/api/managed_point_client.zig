@@ -1,0 +1,335 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Coordinator transport for the exact voters selected by the metadata cut.
+const std = @import("std");
+const ops = @import("managed_point_operations.zig");
+const birth = @import("../metadata/managed_table_birth.zig");
+const Context = @import("antfly_local_sources").api_operation.RequestContext;
+const http = @import("../raft/transport/http_common.zig");
+const auth = @import("internal_service_auth.zig");
+const outcome = @import("../metadata/http_routes.zig").Routes;
+
+pub const OwnedRow = struct {
+    alloc: std.mem.Allocator,
+    buffer: []u8,
+    row: ops.Row,
+
+    pub fn deinit(self: *OwnedRow) void {
+        std.crypto.secureZero(u8, self.buffer);
+        self.alloc.free(self.buffer);
+        self.* = undefined;
+    }
+};
+
+pub const Client = struct {
+    executor: http.RequestExecutor,
+    secret: []const u8,
+    issuer: []const u8,
+
+    pub fn read(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: ops.Request, context: Context) !?OwnedRow {
+        if (request.operation != null) return error.InvalidCatalogMutation;
+        var response = try self.exchange(a, route, request, context, false);
+        defer response.deinit(a);
+        errdefer std.crypto.secureZero(u8, response.body);
+        if (response.status == 404 and std.mem.eql(u8, response.body, "row not found")) return null;
+        if (response.status != 200) return responseFailure(response.status);
+        const row = try ops.Row.decode(response.body);
+        if (!request.decrypt and row.private_value != null) return error.InvalidManagedReadResult;
+        const result: OwnedRow = .{ .alloc = response.owner_allocator orelse a, .buffer = response.body, .row = row };
+        response.body = &.{};
+        return result;
+    }
+
+    pub fn readOperation(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: ops.Request, context: Context) !@import("antfly_local_sources").storage_managed_operation.QualifiedObservation {
+        const operation = request.operation orelse return error.InvalidCatalogMutation;
+        var response = try self.exchange(a, route, request, context, false);
+        defer response.deinit(a);
+        if (response.status != 200) return responseFailure(response.status);
+        const result = try @import("antfly_local_sources").storage_managed_operation.QualifiedObservation.decode(response.body);
+        if (result.applied_index < @max(request.minimum_index, operation.observed_index))
+            return error.InvalidManagedReadResult;
+        return result;
+    }
+
+    pub fn write(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: ops.WriteRequest, context: Context) !ops.WriteReceipt {
+        var response = try self.exchange(a, route, request, context, true);
+        defer response.deinit(a);
+        const status = response.header(outcome.raft_mutation_outcome_header) orelse return error.ManagedWriteOutcomeUnknown;
+        if (response.status != 200) {
+            if (request.condition != null and response.status == 413 and std.mem.eql(u8, status, outcome.raft_mutation_outcome_committed) and
+                std.mem.eql(u8, response.body, @errorName(error.ManagedPrivateValueTooLarge)))
+                return error.ManagedPrivateValueTooLarge;
+            if (request.condition != null and response.status == 409 and std.mem.eql(u8, status, outcome.raft_mutation_outcome_committed)) {
+                if (std.mem.eql(u8, response.body, @errorName(error.VersionConflict))) return error.VersionConflict;
+                if (std.mem.eql(u8, response.body, @errorName(error.UniqueConstraintViolation))) return error.UniqueConstraintViolation;
+                if (request.operation != null) {
+                    if (std.mem.eql(u8, response.body, @errorName(error.ManagedOperationIdConflict))) return error.ManagedOperationIdConflict;
+                    if (std.mem.eql(u8, response.body, @errorName(error.ManagedOperationIdExpired))) return error.ManagedOperationIdExpired;
+                }
+            }
+            if (!std.mem.eql(u8, status, outcome.raft_mutation_outcome_not_proposed)) return error.ManagedWriteOutcomeUnknown;
+            if (request.condition != null and response.status == 409 and
+                std.mem.eql(u8, response.body, @errorName(error.TableTopologyProtocolUpgradeRequired)))
+                return error.TableTopologyProtocolUpgradeRequired;
+            return responseFailure(response.status);
+        }
+        if (!std.mem.eql(u8, status, outcome.raft_mutation_outcome_committed)) return error.ManagedWriteOutcomeUnknown;
+        const decoded = std.json.parseFromSlice(ops.WriteReceipt, a, response.body, .{}) catch return error.ManagedWriteOutcomeUnknown;
+        defer decoded.deinit();
+        if (decoded.value.term == 0 or decoded.value.index == 0) return error.ManagedWriteOutcomeUnknown;
+        if (request.operation != null) {
+            if ((decoded.value.rows_affected orelse return error.ManagedWriteOutcomeUnknown) > 1) return error.ManagedWriteOutcomeUnknown;
+        } else if (decoded.value.rows_affected != null) return error.ManagedWriteOutcomeUnknown;
+        return decoded.value;
+    }
+
+    fn exchange(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: anytype, input: Context, comptime is_write: bool) !http.HttpResponse {
+        if (!std.meta.eql(route.range, request.expected) or route.data_urls.len != route.replicas.len) return error.CatalogGenerationChanged;
+        var context = try input.platformDeadline();
+        const now = @import("antfly_platform").time.monotonicNs();
+        context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), now +| 3 * std.time.ns_per_s);
+        context.deadline_io = null;
+        try context.ensureActive();
+        var outgoing = request;
+        outgoing.lookup.include_data_urls = false;
+        outgoing.lookup.include_grant_authority = false;
+        outgoing.lookup.sql_principal = null;
+        const body = try std.json.Stringify.valueAlloc(a, outgoing, .{});
+        defer {
+            std.crypto.secureZero(u8, body);
+            a.free(body);
+        }
+        if (body.len > (if (is_write) ops.max_write_request_bytes else ops.max_request_bytes))
+            return if (is_write) error.ManagedWriteTooLarge else error.InvalidCatalogMutation;
+        if (self.secret.len == 0 or self.issuer.len == 0) return error.SettingAuthorityUnavailable;
+        const real_ns = self.executor.realtimeNs() orelse @import("antfly_platform").time.realtimeNs();
+        const token = try auth.tokenAlloc(a, .{ .secret = self.secret, .issuer = self.issuer }, @intCast(@divFloor(real_ns, std.time.ns_per_s)));
+        defer {
+            std.crypto.secureZero(u8, token);
+            a.free(token);
+        }
+        const cancellation = http.RequestCancellation.fromToken(context.cancellation);
+        var preproposal_timeout = false;
+        for (route.data_urls) |candidate| {
+            const base = candidate orelse continue;
+            if (!validDataUrl(base)) continue;
+            try context.ensureActive();
+            const uri = try std.fmt.allocPrint(a, "{s}{s}", .{ std.mem.trimEnd(u8, base, "/"), if (is_write) ops.write_path else ops.read_path });
+            defer a.free(uri);
+            var delivery: http.RequestDeliveryTracker = .{};
+            var response = self.executor.execute(a, .{
+                .method = .POST,
+                .uri = uri,
+                .content_type = "application/json",
+                .headers = &.{.{ .name = auth.header_name, .value = token }},
+                .body = body,
+                .timeout_ms = @min((try context.remainingTimeoutMs()).?, 1100),
+                .max_response_bytes = if (is_write) 256 else ops.max_response_bytes,
+                .cancellation = &cancellation,
+                .delivery_tracker = if (is_write) &delivery else null,
+            }) catch |err| {
+                if (is_write and delivery.load() != .not_sent) return error.ManagedWriteOutcomeUnknown;
+                switch (err) {
+                    error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded => return err,
+                    else => continue,
+                }
+            };
+            const not_proposed = if (response.header(outcome.raft_mutation_outcome_header)) |value|
+                std.mem.eql(u8, value, outcome.raft_mutation_outcome_not_proposed)
+            else
+                false;
+            if ((response.status == 503 and (!is_write or not_proposed)) or
+                (is_write and response.status == 504 and not_proposed))
+            {
+                preproposal_timeout = preproposal_timeout or response.status == 504;
+                std.crypto.secureZero(u8, response.body);
+                response.deinit(a);
+                continue;
+            }
+            return response;
+        }
+        if (preproposal_timeout) return error.DeadlineExceeded;
+        return error.ReadUnavailable;
+    }
+};
+
+fn validDataUrl(base: []const u8) bool {
+    if (base.len > birth.PointRoute.max_data_url_bytes) return false;
+    const uri = std.Uri.parse(base) catch return false;
+    return (std.ascii.eqlIgnoreCase(uri.scheme, "http") or std.ascii.eqlIgnoreCase(uri.scheme, "https")) and
+        uri.host != null and uri.user == null and uri.password == null and uri.query == null and uri.fragment == null;
+}
+
+fn responseFailure(status: u16) anyerror {
+    return switch (status) {
+        400 => error.InvalidCatalogMutation,
+        413 => error.ManagedWriteTooLarge,
+        401, 403 => error.Forbidden,
+        409 => error.CatalogGenerationChanged,
+        503 => error.ReadUnavailable,
+        504 => error.DeadlineExceeded,
+        else => error.InvalidResponse,
+    };
+}
+
+test "managed coordinator retries only definitely unsubmitted writes" {
+    const a = std.testing.allocator;
+    const Fixture = struct {
+        const Scenario = enum { not_sent, rejected_by_follower, preproposal_timeout, ambiguous_timeout, lost_reply, no_outcome, invalid_commit, denied, stale, duplicate, upgrade, read };
+        mode: Scenario,
+        calls: usize = 0,
+
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            const token = request.header(auth.header_name) orelse return error.TestUnexpectedResult;
+            try auth.verifyToken(alloc, token, .{ .secret = "0123456789abcdef0123456789abcdef", .issuer = "managed-tests" }, 41);
+            try std.testing.expectEqual(.POST, request.method);
+            if (self.mode == .read) {
+                try std.testing.expect(request.delivery_tracker == null);
+                try std.testing.expect(std.mem.endsWith(u8, request.uri, ops.read_path));
+                if (self.calls == 1) return .{ .status = 503 };
+                const row: ops.Row = .{ .json = "{}", .private_value = "\x00\xff" };
+                return .{ .status = 200, .body = try row.encode(alloc) };
+            }
+            try std.testing.expect(std.mem.endsWith(u8, request.uri, ops.write_path));
+            const tracker = request.delivery_tracker orelse return error.TestUnexpectedResult;
+            var input = try std.json.parseFromSlice(ops.WriteRequest, alloc, request.body, .{});
+            defer input.deinit();
+            try std.testing.expect(!input.value.lookup.include_data_urls);
+            if (self.calls == 1) {
+                switch (self.mode) {
+                    .not_sent => {
+                        tracker.markNotSent();
+                        return error.ConnectionRefused;
+                    },
+                    .lost_reply => {
+                        tracker.markMayHaveBeenSent();
+                        return error.ConnectionResetByPeer;
+                    },
+                    .no_outcome => return .{ .status = 503 },
+                    .preproposal_timeout => return reply(alloc, 504, outcome.raft_mutation_outcome_not_proposed, "DeadlineExceeded"),
+                    .ambiguous_timeout => return reply(alloc, 504, outcome.raft_mutation_outcome_unknown, "ManagedWriteOutcomeUnknown"),
+                    .invalid_commit => return reply(alloc, 200, outcome.raft_mutation_outcome_committed, "{}"),
+                    .denied => return reply(alloc, 403, outcome.raft_mutation_outcome_not_proposed, ""),
+                    .stale => {
+                        try std.testing.expectEqual(@as(u64, 814), input.value.condition.?.preserve_private);
+                        return reply(alloc, 409, outcome.raft_mutation_outcome_committed, "VersionConflict");
+                    },
+                    .duplicate => {
+                        try std.testing.expect(input.value.condition.? == .absent);
+                        return reply(alloc, 409, outcome.raft_mutation_outcome_committed, "UniqueConstraintViolation");
+                    },
+                    .upgrade => return reply(alloc, 409, outcome.raft_mutation_outcome_not_proposed, "TableTopologyProtocolUpgradeRequired"),
+                    .rejected_by_follower => return reply(alloc, 503, outcome.raft_mutation_outcome_not_proposed, ""),
+                    .read => unreachable,
+                }
+            }
+            try std.testing.expect(std.mem.startsWith(u8, request.uri, "https://leader.invalid/"));
+            return reply(alloc, 200, outcome.raft_mutation_outcome_committed, "{\"term\":3,\"index\":22}");
+        }
+
+        fn reply(alloc: std.mem.Allocator, status: u16, header: []const u8, data: []const u8) !http.HttpResponse {
+            const body = try alloc.dupe(u8, data);
+            errdefer alloc.free(body);
+            const headers = try alloc.alloc(http.Header, 1);
+            errdefer alloc.free(headers);
+            const name = try alloc.dupe(u8, outcome.raft_mutation_outcome_header);
+            errdefer alloc.free(name);
+            headers[0] = .{ .name = name, .value = try alloc.dupe(u8, header) };
+            return .{ .status = status, .headers = headers, .body = body };
+        }
+
+        fn now(_: *anyopaque) i128 {
+            return 41 * std.time.ns_per_s;
+        }
+
+        fn catalog(_: *anyopaque, alloc: std.mem.Allocator, context: Context, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            try std.testing.expect(context.setting_admin);
+            try std.testing.expect(call == .managed_table_point_route and call.managed_table_point_route.include_data_urls);
+            return alloc.dupe(u8, "null");
+        }
+    };
+
+    var fixture: Fixture = .{ .mode = .not_sent };
+    const ApiHttpServer = @import("http_server.zig").ApiHttpServer;
+    var api = ApiHttpServer.init(a, .{
+        .session_executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute }, .realtime_ns_fn = Fixture.now },
+        .internal_service_secret = "0123456789abcdef0123456789abcdef",
+        .internal_service_issuer = "managed-tests",
+    }, .{ .ptr = &fixture, .vtable = &.{ .status = undefined, .system_catalog = Fixture.catalog } }, null, null);
+    defer api.deinit();
+    const client = try api.managedPointClient();
+    const Binding = @FieldType(ops.Request, "expected");
+    const group = @import("antfly_local_sources").common_group_ids.dataGroupIdFromHash(33);
+    const binding: Binding = .{ .metadata_incarnation = "01010101010101010101010101010101".*, .metadata_group_id = 1, .group_id = group, .namespace = .{ .table_id = 9, .shard_id = group, .range_id = group } };
+    const lookup: birth.PointRouteRequest = .{ .target = .{ .table = "managed" }, .key_hex = "ff", .include_data_urls = true };
+    var absent = try api.resolveManagedPointRoute(a, lookup, .{});
+    defer absent.deinit();
+    try std.testing.expect(absent.value == null);
+    var route: birth.PointRoute = undefined;
+    route.range = binding;
+    const identities = [_]@import("../metadata/store_root_enrollment.zig").Identity{ undefined, undefined, undefined };
+    route.replicas = &identities;
+    route.data_urls = &.{ "http://user@rejected.invalid", "https://follower.invalid", "https://leader.invalid/" };
+    const put: ops.WriteRequest = .{ .lookup = lookup, .expected = binding, .grant = @constCast("grant"), .row = .{ .json = @constCast("{}") } };
+    for ([_]Fixture.Scenario{ .not_sent, .rejected_by_follower, .preproposal_timeout }) |mode| {
+        fixture = .{ .mode = mode };
+        const written = try client.write(a, route, put, .{});
+        try std.testing.expectEqual(@as(u64, 22), written.index);
+        try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+    }
+    for ([_]Fixture.Scenario{ .lost_reply, .no_outcome, .invalid_commit, .ambiguous_timeout }) |mode| {
+        fixture = .{ .mode = mode };
+        try std.testing.expectError(error.ManagedWriteOutcomeUnknown, client.write(a, route, put, .{}));
+        try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    }
+    fixture = .{ .mode = .preproposal_timeout };
+    var one_voter = route;
+    one_voter.replicas = route.replicas[0..1];
+    one_voter.data_urls = &.{"https://follower.invalid"};
+    try std.testing.expectError(error.DeadlineExceeded, client.write(a, one_voter, put, .{}));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    fixture = .{ .mode = .denied };
+    try std.testing.expectError(error.Forbidden, client.write(a, route, put, .{}));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    var wrong = put;
+    wrong.expected.metadata_group_id += 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, client.write(a, route, wrong, .{}));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+
+    var conditional = put;
+    conditional.condition = .{ .preserve_private = 814 };
+    fixture = .{ .mode = .lost_reply };
+    try std.testing.expectError(error.ManagedWriteOutcomeUnknown, client.write(a, route, conditional, .{}));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    fixture = .{ .mode = .stale };
+    try std.testing.expectError(error.VersionConflict, client.write(a, route, conditional, .{}));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    conditional.condition = .absent;
+    fixture = .{ .mode = .duplicate };
+    try std.testing.expectError(error.UniqueConstraintViolation, client.write(a, route, conditional, .{}));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    fixture = .{ .mode = .upgrade };
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, client.write(a, route, conditional, .{}));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+
+    fixture = .{ .mode = .read };
+    var result = (try client.read(a, route, .{ .lookup = lookup, .expected = binding, .grant = @constCast("grant"), .decrypt = true }, .{})).?;
+    defer result.deinit();
+    try std.testing.expectEqualStrings("\x00\xff", result.row.private_value.?);
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+}

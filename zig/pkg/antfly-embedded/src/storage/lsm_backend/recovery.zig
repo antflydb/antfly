@@ -124,10 +124,11 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
     if (@hasDecl(BackendType, "acquireRootWriterLock")) {
         try backend.acquireRootWriterLock();
     }
-    if (@hasDecl(BackendType, "prepareWalOperationLockFile")) {
-        try backend.prepareWalOperationLockFile();
-    }
-
+    if (!options.read_only and @hasDecl(BackendType, "prepareWalOperationLockFile")) try backend.prepareWalOperationLockFile();
+    if (@hasDecl(BackendType, "admitWalProtection")) try backend.admitWalProtection();
+    // Sealed read-only cuts have no mutable WAL and must retain their exact
+    // captured inventory. Admission distinguishes them from live journals.
+    if (options.read_only and @hasDecl(BackendType, "prepareWalOperationLockFile")) try backend.prepareWalOperationLockFile();
     cleanupRecoveredRunFiles(BackendType, backend, "before_manifest", true);
 
     const loaded_manifest = blk: {
@@ -138,7 +139,7 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
             for (loaded_runs.items) |*run| run.deinit(allocator);
             loaded_runs.deinit(allocator);
         }
-        const loaded = try repository_mod.loadManifestWithRecoveryState(
+        const loaded = try repository_mod.loadManifestWithProtection(
             backend.storage.?,
             allocator,
             backend.root_dir.?,
@@ -147,7 +148,11 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
             &loaded_runs,
             &backend.obsolete_paths,
             if (@hasField(BackendType, "recovered_manifest")) &backend.recovered_manifest else null,
+            if (@hasField(@TypeOf(backend.options), "wal_protection")) backend.options.wal_protection else null,
         );
+        if (!loaded and @hasField(@TypeOf(backend.options), "wal_protection")) {
+            if (backend.options.wal_protection) |scope| if (scope.runs != null) return error.LsmManifestMissing;
+        }
         try compaction_mod.appendOwnedRuns(&backend.runs, allocator, &loaded_runs);
         break :blk loaded;
     };
@@ -178,6 +183,10 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
                 );
                 return err;
             };
+            if (@import("run_reads.zig").view(backend)) |reads| {
+                var file = try repository_mod.ProtectedRunFile.openPath(backend.storage.?, allocator, path, run.id, reads.protection);
+                file.deinit();
+            }
             repository_mod.validateManifestRunPhysicalSize(run.size_bytes, physical_size) catch |err| {
                 std.log.warn(
                     "lsm backend open rejected mismatched manifest run root={s} run_id={} path={s} manifest_bytes={} physical_bytes={} err={}",
@@ -412,6 +421,8 @@ fn cleanup(comptime BackendType: type, backend: *BackendType, finalize_deferred:
     if (@hasDecl(BackendType, "releaseRootLockState")) {
         backend.releaseRootLockState();
     }
+    if (@hasField(BackendType, "protected_run_reads")) if (backend.protected_run_reads) |view| backend.allocator.destroy(view);
+    if (@hasDecl(BackendType, "releaseDirectoryKey")) backend.releaseDirectoryKey();
     if (@hasField(BackendType, "storage_owner") and
         (!@hasField(BackendType, "native_storage_owner_transferred") or !backend.native_storage_owner_transferred))
     {

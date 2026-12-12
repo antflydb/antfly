@@ -17,7 +17,17 @@
 //! the descriptor owns an unlinked inode, and every exit closes the owner.
 const std = @import("std");
 const source = @import("segment_source.zig");
+const crypto_spool = @import("storage/lite/artifact_spool.zig");
 const Allocator = std.mem.Allocator;
+
+pub const Location = struct {
+    directory: []const u8,
+    encrypted: bool,
+
+    pub fn open(self: Location, alloc: Allocator, io: std.Io, manager: ?*@import("storage/resource_manager.zig").ResourceManager) !*Run {
+        return Run.createProtected(alloc, io, self.directory, manager, self.encrypted);
+    }
+};
 
 pub const Run = if (@import("builtin").os.tag == .freestanding) struct {
     // Memory-only hosts split builds and enforce allocator admission. They
@@ -26,6 +36,9 @@ pub const Run = if (@import("builtin").os.tag == .freestanding) struct {
         return error.NativePostingsRunsUnavailable;
     }
     pub fn createWithResources(_: Allocator, _: std.Io, _: []const u8, _: ?*@import("storage/resource_manager.zig").ResourceManager) !*@This() {
+        return error.NativePostingsRunsUnavailable;
+    }
+    pub fn createProtected(_: Allocator, _: std.Io, _: []const u8, _: ?*@import("storage/resource_manager.zig").ResourceManager, _: bool) !*@This() {
         return error.NativePostingsRunsUnavailable;
     }
     pub fn seal(_: *@This(), _: usize) !void {
@@ -82,6 +95,7 @@ const NativeRun = struct {
     allocator: Allocator,
     io: std.Io,
     file: std.Io.File,
+    cipher: ?*crypto_spool.RunFile = null,
     path: ?[]u8,
     directory: []u8,
     length: usize = 0,
@@ -116,6 +130,11 @@ const NativeRun = struct {
         return createWithResources(allocator, io, directory, null);
     }
     pub fn createWithResources(allocator: Allocator, io: std.Io, directory: []const u8, manager: ?*@import("storage/resource_manager.zig").ResourceManager) !*Run {
+        return createProtected(allocator, io, directory, manager, false);
+    }
+    pub fn createProtected(allocator: Allocator, io: std.Io, directory: []const u8, manager: ?*@import("storage/resource_manager.zig").ResourceManager, encrypted: bool) !*Run {
+        const cipher = if (encrypted) try crypto_spool.RunFile.create(allocator, io) else null;
+        errdefer if (cipher) |spool| spool.destroy(allocator);
         const self = try allocator.create(Run);
         errdefer allocator.destroy(self);
         const dir = try allocator.dupe(u8, directory);
@@ -134,7 +153,7 @@ const NativeRun = struct {
             const domain = if (resource_owner.capacitySource()) |configured| configured.domain_id else std.hash.Wyhash.hash(0, "antfly private build scratch");
             claim = try resource_owner.reserveCapacity(allocator, domain, 0, .{}, 0);
         }
-        self.* = .{ .allocator = allocator, .io = io, .file = file, .path = path, .directory = dir, .capacity = claim };
+        self.* = .{ .allocator = allocator, .io = io, .file = file, .path = path, .directory = dir, .capacity = claim, .cipher = cipher };
         if (comptime @import("builtin").os.tag != .windows) {
             std.Io.Dir.cwd().deleteFile(io, path) catch return self;
             allocator.free(path);
@@ -150,6 +169,11 @@ const NativeRun = struct {
             self.allocator.free(path);
         }
         self.allocator.free(self.directory);
+        if (self.cipher) |spool| {
+            spool.destroy(self.allocator);
+            std.crypto.secureZero(u8, self.read_buffer);
+            std.crypto.secureZero(u8, self.buffer.allocatedSlice());
+        }
         self.allocator.free(self.read_buffer);
         self.buffer.deinit(self.allocator);
         self.extents.deinit(self.allocator);
@@ -158,7 +182,11 @@ const NativeRun = struct {
     pub fn len(self: *Run) usize {
         return self.length;
     }
-    fn admit(self: *Run, future: usize) !void {
+    fn diskLength(self: *Run, length: usize) usize {
+        return if (self.cipher != null) @intCast(crypto_spool.wireLength(length - length % crypto_spool.block_size)) else length;
+    }
+    fn admit(self: *Run, pending: usize) !void {
+        const future = self.diskLength(try std.math.add(usize, self.persisted, pending)) - self.diskLength(self.persisted);
         const claim = if (self.capacity) |*c| c else return;
         if (future <= claim.bytes) return;
         const rounded = try std.math.add(usize, future, 65535) / 65536 * 65536;
@@ -171,14 +199,33 @@ const NativeRun = struct {
         try claim.resize(rounded, .{ .available_bytes = fs.available_bytes, .capacity_bytes = fs.total_bytes }, 0);
     }
     fn materialized(self: *Run, bytes: usize) void {
-        if (self.capacity) |*claim| claim.resize(claim.bytes -| bytes, .{}, 0) catch unreachable;
-        self.physical_peak = @max(self.physical_peak, self.persisted);
+        const on_disk = self.diskLength(self.persisted);
+        if (self.capacity) |*claim| claim.resize(claim.bytes -| (on_disk - self.diskLength(self.persisted - bytes)), .{}, 0) catch unreachable;
+        self.physical_peak = @max(self.physical_peak, on_disk);
+    }
+    fn appendPhysical(self: *Run, bytes: []const u8) !void {
+        if (self.cipher) |spool| {
+            errdefer self.compaction_failed = true;
+            return spool.append(self.file, self.io, self.persisted, bytes);
+        }
+        return self.file.writePositionalAll(self.io, bytes, self.persisted);
+    }
+    fn patchPhysical(self: *Run, offset: usize, bytes: []const u8) !void {
+        if (self.cipher) |spool| {
+            errdefer self.compaction_failed = true;
+            return spool.patch(self.file, self.io, self.persisted, offset, bytes);
+        }
+        return self.file.writePositionalAll(self.io, bytes, offset);
+    }
+    fn readPhysical(self: *Run, offset: usize, bytes: []u8) !void {
+        if (self.cipher) |spool| return spool.read(self.file, self.io, self.persisted, offset, bytes);
+        if (try self.file.readPositionalAll(self.io, bytes, offset) != bytes.len) return error.EndOfStream;
     }
     pub fn flush(self: *Run) !void {
         try self.requireAvailable();
         if (self.buffer.items.len == 0) return;
         const bytes = self.buffer.items.len;
-        try self.file.writePositionalAll(self.io, self.buffer.items, self.persisted);
+        try self.appendPhysical(self.buffer.items);
         self.write_calls += 1;
         self.persisted += bytes;
         self.materialized(bytes);
@@ -190,7 +237,7 @@ const NativeRun = struct {
         if (bytes.len > 64 * 1024 - self.buffer.items.len) try self.flush();
         try self.admit(try std.math.add(usize, self.buffer.items.len, bytes.len));
         if (bytes.len >= 64 * 1024) {
-            try self.file.writePositionalAll(self.io, bytes, self.persisted);
+            try self.appendPhysical(bytes);
             self.write_calls += 1;
             self.persisted += bytes.len;
             self.materialized(bytes.len);
@@ -207,7 +254,7 @@ const NativeRun = struct {
         }
         try self.flush();
         self.read_pages = @splat(.{});
-        try self.file.writePositionalAll(self.io, bytes, physical);
+        try self.patchPhysical(physical, bytes);
         self.write_calls += 1;
     }
     /// Seal before exposing a run. Logical coordinates remain stable while
@@ -270,7 +317,7 @@ const NativeRun = struct {
         const state = &self.compaction.?;
         if (state.index == self.extents.items.len) {
             if (state.repack) {
-                try self.file.setLength(self.io, state.end);
+                if (self.cipher) |spool| try spool.truncate(self.file, self.io, self.persisted, state.end) else try self.file.setLength(self.io, state.end);
                 self.persisted = state.end;
                 self.active_physical = state.end;
                 self.reclaimed_bytes += state.dead;
@@ -288,8 +335,9 @@ const NativeRun = struct {
         var scratch: [64 * 1024]u8 = undefined;
         if (state.repack and extent.physical != state.end and state.copied < extent.length) {
             const take = @min(max_bytes, extent.length - state.copied);
-            if (try self.file.readPositionalAll(self.io, scratch[0..take], extent.physical + state.copied) != take) return error.EndOfStream;
-            try self.file.writePositionalAll(self.io, scratch[0..take], state.end + state.copied);
+            defer if (self.cipher != null) std.crypto.secureZero(u8, scratch[0..take]);
+            try self.readPhysical(extent.physical + state.copied, scratch[0..take]);
+            try self.patchPhysical(state.end + state.copied, scratch[0..take]);
             state.copied += take;
             self.last_compaction_bytes = take;
             self.read_calls += 1;
@@ -329,7 +377,7 @@ const NativeRun = struct {
         // Large sequential payloads bypass the small-read cache.
         if (bytes.len >= 16 * 1024) {
             self.read_calls += 1;
-            if (try self.file.readPositionalAll(self.io, bytes, physical) != bytes.len) return error.EndOfStream;
+            try self.readPhysical(physical, bytes);
             return;
         }
         if (self.read_buffer.len == 0) {
@@ -356,7 +404,7 @@ const NativeRun = struct {
                 self.next_read_page[set] +%= 1;
                 const length = @min(16 * 1024, self.persisted - page_offset);
                 self.read_calls += 1;
-                if (try self.file.readPositionalAll(self.io, self.read_buffer[i * 16 * 1024 ..][0..length], page_offset) != length) return error.EndOfStream;
+                try self.readPhysical(page_offset, self.read_buffer[i * 16 * 1024 ..][0..length]);
                 self.read_pages[i] = .{ .offset = page_offset, .length = length };
                 break :blk i;
             };
@@ -400,7 +448,8 @@ const NativeRun = struct {
         return error.UnsupportedOperation;
     }
     fn resident(raw: *anyopaque) usize {
-        return owner(raw).buffer.capacity + owner(raw).read_buffer.len;
+        const run = owner(raw);
+        return run.buffer.capacity + run.read_buffer.len + @as(usize, if (run.cipher != null) @sizeOf(crypto_spool.RunFile) else 0);
     }
     const sink_vtable = @import("segment.zig").SegmentSink.VTable{ .len = sinkLen, .append_slice = sinkAppend, .append_byte = sinkByte, .append_ntimes = sinkRepeat, .write_at = sinkWrite, .crc32_prefix = sinkCrcPrefix, .crc32_range = sinkCrcRange, .resident_bytes = resident };
 };
@@ -411,7 +460,11 @@ test "postings run compaction bounds physical copying and preserves logical rang
     var directory = try @import("common/test_directory.zig").TestDirectory.init("postings-compact-step");
     defer directory.cleanup();
     try std.Io.Dir.cwd().createDirPath(io, directory.path());
-    const run = try Run.create(std.testing.allocator, io, directory.path());
+    for ([_]bool{ false, true }) |encrypted| try exerciseRunCompaction(io, directory.path(), encrypted);
+}
+
+fn exerciseRunCompaction(io: std.Io, directory: []const u8, encrypted: bool) !void {
+    const run = try Run.createProtected(std.testing.allocator, io, directory, null, encrypted);
     defer run.deinit();
     const block: [4096]u8 = @splat(11);
     try run.appendSlice(block[0..16]);
@@ -516,4 +569,46 @@ test "postings run compaction failure permanently rejects partially moved bytes"
     try std.testing.expectError(error.InvalidData, run.compactStep(4096));
     try std.testing.expectError(error.InvalidData, run.sealedView());
     try std.testing.expectError(error.InvalidData, run.appendSlice("no retry"));
+}
+
+test "encrypted full text scratch spills authenticated pages and rejects a damaged block" {
+    if (comptime @import("builtin").os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(path);
+    const run = try Run.createProtected(a, io, path, null, true);
+    defer run.deinit();
+    const block = crypto_spool.block_size;
+    const payload = try a.alloc(u8, block * 2 + 73);
+    defer a.free(payload);
+    @memset(payload, 0x45);
+    const marker = "private indexed text spilled by the production builder";
+    @memcpy(payload[31..][0..marker.len], marker);
+    // Start with a small buffered write then fill complete pages and keep one partial tail.
+    try run.appendSlice(payload[0..173]);
+    try run.appendSlice(payload[173..]);
+    try run.writeAt(block - 2, "patched");
+    @memcpy(payload[block - 2 ..][0..7], "patched");
+    try run.writeAt(block * 2 - 2, "disk and tail");
+    @memcpy(payload[block * 2 - 2 ..][0..13], "disk and tail");
+    try run.seal(0);
+    const logical = try run.sealedView();
+    const restored = try a.alloc(u8, payload.len);
+    defer a.free(restored);
+    try logical.readInto(0, restored);
+    try std.testing.expectEqualSlices(u8, payload, restored);
+
+    const wire_len = (try run.file.stat(io)).size;
+    try std.testing.expectEqual(crypto_spool.wireLength(2 * block), wire_len);
+    const disk = try a.alloc(u8, @intCast(wire_len));
+    defer a.free(disk);
+    try std.testing.expectEqual(disk.len, try run.file.readPositionalAll(io, disk, 0));
+    try std.testing.expect(std.mem.indexOf(u8, disk, marker) == null);
+    // The last read cached the second page; the first must authenticate again.
+    disk[12] ^= 1;
+    try run.file.writePositionalAll(io, disk[12..13], 12);
+    try std.testing.expectError(error.AuthenticationFailed, logical.readInto(0, restored[0..block]));
 }

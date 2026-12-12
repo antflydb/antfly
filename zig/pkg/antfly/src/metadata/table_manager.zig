@@ -138,10 +138,9 @@ pub fn tableDefinitionsEqual(lhs: TableDefinition, rhs: TableDefinition) bool {
     return std.meta.eql(lhs.sql_persistence, rhs.sql_persistence) and std.mem.eql(u8, lhs.sql_native_indexes_json, rhs.sql_native_indexes_json) and lhs.sql_materialized_view_id == rhs.sql_materialized_view_id and std.meta.eql(lhs.schema_reader_requirements, rhs.schema_reader_requirements) and
         (if (lhs.full_text_read_index) |name| if (rhs.full_text_read_index) |other| std.mem.eql(u8, name, other) else false else rhs.full_text_read_index == null) and
         @import("antfly_local_sources").common_vector_migration.admissionsEqual(lhs.storage_migration, rhs.storage_migration) and
-        lhs.storage.engine == rhs.storage.engine and
+        std.meta.eql(lhs.storage, rhs.storage) and
         lhs.object_storage_generation == rhs.object_storage_generation and
         std.mem.eql(u8, &lhs.object_storage_identity, &rhs.object_storage_identity) and
-        lhs.storage.dense_embeddings == rhs.storage.dense_embeddings and
         lhs.table_id == rhs.table_id and
         std.mem.eql(u8, lhs.name, rhs.name) and
         std.mem.eql(u8, lhs.description, rhs.description) and
@@ -158,11 +157,11 @@ pub fn tableDefinitionsEqual(lhs: TableDefinition, rhs: TableDefinition) bool {
         lhs.min_ranges == rhs.min_ranges;
 }
 
-/// Engine changes require an explicit data migration. Initial object document
+/// Engine and primary key policy changes require explicit data migration. Object document
 /// tables pin their physical store once and retain an immutable data definition.
 /// Lake tables keep the existing metadata-fenced sidecar update lifecycle.
 pub fn validateObjectTableMutation(a: std.mem.Allocator, before: TableRecord, after: TableRecord) !void {
-    if (before.storage.engine != after.storage.engine) return error.ImmutableTableStorageSettings;
+    if (before.storage.engine != after.storage.engine or !std.meta.eql(before.storage.primary_key_policy_id, after.storage.primary_key_policy_id)) return error.ImmutableTableStorageSettings;
     if (before.storage.engine != .object) return;
     if (before.object_storage_generation != after.object_storage_generation) return error.ImmutableTableStorageSettings;
     if (!std.mem.allEqual(u8, &before.object_storage_identity, 0) and !std.mem.eql(u8, &before.object_storage_identity, &after.object_storage_identity)) return error.ImmutableTableStorageSettings;
@@ -223,6 +222,10 @@ pub fn tableDefinitionFingerprint(table: TableDefinition) TableDefinitionFingerp
         std.mem.writeInt(u64, &generation, table.object_storage_generation, .little);
         hasher.update(&generation);
         hasher.update(&table.object_storage_identity);
+    }
+    if (table.storage.primary_key_policy_id) |policy_id| {
+        hashTableDefinitionPart(&hasher, "managed-primary-key-policy-v1");
+        hashTableDefinitionPart(&hasher, &policy_id.bytes);
     }
     // Preserve fingerprints of existing default-mode tables.
     if (table.storage.dense_embeddings != .primary_lsm)
@@ -554,7 +557,10 @@ pub const node_lifecycle_finalizing = "finalizing";
 /// rolling data-plane upgrade instead of relying on the metadata codec level.
 /// Version 2 decodes restore admission witnesses. Version 3 additionally owns
 /// validated-scope finalization and rejects live transaction debt.
-pub const native_generation_restore_protocol_version: u16 = 3;
+pub const native_generation_restore_finalization_version: u16 = 3;
+/// Version 4 emits ML-DSA-87 native acceptance under the metadata proof floor.
+pub const native_generation_restore_mldsa87_version: u16 = 4;
+pub const native_generation_restore_protocol_version = native_generation_restore_mldsa87_version;
 /// Published HBC image restoration still requires only its original decoder.
 pub const native_generation_restore_base_protocol_version: u16 = 1;
 

@@ -1,0 +1,2126 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Check whether a retiring wrapping key is still required by any copy in a retention inventory."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+MAX_REPOSITORY_MANIFEST_BYTES = 64 * 1024 * 1024
+ARCHIVE_CIPHERS = ("aes256-gcm", "xchacha20-poly1305")
+RUN_CIPHERS = {
+    "aes256_gcm_runs": "aes256-gcm",
+    "chacha20_poly1305_runs": "chacha20-poly1305",
+}
+WAL_CIPHERS = {
+    "aes256_gcm_records": "aes256-gcm",
+    "xchacha20_poly1305_records": "xchacha20-poly1305",
+}
+MANIFEST_CIPHERS = {
+    "aes256_gcm_frames": "aes256-gcm",
+    "chacha20_poly1305_frames": "chacha20-poly1305",
+}
+INDEX_ARTIFACT_KINDS = (
+    "text_segment",
+    "leann_graph",
+    "exact_vector_block",
+    "source_vector_block",
+    "hbc_posting_segment",
+    "lsm_run",
+)
+INDEX_LSM_SCOPES = ("text_catalog", "text_wal", "sparse", "hbc_compatibility")
+CONTROL_SEGMENT_KINDS = {
+    "exact_vector": "exact_vector_block",
+    "source_vector": "source_vector_block",
+    "hbc_posting": "hbc_posting_segment",
+}
+SOURCE_CONTROL_NAMES = ("SOURCE_CHECKPOINT", "SOURCE_DIRECTORY", "GC_DEADLINE")
+RAFT_COHORT_IDS = ("group", "term", "index", "donor")
+RAFT_COHORT_ROLES = ("snapshot", "manifest", "projection", "primary")
+RAFT_RETENTION_ARTIFACTS = (
+    "raft_cohort_snapshot",
+    "raft_cohort_selection",
+    "raft_rotation_capture",
+)
+PHYSICAL_FORMAT = "raft_physical_generation"
+ORDINARY_STATE_FORMAT = "raft_ordinary_state"
+RAFT_DIRECTORY_FORMATS = (PHYSICAL_FORMAT, ORDINARY_STATE_FORMAT)
+ORDINARY_STATE_TREES = ("raft-log", "managed-apply", "snapshots")
+MANAGED_PRIMARY_FORMAT = "raft_managed_primary"
+RAFT_STATE_LOCAL_ROLES = {
+    "consensus_wal": "raft-log/state-wal/directory.key",
+    "apply_sentinel": "managed-apply/data-apply-store/directory.key",
+}
+PHYSICAL_LOCAL_ROLES = {
+    **RAFT_STATE_LOCAL_ROLES,
+    "cohort_manifest": "cohort.manifest",
+    "primary_file": "primary.aflite",
+    "primary_field": "primary.aflite",
+}
+RAFT_CAPTURE_FILES = (
+    "rotation.json",
+    "cohort.manifest",
+    "projection.afe",
+    "primary.afe",
+)
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("repeated JSON field")
+    return fields
+
+
+def inventory(raw):
+    manifest = json.loads(raw, object_pairs_hook=unique_fields)
+    if (
+        not isinstance(manifest, dict)
+        or type(manifest.get("version")) is not int
+        or manifest["version"] != 1
+    ):
+        raise ValueError("expected inventory version 1")
+    copies = manifest.get("copies")
+    if not isinstance(copies, list) or not copies:
+        raise ValueError("expected a nonempty copies array")
+    seen = set()
+    for i, copy in enumerate(copies):
+        if not isinstance(copy, dict) or any(
+            not isinstance(copy.get(k), str) or not copy[k].strip()
+            for k in ("ref", "format", "path", "sha256")
+        ):
+            raise ValueError(f"invalid copy at index {i}")
+        fmt = copy["format"]
+        if fmt not in (
+            "aflite",
+            "afe",
+            "directory_key",
+            "directory_primary_checkpoint",
+            "directory_index_checkpoint",
+            "directory_wal_segment",
+            "directory_index_wal",
+            "directory_index_control",
+            "directory_source_control",
+            "directory_manifest_artifact",
+            "directory_index_artifact",
+            *RAFT_RETENTION_ARTIFACTS,
+            *RAFT_DIRECTORY_FORMATS,
+            MANAGED_PRIMARY_FORMAT,
+            "managed_afe",
+            "native_repository",
+        ) or not re.fullmatch("[0-9a-f]{64}", copy["sha256"]):
+            raise ValueError(f"invalid format or SHA-256 at index {i}")
+        if copy["ref"] in seen:
+            raise ValueError(f"duplicate retention reference at index {i}")
+        seen.add(copy["ref"])
+        if "control_ref" in copy and (
+            (
+                fmt != "directory_index_wal"
+                and (
+                    fmt != "directory_index_artifact"
+                    or copy.get("kind") not in CONTROL_SEGMENT_KINDS.values()
+                )
+            )
+            or "disposition" in copy
+            or not isinstance(copy["control_ref"], str)
+            or not copy["control_ref"].strip()
+        ):
+            raise ValueError(f"invalid index WAL control reference at index {i}")
+        for key, formats in {
+            "transfer_recovery_profile": (
+                "raft_cohort_snapshot",
+                *RAFT_DIRECTORY_FORMATS,
+            ),
+            "field_recovery_profile": (PHYSICAL_FORMAT, MANAGED_PRIMARY_FORMAT),
+        }.items():
+            if key in copy and (
+                fmt not in formats
+                or "disposition" in copy
+                or not isinstance(copy[key], str)
+                or not copy[key].strip()
+            ):
+                raise ValueError(f"invalid {key} at index {i}")
+        if "disposition" in copy:
+            if copy["disposition"] != "destroyed" or "recovery_profile" in copy:
+                raise ValueError(f"invalid destruction disposition at index {i}")
+            continue
+        profile = copy.get("recovery_profile")
+        if "recovery_profile" in copy and (
+            not isinstance(profile, str) or not profile.strip()
+        ):
+            raise ValueError(f"invalid recovery profile at index {i}")
+        required = {
+            "directory_key": ("owner",),
+            "directory_primary_checkpoint": ("owner",),
+            "directory_index_checkpoint": (
+                "owner",
+                "envelope",
+                "envelope_sha256",
+                "lsm_scope",
+                "index_name",
+            ),
+            "directory_wal_segment": ("owner", "envelope", "envelope_sha256"),
+            "directory_index_wal": ("owner", "envelope", "envelope_sha256"),
+            "directory_index_control": ("owner", "envelope", "envelope_sha256"),
+            "directory_source_control": ("owner", "envelope", "envelope_sha256"),
+            "directory_manifest_artifact": ("owner", "envelope", "envelope_sha256"),
+            "directory_index_artifact": ("owner", "envelope", "envelope_sha256"),
+            "raft_cohort_snapshot": ("owner", "cohort", "scope"),
+            "raft_cohort_selection": ("enrollment", "cohort", "file_id"),
+            "raft_rotation_capture": ("cohort", "scope"),
+            MANAGED_PRIMARY_FORMAT: ("kind", "primary_binding", "file_id"),
+            "native_repository": ("policy", "signature_set")
+            if profile is None
+            else ("signature_set",),
+        }
+        for field in required.get(fmt, ()):
+            if not isinstance(copy.get(field), str) or not copy[field].strip():
+                raise ValueError(f"{fmt} requires {field} at index {i}")
+        if fmt in RAFT_DIRECTORY_FORMATS:
+            physical_wrapper_locations(
+                copy.get("descriptor"), ordinary=fmt == ORDINARY_STATE_FORMAT
+            )
+        if fmt == MANAGED_PRIMARY_FORMAT and (
+            copy["kind"] not in ("document", "relational")
+            or not re.fullmatch("[0-9a-f]{64}", copy["primary_binding"])
+            or not re.fullmatch("[0-9a-f]{32}", copy["file_id"])
+            or not int(copy["primary_binding"], 16)
+            or not int(copy["file_id"], 16)
+        ):
+            raise ValueError(f"invalid managed primary identity at index {i}")
+
+        if fmt in RAFT_RETENTION_ARTIFACTS:
+            selection = fmt == "raft_cohort_selection"
+            numbers = ("group",) if selection else RAFT_COHORT_IDS
+            if fmt == "raft_rotation_capture":
+                numbers += ("sequence",)
+            hex_fields = (
+                (("enrollment", 64), ("cohort", 64), ("file_id", 32))
+                if selection
+                else (("cohort", 64), ("scope", 32))
+            )
+            if any(
+                type(copy.get(field)) is not int or not 0 < copy[field] < 2**64
+                for field in numbers
+            ) or any(
+                not re.fullmatch(f"[0-9a-f]{{{width}}}", copy[field])
+                or int(copy[field], 16) == 0
+                for field, width in hex_fields
+            ):
+                label = fmt.removeprefix("raft_").replace("_", " ")
+                raise ValueError(f"invalid Raft {label} identity at index {i}")
+        if fmt == "directory_wal_segment" and (
+            copy.get("lane") not in ("main", "changefeed")
+            or type(copy.get("segment")) is not int
+            or not 0 < copy["segment"] < 2**64
+            or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
+        ):
+            raise ValueError(
+                f"invalid WAL segment identity or envelope digest at index {i}"
+            )
+        if fmt in ("directory_index_wal", "directory_index_control"):
+            if (
+                copy.get("kind") not in ("exact_vector", "source_vector", "hbc_posting")
+                or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
+                or fmt == "directory_index_wal"
+                and any(
+                    type(copy.get(field)) is not int or not 0 < copy[field] < 2**64
+                    for field in ("generation", "committed_bytes")
+                )
+                or (
+                    copy["kind"] == "hbc_posting"
+                    and (
+                        not isinstance(copy.get("index_name"), str)
+                        or not copy["index_name"]
+                    )
+                )
+                or (
+                    copy["kind"] in ("exact_vector", "source_vector")
+                    and "index_name" in copy
+                )
+            ):
+                raise ValueError(
+                    f"invalid index WAL identity or envelope digest at index {i}"
+                )
+        if fmt == "directory_source_control" and (
+            copy.get("control_name") not in SOURCE_CONTROL_NAMES
+            or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
+        ):
+            raise ValueError(
+                f"invalid source control identity or envelope digest at index {i}"
+            )
+        if fmt == "directory_manifest_artifact" and (
+            copy.get("kind") not in ("journal", "checkpoint")
+            or type(copy.get("manifest_id")) is not int
+            or not 0 < copy["manifest_id"] < 2**64
+            or type(copy.get("sequence")) is not int
+            or not 0 <= copy["sequence"] < 2**64
+            or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
+        ):
+            raise ValueError(
+                f"invalid manifest identity or envelope digest at index {i}"
+            )
+        if fmt == "directory_index_artifact":
+            if (
+                copy.get("kind") not in INDEX_ARTIFACT_KINDS
+                or type(copy.get("artifact_id")) is not int
+                or not 0 <= copy["artifact_id"] < 2**64
+                or not re.fullmatch("[0-9a-f]{64}", copy["envelope_sha256"])
+            ):
+                raise ValueError(
+                    f"invalid index artifact identity or envelope digest at index {i}"
+                )
+            if copy["kind"] in ("exact_vector_block", "source_vector_block"):
+                if (
+                    "index_name" in copy
+                    or type(copy.get("shard")) is not int
+                    or not 0 <= copy["shard"] < 2**32
+                ):
+                    raise ValueError(f"invalid vector shard at index {i}")
+            elif (
+                "shard" in copy
+                or not isinstance(copy.get("index_name"), str)
+                or not copy["index_name"]
+            ):
+                raise ValueError(f"invalid index name at index {i}")
+            if (copy["kind"] == "lsm_run") != ("lsm_scope" in copy):
+                raise ValueError(f"invalid index LSM scope at index {i}")
+        if fmt == "directory_index_checkpoint" and not re.fullmatch(
+            "[0-9a-f]{64}", copy["envelope_sha256"]
+        ):
+            raise ValueError(f"invalid index checkpoint envelope digest at index {i}")
+        if "lsm_scope" in copy:
+            if (
+                fmt
+                not in (
+                    "directory_wal_segment",
+                    "directory_manifest_artifact",
+                    "directory_index_artifact",
+                    "directory_index_checkpoint",
+                )
+                or copy["lsm_scope"] not in INDEX_LSM_SCOPES
+                or not isinstance(copy.get("index_name"), str)
+                or not copy["index_name"]
+            ):
+                raise ValueError(f"invalid index LSM scope at index {i}")
+        elif (
+            fmt in ("directory_wal_segment", "directory_manifest_artifact")
+            and "index_name" in copy
+        ):
+            raise ValueError(f"index name requires an index LSM scope at index {i}")
+        if fmt == "managed_afe":
+            tables = copy.get("tables")
+            if (
+                not isinstance(tables, list)
+                or not tables
+                or any(not isinstance(name, str) or not name.strip() for name in tables)
+                or len(set(tables)) != len(tables)
+            ):
+                raise ValueError(
+                    f"managed_afe requires unique table names at index {i}"
+                )
+        if fmt == "native_repository" and profile is not None and "policy" in copy:
+            raise ValueError(
+                f"native recovery profile supplies the policy at index {i}"
+            )
+    controls = {
+        copy["ref"]
+        for copy in copies
+        if copy["format"] == "directory_index_control" and "disposition" not in copy
+    }
+    for copy in copies:
+        if "control_ref" in copy and copy["control_ref"] not in controls:
+            raise ValueError(f"unknown index WAL control reference for {copy['ref']}")
+    return copies
+
+
+def file_generation(info):
+    """Identify the file generation through verification, ignoring access time."""
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def native_report(command, timeout, *, request=None):
+    if timeout <= 0:
+        raise subprocess.TimeoutExpired(command, timeout)
+    run = subprocess.run(
+        command,
+        stdin=subprocess.DEVNULL if request is None else None,
+        input=request,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=timeout,
+        check=True,
+    )
+    return json.loads(run.stdout)
+
+
+def append_limits(command, args):
+    if args.max_input_bytes is not None:
+        command.extend(("--max-input-bytes", str(args.max_input_bytes)))
+    if args.max_expanded_bytes is not None:
+        command.extend(("--max-expanded-bytes", str(args.max_expanded_bytes)))
+
+
+def path_absent(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def current_generations(sources):
+    return all(
+        path_absent(path)
+        if observed is None
+        else file_generation(path.stat()) == observed
+        for path, observed in sources
+    )
+
+
+def retirement_result(args, keys, ciphers):
+    retiring_ciphers = getattr(args, "retiring_archive_ciphers", ())
+    if any(key in args.retiring_keys for key in keys):
+        status = "requires_key"
+    elif any(cipher in retiring_ciphers for cipher in ciphers):
+        status = "uses_retiring_archive_cipher"
+    else:
+        status = "verified_other_key" if args.retiring_keys else "verified"
+    result = {"status": status}
+    if retiring_ciphers:
+        result["matched_archive_ciphers"] = sorted(
+            set(ciphers).intersection(retiring_ciphers)
+        )
+    return result
+
+
+def native_objects(manifest):
+    if (
+        manifest["representation"] != "portable"
+        or manifest["mode"] != "full"
+        or manifest["compatibility"]["storage_engine"] != "native-encrypted-portable"
+        or manifest["compression"] != "none"
+        or manifest.get("encryption") is not None
+    ):
+        raise ValueError("unsupported native backup manifest")
+
+    roles = {"catalog.afe": "catalog"}
+    if not manifest["shards"]:
+        raise ValueError("native backup must contain a shard")
+    for shard in manifest["shards"]:
+        path = f"shard-{shard['group_id']}.afe"
+        if shard["object_paths"] != [path] or path in roles:
+            raise ValueError("unexpected native shard inventory")
+        roles[path] = "encrypted_shard"
+
+    blobs = {blob["content_sha256"]: blob for blob in manifest["blobs"]}
+    for obj in manifest["objects"]:
+        path = obj["logical_path"]
+        digest = obj["content_sha256"]
+        blob = blobs.pop(digest)
+        if (
+            obj["role"] != roles.pop(path)
+            or not re.fullmatch("[0-9a-f]{64}", digest)
+            or blob["storage_sha256"] != digest
+            or blob["compression"] != "none"
+            or blob.get("encryption_key_id") is not None
+            or obj["logical_size_bytes"] != blob["stored_size_bytes"]
+            or (path == "catalog.afe" and digest != manifest["catalog_sha256"])
+        ):
+            raise ValueError("unexpected native backup object")
+    if roles or blobs:
+        raise ValueError("incomplete native backup inventory")
+    return manifest["objects"]
+
+
+def verify_native_repository(copy, args, root, verified_sources, blob_reports):
+    profile_name = copy.get("recovery_profile")
+    if profile_name is None:
+        profile = dict(
+            policy=args.inventory.parent / copy["policy"],
+            catalog_keyring=args.native_catalog_keyring,
+            shard_keyring=args.archive_keyring,
+        )
+    else:
+        profile = args.native_profiles.get(profile_name, {})
+    if not (profile and all(profile.values()) and args.manifest_openssl_library):
+        return {"status": "unverified", "reason": "missing_recovery_configuration"}
+    expected = copy["sha256"]
+    manifest_path = root / "manifests" / expected
+    signature_path = args.inventory.parent / copy["signature_set"]
+    policy_path = profile["policy"]
+    keyrings = {
+        "catalog": Path(profile["catalog_keyring"]),
+        "encrypted_shard": Path(profile["shard_keyring"]),
+    }
+    deadline = time.monotonic() + args.timeout
+    try:
+        initial_sources = {}
+        for path in (manifest_path, policy_path, signature_path, *keyrings.values()):
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode):
+                return {"status": "unverified", "reason": "invalid_source_type"}
+            initial_sources[path] = file_generation(info)
+        sources = list(initial_sources.items())
+        if profile_name is not None:
+            sources.append(args.native_profiles_generation)
+        with manifest_path.open("rb") as reader:
+            encoded = reader.read(MAX_REPOSITORY_MANIFEST_BYTES + 1)
+        if len(encoded) > MAX_REPOSITORY_MANIFEST_BYTES:
+            return {"status": "unverified", "reason": "input_limit_exceeded"}
+        if hashlib.sha256(encoded).hexdigest() != expected:
+            return {"status": "unverified", "reason": "digest_mismatch"}
+        verified = native_report(
+            [
+                args.antfly,
+                "--no-agent",
+                "backup",
+                "verify-manifest",
+                "--manifest",
+                manifest_path,
+                "--manifest-sha256",
+                expected,
+                "--policy",
+                policy_path,
+                "--signature-set",
+                signature_path,
+                "--openssl-library",
+                args.manifest_openssl_library,
+            ],
+            deadline - time.monotonic(),
+        )
+        manifest = json.loads(encoded)
+        if (
+            verified["manifest_sha256"] != expected
+            or verified["backup_id"] != manifest["backup_id"]
+        ):
+            return {"status": "unverified", "reason": "digest_mismatch"}
+        policy_generation = verified["policy_generation"]
+        if type(policy_generation) is not int or policy_generation <= 0:
+            return {"status": "unverified", "reason": "invalid_identity"}
+        new_reports = {}
+        wrappers = []
+        for obj in native_objects(manifest):
+            digest = obj["content_sha256"]
+            path = root / "blobs" / "sha256" / digest
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode):
+                return {"status": "unverified", "reason": "invalid_source_type"}
+            if args.max_input_bytes is not None and info.st_size > args.max_input_bytes:
+                return {"status": "unverified", "reason": "input_limit_exceeded"}
+            if info.st_size != obj["logical_size_bytes"]:
+                return {"status": "unverified", "reason": "digest_mismatch"}
+            observed = file_generation(info)
+            sources.append((path, observed))
+            keyring = keyrings[obj["role"]]
+            # A fresh signature check is required for each retained policy. An
+            # unchanged blob verified with the same recovery keyring can reuse
+            # its authenticated wrapper report.
+            cache_key = (path, observed, keyring, initial_sources[keyring])
+            archive = blob_reports.get(cache_key)
+            if archive is None:
+                command = [
+                    args.antfly,
+                    "--no-agent",
+                    "backup",
+                    "verify",
+                    "--input",
+                    path,
+                    "--keyring",
+                    keyring,
+                ]
+                append_limits(command, args)
+                archive = native_report(command, deadline - time.monotonic())
+            if (
+                archive["format"] != "afe"
+                or archive["sha256"] != digest
+                or archive["size_bytes"] != info.st_size
+            ):
+                return {"status": "unverified", "reason": "digest_mismatch"}
+            key, stream = archive["wrapping_key_id"], archive["stream_id"]
+            if (
+                not isinstance(key, str)
+                or not key
+                or not re.fullmatch("[0-9a-f]{32}", stream)
+            ):
+                return {"status": "unverified", "reason": "invalid_identity"}
+            cipher = archive.get("cipher")
+            if (
+                getattr(args, "retiring_archive_ciphers", ())
+                and cipher not in ARCHIVE_CIPHERS
+            ):
+                return {"status": "unverified", "reason": "archive_cipher_unverified"}
+            new_reports[cache_key] = archive
+            entry = {
+                "path": obj["logical_path"],
+                "role": obj["role"],
+                "content_sha256": digest,
+                "wrapping_key_id": key,
+                "stream_id": stream,
+            }
+            if cipher in ARCHIVE_CIPHERS:
+                entry["archive_cipher"] = cipher
+            wrappers.append(entry)
+        if not current_generations(sources):
+            return {"status": "unverified", "reason": "source_changed"}
+        if time.monotonic() >= deadline:
+            return {"status": "unverified", "reason": "verification_timeout"}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return {"status": "unverified", "reason": "verification_failed"}
+    verified_sources[copy["ref"]] = sources
+    blob_reports.update(new_reports)
+    return {
+        **retirement_result(
+            args,
+            [item["wrapping_key_id"] for item in wrappers],
+            [item.get("archive_cipher") for item in wrappers],
+        ),
+        "scope": "archive_wrapping_keys",
+        "manifest_sha256": expected,
+        "manifest_policy_generation": policy_generation,
+        "verified_object_count": len(wrappers),
+        "wrappers": wrappers,
+    }
+
+
+def managed_restore(archive, archive_keyring, scratch, operator_path):
+    """Run the SDK inside the verifier's bounded child process."""
+    import antfly_embedded as af
+
+    with Path(operator_path).open("rb") as stream:
+        operator = stream.read(33)
+    if len(operator) != 32:
+        raise ValueError("expected a 32-byte operator secret")
+    options, tables = json.load(sys.stdin)
+    with af.open(Path(scratch) / "database", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=operator)
+        initial_tables = set(db.list_tables())
+        if initial_tables.intersection(tables):
+            raise ValueError("expected explicitly named managed tables")
+        db.import_encrypted_file(archive, keyring=archive_keyring, staging_dir=scratch)
+    with af.open(Path(scratch) / "database", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=operator)
+        if set(db.list_tables()) != initial_tables.union(tables):
+            raise ValueError("restored table inventory differs")
+        return [
+            db.protected_table(name).key_dependencies(operator_secret=operator)
+            for name in tables
+        ]
+
+
+def recovery_generation(path):
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("expected a regular recovery configuration file")
+    return path, file_generation(info)
+
+
+def load_destruction_records(path):
+    path = path.absolute()
+    observed = recovery_generation(path)
+    raw = path.read_bytes()
+    records = json.loads(raw, object_pairs_hook=unique_fields)
+    if not isinstance(records, dict) or not records:
+        raise ValueError("expected an object of destruction records")
+    if not current_generations([observed]):
+        raise ValueError("destruction records changed while loading")
+    return records, observed, hashlib.sha256(raw).hexdigest()
+
+
+def verify_destruction(copy, args, source_path, verified_sources):
+    record = args.destruction_records.get(copy["ref"])
+    if record is None:
+        return {"status": "unverified", "reason": "missing_destruction_record"}
+    if (
+        not isinstance(record, dict)
+        or record.get("sha256") != copy["sha256"]
+        or record.get("format") != copy["format"]
+        or not isinstance(record.get("receipt"), str)
+        or not record["receipt"].strip()
+        or not isinstance(record.get("receipt_sha256"), str)
+        or not re.fullmatch("[0-9a-f]{64}", record["receipt_sha256"])
+    ):
+        return {"status": "unverified", "reason": "invalid_destruction_record"}
+    try:
+        confirmed = datetime.strptime(record.get("confirmed_at"), "%Y-%m-%dT%H:%M:%SZ")
+        if confirmed.replace(tzinfo=timezone.utc) > datetime.now(timezone.utc):
+            raise ValueError("future confirmation")
+    except (ValueError, TypeError):
+        return {"status": "unverified", "reason": "invalid_destruction_record"}
+    if copy["format"] == "native_repository":
+        source_path = source_path / "manifests" / copy["sha256"]
+    try:
+        if not path_absent(source_path):
+            return {"status": "unverified", "reason": "copy_still_present"}
+        registry = args.destruction_records_generation
+        receipt = registry[0].parent / record["receipt"]
+        sources = [registry, (source_path, None), recovery_generation(receipt)]
+        receipt_hash = hashlib.sha256()
+        with receipt.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                receipt_hash.update(chunk)
+        if receipt_hash.hexdigest() != record["receipt_sha256"]:
+            return {
+                "status": "unverified",
+                "reason": "destruction_receipt_digest_mismatch",
+            }
+        if not current_generations(sources):
+            return {"status": "unverified", "reason": "source_changed"}
+    except OSError:
+        return {"status": "unverified", "reason": "verification_failed"}
+    verified_sources[copy["ref"]] = sources
+    return {
+        "status": "destruction_confirmed",
+        "destruction_receipt": record["receipt"],
+        "destruction_receipt_sha256": record["receipt_sha256"],
+        "destruction_confirmed_at": record["confirmed_at"],
+    }
+
+
+def load_recovery_profiles(path, field_names):
+    path = path.absolute()
+    observed = recovery_generation(path)
+    document = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+    if not isinstance(document, dict) or not document:
+        raise ValueError("expected a nonempty object of recovery profiles")
+    profiles = {}
+    for name, profile in document.items():
+        if (
+            not name.strip()
+            or not isinstance(profile, dict)
+            or profile.keys() != field_names
+            or any(
+                not isinstance(value, str) or not value.strip()
+                for value in profile.values()
+            )
+        ):
+            raise ValueError("invalid recovery profile")
+        profiles[name] = {
+            field: path.parent / value for field, value in profile.items()
+        }
+    if not current_generations([observed]):
+        raise ValueError("recovery profiles changed while loading")
+    return profiles, observed
+
+
+def managed_dependencies(copy, args, source, deadline, profile):
+    config = Path(profile["options"]).absolute()
+    operator = Path(profile["operator_secret"]).absolute()
+    observed = [recovery_generation(config), recovery_generation(operator)]
+    options = json.loads(config.read_bytes(), object_pairs_hook=unique_fields)
+    if not isinstance(options, dict):
+        raise ValueError("expected protected table options")
+    for field in ("file_keyring", "field_keyring"):
+        path = config.parent / options[field]
+        observed.append(recovery_generation(path))
+        options[field] = str(path)
+    tables = sorted(copy["tables"])
+    with tempfile.TemporaryDirectory(
+        prefix="retained-managed-", dir=args.staging_dir
+    ) as scratch:
+        dependencies = native_report(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--managed-restore-worker",
+                source,
+                profile["archive_keyring"],
+                scratch,
+                operator,
+            ],
+            deadline - time.monotonic(),
+            request=json.dumps([options, tables]).encode(),
+        )
+    if not isinstance(dependencies, list) or len(dependencies) != len(tables):
+        raise ValueError("incomplete managed dependency report")
+    results = []
+    for name, table in zip(tables, dependencies):
+        file_id = table["file_id"]
+        policy_id = table["policy_id"]
+        file_key = table["file_wrapping_key_id"]
+        field_key = table["field_wrapping_key_id"]
+        if any(
+            not isinstance(identity, str) or not re.fullmatch("[0-9a-f]{32}", identity)
+            for identity in (file_id, policy_id)
+        ):
+            raise ValueError("invalid managed file or policy identity")
+        if any(not isinstance(key, str) or not key for key in (file_key, field_key)):
+            raise ValueError("invalid managed wrapping key identity")
+        entry = dict(
+            table=name,
+            file_id=file_id,
+            policy_id=policy_id,
+            file_wrapping_key_id=file_key,
+            field_wrapping_key_id=field_key,
+        )
+        if table.get("file_cipher") in ARCHIVE_CIPHERS:
+            entry["file_cipher"] = table["file_cipher"]
+        results.append(entry)
+    return results, observed
+
+
+def verify_directory_checkpoint(
+    copy, args, source, keyring, profile_generation, verified_sources
+):
+    is_index = copy["format"] == "directory_index_checkpoint"
+    envelope = (
+        args.inventory.parent / copy["envelope"]
+        if is_index
+        else source / "directory.key"
+    )
+    try:
+        observed = [recovery_generation(Path(keyring))]
+        if profile_generation is not None:
+            observed.append(profile_generation)
+        root = source.lstat()
+        if not stat.S_ISDIR(root.st_mode):
+            return {"status": "unverified", "reason": "invalid_source_type"}
+        observed.append((source, file_generation(root)))
+        paths = [envelope, source / "manifest.bin"]
+        runs = source / "runs"
+        try:
+            run_directory = runs.lstat()
+        except FileNotFoundError:
+            observed.append((runs, None))
+        else:
+            if not stat.S_ISDIR(run_directory.st_mode):
+                return {"status": "unverified", "reason": "invalid_source_type"}
+            observed.append((runs, file_generation(run_directory)))
+            paths.extend(runs.iterdir())
+        total = 0
+        for path in paths:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                return {"status": "unverified", "reason": "invalid_source_type"}
+            total += info.st_size
+            if args.max_input_bytes is not None and total > args.max_input_bytes:
+                return {"status": "unverified", "reason": "input_limit_exceeded"}
+            observed.append((path, file_generation(info)))
+        command = [
+            args.antfly,
+            "storage",
+            "verify-directory-index-checkpoint"
+            if is_index
+            else "verify-directory-checkpoint",
+            source,
+        ]
+        if is_index:
+            command.append(envelope)
+        command.extend((copy["owner"], keyring))
+        if is_index:
+            command.extend(
+                ("--lsm-scope", copy["lsm_scope"], "--index-name", copy["index_name"])
+            )
+        if args.max_input_bytes is not None:
+            command.extend(("--max-input-bytes", str(args.max_input_bytes)))
+        report = native_report(command, args.timeout)
+        if not current_generations(observed):
+            return {"status": "unverified", "reason": "source_changed"}
+        if report["format"] != copy["format"]:
+            return {"status": "unverified", "reason": "unexpected_format"}
+        if report["sha256"] != copy["sha256"] or (
+            is_index and report["envelope_sha256"] != copy["envelope_sha256"]
+        ):
+            return {"status": "unverified", "reason": "digest_mismatch"}
+        object_id, key = report["store_id"], report["wrapping_key_id"]
+        if (
+            not isinstance(key, str)
+            or not key
+            or not isinstance(object_id, str)
+            or not re.fullmatch("[0-9a-f]{32}", object_id)
+            or is_index
+            and (
+                report.get("lsm_scope") != copy["lsm_scope"]
+                or report.get("index_name") != copy["index_name"]
+            )
+        ):
+            return {"status": "unverified", "reason": "invalid_identity"}
+        manifest_cipher = report["manifest_cipher"]
+        counts = {suite: report[name] for name, suite in RUN_CIPHERS.items()}
+        if manifest_cipher not in ARCHIVE_CIPHERS or any(
+            type(count) is not int or count < 0 for count in counts.values()
+        ):
+            return {"status": "unverified", "reason": "archive_cipher_unverified"}
+        if (
+            type(report["size_bytes"]) is not int
+            or report["size_bytes"] != total
+            or sum(counts.values()) != len(paths) - 2
+        ):
+            return {"status": "unverified", "reason": "incomplete_scan"}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return {"status": "unverified", "reason": "verification_failed"}
+    verified_sources[copy["ref"]] = observed
+    return {
+        **retirement_result(
+            args,
+            [key],
+            [manifest_cipher, *(suite for suite, count in counts.items() if count)],
+        ),
+        "wrapping_key_id": key,
+        "object_id": object_id,
+        "manifest_cipher": manifest_cipher,
+        "run_cipher_counts": counts,
+        **(
+            {
+                field: report[field]
+                for field in ("envelope_sha256", "lsm_scope", "index_name")
+            }
+            if is_index
+            else {}
+        ),
+    }
+
+
+def valid_wal_extent(extent, minimum_bytes):
+    return (
+        isinstance(extent, dict)
+        and type(extent.get("generation")) is int
+        and 0 < extent["generation"] < 2**64
+        and type(extent.get("committed_bytes")) is int
+        and minimum_bytes <= extent["committed_bytes"] < 2**64
+    )
+
+
+def valid_control_segment(segment, sharded):
+    if not isinstance(segment, dict) or type(segment.get("generation")) is not int:
+        return False
+    if sharded:
+        return (
+            0 < segment["generation"] < 2**64
+            and type(segment.get("shard")) is int
+            and 0 <= segment["shard"] < 2**32
+            and type(segment.get("logical_bytes")) is int
+            and 0 < segment["logical_bytes"] < 2**64
+            and valid_checksum(segment.get("admission_checksum"))
+            and "segment_checksum" not in segment
+        )
+    return (
+        0 <= segment["generation"] < 2**64
+        and "shard" not in segment
+        and "logical_bytes" not in segment
+        and ("admission_checksum" in segment) != ("segment_checksum" in segment)
+        and valid_checksum(
+            segment.get("admission_checksum", segment.get("segment_checksum"))
+        )
+    )
+
+
+def valid_checksum(value):
+    return type(value) is int and 0 <= value < 2**32
+
+
+def verify_directory_artifact(
+    copy, args, source, keyring, profile_generation, verified_sources
+):
+    is_index_wal = copy["format"] == "directory_index_wal"
+    is_index_control = copy["format"] == "directory_index_control"
+    is_source_control = copy["format"] == "directory_source_control"
+    is_wal = copy["format"] == "directory_wal_segment" or is_index_wal
+    is_index = copy["format"] == "directory_index_artifact"
+    if is_source_control:
+        command_name, position_fields = (
+            "verify-directory-source-control",
+            ("control_name",),
+        )
+    elif is_index_control:
+        command_name, position_fields = "verify-directory-index-control", ("kind",)
+    elif is_index_wal:
+        command_name, position_fields = (
+            "verify-directory-index-wal",
+            ("kind", "generation", "committed_bytes"),
+        )
+    elif is_wal:
+        command_name, position_fields = (
+            "verify-directory-wal-segment",
+            ("lane", "segment"),
+        )
+    elif is_index:
+        selector = (
+            "shard"
+            if copy["kind"] in ("exact_vector_block", "source_vector_block")
+            else "index_name"
+        )
+        command_name, position_fields = (
+            "verify-directory-index-artifact",
+            ("kind", "artifact_id", selector),
+        )
+    else:
+        command_name, position_fields = (
+            "verify-directory-manifest",
+            ("kind", "manifest_id", "sequence"),
+        )
+    envelope = args.inventory.parent / copy["envelope"]
+    lsm_scope = copy.get("lsm_scope")
+    identity_fields = position_fields
+    if lsm_scope is not None:
+        identity_fields += ("lsm_scope",) if is_index else ("lsm_scope", "index_name")
+    named_index_log = (is_index_wal or is_index_control) and "index_name" in copy
+    if named_index_log:
+        identity_fields += ("index_name",)
+    try:
+        observed = [recovery_generation(Path(keyring))]
+        if profile_generation is not None:
+            observed.append(profile_generation)
+        initial, key_stat = source.lstat(), envelope.lstat()
+        if not stat.S_ISREG(initial.st_mode) or not stat.S_ISREG(key_stat.st_mode):
+            return {"status": "unverified", "reason": "invalid_source_type"}
+        if (
+            args.max_input_bytes is not None
+            and initial.st_size + key_stat.st_size > args.max_input_bytes
+        ):
+            return {"status": "unverified", "reason": "input_limit_exceeded"}
+        observed.extend(
+            ((source, file_generation(initial)), (envelope, file_generation(key_stat)))
+        )
+        command = [
+            args.antfly,
+            "storage",
+            command_name,
+            source,
+            envelope,
+            copy["owner"],
+            keyring,
+            *(str(copy[field]) for field in position_fields),
+        ]
+        if lsm_scope is not None:
+            command.extend(("--lsm-scope", lsm_scope))
+            if not is_index:
+                command.extend(("--index-name", copy["index_name"]))
+        if named_index_log:
+            command.extend(("--index-name", copy["index_name"]))
+        if args.max_input_bytes is not None:
+            command.extend(("--max-input-bytes", str(args.max_input_bytes)))
+        report = native_report(command, args.timeout)
+        if not current_generations(observed):
+            return {"status": "unverified", "reason": "source_changed"}
+        if report["format"] != copy["format"]:
+            return {"status": "unverified", "reason": "unexpected_format"}
+        if (
+            report["sha256"] != copy["sha256"]
+            or report["envelope_sha256"] != copy["envelope_sha256"]
+        ):
+            return {"status": "unverified", "reason": "digest_mismatch"}
+        object_id, key = report["store_id"], report["wrapping_key_id"]
+        if (
+            not isinstance(key, str)
+            or not key
+            or not isinstance(object_id, str)
+            or not re.fullmatch("[0-9a-f]{32}", object_id)
+            or report.get("lsm_scope") != lsm_scope
+            or (
+                (is_index_wal or is_index_control)
+                and report.get("index_name") != copy.get("index_name")
+            )
+            or any(
+                type(report[field]) is not type(copy[field])
+                or report[field] != copy[field]
+                for field in identity_fields
+            )
+        ):
+            return {"status": "unverified", "reason": "invalid_identity"}
+        if is_index_control or is_source_control:
+            suite = report["control_cipher"]
+            if suite not in WAL_CIPHERS.values():
+                return {"status": "unverified", "reason": "archive_cipher_unverified"}
+            counts = {suite: 1}
+            details = {"control_cipher": suite}
+            if is_index_control:
+                active = report["active_extent"]
+                sealed = report["sealed_extents"]
+                if (
+                    not valid_wal_extent(active, 0)
+                    or not isinstance(sealed, list)
+                    or not all(valid_wal_extent(extent, 1) for extent in sealed)
+                ):
+                    return {"status": "unverified", "reason": "invalid_identity"}
+                generations = [extent["generation"] for extent in sealed]
+                if list(sorted(set(generations))) != generations or (
+                    generations and generations[-1] >= active["generation"]
+                ):
+                    return {"status": "unverified", "reason": "invalid_identity"}
+                segments = report["segments"]
+                sharded = copy["kind"] != "hbc_posting"
+                if (
+                    not isinstance(segments, list)
+                    or (not sharded and not segments)
+                    or not all(
+                        valid_control_segment(segment, sharded) for segment in segments
+                    )
+                ):
+                    return {"status": "unverified", "reason": "invalid_identity"}
+                segment_ids = [
+                    (segment["generation"], segment.get("shard"))
+                    for segment in segments
+                ]
+                if len(set(segment_ids)) != len(segment_ids):
+                    return {"status": "unverified", "reason": "invalid_identity"}
+                details.update(
+                    active_extent=active, sealed_extents=sealed, segments=segments
+                )
+        elif is_index:
+            suite = report["index_cipher"]
+            if suite not in RUN_CIPHERS.values():
+                return {"status": "unverified", "reason": "archive_cipher_unverified"}
+            counts = {suite: 1}
+            details = {"index_cipher": suite}
+            if "logical_bytes" in report:
+                length = report["logical_bytes"]
+                if type(length) is not int or not 0 <= length < 2**64:
+                    return {"status": "unverified", "reason": "invalid_identity"}
+                details["logical_bytes"] = length
+            for field in ("admission_checksum", "segment_checksum"):
+                if field in report:
+                    if not valid_checksum(report[field]):
+                        return {"status": "unverified", "reason": "invalid_identity"}
+                    details[field] = report[field]
+        else:
+            names = WAL_CIPHERS if is_wal else MANIFEST_CIPHERS
+            counts = {suite: report[name] for name, suite in names.items()}
+            details = {
+                ("wal_cipher_counts" if is_wal else "manifest_cipher_counts"): counts
+            }
+        if any(type(count) is not int or count < 0 for count in counts.values()):
+            return {"status": "unverified", "reason": "archive_cipher_unverified"}
+        if (
+            type(report["size_bytes"]) is not int
+            or report["size_bytes"] != initial.st_size
+            or (is_wal and bool(sum(counts.values())) != bool(initial.st_size))
+            or (is_index_wal and not initial.st_size)
+            or ((is_index_control or is_source_control) and not initial.st_size)
+            or (is_index and not initial.st_size)
+            or (
+                not is_wal
+                and copy.get("kind") == "checkpoint"
+                and sum(counts.values()) != 1
+            )
+        ):
+            return {"status": "unverified", "reason": "incomplete_scan"}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return {"status": "unverified", "reason": "verification_failed"}
+    verified_sources[copy["ref"]] = observed
+    return {
+        **retirement_result(
+            args, [key], [suite for suite, count in counts.items() if count]
+        ),
+        "wrapping_key_id": key,
+        "object_id": object_id,
+        **{field: report[field] for field in identity_fields},
+        "envelope_sha256": report["envelope_sha256"],
+        **details,
+    }
+
+
+def verify_raft_retention_artifact(
+    copy, args, source, keyring, profile_generation, verified_sources
+):
+    fmt = copy["format"]
+    is_capture = fmt == "raft_rotation_capture"
+    command = [args.antfly, "storage", f"verify-{fmt.replace('_', '-')}", source]
+    transfer_profile = copy.get("transfer_recovery_profile")
+    recovery_paths = [Path(keyring)]
+    field_profile = copy.get("field_recovery_profile")
+    if fmt == MANAGED_PRIMARY_FORMAT:
+        field = managed_field_keyring(copy, args)
+        if field is None:
+            return {"status": "unverified", "reason": "missing_recovery_configuration"}
+        fields = ("kind", "primary_binding", "file_id")
+        roles = ("primary_file", "primary_field")
+        command.extend((keyring, field, *(copy[field_name] for field_name in fields)))
+        recovery_paths.append(Path(field))
+    elif fmt == "raft_cohort_snapshot":
+        transfer_keyring = (
+            args.keyring_profiles.get(transfer_profile, {}).get("keyring")
+            if transfer_profile is not None
+            else args.snapshot_transfer_keyring
+        )
+        if transfer_keyring is None:
+            return {"status": "unverified", "reason": "missing_recovery_configuration"}
+        fields = ("owner", *RAFT_COHORT_IDS, "cohort", "scope")
+        command.extend(
+            (
+                copy["owner"],
+                keyring,
+                transfer_keyring,
+                *(str(copy[field]) for field in fields[1:]),
+            )
+        )
+        recovery_paths.append(Path(transfer_keyring))
+        roles = RAFT_COHORT_ROLES
+    else:
+        if is_capture:
+            fields = (*RAFT_COHORT_IDS, "cohort", "scope", "sequence")
+            roles = ("manifest", "projection", "primary")
+        else:
+            fields = ("group", "enrollment", "cohort", "file_id")
+            roles = ("selection",)
+        command.extend((keyring, *(str(copy[field]) for field in fields)))
+    identity = {field: copy[field] for field in fields}
+    if args.max_input_bytes is not None:
+        command.extend(("--max-input-bytes", str(args.max_input_bytes)))
+
+    try:
+        initial = source.stat()
+        if not (
+            stat.S_ISDIR(initial.st_mode)
+            if is_capture
+            else stat.S_ISREG(initial.st_mode)
+        ):
+            return {"status": "unverified", "reason": "invalid_source_type"}
+        observed = [(source, file_generation(initial))]
+        if is_capture:
+            observed.extend(
+                recovery_generation(source / name) for name in RAFT_CAPTURE_FILES
+            )
+        observed.extend(
+            recovery_generation(path) for path in dict.fromkeys(recovery_paths)
+        )
+        if (
+            transfer_profile is not None
+            or field_profile is not None
+            or profile_generation is not None
+        ):
+            observed.append(args.keyring_profiles_generation)
+        report = native_report(command, args.timeout)
+        if not current_generations(observed):
+            return {"status": "unverified", "reason": "source_changed"}
+        if report["format"] != fmt or any(
+            type(report[field]) is not type(expected) or report[field] != expected
+            for field, expected in identity.items()
+        ):
+            return {"status": "unverified", "reason": "invalid_identity"}
+        if report["sha256"] != copy["sha256"]:
+            return {"status": "unverified", "reason": "digest_mismatch"}
+        detail = {}
+        if fmt == "raft_cohort_selection":
+            if report["phase"] not in ("selected", "fenced"):
+                return {"status": "unverified", "reason": "invalid_identity"}
+            detail["phase"] = report["phase"]
+        wrappers = []
+        for role in roles:
+            key, cipher = report[role]["wrapping_key_id"], report[role]["cipher"]
+            if not isinstance(key, str) or not key or cipher not in ARCHIVE_CIPHERS:
+                return {"status": "unverified", "reason": "incomplete_scan"}
+            wrappers.append({"role": role, "wrapping_key_id": key, "cipher": cipher})
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return {"status": "unverified", "reason": "verification_failed"}
+    verified_sources[copy["ref"]] = observed
+    return {
+        **retirement_result(
+            args,
+            [item["wrapping_key_id"] for item in wrappers],
+            [item["cipher"] for item in wrappers],
+        ),
+        **identity,
+        **detail,
+        "wrappers": wrappers,
+    }
+
+
+def physical_wrapper_locations(descriptor, *, ordinary=False):
+    if not isinstance(descriptor, dict):
+        raise ValueError("expected physical generation descriptor")
+    group = descriptor.get("group")
+    snapshots = descriptor.get("snapshots")
+    if (
+        type(group) is not int
+        or group <= 0
+        or not isinstance(snapshots, list)
+        or (not ordinary and not snapshots)
+    ):
+        raise ValueError("invalid physical Raft group or snapshots")
+    if (
+        ordinary
+        and not snapshots
+        and (
+            descriptor.get("cohort") is not None or descriptor.get("scope") is not None
+        )
+    ):
+        raise ValueError("snapshot identity requires an ordinary snapshot")
+    paths = set()
+    for snapshot in snapshots:
+        path = snapshot.get("path") if isinstance(snapshot, dict) else None
+        if not isinstance(path, str) or not path or path in paths:
+            raise ValueError("invalid physical snapshot path")
+        paths.add(path)
+    local_roles = RAFT_STATE_LOCAL_ROLES if ordinary else PHYSICAL_LOCAL_ROLES
+    return {
+        *local_roles.items(),
+        ("apply_group", f"managed-apply/data-apply-groups/group-{group}/directory.key"),
+        *((role, path) for path in paths for role in RAFT_COHORT_ROLES),
+    }
+
+
+def physical_generations(source, *, ordinary=False):
+    pending = [source]
+    observed = []
+    if ordinary:
+        root = source.lstat()
+        if not stat.S_ISDIR(root.st_mode):
+            raise ValueError("expected an ordinary Raft node directory")
+        observed.append((source, file_generation(root)))
+        pending = [source / name for name in ORDINARY_STATE_TREES]
+    while pending:
+        path = pending.pop()
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            for child in path.iterdir():
+                if len(observed) + len(pending) >= 65_536:
+                    raise ValueError("too many physical generation members")
+                pending.append(child)
+        elif path == source or not stat.S_ISREG(info.st_mode):
+            raise ValueError("unexpected physical generation file type")
+        observed.append((path, file_generation(info)))
+    return observed
+
+
+def managed_field_keyring(copy, args):
+    profile = copy.get("field_recovery_profile")
+    return (
+        args.keyring_profiles.get(profile, {}).get("keyring")
+        if profile is not None
+        else args.field_keyring
+    )
+
+
+def verify_physical_generation(
+    copy, args, source, keyring, profile_generation, verified_sources
+):
+    fmt = copy["format"]
+    ordinary = fmt == ORDINARY_STATE_FORMAT
+    descriptor = copy["descriptor"]
+    if ordinary:
+        descriptor = {"cohort": None, "scope": None, **descriptor}
+    command = [
+        args.antfly,
+        "storage",
+        f"verify-{fmt.replace('_', '-')}",
+        source,
+        keyring,
+    ]
+    recovery_paths = {Path(keyring)}
+    field_profile = None
+    if not ordinary:
+        field_profile = copy.get("field_recovery_profile")
+        field = managed_field_keyring(copy, args)
+        if field is None:
+            return {"status": "unverified", "reason": "missing_recovery_configuration"}
+        command.append(field)
+        recovery_paths.add(Path(field))
+
+    transfer_profile = None
+    if not ordinary or descriptor["snapshots"]:
+        transfer_profile = copy.get("transfer_recovery_profile")
+        transfer = (
+            args.keyring_profiles.get(transfer_profile, {}).get("keyring")
+            if transfer_profile is not None
+            else args.snapshot_transfer_keyring
+        )
+        if transfer is None:
+            return {"status": "unverified", "reason": "missing_recovery_configuration"}
+        command.append(transfer)
+        recovery_paths.add(Path(transfer))
+    else:
+        command.append("-")
+    if args.max_input_bytes is not None:
+        command.extend(("--max-input-bytes", str(args.max_input_bytes)))
+    try:
+        observed = physical_generations(source, ordinary=ordinary)
+        observed.extend(recovery_generation(path) for path in recovery_paths)
+        if (
+            profile_generation is not None
+            or transfer_profile is not None
+            or field_profile is not None
+        ):
+            observed.append(args.keyring_profiles_generation)
+        report = native_report(
+            command,
+            args.timeout,
+            request=json.dumps(descriptor, allow_nan=False).encode(),
+        )
+        if not current_generations(observed):
+            return {"status": "unverified", "reason": "source_changed"}
+        if report["format"] != fmt or report["descriptor"] != descriptor:
+            return {"status": "unverified", "reason": "invalid_identity"}
+        if report["sha256"] != copy["sha256"]:
+            return {"status": "unverified", "reason": "digest_mismatch"}
+        locations = physical_wrapper_locations(descriptor, ordinary=ordinary)
+        wrappers = report["wrappers"]
+        for item in wrappers:
+            candidate = (item["role"], item["path"])
+            key = item["wrapping_key_id"]
+            if candidate not in locations or not isinstance(key, str) or not key:
+                return {"status": "unverified", "reason": "incomplete_scan"}
+            locations.remove(candidate)
+        if locations or type(report["files"]) is not int or report["files"] <= 0:
+            return {"status": "unverified", "reason": "incomplete_scan"}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return {"status": "unverified", "reason": "verification_failed"}
+    verified_sources[copy["ref"]] = observed
+    return {
+        **retirement_result(args, [item["wrapping_key_id"] for item in wrappers], ()),
+        "descriptor": descriptor,
+        "files": report["files"],
+        "wrappers": wrappers,
+    }
+
+
+def verify(copy, args, verified_sources, blob_reports=None):
+    fmt = copy["format"]
+    source_path = args.inventory.parent / copy["path"]
+    if copy.get("disposition") == "destroyed":
+        return verify_destruction(copy, args, source_path, verified_sources)
+    if fmt == "native_repository":
+        if blob_reports is None:
+            blob_reports = {}
+        return verify_native_repository(
+            copy, args, source_path, verified_sources, blob_reports
+        )
+    managed = fmt == "managed_afe"
+    wants_cipher = bool(getattr(args, "retiring_archive_ciphers", ()))
+    if wants_cipher and fmt in (
+        "directory_key",
+        *RAFT_DIRECTORY_FORMATS,
+        MANAGED_PRIMARY_FORMAT,
+    ):
+        return {"status": "unverified", "reason": "archive_cipher_unverified"}
+    profile_name = copy.get("recovery_profile")
+    profile_generation = None
+    if managed:
+        if profile_name is None:
+            profile = dict(
+                archive_keyring=args.archive_keyring,
+                options=args.managed_options,
+                operator_secret=args.managed_operator_secret,
+            )
+        else:
+            profile = args.managed_profiles.get(profile_name, {})
+            if profile:
+                profile_generation = args.managed_profiles_generation
+        keyring = profile.get("archive_keyring") if all(profile.values()) else None
+    elif profile_name is not None:
+        keyring = args.keyring_profiles.get(profile_name, {}).get("keyring")
+        if keyring is not None:
+            profile_generation = args.keyring_profiles_generation
+    else:
+        keyring = {
+            "aflite": args.file_keyring,
+            "directory_key": args.directory_keyring,
+            "directory_primary_checkpoint": args.directory_keyring,
+            "directory_index_checkpoint": args.directory_keyring,
+            "directory_wal_segment": args.directory_keyring,
+            "directory_index_wal": args.directory_keyring,
+            "directory_index_control": args.directory_keyring,
+            "directory_source_control": args.directory_keyring,
+            "directory_manifest_artifact": args.directory_keyring,
+            "directory_index_artifact": args.directory_keyring,
+            PHYSICAL_FORMAT: args.directory_keyring,
+            ORDINARY_STATE_FORMAT: args.directory_keyring,
+            MANAGED_PRIMARY_FORMAT: args.directory_keyring,
+            "raft_cohort_snapshot": args.directory_keyring,
+            "raft_cohort_selection": args.directory_keyring,
+            "raft_rotation_capture": getattr(args, "snapshot_transfer_keyring", None),
+            "afe": args.archive_keyring,
+        }[fmt]
+    if keyring is None or (
+        fmt in ("aflite", "managed_afe") and args.staging_dir is None
+    ):
+        return {"status": "unverified", "reason": "missing_recovery_configuration"}
+    if fmt in RAFT_DIRECTORY_FORMATS:
+        return verify_physical_generation(
+            copy, args, source_path, keyring, profile_generation, verified_sources
+        )
+    if fmt in (*RAFT_RETENTION_ARTIFACTS, MANAGED_PRIMARY_FORMAT):
+        return verify_raft_retention_artifact(
+            copy, args, source_path, keyring, profile_generation, verified_sources
+        )
+    if fmt in ("directory_primary_checkpoint", "directory_index_checkpoint"):
+        return verify_directory_checkpoint(
+            copy, args, source_path, keyring, profile_generation, verified_sources
+        )
+    if fmt in (
+        "directory_wal_segment",
+        "directory_index_wal",
+        "directory_index_control",
+        "directory_source_control",
+        "directory_manifest_artifact",
+        "directory_index_artifact",
+    ):
+        return verify_directory_artifact(
+            copy, args, source_path, keyring, profile_generation, verified_sources
+        )
+    command = [args.antfly]
+    if fmt == "directory_key":
+        command.extend(
+            (
+                "storage",
+                "verify-directory-key",
+                source_path,
+                copy["owner"],
+                keyring,
+            )
+        )
+    else:
+        physical = fmt == "aflite"
+        command.extend(
+            (
+                "--no-agent",
+                "backup",
+                "inspect" if physical else "verify",
+                "--input",
+                source_path,
+            )
+        )
+        if physical:
+            command.extend(
+                ("--file-keyring", keyring, "--staging-dir", args.staging_dir)
+            )
+        else:
+            command.extend(("--keyring", keyring))
+        append_limits(command, args)
+    cipher = None
+    try:
+        initial = source_path.stat()
+        if not stat.S_ISREG(initial.st_mode):
+            return {"status": "unverified", "reason": "invalid_source_type"}
+        if args.max_input_bytes is not None and initial.st_size > args.max_input_bytes:
+            return {"status": "unverified", "reason": "input_limit_exceeded"}
+        deadline = time.monotonic() + args.timeout
+        observed = [
+            (source_path, file_generation(initial)),
+            recovery_generation(Path(keyring)),
+        ]
+        if profile_generation is not None:
+            observed.append(profile_generation)
+        report = native_report(command, args.timeout)
+        if not current_generations(observed):
+            return {"status": "unverified", "reason": "source_changed"}
+        if fmt == "directory_key":
+            if report["format"] != fmt:
+                return {"status": "unverified", "reason": "unexpected_format"}
+            source = report
+            object_id, key = source["store_id"], source["wrapping_key_id"]
+        elif fmt == "aflite":
+            if (
+                report["completeness"]["scan_complete"] is not True
+                or report["source"]["format"] != "lite"
+            ):
+                return {"status": "unverified", "reason": "incomplete_scan"}
+            source = report["source"]
+            protection = source["file_protection"]
+            object_id, key = protection["file_id"], protection["wrapping_key_id"]
+            cipher = protection.get("cipher")
+        else:
+            if report["format"] != "afe":
+                return {"status": "unverified", "reason": "unexpected_format"}
+            source = report
+            object_id, key = source["stream_id"], source["wrapping_key_id"]
+            cipher = source.get("cipher")
+        if source["sha256"] != copy["sha256"]:
+            return {"status": "unverified", "reason": "digest_mismatch"}
+        if (
+            not isinstance(key, str)
+            or not key
+            or not isinstance(object_id, str)
+            or not re.fullmatch("[0-9a-f]{32}", object_id)
+        ):
+            return {"status": "unverified", "reason": "invalid_identity"}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return {"status": "unverified", "reason": "verification_failed"}
+    if wants_cipher and cipher not in ARCHIVE_CIPHERS:
+        return {"status": "unverified", "reason": "archive_cipher_unverified"}
+    keys = [key]
+    ciphers = [cipher]
+    managed_report = {}
+    if managed:
+        try:
+            dependencies, recovery_sources = managed_dependencies(
+                copy, args, source_path, deadline, profile
+            )
+            observed.extend(recovery_sources)
+            if not current_generations(observed):
+                return {"status": "unverified", "reason": "source_changed"}
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            return {"status": "unverified", "reason": "managed_recovery_failed"}
+        for dependency in dependencies:
+            keys.extend(
+                (
+                    dependency["file_wrapping_key_id"],
+                    dependency["field_wrapping_key_id"],
+                )
+            )
+            ciphers.append(dependency.get("file_cipher"))
+        if wants_cipher and any(cipher is None for cipher in ciphers):
+            return {"status": "unverified", "reason": "archive_cipher_unverified"}
+        managed_report = {
+            "scope": "archive_and_managed_table_wrapping_keys",
+            "tables": dependencies,
+        }
+    verified_sources[copy["ref"]] = observed
+    result = {
+        **retirement_result(args, keys, ciphers),
+        **managed_report,
+        "wrapping_key_id": key,
+        "object_id": object_id,
+    }
+    if cipher in ARCHIVE_CIPHERS:
+        result["archive_cipher"] = cipher
+    return result
+
+
+def mark_unverified(result, reason):
+    identity = {
+        field: result[field]
+        for field in (
+            "ref",
+            "format",
+            "expected_sha256",
+            "recovery_profile",
+            "transfer_recovery_profile",
+        )
+        if field in result
+    }
+    result.clear()
+    result.update(identity, status="unverified", reason=reason)
+
+
+def native_repository_members(root):
+    """Snapshot the flat manifest and blob namespaces of a local repository."""
+    manifests = root / "manifests"
+    blobs = root / "blobs" / "sha256"
+    observed = []
+    for path in (root, manifests, blobs.parent, blobs):
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("expected physical repository directories")
+        observed.append((path, file_generation(info)))
+
+    def digests(path):
+        entries = set()
+        for member in path.iterdir():
+            info = member.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("unexpected repository member")
+            if info.st_size == 0 and re.fullmatch(
+                r"[0-9a-f]{64}\.publish\.lock", member.name
+            ):
+                observed.append((member, file_generation(info)))
+                continue
+            if not re.fullmatch("[0-9a-f]{64}", member.name):
+                raise ValueError("unexpected repository member")
+            entries.add(member.name)
+        return entries
+
+    return digests(manifests), digests(blobs), observed
+
+
+def reconcile_native_repositories(
+    repositories, snapshots, copies, results, inventory_dir
+):
+    by_ref = {result["ref"]: result for result in results}
+    standalone_blobs = {}
+    for copy, result in zip(copies, results, strict=True):
+        if (
+            copy["format"] == "afe"
+            and "disposition" not in copy
+            and result["status"] != "unverified"
+        ):
+            path = (inventory_dir / copy["path"]).absolute()
+            if path.name == copy["sha256"]:
+                standalone_blobs.setdefault(path.parent, set()).add(path.name)
+
+    coverage = []
+    for root, entries in repositories.items():
+        report = {"path": str(root)}
+        coverage.append(report)
+        snapshot = snapshots[root]
+        if snapshot is None:
+            report.update(status="unverified", reason="invalid_repository_layout")
+            continue
+        manifests, blobs, observed = snapshot
+        try:
+            stable = current_generations(observed)
+        except OSError:
+            stable = False
+        if not stable:
+            report.update(status="unverified", reason="repository_contents_changed")
+            continue
+        declared = {copy["sha256"] for copy in entries if "disposition" not in copy}
+        report.update(manifest_count=len(manifests), blob_count=len(blobs))
+        if manifests != declared:
+            report.update(
+                status="unverified",
+                reason="incomplete_repository_manifests",
+                unlisted_manifest_count=len(manifests - declared),
+                missing_manifest_count=len(declared - manifests),
+            )
+            continue
+        checked = [by_ref[copy["ref"]] for copy in entries]
+        if any(result["status"] == "unverified" for result in checked):
+            report.update(status="unverified", reason="unverified_repository_manifest")
+            continue
+        covered = {
+            wrapper["content_sha256"]
+            for result in checked
+            for wrapper in result.get("wrappers", ())
+        }
+        covered.update(standalone_blobs.get(root / "blobs" / "sha256", ()))
+        if blobs != covered:
+            report.update(
+                status="unverified",
+                reason="incomplete_repository_blobs",
+                unlisted_blob_count=len(blobs - covered),
+                missing_blob_count=len(covered - blobs),
+            )
+        else:
+            report["status"] = "verified"
+    return coverage
+
+
+def directory_envelope_members(root):
+    """Snapshot physical directories, envelopes, and QuePaxa enrollment markers."""
+    if root.resolve(strict=True) != root:
+        raise ValueError("expected a physical directory envelope root")
+    directories = [root]
+    generations = {}
+    envelopes = set()
+    required = set()
+    while directories:
+        directory = directories.pop()
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("expected a physical directory")
+        generations[directory] = file_generation(info)
+        with os.scandir(directory) as members:
+            for item in members:
+                member = directory / item.name
+                if item.name in ("directory.key", "table-directory-key.enrolled"):
+                    info = item.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode):
+                        raise ValueError(
+                            "expected a physical envelope or enrollment marker"
+                        )
+                    generations[member] = file_generation(info)
+                    if item.name == "directory.key":
+                        envelopes.add(member)
+                    else:
+                        primary = directory / "table-db"
+                        required.update(
+                            (
+                                primary / "directory.key",
+                                primary / "change_journal" / "directory.key",
+                            )
+                        )
+                elif item.is_dir(follow_symlinks=False):
+                    directories.append(member)
+                elif not item.is_file(follow_symlinks=False):
+                    raise ValueError("unexpected directory envelope root member")
+    return envelopes, required, generations
+
+
+def reconcile_directory_envelopes(snapshots, copies, results, inventory_dir):
+    declared = {}
+    for copy, result in zip(copies, results, strict=True):
+        if copy["format"] == "directory_key" and "disposition" not in copy:
+            source = inventory_dir / copy["path"]
+            path = Path(os.path.abspath(source))
+            declared.setdefault(path, []).append((source, result))
+    coverage = []
+    for root, snapshot in snapshots.items():
+        report = {"path": str(root)}
+        coverage.append(report)
+        if snapshot is None:
+            report.update(
+                status="unverified", reason="invalid_directory_envelope_layout"
+            )
+            continue
+        try:
+            stable = directory_envelope_members(root) == snapshot
+        except (OSError, ValueError, RuntimeError):
+            stable = False
+        if not stable:
+            report.update(
+                status="unverified", reason="directory_envelope_contents_changed"
+            )
+            continue
+        envelopes, required, _ = snapshot
+        report["envelope_count"] = len(envelopes)
+        listed = {path for path in declared if path.is_relative_to(root)}
+        duplicates = {path for path in listed if len(declared[path]) != 1}
+        differences = {
+            "unlisted_envelopes": envelopes - listed,
+            "missing_envelopes": listed - envelopes,
+            "duplicate_envelopes": duplicates,
+            "missing_enrollment_envelopes": required - envelopes,
+        }
+        if any(differences.values()):
+            report.update(status="unverified", reason="incomplete_directory_envelopes")
+            report.update(
+                (field, sorted(str(path.relative_to(root)) for path in paths))
+                for field, paths in differences.items()
+                if paths
+            )
+        elif not envelopes:
+            report.update(status="unverified", reason="empty_directory_envelope_root")
+        elif any(declared[path][0][1]["status"] == "unverified" for path in envelopes):
+            report.update(status="unverified", reason="unverified_directory_envelope")
+        else:
+            try:
+                exact_paths = all(
+                    declared[path][0][0].resolve(strict=True) == path
+                    for path in envelopes
+                )
+            except (OSError, ValueError, RuntimeError):
+                exact_paths = False
+            if exact_paths:
+                report["status"] = "verified"
+            else:
+                report.update(
+                    status="unverified", reason="unexpected_directory_envelope_path"
+                )
+    return coverage
+
+
+def reconcile_index_control_members(copies, results):
+    linked = {}
+    for copy, result in zip(copies, results, strict=True):
+        if "control_ref" in copy:
+            linked.setdefault(copy["control_ref"], []).append((copy, result))
+
+    identity_fields = ("index_name", "envelope_sha256", "object_id", "wrapping_key_id")
+    for copy, control in zip(copies, results, strict=True):
+        if copy["format"] != "directory_index_control" or "disposition" in copy:
+            continue
+        members = linked.get(copy["ref"], ())
+        if control["status"] != "unverified":
+            expected_wals = {
+                e["generation"]: e["committed_bytes"]
+                for e in [*control["sealed_extents"], control["active_extent"]]
+                if e["committed_bytes"]
+            }
+            expected_segments = {
+                (segment["generation"], segment.get("shard")): segment
+                for segment in control["segments"]
+            }
+            wals = [
+                (entry, member)
+                for entry, member in members
+                if entry["format"] == "directory_index_wal"
+            ]
+            segments = [
+                (entry, member)
+                for entry, member in members
+                if entry["format"] == "directory_index_artifact"
+            ]
+
+            def matches(inventory_entry, member, kind):
+                return (
+                    member["status"] != "unverified"
+                    and member["kind"] == kind
+                    and inventory_entry["owner"] == copy["owner"]
+                    and all(
+                        member.get(field) == control.get(field)
+                        for field in identity_fields
+                    )
+                )
+
+            actual_wals = {
+                wal["generation"]: wal["committed_bytes"]
+                for entry, wal in wals
+                if matches(entry, wal, control["kind"])
+            }
+            segment_kind = CONTROL_SEGMENT_KINDS[control["kind"]]
+            actual_segments = {
+                (segment["artifact_id"], segment.get("shard")): segment
+                for entry, segment in segments
+                if matches(entry, segment, segment_kind)
+            }
+            if expected_wals != actual_wals or len(actual_wals) != len(wals):
+                mark_unverified(control, "index_control_extent_mismatch")
+            elif (
+                expected_segments.keys() != actual_segments.keys()
+                or len(actual_segments) != len(segments)
+                or any(
+                    actual_segments[identity].get(field) != descriptor[field]
+                    for identity, descriptor in expected_segments.items()
+                    for field in (
+                        "logical_bytes",
+                        "admission_checksum",
+                        "segment_checksum",
+                    )
+                    if field in descriptor
+                )
+            ):
+                mark_unverified(control, "index_control_segment_mismatch")
+            else:
+                for _, member in members:
+                    member["control_ref"] = copy["ref"]
+                continue
+        for _, member in members:
+            if member["status"] != "unverified":
+                mark_unverified(member, "index_control_unverified")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "inventory", type=Path, help="JSON inventory of immutable retained copies"
+    )
+    parser.add_argument(
+        "--destruction-records",
+        type=Path,
+        help="independently trusted JSON records for confirmed copy destruction",
+    )
+    parser.add_argument(
+        "--retiring-key",
+        dest="retiring_keys",
+        action="append",
+        default=[],
+        help="exact wrapping key ID or KMS key ARN (repeat for each retiring ID)",
+    )
+    parser.add_argument(
+        "--retiring-archive-cipher",
+        dest="retiring_archive_ciphers",
+        action="append",
+        choices=(*ARCHIVE_CIPHERS, "chacha20-poly1305"),
+        default=[],
+        help="authenticated backup payload cipher to retire (repeat for each cipher)",
+    )
+    parser.add_argument("--archive-keyring", help="authorized AFE recovery keyring")
+    parser.add_argument(
+        "--keyring-profiles",
+        dest="keyring_profiles_path",
+        type=Path,
+        help="trusted JSON map of keyrings for individual AFE, Lite and directory envelope copies",
+    )
+    parser.add_argument(
+        "--native-catalog-keyring",
+        help="authorized native backup catalog recovery keyring",
+    )
+    parser.add_argument(
+        "--native-recovery-profiles",
+        type=Path,
+        help="trusted JSON map of named native repository recovery profiles",
+    )
+    parser.add_argument(
+        "--manifest-openssl-library",
+        help="trusted OpenSSL 3.5+ library for native backup attestations",
+    )
+    parser.add_argument(
+        "--directory-keyring", help="authorized directory envelope recovery keyring"
+    )
+    parser.add_argument(
+        "--snapshot-transfer-keyring",
+        help="authorized managed Raft snapshot transfer keyring",
+    )
+    parser.add_argument(
+        "--field-keyring", help="authorized managed Raft primary field keyring"
+    )
+    parser.add_argument("--file-keyring", help="authorized Lite recovery keyring")
+    parser.add_argument(
+        "--managed-options", help="trusted JSON protected table recovery options"
+    )
+    parser.add_argument(
+        "--managed-operator-secret",
+        help="path to the 32-byte protected table operator secret",
+    )
+    parser.add_argument(
+        "--managed-recovery-profiles",
+        type=Path,
+        help="trusted JSON map of named managed recovery profiles",
+    )
+    parser.add_argument(
+        "--staging-dir", help="protected scratch for physical database inspection"
+    )
+    parser.add_argument("--antfly", default="antfly", help="Antfly CLI executable")
+    parser.add_argument(
+        "--timeout", type=int, default=3600, help="per-copy timeout in seconds"
+    )
+    parser.add_argument(
+        "--max-input-bytes", type=int, help="per-copy native input limit"
+    )
+    parser.add_argument(
+        "--max-expanded-bytes", type=int, help="per-copy native expansion limit"
+    )
+    parser.add_argument(
+        "--require-complete-native-repositories",
+        action="store_true",
+        help="require evidence for every manifest and blob in each listed local repository",
+    )
+    parser.add_argument(
+        "--directory-envelope-root",
+        type=Path,
+        action="append",
+        default=[],
+        help="require evidence for every directory.key in a stopped or immutable root",
+    )
+    args = parser.parse_args(argv)
+    if any(
+        limit is not None and limit <= 0
+        for limit in (args.max_input_bytes, args.max_expanded_bytes)
+    ):
+        parser.error("byte limits must be positive")
+    if any(not key.strip() for key in args.retiring_keys) or args.timeout <= 0:
+        parser.error("supply nonempty key IDs and a positive timeout")
+    if not args.retiring_keys and not args.retiring_archive_ciphers:
+        parser.error("supply a retiring key or archive cipher")
+    retiring_keys = list(dict.fromkeys(args.retiring_keys))
+    args.retiring_keys = frozenset(retiring_keys)
+    try:
+        raw = args.inventory.read_bytes()
+        copies = inventory(raw)
+    except (OSError, ValueError) as exc:
+        print(f"Invalid retention inventory ({exc})", file=sys.stderr)
+        return 2
+    repositories = {}
+    repository_snapshots = {}
+    if args.require_complete_native_repositories:
+        for copy in copies:
+            if copy["format"] == "native_repository":
+                root = (args.inventory.parent / copy["path"]).absolute()
+                repositories.setdefault(root, []).append(copy)
+        if not repositories:
+            parser.error("repository coverage requires a native_repository entry")
+        for root in repositories:
+            try:
+                repository_snapshots[root] = native_repository_members(root)
+            except (OSError, ValueError):
+                repository_snapshots[root] = None
+    directory_snapshots = {}
+    for root in dict.fromkeys(
+        Path(os.path.abspath(path)) for path in args.directory_envelope_root
+    ):
+        try:
+            directory_snapshots[root] = directory_envelope_members(root)
+        except (OSError, ValueError, RuntimeError):
+            directory_snapshots[root] = None
+    records_path = args.destruction_records
+    args.destruction_records = {}
+    if records_path is not None:
+        try:
+            (
+                args.destruction_records,
+                args.destruction_records_generation,
+                records_digest,
+            ) = load_destruction_records(records_path)
+        except (OSError, ValueError) as exc:
+            print(f"Invalid destruction records ({exc})", file=sys.stderr)
+            return 2
+    args.managed_profiles, args.native_profiles, args.keyring_profiles = {}, {}, {}
+    try:
+        if args.managed_recovery_profiles is not None:
+            args.managed_profiles, args.managed_profiles_generation = (
+                load_recovery_profiles(
+                    args.managed_recovery_profiles,
+                    {"archive_keyring", "options", "operator_secret"},
+                )
+            )
+        if args.native_recovery_profiles is not None:
+            args.native_profiles, args.native_profiles_generation = (
+                load_recovery_profiles(
+                    args.native_recovery_profiles,
+                    {"catalog_keyring", "shard_keyring", "policy"},
+                )
+            )
+        if args.keyring_profiles_path is not None:
+            args.keyring_profiles, args.keyring_profiles_generation = (
+                load_recovery_profiles(args.keyring_profiles_path, {"keyring"})
+            )
+    except (OSError, ValueError) as exc:
+        print(f"Invalid recovery profiles ({exc})", file=sys.stderr)
+        return 2
+    verified_sources = {}
+    blob_reports = {}
+    results = [
+        {
+            "ref": c["ref"],
+            "format": c["format"],
+            "expected_sha256": c["sha256"],
+            **{
+                field: c[field]
+                for field in (
+                    "recovery_profile",
+                    "transfer_recovery_profile",
+                    "field_recovery_profile",
+                )
+                if field in c
+            },
+            **verify(c, args, verified_sources, blob_reports),
+        }
+        for c in copies
+    ]
+    # A later scan may take long enough for an earlier staged copy to change.
+    for result in results:
+        source = verified_sources.get(result["ref"])
+        if source is None:
+            continue
+        try:
+            if current_generations(source):
+                continue
+        except OSError:
+            pass
+        mark_unverified(result, "source_changed")
+    reconcile_index_control_members(copies, results)
+
+    statuses = {r["status"] for r in results}
+    report = {"inventory_sha256": hashlib.sha256(raw).hexdigest(), "copies": results}
+    if args.require_complete_native_repositories:
+        coverage = reconcile_native_repositories(
+            repositories, repository_snapshots, copies, results, args.inventory.parent
+        )
+        report["repository_coverage"] = coverage
+        if any(root["status"] == "unverified" for root in coverage):
+            statuses.add("unverified")
+    if directory_snapshots:
+        coverage = reconcile_directory_envelopes(
+            directory_snapshots, copies, results, args.inventory.parent
+        )
+        report["directory_envelope_coverage"] = coverage
+        if any(root["status"] == "unverified" for root in coverage):
+            statuses.add("unverified")
+    if records_path is not None:
+        report["destruction_records_sha256"] = records_digest
+    if len(retiring_keys) == 1:
+        report["retiring_key"] = retiring_keys[0]
+    elif retiring_keys:
+        report["retiring_keys"] = retiring_keys
+    if args.retiring_archive_ciphers:
+        report["retiring_archive_ciphers"] = list(
+            dict.fromkeys(args.retiring_archive_ciphers)
+        )
+    print(json.dumps(report, sort_keys=True))
+    if "unverified" in statuses:
+        return 2
+    return int(
+        bool(statuses.intersection(("requires_key", "uses_retiring_archive_cipher")))
+    )
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--managed-restore-worker":
+        print(json.dumps(managed_restore(*sys.argv[2:])))
+        raise SystemExit(0)
+    raise SystemExit(main())

@@ -102,6 +102,8 @@ const mappings = [_]Mapping{
     .{ .status = .persistent_descriptor_admission_exhausted, .err = error.PersistentDescriptorAdmissionExhausted },
     .{ .status = .unsupported_node_filter_query, .err = error.UnsupportedNodeFilterQuery },
     .{ .status = .storage_owner_admission_pending, .err = error.StorageOwnerAdmissionPending },
+    .{ .status = .native_primary_retired, .err = error.NativePrimaryRetired },
+    .{ .status = .restore_job_fenced, .err = error.RestoreJobFenced },
     .{ .status = .raft_apply_writer_unavailable, .err = error.RaftApplyWriterUnavailable },
     .{ .status = .read_transient_failure, .err = error.ReadTransientFailure },
     .{ .status = .read_request_failed, .err = error.ReadRequestFailed },
@@ -182,6 +184,13 @@ const mappings = [_]Mapping{
     .{ .status = .artifact_catalog_scope_changed, .err = error.ArtifactCatalogScopeChanged },
     .{ .status = .online_merge_artifact_catalog_changed, .err = error.OnlineMergeArtifactCatalogChanged },
     .{ .status = .store_root_enrollment_changed, .err = error.StoreRootEnrollmentChanged },
+    .{ .status = .invalid_checkpoint_activation, .err = error.InvalidCheckpointActivation },
+    .{ .status = .invalid_checkpoint_verifier, .err = error.InvalidCheckpointVerifier },
+    .{ .status = .checkpoint_activation_changed, .err = error.CheckpointActivationChanged },
+    .{ .status = .checkpoint_policy_already_activated, .err = error.CheckpointPolicyAlreadyActivated },
+    .{ .status = .incomplete_checkpoint_activation, .err = error.IncompleteCheckpointActivation },
+    .{ .status = .invalid_checkpoint_proof_policy, .err = error.InvalidCheckpointProofPolicy },
+    .{ .status = .checkpoint_proof_downgrade, .err = error.CheckpointProofDowngrade },
     .{ .status = .invalid_store_root_enrollment, .err = error.InvalidStoreRootEnrollment },
     .{ .status = .initial_child_root_receipt_changed, .err = error.InitialChildRootReceiptChanged },
     .{ .status = .invalid_initial_fk_retirement_signature, .err = error.InvalidInitialFkRetirementSignature },
@@ -1100,6 +1109,7 @@ const mappings = [_]Mapping{
     .{ .status = .extension_owned_object, .err = error.ExtensionOwnedObject },
     .{ .status = .invalid_native_backup_origin, .err = error.InvalidNativeBackupOrigin },
     .{ .status = .native_backup_origin_mismatch, .err = error.NativeBackupOriginMismatch },
+    .{ .status = .native_backup_restore_keyring_unavailable, .err = error.NativeBackupRestoreKeyringUnavailable },
     .{ .status = .table_transition_active, .err = error.TableTransitionActive },
     .{ .status = .invalid_external_decision_owner, .err = error.InvalidExternalDecisionOwner },
     .{ .status = .external_transaction_decision_required, .err = error.ExternalTransactionDecisionRequired },
@@ -1140,6 +1150,12 @@ const mappings = [_]Mapping{
     .{ .status = .graph_constraint_not_validated, .err = error.GraphConstraintNotValidated },
     .{ .status = .graph_constraint_already_exists, .err = error.GraphConstraintAlreadyExists },
     .{ .status = .transaction_prepare_aborted_graph_cycle, .err = error.TransactionPrepareAbortedGraphCycle },
+    .{ .status = .lsm_directory_key_required, .err = error.LsmDirectoryKeyRequired },
+    .{ .status = .corrupt_input, .err = error.CorruptInput },
+    .{ .status = .unavailable, .err = error.Unavailable },
+    .{ .status = .invalid_managed_apply_identity, .err = error.InvalidManagedApplyIdentity },
+    .{ .status = .lsm_directory_key_missing, .err = error.LsmDirectoryKeyMissing },
+    .{ .status = .managed_apply_snapshot_protection_required, .err = error.ManagedApplySnapshotProtectionRequired },
     .{ .status = .wrong_application_history, .err = error.WrongApplicationHistory },
     .{ .status = .noncontiguous_application, .err = error.NoncontiguousApplication },
     .{ .status = .split_bootstrap_incomplete, .err = error.SplitBootstrapIncomplete },
@@ -1544,6 +1560,7 @@ test "schema owner observation preserves exact conflict and runtime recovery fai
         error.SchemaValidationRuntimeRecoveryRequired,
         error.InvalidNativeBackupOrigin,
         error.NativeBackupOriginMismatch,
+        error.NativeBackupRestoreKeyringUnavailable,
     }) |err| {
         const failure = failureFromError(err, .storage_owner, abi.abi_version, 1);
         try std.testing.expect(failure.status != .internal);
@@ -1677,7 +1694,7 @@ test "SQL extension lifecycle boundary identities retain exact rejections" {
 }
 
 test "document job failures retain distinct semantic identities at the compiled boundary" {
-    try std.testing.expectEqual(@as(u32, 94), abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 95), abi.abi_version);
     try std.testing.expectEqual(@as(u32, 839), @backingInt(statusFromError(error.InvalidDocumentCheckpoint)));
     try std.testing.expectEqual(@as(u32, 840), @backingInt(statusFromError(error.TooManyActiveJobs)));
     try std.testing.expectEqual(@as(u32, 842), @backingInt(statusFromError(error.ReadTransientFailure)));
@@ -1696,6 +1713,13 @@ test "storage owner lease admission retains its independent stable identity" {
     const failure = failureFromError(err, .storage_owner, abi.abi_version, 1);
     try validateFailureEnvelope(value, &failure, abi.abi_version);
     try std.testing.expectEqualStrings(@errorName(err), failure.errorName());
+}
+
+test "encrypted restore cancellation survives the metadata owner boundary" {
+    const err = error.RestoreJobFenced;
+    const value = statusFromError(err);
+    try std.testing.expectEqual(@as(u32, 1166), @backingInt(value));
+    try std.testing.expectError(err, statusToError(value));
 }
 
 test "unsupported graph node filter survives the storage boundary" {

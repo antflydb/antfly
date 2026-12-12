@@ -35,6 +35,7 @@ const replication_apply = @import("../../replication/application.zig");
 const consensus_handoff = @import("../../replication/handoff.zig");
 const shard_state_store = @import("shard_state_store.zig");
 const data_raft_batch = @import("../raft_batch.zig");
+const apply_snapshot = @import("managed_apply_snapshot.zig");
 const shard_work = @import("../quepaxa_work.zig");
 const RaftRequest = @import("../../replication/request_identity.zig").RaftRequest;
 const return_outcome = @import("../../replication/return_outcome.zig");
@@ -116,8 +117,31 @@ fn applyRunPartition(key: []const u8) []const u8 {
     return key[0 .. second + 1];
 }
 
+/// Stable physical-node identity and wrapping provider selected by trusted
+/// host configuration. The provider and I/O implementation outlive the store.
+pub const ManagedApplyKeys = struct {
+    node_scope: [16]u8,
+    io: std.Io,
+    provider: @import("antfly_local_sources").common_secret_record.KeyProvider,
+    /// Shared transfer scope from trusted replica configuration; independent
+    /// of the physical-node directory owner and its wrapping authority.
+    snapshot_authority: ?apply_snapshot.Authority = null,
+
+    pub fn directory(self: @This(), alloc: std.mem.Allocator, group: ?u64) !lsm_backend.DirectoryKey {
+        if (std.mem.allEqual(u8, &self.node_scope, 0)) return error.InvalidManagedApplyIdentity;
+        const owner = if (group) |id|
+            try std.fmt.allocPrint(alloc, "antfly/data-raft/apply/v1/{x}/group-{d}", .{ &self.node_scope, id })
+        else
+            try std.fmt.allocPrint(alloc, "antfly/data-raft/apply/v1/{x}/root", .{&self.node_scope});
+        return .{ .io = self.io, .provider = self.provider, .owner = owner };
+    }
+};
+
 pub const RaftApplyStoreConfig = struct {
+    create_if_missing: bool = true,
+    wrapping_key_id: ?[]const u8 = null,
     root_dir: []const u8,
+    managed_keys: ?ManagedApplyKeys = null,
     /// Trusted host construction only: a native document delegate must apply
     /// source controls before the shared Raft applied watermark can advance.
     native_source_delegate: bool = false,
@@ -141,6 +165,12 @@ pub const RaftApplyStore = struct {
     root_dir: []u8,
     path: []u8,
     groups_root: []u8,
+    managed_keys: ?ManagedApplyKeys,
+    root_key_owner: ?[]const u8,
+    controlled_group: ?u64 = null,
+    create_if_missing: bool = true,
+    keyring_mount: ?*@import("antfly_local_sources").common_directory_key_mount.Mount = null,
+    snapshot_mount: ?*@import("antfly_local_sources").common_directory_key_mount.Mount = null,
     no_sync: bool,
     native_source_delegate: bool,
     read_only: bool,
@@ -170,21 +200,17 @@ pub const RaftApplyStore = struct {
     const GroupStore = struct {
         alloc: std.mem.Allocator,
         path: []u8,
+        key_owner: ?[]const u8,
         backend: lsm_backend.BackendHandle,
         store: docstore.DocStore,
         owner_reservation: ?resource_manager_mod.Reservation = null,
         last_access: u64,
 
-        fn open(
-            alloc: std.mem.Allocator,
-            path: []const u8,
-            no_sync: bool,
-            read_only: bool,
-            resource_manager: ?*resource_manager_mod.ResourceManager,
-            runtime: ?*background_runtime.BackendRuntime,
-            last_access: u64,
-        ) !*GroupStore {
-            var owner_reservation = if (resource_manager) |manager|
+        fn open(parent: *RaftApplyStore, group_id: u64, path: []const u8, read_only: bool) !*GroupStore {
+            try parent.requireGroup(group_id);
+            const alloc = parent.alloc;
+            const last_access = parent.nextGroupStoreAccess();
+            var owner_reservation = if (parent.resource_manager) |manager|
                 try manager.reserve(.lsm_in_memory_state, group_store_owner_accounting_bytes)
             else
                 null;
@@ -193,15 +219,18 @@ pub const RaftApplyStore = struct {
             errdefer alloc.destroy(owned);
             const owned_path = try alloc.dupe(u8, path);
             errdefer alloc.free(owned_path);
-            const executor: ?lsm_backend.BackgroundExecutor = if (runtime) |shared|
+            const executor: ?lsm_backend.BackgroundExecutor = if (parent.backend_runtime) |shared|
                 lsm_backend.BackgroundExecutor.init(shared, try shared.allocOwnerId())
             else
                 null;
+            const managed = if (parent.managed_keys) |cfg| try cfg.directory(alloc, group_id) else null;
+            errdefer if (managed) |key| alloc.free(key.owner);
             var backend = try lsm_backend.BackendHandle.open(alloc, path, .{
+                .directory_key = managed,
                 .backend = .{
-                    .durability = if (no_sync) .none else .full,
+                    .durability = if (parent.no_sync) .none else .full,
                     .read_only = read_only,
-                    .create_if_missing = !read_only,
+                    .create_if_missing = !read_only and parent.create_if_missing,
                 },
                 // Full durability syncs the WAL before acknowledgement. SST
                 // publication is byte-bounded maintenance, not one flush per
@@ -223,7 +252,7 @@ pub const RaftApplyStore = struct {
                 .wal_hard_limit_bytes = 512 * 1024 * 1024,
                 .foreground_soft_wal_checkpoint = true,
                 .background_executor = if (executor) |*value| value else null,
-                .resource_manager = resource_manager,
+                .resource_manager = parent.resource_manager,
             });
             errdefer backend.close();
             var runtime_store = try backend.backend.runtimeStore(alloc, .{ .name = "data-apply-group" });
@@ -231,6 +260,7 @@ pub const RaftApplyStore = struct {
             owned.* = .{
                 .alloc = alloc,
                 .path = owned_path,
+                .key_owner = if (managed) |key| key.owner else null,
                 .backend = backend,
                 .store = try docstore.DocStore.openRuntime(alloc, runtime_store),
                 .owner_reservation = owner_reservation,
@@ -244,6 +274,7 @@ pub const RaftApplyStore = struct {
             const alloc = self.alloc;
             self.store.close();
             self.backend.close();
+            if (self.key_owner) |owner| alloc.free(owner);
             if (self.owner_reservation) |*reservation| reservation.release();
             alloc.free(self.path);
             alloc.destroy(self);
@@ -255,7 +286,70 @@ pub const RaftApplyStore = struct {
         return self.owned_io_impl.?.io();
     }
 
+    /// Open the process-local projection owner for one catalog-admitted group.
+    /// Verify its sentinel and group directory before exposing a writable store.
+    pub fn initManagedKeyring(alloc: std.mem.Allocator, cfg: RaftApplyStoreConfig, group_id: u64, node_scope: [16]u8, keyring_path: []const u8) !RaftApplyStore {
+        if (group_id == 0) return error.InvalidManagedApplyIdentity;
+        return initKeyring(alloc, cfg, group_id, node_scope, keyring_path);
+    }
+
+    fn initKeyring(alloc: std.mem.Allocator, cfg: RaftApplyStoreConfig, group: ?u64, node_scope: [16]u8, keyring_path: []const u8) !RaftApplyStore {
+        if (std.mem.allEqual(u8, &node_scope, 0) or cfg.managed_keys != null) return error.InvalidManagedApplyIdentity;
+        const Mount = @import("antfly_local_sources").common_directory_key_mount.Mount;
+        const mount = try Mount.init(alloc, .{ .owner = &std.fmt.bytesToHex(node_scope, .lower), .keyring_path = keyring_path, .wrapping_key_id = cfg.wrapping_key_id });
+        var next = cfg;
+        next.managed_keys = .{ .io = mount.keyring.io, .node_scope = node_scope, .provider = mount.keyring.provider() };
+        var store = initScoped(alloc, next, group) catch |err| {
+            mount.deinit();
+            return err;
+        };
+        errdefer store.deinit();
+        store.keyring_mount = mount;
+        if (group) |id| {
+            _ = (try store.groupStoreLocked(store.batchShard(id), id, !cfg.read_only)) orelse return error.FileNotFound;
+            // Following cache eviction this group must authenticate its original directory.
+            store.create_if_missing = false;
+        }
+        return store;
+    }
+
+    pub fn initManagedKeyringWithSnapshot(alloc: std.mem.Allocator, cfg: RaftApplyStoreConfig, group_id: u64, node_scope: [16]u8, keyring_path: []const u8, transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring) !RaftApplyStore {
+        if (group_id == 0) return error.InvalidManagedApplyIdentity;
+        return initKeyringWithSnapshot(alloc, cfg, group_id, node_scope, keyring_path, transfer);
+    }
+
+    pub fn initNodeKeyringWithSnapshot(alloc: std.mem.Allocator, cfg: RaftApplyStoreConfig, keyring_path: []const u8, transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring) !RaftApplyStore {
+        if (cfg.read_only or cfg.no_sync) return error.InvalidArgument;
+        var identity_io = threaded_io_limits.initService(alloc);
+        defer identity_io.deinit();
+        const io = cfg.io orelse identity_io.io();
+        const authority = @import("antfly_local_sources").storage_db_root_identity;
+        const root = if (cfg.create_if_missing)
+            try authority.loadOrCreate(alloc, io, cfg.root_dir)
+        else
+            try authority.load(alloc, io, cfg.root_dir);
+        var node_scope: [16]u8 = undefined;
+        std.mem.writeInt(u128, &node_scope, root.incarnation, .little);
+        return initKeyringWithSnapshot(alloc, cfg, null, node_scope, keyring_path, transfer);
+    }
+
+    fn initKeyringWithSnapshot(alloc: std.mem.Allocator, cfg: RaftApplyStoreConfig, group: ?u64, node_scope: [16]u8, keyring_path: []const u8, transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring) !RaftApplyStore {
+        if (std.mem.allEqual(u8, &transfer.scope, 0) or std.mem.eql(u8, &node_scope, &transfer.scope)) return error.InvalidManagedApplyIdentity;
+        const Mount = @import("antfly_local_sources").common_directory_key_mount.Mount;
+        const snapshot = try Mount.init(alloc, .{ .owner = &std.fmt.bytesToHex(transfer.scope, .lower), .keyring_path = transfer.keyring_path });
+        errdefer snapshot.deinit();
+        try snapshot.keyring.validate();
+        var store = try initKeyring(alloc, cfg, group, node_scope, keyring_path);
+        store.snapshot_mount = snapshot;
+        store.managed_keys.?.snapshot_authority = .{ .scope = transfer.scope, .provider = snapshot.keyring.provider() };
+        return store;
+    }
+
     pub fn init(alloc: std.mem.Allocator, cfg: RaftApplyStoreConfig) !RaftApplyStore {
+        return initScoped(alloc, cfg, null);
+    }
+
+    fn initScoped(alloc: std.mem.Allocator, cfg: RaftApplyStoreConfig, controlled_group: ?u64) !RaftApplyStore {
         var owned_io_impl: ?std.Io.Threaded = if (cfg.io == null)
             threaded_io_limits.initService(alloc)
         else
@@ -266,19 +360,33 @@ pub const RaftApplyStore = struct {
         const root_dir = try alloc.dupe(u8, cfg.root_dir);
         errdefer alloc.free(root_dir);
 
-        if (!cfg.read_only) try fs_paths.createDirPathPortable(io, root_dir);
+        if (!cfg.read_only and cfg.create_if_missing) try fs_paths.createDirPathPortable(io, root_dir);
         const path = try std.fmt.allocPrint(alloc, "{s}/data-apply-store", .{root_dir});
         errdefer alloc.free(path);
-        if (!cfg.read_only) try fs_paths.createDirPathPortable(io, path);
+        if (!cfg.read_only and cfg.create_if_missing) try fs_paths.createDirPathPortable(io, path);
         const groups_root = try std.fmt.allocPrint(alloc, "{s}/data-apply-groups", .{root_dir});
         errdefer alloc.free(groups_root);
-        if (!cfg.read_only) try fs_paths.createDirPathPortable(io, groups_root);
+        if (!cfg.read_only and cfg.create_if_missing) try fs_paths.createDirPathPortable(io, groups_root);
 
+        const managed = if (cfg.managed_keys) |keys| try keys.directory(alloc, null) else null;
+        errdefer if (managed) |key| alloc.free(key.owner);
+        // An existing set of groups must retain its original sentinel. In
+        // particular, a missing sentinel envelope does not enroll a new key
+        // over historical plaintext groups or an incompletely restored root.
+        const create_root = create: {
+            if (cfg.read_only or !cfg.create_if_missing) break :create false;
+            if (managed == null) break :create true;
+            const groups = try std.Io.Dir.cwd().openDir(io, groups_root, .{ .iterate = true });
+            defer groups.close(io);
+            var entries = groups.iterate();
+            break :create try entries.next(io) == null;
+        };
         var backend = try lsm_backend.BackendHandle.open(alloc, path, .{
+            .directory_key = managed,
             .backend = .{
                 .durability = if (cfg.no_sync) .none else .full,
                 .read_only = cfg.read_only,
-                .create_if_missing = !cfg.read_only,
+                .create_if_missing = create_root,
             },
             .flush_threshold = 1,
         });
@@ -287,8 +395,15 @@ pub const RaftApplyStore = struct {
         if (!cfg.read_only) {
             const spool_dir = try std.fmt.allocPrint(alloc, "{s}/snapshot-spool", .{root_dir});
             defer alloc.free(spool_dir);
-            try std.Io.Dir.cwd().deleteTree(io, spool_dir);
+            if (controlled_group == null) try std.Io.Dir.cwd().deleteTree(io, spool_dir);
             try fs_paths.createDirPathPortable(io, spool_dir);
+            if (controlled_group != null) {
+                // The controlled boot cannot classify a predecessor's retained transfer.
+                const dir = try std.Io.Dir.cwd().openDir(io, spool_dir, .{ .iterate = true });
+                defer dir.close(io);
+                var files = dir.iterate();
+                if (try files.next(io) != null) return error.ManagedApplySnapshotProtectionRequired;
+            }
         }
 
         return .{
@@ -298,6 +413,10 @@ pub const RaftApplyStore = struct {
             .root_dir = root_dir,
             .path = path,
             .groups_root = groups_root,
+            .managed_keys = cfg.managed_keys,
+            .controlled_group = controlled_group,
+            .create_if_missing = cfg.create_if_missing,
+            .root_key_owner = if (managed) |key| key.owner else null,
             .no_sync = cfg.no_sync,
             .native_source_delegate = cfg.native_source_delegate,
             .read_only = cfg.read_only,
@@ -537,6 +656,9 @@ pub const RaftApplyStore = struct {
             shard.mutex.unlock(io);
         }
         self.backend.close();
+        if (self.snapshot_mount) |mount| mount.deinit();
+        if (self.keyring_mount) |mount| mount.deinit();
+        if (self.root_key_owner) |owner| self.alloc.free(owner);
         self.alloc.free(self.groups_root);
         self.alloc.free(self.path);
         self.alloc.free(self.root_dir);
@@ -544,7 +666,12 @@ pub const RaftApplyStore = struct {
         self.* = undefined;
     }
 
+    fn requireGroup(self: *RaftApplyStore, group_id: u64) !void {
+        if (self.controlled_group) |id| if (id != group_id) return error.InvalidManagedApplyIdentity;
+    }
+
     fn groupPathAlloc(self: *RaftApplyStore, group_id: u64) ![]u8 {
+        try self.requireGroup(group_id);
         return try std.fmt.allocPrint(self.alloc, "{s}/group-{d}", .{ self.groups_root, group_id });
     }
 
@@ -618,15 +745,7 @@ pub const RaftApplyStore = struct {
             while (shard.stores.count() >= self.max_cached_group_stores_per_shard) {
                 if (!self.evictOldestGroupStoreLocked(shard, null)) return error.ApplyStoreOwnerCachePinned;
             }
-            const store = GroupStore.open(
-                self.alloc,
-                path,
-                self.no_sync,
-                self.read_only,
-                self.resource_manager,
-                self.backend_runtime,
-                self.nextGroupStoreAccess(),
-            ) catch |err| switch (err) {
+            const store = GroupStore.open(self, group_id, path, self.read_only) catch |err| switch (err) {
                 error.ResourceBudgetExceeded => {
                     if (self.evictOldestGroupStoreLocked(shard, null)) continue;
                     return err;
@@ -966,7 +1085,9 @@ pub const RaftApplyStore = struct {
         commit_index: u64,
         encoded: []const u8,
     ) !void {
-        return self.installSnapshotInternal(alloc, group_id, commit_index, encoded, null, null, null);
+        var admitted = try self.openSnapshotForInstall(alloc, group_id, commit_index, encoded);
+        defer admitted.deinit(alloc);
+        return admitted.install(alloc, null);
     }
 
     pub fn installSnapshotWithNativeSource(
@@ -977,7 +1098,97 @@ pub const RaftApplyStore = struct {
         encoded: []const u8,
         native_source: *docstore.DocStore,
     ) !void {
-        return self.installSnapshotInternal(alloc, group_id, commit_index, encoded, native_source, null, null);
+        var admitted = try self.openSnapshotForInstall(alloc, group_id, commit_index, encoded);
+        defer admitted.deinit(alloc);
+        return admitted.install(alloc, native_source);
+    }
+
+    /// Authenticate once before staging either the native primary or its
+    /// projection. An unconfigured legacy store borrows the supplied bytes.
+    pub const SnapshotInput = struct {
+        owner: *RaftApplyStore,
+        group_id: u64,
+        index: u64,
+        bytes: []const u8,
+        protected: ?apply_snapshot.Opened = null,
+
+        pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+            if (self.protected) |*value| value.deinit(alloc);
+            self.* = undefined;
+        }
+
+        pub fn install(self: *const @This(), alloc: std.mem.Allocator, native_source: ?*docstore.DocStore) !void {
+            if (self.protected) |verified| try verified.requireNativeIdentity(try shard_state_store.GroupStateSnapshotStream.init(self.bytes));
+            return self.owner.installSnapshotInternal(alloc, self.group_id, self.index, self.bytes, native_source, null, null);
+        }
+
+        pub fn installNativeImport(self: *const @This(), alloc: std.mem.Allocator, native_source: *docstore.DocStore, origin: [32]u8) !void {
+            if (!self.owner.native_source_delegate or self.owner.no_sync or self.index == 0) return error.WrongHandoffApplication;
+            if (self.protected) |verified| try verified.requireNativeIdentity(try shard_state_store.GroupStateSnapshotStream.init(self.bytes));
+            return self.owner.installSnapshotInternal(alloc, self.group_id, self.index, self.bytes, native_source, origin, null);
+        }
+    };
+
+    pub fn openSnapshotForInstall(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, index: u64, encoded: []const u8) !SnapshotInput {
+        try self.requireGroup(group_id);
+        if (self.managed_keys) |keys| if (keys.snapshot_authority) |authority| {
+            const opened = try authority.open(alloc, group_id, index, encoded);
+            return .{ .owner = self, .group_id = group_id, .index = index, .bytes = opened.bytes, .protected = opened };
+        };
+        if (std.mem.startsWith(u8, encoded, @import("antfly_local_sources").storage_encrypted_backup.magic)) return error.ManagedApplySnapshotProtectionRequired;
+        return .{ .owner = self, .group_id = group_id, .index = index, .bytes = encoded };
+    }
+
+    pub const RetainedEvidence = apply_snapshot.RetainedEvidence;
+
+    /// The owner supplies a new private group store and publishes it with
+    /// the staged primary after both are verified. Discard the private store
+    /// on any error, including an invalid final ciphertext frame.
+    pub fn stageCohortProjection(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, cut: @import("antfly_local_sources").storage_db_types.OrderedApplyReceipt, path: []const u8, bytes: u64, sha256: [32]u8) !void {
+        try self.requireGroup(group);
+        if (group == 0 or cut.term == 0 or cut.index == 0) return error.InvalidManagedApplyIdentity;
+        const keys = self.managed_keys orelse return error.ManagedApplySnapshotProtectionRequired;
+        const authority = keys.snapshot_authority orelse return error.ManagedApplySnapshotProtectionRequired;
+        const shard = self.batchShard(group);
+        const io = self.runtimeIo();
+        const input = try std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false, .allow_directory = false });
+        defer input.close(io);
+        const projection: apply_snapshot.CohortFile = .{ .bytes = bytes, .sha256 = sha256 };
+        try projection.requireFile(io, input);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        if (try self.ensureLoaded(shard, group) != null) return error.InvalidManagedApplyIdentity;
+        const candidate = (try self.groupStoreLocked(shard, group, false)) orelse return error.InvalidManagedApplyIdentity;
+        const empty = try replication_apply.encodeCommittedEntries(alloc, &.{});
+        defer alloc.free(empty);
+        const batch = try alloc.alloc(u8, 8 + empty.len);
+        defer alloc.free(batch);
+        std.mem.writeInt(u64, batch[0..8], cut.index, .little);
+        @memcpy(batch[8..], empty);
+        var batch_key: [128]u8 = undefined;
+        var coverage_key: [176]u8 = undefined;
+        var cut_key: [128]u8 = undefined;
+        var coverage: [8]u8 = undefined;
+        std.mem.writeInt(u64, &coverage, std.math.add(u64, cut.index, 1) catch return error.InvalidManagedApplyIdentity, .little);
+        var position: [16]u8 = undefined;
+        std.mem.writeInt(u64, position[0..8], cut.index, .little);
+        std.mem.writeInt(u64, position[8..16], cut.term, .little);
+        try authority.restoreCohortProjection(alloc, io, group, cut.index, input, &candidate.store, &.{
+            .{ .key = try keyForGroup(&batch_key, group), .value = batch },
+            .{ .key = try entryIdentityCoverageKeyForGroup(&coverage_key, group), .value = &coverage },
+            .{ .key = try cohortProjectionCutKey(&cut_key, group), .value = &position },
+        });
+    }
+
+    pub fn openRetainedSnapshotForInstall(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, index: u64, encoded: []const u8, evidence: RetainedEvidence) !SnapshotInput {
+        try self.requireGroup(group_id);
+        try evidence.requirePayload(index, encoded);
+        var input = try self.openSnapshotForInstall(alloc, group_id, index, encoded);
+        errdefer input.deinit(alloc);
+        const protected = input.protected orelse return error.ManagedApplySnapshotProtectionRequired;
+        var witness = try protected.verifiedNativeWitness(alloc, evidence.retained.application_manifest, evidence.expected_term);
+        witness.deinit();
+        return input;
     }
 
     pub fn installNativeRaftImport(
@@ -989,8 +1200,9 @@ pub const RaftApplyStore = struct {
         native_source: *docstore.DocStore,
         origin: [32]u8,
     ) !void {
-        if (!self.native_source_delegate or self.no_sync or cut == 0) return error.WrongHandoffApplication;
-        try self.installSnapshotInternal(alloc, group, cut, encoded, native_source, origin, null);
+        var input = try self.openSnapshotForInstall(alloc, group, cut, encoded);
+        defer input.deinit(alloc);
+        try input.installNativeImport(alloc, native_source, origin);
     }
 
     pub fn verifyNativeRaftImportOrigin(self: *RaftApplyStore, group: u64, cut: u64, origin: [32]u8) !void {
@@ -1164,15 +1376,7 @@ pub const RaftApplyStore = struct {
         var staged = try preparation.beginStaging();
         defer staged.deinit();
         {
-            const candidate = try GroupStore.open(
-                self.alloc,
-                staged.path(),
-                self.no_sync,
-                false,
-                self.resource_manager,
-                self.backend_runtime,
-                self.nextGroupStoreAccess(),
-            );
+            const candidate = try GroupStore.open(self, group_id, staged.path(), false);
             defer candidate.close();
             var writes: [3]docstore.KVPair = undefined;
             writes[0] = .{ .key = key, .value = value };
@@ -1918,6 +2122,17 @@ pub const RaftApplyStore = struct {
 
     fn buildSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64) ![]u8 {
         const self: *RaftApplyStore = @ptrCast(@alignCast(ptr));
+        if (self.managed_keys) |managed| {
+            if (managed.snapshot_authority == null) return error.ManagedApplySnapshotProtectionRequired;
+            const prepared = (try self.prepareSnapshotAt(group_id, null, .prune)) orelse return error.AppliedDataRangeNotFound;
+            defer prepared.destroy();
+            if (prepared.requires_native) return error.NativeSnapshotRequired;
+            var output: std.Io.Writer.Allocating = .init(alloc);
+            defer output.deinit();
+            const witness = try prepared.writeManagedTo(alloc, managed, &output.writer);
+            defer alloc.free(witness);
+            return output.toOwnedSlice();
+        }
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
@@ -1992,6 +2207,37 @@ pub const RaftApplyStore = struct {
             ) };
         }
 
+        fn writeManagedTo(self: *@This(), alloc: std.mem.Allocator, keys: ManagedApplyKeys, destination: *std.Io.Writer) ![]u8 {
+            const authority = keys.snapshot_authority orelse return error.ManagedApplySnapshotProtectionRequired;
+            if (self.native != null and self.group_protocol_version < @import("../../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version) return error.UnsupportedSnapshotFormat;
+            if (self.requires_native and self.native == null) return error.NativeSnapshotRequired;
+            var bounded = apply_snapshot.BoundedWriter.init(destination);
+            var sealed = try authority.start(alloc, keys.io, self.group_id, self.applied_index, &bounded.writer);
+            defer sealed.stream.deinit(alloc);
+            var native_offset: u64 = 0;
+            if (self.native) |native| {
+                try shard_state_store.writeNativeSnapshotPrefixTxn(&self.txn, alloc, self.group_id, &sealed.stream.interface, native.size, &self.cancelled);
+                native_offset = sealed.stream.plaintextSize();
+                try native.write(native.ptr, &sealed.stream.interface, &self.cancelled);
+                if (sealed.stream.plaintextSize() - native_offset != native.size) return error.InvalidGroupStateSnapshot;
+            } else {
+                try shard_state_store.writeSnapshotTxn(&self.txn, alloc, self.group_id, &sealed.stream.interface, &self.cancelled);
+            }
+            if (self.cancelled.load(.acquire)) return error.SnapshotBuildCancelled;
+            try sealed.stream.finish();
+            const native = self.native orelse return &.{};
+            const get = native.application_manifest orelse return &.{};
+            const witness = try get(native.ptr, alloc, native_offset, sealed.stream.plaintextSize());
+            defer {
+                std.crypto.secureZero(u8, witness);
+                alloc.free(witness);
+            }
+            const encoded = try authority.sealWitness(alloc, keys.io, self.group_id, self.applied_index, sealed.materialization, witness);
+            errdefer alloc.free(encoded);
+            if (self.cancelled.load(.acquire)) return error.SnapshotBuildCancelled;
+            return encoded;
+        }
+
         pub fn materializeFile(self: *@This(), alloc: std.mem.Allocator) !PreparedSnapshotFile {
             if (self.cancelled.load(.acquire)) return error.SnapshotBuildCancelled;
             if (self.requires_native and self.native == null) return error.NativeSnapshotRequired;
@@ -2005,16 +2251,22 @@ pub const RaftApplyStore = struct {
                 snapshot_spool_nonce.fetchAdd(1, .monotonic),
             });
             errdefer alloc.free(path);
-            errdefer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+            var created = false;
+            errdefer if (created) std.Io.Dir.cwd().deleteFile(io, path) catch {};
 
             var size: u64 = 0;
             var native_offset: u64 = 0;
+            var manifest: []u8 = &.{};
+            errdefer alloc.free(manifest);
             {
-                var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+                var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
                 defer file.close(io);
+                created = true;
                 var buffer: [64 * 1024]u8 = undefined;
                 var writer = file.writer(io, &buffer);
-                if (self.native) |native| {
+                if (self.owner.managed_keys) |keys| {
+                    manifest = try self.writeManagedTo(alloc, keys, &writer.interface);
+                } else if (self.native) |native| {
                     try shard_state_store.writeNativeSnapshotPrefixTxn(&self.txn, alloc, self.group_id, &writer.interface, native.size, &self.cancelled);
                     try writer.interface.flush();
                     const prefix_size = (try file.stat(io)).size;
@@ -2029,14 +2281,11 @@ pub const RaftApplyStore = struct {
                 try file.sync(io);
                 size = (try file.stat(io)).size;
             }
-            const manifest: []u8 = if (self.native) |native|
-                if (native.application_manifest) |get| try get(native.ptr, alloc, native_offset, size) else &.{}
-            else
-                &.{};
-            if (manifest.len > raft_engine.runtime.storage_iface.SnapshotArtifact.max_application_manifest_bytes) {
-                alloc.free(manifest);
-                return error.SnapshotPayloadTooLarge;
-            }
+            if (self.owner.managed_keys == null) if (self.native) |native| {
+                if (native.application_manifest) |get| manifest = try get(native.ptr, alloc, native_offset, size);
+            };
+            if (manifest.len > raft_engine.runtime.storage_iface.SnapshotArtifact.max_application_manifest_bytes) return error.SnapshotPayloadTooLarge;
+            if (self.cancelled.load(.acquire)) return error.SnapshotBuildCancelled;
             return .{ .path = path, .size = size, .application_manifest = manifest };
         }
 
@@ -2078,7 +2327,19 @@ pub const RaftApplyStore = struct {
         return self.prepareSnapshotHandleWithHistory(group_id, applied_index, .prune);
     }
 
+    /// Pin a projection for pairing with a separate primary image. The
+    /// primary or publication can fail after this point, so leave entry
+    /// identities available to recovery and in-flight committed-row reads.
+    pub fn pinSnapshotHandle(self: *RaftApplyStore, group_id: u64, applied_index: u64) !?*PreparedSnapshot {
+        return self.prepareSnapshotHandleWithHistory(group_id, applied_index, .retain);
+    }
+
     pub fn prepareSnapshotHandleWithHistory(self: *RaftApplyStore, group_id: u64, applied_index: u64, history: SnapshotSourceHistory) !?*PreparedSnapshot {
+        if (self.managed_keys) |managed| if (managed.snapshot_authority == null) return error.ManagedApplySnapshotProtectionRequired;
+        return self.prepareSnapshotAt(group_id, applied_index, history);
+    }
+
+    fn prepareSnapshotAt(self: *RaftApplyStore, group_id: u64, expected: ?u64, history: SnapshotSourceHistory) !?*PreparedSnapshot {
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
@@ -2093,8 +2354,10 @@ pub const RaftApplyStore = struct {
         };
         defer self.alloc.free(value);
         if (value.len < @sizeOf(u64)) return error.InvalidDataApplyBatch;
-        if (std.mem.readInt(u64, value[0..8], .little) != applied_index) return error.AppliedSnapshotIndexMismatch;
-        if (history == .prune) try pruneEntryIdentitiesThroughApplied(&group_store.store, self.alloc, group_id, applied_index);
+        const applied_index = std.mem.readInt(u64, value[0..8], .little);
+        if (expected) |index| if (index != applied_index) return error.AppliedSnapshotIndexMismatch;
+        if (history == .prune)
+            try pruneEntryIdentitiesThroughApplied(&group_store.store, self.alloc, group_id, applied_index);
 
         var txn = try group_store.store.beginReadTxn();
         errdefer txn.abort();
@@ -2708,7 +2971,23 @@ pub const RaftApplyStore = struct {
         const commit_index = std.mem.readInt(u64, encoded[0..8], .little);
         var summary = try summarizeEntries(self.alloc, encoded[8..]);
         summary.commit_index = commit_index;
-        if (summary.last_entry_index == 0 and commit_index > 0) summary.last_entry_index = commit_index;
+        if (summary.last_entry_index == 0 and commit_index > 0) {
+            summary.last_entry_index = commit_index;
+            if (self.managed_keys != null) {
+                var cut_key: [128]u8 = undefined;
+                const cut = group_store.store.get(self.alloc, try cohortProjectionCutKey(&cut_key, group_id)) catch |err| switch (err) {
+                    error.NotFound => null,
+                    else => return err,
+                };
+                if (cut) |position| {
+                    defer self.alloc.free(position);
+                    if (position.len != 16 or std.mem.readInt(u64, position[0..8], .little) != commit_index)
+                        return error.InvalidManagedApplyIdentity;
+                    summary.last_entry_term = std.mem.readInt(u64, position[8..16], .little);
+                    if (summary.last_entry_term == 0) return error.InvalidManagedApplyIdentity;
+                }
+            }
+        }
         try shard.batches.put(self.alloc, group_id, summary);
         return shard.batches.getPtr(group_id);
     }
@@ -2730,6 +3009,10 @@ pub const RaftApplyStore = struct {
             .last_entry_term = if (decoded.len > 0) decoded[decoded.len - 1].term else 0,
             .last_entry_index = if (decoded.len > 0) decoded[decoded.len - 1].index else 0,
         };
+    }
+
+    fn cohortProjectionCutKey(buf: []u8, group_id: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:data_raft_cohort_cut:{d}", .{group_id});
     }
 
     const EntryMetadata = struct {
@@ -3269,6 +3552,8 @@ pub const RaftApplyStore = struct {
             if (!native_source_delegate) return error.StorageKernelOwnerUnavailable;
             try operations.append(alloc, .{ .require_raft_batch_protocol = .{ .version = required } });
         }
+        if (protocol.contextArtifactProtocolVersion(decoded.batch.req)) |required|
+            try operations.append(alloc, .{ .require_raft_batch_protocol = .{ .version = required } });
         if (decoded.batch.req.graph_endpoint_cleanup) {
             // The delete keys name native graph cleanup records, not rows in
             // the projected document range. Only the native delegate applies
@@ -3697,6 +3982,379 @@ test "data raft online topology arbitration persists exact rejection and scopes 
     const receiver_membership = try store.observeMergeMembership(alloc, group);
     try std.testing.expectEqual(@as(u64, 18), receiver_membership.applied_index);
     try std.testing.expectEqual(@as(u64, 120), receiver_membership.receiver.?.transition_id);
+}
+
+test "data raft apply store managed snapshot seals spool and logical export for an independent recipient" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    const sender_root = try std.fs.path.join(a, &.{ base, "sender" });
+    defer a.free(sender_root);
+    const recipient_root = try std.fs.path.join(a, &.{ base, "recipient" });
+    defer a.free(recipient_root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"k","keys":[{"id":"k","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "keys.json", a);
+    defer a.free(key_path);
+    var ring = @import("antfly_local_sources").common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = key_path };
+    const authority: apply_snapshot.Authority = .{ .scope = @splat(0x71), .provider = ring.provider() };
+    const transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring = .{ .scope = authority.scope, .keyring_path = key_path };
+    var sender = try RaftApplyStore.initNodeKeyringWithSnapshot(a, .{ .root_dir = sender_root, .io = io }, key_path, transfer);
+    defer sender.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "recipient.json", .data =
+        \\{"active":"k","keys":[{"id":"k","key":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}]}
+    });
+    const recipient_key = try tmp.dir.realPathFileAlloc(io, "recipient.json", a);
+    defer a.free(recipient_key);
+    var recipient_ring = @import("antfly_local_sources").common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = recipient_key };
+    var receiver = try RaftApplyStore.initNodeKeyringWithSnapshot(a, .{ .root_dir = recipient_root, .io = io }, recipient_key, transfer);
+    defer receiver.deinit();
+    const marker = "private-raft-snapshot-document-9b21";
+    const data = try a.alloc(u8, 600 * 1024);
+    defer a.free(data);
+    @memset(data, 'x');
+    @memcpy(data[240000..][0..marker.len], marker);
+    try std.testing.expect(try sender.seedGroupSnapshotIfAbsent(a, 31, 1, .{ .start = "a", .end = "z" }, &.{.{ .key = "doc", .value = data }}));
+    const direct = try sender.snapshotBuilder().buildSnapshot(a, 31);
+    defer a.free(direct);
+    try std.testing.expect(std.mem.indexOf(u8, direct, marker) == null);
+    const prepared = (try sender.prepareSnapshotHandle(31, 0)).?;
+    defer prepared.destroy();
+    const file = try prepared.materializeFile(a);
+    defer a.free(file.path);
+    defer a.free(file.application_manifest);
+    const spooled = try std.Io.Dir.cwd().readFileAlloc(io, file.path, a, .limited(1 << 20));
+    defer a.free(spooled);
+    try std.testing.expectEqual(file.size, spooled.len);
+    try std.testing.expect(std.mem.indexOf(u8, spooled, marker) == null);
+    try std.testing.expect(!std.mem.eql(u8, direct, spooled));
+    var admitted = try receiver.openSnapshotForInstall(a, 31, 0, direct);
+    defer admitted.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, admitted.bytes, marker) != null);
+    try std.testing.expectError(error.InvalidEncryptedBackup, receiver.installSnapshot(a, 31, 0, admitted.bytes));
+    try std.testing.expectError(error.CorruptInput, receiver.installSnapshot(a, 32, 0, direct));
+    try std.testing.expectError(error.CorruptInput, receiver.installSnapshot(a, 31, 1, direct));
+    const other_scope: apply_snapshot.Authority = .{ .scope = @splat(0x72), .provider = authority.provider };
+    try std.testing.expectError(error.CorruptInput, other_scope.open(a, 31, 0, direct));
+    const other_key: apply_snapshot.Authority = .{ .scope = authority.scope, .provider = recipient_ring.provider() };
+    try std.testing.expectError(error.CorruptInput, other_key.open(a, 31, 0, direct));
+    const pos = spooled.len - 2;
+    spooled[pos] ^= 1;
+    try std.testing.expectError(error.InvalidEncryptedBackup, receiver.installSnapshot(a, 31, 0, spooled));
+    spooled[pos] ^= 1;
+    try std.testing.expectError(error.EndOfStream, receiver.installSnapshot(a, 31, 0, spooled[0 .. spooled.len - 1]));
+    const trailing = try std.mem.concat(a, u8, &.{ spooled, "extra" });
+    defer a.free(trailing);
+    try std.testing.expectError(error.InvalidEncryptedBackup, receiver.installSnapshot(a, 31, 0, trailing));
+    try std.testing.expect((try receiver.latestBatch(31)) == null);
+    try receiver.installSnapshot(a, 31, 0, spooled);
+    const installed = try receiver.groupState(a, 31);
+    defer shard_state_store.freeGroupStateEntries(a, installed);
+    try std.testing.expectEqual(@as(usize, 1), installed.len);
+    try std.testing.expectEqualSlices(u8, data, installed[0].value);
+    const source_store = sender.batchShard(31).stores.get(31).?;
+    const target_store = receiver.batchShard(31).stores.get(31).?;
+    try std.testing.expect(!std.mem.eql(u8, &source_store.backend.backend.options.wal_protection.?.scope_id, &target_store.backend.backend.options.wal_protection.?.scope_id));
+
+    // Join a real authenticated native checkpoint receipt to its exact
+    // projection. This binary still rejects activation of the future barrier.
+    const cut: u64 = 5;
+    const batch = try replication_apply.encodeCommittedEntries(a, &.{.{ .term = 2, .index = cut, .entry_type = .normal, .data = @constCast("put:after=latest") }});
+    defer a.free(batch);
+    try sender.snapshotBuilder().applyBatch(.{ .group_id = 31, .commit_index = cut, .entries_bytes = batch });
+    const with_native = (try sender.prepareSnapshotHandle(31, cut)).?;
+    defer with_native.destroy();
+    const wire_format = @import("../../raft/storage/native_snapshot.zig");
+    const required = @import("../../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version;
+    const Native = struct {
+        capture: wire_format.Capture,
+        receipt: ?wire_format.StreamReceipt = null,
+        fail_after_write: bool = false,
+        fn write(ptr: *anyopaque, out: *std.Io.Writer, cancelled: *const std.atomic.Value(bool)) anyerror!void {
+            const context: *@This() = @ptrCast(@alignCast(ptr));
+            context.receipt = try context.capture.writeWithReceipt(out, .fromAtomic(cancelled));
+            if (context.fail_after_write) return error.SnapshotBuildCancelled;
+        }
+        fn witness(ptr: *anyopaque, alloc: std.mem.Allocator, offset: u64, size: u64) anyerror![]u8 {
+            const context: *@This() = @ptrCast(@alignCast(ptr));
+            const value: wire_format.MaterializationWitness = .{ .native_offset = offset, .native_size = size - offset, .stream = context.receipt orelse return error.InvalidSnapshot };
+            try value.validate(size);
+            return std.json.Stringify.valueAlloc(alloc, value, .{});
+        }
+        fn close(_: *anyopaque) void {}
+    };
+    var capture = Native{ .capture = .{
+        .alloc = a,
+        .io = io,
+        .identity = .{ .group_id = 31, .namespace = @splat(0), .through_index = cut, .native_term = 2, .native_index = cut, .origin = .{
+            .physical_root_incarnation = 7,
+            .namespace = null,
+            .authority = null,
+            .applied = .{ .term = 2, .index = cut },
+            .schema_header = null,
+            .transaction_directory = null,
+            .schema_outcomes = null,
+        } },
+        .primary = .{ .lsm = try source_store.backend.backend.pinNativeCheckpoint() },
+        .activated_protocol = required,
+    } };
+    defer capture.capture.deinit();
+    with_native.requires_native = true;
+    try with_native.attachNative(.{ .ptr = &capture, .group_id = 31, .applied_index = cut, .size = try capture.capture.encodedSize(), .write = Native.write, .application_manifest = Native.witness, .deinit = Native.close });
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, with_native.materializeFile(a));
+    with_native.group_protocol_version = required;
+    capture.fail_after_write = true;
+    try std.testing.expectError(error.SnapshotBuildCancelled, with_native.materializeFile(a));
+    capture.fail_after_write = false;
+    {
+        var dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(file.path).?, .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        const only_file = (try it.next(io)) orelse return error.FileNotFound;
+        try std.testing.expectEqualStrings(std.fs.path.basename(file.path), only_file.name);
+        try std.testing.expect((try it.next(io)) == null);
+    }
+    const native_file = try with_native.materializeFile(a);
+    defer a.free(native_file.path);
+    defer a.free(native_file.application_manifest);
+    const wire = try std.Io.Dir.cwd().readFileAlloc(io, native_file.path, a, .limited(4 << 20));
+    defer a.free(wire);
+    try std.testing.expect(std.mem.indexOf(u8, wire, wire_format.managed_magic) == null);
+    try std.testing.expect(std.mem.indexOf(u8, native_file.application_manifest, "native_replica_stream") == null);
+    var native_input = try receiver.openSnapshotForInstall(a, 31, cut, wire);
+    defer native_input.deinit(a);
+    const opened = native_input.protected.?;
+    const logical = try shard_state_store.GroupStateSnapshotStream.init(native_input.bytes);
+    try std.testing.expect(std.mem.startsWith(u8, logical.native_primary.?, wire_format.managed_magic));
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, native_input.install(a, null));
+    var receipt = try opened.verifiedNativeWitness(a, native_file.application_manifest, 2);
+    defer receipt.deinit();
+    try std.testing.expectEqualDeep(capture.receipt.?, receipt.value.stream);
+    try std.testing.expectError(error.InvalidSnapshot, opened.verifiedNativeWitness(a, native_file.application_manifest, 1));
+    try std.testing.expectError(error.CorruptInput, admitted.protected.?.openWitness(a, native_file.application_manifest));
+    const retained_ref: [32]u8 = @splat(0x41);
+    const consensus = raft_storage_mod.snapshot_payload_store;
+    const consensus_root = try std.fs.path.join(a, &.{ base, "consensus" });
+    defer a.free(consensus_root);
+    const consensus_keys = consensus.Keyring{ .owner = "consensus/group-31/replica-2", .keyring_path = recipient_key };
+    const source_artifact = try raft_storage_mod.file_snapshot_artifact.FileSnapshotArtifact.createWithApplicationManifest(a, io, native_file.path, native_file.size, native_file.application_manifest);
+    defer source_artifact.deinit();
+    const durable_receipt = try consensus.writeArtifact(a, io, consensus_root, cut, 2, source_artifact, consensus_keys);
+    var pin = try consensus.RetentionTarget.init(a, io, consensus_root, retained_ref);
+    defer pin.deinit();
+    try pin.pinWithKeyring(consensus_root, durable_receipt, .copy, consensus_keys);
+    var retained = try pin.finish(a);
+    defer retained.deinit(a);
+    const recovered = try consensus.readPayload(a, io, consensus_root, cut, 2, consensus_keys);
+    defer a.free(recovered);
+    var evidence: RaftApplyStore.RetainedEvidence = .{ .expected_reference = retained_ref, .expected_term = 2, .retained = retained };
+    var unactivated = try consensus.openRetainedWithKeyring(a, io, consensus_root, retained_ref, retained.identity, consensus_keys);
+    defer unactivated.deinit();
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, authority.verifyRetainedWitness(a, 31, logical.byte_range, evidence, &unactivated, .{}));
+    try testActivatedSourceReceipt(a, io, base, authority, consensus_keys, opened.bytes, logical, receipt.value);
+    var retained_input = try receiver.openRetainedSnapshotForInstall(a, 31, cut, recovered, evidence);
+    defer retained_input.deinit(a);
+    evidence.expected_reference[0] ^= 1;
+    try std.testing.expectError(error.InvalidSnapshotRetention, receiver.openRetainedSnapshotForInstall(a, 31, cut, wire, evidence));
+    evidence.expected_reference = retained_ref;
+    evidence.retained.digest[0] ^= 1;
+    try std.testing.expectError(error.InvalidSnapshotRetention, receiver.openRetainedSnapshotForInstall(a, 31, cut, wire, evidence));
+    // Even a receipt freshly sealed by the correct authority must describe the
+    // native stream inside this materialization before its origin can be used.
+    receipt.value.stream.footer_digest[0] ^= 1;
+    const false_receipt = try std.json.Stringify.valueAlloc(a, receipt.value, .{});
+    defer a.free(false_receipt);
+    const sealed_false = try authority.sealWitness(a, io, 31, cut, opened.materialization, false_receipt);
+    defer a.free(sealed_false);
+    try std.testing.expectError(error.InvalidSnapshot, opened.verifiedNativeWitness(a, sealed_false, 2));
+}
+
+/// Model the activated peer format, which the current consensus command gate
+/// cannot create. Use the actual captured native bytes from the producer.
+fn testActivatedSourceReceipt(a: std.mem.Allocator, io: std.Io, base: []const u8, authority: apply_snapshot.Authority, keys: raft_storage_mod.snapshot_payload_store.Keyring, projection: []const u8, logical: shard_state_store.GroupStateSnapshotStream, original: @import("../../raft/storage/native_snapshot.zig").MaterializationWitness) !void {
+    const consensus = raft_storage_mod.snapshot_payload_store;
+    const group = original.stream.identity.group_id;
+    const cut = original.stream.identity.through_index;
+    const term = original.stream.identity.native_term;
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    var sealed = try authority.start(a, io, group, cut, &output.writer);
+    defer sealed.stream.deinit(a);
+    const w = &sealed.stream.interface;
+    try w.writeAll(projection[0..logical.controls_pos]);
+    const key = try shard_state_store.groupRaftBatchProtocolKeyAlloc(a, group);
+    defer a.free(key);
+    try w.writeByte(1);
+    try w.writeInt(u32, @intCast(key.len), .little);
+    try w.writeAll(key);
+    try w.writeInt(u32, 2, .little);
+    try w.writeInt(u16, @import("../../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version, .little);
+    var witness = original;
+    witness.native_offset += sealed.stream.plaintextSize() - logical.controls_pos;
+    try w.writeAll(projection[logical.controls_pos..]);
+    try sealed.stream.finish();
+    const receipt_json = try std.json.Stringify.valueAlloc(a, witness, .{});
+    defer a.free(receipt_json);
+    const manifest = try authority.sealWitness(a, io, group, cut, sealed.materialization, receipt_json);
+    defer a.free(manifest);
+    const dir = try std.fs.path.join(a, &.{ base, "activated-peer" });
+    defer a.free(dir);
+    const source = struct {
+        bytes: []const u8,
+        manifest: []const u8,
+        pub fn len(self: @This()) u64 {
+            return self.bytes.len;
+        }
+        pub fn writeTo(self: @This(), writer: *std.Io.Writer) !void {
+            try writer.writeAll(self.bytes);
+        }
+        pub fn applicationManifest(self: @This()) []const u8 {
+            return self.manifest;
+        }
+    }{ .bytes = output.written(), .manifest = manifest };
+    const durable = try consensus.writeArtifact(a, io, dir, cut, term, source, keys);
+    const ref: [32]u8 = @splat(9);
+    var target = try consensus.RetentionTarget.init(a, io, dir, ref);
+    defer target.deinit();
+    try target.pinWithKeyring(dir, durable, .copy, keys);
+    var retained = try target.finish(a);
+    defer retained.deinit(a);
+    var pinned = try consensus.openRetainedWithKeyring(a, io, dir, ref, retained.identity, keys);
+    defer pinned.deinit();
+    var evidence: apply_snapshot.RetainedEvidence = .{ .expected_reference = ref, .expected_term = term, .retained = retained };
+    var verified = try authority.verifyRetainedWitness(a, group, logical.byte_range, evidence, &pinned, .{});
+    defer verified.deinit();
+    try std.testing.expectEqualDeep(witness, verified.value);
+    try std.testing.expectError(error.InvalidGroupStateSnapshot, authority.verifyRetainedWitness(a, group, .{ .start = "foreign", .end = "" }, evidence, &pinned, .{}));
+    var wrong = authority;
+    wrong.scope[0] ^= 1;
+    try std.testing.expectError(error.CorruptInput, wrong.verifyRetainedWitness(a, group, logical.byte_range, evidence, &pinned, .{}));
+    evidence.expected_term += 1;
+    try std.testing.expectError(error.InvalidSnapshotRetention, authority.verifyRetainedWitness(a, group, logical.byte_range, evidence, &pinned, .{}));
+}
+
+test "data raft apply store managed keys protect groups replay and staged installs" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"k","keys":[{"id":"k","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "keys.json", a);
+    defer a.free(key_path);
+    var ring = @import("antfly_local_sources").common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = key_path };
+    const cfg: RaftApplyStoreConfig = .{
+        .root_dir = root,
+        .io = io,
+        .managed_keys = .{ .node_scope = @splat(0x37), .io = io, .provider = ring.provider() },
+        .max_cached_group_stores_per_shard = 1,
+    };
+    const marker = "apply-private-value-8162";
+    const encoded = try replication_apply.encodeCommittedEntries(a, &.{.{
+        .term = 2,
+        .index = 14,
+        .entry_type = .normal,
+        .data = @constCast("put:original=" ++ marker),
+    }});
+    defer a.free(encoded);
+    var previous: [16]u8 = undefined;
+    {
+        var store = try RaftApplyStore.init(a, cfg);
+        defer store.deinit();
+        for ([_]u64{ 31, 95 }) |id| {
+            try store.snapshotBuilder().applyBatch(.{ .group_id = id, .commit_index = 14, .entries_bytes = encoded });
+            const group = store.batchShard(id).stores.get(id).?;
+            const scope = group.backend.backend.options.wal_protection.?.scope_id;
+            if (id == 31) {
+                previous = scope;
+            } else try std.testing.expect(!std.mem.eql(u8, &scope, &previous));
+            try std.testing.expect(!std.mem.eql(u8, &scope, &store.backend.backend.options.wal_protection.?.scope_id));
+            const wal_path = try std.fs.path.join(a, &.{ group.path, "wal", "00000000000000000001.log" });
+            defer a.free(wal_path);
+            const wal_bytes = try std.Io.Dir.cwd().readFileAlloc(io, wal_path, a, .limited(1 << 20));
+            defer a.free(wal_bytes);
+            try std.testing.expect(wal_bytes.len > 60);
+            try std.testing.expect(std.mem.indexOf(u8, wal_bytes, marker) == null);
+            var cut = try group.backend.backend.pinNativeCheckpoint();
+            defer cut.deinit();
+            try std.testing.expectEqual(@as(u32, 5), cut.artifactVersion());
+            try std.testing.expect(cut.run_paths.len > 0);
+            for (cut.run_paths) |run| {
+                const bytes = try std.Io.Dir.cwd().readFileAlloc(io, run, a, .limited(1 << 20));
+                defer a.free(bytes);
+                try std.testing.expect(std.mem.indexOf(u8, bytes, marker) == null);
+            }
+        }
+        try std.testing.expectError(error.ManagedApplySnapshotProtectionRequired, store.prepareSnapshotHandle(31, 14));
+        try std.testing.expectError(error.ManagedApplySnapshotProtectionRequired, store.snapshotBuilder().buildSnapshot(a, 31));
+        const spool = try tmp.dir.openDir(io, "snapshot-spool", .{ .iterate = true });
+        defer spool.close(io);
+        var files = spool.iterate();
+        try std.testing.expect((try files.next(io)) == null);
+        // A mounted group keeps its data key across writes, including when a
+        // fresh KMS/keyring request would fail.
+        try tmp.dir.rename("keys.json", tmp.dir, "offline.json", io);
+        const suffix = try replication_apply.encodeCommittedEntries(a, &.{.{
+            .term = 2,
+            .index = 15,
+            .entry_type = .normal,
+            .data = @constCast("put:next=durable"),
+        }});
+        defer a.free(suffix);
+        try store.snapshotBuilder().applyBatch(.{ .group_id = 95, .commit_index = 15, .entries_bytes = suffix });
+        try tmp.dir.rename("offline.json", tmp.dir, "keys.json", io);
+        try std.testing.expectEqual(@as(u64, 14), (try store.latestBatch(31)).?.commit_index);
+    }
+    try std.testing.expectError(error.LsmDirectoryKeyRequired, RaftApplyStore.init(a, .{ .root_dir = root, .io = io }));
+    var different = cfg;
+    different.managed_keys.?.node_scope[0] ^= 1;
+    try std.testing.expectError(error.CorruptInput, RaftApplyStore.init(a, different));
+
+    const source_root = try std.fs.path.join(a, &.{ root, "source" });
+    defer a.free(source_root);
+    const snapshot = snapshot: {
+        var source = try RaftApplyStore.init(a, .{ .root_dir = source_root });
+        defer source.deinit();
+        try std.testing.expect(try source.seedGroupSnapshotIfAbsent(a, 31, 1, .{ .start = "d:", .end = "e:" }, &.{.{ .key = "d:a", .value = marker }}));
+        break :snapshot try source.snapshotBuilder().buildSnapshot(a, 31);
+    };
+    defer a.free(snapshot);
+    var legacy_cfg = cfg;
+    legacy_cfg.root_dir = source_root;
+    try std.testing.expectError(error.LsmDirectoryKeyMissing, RaftApplyStore.init(a, legacy_cfg));
+    {
+        var store = try RaftApplyStore.init(a, cfg);
+        defer store.deinit();
+        try store.snapshotBuilder().applyBatch(.{ .group_id = 31, .commit_index = 14, .entries_bytes = encoded });
+        try store.installSnapshot(a, 31, 50, snapshot);
+        try std.testing.expectEqual(@as(u64, 15), (try store.latestBatch(95)).?.commit_index);
+    }
+    var read = cfg;
+    read.read_only = true;
+    {
+        var store = try RaftApplyStore.init(a, read);
+        defer store.deinit();
+        const data = try store.groupState(a, 31);
+        defer shard_state_store.freeGroupStateEntries(a, data);
+        try std.testing.expectEqual(@as(usize, 1), data.len);
+        try std.testing.expectEqualStrings(marker, data[0].value);
+        const installed = store.batchShard(31).stores.get(31).?;
+        try std.testing.expect(!std.mem.eql(u8, &previous, &installed.backend.backend.options.wal_protection.?.scope_id));
+        try std.testing.expectEqual(@as(u64, 50), (try store.latestBatch(31)).?.commit_index);
+    }
+    const swapped = try tmp.dir.readFileAlloc(io, "data-apply-groups/group-95/directory.key", a, .limited(1 << 20));
+    defer a.free(swapped);
+    try tmp.dir.writeFile(io, .{ .sub_path = "data-apply-groups/group-31/directory.key", .data = swapped });
+    var store = try RaftApplyStore.init(a, read);
+    defer store.deinit();
+    try std.testing.expectError(error.CorruptInput, store.latestBatch(31));
 }
 
 test "data raft fresh return receipt survives reopen and cannot disappear from snapshots" {
@@ -4458,6 +5116,11 @@ test "data raft apply store accepts restart replay split below the durable water
         defer std.testing.allocator.free(retained);
     }
 
+    const pinned = (try store.pinSnapshotHandle(35, 3)) orelse return error.MissingDataSnapshotSource;
+    pinned.destroy();
+    const retained = try store.committedNormalEntry(std.testing.allocator, 35, 4, 3, 64);
+    defer std.testing.allocator.free(retained);
+    try std.testing.expectEqualStrings("put:pruned=1", retained);
     const preserved = (try store.snapshotBuilderWithHistory(.retain).prepareSnapshot(35, 3)) orelse return error.MissingDataSnapshotSource;
     preserved.deinit();
     const retained_entry = try store.committedNormalEntry(std.testing.allocator, 35, 4, 3, 1024);

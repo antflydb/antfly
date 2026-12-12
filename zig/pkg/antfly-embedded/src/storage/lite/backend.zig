@@ -74,6 +74,9 @@ pub const EngineSelection = enum {
 };
 
 pub const OpenOptions = struct {
+    file_key_provider: ?native.FileKeyProvider = null,
+    file_cipher: ?native.FileCipherSuite = null,
+    mounted_file_key: ?*const native.FileKey = null,
     redo_recovery_base: ?native.RedoRecoveryCursor = null,
     externally_locked: bool = false,
     reclamation: docstore.reclamation.Options = .{},
@@ -89,6 +92,9 @@ pub const OpenOptions = struct {
 };
 
 pub const CreateOptions = struct {
+    file_key_provider: ?native.FileKeyProvider = null,
+    file_cipher: ?native.FileCipherSuite = null,
+    generation_key: ?*const native.GenerationKey = null,
     externally_locked: bool = false,
     reclamation: docstore.reclamation.Options = .{},
     exclusive: bool = false,
@@ -220,6 +226,7 @@ pub const Handle = struct {
             .native_single_file => EngineKind.native_single_file,
         };
 
+        if (engine == .bridge_lsm_container and (opts.file_key_provider != null or opts.mounted_file_key != null or opts.file_cipher != null)) return error.UnsupportedOperation;
         return switch (engine) {
             .bridge_lsm_container => if (opts.io != null) error.BorrowedIoUnsupported else try openBridgeLsmContainer(allocator, path, opts),
             .native_single_file => try openNativeSingleFile(allocator, path, opts),
@@ -240,7 +247,10 @@ pub const Handle = struct {
     /// the file's writer lock remains the final single-writer authority.
     pub fn openOrCreate(allocator: Allocator, path: []const u8, opts: OpenOptions) !Handle {
         return open(allocator, path, opts) catch |err| switch (err) {
-            error.FileNotFound => createWithOptions(allocator, path, .{
+            error.FileNotFound => if (opts.mounted_file_key != null) error.FileNotFound else createWithOptions(allocator, path, .{
+                .file_key_provider = opts.file_key_provider,
+                .file_cipher = opts.file_cipher,
+                .externally_locked = opts.externally_locked,
                 .reclamation = opts.reclamation,
                 .exclusive = true,
                 .no_sync = opts.no_sync,
@@ -379,7 +389,8 @@ pub const Handle = struct {
                 // directory. Point it at the real directory that hosts this
                 // Lite file -- never the virtual `native_index_base_path`
                 // used for index namespacing below.
-                opts.index_backends.native_catalog_scratch_dir = std.fs.path.dirname(self.native_docstore.?.file.path);
+                opts.index_backends.native_catalog_scratch_dir = std.fs.path.dirname(self.native_docstore.?.file.path) orelse ".";
+                opts.index_backends.native_catalog_scratch_encrypted = self.native_docstore.?.file.page_cipher != null;
                 opts.index_backends.text_lsm_storage = storage;
                 opts.index_backends.dense_lsm_storage = storage;
                 opts.index_backends.vector_block_storage = storage;
@@ -473,7 +484,8 @@ pub const Handle = struct {
         // See the root-namespace configureDbOpenOptions above: bound
         // large-payload typed staging to the real host directory, not the
         // virtual per-namespace `index_base_path` set below.
-        opts.index_backends.native_catalog_scratch_dir = std.fs.path.dirname(self.native_docstore.?.file.path);
+        opts.index_backends.native_catalog_scratch_dir = std.fs.path.dirname(self.native_docstore.?.file.path) orelse ".";
+        opts.index_backends.native_catalog_scratch_encrypted = self.native_docstore.?.file.page_cipher != null;
         opts.index_backends.text_lsm_storage = storage;
         opts.index_backends.dense_lsm_storage = storage;
         opts.index_backends.vector_block_storage = storage;
@@ -809,10 +821,18 @@ pub const Handle = struct {
     }
 
     pub fn copyStableSnapshot(self: *Handle, dest_path: []const u8, replace: bool) !StableSnapshotReport {
+        return self.copyStableSnapshotWithProvider(dest_path, replace, null);
+    }
+
+    pub fn copyStableSnapshotWithProvider(self: *Handle, dest_path: []const u8, replace: bool, provider: ?native.FileKeyProvider) !StableSnapshotReport {
+        return self.copyStableSnapshotWithKeys(dest_path, replace, .{ .existing_file_provider = provider });
+    }
+
+    pub fn copyStableSnapshotWithKeys(self: *Handle, dest_path: []const u8, replace: bool, keys: native.SnapshotKeyOptions) !StableSnapshotReport {
         if (!isAflitePath(dest_path)) return error.InvalidArgument;
         return switch (self.engine) {
             .bridge_lsm_container => error.UnsupportedLiteSnapshot,
-            .native_single_file => try nativeStableSnapshot(self, dest_path, replace),
+            .native_single_file => try self.native_docstore.?.copyStableSnapshotWithKeys(dest_path, replace, keys),
         };
     }
 };
@@ -847,6 +867,9 @@ fn openNativeSingleFile(allocator: Allocator, path: []const u8, opts: OpenOption
     };
 
     const initial_store = try docstore.Store.openWithOptions(allocator, path, .{
+        .file_key_provider = opts.file_key_provider,
+        .file_cipher = opts.file_cipher,
+        .mounted_file_key = opts.mounted_file_key,
         .externally_locked = opts.externally_locked,
         .require_versioned_text = true,
         .reclamation = opts.reclamation,
@@ -874,6 +897,9 @@ fn createNativeSingleFile(allocator: Allocator, path: []const u8, opts: CreateOp
     };
 
     const initial_store = try docstore.Store.createWithOptions(allocator, path, .{
+        .file_key_provider = opts.file_key_provider,
+        .file_cipher = opts.file_cipher,
+        .generation_key = opts.generation_key,
         .externally_locked = opts.externally_locked,
         .require_versioned_text = true,
         .reclamation = opts.reclamation,
@@ -1029,11 +1055,6 @@ fn nativeVacuumReport(handle: *Handle, cancel: ?*const maintenance.CancelToken) 
         .live_file_count = report.live_file_count,
         .live_bytes = report.live_bytes,
     };
-}
-
-fn nativeStableSnapshot(handle: *Handle, dest_path: []const u8, replace: bool) !StableSnapshotReport {
-    const store = handle.native_docstore.?;
-    return try store.copyStableSnapshot(dest_path, replace);
 }
 
 fn testPath(allocator: Allocator, tmp: std.testing.TmpDir, name: []const u8) ![]u8 {
@@ -2107,4 +2128,140 @@ test "lite backend writer migrates legacy format before index initialization" {
     const value = (try store.file.getDocumentAlloc(alloc, "doc")).?;
     defer alloc.free(value);
     try std.testing.expectEqualStrings("retained", value);
+}
+
+test "encrypted full text scratch uses protected runs for root and named Lite builds after a cold reopen" {
+    if (comptime @import("builtin").os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/text.aflite", .{tmp.sub_path});
+    defer a.free(path);
+    const key_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/ring", .{tmp.sub_path});
+    defer a.free(key_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"text","keys":[{"id":"text","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    const payload = try a.alloc(u8, 128 * 1024);
+    defer a.free(payload);
+    var rng = std.Random.DefaultPrng.init(71043);
+    rng.random().bytes(payload);
+    for ([_]bool{ false, true }) |reopened| {
+        var handle = if (reopened)
+            try Handle.open(a, path, .{ .file_key_provider = ring.provider(), .io = io })
+        else
+            try Handle.createWithOptions(a, path, .{ .file_key_provider = ring.provider(), .io = io, .reclamation = .{ .enabled = false } });
+        defer handle.deinit();
+        for ([_]?[]const u8{ null, "tables/patients" }) |namespace| {
+            var opts = db_mod.OpenOptions{ .start_index_workers = false, .start_optional_runtimes = false, .ttl_cleanup = .{ .enabled = false } };
+            if (namespace) |name| try handle.configureDbOpenOptionsForNamespace(&opts, name) else try handle.configureDbOpenOptions(&opts);
+            var db = try db_mod.DB.open(a, path, opts);
+            defer db.close();
+            if (!reopened) {
+                try db.batch(.{ .writes = &.{.{ .key = "public", .value = "{\"body\":\"orchard orange\"}" }} });
+                try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+            }
+            const entry = db.core.index_manager.textIndexEntry("text").?;
+            try std.testing.expect(entry.persistent.privateScratchDirectory("untrusted fallback") == null);
+            try std.testing.expect(entry.persistent.scratch_requires_encryption);
+            try std.testing.expectEqualStrings(std.fs.path.dirname(path).?, entry.persistent.scratch_dir.?);
+            if (!reopened) {
+                const fields = [_]@import("../../introducer.zig").TypedFieldValue{.{ .field_name = "large", .value_type = .bytes_val, .value = .{ .bytes_val = payload } }};
+                _ = try db.core.index_manager.indexTextKernelDocuments("text", &.{.{ .id = "typed", .stored_data = "{}", .typed_fields = &fields, .text_fields = &.{}, .doc_ordinal = 3, .doc_version = try @import("../persistent.zig").DocVersion.of(1 << 20, 0) }});
+            }
+            var result = try db.search(a, .{ .index_name = "text", .query = .{ .match = .{ .field = "body", .text = "orchard" } }, .limit = 10 });
+            defer result.deinit();
+            try std.testing.expectEqual(@as(u32, 1), result.total_hits);
+        }
+    }
+}
+
+test "encrypted sparse scratch compacts and cold reopens directory and named Lite indexes" {
+    if (comptime @import("builtin").os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys", .data =
+        \\{"active":"s","keys":[{"id":"s","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "keys", a);
+    defer a.free(key_path);
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    var directory = try @import("../../common/test_directory.zig").TestDirectory.init("protected-sparse-scratch");
+    defer directory.cleanup();
+    var historical = try @import("../../common/test_directory.zig").TestDirectory.init("historical-sparse-scratch");
+    defer historical.cleanup();
+    const path = try std.fs.path.join(a, &.{ std.fs.path.dirname(key_path).?, "sparse.aflite" });
+    defer a.free(path);
+    for ([_]bool{ false, true }) |reopened| {
+        for ([_]bool{ false, true }) |text_enrolled| {
+            var opts = db_mod.OpenOptions{ .start_index_workers = false, .start_optional_runtimes = false };
+            opts.primary_backend = .{ .lsm = @import("../db/config.zig").primary_lsm_options_default };
+            opts.primary_backend.lsm.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "sparse-owner", .index_format = if (text_enrolled) .text else .primary };
+            var db = try db_mod.DB.open(a, if (text_enrolled) directory.path() else historical.path(), opts);
+            defer db.close();
+            try std.testing.expectEqual(text_enrolled, db.core.index_manager.directory_text_owner != null);
+            try exerciseSparseScratch(&db, io, reopened, null);
+        }
+        var handle = if (reopened) try Handle.open(a, path, .{ .file_key_provider = ring.provider(), .io = io }) else try Handle.createWithOptions(a, path, .{ .file_key_provider = ring.provider(), .io = io, .reclamation = .{ .enabled = false } });
+        defer handle.deinit();
+        for ([_]?[]const u8{ null, "tables/patients" }) |namespace| {
+            var opts = db_mod.OpenOptions{ .start_index_workers = false, .start_optional_runtimes = false };
+            if (namespace) |name| try handle.configureDbOpenOptionsForNamespace(&opts, name) else try handle.configureDbOpenOptions(&opts);
+            var db = try db_mod.DB.open(a, path, opts);
+            defer db.close();
+            try exerciseSparseScratch(&db, io, reopened, std.fs.path.dirname(path).?);
+        }
+    }
+}
+
+fn exerciseSparseScratch(db: *db_mod.DB, io: std.Io, reopened: bool, lite_directory: ?[]const u8) !void {
+    const a = std.testing.allocator;
+    const sparse = @import("../../sparse/sparse.zig");
+    const manager = db.core.index_manager;
+    const score = manager.sparseScratchOptions(io, "/unused-sparse-fallback").?;
+    try std.testing.expect(score.encrypted_runs);
+    try std.testing.expectEqualStrings(lite_directory orelse manager.base_path, score.directory);
+    if (!reopened) {
+        var ids: [32][32]u8 = undefined;
+        var writes: [32]@import("../db/types.zig").BatchWrite = undefined;
+        for (&ids, &writes, 0..) |*buf, *write, i| {
+            write.* = .{ .key = try std.fmt.bufPrint(buf, "sensitive-sparse-{d:0>3}", .{i}), .value = "{}" };
+        }
+        try db.batch(.{ .writes = &writes });
+        try db.addIndex(.{ .name = "terms", .kind = .sparse_vector, .config_json = "{\"field\":\"weights\"}" });
+    }
+    const index = &manager.sparseIndex("terms").?.index;
+    if (!reopened) {
+        // Each independent bulk batch creates an immutable source for the real
+        // scheduler. Thirty-two sources reach its ordinary compaction threshold.
+        for (0..32) |i| {
+            var key: [32]u8 = undefined;
+            const id = try std.fmt.bufPrint(&key, "sensitive-sparse-{d:0>3}", .{i});
+            try index.batchWithOptions(&.{.{ .doc_id = id, .vec = .{ .indices = &.{1}, .values = &.{@floatFromInt(i + 1)} } }}, &.{}, .{ .prefer_bulk_build = true, .assume_new_doc_ids = true });
+        }
+        var task = (try manager.beginSparseCompactionTask()) orelse return error.TestExpectedEqual;
+        defer task.deinit(a);
+        try std.testing.expect(task.task.scratch.?.encrypted_runs);
+        var result = try @TypeOf(manager.*).executeSparseCompactionTask(a, &task);
+        defer result.deinit(a);
+        try std.testing.expect(result.pages.?.cipher != null);
+        try std.testing.expect(result.directory_run.?.cipher != null);
+        try std.testing.expect(result.proofs.?.run.cipher != null);
+        try std.testing.expect(result.map_sort.?.run.cipher != null);
+        try std.testing.expect(try manager.finishSparseCompactionTask(&task, &result));
+    }
+    const query = sparse.SparseVector{ .indices = &.{1}, .values = &.{1} };
+    const hits = try index.searchConstrained(a, &query, 3, .{ .max_score_docs = 1, .score_spill = score });
+    defer sparse.SparseIndex.freeResults(a, hits);
+    try std.testing.expectEqual(@as(usize, 3), hits.len);
+    try std.testing.expectEqualStrings("sensitive-sparse-031", hits[0].doc_id);
+    try std.testing.expectEqual(@as(f32, 32), hits[0].score);
+    var public = try db.search(a, .{ .index_name = "terms", .query = .{ .sparse_knn = .{ .indices = query.indices, .values = query.values, .k = 3 } }, .limit = 3 });
+    defer public.deinit();
+    try std.testing.expectEqual(@as(usize, 3), public.hits.len);
+    try std.testing.expectEqualStrings(hits[0].doc_id, public.hits[0].id);
 }

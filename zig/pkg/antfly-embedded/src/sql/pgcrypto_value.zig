@@ -1,0 +1,1035 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! PostgreSQL pgcrypto symmetric message profiles (RFC 4880).
+//! The passphrase controls the value and is independent of database keys.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Sha1 = std.crypto.hash.Sha1;
+const Context = @import("numeric/value.zig").Context;
+
+pub const Kind = enum(u8) { text = 't', binary = 'b' };
+pub const entropy_size = 25 + 32;
+const mdc_header = [2]u8{ 0xd3, 20 };
+const s2k_packet_len = 13;
+
+pub const Cipher = enum(u8) {
+    aes128 = 7,
+    aes256 = 9,
+
+    fn keyLen(self: Cipher) usize {
+        return switch (self) {
+            .aes128 => 16,
+            .aes256 => 32,
+        };
+    }
+
+    fn parse(value: []const u8) !Cipher {
+        if (std.ascii.eqlIgnoreCase(value, "aes") or std.ascii.eqlIgnoreCase(value, "aes128")) return .aes128;
+        if (std.ascii.eqlIgnoreCase(value, "aes256")) return .aes256;
+        return error.PgpUnsupportedCipher;
+    }
+};
+
+pub const S2kHash = enum(u8) { sha1 = 2, sha256 = 8 };
+const Compression = enum(u8) {
+    none = 0,
+    zip = 1,
+    zlib = 2,
+
+    fn container(self: Compression) std.compress.flate.Container {
+        return switch (self) {
+            .none => unreachable,
+            .zip => .raw,
+            .zlib => .zlib,
+        };
+    }
+};
+
+pub const Options = struct {
+    cipher: Cipher = .aes128,
+    s2k_hash: S2kHash = .sha1,
+    s2k_count_code: ?u8 = null,
+    separate_session_key: bool = false,
+    s2k_cipher: ?Cipher = null,
+    unicode_mode: bool = false,
+    convert_crlf: bool = false,
+    compression: Compression = .none,
+    compression_level: u4 = 6,
+};
+
+fn s2kByteCount(code: u8) u32 {
+    return (@as(u32, 16) + (code & 15)) << @intCast(6 + (code >> 4));
+}
+
+fn parseS2kCount(value: []const u8) !u8 {
+    // pgcrypto parses a decimal prefix and rounds up to the first work
+    // factor representable by an OpenPGP count octet.
+    const digits = if (value.len != 0 and value[0] == '+') value[1..] else value;
+    var end: usize = 0;
+    while (end < digits.len and std.ascii.isDigit(digits[end])) end += 1;
+    const count = std.fmt.parseInt(u32, digits[0..end], 10) catch return error.PgpInvalidOption;
+    if (count < s2kByteCount(0) or count > s2kByteCount(255)) return error.PgpInvalidOption;
+    for (0..256) |i| {
+        const code: u8 = @intCast(i);
+        if (s2kByteCount(code) >= count) return code;
+    }
+    unreachable;
+}
+
+fn parseBoolOption(value: []const u8) bool {
+    // PostgreSQL uses atoi and tests whether the result is nonzero.
+    const digits = if (value[0] == '+' or value[0] == '-') value[1..] else value;
+    var count: u32 = 0;
+    for (digits) |digit| {
+        if (!std.ascii.isDigit(digit)) break;
+        count = count *% 10 +% (digit - '0');
+    }
+    return count != 0;
+}
+
+pub fn parseOptions(options: []const u8) !Options {
+    var result: Options = .{};
+    var remaining = options;
+    const spaces = " \t\r\n";
+    while (remaining.len != 0) {
+        const comma = std.mem.indexOfScalar(u8, remaining, ',') orelse remaining.len;
+        const pair = remaining[0..comma];
+        const equals = std.mem.indexOfScalar(u8, pair, '=') orelse return error.PgpInvalidOption;
+        const name = std.mem.trim(u8, pair[0..equals], spaces);
+        const value = std.mem.trim(u8, pair[equals + 1 ..], spaces);
+        if (value.len == 0) return error.PgpInvalidOption;
+        if (std.ascii.eqlIgnoreCase(name, "cipher-algo")) {
+            result.cipher = try Cipher.parse(value);
+        } else if (std.ascii.eqlIgnoreCase(name, "sess-key")) {
+            result.separate_session_key = parseBoolOption(value);
+        } else if (std.ascii.eqlIgnoreCase(name, "s2k-cipher-algo")) {
+            result.s2k_cipher = try Cipher.parse(value);
+        } else if (std.ascii.eqlIgnoreCase(name, "s2k-digest-algo")) {
+            result.s2k_hash = if (std.ascii.eqlIgnoreCase(value, "sha1")) .sha1 else if (std.ascii.eqlIgnoreCase(value, "sha256")) .sha256 else return error.PgpUnsupportedDigest;
+        } else if (std.ascii.eqlIgnoreCase(name, "s2k-count")) {
+            result.s2k_count_code = try parseS2kCount(value);
+        } else if (std.ascii.eqlIgnoreCase(name, "s2k-mode")) {
+            // New messages always use iterated, salted S2K. The explicit
+            // PostgreSQL default is accepted for callers supplying a profile.
+            if ((std.fmt.parseInt(u8, value, 10) catch return error.PgpInvalidOption) != 3)
+                return error.PgpInvalidOption;
+        } else if (std.ascii.eqlIgnoreCase(name, "disable-mdc")) {
+            if ((std.fmt.parseInt(u8, value, 10) catch return error.PgpInvalidOption) != 0)
+                return error.PgpInvalidOption;
+        } else if (std.ascii.eqlIgnoreCase(name, "unicode-mode")) {
+            result.unicode_mode = parseBoolOption(value);
+        } else if (std.ascii.eqlIgnoreCase(name, "convert-crlf")) {
+            result.convert_crlf = parseBoolOption(value);
+        } else if (std.ascii.eqlIgnoreCase(name, "compress-algo")) {
+            const id = std.fmt.parseInt(u8, value, 10) catch return error.PgpInvalidOption;
+            result.compression = std.enums.fromInt(Compression, id) orelse return error.PgpInvalidOption;
+        } else if (std.ascii.eqlIgnoreCase(name, "compress-level")) {
+            const level = std.fmt.parseInt(u4, value, 10) catch return error.PgpInvalidOption;
+            if (level > 9) return error.PgpInvalidOption;
+            result.compression_level = level;
+        } else return error.PgpInvalidOption;
+        remaining = if (comma == remaining.len) "" else remaining[comma + 1 ..];
+    }
+    return result;
+}
+
+fn consume(input: *[]const u8, n: usize) ![]const u8 {
+    if (n > input.len) return error.InvalidPgpMessage;
+    const bytes = input.*[0..n];
+    input.* = input.*[n..];
+    return bytes;
+}
+
+const Length = struct {
+    n: usize,
+    partial: bool = false,
+
+    fn read(input: *[]const u8) !Length {
+        const first = (try consume(input, 1))[0];
+        if (first < 192) return .{ .n = first };
+        if (first < 224) return .{ .n = (@as(usize, first) - 192) * 256 + (try consume(input, 1))[0] + 192 };
+        if (first == 255) return .{ .n = std.mem.readInt(u32, (try consume(input, 4))[0..4], .big) };
+        return .{ .n = @as(usize, 1) << @intCast(first & 31), .partial = true };
+    }
+};
+
+fn lengthBytes(n: usize) usize {
+    return if (n < 192) 1 else if (n < 8384) 2 else 5;
+}
+
+fn writePacketHeader(out: *std.Io.Writer, tag: u6, n: usize) !void {
+    try out.writeByte(0xc0 | @as(u8, tag));
+    if (n < 192) {
+        try out.writeByte(@intCast(n));
+    } else if (n < 8384) {
+        try out.writeByte(@intCast(192 + ((n - 192) >> 8)));
+        try out.writeByte(@truncate(n - 192));
+    } else {
+        try out.writeByte(255);
+        try out.writeInt(u32, @intCast(n), .big);
+    }
+}
+
+const Packet = struct {
+    bytes: []const u8,
+    owned: ?[]u8 = null,
+
+    fn deinit(self: Packet, alloc: Allocator) void {
+        if (self.owned) |buffer| {
+            std.crypto.secureZero(u8, buffer);
+            alloc.free(buffer);
+        }
+    }
+
+    /// Definite-length packets borrow their input. PostgreSQL emits partial
+    /// bodies for larger values. Bound the assembled body to the caller's
+    /// value limit and reject a partial sequence without a final length.
+    fn read(alloc: Allocator, input: *[]const u8, tag: u6, max_bytes: usize) !Packet {
+        if ((try consume(input, 1))[0] != 0xc0 | @as(u8, tag)) return error.InvalidPgpMessage;
+        var len = try Length.read(input);
+        if (len.n > max_bytes) return error.PgpValueTooLarge;
+        if (!len.partial) return .{ .bytes = try consume(input, len.n) };
+        if (len.n < 512) return error.InvalidPgpMessage;
+        // Size in a first pass so realloc never leaves copies of plaintext
+        // literal fragments in allocator-owned memory.
+        const first = len;
+        var scan = input.*;
+        var total = len.n;
+        while (len.partial) {
+            _ = try consume(&scan, len.n);
+            len = try Length.read(&scan);
+            if (len.n > max_bytes - total) return error.PgpValueTooLarge;
+            total += len.n;
+        }
+        _ = try consume(&scan, len.n);
+        const bytes = try alloc.alloc(u8, total);
+        len = first;
+        var dst: usize = 0;
+        var fragment = input.*;
+        while (true) {
+            @memcpy(bytes[dst..][0..len.n], (consume(&fragment, len.n) catch unreachable));
+            dst += len.n;
+            if (!len.partial) break;
+            len = Length.read(&fragment) catch unreachable;
+        }
+        input.* = scan;
+        return .{ .bytes = bytes, .owned = bytes };
+    }
+};
+
+/// Keep plaintext (including compressed plaintext) within the value limit.
+/// If a buffer must move, erase the old allocation before releasing it.
+const SecretWriter = struct {
+    alloc: Allocator,
+    limit: usize,
+    failure: ?anyerror = null,
+    writer: std.Io.Writer = .{
+        .buffer = &.{},
+        .vtable = &.{ .drain = drain, .rebase = rebase, .flush = std.Io.Writer.noopFlush },
+    },
+
+    fn deinit(self: *SecretWriter) void {
+        std.crypto.secureZero(u8, self.writer.buffer);
+        self.alloc.free(self.writer.buffer);
+    }
+
+    fn reserve(self: *SecretWriter, added: usize) !void {
+        if (added <= self.writer.buffer.len - self.writer.end) return;
+        if (added > self.limit - self.writer.end) return error.PgpValueTooLarge;
+        const capacity = @min(self.limit, @max(self.writer.end + added, @max(512, self.writer.buffer.len *| 2)));
+        if (self.alloc.resize(self.writer.buffer, capacity)) {
+            self.writer.buffer = self.writer.buffer.ptr[0..capacity];
+        } else {
+            const next = try self.alloc.alloc(u8, capacity);
+            @memcpy(next[0..self.writer.end], self.writer.buffered());
+            self.deinit();
+            self.writer.buffer = next;
+        }
+    }
+
+    fn rebase(writer: *std.Io.Writer, _: usize, capacity: usize) std.Io.Writer.Error!void {
+        const self: *SecretWriter = @fieldParentPtr("writer", writer);
+        self.reserve(capacity) catch |err| {
+            self.failure = err;
+            return error.WriteFailed;
+        };
+    }
+
+    fn drain(writer: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const count = std.Io.Writer.countSplat(data, splat);
+        try rebase(writer, 0, count);
+        for (data[0 .. data.len - 1]) |bytes| {
+            @memcpy(writer.buffer[writer.end..][0..bytes.len], bytes);
+            writer.end += bytes.len;
+        }
+        const last = data[data.len - 1];
+        if (last.len != 0) {
+            for (0..splat) |_| {
+                @memcpy(writer.buffer[writer.end..][0..last.len], last);
+                writer.end += last.len;
+            }
+        }
+        return count;
+    }
+};
+
+// Expose authenticated input a page at a time so the decoder polls even
+// when it consumes many empty blocks without producing output.
+const InflateInput = struct {
+    work: *Context,
+    reader: std.Io.Reader,
+
+    fn init(data: []const u8, work: *Context) InflateInput {
+        return .{ .work = work, .reader = .{ .buffer = @constCast(data), .seek = 0, .end = 0, .vtable = &.{
+            .stream = stream,
+            .rebase = rebase,
+        } } };
+    }
+
+    fn stream(reader: *std.Io.Reader, _: *std.Io.Writer, _: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        if (reader.end == reader.buffer.len) return error.EndOfStream;
+        const self: *InflateInput = @fieldParentPtr("reader", reader);
+        self.work.poll() catch return error.ReadFailed;
+        reader.end += @min(4096, reader.buffer.len - reader.end);
+        return 0;
+    }
+
+    fn rebase(_: *std.Io.Reader, _: usize) std.Io.Reader.RebaseError!void {
+        return error.EndOfStream;
+    }
+};
+
+fn inflate(alloc: Allocator, packet: []const u8, output: *SecretWriter, work: *Context) !void {
+    if (packet.len < 2) return error.InvalidPgpMessage;
+    const algorithm = std.enums.fromInt(Compression, packet[0]) orelse return error.UnsupportedPgpProfile;
+    if (algorithm == .none) return error.UnsupportedPgpProfile;
+    const data = packet[1..];
+    if (algorithm == .zlib and (data.len < 6 or data[1] & 0x20 != 0 or std.mem.readInt(u16, data[0..2], .big) % 31 != 0))
+        return error.InvalidPgpMessage;
+    try work.charge(std.math.divCeil(usize, data.len, 64) catch unreachable);
+    var input = InflateInput.init(data, work);
+    const history = try alloc.alloc(u8, std.compress.flate.max_window_len);
+    defer {
+        std.crypto.secureZero(u8, history);
+        alloc.free(history);
+    }
+    var decoder = std.compress.flate.Decompress.init(&input.reader, algorithm.container(), history);
+    var chunk: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &chunk);
+    var adler: std.hash.Adler32 = .{};
+    while (true) {
+        try work.poll();
+        const count = decoder.reader.readSliceShort(&chunk) catch return work.failure orelse error.InvalidPgpMessage;
+        try work.charge(std.math.divCeil(usize, count, 64) catch unreachable);
+        output.writer.writeAll(chunk[0..count]) catch return output.failure orelse error.InvalidPgpMessage;
+        if (algorithm == .zlib) adler.update(chunk[0..count]);
+        if (count < chunk.len) break;
+    }
+    if (input.reader.seek != data.len) return error.InvalidPgpMessage;
+    if (algorithm == .zlib and adler.adler != std.mem.readInt(u32, data[data.len - 4 ..][0..4], .big)) return error.InvalidPgpMessage;
+}
+
+// Account compression blocks as work units and poll at bounded intervals,
+// including when a single caller-supplied passphrase spans many blocks.
+fn hashPart(sha: anytype, bytes: []const u8, work: *Context) !void {
+    var rest = bytes;
+    while (rest.len != 0) {
+        const n = @min(rest.len, 4096);
+        try work.pollCheckpoint(n);
+        sha.update(rest[0..n]);
+        rest = rest[n..];
+    }
+}
+
+fn mdc(bytes: []const u8, out: *[20]u8, work: *Context) !void {
+    try work.charge(std.math.divCeil(usize, bytes.len, 64) catch unreachable);
+    var sha = Sha1.init(.{});
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&sha));
+    try hashPart(&sha, bytes, work);
+    sha.final(out);
+}
+
+fn s2kDigest(comptime Hash: type, password: []const u8, salt: []const u8, code: ?u8, extended: bool, work: *Context) ![Hash.digest_length]u8 {
+    const period = std.math.add(usize, salt.len, password.len) catch return error.PgpValueTooLarge;
+    var remaining = if (code) |iterated| @max(s2kByteCount(iterated), period) else period;
+    const hashed_bytes = std.math.add(usize, remaining, @intFromBool(extended)) catch return error.PgpValueTooLarge;
+    try work.charge(std.math.divCeil(usize, hashed_bytes, 64) catch unreachable);
+    var sha = Hash.init(.{});
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&sha));
+    if (extended) sha.update(&.{0});
+    if (code == null) {
+        sha.update(salt);
+        try hashPart(&sha, password, work);
+        return sha.finalResult();
+    }
+    var buffer: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
+    if (period <= buffer.len) {
+        @memcpy(buffer[0..salt.len], salt);
+        @memcpy(buffer[salt.len..period], password);
+        const n = buffer.len / period * period;
+        var filled = period;
+        while (filled < n) {
+            const count = @min(filled, n - filled);
+            @memcpy(buffer[filled..][0..count], buffer[0..count]);
+            filled += count;
+        }
+        while (remaining != 0) {
+            const count = @min(remaining, n);
+            try hashPart(&sha, buffer[0..count], work);
+            remaining -= count;
+        }
+    } else while (remaining != 0) {
+        const n = @min(remaining, salt.len);
+        sha.update(salt[0..n]);
+        remaining -= n;
+        const m = @min(remaining, password.len);
+        try hashPart(&sha, password[0..m], work);
+        remaining -= m;
+    }
+    return sha.finalResult();
+}
+
+/// SEIPD v1 uses full-block CFB with a zero IV and no prefix resynchronization.
+fn crypt(comptime decrypting: bool, options: Options, bytes: []u8, password: []const u8, salt: []const u8, code: ?u8, work: *Context) !void {
+    switch (options.cipher) {
+        inline else => |which| {
+            const Aes = if (which == .aes128) std.crypto.core.aes.Aes128 else std.crypto.core.aes.Aes256;
+            var key: [Aes.key_bits / 8]u8 = undefined;
+            defer std.crypto.secureZero(u8, &key);
+            switch (options.s2k_hash) {
+                inline else => |hash| {
+                    const Hash = if (hash == .sha1) Sha1 else std.crypto.hash.sha2.Sha256;
+                    const n = Hash.digest_length;
+                    // RFC 4880 prefixes the second digest with one zero byte
+                    // when the first digest is shorter than the cipher key.
+                    inline for (0..(key.len + n - 1) / n) |round| {
+                        var digest = try s2kDigest(Hash, password, salt, code, round != 0, work);
+                        defer std.crypto.secureZero(u8, &digest);
+                        const dest = key[round * n ..][0..@min(n, key.len - round * n)];
+                        @memcpy(dest, digest[0..dest.len]);
+                    }
+                },
+            }
+            try cryptCfb(Aes, decrypting, bytes, &key, work);
+        },
+    }
+}
+
+fn cryptCfb(comptime Aes: type, comptime decrypting: bool, bytes: []u8, key: *const [Aes.key_bits / 8]u8, work: *Context) !void {
+    try work.charge(std.math.divCeil(usize, bytes.len, 16) catch unreachable);
+    var cipher = Aes.initEnc(key.*);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&cipher));
+    var feedback: [16]u8 = @splat(0);
+    defer std.crypto.secureZero(u8, &feedback);
+    var keystream: [16]u8 = undefined;
+    defer std.crypto.secureZero(u8, &keystream);
+    var remaining = bytes;
+    while (remaining.len > 0) {
+        if ((bytes.len - remaining.len) % 4096 == 0) try work.poll();
+        // In CFB decryption every feedback block already exists in the input.
+        // Save the next group's IV before replacing its ciphertext in place.
+        if (decrypting) {
+            // A power of two preserves the 4 KiB cancellation boundaries.
+            const lanes = comptime std.math.floorPowerOfTwo(usize, std.crypto.core.aes.Block.parallel.optimal_parallel_blocks);
+            const width = 16 * lanes;
+            if (lanes > 1 and remaining.len >= width) {
+                var previous: [width]u8 = undefined;
+                previous[0..16].* = feedback;
+                @memcpy(previous[16..], remaining[0 .. width - 16]);
+                feedback = remaining[width - 16 ..][0..16].*;
+                cipher.xorWide(lanes, remaining[0..width], remaining[0..width], previous);
+                remaining = remaining[width..];
+                continue;
+            }
+        }
+        cipher.encrypt(&keystream, &feedback);
+        const n = @min(remaining.len, 16);
+        const block = remaining[0..n];
+        if (decrypting) @memcpy(feedback[0..n], block);
+        for (block, keystream[0..n]) |*byte, mask| byte.* ^= mask;
+        if (!decrypting) @memcpy(feedback[0..n], block);
+        remaining = remaining[n..];
+    }
+}
+
+fn cryptWithSessionKey(comptime decrypting: bool, cipher: Cipher, bytes: []u8, key: []const u8, work: *Context) !void {
+    switch (cipher) {
+        .aes128 => try cryptCfb(std.crypto.core.aes.Aes128, decrypting, bytes, key[0..16], work),
+        .aes256 => try cryptCfb(std.crypto.core.aes.Aes256, decrypting, bytes, key[0..32], work),
+    }
+}
+
+fn lineEndingCount(comptime encrypting: bool, data: []const u8, work: *Context) !usize {
+    try work.charge(std.math.divCeil(usize, data.len, 64) catch unreachable);
+    var count: usize = 0;
+    for (data, 0..) |byte, offset| {
+        if (offset % 4096 == 0) try work.poll();
+        if (if (encrypting) byte == '\n' else byte == '\r' and offset + 1 < data.len and data[offset + 1] == '\n')
+            count += 1;
+    }
+    return count;
+}
+
+fn writeLiteralHeader(writer: *std.Io.Writer, options: Options, kind: Kind, literal_len: usize) !void {
+    try writePacketHeader(writer, 11, literal_len);
+    try writer.writeByte(if (kind == .text and options.unicode_mode) 'u' else @backingInt(kind));
+    try writer.writeAll(&.{ 0, 0, 0, 0, 0 });
+}
+
+fn deflateLiteral(alloc: Allocator, output: *SecretWriter, options: Options, kind: Kind, literal_len: usize, data: []const u8, newlines: usize, work: *Context) !void {
+    const levels = [_]std.compress.flate.Compress.Options{
+        .level_1, .level_2, .level_3, .level_4, .level_5, .level_6, .level_7, .level_8, .level_9,
+    };
+    const level = levels[options.compression_level - 1];
+    const units = std.math.divCeil(usize, literal_len, 64) catch unreachable;
+    try work.charge(units *| @max(1, level.chain / 32));
+    try output.reserve(16);
+    const history = try alloc.alloc(u8, std.compress.flate.max_window_len);
+    defer {
+        std.crypto.secureZero(u8, history);
+        alloc.free(history);
+    }
+    const compressor = try alloc.create(std.compress.flate.Compress);
+    defer {
+        std.crypto.secureZero(u8, std.mem.asBytes(compressor));
+        alloc.destroy(compressor);
+    }
+    compressor.* = std.compress.flate.Compress.init(&output.writer, history, options.compression.container(), level) catch return output.failure orelse error.PgpValueTooLarge;
+    writeLiteralHeader(&compressor.writer, options, kind, literal_len) catch return output.failure orelse error.PgpValueTooLarge;
+    var remaining = data;
+    while (remaining.len != 0) {
+        try work.poll();
+        const size = @min(4096, remaining.len);
+        const chunk = remaining[0..size];
+        remaining = remaining[size..];
+        if (newlines != 0) {
+            var start: usize = 0;
+            for (chunk, 0..) |byte, at| {
+                if (byte == '\n') {
+                    compressor.writer.writeAll(chunk[start..at]) catch return output.failure orelse error.PgpValueTooLarge;
+                    compressor.writer.writeByte('\r') catch return output.failure orelse error.PgpValueTooLarge;
+                    start = at;
+                }
+            }
+            compressor.writer.writeAll(chunk[start..]) catch return output.failure orelse error.PgpValueTooLarge;
+        } else compressor.writer.writeAll(chunk) catch return output.failure orelse error.PgpValueTooLarge;
+    }
+    compressor.finish() catch return output.failure orelse error.PgpValueTooLarge;
+}
+
+pub fn encrypt(alloc: Allocator, options: Options, kind: Kind, data: []const u8, password: []const u8, entropy: *const [entropy_size]u8, max_bytes: usize, work: *Context) ![]u8 {
+    try work.charge(0);
+    if (password.len == 0) return error.PgpEmptyPassphrase;
+    if (data.len > std.math.maxInt(u32) - 128 or data.len > max_bytes or password.len > max_bytes) return error.PgpValueTooLarge;
+    const newlines = if (kind == .text and options.convert_crlf) try lineEndingCount(true, data, work) else 0;
+    const payload_len = std.math.add(usize, data.len, newlines) catch return error.PgpValueTooLarge;
+    if (payload_len > std.math.maxInt(u32) - 128) return error.PgpValueTooLarge;
+    const literal_len = payload_len + 6;
+    const use_compression = options.compression != .none and options.compression_level != 0;
+    var compressed: SecretWriter = .{ .alloc = alloc, .limit = @min(max_bytes, std.math.maxInt(u32) - 128) };
+    defer compressed.deinit();
+    if (use_compression) {
+        if (payload_len > max_bytes) return error.PgpValueTooLarge;
+        try deflateLiteral(alloc, &compressed, options, kind, literal_len, data, newlines, work);
+    }
+    const body_len = if (use_compression) 1 + compressed.writer.end else literal_len;
+    const encrypted_len = 1 + 18 + 1 + lengthBytes(body_len) + body_len + 22;
+    const session_len = if (options.separate_session_key) 1 + options.cipher.keyLen() else 0;
+    const session_packet_len = s2k_packet_len + session_len;
+    const total = 1 + lengthBytes(session_packet_len) + session_packet_len + 1 + lengthBytes(encrypted_len) + encrypted_len;
+    if (total > max_bytes) return error.PgpValueTooLarge;
+    const out = try alloc.alloc(u8, total);
+    errdefer {
+        std.crypto.secureZero(u8, out);
+        alloc.free(out);
+    }
+    var writer: std.Io.Writer = .fixed(out);
+    const salt = entropy[16..24];
+    const code = options.s2k_count_code orelse (96 + (entropy[24] & 31));
+    var s2k_options = options;
+    if (options.separate_session_key) s2k_options.cipher = options.s2k_cipher orelse options.cipher;
+    try writePacketHeader(&writer, 3, session_packet_len);
+    try writer.writeAll(&.{ 4, @backingInt(s2k_options.cipher), 3, @backingInt(options.s2k_hash) });
+    try writer.writeAll(salt);
+    try writer.writeByte(code);
+    const session_key = entropy[25..][0..options.cipher.keyLen()];
+    if (options.separate_session_key) {
+        const wrapped_start = writer.end;
+        try writer.writeByte(@backingInt(options.cipher));
+        try writer.writeAll(session_key);
+        try crypt(false, s2k_options, out[wrapped_start..writer.end], password, salt, code, work);
+    }
+    try writePacketHeader(&writer, 18, encrypted_len);
+    try writer.writeByte(1);
+    const start = writer.end;
+    try writer.writeAll(entropy[0..16]);
+    try writer.writeAll(entropy[14..16]);
+    if (use_compression) {
+        try writePacketHeader(&writer, 8, body_len);
+        try writer.writeByte(@backingInt(options.compression));
+        try writer.writeAll(compressed.writer.buffered());
+    } else {
+        try writeLiteralHeader(&writer, options, kind, literal_len);
+        if (newlines == 0) {
+            try writer.writeAll(data);
+        } else {
+            const payload = out[writer.end..][0..payload_len];
+            var written: usize = 0;
+            for (data, 0..) |byte, offset| {
+                if (offset % 4096 == 0) try work.poll();
+                if (byte == '\n') {
+                    payload[written] = '\r';
+                    written += 1;
+                }
+                payload[written] = byte;
+                written += 1;
+            }
+            writer.end += written;
+        }
+    }
+    try writer.writeAll(&mdc_header);
+    var digest: [20]u8 = undefined;
+    defer std.crypto.secureZero(u8, &digest);
+    try mdc(out[start..writer.end], &digest, work);
+    try writer.writeAll(&digest);
+    if (options.separate_session_key) {
+        try cryptWithSessionKey(false, options.cipher, out[start..], session_key, work);
+    } else {
+        try crypt(false, options, out[start..], password, salt, code, work);
+    }
+    return out;
+}
+
+pub fn decrypt(alloc: Allocator, requested: Kind, ciphertext: []const u8, password: []const u8, max_bytes: usize, work: *Context) ![]u8 {
+    return decryptWithOptions(alloc, .{}, requested, ciphertext, password, max_bytes, work);
+}
+
+pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: Kind, ciphertext: []const u8, password: []const u8, max_bytes: usize, work: *Context) ![]u8 {
+    try work.charge(0);
+    if (password.len == 0) return error.PgpEmptyPassphrase;
+    if (ciphertext.len > max_bytes or password.len > max_bytes) return error.PgpValueTooLarge;
+    var input = ciphertext;
+    const session = try Packet.read(alloc, &input, 3, s2k_packet_len + 33);
+    defer session.deinit(alloc);
+    if (session.bytes.len < 4 or session.bytes[0] != 4) return error.UnsupportedPgpProfile;
+    const descriptor_len: usize = switch (session.bytes[2]) {
+        0 => 4, // Simple S2K, retained data only.
+        1 => 12, // Salted S2K without an iteration count.
+        3 => s2k_packet_len,
+        else => return error.UnsupportedPgpProfile,
+    };
+    if (session.bytes.len < descriptor_len) return error.InvalidPgpMessage;
+    const salt = if (descriptor_len == 4) &.{} else session.bytes[4..12];
+    const code: ?u8 = if (descriptor_len == s2k_packet_len) session.bytes[12] else null;
+    const options: Options = .{
+        .cipher = std.enums.fromInt(Cipher, session.bytes[1]) orelse return error.UnsupportedPgpProfile,
+        .s2k_hash = std.enums.fromInt(S2kHash, session.bytes[3]) orelse return error.UnsupportedPgpProfile,
+    };
+    const packet = try Packet.read(alloc, &input, 18, max_bytes);
+    defer packet.deinit(alloc);
+    if (input.len != 0 or packet.bytes.len < 1 + 18 + 22 or packet.bytes[0] != 1) return error.InvalidPgpMessage;
+    // Partial packets already own a contiguous private copy. Its deinit
+    // clears the decrypted bytes on both success and authentication failure.
+    const plain = if (packet.owned) |owned| owned[1..] else try alloc.dupe(u8, packet.bytes[1..]);
+    defer if (packet.owned == null) {
+        std.crypto.secureZero(u8, plain);
+        alloc.free(plain);
+    };
+    const wrapped_key = session.bytes[descriptor_len..];
+    if (wrapped_key.len == 0) {
+        try crypt(true, options, plain, password, salt, code, work);
+    } else {
+        if (wrapped_key.len != 17 and wrapped_key.len != 33) return error.InvalidPgpMessage;
+        var session_key: [33]u8 = undefined;
+        defer std.crypto.secureZero(u8, &session_key);
+        @memcpy(session_key[0..wrapped_key.len], wrapped_key);
+        try crypt(true, options, session_key[0..wrapped_key.len], password, salt, code, work);
+        const cipher = std.enums.fromInt(Cipher, session_key[0]) orelse return error.InvalidPgpMessage;
+        if (wrapped_key.len != 1 + cipher.keyLen()) return error.InvalidPgpMessage;
+        try cryptWithSessionKey(true, cipher, plain, session_key[1..wrapped_key.len], work);
+    }
+    const end = plain.len - 20;
+    var digest: [20]u8 = undefined;
+    defer std.crypto.secureZero(u8, &digest);
+    try mdc(plain[0..end], &digest, work);
+    if (!std.crypto.timing_safe.eql([20]u8, digest, plain[end..][0..20].*)) return error.InvalidPgpMessage;
+    if (!std.mem.eql(u8, plain[end - 2 .. end], &mdc_header) or !std.mem.eql(u8, plain[14..16], plain[16..18])) return error.InvalidPgpMessage;
+    input = plain[18 .. end - 2];
+    const literal_body_limit = max_bytes +| (6 + 255);
+    const literal_stream_limit = literal_body_limit +| (max_bytes / 512 * 5 +| 6);
+    var inflated: SecretWriter = .{ .alloc = alloc, .limit = literal_stream_limit };
+    defer inflated.deinit();
+    if (input.len != 0 and input[0] == 0xc8) {
+        const compressed = try Packet.read(alloc, &input, 8, max_bytes);
+        defer compressed.deinit(alloc);
+        if (input.len != 0) return error.InvalidPgpMessage;
+        try inflate(alloc, compressed.bytes, &inflated, work);
+        input = inflated.writer.buffered();
+    }
+    const literal = try Packet.read(alloc, &input, 11, literal_body_limit);
+    defer literal.deinit(alloc);
+    if (input.len != 0 or literal.bytes.len < 6) return error.InvalidPgpMessage;
+    const literal_kind = literal.bytes[0];
+    if (literal_kind != 'b' and literal_kind != 't' and literal_kind != 'u') return error.UnsupportedPgpProfile;
+    if (requested == .text and literal_kind == 'b') return error.PgpBinaryData;
+    const data_start = 6 + @as(usize, literal.bytes[1]);
+    if (data_start > literal.bytes.len) return error.InvalidPgpMessage;
+    const data = literal.bytes[data_start..];
+    if (data.len > max_bytes) return error.PgpValueTooLarge;
+    if (requested == .text and (!std.unicode.utf8ValidateSlice(data) or std.mem.indexOfScalar(u8, data, 0) != null)) return error.InvalidPgpText;
+    if (requested != .text or !decode_options.convert_crlf) return alloc.dupe(u8, data);
+    const pairs = try lineEndingCount(false, data, work);
+    if (pairs == 0) return alloc.dupe(u8, data);
+    const result = try alloc.alloc(u8, data.len - pairs);
+    errdefer {
+        std.crypto.secureZero(u8, result);
+        alloc.free(result);
+    }
+    var written: usize = 0;
+    for (data, 0..) |byte, offset| {
+        if (offset % 4096 == 0) try work.poll();
+        if (byte == '\r' and offset + 1 < data.len and data[offset + 1] == '\n') continue;
+        result[written] = byte;
+        written += 1;
+    }
+    return result;
+}
+
+test "pgcrypto authenticates and bounds ZIP and ZLIB message expansion" {
+    const a = std.testing.allocator;
+    const pattern = "雪\nfoo\r\nbar\x01";
+    var data: [pattern.len * 3000]u8 = undefined;
+    for (0..3000) |i| @memcpy(data[i * pattern.len ..][0..pattern.len], pattern);
+    const entropy: [entropy_size]u8 = @splat(7);
+    var work: Context = .{ .alloc = a };
+    for ([_][]const u8{
+        "compress-algo=1,compress-level=1,convert-crlf=1,s2k-count=1024",
+        "compress-algo=2,compress-level=9,convert-crlf=1,s2k-count=1024",
+    }) |options| {
+        const profile = try parseOptions(options);
+        const ciphertext = try encrypt(a, profile, .text, &data, "password", &entropy, 128 * 1024, &work);
+        defer a.free(ciphertext);
+        try std.testing.expect(ciphertext.len < 4096);
+        const text = try decryptWithOptions(a, profile, .text, ciphertext, "password", 128 * 1024, &work);
+        defer a.free(text);
+        try std.testing.expectEqualStrings(&data, text);
+        try std.testing.expectError(error.PgpValueTooLarge, decrypt(a, .text, ciphertext, "password", 4096, &work));
+        try std.testing.expectError(error.InvalidPgpMessage, decrypt(a, .text, ciphertext, "wrong", 4096, &work));
+    }
+    const disabled = try parseOptions("compress-algo=2,compress-level=0,s2k-count=1024");
+    const plain = try parseOptions("s2k-count=1024");
+    const uncompressed = try encrypt(a, plain, .binary, &data, "password", &entropy, 128 * 1024, &work);
+    defer a.free(uncompressed);
+    const explicit_level_zero = try encrypt(a, disabled, .binary, &data, "password", &entropy, 128 * 1024, &work);
+    defer a.free(explicit_level_zero);
+    try std.testing.expectEqualSlices(u8, uncompressed, explicit_level_zero);
+}
+
+test "pgcrypto polls while consuming compressed blocks that produce no output" {
+    const a = std.testing.allocator;
+    const Checkpoint = struct {
+        fn check(ctx: ?*anyopaque) !void {
+            const count: *usize = @ptrCast(@alignCast(ctx.?));
+            count.* += 1;
+            if (count.* == 4) return error.Canceled;
+        }
+    };
+    var polls: usize = 0;
+    var work: Context = .{ .alloc = a, .checkpoint = Checkpoint.check, .ptr = &polls };
+    // An empty, nonfinal DEFLATE stored block is five bytes.
+    var packet: [1 + 5 * 3000]u8 = undefined;
+    packet[0] = @backingInt(Compression.zip);
+    for (0..3000) |i| @memcpy(packet[1 + i * 5 ..][0..5], &[5]u8{ 0, 0, 0, 255, 255 });
+    var output: SecretWriter = .{ .alloc = a, .limit = 8192 };
+    defer output.deinit();
+    try std.testing.expectError(error.Canceled, inflate(a, &packet, &output, &work));
+    try std.testing.expectEqual(0, output.writer.end);
+}
+
+test "pgcrypto converts text line endings after authentication without changing bytea" {
+    const a = std.testing.allocator;
+    const data = "雪\na\r\nb\rc\n\r";
+    const stored = "雪\r\na\r\r\nb\rc\r\n\r";
+    const profile = try parseOptions("convert-crlf=1,s2k-count=1024");
+    var work: Context = .{ .alloc = a };
+    const entropy: [entropy_size]u8 = @splat(4);
+    const text = try encrypt(a, profile, .text, data, "password", &entropy, 1024, &work);
+    defer a.free(text);
+    const literal = try decrypt(a, .text, text, "password", 1024, &work);
+    defer a.free(literal);
+    try std.testing.expectEqualStrings(stored, literal);
+    const converted = try decryptWithOptions(a, profile, .text, text, "password", 1024, &work);
+    defer a.free(converted);
+    try std.testing.expectEqualStrings(data, converted);
+    try std.testing.expectError(error.InvalidPgpMessage, decryptWithOptions(a, profile, .text, text, "wrong", 1024, &work));
+    try std.testing.expectError(error.PgpValueTooLarge, encrypt(a, profile, .text, data, "password", &entropy, text.len - 1, &work));
+
+    const binary = try encrypt(a, profile, .binary, data, "password", &entropy, 1024, &work);
+    defer a.free(binary);
+    const binary_data = try decryptWithOptions(a, profile, .binary, binary, "password", 1024, &work);
+    defer a.free(binary_data);
+    try std.testing.expectEqualStrings(data, binary_data);
+}
+
+test "pgcrypto CFB decryption preserves partial blocks and the cancellation boundary" {
+    const Cancel = struct {
+        polls: usize = 0,
+
+        fn check(ptr: ?*anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.polls += 1;
+            if (self.polls == 3) return error.QueryCanceled;
+        }
+    };
+    const Aes = std.crypto.core.aes.Aes256;
+    const key: [32]u8 = @splat(82);
+    var plain: [8193]u8 = undefined;
+    for (&plain, 0..) |*v, i| v.* = @truncate(i);
+    var work: Context = .{ .alloc = std.testing.allocator };
+    for ([_]usize{ 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 4095, 4096, 4097 }) |n| {
+        var data = plain;
+        try cryptCfb(Aes, false, data[0..n], &key, &work);
+        try cryptCfb(Aes, true, data[0..n], &key, &work);
+        try std.testing.expectEqualSlices(u8, &plain, &data);
+    }
+    var data = plain;
+    try cryptCfb(Aes, false, &data, &key, &work);
+    const ciphertext = data;
+    var cancel: Cancel = .{};
+    var limited: Context = .{ .alloc = std.testing.allocator, .ptr = &cancel, .checkpoint = Cancel.check };
+    try std.testing.expectError(error.QueryCanceled, cryptCfb(Aes, true, &data, &key, &limited));
+    try std.testing.expectEqualSlices(u8, plain[0..4096], data[0..4096]);
+    try std.testing.expectEqualSlices(u8, ciphertext[4096..], data[4096..]);
+}
+
+test "pgcrypto AES symmetric messages from PostgreSQL 18.7" {
+    var work: Context = .{ .alloc = std.testing.allocator };
+    // Generated with pgp_sym_encrypt or pgp_sym_encrypt_bytea on the named
+    // server using AES-128 or AES-256 with SHA-1 or SHA-256 S2K.
+    const cases = [_]struct { kind: Kind, value: []const u8, encrypted: []const u8 }{
+        .{ .kind = .text, .value = "\x72\xc3\xa9\x73\x75\x6d\xc3\xa9\x20\xe2\x80\x94\x20\x41\x6e\x74\x66\x6c\x79", .encrypted = "c30d04070302c92e021b75feb9eb6ed24401988850f5f6f14de893dd179c76f58e752a700cac4478df2b348203e6b6a4514bc4498d558af8c2a7976ca51c3f411db4250de5a16438680ce125eb8c396f8df645c904" },
+        .{ .kind = .binary, .value = "\x00\x01\xff\x80\x0d\x0a", .encrypted = "c30d040703027a5a63863603610e7ed2370100de0fef459bac373f1ca8c893d387c5bfdf0226f91bb41aca5aa76075b3c96994e0d5d2b6ebc8f47ae1518c5cd4ff9155c33546efa6" },
+        .{ .kind = .text, .value = "", .encrypted = "c30d0407030260e13d06cf848dcc7cd231018fdd77830ad76236453d9e272427e19c4a28dd79d39d20dc3d857aac43fe173444adc30e0568f178c6ef093365a52921" },
+        .{ .kind = .text, .value = "oracle fixture", .encrypted = "c30d040903027b509d50cfc6ec3069d23f01b5c45b311a0d3480bdfa4d1da60e876fa214b566c7214529ba4bb74546f24eeb9e2a37050e7eab3496a7d2ae31c1e21d45c3ce90886e2a240c14bb980ca9" },
+        .{ .kind = .binary, .value = "\x00\x01\xff\x80\x0d\x0a", .encrypted = "c30d04070308031d967e9f23179b7cd2370131b66fbe4bee25a18e61199fd6480091a8406c1f2e2be4efa4f924da1143a0314a6f6e9a831ae5643963ec5c70a5110efd5bb7872fc3" },
+        .{ .kind = .binary, .value = "\x00\x01\xff\x80\x0d\x0a", .encrypted = "c30d04090308f299a49f70c610f266d237018efb9dffe9672acd334035d97cda98e62da2f4ea55d837fc228760b3a1d24e8d5f28b5c4370adf166c6a81230ffcaffe2fef3438f798" },
+    };
+    for (cases) |case| {
+        var buffer: [128]u8 = undefined;
+        const encrypted = try std.fmt.hexToBytes(&buffer, case.encrypted);
+        const recovered = try decrypt(std.testing.allocator, case.kind, encrypted, "pgcrypto-fixture", 1024, &work);
+        defer std.testing.allocator.free(recovered);
+        try std.testing.expectEqualSlices(u8, case.value, recovered);
+        try std.testing.expectError(error.InvalidPgpMessage, decrypt(std.testing.allocator, case.kind, encrypted, "wrong key", 1024, &work));
+        if (case.kind == .binary) try std.testing.expectError(error.PgpBinaryData, decrypt(std.testing.allocator, .text, encrypted, "pgcrypto-fixture", 1024, &work));
+        encrypted[encrypted.len - 1] ^= 1;
+        try std.testing.expectError(error.InvalidPgpMessage, decrypt(std.testing.allocator, case.kind, encrypted, "pgcrypto-fixture", 1024, &work));
+    }
+}
+
+test "pgcrypto reads PostgreSQL 18.7 values with simple and salted S2K" {
+    const a = std.testing.allocator;
+    var work: Context = .{ .alloc = a };
+    const password = "legacy-fixture";
+    const cases = [_]struct { kind: Kind, encrypted: []const u8 }{
+        .{ .kind = .text, .encrypted = "c30404070002d23b01a0f93da913fa14beff8a9a99db00b282b5e8c2918263c789e46dd2ab71ed52458cbb4f56fcf2a32432582c4415198a17f9dee1dfe1ba79d5017e" },
+        .{ .kind = .binary, .encrypted = "c325040700023aa268db5365a9b201153a44ac51fb1a396c87ef5b3d75707bd8bb2e6b6e525492d23401b59f7d94f0b7e5754055518e1febc3ad89ae9e93aa216658f1446b9b0ba976ccb5fe5fcc769a8216312283a425f38165a255fa" },
+        .{ .kind = .text, .encrypted = "c30c04070102fa579a353deb8137d23b01205761984533cebecdd8ae010ce6751fca5cdae4212ddce75966b65d5c92447fae2cf6802982bc7e07b18546a76e20942cbdad7620aa2f3b160c" },
+        .{ .kind = .binary, .encrypted = "c32d040701028e13f37e7af62ca4da70aed712bd92a388e9d981ee77c2912c17cc958cf01c72120cc7cd1c8b0e9be9d234014de0e60bdc5aa186f0208ff70b602727cecb595064d1d9cb6702f49f770b46f6eff1a655cefd235afb6480626382fee73f6ea6" },
+    };
+    for (cases) |case| {
+        var buffer: [128]u8 = undefined;
+        const encrypted = try std.fmt.hexToBytes(&buffer, case.encrypted);
+        const recovered = try decrypt(a, case.kind, encrypted, password, 1024, &work);
+        defer a.free(recovered);
+        try std.testing.expectEqualStrings(if (case.kind == .text) "legacy 雪" else "\x00\xff\x7f", recovered);
+        try std.testing.expectError(error.InvalidPgpMessage, decrypt(a, case.kind, encrypted, "wrong key", 1024, &work));
+        encrypted[encrypted.len - 1] ^= 1;
+        try std.testing.expectError(error.InvalidPgpMessage, decrypt(a, case.kind, encrypted, password, 1024, &work));
+    }
+}
+
+test "pgcrypto decrypts PostgreSQL messages with independent AES session keys" {
+    const a = std.testing.allocator;
+    var work: Context = .{ .alloc = a };
+    const entropy: [entropy_size]u8 = @splat(7);
+    const password = "fixture pass";
+    const cases = [_]struct { options: []const u8, encrypted: []const u8 }{
+        .{
+            .options = "cipher-algo=aes128,s2k-cipher-algo=aes256,sess-key=1,s2k-count=1024",
+            .encrypted = "c31e04090302944bd118dfd736df005efc5613668026b0f3cc5160b95a3bd4a7d23c012333732611d1784f92311086ad6e3c48f7930c454da9e59d7e5b5a4cb60d11993b15d2a9d8bdf0fcc1d4b86a36e44a7653f16e74e2abf7e987cc8d",
+        },
+        .{
+            .options = "cipher-algo=aes256,s2k-cipher-algo=aes128,sess-key=1,s2k-count=1024",
+            .encrypted = "c32e04070302269d6e15fc6e078a0023f372650527f2d80d7bda97d2b62382c5bdbe9e9419c332e1b2ccd0f8244e85e0d23c018b3bf5a6867e3b6ad4acf497c0a016896e98742cf889e0c7b93ce9939bfae65db3bb4c1c0b7092eac86bf21ba522ffb07484a38f7672e2ee0ee282",
+        },
+    };
+    for (cases) |case| {
+        var buffer: [128]u8 = undefined;
+        const from_postgres = try std.fmt.hexToBytes(&buffer, case.encrypted);
+        const options = try parseOptions(case.options);
+        const generated = try encrypt(a, options, .text, "session key", password, &entropy, 1024, &work);
+        defer a.free(generated);
+        try std.testing.expectEqualSlices(u8, from_postgres[0..6], generated[0..6]);
+        for ([_][]u8{ from_postgres, generated }) |message| {
+            const value = try decrypt(a, .text, message, password, 1024, &work);
+            defer a.free(value);
+            try std.testing.expectEqualStrings("session key", value);
+            try std.testing.expectError(error.InvalidPgpMessage, decrypt(a, .text, message, "wrong", 1024, &work));
+            message[2 + s2k_packet_len] ^= 1;
+            try std.testing.expectError(error.InvalidPgpMessage, decrypt(a, .text, message, password, 1024, &work));
+        }
+    }
+}
+
+test "pgcrypto rejects an empty passphrase before processing a value" {
+    var work: Context = .{ .alloc = std.testing.allocator };
+    const entropy: [entropy_size]u8 = @splat(0);
+    for ([_]Kind{ .text, .binary }) |kind| {
+        try std.testing.expectError(error.PgpEmptyPassphrase, encrypt(std.testing.failing_allocator, .{}, kind, "", "", &entropy, 1024, &work));
+        try std.testing.expectError(error.PgpEmptyPassphrase, decrypt(std.testing.failing_allocator, kind, "", "", 1024, &work));
+    }
+}
+
+test "pgcrypto packet length boundaries round trip" {
+    var work: Context = .{ .alloc = std.testing.allocator };
+    const alloc = std.testing.allocator;
+    var random: [entropy_size]u8 = undefined;
+    try std.testing.io.randomSecure(&random);
+    for ([_]usize{ 0, 185, 186, 8377, 8378, 19000 }) |len| {
+        const source = try alloc.alloc(u8, len);
+        defer alloc.free(source);
+        @memset(source, 0xa5);
+        const bytes = try encrypt(alloc, .{}, .binary, source, "pgcrypto-fixture", &random, 20000, &work);
+        defer alloc.free(bytes);
+        const actual = try decrypt(alloc, .binary, bytes, "pgcrypto-fixture", 20000, &work);
+        defer alloc.free(actual);
+        try std.testing.expectEqualSlices(u8, source, actual);
+    }
+}
+
+test "pgcrypto accepts partial packet lengths and requires a terminal fragment" {
+    var work: Context = .{ .alloc = std.testing.allocator };
+    const alloc = std.testing.allocator;
+    const source: [1300]u8 = @splat(0x6e);
+    var random: [entropy_size]u8 = undefined;
+    try std.testing.io.randomSecure(&random);
+    const message = try encrypt(alloc, .{}, .binary, &source, "partial", &random, 1500, &work);
+    defer alloc.free(message);
+    var input: []const u8 = message;
+    const session = try Packet.read(alloc, &input, 3, 13);
+    defer session.deinit(alloc);
+    const session_len = message.len - input.len;
+    const data = try Packet.read(alloc, &input, 18, 1500);
+    defer data.deinit(alloc);
+    var partial: std.Io.Writer.Allocating = .init(alloc);
+    defer partial.deinit();
+    try partial.writer.writeAll(message[0..session_len]);
+    try partial.writer.writeByte(0xd2);
+    for (0..2) |i| {
+        try partial.writer.writeByte(224 + 9);
+        try partial.writer.writeAll(data.bytes[i * 512 ..][0..512]);
+    }
+    try std.testing.expectError(error.InvalidPgpMessage, decrypt(alloc, .binary, partial.written(), "partial", 1500, &work));
+    const last = data.bytes[1024..];
+    const encoded_len = 192 + ((last.len - 192) >> 8);
+    try partial.writer.writeAll(&.{ @intCast(encoded_len), @truncate(last.len - 192) });
+    try partial.writer.writeAll(last);
+    // One contiguous authenticated packet and the result fit at once.
+    var scratch: [2 * source.len + 128]u8 = undefined;
+    var bounded = std.heap.FixedBufferAllocator.init(&scratch);
+    const recovered = try decrypt(bounded.allocator(), .binary, partial.written(), "partial", 1500, &work);
+    defer bounded.allocator().free(recovered);
+    try std.testing.expectEqualSlices(u8, &source, recovered);
+}
+
+test "pgcrypto SQL cipher options accept the supported PostgreSQL spellings" {
+    for ([_][]const u8{ "", "cipher-algo=aes", "cipher-algo=aes128", "cipher-algo=aes256,cipher-algo=aes128" }) |options| try std.testing.expectEqual(Cipher.aes128, (try parseOptions(options)).cipher);
+    for ([_][]const u8{ "CIPHER-ALGO = AES256 ", "cipher-algo=aes256,", "cipher-algo=aes256, compress-algo=0" }) |options| try std.testing.expectEqual(Cipher.aes256, (try parseOptions(options)).cipher);
+    try std.testing.expectError(error.PgpUnsupportedCipher, parseOptions("cipher-algo=aes-256"));
+    try std.testing.expectError(error.PgpInvalidOption, parseOptions(" "));
+    try std.testing.expectError(error.PgpInvalidOption, parseOptions("x=y"));
+    try std.testing.expectEqual(S2kHash.sha1, (try parseOptions("s2k-digest-algo=sha1")).s2k_hash);
+    try std.testing.expectEqual(S2kHash.sha256, (try parseOptions("s2k-digest-algo=SHA256")).s2k_hash);
+    try std.testing.expectError(error.PgpUnsupportedDigest, parseOptions("s2k-digest-algo=unknown"));
+    try std.testing.expectError(error.PgpInvalidOption, parseOptions("s2k-digest-algo="));
+    try std.testing.expectError(error.PgpInvalidOption, parseOptions("cipher-algo="));
+    try std.testing.expectEqual(Options{}, try parseOptions("s2k-mode=3,DISABLE-MDC = 0"));
+    for ([_][]const u8{ "s2k-mode=0", "s2k-mode=1", "s2k-mode=4", "s2k-mode=3x", "disable-mdc=1", "disable-mdc=unknown" }) |option|
+        try std.testing.expectError(error.PgpInvalidOption, parseOptions(option));
+    for ([_][]const u8{ "unicode-mode=1", "unicode-mode=+2", "unicode-mode=-1", "unicode-mode=09", "unicode-mode=1x" }) |option|
+        try std.testing.expect((try parseOptions(option)).unicode_mode);
+    for ([_][]const u8{ "", "unicode-mode=0", "unicode-mode=garbage", "unicode-mode=1,unicode-mode=0" }) |option|
+        try std.testing.expect(!(try parseOptions(option)).unicode_mode);
+    try std.testing.expectError(error.PgpInvalidOption, parseOptions("unicode-mode="));
+}
+
+test "pgcrypto Unicode mode sets the literal type only for text" {
+    const alloc = std.testing.allocator;
+    var work: Context = .{ .alloc = alloc };
+    const entropy: [entropy_size]u8 = @splat(0);
+    const cases = [_]struct { kind: Kind, mode: bool, literal_type: u8 }{
+        .{ .kind = .text, .mode = false, .literal_type = 't' },
+        .{ .kind = .text, .mode = true, .literal_type = 'u' },
+        .{ .kind = .binary, .mode = true, .literal_type = 'b' },
+    };
+    for (cases) |case| {
+        const options: Options = .{ .s2k_count_code = 0, .unicode_mode = case.mode };
+        const message = try encrypt(alloc, options, case.kind, "résumé", "pass", &entropy, 1024, &work);
+        defer alloc.free(message);
+        var input: []const u8 = message;
+        _ = try Packet.read(alloc, &input, 3, 13);
+        const encrypted = try Packet.read(alloc, &input, 18, 1024);
+        defer encrypted.deinit(alloc);
+        const payload = try alloc.dupe(u8, encrypted.bytes[1..]);
+        defer alloc.free(payload);
+        try crypt(true, options, payload, "pass", entropy[16..24], 0, &work);
+        input = payload[18..];
+        const literal = try Packet.read(alloc, &input, 11, 1024);
+        defer literal.deinit(alloc);
+        try std.testing.expectEqual(case.literal_type, literal.bytes[0]);
+    }
+}
+
+test "pgcrypto S2K counts round upward across all OpenPGP work factors" {
+    for (0..256) |i| {
+        const code: u8 = @intCast(i);
+        var buffer: [16]u8 = undefined;
+        const exact = try std.fmt.bufPrint(&buffer, "{d}", .{s2kByteCount(code)});
+        try std.testing.expectEqual(code, try parseS2kCount(exact));
+        if (code != 0) {
+            const rounded = try std.fmt.bufPrint(&buffer, "{d}", .{s2kByteCount(code - 1) + 1});
+            try std.testing.expectEqual(code, try parseS2kCount(rounded));
+        }
+    }
+    for ([_][]const u8{ "", "0", "1023", "65011713", "-1024", "0x400", "1234567890123456789" }) |bad| {
+        try std.testing.expectError(error.PgpInvalidOption, parseS2kCount(bad));
+    }
+    for ([_][]const u8{ "1025", "+1025", "01025", "1025extra" }) |input| try std.testing.expectEqual(@as(u8, 1), try parseS2kCount(input));
+    const options = try parseOptions("s2k-count=1024,s2k-count=12345");
+    var work: Context = .{ .alloc = std.testing.allocator };
+    const entropy: [entropy_size]u8 = @splat(0);
+    const msg = try encrypt(std.testing.allocator, options, .binary, "value", "pass", &entropy, 1024, &work);
+    defer std.testing.allocator.free(msg);
+    try std.testing.expectEqual(@as(u8, 57), msg[14]);
+    const recovered = try decrypt(std.testing.allocator, .binary, msg, "pass", 1024, &work);
+    defer std.testing.allocator.free(recovered);
+    try std.testing.expectEqualStrings("value", recovered);
+    var limited: Context = .{ .alloc = std.testing.allocator, .remaining = 100 };
+    const expensive = try parseOptions("s2k-count=65011712");
+    try std.testing.expectError(error.SqlProgramLimitExceeded, encrypt(std.testing.allocator, expensive, .binary, "value", "pass", &entropy, 1024, &limited));
+}

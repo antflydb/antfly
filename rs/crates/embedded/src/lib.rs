@@ -62,8 +62,8 @@ pub use inference::{
     inference_options_size,
 };
 pub use options::{
-    GraphDirection, OpenMode, OpenOptions, Profile, RestoreOptions, Storage, TtlCleanupOptions,
-    WriteIntent, inference_mode,
+    DirectoryKeyring, GraphDirection, OpenMode, OpenOptions, Profile, RestoreOptions, Storage,
+    TtlCleanupOptions, WriteIntent, inference_mode,
 };
 pub use transactions::{TxnId, TxnStatus};
 

@@ -38,10 +38,19 @@ import {
  * directory per antfly.h, so this binding always passes an explicit struct
  * defaulting to Storage.Lite, matching the Go binding's restoreCOptions).
  */
-function restoreOpenOptions(native: NativeLibrary, storage: Storage | undefined): object {
+function restoreOpenOptions(native: NativeLibrary, opts: RestoreOptions): object {
+  if (
+    opts.directoryKeyring !== undefined ||
+    opts.directoryOwner !== undefined ||
+    opts.fileKeyring !== undefined
+  ) {
+    throw new InvalidArgumentError(
+      "Open an empty encrypted database and restore using its importBackup or importEncryptedFile method"
+    );
+  }
   const options: Record<string, unknown> = {};
   checkCode(native.openOptionsInit(options));
-  options.storage_kind = storageKind(storage);
+  options.storage_kind = storageKind(opts.storage);
   return options;
 }
 
@@ -116,7 +125,7 @@ export async function restore(
     throw new InvalidArgumentError("backup must be non-empty");
   }
   const native = loadNative();
-  const options = restoreOpenOptions(native, opts.storage);
+  const options = restoreOpenOptions(native, opts);
   const out = newBufferOut();
   const code = await callAsync(
     native.restoreBackupJson,
@@ -150,7 +159,7 @@ export async function restoreFile(
     throw new InvalidArgumentError("path must end with .aflite for Storage.Lite");
   }
   const native = loadNative();
-  const options = restoreOpenOptions(native, opts.storage);
+  const options = restoreOpenOptions(native, opts);
   const out = newBufferOut();
   const code = await callAsync(
     native.restoreBackupFileJson,

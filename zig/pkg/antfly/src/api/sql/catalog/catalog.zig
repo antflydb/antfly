@@ -23,13 +23,7 @@ const tables = @import("../../tables.zig");
 const restore_jobs = @import("../../restore_jobs.zig");
 
 pub fn newReceipt(alloc: std.mem.Allocator, target: domain.Target, table_id: u64, version: u32) !catalog.DdlReceipt {
-    const database = try alloc.dupe(u8, target.database);
-    errdefer alloc.free(database);
-    const namespace = try alloc.dupe(u8, target.namespace);
-    errdefer alloc.free(namespace);
-    const table = try alloc.dupe(u8, target.table);
-    errdefer alloc.free(table);
-    return .{ .database = database, .namespace = namespace, .table = table, .table_id = try std.fmt.allocPrint(alloc, "{d}", .{table_id}), .schema_version = version, .state = .pending };
+    return catalog.DdlReceipt.initPending(alloc, target.database, target.namespace, target.table, table_id, version);
 }
 
 pub const RelationAdmission = struct { table: domain.ResolvedTable, guard: domain.RelationMutationGuard };
@@ -1562,6 +1556,8 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
     const alter_path_lookup = input == .catalog_ddl and input.catalog_ddl.action == .alter_schema and
         path != null and name.namespace == null and name.database == null;
     if (!alter_path_lookup and !table_path_mutation) if (identity) |authenticated| if (!server_mod.permissionsAllow(authenticated.permissions, permission_kind, resource, .admin)) return error.Forbidden;
+    if (input == .create_table and input.create_table.managed_enrollment)
+        return @import("managed_create.zig").execute(server, identity, context, allocators, target, input.create_table, if (bound) |guard| guard.parent_id else null);
     // Capture the native host only after authorizing the requested logical
     // scope. Metadata independently rejoins this boot during publication.
     const lifetime = if (input == .create_table)

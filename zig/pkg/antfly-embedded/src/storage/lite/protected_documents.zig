@@ -1,0 +1,4461 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Dedicated Lite tables with a managed document string or relational bytea
+//! column. Each file purpose fences generic SQL, document, index and backup
+//! access. The private value and public fields share the native row commit.
+const std = @import("std");
+const db = @import("connection.zig");
+const record = @import("../../common/secret_record.zig");
+const contract = @import("../../common/secret_contract.zig");
+pub const principal_authority = @import("../../usermgr/row_policy_authority.zig");
+pub const Keyring = @import("../../common/secret_keyring.zig").Keyring;
+const roles = principal_authority;
+const fs = @import("antfly_runtime_fs").fs_paths;
+const A = std.mem.Allocator;
+const Cipher = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+const Sha = std.crypto.hash.sha2.Sha256;
+const nonce_len = Cipher.nonce_length;
+const field_overhead = nonce_len + Cipher.tag_length;
+const max_document = 256 * 1024;
+
+pub const GenerationKeyDependencies = struct {
+    file_id: [16]u8,
+    file_cipher: @import("file_cipher.zig").Suite,
+    file_wrapping_key_id: []const u8,
+    field_wrapping_key_id: []const u8,
+    file_envelope_sha256: ?[32]u8 = null,
+
+    pub fn jsonStringify(self: GenerationKeyDependencies, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (.{ "file_id", "file_cipher", "file_wrapping_key_id", "field_wrapping_key_id" }) |field| {
+            try writer.objectField(field);
+            try writer.write(@field(self, field));
+        }
+        if (self.file_envelope_sha256) |digest| {
+            try writer.objectField("file_envelope_sha256");
+            try writer.write(digest);
+        }
+        try writer.endObject();
+    }
+};
+const max_string = 64 * 1024;
+const envelope_prefix = "AFPV1.";
+pub const column_schema = @import("protected_column_schema.zig");
+const ColumnSchema = column_schema;
+pub const column_values = @import("protected_column_values.zig");
+
+pub const definition = @import("protected_table_definition.zig");
+pub const Policy = definition.Policy;
+
+const key_policy = @import("../../common/primary_key_policy.zig");
+pub const Replica = key_policy.ManagedTableReplica;
+
+const enrollment_record = "\x00antfly/protected-table/enrollment/v1";
+/// Catalog reservation and installed receipts use independent MAC domains.
+pub const EnrollmentReservation = struct {
+    file_id: [16]u8,
+    tag: [32]u8,
+
+    // Optional on durable reservations made before the installed commitment.
+    installed_digest: ?[32]u8 = null,
+
+    pub fn jsonStringify(self: EnrollmentReservation, writer: anytype) !void {
+        if (self.installed_digest) |digest| return writer.write(.{ .file_id = self.file_id, .tag = self.tag, .installed_digest = digest });
+        return writer.write(.{ .file_id = self.file_id, .tag = self.tag });
+    }
+
+    pub fn confirm(self: EnrollmentReservation, receipt: EnrollmentReceipt) !void {
+        if (!std.mem.eql(u8, &self.file_id, &receipt.file_id)) return error.Forbidden;
+        if (self.installed_digest) |expected| {
+            const proof: key_policy.ManagedFileProof = .{ .file_id = receipt.file_id, .tag = receipt.tag };
+            if (!std.crypto.timing_safe.eql([32]u8, expected, proof.installedDigest())) return error.Forbidden;
+        }
+    }
+
+    pub fn create(a: A, io: std.Io, policy: Policy, issuer: []const u8, schema: ?[]const u8, secret: []const u8) !EnrollmentReservation {
+        return createForOwner(a, io, policy, issuer, schema, secret, null);
+    }
+
+    pub fn createForOwner(a: A, io: std.Io, policy: Policy, issuer: []const u8, schema: ?[]const u8, secret: []const u8, replica: ?Replica) !EnrollmentReservation {
+        if (secret.len < 32) return error.Forbidden;
+        var file_id: [16]u8 = undefined;
+        try io.randomSecure(&file_id);
+        const description = try std.json.Stringify.valueAlloc(a, policy, .{});
+        defer a.free(description);
+        const binding = try bindingForOwner(policy, description, issuer, schema, replica);
+        const expected = try key_policy.ManagedFileExpectation.init(secret, binding, file_id);
+        return .{ .file_id = file_id, .tag = enrollmentTag(.reservation, secret, binding, file_id), .installed_digest = expected.installed_digest };
+    }
+};
+
+pub const EnrollmentReceipt = struct {
+    file_id: [16]u8,
+    tag: [32]u8,
+
+    pub fn expectedForEmbedded(a: A, policy: Policy, issuer: []const u8, schema: ?[]const u8, secret: []const u8, file_id: [16]u8) !EnrollmentReceipt {
+        if (secret.len < 32) return error.Forbidden;
+        const description = try std.json.Stringify.valueAlloc(a, policy, .{});
+        defer a.free(description);
+        const binding = try bindingForOwner(policy, description, issuer, schema, null);
+        return .{ .file_id = file_id, .tag = signEnrollment(secret, binding, file_id) };
+    }
+
+    pub fn verify(self: EnrollmentReceipt, a: A, policy: Policy, issuer: []const u8, schema: ?[]const u8, secret: []const u8) !void {
+        return self.verifyForOwner(a, policy, issuer, schema, secret, null);
+    }
+
+    pub fn verifyForOwner(self: EnrollmentReceipt, a: A, policy: Policy, issuer: []const u8, schema: ?[]const u8, secret: []const u8, replica: ?Replica) !void {
+        if (secret.len < 32) return error.Forbidden;
+        const description = try std.json.Stringify.valueAlloc(a, policy, .{});
+        defer a.free(description);
+        try self.verifyBinding(secret, try bindingForOwner(policy, description, issuer, schema, replica));
+    }
+
+    fn verifyBinding(self: EnrollmentReceipt, secret: []const u8, binding: [32]u8) !void {
+        const proof: key_policy.ManagedFileProof = .{ .file_id = self.file_id, .tag = self.tag };
+        try proof.verify(.installed, secret, binding);
+    }
+};
+
+fn signEnrollment(secret: []const u8, binding: [32]u8, file_id: [16]u8) [32]u8 {
+    return enrollmentTag(.installed, secret, binding, file_id);
+}
+
+const enrollmentTag = key_policy.ManagedFileProof.tagFor;
+
+fn bindingForOwner(policy: Policy, description: []const u8, issuer: []const u8, schema: ?[]const u8, replica: ?Replica) ![32]u8 {
+    return bindOwnerPolicy(policy, key_policy.managedTablePolicyDigest(description, issuer, schema), replica);
+}
+
+fn bindOwnerPolicy(policy: Policy, base: [32]u8, replica: ?Replica) ![32]u8 {
+    if (replica) |owner| {
+        if (policy.proof_binding == null) return error.InvalidProtectedFieldPolicy;
+        return owner.bindFile(policy.table_id, policy.id, base);
+    }
+    return base;
+}
+
+/// The host owns the providers and live principal revision for the handle's
+/// lifetime. The signing secret and immutable policy are copied at open.
+pub const Config = struct {
+    policy: Policy,
+    issuer: []const u8,
+    /// Authenticates physical enrollment and privileged key operations.
+    signing_secret: []const u8,
+    /// A separate row-grant verifier when supplied by the owner.
+    grant_secret: ?[]const u8 = null,
+    auth_revision: *const std.atomic.Value(u64),
+    /// Live SQL ACL/membership epoch of the authenticated catalog. Required by
+    /// relational handles. The immutable enrollment epoch is its lower bound.
+    sql_catalog_epoch: ?*const std.atomic.Value(u64) = null,
+    file_keys: record.KeyProvider,
+    field_keys: ?record.KeyProvider,
+    replica: ?Replica = null,
+    file_cipher: ?@import("file_cipher.zig").Suite = null,
+    file_wrapping_key_id: ?[]const u8 = null,
+    provision_field_wrapping_key_id: ?[]const u8 = null,
+    enrolled_file_id: ?[16]u8 = null,
+    enrollment: union(enum) { legacy, issue, reserved: EnrollmentReservation, confirmed: [32]u8 } = .legacy,
+
+    /// Statement admission takes the catalog epoch from the SQL ACL snapshot
+    /// that supplied the roles. Recheck it against the live catalog at use.
+    pub fn sqlPrincipalScope(self: Config, access: roles.Access, admitted_epoch: u64) !roles.Scope {
+        const current = self.sql_catalog_epoch orelse return error.InvalidProtectedColumnPolicy;
+        if (current.load(.acquire) != admitted_epoch or admitted_epoch < self.policy.catalog_epoch) return error.Forbidden;
+        var scope = self.policy.principalScope(access);
+        scope.catalog_epoch = admitted_epoch;
+        return scope;
+    }
+};
+
+/// Providers and wrapping-key IDs from the authorized successor plan.
+pub const ReplicaCheckpointKeys = struct {
+    file: record.KeyProvider,
+    field: record.KeyProvider,
+    file_key_id: []const u8,
+    field_key_id: []const u8,
+};
+
+pub const ReplicaCheckpointWrappingIds = struct {
+    file: []const u8,
+    field: []const u8,
+};
+
+pub fn validateEnrollment(a: A, io: std.Io, config: Config, schema: ?[]const u8) !void {
+    if (config.field_keys == null) return error.ProtectedFieldKeyRequired;
+    const state = try State.allocate(a, io, config, schema);
+    state.destroy();
+}
+
+const FileKeys = struct {
+    provider: record.KeyProvider,
+    alloc: A,
+    io: std.Io,
+    binding: [32]u8,
+    relational: bool,
+    rotation_key_id: ?[]const u8 = null,
+    enrolled_file_id: ?[16]u8 = null,
+    signed_enrollment: bool = false,
+
+    fn label(self: *FileKeys) []const u8 {
+        if (self.signed_enrollment) return if (self.relational) "protected-column-v2" else "protected-document-v2";
+        return if (self.relational) "protected-column" else "protected-document";
+    }
+
+    fn expected(self: *FileKeys, id: record.Identity, buffer: []u8) !record.Identity {
+        if (id.revision != 1 or id.key.len != 32) return error.InvalidProtectedFieldPolicy;
+        const Suite = @import("file_cipher.zig").Suite;
+        // Bind the inner envelope to the page cipher as well as the physical
+        // table identity. Keep the original revision for existing files.
+        const revision: u64 = if (std.mem.eql(u8, id.scope, Suite.xchacha20_poly1305.keyScope()))
+            1
+        else if (std.mem.eql(u8, id.scope, Suite.aes256_gcm.keyScope()))
+            2
+        else
+            return error.InvalidProtectedFieldPolicy;
+        if (self.enrolled_file_id) |file_id| {
+            const required = std.fmt.bytesToHex(file_id, .lower);
+            if (!std.mem.eql(u8, id.key, &required)) return error.InvalidProtectedFieldPolicy;
+        }
+        const scope = if (self.signed_enrollment)
+            (if (self.relational) "antfly/lite/protected-column-file/v2" else "antfly/lite/protected-document-file/v2")
+        else if (self.relational) "antfly/lite/protected-column-file/v1" else "antfly/lite/protected-document-file/v1";
+        return .{ .scope = scope, .key = try std.fmt.bufPrint(buffer, "{x}/{s}", .{ &self.binding, id.key }), .revision = revision };
+    }
+
+    fn wrap(ptr: *anyopaque, a: A, id: record.Identity, key: *const record.DataKey) !record.WrappedKey {
+        const self: *FileKeys = @ptrCast(@alignCast(ptr));
+        var buf: [97]u8 = undefined;
+        const owner = try self.expected(id, &buf);
+        const encoded = try record.seal(a, self.io, self.provider, owner, key);
+        errdefer a.free(encoded);
+        if (self.rotation_key_id) |target| {
+            if (!std.mem.eql(u8, (try record.decode(encoded)).key_id, target)) return error.InvalidArgument;
+            var verified = try record.open(a, self.provider, owner, encoded);
+            defer verified.deinit(a);
+            if (verified.bytes.len != key.len or !std.crypto.timing_safe.eql(record.DataKey, verified.bytes[0..32].*, key.*)) return error.CorruptInput;
+        }
+        return .{ .key_id = try std.fmt.allocPrint(a, "{s}/{x}", .{ self.label(), &self.binding }), .bytes = encoded };
+    }
+
+    fn unwrap(ptr: *anyopaque, id: record.Identity, key_id: []const u8, wrapped: []const u8, key: *record.DataKey) !void {
+        const self: *FileKeys = @ptrCast(@alignCast(ptr));
+        var buf: [97]u8 = undefined;
+        var id_buf: [96]u8 = undefined;
+        const expected_id = try std.fmt.bufPrint(&id_buf, "{s}/{x}", .{ self.label(), &self.binding });
+        if (!std.mem.eql(u8, key_id, expected_id)) return error.InvalidProtectedFieldPolicy;
+        if (self.rotation_key_id) |target| if (!std.mem.eql(u8, (try record.decode(wrapped)).key_id, target)) return error.InvalidProtectedFieldPolicy;
+        var opened = try record.open(self.alloc, self.provider, try self.expected(id, &buf), wrapped);
+        defer opened.deinit(self.alloc);
+        if (opened.bytes.len != key.len) return error.CorruptInput;
+        key.* = opened.bytes[0..32].*;
+    }
+
+    fn scoped(self: *FileKeys) record.KeyProvider {
+        return .{ .ptr = self, .vtable = &.{ .wrap = wrap, .unwrap = unwrap } };
+    }
+};
+
+fn protectedFieldScope(relational: bool) []const u8 {
+    return if (relational) "antfly/protected-column/field-key/v1" else "antfly/protected-document/field-key/v1";
+}
+
+fn protectedFieldCatalogKey(relational: bool) []const u8 {
+    return if (relational) "\x00antfly/protected-column/field-key/v1" else "\x00antfly/protected-document/field-key/v1";
+}
+
+fn fieldIdentityId(scope: []const u8, binding: [32]u8, file_id: [16]u8) [64]u8 {
+    var hash = Sha.init(.{});
+    hash.update(scope);
+    hash.update("\x00");
+    hash.update(&binding);
+    hash.update(&file_id);
+    return std.fmt.bytesToHex(hash.finalResult(), .lower);
+}
+
+pub const ReplicaKeyAudit = struct {
+    binding: [32]u8,
+    file_id: [16]u8,
+    relational: bool,
+    file_keys: record.KeyProvider,
+    field_keys: record.KeyProvider,
+};
+
+pub const ReplicaKeyEvidence = struct {
+    file_key: []u8,
+    file_cipher: @import("file_cipher.zig").Suite,
+    field_key: []u8,
+    field_cipher: record.Cipher,
+
+    pub fn deinit(self: ReplicaKeyEvidence, a: A) void {
+        a.free(self.file_key);
+        a.free(self.field_key);
+    }
+};
+
+/// Open the enrolled replica file read-only and authenticate both wrappers.
+/// The operator provides the owner binding and file ID from trusted metadata.
+/// The audit uses keyring authorization and exposes only the key identifiers.
+pub fn auditReplicaKeys(a: A, io: std.Io, path: []const u8, input: ReplicaKeyAudit) !ReplicaKeyEvidence {
+    const native = @import("native.zig");
+    var scoped: FileKeys = .{
+        .alloc = a,
+        .io = io,
+        .provider = input.file_keys,
+        .binding = input.binding,
+        .relational = input.relational,
+        .enrolled_file_id = input.file_id,
+        .signed_enrollment = true,
+    };
+    var file = try native.NativeFile.openClosedCopyWithIo(a, io, path, scoped.scoped());
+    defer file.close();
+    var generation = (try file.captureGenerationKey(a)) orelse return error.LiteFileKeyRequired;
+    defer generation.deinit(a);
+    if (!std.mem.eql(u8, &generation.cipher.file_id, &input.file_id)) return error.InvalidProtectedFieldPolicy;
+
+    const field = (try file.getCatalogRecordAlloc(a, protectedFieldCatalogKey(input.relational))) orelse
+        return error.ProtectedFieldKeyRequired;
+    defer a.free(field);
+    const scope = protectedFieldScope(input.relational);
+    const id = fieldIdentityId(scope, input.binding, input.file_id);
+    var material = try record.open(a, input.field_keys, .{ .scope = scope, .key = &id, .revision = 1 }, field);
+    defer material.deinit(a);
+    if (material.bytes.len != @sizeOf(record.DataKey)) return error.CorruptInput;
+
+    const view = try record.decode(field);
+    const file_key = try a.dupe(u8, try State.fileWrappingId(generation.envelope));
+    errdefer a.free(file_key);
+    return .{
+        .file_key = file_key,
+        .file_cipher = generation.cipher.suite,
+        .field_key = try a.dupe(u8, view.key_id),
+        .field_cipher = view.cipher,
+    };
+}
+
+/// Maintenance can transfer key custody. A row-level read, write, or
+/// decrypt credential cannot authorize it.
+pub fn requireOperator(secret: []const u8, supplied: []const u8) !void {
+    if (supplied.len < 32 or supplied.len > 4096) return error.Forbidden;
+    var expected: [32]u8 = undefined;
+    var actual: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &expected);
+    defer std.crypto.secureZero(u8, &actual);
+    Sha.hash(secret, &expected, .{});
+    Sha.hash(supplied, &actual, .{});
+    if (!std.crypto.timing_safe.eql([32]u8, expected, actual)) return error.Forbidden;
+}
+
+const State = struct {
+    alloc: A,
+    io: std.Io,
+    arena: std.heap.ArenaAllocator,
+    config: Config,
+    file_keys: FileKeys,
+    policy_digest: [32]u8 = undefined,
+    connection: db.Connection = undefined,
+    field_id: [64]u8 = undefined,
+    frozen: std.atomic.Value(bool) = .init(false),
+    wrapped: []u8 = &.{},
+    mutex: std.Io.Mutex = .init,
+    rekey_mutex: std.Io.Mutex = .init,
+    rekey_fence_sync_pending: bool = false,
+    pruned_conditional_outcomes_through: u64 = 0,
+    field_key: ?record.DataKey = null,
+    column_schema: ?ColumnSchema.Schema = null,
+    schema_bytes: ?[]const u8 = null,
+
+    fn allocate(a: A, io: std.Io, cfg: Config, schema: ?[]const u8) !*State {
+        if (cfg.signing_secret.len < 32 or cfg.auth_revision.load(.acquire) == 0) return error.InvalidProtectedFieldPolicy;
+        if (cfg.grant_secret) |grant_key| {
+            if (grant_key.len < 32 or grant_key.len > 4096 or std.mem.eql(u8, grant_key, cfg.signing_secret))
+                return error.InvalidProtectedFieldPolicy;
+        }
+        const state = try a.create(State);
+        errdefer a.destroy(state);
+        state.* = .{ .alloc = a, .io = io, .arena = .init(a), .config = cfg, .file_keys = .{ .provider = cfg.file_keys, .alloc = a, .io = io, .binding = undefined, .relational = schema != null, .enrolled_file_id = cfg.enrolled_file_id, .signed_enrollment = cfg.enrollment != .legacy } };
+        errdefer state.arena.deinit();
+        const scratch = state.arena.allocator();
+        if (cfg.file_wrapping_key_id) |id| {
+            state.config.file_wrapping_key_id = try scratch.dupe(u8, id);
+            state.file_keys.rotation_key_id = state.config.file_wrapping_key_id;
+        }
+        if (cfg.provision_field_wrapping_key_id) |id| state.config.provision_field_wrapping_key_id = try scratch.dupe(u8, id);
+        state.column_schema = try (definition.Definition{ .issuer = cfg.issuer, .policy = cfg.policy, .relational_schema = schema }).validate(scratch);
+        const description = try std.json.Stringify.valueAlloc(scratch, cfg.policy, .{});
+        state.config.policy = try std.json.parseFromSliceLeaky(Policy, scratch, description, .{ .allocate = .alloc_always });
+        state.config.issuer = try scratch.dupe(u8, cfg.issuer);
+        if (schema) |bytes| {
+            const live_epoch = cfg.sql_catalog_epoch orelse return error.InvalidProtectedColumnPolicy;
+            if (live_epoch.load(.acquire) < cfg.policy.catalog_epoch) return error.InvalidProtectedColumnPolicy;
+            state.schema_bytes = try scratch.dupe(u8, bytes);
+        }
+        if (cfg.replica != null and (cfg.enrollment == .legacy or cfg.enrollment == .issue)) return error.InvalidProtectedFieldPolicy;
+        if (cfg.replica != null) {
+            const enrolled_cipher = if (cfg.policy.file_cipher) |cipher| cipher.suite() else null;
+            if (cfg.file_cipher != enrolled_cipher) return error.InvalidProtectedFieldPolicy;
+        }
+        state.policy_digest = key_policy.managedTablePolicyDigest(description, cfg.issuer, schema);
+        state.file_keys.binding = try bindOwnerPolicy(cfg.policy, state.policy_digest, cfg.replica);
+        if (cfg.enrollment == .reserved) {
+            if (cfg.enrolled_file_id != null) return error.InvalidProtectedFieldPolicy;
+            const reserved = cfg.enrollment.reserved;
+            const tag = enrollmentTag(.reservation, cfg.signing_secret, state.file_keys.binding, reserved.file_id);
+            if (!std.crypto.timing_safe.eql([32]u8, tag, reserved.tag)) return error.Forbidden;
+            if (reserved.installed_digest) |digest| {
+                const expected = try key_policy.ManagedFileExpectation.init(cfg.signing_secret, state.file_keys.binding, reserved.file_id);
+                if (!std.crypto.timing_safe.eql([32]u8, digest, expected.installed_digest)) return error.Forbidden;
+            } else if (cfg.replica != null) return error.InvalidProtectedFieldPolicy;
+            state.file_keys.enrolled_file_id = reserved.file_id;
+        }
+        if (cfg.enrollment == .confirmed) {
+            const receipt: EnrollmentReceipt = .{ .file_id = cfg.enrolled_file_id orelse return error.InvalidProtectedFieldPolicy, .tag = cfg.enrollment.confirmed };
+            try receipt.verifyBinding(cfg.signing_secret, state.file_keys.binding);
+        }
+        const signing = try scratch.dupe(u8, cfg.signing_secret);
+        errdefer std.crypto.secureZero(u8, signing);
+        state.config.signing_secret = signing;
+        state.config.grant_secret = if (cfg.grant_secret) |grant_key| try scratch.dupe(u8, grant_key) else null;
+        return state;
+    }
+
+    fn destroy(self: *State) void {
+        self.alloc.free(self.wrapped);
+        if (self.field_key) |*key| std.crypto.secureZero(u8, key);
+        std.crypto.secureZero(u8, @constCast(self.config.signing_secret));
+        if (self.config.grant_secret) |grant_key| std.crypto.secureZero(u8, @constCast(grant_key));
+        self.arena.deinit();
+        self.alloc.destroy(self);
+    }
+
+    fn setFileIdentity(self: *State) !void {
+        const cipher = self.connection.backend.native_docstore.?.file.page_cipher orelse return error.InvalidProtectedFieldPolicy;
+        self.field_id = fieldIdentityId(self.keyScope(), self.file_keys.binding, cipher.file_id);
+        // Pin the staged file before publishing its path. Reopening after
+        // rename must prove control of this same physical file.
+        self.config.enrolled_file_id = cipher.file_id;
+        self.file_keys.enrolled_file_id = cipher.file_id;
+    }
+
+    fn keyScope(self: *State) []const u8 {
+        return protectedFieldScope(self.column_schema != null);
+    }
+
+    fn catalogKey(self: *State) []const u8 {
+        return protectedFieldCatalogKey(self.column_schema != null);
+    }
+
+    fn keyIdentity(self: *State) record.Identity {
+        return .{ .scope = self.keyScope(), .key = &self.field_id, .revision = 1 };
+    }
+
+    fn authorized(self: *State, token: []const u8, access: roles.Access, decrypt: bool) !void {
+        _ = try self.admit(token, access, decrypt);
+    }
+
+    const FieldMask = std.StaticBitSet(definition.max_protected_fields);
+
+    pub const Grant = struct {
+        access: roles.Access,
+        decrypted_fields: FieldMask = .empty,
+        readable_indexes: std.StaticBitSet(ColumnSchema.max_indexes) = .empty,
+        revision: u64,
+        epoch: u64,
+        expires: i64,
+        principal_instance: ?[16]u8 = null,
+
+        fn requirePrincipal(self: Grant, expected: [16]u8) !void {
+            const actual = self.principal_instance orelse return error.Forbidden;
+            if (!std.crypto.timing_safe.eql([16]u8, actual, expected)) return error.Forbidden;
+        }
+
+        pub fn check(self: Grant, state: *State) !void {
+            const now: i64 = @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s));
+            if (self.revision != state.config.auth_revision.load(.acquire) or self.expires < now or self.expires > now +| roles.ttl_seconds)
+                return error.Forbidden;
+            if (state.column_schema != null and self.epoch != state.config.sql_catalog_epoch.?.load(.acquire)) return error.Forbidden;
+            if (self.access == .write and state.frozen.load(.acquire)) return error.FileBusy;
+        }
+    };
+
+    pub fn admit(self: *State, token: []const u8, access: roles.Access, decrypt: bool) !Grant {
+        const p = self.config.policy;
+        const now = @divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s);
+        var scope = p.principalScope(access);
+        if (self.column_schema != null) {
+            scope.catalog_epoch = self.config.sql_catalog_epoch.?.load(.acquire);
+            if (scope.catalog_epoch < p.catalog_epoch) return error.Forbidden;
+        }
+        var proof = try roles.verify(self.alloc, self.config.grant_secret orelse self.config.signing_secret, self.config.issuer, scope, @intCast(now), token);
+        defer proof.deinit();
+        const user = proof.value;
+        if (user.purpose != .ordinary or user.policy_principal != null or user.setting_principal != null)
+            return error.Forbidden;
+        const grants = if (self.column_schema != null) user.sql_roles else user.roles;
+        if (!hasRole(grants, if (access == .write) p.write_role else p.read_role)) return error.Forbidden;
+        var fields: FieldMask = .empty;
+        if (decrypt) {
+            if (access != .read) return error.Forbidden;
+            if (p.decrypt_roles.len != 0) {
+                for (p.decrypt_roles, 0..) |role, i| if (hasRole(grants, role)) fields.set(i);
+            } else if (hasRole(grants, p.decrypt_role)) {
+                for (0..p.paths().len) |i| fields.set(i);
+            }
+            if (fields.count() == 0) return error.Forbidden;
+        }
+        var readable_indexes: std.StaticBitSet(ColumnSchema.max_indexes) = .empty;
+        if (access == .read) if (self.column_schema) |schema| {
+            for (schema.indexes, 0..) |index, i| {
+                if (index.read_role == null or hasRole(grants, index.read_role.?)) readable_indexes.set(i);
+            }
+        };
+        const grant: Grant = .{
+            .access = access,
+            .decrypted_fields = fields,
+            .readable_indexes = readable_indexes,
+            .revision = user.auth_revision,
+            .epoch = user.catalog_epoch,
+            .expires = user.expires,
+            .principal_instance = user.managed_principal_instance,
+        };
+        try grant.check(self);
+        return grant;
+    }
+
+    fn commitGranted(self: *State, grant: Grant, request: db_types.BatchRequest) !void {
+        // The rekey fence must cover the final grant check and durable write.
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try grant.check(self);
+        try self.connection.db.batch(request);
+    }
+
+    fn secret(self: *State) !*const record.DataKey {
+        const provider = self.config.field_keys orelse return error.ProtectedFieldKeyRequired;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.field_key == null) {
+            var value = try record.open(self.alloc, provider, self.keyIdentity(), self.wrapped);
+            defer value.deinit(self.alloc);
+            if (value.bytes.len != 32) return error.CorruptInput;
+            self.field_key = value.bytes[0..32].*;
+        }
+        return &self.field_key.?;
+    }
+
+    /// Re-read the committed envelope even if this owner has a cached data
+    /// key. This makes a retry after an uncertain publication authenticate
+    /// the surviving credential before acknowledging the rotation.
+    fn rewrapField(self: *State, destination: record.KeyProvider, target_id: []const u8) !bool {
+        try contract.validateName(target_id);
+        if (!db.openModeCanWrite(self.connection.open_mode)) return error.ReadOnly;
+        const source = self.config.field_keys orelse return error.ProtectedFieldKeyRequired;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.frozen.load(.acquire)) return error.FileBusy;
+        const store = self.connection.backend.native_docstore.?;
+        const existing = try store.getCatalogRecordAlloc(self.alloc, self.catalogKey()) orelse return error.ProtectedFieldKeyRequired;
+        var retained = false;
+        defer if (!retained) self.alloc.free(existing);
+        const current = try record.decode(existing);
+        const already = std.mem.eql(u8, current.key_id, target_id);
+        var plain = try record.open(self.alloc, if (already) destination else source, self.keyIdentity(), existing);
+        defer plain.deinit(self.alloc);
+        if (plain.bytes.len != 32) return error.CorruptInput;
+        if (already) {
+            self.alloc.free(self.wrapped);
+            self.wrapped = existing;
+            retained = true;
+            return false;
+        }
+        const next = try record.seal(self.alloc, self.io, destination, self.keyIdentity(), plain.bytes);
+        errdefer self.alloc.free(next);
+        if (!std.mem.eql(u8, (try record.decode(next)).key_id, target_id)) return error.InvalidArgument;
+        var verified = try record.open(self.alloc, destination, self.keyIdentity(), next);
+        defer verified.deinit(self.alloc);
+        if (verified.bytes.len != 32 or !std.crypto.timing_safe.eql([32]u8, verified.bytes[0..32].*, plain.bytes[0..32].*)) return error.CorruptInput;
+        try store.putCatalogRecord(self.catalogKey(), next);
+        try self.connection.db.sync(true);
+        self.alloc.free(self.wrapped);
+        self.wrapped = next;
+        return true;
+    }
+
+    fn authenticatedGeneration(s: *State) !@import("native.zig").GenerationKey {
+        var generation = try s.connection.backend.native_docstore.?.file.captureGenerationKey(s.alloc) orelse return error.LiteFileKeyRequired;
+        errdefer generation.deinit(s.alloc);
+        const file_cipher = @import("file_cipher.zig").FileCipher;
+        var recovered = try file_cipher.unlock(s.alloc, s.file_keys.scoped(), generation.cipher.file_id, generation.envelope);
+        defer recovered.deinit();
+        if (!std.crypto.timing_safe.eql(record.DataKey, recovered.key, generation.cipher.key)) return error.CorruptInput;
+        return generation;
+    }
+
+    fn fileWrappingId(envelope: []const u8) ![]const u8 {
+        return (try record.decode((try record.decode(envelope)).wrapped_key)).key_id;
+    }
+
+    fn authenticatedFieldRecord(s: *State) ![]u8 {
+        const provider = s.config.field_keys orelse return error.ProtectedFieldKeyRequired;
+        const encoded = try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.alloc, s.catalogKey()) orelse return error.ProtectedFieldKeyRequired;
+        errdefer s.alloc.free(encoded);
+        // A cluster may reopen an unacknowledged reservation after its file
+        // was published locally. Enforce the original pin before attesting.
+        if (s.config.replica != null) if (s.config.provision_field_wrapping_key_id) |expected| {
+            if (!std.mem.eql(u8, (try record.decode(encoded)).key_id, expected)) return error.InvalidProtectedFieldPolicy;
+        };
+        var key = try record.open(s.alloc, provider, s.keyIdentity(), encoded);
+        defer key.deinit(s.alloc);
+        if (key.bytes.len != @sizeOf(record.DataKey)) return error.CorruptInput;
+        return encoded;
+    }
+
+    fn fieldContext(self: *const State, path: []const u8) ?[]const u8 {
+        return if (self.config.policy.fields.len != 0) path else null;
+    }
+
+    fn associated(self: *State, row: []const u8, path: ?[]const u8) [32]u8 {
+        var hash = Sha.init(.{});
+        hash.update(if (self.column_schema != null)
+            if (path != null) "antfly/protected-column/bytea-column/v2\x00" else "antfly/protected-column/bytea/v1\x00"
+        else if (path != null)
+            "antfly/protected-document/string-path/v2\x00"
+        else
+            "antfly/protected-document/string/v1\x00");
+        hash.update(&self.field_id);
+        if (path) |leaf| {
+            hash.update(leaf);
+            hash.update("\x00");
+        }
+        hash.update(row);
+        return hash.finalResult();
+    }
+
+    fn seal(self: *State, a: A, row: []const u8, path: ?[]const u8, string: []const u8) ![]u8 {
+        if (string.len > max_string) return error.ProtectedFieldTooLarge;
+        const sealed = try a.alloc(u8, field_overhead + string.len);
+        defer a.free(sealed);
+        const nonce = sealed[0..nonce_len];
+        try self.io.randomSecure(nonce);
+        Cipher.encrypt(sealed[field_overhead..], sealed[nonce_len..field_overhead], string, &self.associated(row, path), nonce.*, (try self.secret()).*);
+        const prefix = if (self.column_schema == null) envelope_prefix else "";
+        const result = try a.alloc(u8, prefix.len + std.base64.standard.Encoder.calcSize(sealed.len));
+        @memcpy(result[0..prefix.len], prefix);
+        _ = std.base64.standard.Encoder.encode(result[prefix.len..], sealed);
+        return result;
+    }
+
+    fn plainSize(self: *const State, encoded: []const u8) !usize {
+        const prefix = if (self.column_schema == null) envelope_prefix else "";
+        if (!std.mem.startsWith(u8, encoded, prefix)) return error.CorruptInput;
+        const n = std.base64.standard.Decoder.calcSizeForSlice(encoded[prefix.len..]) catch return error.CorruptInput;
+        if (n < field_overhead or n - field_overhead > max_string) return error.CorruptInput;
+        return n - field_overhead;
+    }
+
+    fn unseal(self: *State, a: A, row: []const u8, path: ?[]const u8, encoded: []const u8) !record.SecretBytes {
+        const prefix = if (self.column_schema == null) envelope_prefix else "";
+        const plain_size = try self.plainSize(encoded);
+        const n = field_overhead + plain_size;
+        const sealed = try a.alloc(u8, n);
+        defer a.free(sealed);
+        try std.base64.standard.Decoder.decode(sealed, encoded[prefix.len..]);
+        const plain = try a.alloc(u8, plain_size);
+        errdefer {
+            std.crypto.secureZero(u8, plain);
+            a.free(plain);
+        }
+        try Cipher.decrypt(plain, sealed[field_overhead..], sealed[nonce_len..field_overhead].*, &self.associated(row, path), sealed[0..nonce_len].*, (try self.secret()).*);
+        return .{ .bytes = plain };
+    }
+};
+
+fn hasRole(grants: []const []const u8, role: []const u8) bool {
+    for (grants) |grant| if (std.mem.eql(u8, grant, role)) return true;
+    return false;
+}
+
+const validField = definition.validField;
+const validPath = definition.validPath;
+const max_path_depth = definition.max_path_depth;
+const max_protected_fields = definition.max_protected_fields;
+
+const LocatedField = struct { parent: *std.json.ObjectMap, leaf: []const u8, value: *std.json.Value };
+
+fn locateField(root: *std.json.Value, path: []const u8) ?LocatedField {
+    var current = root;
+    var parts = std.mem.splitScalar(u8, path, '.');
+    while (parts.next()) |part| {
+        if (current.* != .object) return null;
+        const next = current.object.getPtr(part) orelse return null;
+        if (parts.peek() == null) return .{ .parent = &current.object, .leaf = part, .value = next };
+        current = next;
+    }
+    return null;
+}
+
+const DocumentPath = enum { public, private, overlaps_private };
+
+fn documentPath(policy: *const Policy, path: []const u8) DocumentPath {
+    for (policy.paths()) |field| {
+        if (std.mem.eql(u8, path, field)) return .private;
+        if (definition.ancestorPath(path, field) or definition.ancestorPath(field, path)) return .overlaps_private;
+    }
+    return .public;
+}
+
+const PrivateDocumentInputs = struct {
+    values: [max_protected_fields]*std.json.Value = undefined,
+    plaintext: [max_protected_fields][]u8 = undefined,
+    count: usize = 0,
+
+    fn wipe(self: *PrivateDocumentInputs) void {
+        for (self.plaintext[0..self.count]) |bytes| std.crypto.secureZero(u8, bytes);
+    }
+};
+
+fn privateDocumentInputs(root: *std.json.Value, paths: []const []const u8) !PrivateDocumentInputs {
+    var fields: PrivateDocumentInputs = .{};
+    errdefer fields.wipe();
+    var failure: ?anyerror = null;
+    for (paths) |path| {
+        const found = locateField(root, path) orelse {
+            if (failure == null) failure = error.ProtectedFieldRequired;
+            continue;
+        };
+        if (found.value.* != .string) {
+            if (failure == null) failure = error.UnsupportedProtectedDocument;
+            continue;
+        }
+        const bytes = @constCast(found.value.string);
+        fields.values[fields.count] = found.value;
+        fields.plaintext[fields.count] = bytes;
+        fields.count += 1;
+        if (bytes.len > max_string and failure == null) failure = error.ProtectedFieldTooLarge;
+    }
+    if (failure) |err| return err;
+    return fields;
+}
+
+fn checkRow(row: []const u8) !void {
+    if (row.len == 0 or row.len > 1024 or row[0] == 0 or
+        @import("../internal_keys.zig").isInternalUserKey(row) or
+        @import("../db/execution_resources.zig").isSplitMetadataKey(row) or
+        @import("../db/group_source_identity.zig").isAnchor(row)) return error.InvalidProtectedDocumentKey;
+}
+
+fn checkDocumentObject(value: std.json.Value, nested: bool, depth: usize, remaining: *usize) !void {
+    if (value != .object or depth > max_path_depth or value.object.count() > remaining.*) return error.UnsupportedProtectedDocument;
+    remaining.* -= value.object.count();
+    for (value.object.keys(), value.object.values()) |name, child| {
+        if (!validField(name) or child == .array) return error.UnsupportedProtectedDocument;
+        if (child == .object) {
+            if (!nested) return error.UnsupportedProtectedDocument;
+            try checkDocumentObject(child, nested, depth + 1, remaining);
+        }
+    }
+}
+
+fn parseDocument(a: A, json: []const u8, limit: usize, nested: bool) !std.json.Parsed(std.json.Value) {
+    if (json.len > limit) return error.ProtectedFieldTooLarge;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{ .allocate = .alloc_always, .max_value_len = limit, .duplicate_field_behavior = .@"error" });
+    errdefer parsed.deinit();
+    var remaining: usize = 256;
+    try checkDocumentObject(parsed.value, nested, 1, &remaining);
+    return parsed;
+}
+
+const StagedFile = struct {
+    allocator: A,
+    io: std.Io,
+    dir: []u8,
+    path: []u8,
+
+    fn init(a: A, io: std.Io, parent: []const u8) !StagedFile {
+        var random: [16]u8 = undefined;
+        try io.randomSecure(&random);
+        const dir = try std.fmt.allocPrint(a, "{s}/.antfly-protected-{x}", .{ parent, &random });
+        errdefer a.free(dir);
+        try std.Io.Dir.cwd().createDir(io, dir, .fromMode(0o700));
+        errdefer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+        return .{ .allocator = a, .io = io, .dir = dir, .path = try std.fs.path.join(a, &.{ dir, "table.aflite" }) };
+    }
+
+    fn deinit(self: StagedFile) void {
+        std.Io.Dir.cwd().deleteTree(self.io, self.dir) catch {};
+        self.allocator.free(self.path);
+        self.allocator.free(self.dir);
+    }
+};
+
+/// No generic DB handle or index builder is exposed for this file. Only these
+/// authenticated operations can submit values to the actual document owner.
+pub const Table = opaque {
+    fn state(self: *Table) *State {
+        return @ptrCast(@alignCast(self));
+    }
+
+    pub fn create(a: A, io: std.Io, path: []const u8, config: Config) !*Table {
+        return createWithSchema(a, io, path, config, null);
+    }
+
+    /// Retrying a catalog reservation reads the already installed child. Only
+    /// a missing path may create a fresh wrapped key and unpublished file.
+    pub fn provision(a: A, io: std.Io, path: []const u8, config: Config) !*Table {
+        return provisionWithSchema(a, io, path, config, null);
+    }
+
+    fn provisionWithSchema(a: A, io: std.Io, path: []const u8, config: Config, schema: ?[]const u8) !*Table {
+        if (config.enrollment != .reserved) return error.InvalidProtectedFieldPolicy;
+        std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                if (createWithSchema(a, io, path, config, schema)) |created| return created else |create_err| {
+                    if (create_err != error.PathAlreadyExists) return create_err;
+                }
+            },
+            else => return err,
+        };
+        const s = try State.allocate(a, io, config, schema);
+        errdefer s.destroy();
+        const id = config.enrollment.reserved.file_id;
+        s.config.enrolled_file_id = id;
+        s.config.enrollment = .{ .confirmed = signEnrollment(config.signing_secret, s.file_keys.binding, id) };
+        const opened = try mount(s, path, false);
+        errdefer s.connection.close();
+        _ = try opened.confirmEnrollment(config.signing_secret);
+        return opened;
+    }
+
+    fn createWithSchema(a: A, io: std.Io, path: []const u8, config: Config, schema: ?[]const u8) !*Table {
+        // Creation always starts a fresh identity. An admitted identity can
+        // reopen a previous create, but cannot authorize a replacement.
+        if (config.enrolled_file_id != null or config.enrollment == .confirmed) return error.InvalidProtectedFieldPolicy;
+        const field_provider = config.field_keys orelse return error.ProtectedFieldKeyRequired;
+        const s = try State.allocate(a, io, config, schema);
+        errdefer s.destroy();
+        const parent = std.fs.path.dirname(path) orelse ".";
+        const staging = try StagedFile.init(a, io, parent);
+        defer staging.deinit();
+        const candidate = staging.path;
+        {
+            if (config.enrollment == .reserved) {
+                // A catalog assigns the file ID, while the native owner always
+                // generates a fresh data key locally and immediately wraps it.
+                var generation: @import("native.zig").GenerationKey = .{
+                    .cipher = .{
+                        .file_id = config.enrollment.reserved.file_id,
+                        .key = undefined,
+                        .suite = config.file_cipher orelse .xchacha20_poly1305,
+                    },
+                    .envelope = undefined,
+                };
+                defer generation.cipher.deinit();
+                try io.randomSecure(&generation.cipher.key);
+                generation.envelope = try generation.cipher.wrap(a, io, s.file_keys.scoped());
+                defer a.free(generation.envelope);
+                s.connection = try db.Connection.createGeneration(a, candidate, true, .{ .create_default_full_text_index = false }, &generation);
+            } else s.connection = try db.Connection.createWithOptions(a, candidate, true, .{
+                .file_key_provider = s.file_keys.scoped(),
+                .file_cipher = config.file_cipher,
+                .create_default_full_text_index = false,
+            });
+            defer s.connection.close();
+            if (s.schema_bytes) |bytes| {
+                try s.connection.db.setSchemaJson(a, bytes);
+                for (s.column_schema.?.indexes) |index| {
+                    // A fresh file has zero rows. Finish the durable index job
+                    // before the candidate can become visible to its caller.
+                    try s.connection.db.ensureRelationalIndexesReady(&.{index.name}, .none, null);
+                }
+            }
+            try s.setFileIdentity();
+            if (s.config.enrollment == .issue or s.config.enrollment == .reserved) {
+                const tag = signEnrollment(s.config.signing_secret, s.file_keys.binding, s.config.enrolled_file_id.?);
+                try s.connection.backend.native_docstore.?.putCatalogRecord(enrollment_record, &tag);
+                s.config.enrollment = .{ .confirmed = tag };
+            }
+            var key: record.DataKey = undefined;
+            defer std.crypto.secureZero(u8, &key);
+            try io.randomSecure(&key);
+            const encoded = try record.seal(a, io, field_provider, s.keyIdentity(), &key);
+            defer a.free(encoded);
+            if (config.provision_field_wrapping_key_id) |expected| {
+                if (!std.mem.eql(u8, (try record.decode(encoded)).key_id, expected)) return error.InvalidProtectedFieldPolicy;
+            }
+            try s.connection.backend.native_docstore.?.putCatalogRecord(s.catalogKey(), encoded);
+            try s.connection.db.sync(true);
+        }
+        try std.Io.Dir.cwd().renamePreserve(candidate, .cwd(), path, io);
+        try fs.syncDirPortable(io, parent);
+        return try mount(s, path, false);
+    }
+
+    pub fn open(a: A, io: std.Io, path: []const u8, config: Config, read_only: bool) !*Table {
+        return openWithSchema(a, io, path, config, read_only, null);
+    }
+
+    fn openWithSchema(a: A, io: std.Io, path: []const u8, config: Config, read_only: bool, schema: ?[]const u8) !*Table {
+        if (config.enrollment == .issue or config.enrollment == .reserved) return error.InvalidProtectedFieldPolicy;
+        const s = try State.allocate(a, io, config, schema);
+        errdefer s.destroy();
+        return try mount(s, path, read_only);
+    }
+
+    fn mount(s: *State, path: []const u8, read_only: bool) !*Table {
+        s.connection = try db.Connection.openWithOptions(s.alloc, path, if (read_only) .query_readonly else .writer, .{
+            .file_key_provider = s.file_keys.scoped(),
+            .file_cipher = s.config.file_cipher,
+        });
+        errdefer s.connection.close();
+        if (s.schema_bytes) |expected| {
+            const stored = (try s.connection.db.getSchemaJson(s.alloc)) orelse return error.InvalidProtectedColumnPolicy;
+            defer s.alloc.free(stored);
+            if (!std.mem.eql(u8, expected, stored) or !s.connection.db.usesRelationalStorage()) return error.InvalidProtectedColumnPolicy;
+        }
+        try s.setFileIdentity();
+        if (s.config.enrollment == .confirmed) {
+            const saved = try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.alloc, enrollment_record) orelse return error.InvalidProtectedFieldPolicy;
+            defer s.alloc.free(saved);
+            if (saved.len != 32 or !std.crypto.timing_safe.eql([32]u8, saved[0..32].*, s.config.enrollment.confirmed)) return error.InvalidProtectedFieldPolicy;
+        }
+        if (try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.alloc, rekey_fence)) |fence| {
+            defer s.alloc.free(fence);
+            if (fence.len != 0 and fence.len != 16) return error.CorruptInput;
+            s.frozen.store(fence.len != 0, .release);
+        }
+        s.wrapped = try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.alloc, s.catalogKey()) orelse return error.ProtectedFieldKeyRequired;
+        const encoded = try record.decode(s.wrapped);
+        if (!encoded.identity.eql(s.keyIdentity())) return error.CorruptInput;
+        return @ptrCast(s);
+    }
+
+    pub fn close(self: *Table) void {
+        const s = self.state();
+        s.connection.close();
+        s.destroy();
+    }
+
+    /// Rewrap the existing private data key under the operator-selected active
+    /// wrapping key in the mounted field provider. Row keys, ciphertext, and
+    /// index pages remain valid. A verified completed retry returns false.
+    pub fn rewrapFieldKey(self: *Table, operator_secret: []const u8, target_id: []const u8) !bool {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        return s.rewrapField(s.config.field_keys orelse return error.ProtectedFieldKeyRequired, target_id);
+    }
+
+    /// The destination provider is borrowed for the rewrap. The mounted
+    /// provider must continue to unwrap all keys used by this table.
+    pub fn rewrapFieldKeyTo(self: *Table, operator_secret: []const u8, destination: record.KeyProvider, target_id: []const u8) !bool {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        return s.rewrapField(destination, target_id);
+    }
+
+    /// Compare the authenticated disk envelope and prove the provider can
+    /// unlock it now. A mounted page key alone cannot acknowledge a retry.
+    pub fn fileUsesWrappingKey(self: *Table, operator_secret: []const u8, target_id: []const u8) !bool {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        try contract.validateName(target_id);
+        var generation = try s.authenticatedGeneration();
+        defer generation.deinit(s.alloc);
+        return std.mem.eql(u8, try State.fileWrappingId(generation.envelope), target_id);
+    }
+
+    pub const RekeyProgress = struct { rows_copied: u64, complete: bool };
+    pub const FenceMode = enum { install, verify, release };
+    const rekey_fence = "\x00antfly/protected-field/source-fence/v1";
+    const rekey_checkpoint = "\x00antfly/protected-field/rekey-progress/v1";
+    const replica_import_checkpoint = "\x00antfly/protected-field/replica-import-progress/v1";
+    // The checkpoint is stored only in the encrypted successor. Its cursor
+    // is the exact binary row identity, including embedded zero bytes.
+    const progress_header = 16 + 16 + 8 + 1;
+    const replica_rows_magic = "AFLTR001";
+
+    fn replicaRowsManifest(owner: *const State, receipt: ?db_types.OrderedApplyReceipt) [56]u8 {
+        const pos: db_types.OrderedApplyReceipt = receipt orelse .{ .term = 0, .index = 0 };
+        var manifest: [56]u8 = undefined;
+        manifest[0..8].* = replica_rows_magic.*;
+        manifest[8..40].* = owner.policy_digest;
+        std.mem.writeInt(u64, manifest[40..48], pos.term, .little);
+        std.mem.writeInt(u64, manifest[48..56], pos.index, .little);
+        return manifest;
+    }
+
+    fn replicaProofBytes(proof: ?ColumnTable.OutcomeProof) [34]u8 {
+        var bytes: [34]u8 = @splat(0);
+        if (proof) |value| {
+            bytes[0] = 1;
+            bytes[1..33].* = value.digest;
+            bytes[33] = @backingInt(value.outcome);
+        }
+        return bytes;
+    }
+
+    /// Emit the logical primary rows into a scoped authenticated stream.
+    /// Only the fresh stream key is wrapped for transfer. The donor's file
+    /// and field data keys stay in its native owner.
+    pub fn exportReplicaRows(self: *Table, operator_secret: []const u8, expected: ?db_types.OrderedApplyReceipt, provider: record.KeyProvider, identity: record.Identity, output: *std.Io.Writer) !void {
+        const source = self.state();
+        try requireOperator(source.config.signing_secret, operator_secret);
+        if (source.config.replica == null or source.config.enrollment != .confirmed or db.openModeCanWrite(source.connection.open_mode))
+            return error.InvalidProtectedFieldPolicy;
+        const receipt = try self.replicaArchiveReceipt();
+        const position = if (receipt) |covered| covered.position else null;
+        if (!std.meta.eql(position, expected)) return error.SourceFileChanged;
+        var manifest: [90]u8 = undefined;
+        manifest[0..56].* = replicaRowsManifest(source, expected);
+        manifest[56..90].* = replicaProofBytes(if (receipt) |covered| covered.proof else null);
+        const codec = @import("../encrypted_backup.zig");
+        var sealer = try codec.Sealer.initScoped(source.alloc, source.io, provider, identity, &manifest, output);
+        defer sealer.deinit(source.alloc);
+        const out = &sealer.interface;
+        var last: [1024]u8 = undefined;
+        var after: []const u8 = "";
+        const limit: u32 = 128;
+        while (true) {
+            var page = try source.connection.db.scan(source.alloc, after, "", .{ .resume_from_key = after.len != 0, .limit = limit });
+            defer page.deinit(source.alloc);
+            for (page.hashes) |entry| try writeReplicaRow(source, entry.id, out);
+            if (page.hashes.len < limit) break;
+            const key = page.hashes[page.hashes.len - 1].id;
+            @memcpy(last[0..key.len], key);
+            after = last[0..key.len];
+        }
+        try out.writeInt(u32, 0, .little);
+        if (source.schema_bytes != null and expected != null) {
+            try ColumnTable.writeReplicaMarkers(source, ColumnTable.outcome_key_prefix, expected.?, out);
+            try ColumnTable.writeReplicaMarkers(source, ColumnTable.operation_key_prefix, expected.?, out);
+        }
+        try sealer.finish();
+    }
+
+    /// Open the captured encrypted inode on a private staging lane. Row
+    /// streaming reads a stable receipt even as the live file advances.
+    pub fn exportReplicaCheckpoint(self: *Table, operator_secret: []const u8, expected: ?db_types.OrderedApplyReceipt, provider: record.KeyProvider, identity: record.Identity, destination: []const u8) !void {
+        const source = self.state();
+        const parent = std.fs.path.dirname(destination) orelse ".";
+        const staging = try StagedFile.init(source.alloc, source.io, parent);
+        defer staging.deinit();
+        try self.copyReplicaArchiveSnapshot(operator_secret, staging.path, expected);
+        const checkpoint = try openWithSchema(source.alloc, source.io, staging.path, source.config, true, source.schema_bytes);
+        defer checkpoint.close();
+        const output = try std.Io.Dir.cwd().createFile(source.io, destination, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+        errdefer std.Io.Dir.cwd().deleteFile(source.io, destination) catch {};
+        defer output.close(source.io);
+        var buffer: [32 * 1024]u8 = undefined;
+        var stream = output.writer(source.io, &buffer);
+        try checkpoint.exportReplicaRows(operator_secret, expected, provider, identity, &stream.interface);
+        try stream.end();
+        try output.sync(source.io);
+    }
+
+    /// Import to an empty private enrollment. A caller discards the staged
+    /// file after any failure and publishes the completed checkpoint with its
+    /// matching projection through the Raft owner.
+    pub fn importReplicaRows(self: *Table, operator_secret: []const u8, expected: ?db_types.OrderedApplyReceipt, provider: record.KeyProvider, identity: record.Identity, input: *std.Io.Reader, max_plaintext_bytes: u64) !u64 {
+        const target = self.state();
+        const a = target.alloc;
+        try requireOperator(target.config.signing_secret, operator_secret);
+        if (target.config.replica == null or target.config.enrollment != .confirmed or
+            !db.openModeCanWrite(target.connection.open_mode) or target.frozen.load(.acquire)) return error.InvalidProtectedFieldPolicy;
+        if (try self.orderedApplyReceipt() != null) return error.InvalidManagedApplyIdentity;
+        {
+            var first = try target.connection.db.scan(a, "", "", .{ .limit = 1 });
+            defer first.deinit(a);
+            if (first.hashes.len != 0) return error.InvalidManagedApplyIdentity;
+        }
+        const codec = @import("../encrypted_backup.zig");
+        var opener = try codec.Opener.initScoped(a, provider, input, identity, max_plaintext_bytes);
+        defer opener.deinit(a);
+        const header = replicaRowsManifest(target, expected);
+        const manifest = opener.manifest.bytes;
+        if (manifest.len != header.len + 34 or !std.mem.eql(u8, manifest[0..header.len], &header)) return error.InvalidManagedApplyIdentity;
+        var reader: ReplicaRowsReader = .{ .opener = &opener };
+        var pending: RekeyBatch = .{ .alloc = a, .target = target };
+        defer pending.deinit();
+        var key: [1024]u8 = undefined;
+        var last: [1024]u8 = undefined;
+        var last_len: usize = 0;
+        var rows: u64 = 0;
+        while (true) {
+            const size = try reader.int(u32);
+            if (size == 0) break;
+            if (size > key.len) return error.InvalidProtectedDocumentKey;
+            const row = key[0..size];
+            try reader.read(row);
+            try checkRow(row);
+            if (std.mem.order(u8, last[0..last_len], row) != .lt) return error.CorruptInput;
+            try readReplicaRow(&reader, &pending, row);
+            @memcpy(last[0..row.len], row);
+            last_len = row.len;
+            rows = try std.math.add(u64, rows, 1);
+        }
+        try pending.flush();
+        if (target.schema_bytes != null and expected != null) {
+            try ColumnTable.readReplicaMarkers(target, ColumnTable.outcome_key_prefix, expected.?, &reader);
+            try ColumnTable.readReplicaMarkers(target, ColumnTable.operation_key_prefix, expected.?, &reader);
+        }
+        if (reader.pending.len != 0 or try opener.nextFrame() != null) return error.CorruptInput;
+        const proof = if (target.schema_bytes != null and expected != null) present: {
+            var read = try target.connection.db.core.store.beginReadTxn();
+            defer read.abort();
+            break :present try ColumnTable.readOutcomeProof(&read, &ColumnTable.outcomeKey(expected.?.index), expected.?.term);
+        } else null;
+        if (!std.mem.eql(u8, manifest[header.len..], &replicaProofBytes(proof))) return error.InvalidManagedApplyIdentity;
+        try target.connection.db.sync(true);
+        if (expected) |receipt| try recordImportedPosition(target, receipt);
+        return rows;
+    }
+
+    /// Build a private successor for this confirmed enrollment. Keep the
+    /// file ID expected by metadata and generate fresh file and field keys.
+    /// The caller coordinates publication with the matching Raft projection.
+    pub fn stageReplicaCheckpoint(self: *Table, operator_secret: []const u8, expected: ?ColumnTable.AppliedReceipt, provider: record.KeyProvider, identity: record.Identity, input: *std.Io.Reader, max_plaintext_bytes: u64, destination: []const u8) !void {
+        try self.stageReplicaCheckpointWithKeys(operator_secret, expected, provider, identity, input, max_plaintext_bytes, destination, null);
+    }
+
+    /// Stage with the providers and IDs selected by an authorized rotation.
+    pub fn stageReplicaCheckpointWithKeys(self: *Table, operator_secret: []const u8, expected: ?ColumnTable.AppliedReceipt, provider: record.KeyProvider, identity: record.Identity, input: *std.Io.Reader, max_plaintext_bytes: u64, destination: []const u8, wrapping: ?ReplicaCheckpointKeys) !void {
+        const owner = self.state();
+        try requireOperator(owner.config.signing_secret, operator_secret);
+        if (owner.config.replica == null or owner.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
+        const file_id = owner.config.enrolled_file_id orelse return error.InvalidProtectedFieldPolicy;
+        const commitment = try key_policy.ManagedFileExpectation.init(operator_secret, owner.file_keys.binding, file_id);
+        var successor_config = owner.config;
+        if (wrapping) |keys| {
+            try contract.validateName(keys.file_key_id);
+            try contract.validateName(keys.field_key_id);
+            successor_config.file_keys = keys.file;
+            successor_config.field_keys = keys.field;
+            successor_config.file_wrapping_key_id = keys.file_key_id;
+            successor_config.provision_field_wrapping_key_id = keys.field_key_id;
+        }
+        var provision_config = successor_config;
+        provision_config.enrolled_file_id = null;
+        provision_config.enrollment = .{ .reserved = .{
+            .file_id = file_id,
+            .tag = enrollmentTag(.reservation, operator_secret, owner.file_keys.binding, file_id),
+            .installed_digest = commitment.installed_digest,
+        } };
+        const parent = std.fs.path.dirname(destination) orelse ".";
+        const staging = try StagedFile.init(owner.alloc, owner.io, parent);
+        defer staging.deinit();
+        {
+            const target = try createWithSchema(owner.alloc, owner.io, staging.path, provision_config, owner.schema_bytes);
+            defer target.close();
+            const position = if (expected) |receipt| receipt.position else null;
+            _ = try target.importReplicaRows(operator_secret, position, provider, identity, input, max_plaintext_bytes);
+        }
+        const wrapping_ids: ReplicaCheckpointWrapping = if (wrapping) |keys| .{ .require_ids = .{ .file = keys.file_key_id, .field = keys.field_key_id } } else .none;
+        if (!std.meta.eql(try verifyReplicaCheckpointWithConfig(owner, operator_secret, staging.path, successor_config, wrapping_ids), expected))
+            return error.InvalidManagedApplyIdentity;
+        try std.Io.Dir.cwd().renamePreserve(staging.path, .cwd(), destination, owner.io);
+        fs.syncDirPortable(owner.io, parent) catch return error.OutcomeUnknown;
+    }
+
+    pub fn verifyReplicaCheckpoint(self: *Table, operator_secret: []const u8, path: []const u8, wrapping: ReplicaCheckpointWrapping) !?ColumnTable.AppliedReceipt {
+        const owner = self.state();
+        try requireOperator(owner.config.signing_secret, operator_secret);
+        if (owner.config.replica == null or owner.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
+        return verifyReplicaCheckpointWithConfig(owner, operator_secret, path, owner.config, wrapping);
+    }
+
+    fn verifyReplicaCheckpointWithConfig(owner: *const State, operator_secret: []const u8, path: []const u8, config: Config, wrapping: ReplicaCheckpointWrapping) !?ColumnTable.AppliedReceipt {
+        const target = try openWithSchema(owner.alloc, owner.io, path, config, true, owner.schema_bytes);
+        defer target.close();
+        _ = try target.verifiedArchiveFileIdWithWrapping(operator_secret, wrapping);
+        return target.replicaArchiveReceipt();
+    }
+
+    fn recordImportedPosition(target: *State, receipt: db_types.OrderedApplyReceipt) !void {
+        const receipts = @import("../db/apply_receipts.zig");
+        var encoded: [receipts.ordered_apply_receipt_value_len]u8 = undefined;
+        const entry = receipts.orderedApplyReceiptWrite(receipt, &encoded);
+        try target.connection.db.core.store.put(entry.key, entry.value);
+        try target.connection.db.sync(true);
+    }
+
+    const ReplicaRowsReader = struct {
+        opener: *@import("../encrypted_backup.zig").Opener,
+        pending: []const u8 = &.{},
+
+        fn read(self: *ReplicaRowsReader, output: []u8) !void {
+            var remaining = output;
+            while (remaining.len != 0) {
+                if (self.pending.len == 0) self.pending = (try self.opener.nextFrame()) orelse return error.EndOfStream;
+                const count = @min(remaining.len, self.pending.len);
+                @memcpy(remaining[0..count], self.pending[0..count]);
+                remaining = remaining[count..];
+                self.pending = self.pending[count..];
+            }
+        }
+
+        fn int(self: *ReplicaRowsReader, comptime T: type) !T {
+            var bytes: [@sizeOf(T)]u8 = undefined;
+            try self.read(&bytes);
+            return std.mem.readInt(T, &bytes, .little);
+        }
+    };
+
+    fn readReplicaRow(reader: *ReplicaRowsReader, pending: *RekeyBatch, row: []const u8) !void {
+        const a = pending.alloc;
+        const target = pending.target;
+        const version = try reader.int(u64);
+        const ttl_source: ?i128 = switch (try reader.int(u8)) {
+            0 => null,
+            1 => try reader.int(i128),
+            else => return error.CorruptInput,
+        };
+        const length = try reader.int(u32);
+        if (length == 0 or length > 2 * max_document) return error.CorruptInput;
+        const skeleton = try a.alloc(u8, length);
+        defer a.free(skeleton);
+        try reader.read(skeleton);
+        var parsed = try parseDocument(a, skeleton, 2 * max_document, target.config.policy.nested());
+        defer parsed.deinit();
+        for (target.config.policy.paths()) |path| {
+            const field = (locateField(&parsed.value, path) orelse return error.CorruptInput).value;
+            if (field.* != .null) return error.CorruptInput;
+            const size = try reader.int(u32);
+            if (size > max_string) return error.ProtectedFieldTooLarge;
+            var private: record.SecretBytes = .{ .bytes = try a.alloc(u8, size) };
+            defer private.deinit(a);
+            try reader.read(private.bytes);
+            field.* = .{ .string = try target.seal(parsed.arena.allocator(), row, target.fieldContext(path), private.bytes) };
+        }
+        const encoded = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+        try pending.append(row, encoded, version, ttl_source);
+    }
+
+    fn writeReplicaRow(source: *State, row: []const u8, out: *std.Io.Writer) !void {
+        try checkRow(row);
+        const a = source.alloc;
+        const options: @import("../db/types.zig").LookupOptions = .{
+            .include_all_fields = true,
+            // Document lookups return their stored version with the primary
+            // observation. The relational path reads the version itself.
+            .include_primary_version = source.schema_bytes == null,
+            .prefer_stored_relational_version = source.schema_bytes != null,
+        };
+        var saved = (try source.connection.db.lookup(a, row, options)) orelse return error.SourceFileChanged;
+        defer saved.deinit(a);
+        const version = saved.version orelse return error.CorruptInput;
+        const ttl = try @import("../ttl.zig").readSourceTimestamp(source.connection.db.core.store, a, row);
+        var parsed = try parseDocument(a, saved.json, 2 * max_document, source.config.policy.nested());
+        defer parsed.deinit();
+        const paths = source.config.policy.paths();
+        var ciphertext: [definition.max_protected_fields][]const u8 = undefined;
+        for (paths, ciphertext[0..paths.len]) |path, *encoded| {
+            const field = (locateField(&parsed.value, path) orelse return error.CorruptInput).value;
+            if (field.* != .string) return error.CorruptInput;
+            encoded.* = field.string;
+            field.* = .null;
+        }
+        const skeleton = try std.json.Stringify.valueAlloc(parsed.arena.allocator(), parsed.value, .{});
+        try out.writeInt(u32, @intCast(row.len), .little);
+        try out.writeAll(row);
+        try out.writeInt(u64, version, .little);
+        try out.writeByte(@intFromBool(ttl != null));
+        if (ttl) |origin| try out.writeInt(i128, origin, .little);
+        try out.writeInt(u32, @intCast(skeleton.len), .little);
+        try out.writeAll(skeleton);
+        for (paths, ciphertext[0..paths.len]) |path, encoded| {
+            var private = try source.unseal(a, row, source.fieldContext(path), encoded);
+            defer private.deinit(a);
+            try out.writeInt(u32, @intCast(private.bytes.len), .little);
+            try out.writeAll(private.bytes);
+        }
+    }
+
+    pub fn verifyFieldWrapper(self: *Table, operator_secret: []const u8, expected: []const u8) !void {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        const field = try s.authenticatedFieldRecord();
+        defer s.alloc.free(field);
+        if (!std.mem.eql(u8, (try record.decode(field)).key_id, expected)) return error.InvalidProtectedFieldPolicy;
+    }
+
+    /// The owner holds the sole writer handle. Anchor the freeze to the source
+    /// image itself so maintenance commits and cold opens keep the cut valid.
+    pub fn fieldRekeyFence(self: *Table, secret: []const u8, successor: [16]u8, mode: FenceMode) !void {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, secret);
+        s.rekey_mutex.lockUncancelable(s.io);
+        defer s.rekey_mutex.unlock(s.io);
+        try updateRekeyFence(s, successor, mode);
+    }
+
+    fn updateRekeyFence(s: *State, successor: [16]u8, mode: FenceMode) !void {
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        const store = s.connection.backend.native_docstore.?;
+        const saved = try store.getCatalogRecordAlloc(s.alloc, rekey_fence);
+        defer if (saved) |bytes| s.alloc.free(bytes);
+        const frozen = if (saved) |bytes| bytes.len != 0 else false;
+        if (frozen and !std.mem.eql(u8, saved.?, &successor)) return error.SourceFileChanged;
+        if (mode == .verify and (!frozen or s.rekey_fence_sync_pending)) return error.SourceFileChanged;
+        if ((mode == .install and !frozen) or (mode == .release and frozen)) {
+            s.frozen.store(true, .release);
+            s.rekey_fence_sync_pending = true;
+            try store.putCatalogRecord(rekey_fence, if (mode == .release) "" else &successor);
+        }
+        // A retry may see a record written before a failed sync.
+        if (mode != .verify and s.rekey_fence_sync_pending) {
+            try s.connection.db.sync(true);
+            s.rekey_fence_sync_pending = false;
+        }
+        s.frozen.store(mode != .release, .release);
+    }
+
+    /// Copy a bounded page from the fenced source into an independently
+    /// enrolled successor. A crash can leave a prefix copied before its
+    /// checkpoint. Authenticate such rows and preserve their write versions.
+    pub fn copyFieldRekeyPage(self: *Table, destination: *Table, operator_secret: []const u8, limit: u32) !RekeyProgress {
+        const source = self.state();
+        const target = destination.state();
+        try requireOperator(source.config.signing_secret, operator_secret);
+        try requireOperator(target.config.signing_secret, operator_secret);
+        if (!std.mem.eql(u8, &source.file_keys.binding, &target.file_keys.binding)) return error.InvalidProtectedFieldPolicy;
+        const source_id = source.config.enrolled_file_id orelse return error.InvalidProtectedFieldPolicy;
+        const target_id = target.config.enrolled_file_id orelse return error.InvalidProtectedFieldPolicy;
+        if (std.mem.eql(u8, &source_id, &target_id)) return error.InvalidProtectedFieldPolicy;
+        source.rekey_mutex.lockUncancelable(source.io);
+        defer source.rekey_mutex.unlock(source.io);
+        try updateRekeyFence(source, target_id, .verify);
+        return copyRekeyRowsPage(source, target, limit, null);
+    }
+
+    /// Reseal rows from a verified read-only checkpoint into a private,
+    /// independently enrolled replica. The transfer manifest supplies the
+    /// primary image digest and selected receipt. Replay metadata is installed
+    /// separately, before the caller publishes the staged replica.
+    pub fn copyReplicaImportPage(self: *Table, destination: *Table, source_secret: []const u8, target_secret: []const u8, image_digest: [32]u8, expected: ?db_types.OrderedApplyReceipt, limit: u32) !RekeyProgress {
+        try self.requireReplicaImport(destination, source_secret, target_secret, image_digest, expected);
+        if (try destination.orderedApplyReceipt() != null) return error.InvalidProtectedFieldPolicy;
+        return copyRekeyRowsPage(self.state(), destination.state(), limit, image_digest);
+    }
+
+    fn requireReplicaImport(self: *Table, destination: *Table, source_secret: []const u8, target_secret: []const u8, image_digest: [32]u8, expected: ?db_types.OrderedApplyReceipt) !void {
+        const source = self.state();
+        const target = destination.state();
+        try requireOperator(source.config.signing_secret, source_secret);
+        try requireOperator(target.config.signing_secret, target_secret);
+        const donor = source.config.replica orelse return error.InvalidProtectedFieldPolicy;
+        const recipient = target.config.replica orelse return error.InvalidProtectedFieldPolicy;
+        if (source.config.enrollment != .confirmed or target.config.enrollment != .confirmed or
+            db.openModeCanWrite(source.connection.open_mode) or !std.meta.eql(donor.group, recipient.group) or
+            std.mem.eql(u8, &donor.store_enrollment, &recipient.store_enrollment) or
+            !std.mem.eql(u8, &source.policy_digest, &target.policy_digest) or std.mem.allEqual(u8, &image_digest, 0))
+            return error.InvalidProtectedFieldPolicy;
+        const receipt = try self.orderedApplyReceipt();
+        if (!std.meta.eql(receipt, expected)) return error.SourceFileChanged;
+        if (!db.openModeCanWrite(target.connection.open_mode)) return error.ReadOnly;
+    }
+
+    /// Finish a private import. The ordered cursor becomes durable only after
+    /// the row copy and all replay metadata commits have succeeded.
+    pub fn finishReplicaImport(self: *Table, destination: *Table, source_secret: []const u8, target_secret: []const u8, image_digest: [32]u8, expected: ?db_types.OrderedApplyReceipt) !void {
+        try self.requireReplicaImport(destination, source_secret, target_secret, image_digest, expected);
+        const source = self.state();
+        const target = destination.state();
+        const source_id = source.config.enrolled_file_id orelse return error.InvalidManagedApplyIdentity;
+        const target_id = target.config.enrolled_file_id orelse return error.InvalidManagedApplyIdentity;
+        const saved = (try target.connection.backend.native_docstore.?.getCatalogRecordAlloc(target.alloc, replica_import_checkpoint)) orelse return error.InvalidManagedApplyIdentity;
+        defer target.alloc.free(saved);
+        if (saved.len < progress_header + 32 or saved.len > progress_header + 32 + 1024 or saved[40] != 1 or
+            !std.mem.eql(u8, saved[0..16], &source_id) or !std.mem.eql(u8, saved[16..32], &target_id) or
+            !std.mem.eql(u8, saved[progress_header..][0..32], &image_digest)) return error.InvalidManagedApplyIdentity;
+        const position = expected orelse return;
+        const source_receipt = try self.replicaArchiveReceipt();
+        if (try destination.replicaArchiveReceipt()) |current| {
+            if (!std.meta.eql(source_receipt, @as(?ColumnTable.AppliedReceipt, current))) return error.InvalidManagedApplyIdentity;
+            try target.connection.db.sync(true);
+            return;
+        }
+        if (source.schema_bytes != null) {
+            try ColumnTable.copyReplicaMarkers(source, target, ColumnTable.outcome_key_prefix, position);
+            try ColumnTable.copyReplicaMarkers(source, target, ColumnTable.operation_key_prefix, position);
+        }
+        try target.connection.db.sync(true);
+        try recordImportedPosition(target, position);
+        const restored = try destination.replicaArchiveReceipt();
+        if (!std.meta.eql(source_receipt, restored)) return error.InvalidManagedApplyIdentity;
+    }
+
+    fn copyRekeyRowsPage(source: *State, target: *State, limit: u32, image_digest: ?[32]u8) !RekeyProgress {
+        const source_id = source.config.enrolled_file_id orelse return error.InvalidProtectedFieldPolicy;
+        const target_id = target.config.enrolled_file_id orelse return error.InvalidProtectedFieldPolicy;
+        if (limit == 0 or limit > 256 or std.mem.eql(u8, &source_id, &target_id)) return error.InvalidProtectedFieldPolicy;
+        if (!db.openModeCanWrite(target.connection.open_mode)) return error.ReadOnly;
+
+        const progress_key = if (image_digest != null) replica_import_checkpoint else rekey_checkpoint;
+        const header_size: usize = progress_header + @as(usize, if (image_digest != null) 32 else 0);
+        const store = target.connection.backend.native_docstore.?;
+        const retained = try store.getCatalogRecordAlloc(source.alloc, progress_key);
+        defer if (retained) |bytes| source.alloc.free(bytes);
+        var rows: u64 = 0;
+        var after: []const u8 = "";
+        if (retained) |bytes| {
+            if (bytes.len < header_size or bytes.len > header_size + 1024 or
+                !std.mem.eql(u8, bytes[0..16], &source_id) or !std.mem.eql(u8, bytes[16..32], &target_id) or bytes[40] > 1) return error.CorruptInput;
+            if (image_digest) |digest| {
+                if (!std.mem.eql(u8, &digest, bytes[progress_header..header_size])) return error.SourceFileChanged;
+            }
+            rows = std.mem.readInt(u64, bytes[32..40], .little);
+            after = bytes[header_size..];
+            if ((rows == 0) != (after.len == 0)) return error.CorruptInput;
+            if (bytes[40] == 1) {
+                try target.connection.db.sync(true);
+                return .{ .rows_copied = rows, .complete = true };
+            }
+        }
+        // One lookahead identity avoids an empty final publication call. A
+        // target range seek locates the prefix written before an interrupted
+        // checkpoint, instead of doing a target lookup for every fresh row.
+        const options: @import("../db/types.zig").ScanOptions = .{ .resume_from_key = after.len != 0, .limit = limit + 1 };
+        var page = try source.connection.db.scan(source.alloc, after, "", options);
+        defer page.deinit(source.alloc);
+        var previous = try target.connection.db.scan(source.alloc, after, "", options);
+        defer previous.deinit(source.alloc);
+        if (previous.hashes.len > page.hashes.len) return error.InvalidProtectedFieldPolicy;
+        for (previous.hashes, page.hashes[0..previous.hashes.len]) |found, wanted| {
+            if (!std.mem.eql(u8, found.id, wanted.id)) return error.InvalidProtectedFieldPolicy;
+        }
+        var pending: RekeyBatch = .{ .alloc = source.alloc, .target = target };
+        defer pending.deinit();
+        const count = @min(page.hashes.len, limit);
+        for (page.hashes[0..count], 0..) |entry, i| {
+            try checkRow(entry.id);
+            try copyRekeyRow(source, &pending, entry.id, i < previous.hashes.len);
+            after = entry.id;
+        }
+        try pending.flush();
+        rows = try std.math.add(u64, rows, count);
+        const complete = count == page.hashes.len;
+        var next: [progress_header + 32 + 1024]u8 = undefined;
+        next[0..16].* = source_id;
+        next[16..32].* = target_id;
+        std.mem.writeInt(u64, next[32..40], rows, .little);
+        next[40] = @intFromBool(complete);
+        if (image_digest) |digest| next[progress_header..][0..32].* = digest;
+        @memcpy(next[header_size..][0..after.len], after);
+        try store.putCatalogRecord(progress_key, next[0 .. header_size + after.len]);
+        try target.connection.db.sync(true);
+        return .{ .rows_copied = rows, .complete = complete };
+    }
+
+    // Keep only ciphertext between row transforms. Replay metadata lets a
+    // single storage commit restore distinct versions in any primary-key order.
+    const RekeyBatch = struct {
+        alloc: A,
+        target: *State,
+        writes: std.ArrayListUnmanaged(@import("../db/types.zig").BatchWrite) = .empty,
+        versions: std.StringHashMapUnmanaged(u64) = .empty,
+        ttl_sources: std.StringHashMapUnmanaged(i128) = .empty,
+        bytes: usize = 0,
+        const max_bytes = 2 * 1024 * 1024;
+
+        fn releaseRows(self: *RekeyBatch) void {
+            for (self.writes.items) |write| {
+                self.alloc.free(write.key);
+                self.alloc.free(write.value);
+            }
+            self.writes.clearRetainingCapacity();
+            self.versions.clearRetainingCapacity();
+            self.ttl_sources.clearRetainingCapacity();
+            self.bytes = 0;
+        }
+
+        fn deinit(self: *RekeyBatch) void {
+            self.releaseRows();
+            self.writes.deinit(self.alloc);
+            self.versions.deinit(self.alloc);
+            self.ttl_sources.deinit(self.alloc);
+        }
+
+        fn append(self: *RekeyBatch, key: []const u8, ciphertext: []u8, version: u64, ttl_source: ?i128) !void {
+            errdefer self.alloc.free(ciphertext);
+            const bytes = ciphertext.len + key.len;
+            if (self.bytes + bytes > max_bytes) try self.flush();
+            const owned_key = try self.alloc.dupe(u8, key);
+            errdefer self.alloc.free(owned_key);
+            try self.versions.putNoClobber(self.alloc, owned_key, version);
+            if (ttl_source) |origin| try self.ttl_sources.putNoClobber(self.alloc, owned_key, origin);
+            try self.writes.append(self.alloc, .{ .key = owned_key, .value = ciphertext });
+            self.bytes += bytes;
+        }
+
+        fn flush(self: *RekeyBatch) !void {
+            if (self.writes.items.len == 0) return;
+            try self.target.connection.db.batchInternal(.{ .writes = self.writes.items, .sync_level = .write }, null, .{
+                .restore_timestamps = &self.versions,
+                .restore_ttl_sources = &self.ttl_sources,
+                .preserve_logical_values = true,
+            });
+            self.releaseRows();
+        }
+    };
+
+    fn copyRekeyRow(source: *State, pending: *RekeyBatch, row: []const u8, already_copied: bool) !void {
+        const target = pending.target;
+        const a = source.alloc;
+        const options: @import("../db/types.zig").LookupOptions = .{
+            .include_all_fields = true,
+            .include_primary_version = true,
+            .prefer_stored_relational_version = source.schema_bytes != null and source.config.replica != null,
+        };
+        var saved = (try source.connection.db.lookup(a, row, options)) orelse return error.SourceFileChanged;
+        defer saved.deinit(a);
+        const version = saved.version orelse return error.CorruptInput;
+        const ttl = @import("../ttl.zig");
+        const ttl_source = try ttl.readSourceTimestamp(source.connection.db.core.store, a, row);
+        var parsed = try parseDocument(a, saved.json, 2 * max_document, source.config.policy.nested());
+        defer parsed.deinit();
+        var prior_doc: ?std.json.Parsed(std.json.Value) = null;
+        defer if (prior_doc) |*other| other.deinit();
+        if (already_copied) {
+            var prior = (try target.connection.db.lookup(a, row, options)) orelse return error.SourceFileChanged;
+            defer prior.deinit(a);
+            if (prior.version != version or ttl_source != try ttl.readSourceTimestamp(target.connection.db.core.store, a, row)) return error.InvalidProtectedFieldPolicy;
+            prior_doc = try parseDocument(a, prior.json, 2 * max_document, target.config.policy.nested());
+        }
+        for (source.config.policy.paths()) |path| {
+            const field = (locateField(&parsed.value, path) orelse return error.CorruptInput).value;
+            if (field.* != .string) return error.CorruptInput;
+            var private = try source.unseal(a, row, source.fieldContext(path), field.string);
+            defer private.deinit(a);
+            if (prior_doc) |*other| {
+                const copy = (locateField(&other.value, path) orelse return error.CorruptInput).value;
+                if (copy.* != .string) return error.CorruptInput;
+                var verified = try target.unseal(a, row, target.fieldContext(path), copy.string);
+                defer verified.deinit(a);
+                if (!std.mem.eql(u8, verified.bytes, private.bytes)) return error.InvalidProtectedFieldPolicy;
+                field.* = copy.*;
+            } else {
+                const sealed = try target.seal(parsed.arena.allocator(), row, target.fieldContext(path), private.bytes);
+                field.* = .{ .string = sealed };
+            }
+        }
+        if (prior_doc) |other| {
+            if (!@import("../../api/json_helpers.zig").jsonValuesEqual(parsed.value, other.value))
+                return error.InvalidProtectedFieldPolicy;
+            return;
+        }
+        const encoded = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+        try pending.append(row, encoded, version, ttl_source);
+    }
+
+    /// Read both enrolled key envelopes and prove current control of their
+    /// providers before publishing this physical identity in the catalog.
+    pub fn confirmEnrollment(self: *Table, operator_secret: []const u8) ![16]u8 {
+        return self.confirmEnrollmentWithWrapping(operator_secret, .none);
+    }
+
+    pub const ReplicaCheckpointWrapping = union(enum) {
+        none,
+        require_ids: ReplicaCheckpointWrappingIds,
+        require_digest: [32]u8,
+    };
+
+    fn confirmEnrollmentWithWrapping(self: *Table, operator_secret: []const u8, wrapping: ReplicaCheckpointWrapping) ![16]u8 {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        var generation = try s.authenticatedGeneration();
+        defer generation.deinit(s.alloc);
+        const encoded = try s.authenticatedFieldRecord();
+        defer s.alloc.free(encoded);
+        switch (wrapping) {
+            .none => {},
+            .require_ids => |ids| {
+                if (!std.mem.eql(u8, ids.file, try State.fileWrappingId(generation.envelope)) or
+                    !std.mem.eql(u8, ids.field, (try record.decode(encoded)).key_id)) return error.Forbidden;
+            },
+            .require_digest => |expected| {
+                const digest = try key_policy.managedReplicaWrappingDigest(try State.fileWrappingId(generation.envelope), (try record.decode(encoded)).key_id);
+                if (!std.crypto.timing_safe.eql([32]u8, expected, digest)) return error.Forbidden;
+            },
+        }
+        return generation.cipher.file_id;
+    }
+
+    pub fn requireReplicaWrappingDigest(self: *Table, operator_secret: []const u8, digest: [32]u8) !void {
+        _ = try self.confirmEnrollmentWithWrapping(operator_secret, .{ .require_digest = digest });
+    }
+
+    /// Reauthenticate the two active wrappers even if their unwrapped data
+    /// keys are cached. This evidence describes only the selected generation.
+    pub fn keyDependenciesJson(self: *Table, a: A, operator_secret: []const u8) ![]u8 {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        var generation = try s.authenticatedGeneration();
+        defer generation.deinit(s.alloc);
+        const field = try s.authenticatedFieldRecord();
+        defer s.alloc.free(field);
+        return std.json.Stringify.valueAlloc(a, .{
+            .file_id = std.fmt.bytesToHex(generation.cipher.file_id, .lower)[0..],
+            .policy_id = std.fmt.bytesToHex(s.config.policy.id, .lower)[0..],
+            .file_cipher = generation.cipher.suite.name(),
+            .file_wrapping_key_id = try State.fileWrappingId(generation.envelope),
+            .field_wrapping_key_id = (try record.decode(field)).key_id,
+        }, .{});
+    }
+
+    /// Capture the predecessor's wrapper identifiers from the authenticated
+    /// file. The field envelope is inside authenticated pages. Its provider
+    /// may be unavailable during a file-only rewrap.
+    pub fn generationKeyDependencies(self: *Table, a: A, operator_secret: []const u8) !GenerationKeyDependencies {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        var generation = try s.authenticatedGeneration();
+        defer generation.deinit(s.alloc);
+        const field = (try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.alloc, s.catalogKey())) orelse
+            return error.ProtectedFieldKeyRequired;
+        defer s.alloc.free(field);
+        const envelope = try record.decode(field);
+        if (!envelope.identity.eql(s.keyIdentity())) return error.CorruptInput;
+        const file_wrapping_key_id = try a.dupe(u8, try State.fileWrappingId(generation.envelope));
+        errdefer a.free(file_wrapping_key_id);
+        var envelope_digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(generation.envelope, &envelope_digest, .{});
+        return .{
+            .file_id = generation.cipher.file_id,
+            .file_cipher = generation.cipher.suite,
+            .file_wrapping_key_id = file_wrapping_key_id,
+            .field_wrapping_key_id = try a.dupe(u8, envelope.key_id),
+            .file_envelope_sha256 = envelope_digest,
+        };
+    }
+
+    pub fn verifyGenerationKeyDependencies(self: *Table, operator_secret: []const u8, expected: GenerationKeyDependencies) !std.Io.File.Stat {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        var generation = try s.authenticatedGeneration();
+        defer generation.deinit(s.alloc);
+        if (!std.mem.eql(u8, &generation.cipher.file_id, &expected.file_id) or
+            generation.cipher.suite != expected.file_cipher or
+            !std.mem.eql(u8, try State.fileWrappingId(generation.envelope), expected.file_wrapping_key_id)) return error.SourceFileChanged;
+        if (expected.file_envelope_sha256) |recorded| {
+            var actual: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(generation.envelope, &actual, .{});
+            if (!std.crypto.timing_safe.eql([32]u8, recorded, actual)) return error.SourceFileChanged;
+        }
+        const field = try s.authenticatedFieldRecord();
+        defer s.alloc.free(field);
+        if (!std.mem.eql(u8, (try record.decode(field)).key_id, expected.field_wrapping_key_id)) return error.SourceFileChanged;
+        return s.connection.backend.native_docstore.?.file.file.stat(s.io);
+    }
+
+    pub fn signedEnrollment(self: *Table, operator_secret: []const u8) !EnrollmentReceipt {
+        const id = try self.confirmEnrollment(operator_secret);
+        const s = self.state();
+        if (s.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
+        return .{ .file_id = id, .tag = s.config.enrollment.confirmed };
+    }
+
+    /// The integrity walk checks the recoverable active image using the
+    /// native store's page, tree, allocator and redo validation.
+    pub fn verifyArchiveAccess(self: *Table, operator_secret: []const u8) !void {
+        _ = try self.verifiedArchiveFileId(operator_secret);
+    }
+
+    pub fn verifiedArchiveFileId(self: *Table, operator_secret: []const u8) ![16]u8 {
+        return self.verifiedArchiveFileIdWithWrapping(operator_secret, .none);
+    }
+
+    fn verifiedArchiveFileIdWithWrapping(self: *Table, operator_secret: []const u8, wrapping: ReplicaCheckpointWrapping) ![16]u8 {
+        const id = try self.confirmEnrollmentWithWrapping(operator_secret, wrapping);
+        const checked = try self.state().connection.backend.check();
+        if (!checked.valid) return error.CorruptInput;
+        return id;
+    }
+
+    /// Copy a stable ciphertext-only child image. Publish the new path only
+    /// after a cold verification of the captured policy and both key scopes.
+    pub fn copyArchiveSnapshot(self: *Table, operator_secret: []const u8, destination: []const u8) !void {
+        return self.copyArchiveSnapshotAt(operator_secret, destination, .ordinary);
+    }
+
+    /// Export the encrypted primary image only if it contains the exact
+    /// ordered receipt selected by the caller. Null selects an empty receipt.
+    /// Check the staged image, since the source can commit during capture.
+    pub fn copyReplicaArchiveSnapshot(self: *Table, operator_secret: []const u8, destination: []const u8, expected: ?db_types.OrderedApplyReceipt) !void {
+        return self.copyArchiveSnapshotAt(operator_secret, destination, .{ .replica = expected });
+    }
+
+    const ArchiveCut = union(enum) { ordinary, replica: ?db_types.OrderedApplyReceipt };
+
+    fn replicaArchiveReceipt(self: *Table) !?ColumnTable.AppliedReceipt {
+        if (self.state().schema_bytes != null) {
+            const columns: *ColumnTable = @ptrCast(self);
+            return columns.appliedReceipt();
+        }
+        const position = (try self.orderedApplyReceipt()) orelse return null;
+        return .{ .position = position, .proof = null };
+    }
+
+    fn copyArchiveSnapshotAt(self: *Table, operator_secret: []const u8, destination: []const u8, cut: ArchiveCut) !void {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        if (s.config.field_keys == null) return error.ProtectedFieldKeyRequired;
+        const source_receipt = if (cut == .replica) receipt: {
+            if (s.config.replica == null or s.config.enrollment != .confirmed)
+                return error.InvalidProtectedFieldPolicy;
+            if (cut.replica) |expected| {
+                if (expected.term == 0 or expected.index == 0) return error.InvalidManagedApplyIdentity;
+            }
+            const read = try self.replicaArchiveReceipt();
+            const position = if (read) |value| value.position else null;
+            if (!std.meta.eql(cut.replica, position)) return error.SourceFileChanged;
+            break :receipt read;
+        } else null;
+        const parent = std.fs.path.dirname(destination) orelse ".";
+        const staging = try StagedFile.init(s.alloc, s.io, parent);
+        defer staging.deinit();
+        _ = try s.connection.backend.copyStableSnapshot(staging.path, false);
+        {
+            const candidate = try Table.openWithSchema(s.alloc, s.io, staging.path, s.config, true, s.schema_bytes);
+            defer candidate.close();
+            try candidate.verifyArchiveAccess(operator_secret);
+            if (cut == .replica and !std.meta.eql(source_receipt, try candidate.replicaArchiveReceipt()))
+                return error.SourceFileChanged;
+        }
+        try std.Io.Dir.cwd().renamePreserve(staging.path, .cwd(), destination, s.io);
+        fs.syncDirPortable(s.io, parent) catch return error.OutcomeUnknown;
+    }
+
+    /// Produce a complete standalone physical snapshot under the destination
+    /// wrapping key. The file identity and field-record AAD are preserved.
+    pub fn copyRewrappedFile(self: *Table, operator_secret: []const u8, destination: []const u8, provider: record.KeyProvider, target_id: []const u8) !@import("backend.zig").StableSnapshotReport {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        try contract.validateName(target_id);
+        var keys = s.file_keys;
+        keys.provider = provider;
+        keys.rotation_key_id = target_id;
+        return s.connection.backend.copyStableSnapshotWithKeys(destination, false, .{ .rotation = .{ .mode = .rewrap, .provider = keys.scoped() } });
+    }
+
+    pub const Mutation = struct {
+        key: []const u8,
+        /// A null value deletes the document.
+        document: ?[]const u8,
+
+        fn payload(self: Mutation) ?MutationPayload {
+            return .{ .json = self.document orelse return null };
+        }
+    };
+
+    pub const max_batch_count = 1024;
+    pub const max_batch_bytes = 16 * 1024 * 1024;
+
+    fn encodeDocument(s: *State, row: []const u8, json: []const u8) ![]u8 {
+        try checkRow(row);
+        var parsed = try parseDocument(s.alloc, json, max_document, s.config.policy.nested());
+        defer parsed.deinit();
+        var fields = try privateDocumentInputs(&parsed.value, s.config.policy.paths());
+        defer fields.wipe();
+        for (s.config.policy.paths(), fields.values[0..fields.count]) |path, value| {
+            const encoded = try s.seal(parsed.arena.allocator(), row, s.fieldContext(path), value.string);
+            value.* = .{ .string = encoded };
+        }
+        return std.json.Stringify.valueAlloc(s.alloc, parsed.value, .{});
+    }
+
+    pub fn put(self: *Table, token: []const u8, row: []const u8, json: []const u8) !void {
+        const s = self.state();
+        const grant = try s.admit(token, .write, false);
+        if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
+        const stored = try encodeDocument(s, row, json);
+        defer s.alloc.free(stored);
+        // Wrapping on first use can contact an external provider. Recheck the
+        // role revision and token lifetime before submitting the mutation.
+        try s.commitGranted(grant, .{ .writes = &.{.{ .key = row, .value = stored }}, .sync_level = .write });
+    }
+
+    pub fn batch(self: *Table, token: []const u8, mutations: []const Mutation) !void {
+        const s = self.state();
+        const grant = try s.admit(token, .write, false);
+        if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
+        if (mutations.len == 0) return;
+        var prepared = try prepareMutations(s, mutations);
+        defer prepared.deinit(s.alloc);
+        // Wrapping can contact an external provider. Recheck the admitted
+        // principal before the native commit.
+        try s.commitGranted(grant, prepared.request());
+    }
+
+    pub fn authorizeCommitted(self: *Table, token: []const u8, mutations: []const Mutation) !void {
+        try authorizeCommittedMutations(self.state(), token, mutations, null);
+    }
+
+    /// Apply an already authorized Raft entry through a managed file owner.
+    /// The row mutations and the ordered receipt share one primary commit.
+    pub fn applyCommitted(self: *Table, position: CommittedPosition, mutations: []const Mutation) !void {
+        try applyCommittedMutations(self.state(), position, mutations, false);
+    }
+
+    pub fn orderedApplyReceipt(self: *Table) !?db_types.OrderedApplyReceipt {
+        const s = self.state();
+        if (s.config.replica == null or s.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
+        return s.connection.db.orderedApplyReceipt();
+    }
+
+    /// Accept the scalar subset of the public document transform operations.
+    /// The native mutation sees ciphertext for a private replacement, and
+    /// unchanged private fields never require the field wrapping provider.
+    pub fn patch(self: *Table, token: []const u8, row: []const u8, json: []const u8, expected_version: ?u64) !void {
+        const s = self.state();
+        const grant = try s.admit(token, .write, false);
+        if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
+        try checkRow(row);
+        if (json.len > max_document) return error.ProtectedFieldTooLarge;
+        // JSON decoding can retain escaped private strings even on failure.
+        // Keep its complete parse region bounded and wipe it on every exit.
+        const storage = try s.alloc.alloc(u8, 8192 + 8 * json.len);
+        defer {
+            std.crypto.secureZero(u8, storage);
+            s.alloc.free(storage);
+        }
+        var fixed = std.heap.FixedBufferAllocator.init(storage);
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, fixed.allocator(), json, .{ .duplicate_field_behavior = .@"error", .max_value_len = max_document }) catch |err| switch (err) {
+            error.OutOfMemory => return error.ProtectedFieldTooLarge,
+            else => return error.InvalidArgument,
+        };
+        if (parsed != .array or parsed.array.items.len == 0 or parsed.array.items.len > 256) return error.InvalidArgument;
+        const mutation = @import("../db/mutation_values.zig");
+        var scratch = std.heap.ArenaAllocator.init(s.alloc);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const ops = try a.alloc(mutation.TransformOp, parsed.array.items.len);
+        for (parsed.array.items, ops) |item, *operation| {
+            if (item != .object) return error.InvalidArgument;
+            const op = item.object.get("op") orelse return error.InvalidArgument;
+            const path = item.object.get("path") orelse return error.InvalidArgument;
+            if (op != .string or path != .string) return error.InvalidArgument;
+            const field = if (std.mem.startsWith(u8, path.string, "$.")) path.string[2..] else path.string;
+            if (!validPath(field, s.config.policy.nested())) return error.UnsupportedProtectedDocument;
+            const target = documentPath(&s.config.policy, field);
+            if (target == .overlaps_private) return error.UnsupportedProtectedDocument;
+            const verb = for ([_]mutation.TransformOpType{ .set, .unset, .inc, .min, .max }) |v| {
+                if (std.mem.eql(u8, op.string, mutation.transformOpText(v))) break v;
+            } else return error.UnsupportedProtectedDocument;
+            const private = target == .private;
+            if (private and verb != .set) return error.UnsupportedProtectedDocument;
+            const value = item.object.get("value");
+            if (item.object.count() != @as(usize, if (verb == .unset) 2 else 3) or (value == null) != (verb == .unset)) return error.InvalidArgument;
+            if (value) |v| {
+                if (v == .array or (private and v != .string)) return error.UnsupportedProtectedDocument;
+                if (v == .object) {
+                    if (verb != .set or !s.config.policy.nested()) return error.UnsupportedProtectedDocument;
+                    var remaining: usize = 256;
+                    try checkDocumentObject(v, true, 1, &remaining);
+                }
+                if (verb != .set and v != .integer and v != .float) return error.InvalidArgument;
+                if (private and v.string.len > max_string) return error.ProtectedFieldTooLarge;
+            }
+            operation.* = .{ .op = verb, .path = field };
+        }
+        var encoded = false;
+        // Preflight the postimage against the managed size/field limits. The
+        // native version and content digest fence tie it to this exact read.
+        for (0..8) |_| {
+            try grant.check(s);
+            var previous = (try s.connection.db.lookup(s.alloc, row, .{ .include_all_fields = true, .include_primary_digest = true })) orelse {
+                if (expected_version) |v| if (v != 0) return error.VersionConflict;
+                return;
+            };
+            defer previous.deinit(s.alloc);
+            const version = previous.version orelse return error.CorruptInput;
+            if (expected_version) |expected| if (version != expected) return error.VersionConflict;
+            if (!encoded) {
+                for (ops, parsed.array.items) |*operation, item| {
+                    const value = item.object.get("value") orelse continue;
+                    operation.value_json = if (documentPath(&s.config.policy, operation.path) == .private)
+                        try std.json.Stringify.valueAlloc(a, try s.seal(a, row, s.fieldContext(operation.path), value.string), .{})
+                    else
+                        try std.json.Stringify.valueAlloc(a, value, .{});
+                }
+                encoded = true;
+            }
+            const candidate = (try @import("../db/transform.zig").resolveDocumentTransform(s.alloc, previous.json, .{ .key = row, .operations = ops })).?;
+            defer s.alloc.free(candidate);
+            var checked = try parseDocument(s.alloc, candidate, 2 * max_document, s.config.policy.nested());
+            defer checked.deinit();
+            var plaintext_size = candidate.len;
+            for (s.config.policy.paths()) |path| {
+                const private = (locateField(&checked.value, path) orelse return error.ProtectedFieldRequired).value.*;
+                if (private != .string) return error.CorruptInput;
+                const plain = try s.plainSize(private.string);
+                plaintext_size -= private.string.len - plain;
+            }
+            if (plaintext_size > max_document) return error.ProtectedFieldTooLarge;
+            s.commitGranted(grant, .{
+                .writes = &.{.{ .key = row, .value = candidate }},
+                .predicates = &.{.{ .key = row, .expected_version = version, .expected_content_digest = previous.expected_content_digest orelse return error.CorruptInput }},
+                .sync_level = .write,
+            }) catch |err| {
+                if (err == error.VersionConflict and expected_version == null) continue;
+                return err;
+            };
+            return;
+        }
+        return error.VersionConflict;
+    }
+
+    pub fn get(self: *Table, a: A, token: []const u8, row: []const u8, decrypt: bool) !?record.SecretBytes {
+        const s = self.state();
+        const grant = try s.admit(token, .read, decrypt);
+        try checkRow(row);
+        const stored = (try s.connection.db.get(a, row)) orelse return null;
+        defer a.free(stored);
+        return try revealDocument(s, a, grant, row, stored);
+    }
+
+    pub fn getVersioned(self: *Table, a: A, token: []const u8, row: []const u8, decrypt: bool, version: *u64) !?record.SecretBytes {
+        const s = self.state();
+        const grant = try s.admit(token, .read, decrypt);
+        try checkRow(row);
+        var saved = (try s.connection.db.lookup(a, row, .{ .include_all_fields = true, .include_primary_digest = true })) orelse return null;
+        defer saved.deinit(a);
+        const observed = saved.version orelse return error.CorruptInput;
+        const output = try revealDocument(s, a, grant, row, saved.json);
+        version.* = observed;
+        return output;
+    }
+
+    fn revealDocument(s: *State, a: A, grant: State.Grant, row: []const u8, stored: []const u8) !record.SecretBytes {
+        var parsed = try parseDocument(a, stored, 2 * max_document, s.config.policy.nested());
+        defer parsed.deinit();
+        var revealed: [max_protected_fields]record.SecretBytes = undefined;
+        var count: usize = 0;
+        defer for (revealed[0..count]) |*secret| secret.deinit(a);
+        for (s.config.policy.paths(), 0..) |path, i| {
+            const located = locateField(&parsed.value, path) orelse return error.CorruptInput;
+            const value = located.value;
+            if (value.* != .string) return error.CorruptInput;
+            if (grant.decrypted_fields.isSet(i)) {
+                revealed[count] = try s.unseal(a, row, s.fieldContext(path), value.string);
+                value.* = .{ .string = revealed[count].bytes };
+                count += 1;
+            } else {
+                _ = try s.plainSize(value.string);
+                _ = located.parent.orderedRemove(located.leaf);
+            }
+        }
+        var output: record.SecretBytes = .{ .bytes = try std.json.Stringify.valueAlloc(a, parsed.value, .{}) };
+        errdefer output.deinit(a);
+        try grant.check(s);
+        return output;
+    }
+
+    pub fn delete(self: *Table, token: []const u8, row: []const u8) !void {
+        try self.deleteMatching(token, row, &.{});
+    }
+
+    fn deleteMatching(self: *Table, token: []const u8, row: []const u8, predicates: []const db_types.TransactionVersionPredicate) !void {
+        const s = self.state();
+        const grant = try s.admit(token, .write, false);
+        if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
+        try checkRow(row);
+        try s.commitGranted(grant, .{ .deletes = &.{row}, .predicates = predicates, .sync_level = .write });
+    }
+};
+
+/// One relational file, addressed by native row key. Public columns and the
+/// encrypted bytea payload share the native packed row and commit lifetime.
+pub const ColumnTable = opaque {
+    fn table(self: *ColumnTable) *Table {
+        return @ptrCast(self);
+    }
+
+    pub fn create(a: A, io: std.Io, path: []const u8, cfg: Config, schema: []const u8) !*ColumnTable {
+        return @ptrCast(try Table.createWithSchema(a, io, path, cfg, schema));
+    }
+
+    pub fn provision(a: A, io: std.Io, path: []const u8, cfg: Config, schema: []const u8) !*ColumnTable {
+        return @ptrCast(try Table.provisionWithSchema(a, io, path, cfg, schema));
+    }
+
+    pub fn open(a: A, io: std.Io, path: []const u8, cfg: Config, schema: []const u8, read_only: bool) !*ColumnTable {
+        return @ptrCast(try Table.openWithSchema(a, io, path, cfg, read_only, schema));
+    }
+
+    pub fn close(self: *ColumnTable) void {
+        self.table().close();
+    }
+
+    pub fn rewrapFieldKey(self: *ColumnTable, operator_secret: []const u8, target_id: []const u8) !bool {
+        return self.table().rewrapFieldKey(operator_secret, target_id);
+    }
+
+    pub fn rewrapFieldKeyTo(self: *ColumnTable, operator_secret: []const u8, destination: record.KeyProvider, target_id: []const u8) !bool {
+        return self.table().rewrapFieldKeyTo(operator_secret, destination, target_id);
+    }
+
+    pub fn verifyFieldWrapper(self: *ColumnTable, operator_secret: []const u8, expected: []const u8) !void {
+        return self.table().verifyFieldWrapper(operator_secret, expected);
+    }
+
+    pub fn fieldRekeyFence(self: *ColumnTable, secret: []const u8, successor: [16]u8, mode: Table.FenceMode) !void {
+        return self.table().fieldRekeyFence(secret, successor, mode);
+    }
+
+    pub fn copyFieldRekeyPage(self: *ColumnTable, destination: *ColumnTable, operator_secret: []const u8, limit: u32) !Table.RekeyProgress {
+        return self.table().copyFieldRekeyPage(destination.table(), operator_secret, limit);
+    }
+
+    pub fn copyReplicaImportPage(self: *ColumnTable, destination: *ColumnTable, source_secret: []const u8, target_secret: []const u8, image_digest: [32]u8, expected: ?db_types.OrderedApplyReceipt, limit: u32) !Table.RekeyProgress {
+        return self.table().copyReplicaImportPage(destination.table(), source_secret, target_secret, image_digest, expected, limit);
+    }
+
+    pub fn exportReplicaRows(self: *ColumnTable, operator_secret: []const u8, expected: ?db_types.OrderedApplyReceipt, provider: record.KeyProvider, identity: record.Identity, output: *std.Io.Writer) !void {
+        try self.table().exportReplicaRows(operator_secret, expected, provider, identity, output);
+    }
+
+    pub fn exportReplicaCheckpoint(self: *ColumnTable, operator_secret: []const u8, expected: ?db_types.OrderedApplyReceipt, provider: record.KeyProvider, identity: record.Identity, destination: []const u8) !void {
+        try self.table().exportReplicaCheckpoint(operator_secret, expected, provider, identity, destination);
+    }
+
+    pub fn importReplicaRows(self: *ColumnTable, operator_secret: []const u8, expected: ?db_types.OrderedApplyReceipt, provider: record.KeyProvider, identity: record.Identity, input: *std.Io.Reader, max_plaintext_bytes: u64) !u64 {
+        return self.table().importReplicaRows(operator_secret, expected, provider, identity, input, max_plaintext_bytes);
+    }
+
+    pub fn stageReplicaCheckpoint(self: *ColumnTable, operator_secret: []const u8, expected: ?AppliedReceipt, provider: record.KeyProvider, identity: record.Identity, input: *std.Io.Reader, max_plaintext_bytes: u64, destination: []const u8) !void {
+        try self.table().stageReplicaCheckpoint(operator_secret, expected, provider, identity, input, max_plaintext_bytes, destination);
+    }
+
+    pub fn stageReplicaCheckpointWithKeys(self: *ColumnTable, operator_secret: []const u8, expected: ?AppliedReceipt, provider: record.KeyProvider, identity: record.Identity, input: *std.Io.Reader, max_plaintext_bytes: u64, destination: []const u8, wrapping: ReplicaCheckpointKeys) !void {
+        try self.table().stageReplicaCheckpointWithKeys(operator_secret, expected, provider, identity, input, max_plaintext_bytes, destination, wrapping);
+    }
+
+    pub fn verifyReplicaCheckpoint(self: *ColumnTable, operator_secret: []const u8, path: []const u8, wrapping: Table.ReplicaCheckpointWrapping) !?AppliedReceipt {
+        return self.table().verifyReplicaCheckpoint(operator_secret, path, wrapping);
+    }
+
+    pub fn finishReplicaImport(self: *ColumnTable, destination: *ColumnTable, source_secret: []const u8, target_secret: []const u8, image_digest: [32]u8, expected: ?db_types.OrderedApplyReceipt) !void {
+        return self.table().finishReplicaImport(destination.table(), source_secret, target_secret, image_digest, expected);
+    }
+
+    pub fn keyDependenciesJson(self: *ColumnTable, a: A, operator_secret: []const u8) ![]u8 {
+        return self.table().keyDependenciesJson(a, operator_secret);
+    }
+
+    pub fn generationKeyDependencies(self: *ColumnTable, a: A, operator_secret: []const u8) !GenerationKeyDependencies {
+        return self.table().generationKeyDependencies(a, operator_secret);
+    }
+
+    pub fn verifyGenerationKeyDependencies(self: *ColumnTable, operator_secret: []const u8, expected: GenerationKeyDependencies) !std.Io.File.Stat {
+        return self.table().verifyGenerationKeyDependencies(operator_secret, expected);
+    }
+
+    pub fn signedEnrollment(self: *ColumnTable, operator_secret: []const u8) !EnrollmentReceipt {
+        return self.table().signedEnrollment(operator_secret);
+    }
+
+    pub fn confirmEnrollment(self: *ColumnTable, operator_secret: []const u8) ![16]u8 {
+        return self.table().confirmEnrollment(operator_secret);
+    }
+
+    pub fn requireReplicaWrappingDigest(self: *ColumnTable, operator_secret: []const u8, digest: [32]u8) !void {
+        try self.table().requireReplicaWrappingDigest(operator_secret, digest);
+    }
+
+    pub fn verifyArchiveAccess(self: *ColumnTable, operator_secret: []const u8) !void {
+        return self.table().verifyArchiveAccess(operator_secret);
+    }
+
+    pub fn verifiedArchiveFileId(self: *ColumnTable, operator_secret: []const u8) ![16]u8 {
+        return self.table().verifiedArchiveFileId(operator_secret);
+    }
+
+    pub fn copyArchiveSnapshot(self: *ColumnTable, operator_secret: []const u8, destination: []const u8) !void {
+        return self.table().copyArchiveSnapshot(operator_secret, destination);
+    }
+
+    pub fn copyReplicaArchiveSnapshot(self: *ColumnTable, operator_secret: []const u8, destination: []const u8, expected: ?db_types.OrderedApplyReceipt) !void {
+        return self.table().copyReplicaArchiveSnapshot(operator_secret, destination, expected);
+    }
+
+    pub fn fileUsesWrappingKey(self: *ColumnTable, operator_secret: []const u8, target_id: []const u8) !bool {
+        return self.table().fileUsesWrappingKey(operator_secret, target_id);
+    }
+
+    pub fn copyRewrappedFile(self: *ColumnTable, operator_secret: []const u8, destination: []const u8, provider: record.KeyProvider, target_id: []const u8) !@import("backend.zig").StableSnapshotReport {
+        return self.table().copyRewrappedFile(operator_secret, destination, provider, target_id);
+    }
+
+    pub const RowMutation = struct {
+        public_json: []const u8,
+        private_value: []const u8,
+    };
+
+    pub const Mutation = struct {
+        key: []const u8,
+        /// A null value deletes the row.
+        row: ?RowMutation,
+
+        fn payload(self: Mutation) ?MutationPayload {
+            const row = self.row orelse return null;
+            return .{ .json = row.public_json, .private_value = row.private_value };
+        }
+    };
+
+    fn encodeRow(s: *State, row: []const u8, public_json: []const u8, private: []const u8) ![]u8 {
+        try checkRow(row);
+        var parsed = try parseDocument(s.alloc, public_json, max_document, false);
+        defer parsed.deinit();
+        try s.column_schema.?.checkPublic(parsed.value);
+        const names = s.config.policy.paths();
+        var private_cells: [max_protected_fields][]const u8 = undefined;
+        const values = private_cells[0..names.len];
+        try decodePrivate(s, private, values);
+        const a = parsed.arena.allocator();
+        for (names, values) |name, value| {
+            const sealed = try s.seal(a, row, s.fieldContext(name), value);
+            try parsed.value.object.put(a, name, .{ .string = sealed });
+        }
+        return std.json.Stringify.valueAlloc(s.alloc, parsed.value, .{});
+    }
+
+    fn decodePrivate(s: *const State, bytes: []const u8, values: [][]const u8) !void {
+        if (s.config.policy.fields.len == 0) {
+            if (bytes.len > max_string) return error.ProtectedFieldTooLarge;
+            values[0] = bytes;
+        } else try column_values.decode(bytes, s.config.policy.paths(), values);
+    }
+
+    pub fn put(self: *ColumnTable, token: []const u8, row: []const u8, public_json: []const u8, private: []const u8) !void {
+        try self.storeRow(token, row, public_json, private, &.{});
+    }
+
+    /// Insert a complete row under the write grant. The primary-key absence
+    /// check is atomic with the encrypted row and public index changes.
+    pub fn insert(self: *ColumnTable, token: []const u8, row: []const u8, public_json: []const u8, private: []const u8) !void {
+        try self.storeRow(token, row, public_json, private, &.{.{
+            .key = row,
+            .expected_version = 0,
+            .unique_absence = true,
+        }});
+    }
+
+    fn storeRow(self: *ColumnTable, token: []const u8, row: []const u8, public_json: []const u8, private: []const u8, predicates: []const db_types.TransactionVersionPredicate) !void {
+        const s = self.table().state();
+        const grant = try s.admit(token, .write, false);
+        if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
+        const stored = try encodeRow(s, row, public_json, private);
+        defer s.alloc.free(stored);
+        try s.commitGranted(grant, .{
+            .writes = &.{.{ .key = row, .value = stored }},
+            .predicates = predicates,
+            .sync_level = .write,
+        });
+    }
+
+    /// Replace the public projection of an existing row. The protected
+    /// column's ciphertext is copied from the same snapshot as the version
+    /// and digest used to admit the write.
+    pub fn replacePublic(self: *ColumnTable, token: []const u8, row: []const u8, public_json: []const u8, expected_version: u64) !void {
+        return self.replace(token, row, public_json, expected_version, null);
+    }
+
+    /// Update a subset of the protected columns from one versioned preimage.
+    /// The caller supplies AFPC1 entries for the selected columns in policy order.
+    pub fn replacePrivateColumns(self: *ColumnTable, token: []const u8, row: []const u8, public_json: []const u8, expected_version: u64, subset: []const u8) !void {
+        return self.replace(token, row, public_json, expected_version, subset);
+    }
+
+    fn replace(self: *ColumnTable, token: []const u8, row: []const u8, public_json: []const u8, expected_version: u64, subset: ?[]const u8) !void {
+        const s = self.table().state();
+        const grant = try s.admit(token, .write, false);
+        if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
+        const replacement = try prepareReplacement(s, row, public_json, expected_version, subset);
+        defer s.alloc.free(replacement.value);
+        try s.commitGranted(grant, .{
+            .writes = &.{.{ .key = row, .value = replacement.value }},
+            .predicates = &.{.{ .key = row, .expected_version = expected_version, .expected_content_digest = replacement.digest }},
+            .sync_level = .write,
+        });
+    }
+
+    const PublicReplacement = struct { value: []u8, digest: [32]u8 };
+
+    fn prepareReplacement(s: *State, row: []const u8, public_json: []const u8, expected_version: u64, subset: ?[]const u8) !PublicReplacement {
+        try checkRow(row);
+        var public = try parseDocument(s.alloc, public_json, max_document, false);
+        defer public.deinit();
+        const names = s.config.policy.paths();
+        try s.column_schema.?.checkPublic(public.value);
+        var previous = (try s.connection.db.lookup(s.alloc, row, .{
+            .fields = names,
+            .include_primary_digest = true,
+            .prefer_stored_relational_version = s.config.replica != null,
+        })) orelse return error.VersionConflict;
+        defer previous.deinit(s.alloc);
+        const version = previous.version orelse return error.CorruptInput;
+        if (version != expected_version) return error.VersionConflict;
+        const digest = previous.expected_content_digest orelse return error.CorruptInput;
+        var stored = try parseDocument(s.alloc, previous.json, 2 * max_document, false);
+        defer stored.deinit();
+        var replacements: [max_protected_fields]?[]const u8 = @splat(null);
+        if (subset) |payload| try decodeReplacement(s, payload, replacements[0..names.len]);
+        var lengths: [max_protected_fields]usize = undefined;
+        for (names, replacements[0..names.len], lengths[0..names.len]) |name, replacement, *len| {
+            const sealed = stored.value.object.get(name) orelse return error.CorruptInput;
+            if (sealed != .string) return error.CorruptInput;
+            len.* = if (replacement) |bytes| bytes.len else try s.plainSize(sealed.string);
+        }
+        if (subset != null) try column_values.requireSize(names, lengths[0..names.len]);
+        for (names, replacements[0..names.len]) |name, replacement| {
+            const sealed = if (replacement) |bytes|
+                try s.seal(public.arena.allocator(), row, s.fieldContext(name), bytes)
+            else
+                stored.value.object.get(name).?.string;
+            try public.value.object.put(public.arena.allocator(), name, .{ .string = sealed });
+        }
+        return .{ .value = try std.json.Stringify.valueAlloc(s.alloc, public.value, .{}), .digest = digest };
+    }
+
+    fn decodeReplacement(s: *const State, bytes: []const u8, values: []?[]const u8) !void {
+        if (s.config.policy.fields.len == 0) return error.InvalidProtectedRow;
+        try column_values.decodeSubset(bytes, s.config.policy.fields, values);
+    }
+
+    pub fn authorizeCommitted(self: *ColumnTable, token: []const u8, mutations: []const Mutation) !void {
+        try authorizeCommittedMutations(self.table().state(), token, mutations, null);
+    }
+
+    pub fn applyCommitted(self: *ColumnTable, position: CommittedPosition, mutations: []const Mutation) !void {
+        try applyCommittedMutations(self.table().state(), position, mutations, false);
+    }
+
+    pub fn applyCommittedVersioned(self: *ColumnTable, position: CommittedPosition, mutations: []const Mutation) !void {
+        try applyCommittedMutations(self.table().state(), position, mutations, true);
+    }
+
+    pub const ConditionalMutation = struct {
+        key: []const u8,
+        public_json: ?[]const u8,
+        private_value: []const u8 = "",
+        condition: union(enum) { absent, version: u64, preserve_private: u64, replace_private_columns: u64, missing },
+
+        fn payload(self: ConditionalMutation) ?MutationPayload {
+            return .{
+                .json = self.public_json orelse return null,
+                .private_value = self.private_value,
+                .replacement = switch (self.condition) {
+                    .preserve_private => .preserve,
+                    .replace_private_columns => .subset,
+                    else => .full,
+                },
+            };
+        }
+
+        fn versionPredicate(self: ConditionalMutation) !db_types.TransactionVersionPredicate {
+            const present = self.public_json != null;
+            return switch (self.condition) {
+                .absent => if (present)
+                    .{ .key = self.key, .expected_version = 0, .unique_absence = true }
+                else
+                    error.InvalidBatchRequest,
+                .version => |version| if (version != 0 and (present or self.private_value.len == 0))
+                    .{ .key = self.key, .expected_version = version }
+                else
+                    error.InvalidBatchRequest,
+                .preserve_private => |version| if (version != 0 and present and self.private_value.len == 0)
+                    .{ .key = self.key, .expected_version = version }
+                else
+                    error.InvalidBatchRequest,
+                .replace_private_columns => |version| if (version != 0 and present and self.private_value.len != 0)
+                    .{ .key = self.key, .expected_version = version }
+                else
+                    error.InvalidBatchRequest,
+                .missing => if (!present and self.private_value.len == 0)
+                    .{ .key = self.key, .expected_version = 0 }
+                else
+                    error.InvalidBatchRequest,
+            };
+        }
+    };
+
+    pub const CommittedOutcome = @import("../managed_operation.zig").Outcome;
+    pub const OutcomeProof = struct {
+        digest: [32]u8,
+        outcome: CommittedOutcome,
+    };
+    pub const AppliedReceipt = struct {
+        position: db_types.OrderedApplyReceipt,
+        proof: ?OutcomeProof,
+    };
+    const outcome_key_prefix = "\x00\x00__metadata__:managed-conditional/";
+    const operation_key_prefix = "\x00\x00__metadata__:managed-operation/";
+    const OutcomeKey = [outcome_key_prefix.len + 8]u8;
+    const OutcomeValue = [8 + 32 + 1]u8;
+    const OperationKey = [operation_key_prefix.len + Operation.identity_len]u8;
+    const OperationValue = [32 + 8 + 8 + 1]u8;
+    const max_pruned_outcomes = 32;
+
+    pub const Operation = @import("../managed_operation.zig").Operation;
+
+    fn operationKey(operation: Operation) OperationKey {
+        var result: OperationKey = undefined;
+        @memcpy(result[0..operation_key_prefix.len], operation_key_prefix);
+        operation.writeIdentity(result[operation_key_prefix.len..]);
+        return result;
+    }
+
+    pub const OperationResult = @import("../managed_operation.zig").Observation;
+
+    pub fn readTrackedOperation(self: *ColumnTable, token: []const u8, operation: Operation, quorum_applied: u64) !OperationResult {
+        const s = self.table().state();
+        const grant = try s.admit(token, .write, false);
+        try grant.requirePrincipal(operation.principal);
+        const result = try self.operationResult(operation, quorum_applied);
+        try grant.check(s);
+        return result;
+    }
+
+    /// The caller supplies an authenticated quorum cut. A read begun after
+    /// that barrier may observe a newer committed primary position.
+    pub fn operationResult(self: *ColumnTable, operation: Operation, quorum_applied: u64) !OperationResult {
+        const s = self.table().state();
+        if (s.config.replica == null or s.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
+        try operation.validate();
+        var read = try s.connection.db.core.store.beginReadTxn();
+        defer read.abort();
+        const receipt = try @import("../db/apply_receipts.zig").readOrderedApplyReceiptTxn(&read);
+        return readOperation(&read, operation, @max(quorum_applied, if (receipt) |value| value.index else 0));
+    }
+
+    fn readOperation(read: anytype, operation: Operation, through: u64) !OperationResult {
+        if (through < operation.observed_index) return error.InvalidManagedApplyIdentity;
+        if (through - operation.observed_index >= Operation.retention_positions) return .expired;
+        const key = operationKey(operation);
+        const raw = read.get(&key) catch |err| switch (err) {
+            error.NotFound => return .unknown,
+            else => return err,
+        };
+        if (raw.len != @sizeOf(OperationValue)) return error.InvalidManagedApplyIdentity;
+        const term = std.mem.readInt(u64, raw[32..40], .big);
+        const index = std.mem.readInt(u64, raw[40..48], .big);
+        const outcome = std.enums.fromInt(CommittedOutcome, raw[48]) orelse return error.InvalidManagedApplyIdentity;
+        if (term == 0 or index <= operation.observed_index or index > through or
+            index - operation.observed_index >= Operation.retention_positions or
+            outcome == .operation_id_conflict or outcome == .operation_id_expired) return error.InvalidManagedApplyIdentity;
+        if (!std.crypto.timing_safe.eql([32]u8, raw[0..32].*, operation.intent_digest)) return .intent_conflict;
+        return .{ .committed = .{ .term = term, .index = index, .outcome = outcome } };
+    }
+
+    fn checkOperation(s: *State, operation: ?Operation, position: u64) !OperationResult {
+        const identified = operation orelse return .unknown;
+        var read = try s.connection.db.core.store.beginReadTxn();
+        defer read.abort();
+        return readOperation(&read, identified, position);
+    }
+
+    /// The current ordered position and its optional conditional outcome
+    /// come from the same authenticated primary snapshot. Outcome pruning
+    /// only removes markers at positions below the incoming commit.
+    pub fn appliedReceipt(self: *ColumnTable) !?AppliedReceipt {
+        const s = self.table().state();
+        if (s.config.replica == null or s.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
+        var read = try s.connection.db.core.store.beginReadTxn();
+        defer read.abort();
+        const position = (try @import("../db/apply_receipts.zig").readOrderedApplyReceiptTxn(&read)) orelse return null;
+        const key = outcomeKey(position.index);
+        return .{ .position = position, .proof = try readOutcomeProof(&read, &key, position.term) };
+    }
+
+    fn outcomeKey(index: u64) OutcomeKey {
+        var key: OutcomeKey = undefined;
+        @memcpy(key[0..outcome_key_prefix.len], outcome_key_prefix);
+        std.mem.writeInt(u64, key[outcome_key_prefix.len..][0..8], index, .big);
+        return key;
+    }
+
+    pub fn authorizeCommittedConditional(self: *ColumnTable, token: []const u8, mutations: []const ConditionalMutation) !void {
+        try authorizeCommittedMutations(self.table().state(), token, mutations, null);
+        try validateConditional(mutations, false);
+    }
+
+    pub fn authorizeTrackedConditional(self: *ColumnTable, token: []const u8, mutations: []const ConditionalMutation, operation: Operation) !void {
+        try operation.validate();
+        try authorizeCommittedMutations(self.table().state(), token, mutations, operation.principal);
+        try validateConditional(mutations, true);
+    }
+
+    fn validateConditional(mutations: []const ConditionalMutation, tracked: bool) !void {
+        for (mutations) |mutation| {
+            if (mutation.condition == .missing and (!tracked or mutations.len != 1)) return error.InvalidBatchRequest;
+            _ = try mutation.versionPredicate();
+        }
+    }
+
+    /// Apply one admitted command, or advance its position with a durable
+    /// conflict. The Raft host supplies the durable applied watermark. Its
+    /// projection owns outcomes at or below that watermark, so this commit
+    /// can reclaim those private copies while preserving replay of newer ones.
+    pub fn applyCommittedConditional(self: *ColumnTable, position: CommittedPosition, command_digest: [32]u8, mutations: []const ConditionalMutation, durable_applied: u64) !CommittedOutcome {
+        return self.applyConditional(position, command_digest, mutations, durable_applied, null);
+    }
+
+    pub fn applyTrackedConditional(self: *ColumnTable, position: CommittedPosition, command_digest: [32]u8, mutations: []const ConditionalMutation, durable_applied: u64, operation: Operation) !CommittedOutcome {
+        try operation.validate();
+        if (operation.observed_index >= position.index) return error.InvalidManagedApplyIdentity;
+        return self.applyConditional(position, command_digest, mutations, durable_applied, operation);
+    }
+
+    fn applyConditional(self: *ColumnTable, position: CommittedPosition, command_digest: [32]u8, mutations: []const ConditionalMutation, durable_applied: u64, operation: ?Operation) !CommittedOutcome {
+        const s = self.table().state();
+        if (s.config.replica == null or s.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
+        if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
+        if (position.term == 0 or position.index == 0 or position.committed_at_ns <= 0 or mutations.len == 0) return error.InvalidBatchRequest;
+        if (durable_applied >= position.index) return error.InvalidManagedApplyIdentity;
+        try validateConditional(mutations, operation != null);
+        const marker_key = outcomeKey(position.index);
+        if (try readOutcome(s, &marker_key, position.term, command_digest)) |outcome| return outcome;
+        const receipt: db_types.OrderedApplyReceipt = .{ .term = position.term, .index = position.index };
+        if (try s.connection.db.orderedMutationAlreadyApplied(receipt))
+            return (try readOutcome(s, &marker_key, position.term, command_digest)) orelse error.InvalidManagedApplyIdentity;
+        if (s.frozen.load(.acquire)) return error.FileBusy;
+
+        const initial = try checkOperation(s, operation, position.index);
+        const pending: []const ConditionalMutation = if (initial == .unknown) mutations else &.{};
+        const success: CommittedOutcome = if (pending.len == 1 and pending[0].condition == .missing) .no_match else .applied;
+        const insert_count = if (pending.len != 0) try validateMutationLimits(s, pending) else 0;
+        const writes = try s.alloc.alloc(db_types.BatchWrite, insert_count);
+        defer s.alloc.free(writes);
+        @memset(writes, .{ .key = "", .value = "" });
+        defer for (writes) |write| {
+            if (write.value.len != 0) s.alloc.free(write.value);
+        };
+        const deletes = try s.alloc.alloc([]const u8, pending.len - insert_count);
+        defer s.alloc.free(deletes);
+        var deleted: usize = 0;
+        const predicates = try s.alloc.alloc(db_types.TransactionVersionPredicate, pending.len);
+        defer s.alloc.free(predicates);
+        for (pending, predicates) |mutation, *predicate| predicate.* = try mutation.versionPredicate();
+
+        // Resolve the public-only preimages first. A stale preimage rejects
+        // the entire ordered batch without resolving a field key or sealing
+        // values from any other row in that batch.
+        var preparation_error: ?anyerror = null;
+        var insert_at: usize = 0;
+        for (pending, predicates) |mutation, *predicate| {
+            if (mutation.condition == .missing) continue;
+            const public_json = mutation.public_json orelse {
+                deletes[deleted] = mutation.key;
+                deleted += 1;
+                continue;
+            };
+            const write = &writes[insert_at];
+            insert_at += 1;
+            write.key = mutation.key;
+            if (mutation.condition == .preserve_private or mutation.condition == .replace_private_columns) {
+                const subset = if (mutation.condition == .replace_private_columns) mutation.private_value else null;
+                const replacement = prepareReplacement(s, mutation.key, public_json, predicate.expected_version, subset) catch |err| switch (err) {
+                    error.VersionConflict, error.ProtectedFieldTooLarge => {
+                        preparation_error = err;
+                        break;
+                    },
+                    else => return err,
+                };
+                predicate.expected_content_digest = replacement.digest;
+                write.value = replacement.value;
+            }
+        }
+        if (preparation_error == null) {
+            insert_at = 0;
+            for (pending) |mutation| if (mutation.public_json) |public_json| {
+                const write = &writes[insert_at];
+                insert_at += 1;
+                if (mutation.condition == .preserve_private or mutation.condition == .replace_private_columns) continue;
+                write.value = encodeRow(s, mutation.key, public_json, mutation.private_value) catch |err| {
+                    preparation_error = err;
+                    break;
+                };
+            };
+        }
+
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        if (try readOutcome(s, &marker_key, position.term, command_digest)) |outcome| return outcome;
+        if (try s.connection.db.orderedMutationAlreadyApplied(receipt)) return error.InvalidManagedApplyIdentity;
+        if (s.frozen.load(.acquire)) return error.FileBusy;
+        const retried = (try checkOperation(s, operation, position.index)).outcome();
+        if (retried == null and pending.len == 0) return error.InvalidManagedApplyIdentity;
+        var obsolete: [max_pruned_outcomes]OutcomeKey = undefined;
+        var obsolete_operations: [max_pruned_outcomes]OperationKey = undefined;
+        var prune_keys: [2 * max_pruned_outcomes][]const u8 = undefined;
+        const prune_count = if (durable_applied > s.pruned_conditional_outcomes_through)
+            try gatherObsoleteMarkers(s, outcome_key_prefix, durable_applied, &obsolete)
+        else
+            0;
+        for (prune_keys[0..prune_count], obsolete[0..prune_count]) |*key, *stored| key.* = stored;
+        const operation_prune_count = if (operation != null and position.index >= Operation.retention_positions)
+            try gatherObsoleteMarkers(s, operation_key_prefix, position.index - Operation.retention_positions, &obsolete_operations)
+        else
+            0;
+        for (prune_keys[prune_count..][0..operation_prune_count], obsolete_operations[0..operation_prune_count]) |*key, *stored| key.* = stored;
+
+        var marker: OutcomeValue = undefined;
+        std.mem.writeInt(u64, marker[0..8], position.term, .big);
+        marker[8..40].* = command_digest;
+        const KVPair = @import("../docstore.zig").KVPair;
+        var marker_writes: [2]KVPair = undefined;
+        marker_writes[0] = .{ .key = &marker_key, .value = &marker };
+        var marker_count: usize = 1;
+        var operation_key: OperationKey = undefined;
+        var operation_value: OperationValue = undefined;
+        if (operation) |identified| {
+            if (retried == null) {
+                operation_key = operationKey(identified);
+                operation_value[0..32].* = identified.intent_digest;
+                std.mem.writeInt(u64, operation_value[32..40], position.term, .big);
+                std.mem.writeInt(u64, operation_value[40..48], position.index, .big);
+                marker_writes[1] = .{ .key = &operation_key, .value = &operation_value };
+                marker_count += 1;
+            }
+        }
+        var primary_committed = false;
+        const options: @import("../db/execution_resources.zig").BatchExecutionOptions = .{
+            .validate_range_ownership = false,
+            .wait_for_sync_level = false,
+            .bypass_replication_write_gate = true,
+            .ordered_apply_receipt = receipt,
+            .ordered_history_commit_time_ns = position.committed_at_ns,
+            .ordered_relational_version = true,
+            .source_producer = .ordinary,
+            .outcome_marker_writes = marker_writes[0..marker_count],
+            .extra_store_deletes = prune_keys[0 .. prune_count + operation_prune_count],
+            .primary_committed = &primary_committed,
+        };
+        const outcome = if (retried) |known|
+            known
+        else if (preparation_error) |err|
+            try resolvePreparationConflict(s, predicates, err)
+        else result: {
+            marker[40] = @backingInt(success);
+            if (marker_count == 2) operation_value[48] = marker[40];
+            s.connection.db.batchInternal(.{
+                .writes = writes,
+                .deletes = deletes[0..deleted],
+                .predicates = predicates,
+                .sync_level = .write,
+                .timestamp_ns = @intCast(position.committed_at_ns),
+                .source_producer = .ordinary,
+            }, null, options) catch |err| {
+                if (!primary_committed) break :result switch (err) {
+                    error.VersionConflict => CommittedOutcome.version_conflict,
+                    error.UniqueConstraintViolation => CommittedOutcome.duplicate_key,
+                    else => return err,
+                };
+            };
+            break :result success;
+        };
+        if (retried != null or (outcome != .applied and outcome != .no_match)) {
+            marker[40] = @backingInt(outcome);
+            if (marker_count == 2) operation_value[48] = marker[40];
+            s.connection.db.batchInternal(.{ .sync_level = .write, .source_producer = .ordinary }, null, options) catch |err| {
+                if (!primary_committed) return err;
+            };
+        }
+        if (primary_committed) {
+            if (prune_count < max_pruned_outcomes)
+                s.pruned_conditional_outcomes_through = @max(durable_applied, s.pruned_conditional_outcomes_through);
+            return outcome;
+        }
+        return (try readOutcome(s, &marker_key, position.term, command_digest)) orelse error.InvalidManagedApplyIdentity;
+    }
+
+    /// Resolve the first failing predicate in the same order as a full commit.
+    /// A missing field key can delay a mutation that passes the predicates.
+    fn resolvePreparationConflict(s: *State, predicates: []const db_types.TransactionVersionPredicate, cause: anyerror) !CommittedOutcome {
+        const native = try s.alloc.alloc(@import("../transactions.zig").VersionPredicate, predicates.len);
+        defer s.alloc.free(native);
+        for (predicates, native) |predicate, *check| check.* = .{
+            .key = predicate.key,
+            .expected_version = predicate.expected_version,
+            .expected_content_digest = predicate.expected_content_digest,
+            .unique_absence = predicate.unique_absence,
+        };
+        s.connection.db.core.checkVersionPredicates(native, null) catch |err| switch (err) {
+            error.VersionConflict => return .version_conflict,
+            error.UniqueConstraintViolation => return .duplicate_key,
+            else => return err,
+        };
+        if (cause == error.VersionConflict) return error.InvalidManagedApplyIdentity;
+        if (cause == error.ProtectedFieldTooLarge) return .value_too_large;
+        return cause;
+    }
+
+    fn gatherObsoleteMarkers(s: *State, comptime prefix: []const u8, through: u64, obsolete: anytype) !usize {
+        var read = try s.connection.backend.native_docstore.?.beginRead();
+        defer read.abort();
+        var cursor = try read.openKeyCursor();
+        defer cursor.close();
+        var count: usize = 0;
+        var next = cursor.seekAtOrAfter(prefix);
+        while (count < obsolete.len) : (next = cursor.next()) {
+            const key = next catch |err| switch (err) {
+                error.NotFound => break,
+                else => return err,
+            };
+            if (!std.mem.startsWith(u8, key, prefix)) break;
+            const key_length = @sizeOf(@TypeOf(obsolete[0]));
+            if (key.len != key_length) return error.InvalidManagedApplyIdentity;
+            if (std.mem.readInt(u64, key[prefix.len..][0..8], .big) > through) break;
+            obsolete[count] = key[0..key_length].*;
+            count += 1;
+        }
+        return count;
+    }
+
+    fn replayMarkerStart(comptime prefix: []const u8, cut: db_types.OrderedApplyReceipt) [prefix.len + 8]u8 {
+        const operations = comptime std.mem.eql(u8, prefix, operation_key_prefix);
+        var start: [prefix.len + 8]u8 = undefined;
+        @memcpy(start[0..prefix.len], prefix);
+        const first = if (operations and cut.index >= Operation.retention_positions) cut.index - Operation.retention_positions + 1 else 0;
+        std.mem.writeInt(u64, start[prefix.len..][0..8], first, .big);
+        return start;
+    }
+
+    fn validateReplicaMarker(comptime prefix: []const u8, key: []const u8, value: []const u8, cut: db_types.OrderedApplyReceipt) !void {
+        const operations = comptime std.mem.eql(u8, prefix, operation_key_prefix);
+        const marker_index = std.mem.readInt(u64, key[prefix.len..][0..8], .big);
+        if (operations) {
+            if (value.len != @sizeOf(OperationValue) or marker_index >= cut.index or cut.index - marker_index >= Operation.retention_positions)
+                return error.InvalidManagedApplyIdentity;
+            const term = std.mem.readInt(u64, value[32..40], .big);
+            const index = std.mem.readInt(u64, value[40..48], .big);
+            const outcome = std.enums.fromInt(CommittedOutcome, value[48]) orelse return error.InvalidManagedApplyIdentity;
+            if (term == 0 or term > cut.term or index <= marker_index or index > cut.index or
+                (index == cut.index and term != cut.term) or outcome == .operation_id_conflict or outcome == .operation_id_expired)
+                return error.InvalidManagedApplyIdentity;
+            var identity: [Operation.wire_len]u8 = undefined;
+            identity[0..Operation.identity_len].* = key[prefix.len..][0..Operation.identity_len].*;
+            identity[Operation.identity_len..].* = value[0..32].*;
+            _ = try Operation.decode(&identity);
+            return;
+        }
+        if (value.len != @sizeOf(OutcomeValue) or marker_index == 0 or marker_index > cut.index) return error.InvalidManagedApplyIdentity;
+        const term = std.mem.readInt(u64, value[0..8], .big);
+        if (term == 0 or term > cut.term or (marker_index == cut.index and term != cut.term) or
+            std.enums.fromInt(CommittedOutcome, value[40]) == null) return error.InvalidManagedApplyIdentity;
+    }
+
+    fn writeReplicaMarkers(source: *State, comptime prefix: []const u8, cut: db_types.OrderedApplyReceipt, output: *std.Io.Writer) !void {
+        const key_len = if (comptime std.mem.eql(u8, prefix, operation_key_prefix)) @sizeOf(OperationKey) else @sizeOf(OutcomeKey);
+        var read = try source.connection.backend.native_docstore.?.beginRead();
+        defer read.abort();
+        var cursor = try read.openKeyCursor();
+        defer cursor.close();
+        const start = replayMarkerStart(prefix, cut);
+        var next = cursor.seekAtOrAfter(&start);
+        while (true) : (next = cursor.next()) {
+            const raw = next catch |err| {
+                if (err != error.NotFound) return err;
+                break;
+            };
+            if (!std.mem.startsWith(u8, raw, prefix)) break;
+            if (raw.len != key_len) return error.InvalidManagedApplyIdentity;
+            const key = raw[0..key_len].*;
+            const value = try read.get(&key);
+            try validateReplicaMarker(prefix, &key, value, cut);
+            try output.writeByte(1);
+            try output.writeAll(key[prefix.len..]);
+            try output.writeAll(value);
+        }
+        try output.writeByte(0);
+    }
+
+    fn readReplicaMarkers(target: *State, comptime prefix: []const u8, cut: db_types.OrderedApplyReceipt, input: *Table.ReplicaRowsReader) !void {
+        const operations = comptime std.mem.eql(u8, prefix, operation_key_prefix);
+        const Key = if (operations) OperationKey else OutcomeKey;
+        const Value = if (operations) OperationValue else OutcomeValue;
+        var key: Key = undefined;
+        var previous: ?Key = null;
+        @memcpy(key[0..prefix.len], prefix);
+        while (true) {
+            var write = try target.connection.db.core.store.beginWriteTxn();
+            errdefer write.abort();
+            for (0..128) |_| {
+                switch (try input.int(u8)) {
+                    0 => {
+                        try write.commit();
+                        return;
+                    },
+                    1 => {},
+                    else => return error.InvalidManagedApplyIdentity,
+                }
+                try input.read(key[prefix.len..]);
+                if (previous) |last| if (std.mem.order(u8, &last, &key) != .lt) return error.InvalidManagedApplyIdentity;
+                var value: Value = undefined;
+                try input.read(&value);
+                try validateReplicaMarker(prefix, &key, &value, cut);
+                try write.put(&key, &value);
+                previous = key;
+            }
+            try write.commit();
+        }
+    }
+
+    fn copyReplicaMarkers(source: *State, target: *State, comptime prefix: []const u8, cut: db_types.OrderedApplyReceipt) !void {
+        const key_len = if (comptime std.mem.eql(u8, prefix, operation_key_prefix)) @sizeOf(OperationKey) else @sizeOf(OutcomeKey);
+        var read = try source.connection.backend.native_docstore.?.beginRead();
+        defer read.abort();
+        var cursor = try read.openKeyCursor();
+        defer cursor.close();
+        const start = replayMarkerStart(prefix, cut);
+        var next = cursor.seekAtOrAfter(&start);
+        while (true) {
+            var write = try target.connection.db.core.store.beginWriteTxn();
+            var done = false;
+            errdefer write.abort();
+            for (0..128) |_| {
+                const raw = next catch |err| {
+                    if (err != error.NotFound) return err;
+                    done = true;
+                    break;
+                };
+                if (!std.mem.startsWith(u8, raw, prefix)) {
+                    done = true;
+                    break;
+                }
+                if (raw.len != key_len) return error.InvalidManagedApplyIdentity;
+                const key = raw[0..key_len].*;
+                const value = try read.get(&key);
+                try validateReplicaMarker(prefix, &key, value, cut);
+                try write.put(&key, value);
+                next = cursor.next();
+            }
+            try write.commit();
+            if (done) return;
+        }
+    }
+
+    fn readOutcome(s: *State, key: []const u8, term: u64, command_digest: [32]u8) !?CommittedOutcome {
+        var read = try s.connection.backend.native_docstore.?.beginRead();
+        defer read.abort();
+        const proof = (try readOutcomeProof(&read, key, term)) orelse return null;
+        if (!std.crypto.timing_safe.eql([32]u8, proof.digest, command_digest)) return error.InvalidManagedApplyIdentity;
+        return proof.outcome;
+    }
+
+    fn readOutcomeProof(read: anytype, key: []const u8, term: u64) !?OutcomeProof {
+        const value = read.get(key) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
+        };
+        if (value.len != @sizeOf(OutcomeValue) or std.mem.readInt(u64, value[0..8], .big) != term) return error.InvalidManagedApplyIdentity;
+        return .{
+            .digest = value[8..40].*,
+            .outcome = std.enums.fromInt(CommittedOutcome, value[40]) orelse return error.InvalidManagedApplyIdentity,
+        };
+    }
+
+    pub const Row = struct {
+        public_json: []u8,
+        private_value: ?record.SecretBytes,
+
+        pub fn deinit(self: *Row, a: A) void {
+            a.free(self.public_json);
+            if (self.private_value) |*value| value.deinit(a);
+            self.* = undefined;
+        }
+    };
+
+    pub fn get(self: *ColumnTable, a: A, token: []const u8, row: []const u8, decrypt: bool) !?Row {
+        return self.lookupRow(a, token, row, decrypt, null);
+    }
+
+    pub fn getVersioned(self: *ColumnTable, a: A, token: []const u8, row: []const u8, decrypt: bool, version: *u64) !?Row {
+        return self.lookupRow(a, token, row, decrypt, version);
+    }
+
+    fn lookupRow(self: *ColumnTable, a: A, token: []const u8, row: []const u8, decrypt: bool, version: ?*u64) !?Row {
+        const s = self.table().state();
+        const grant = try s.admit(token, .read, decrypt);
+        try checkRow(row);
+        const schema = s.column_schema.?;
+        var projected: [ColumnSchema.max_columns][]const u8 = undefined;
+        var count: usize = 0;
+        for (schema.columns.keys(), schema.columns.values()) |name, kind| {
+            if (kind == .blob) continue;
+            projected[count] = name;
+            count += 1;
+        }
+        // The ordinal row projection serializes only the selected cells.
+        const names = s.config.policy.paths();
+        var selected = grant.decrypted_fields.iterator(.{});
+        while (selected.next()) |ordinal| : (count += 1) projected[count] = names[ordinal];
+        var saved = (try s.connection.db.lookup(a, row, .{
+            .fields = projected[0..count],
+            .include_all_fields = false,
+            .prefer_stored_relational_version = version != null and s.config.replica != null,
+        })) orelse return null;
+        defer saved.deinit(a);
+        const observed = if (version != null) saved.version orelse return error.CorruptInput else 0;
+        if (version != null and observed == 0 and s.config.replica != null) return error.CorruptInput;
+
+        var parsed = try parseDocument(a, saved.json, 2 * max_document, false);
+        defer parsed.deinit();
+        var private = if (decrypt) try revealPrivate(s, a, grant.decrypted_fields, row, &parsed.value) else null;
+        errdefer if (private) |*value| value.deinit(a);
+        try schema.checkPublic(parsed.value);
+        try grant.check(s);
+        const public = if (decrypt) try std.json.Stringify.valueAlloc(a, parsed.value, .{}) else saved.json;
+        if (!decrypt) saved.json = &.{};
+        if (version) |out| out.* = observed;
+        return .{ .public_json = public, .private_value = private };
+    }
+
+    fn revealPrivate(s: *State, a: A, selected: State.FieldMask, row: []const u8, value: *std.json.Value) !record.SecretBytes {
+        const names = s.config.policy.paths();
+        var decoded: [max_protected_fields]record.SecretBytes = undefined;
+        var count: usize = 0;
+        defer for (decoded[0..count]) |*secret| secret.deinit(a);
+        var cells: [max_protected_fields][]const u8 = undefined;
+        var revealed_names: [max_protected_fields][]const u8 = undefined;
+        var ordinals = selected.iterator(.{});
+        while (ordinals.next()) |ordinal| {
+            const name = names[ordinal];
+            const removed = value.object.fetchOrderedRemove(name) orelse return error.CorruptInput;
+            if (removed.value != .string) return error.CorruptInput;
+            const secret = try s.unseal(a, row, s.fieldContext(name), removed.value.string);
+            if (s.config.policy.fields.len == 0) return secret;
+            decoded[count] = secret;
+            cells[count] = secret.bytes;
+            revealed_names[count] = name;
+            count += 1;
+        }
+        return .{ .bytes = try column_values.encode(a, revealed_names[0..count], cells[0..count]) };
+    }
+
+    /// Query the public relational projection with the ordinary Antfly SQL
+    /// compiler and a single native statement snapshot.
+    pub fn queryPublic(self: *ColumnTable, a: A, token: []const u8, sql: []const u8, parameters: []const std.json.Value) !@import("../../sql/runtime.zig").Result {
+        return @import("protected_column_sql.zig").execute(a, self.table().state(), token, sql, parameters);
+    }
+
+    const RelationalRows = @FieldType(db.Connection, "db").RelationalRows;
+
+    pub const IndexValue = union(enum) { keyword: []const u8, integer: i64, boolean: bool };
+
+    /// A snapshot over one enrolled public equality index. Close before the
+    /// parent table. Each page requires a current read proof for the table.
+    pub const IndexCursor = opaque {
+        const Cursor = struct {
+            state: *State,
+            reader: RelationalRows.Reader,
+            index_ordinal: usize,
+        };
+
+        fn inner(self: *IndexCursor) *Cursor {
+            return @ptrCast(@alignCast(self));
+        }
+
+        pub fn close(self: *IndexCursor) void {
+            const c = self.inner();
+            c.reader.deinit();
+            c.state.alloc.destroy(c);
+        }
+
+        pub const Page = struct {
+            arena: std.heap.ArenaAllocator,
+            keys: []const []const u8,
+            more: bool,
+
+            pub fn deinit(self: *Page) void {
+                self.arena.deinit();
+                self.* = undefined;
+            }
+        };
+
+        pub fn next(self: *IndexCursor, a: A, token: []const u8, limit: usize) !Page {
+            const c = self.inner();
+            const grant = try c.state.admit(token, .read, false);
+            if (!grant.readable_indexes.isSet(c.index_ordinal)) return error.Forbidden;
+            var native = try c.reader.nextPage(a, c.state.io, .{ .rows = limit });
+            defer native.deinit();
+            var arena = std.heap.ArenaAllocator.init(a);
+            errdefer arena.deinit();
+            const keys = try arena.allocator().alloc([]const u8, native.rows.len);
+            for (native.rows, keys) |row, *key| key.* = try arena.allocator().dupe(u8, row.key);
+            try grant.check(c.state);
+            return .{ .arena = arena, .keys = keys, .more = native.more };
+        }
+    };
+
+    pub fn publicEqual(self: *ColumnTable, token: []const u8, name: []const u8, value: IndexValue) !*IndexCursor {
+        const s = self.table().state();
+        const grant = try s.admit(token, .read, false);
+        const schema = s.column_schema.?;
+        const ordinal = for (schema.indexes, 0..) |index, i| {
+            if (std.mem.eql(u8, name, index.name)) break i;
+        } else return error.IndexNotFound;
+        if (!grant.readable_indexes.isSet(ordinal)) return error.Forbidden;
+        const index = schema.indexes[ordinal];
+        const bound: RelationalRows.Value = switch (schema.columns.get(index.column).?) {
+            .keyword => if (value == .keyword) .{ .string = value.keyword } else return error.InvalidProtectedIndexValue,
+            .integer => if (value == .integer) .{ .integer = value.integer } else return error.InvalidProtectedIndexValue,
+            .boolean => if (value == .boolean) .{ .boolean = value.boolean } else return error.InvalidProtectedIndexValue,
+            .blob => unreachable,
+        };
+        const c = try s.alloc.create(IndexCursor.Cursor);
+        errdefer s.alloc.destroy(c);
+        c.* = .{ .state = s, .index_ordinal = ordinal, .reader = try s.connection.db.beginRelationalRows(s.alloc, .{
+            .index = index.name,
+            .fields = &.{},
+            .lower = .{ .values = &.{bound} },
+            .upper = .{ .values = &.{bound} },
+        }) };
+        return @ptrCast(c);
+    }
+
+    pub fn delete(self: *ColumnTable, token: []const u8, row: []const u8) !void {
+        try self.table().delete(token, row);
+    }
+
+    /// Delete an existing row at the observed version. An obsolete version
+    /// leaves both the protected row and its public indexes unchanged.
+    pub fn deleteVersioned(self: *ColumnTable, token: []const u8, row: []const u8, expected_version: u64) !void {
+        if (expected_version == 0) return error.InvalidArgument;
+        try self.table().deleteMatching(token, row, &.{.{ .key = row, .expected_version = expected_version }});
+    }
+};
+
+const db_types = @import("../db/types.zig");
+
+pub const CommittedPosition = struct {
+    term: u64,
+    index: u64,
+    committed_at_ns: i64,
+};
+
+const MutationPayload = struct {
+    json: []const u8,
+    private_value: ?[]const u8 = null,
+    replacement: enum { full, preserve, subset } = .full,
+};
+
+const PreparedMutations = struct {
+    writes: []db_types.BatchWrite,
+    deletes: [][]const u8,
+
+    fn deinit(self: PreparedMutations, a: A) void {
+        for (self.writes) |write| a.free(write.value);
+        a.free(self.writes);
+        a.free(self.deletes);
+    }
+
+    fn request(self: PreparedMutations) db_types.BatchRequest {
+        return .{ .writes = self.writes, .deletes = self.deletes, .sync_level = .write };
+    }
+};
+
+fn validateMutationLimits(s: *State, mutations: anytype) !usize {
+    if (mutations.len > Table.max_batch_count) return error.ProtectedFieldTooLarge;
+    var remaining: usize = Table.max_batch_bytes;
+    var keys: std.StringHashMapUnmanaged(void) = .empty;
+    defer keys.deinit(s.alloc);
+    try keys.ensureTotalCapacity(s.alloc, @intCast(mutations.len));
+    var insert_count: usize = 0;
+    for (mutations) |mutation| {
+        try checkRow(mutation.key);
+        if (keys.getOrPutAssumeCapacity(mutation.key).found_existing) return error.InvalidProtectedDocumentKey;
+        remaining = std.math.sub(usize, remaining, mutation.key.len) catch return error.ProtectedFieldTooLarge;
+        if (mutation.payload()) |payload| {
+            if (payload.json.len > max_document) return error.ProtectedFieldTooLarge;
+            remaining = std.math.sub(usize, remaining, payload.json.len) catch return error.ProtectedFieldTooLarge;
+            if (payload.private_value) |bytes| {
+                if (bytes.len > max_string) return error.ProtectedFieldTooLarge;
+                remaining = std.math.sub(usize, remaining, bytes.len) catch return error.ProtectedFieldTooLarge;
+            }
+            insert_count += 1;
+        }
+    }
+    return insert_count;
+}
+
+fn prepareMutations(s: *State, mutations: anytype) !PreparedMutations {
+    const insert_count = try validateMutationLimits(s, mutations);
+    const writes = try s.alloc.alloc(db_types.BatchWrite, insert_count);
+    errdefer s.alloc.free(writes);
+    const deletes = try s.alloc.alloc([]const u8, mutations.len - insert_count);
+    errdefer s.alloc.free(deletes);
+    var written: usize = 0;
+    errdefer for (writes[0..written]) |item| s.alloc.free(item.value);
+    var deleted: usize = 0;
+    for (mutations) |mutation| {
+        if (mutation.payload()) |payload| {
+            const encoded = if (payload.private_value) |bytes|
+                try ColumnTable.encodeRow(s, mutation.key, payload.json, bytes)
+            else
+                try Table.encodeDocument(s, mutation.key, payload.json);
+            writes[written] = .{ .key = mutation.key, .value = encoded };
+            written += 1;
+        } else {
+            deletes[deleted] = mutation.key;
+            deleted += 1;
+        }
+    }
+    return .{ .writes = writes, .deletes = deletes };
+}
+
+fn authorizeCommittedMutations(s: *State, token: []const u8, mutations: anytype, principal: ?[16]u8) !void {
+    if (s.config.replica == null or s.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
+    if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
+    const grant = try s.admit(token, .write, false);
+    if (principal) |expected| try grant.requirePrincipal(expected);
+    _ = try validateMutationLimits(s, mutations);
+    for (mutations) |mutation| {
+        const payload = mutation.payload() orelse continue;
+        var parsed = try parseDocument(s.alloc, payload.json, max_document, s.config.policy.nested());
+        defer parsed.deinit();
+        if (s.column_schema) |schema| {
+            try schema.checkPublic(parsed.value);
+            const bytes = payload.private_value orelse return error.InvalidProtectedRow;
+            switch (payload.replacement) {
+                .full => {
+                    var cells: [max_protected_fields][]const u8 = undefined;
+                    try ColumnTable.decodePrivate(s, bytes, cells[0..schema.private_count]);
+                },
+                .preserve => if (bytes.len != 0) return error.InvalidProtectedRow,
+                .subset => {
+                    var cells: [max_protected_fields]?[]const u8 = undefined;
+                    try ColumnTable.decodeReplacement(s, bytes, cells[0..schema.private_count]);
+                },
+            }
+        } else {
+            var fields = try privateDocumentInputs(&parsed.value, s.config.policy.paths());
+            fields.wipe();
+        }
+    }
+    try grant.check(s);
+}
+
+fn applyCommittedMutations(s: *State, position: CommittedPosition, mutations: anytype, ordered_relational_version: bool) !void {
+    if (s.config.replica == null or s.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
+    if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
+    if (position.committed_at_ns <= 0) return error.InvalidBatchRequest;
+    const receipt: db_types.OrderedApplyReceipt = .{ .term = position.term, .index = position.index };
+    if (try s.connection.db.orderedMutationAlreadyApplied(receipt)) return;
+    if (s.frozen.load(.acquire)) return error.FileBusy;
+    var prepared = try prepareMutations(s, mutations);
+    defer prepared.deinit(s.alloc);
+    s.mutex.lockUncancelable(s.io);
+    defer s.mutex.unlock(s.io);
+    if (s.frozen.load(.acquire)) return error.FileBusy;
+    var request = prepared.request();
+    request.source_producer = .ordinary;
+    request.timestamp_ns = @intCast(position.committed_at_ns);
+    if (!ordered_relational_version) return s.connection.db.applyOrderedTimestampedMutation(request, receipt, position.committed_at_ns, true);
+    try s.connection.db.batchInternal(request, null, .{
+        .validate_range_ownership = false,
+        .wait_for_sync_level = false,
+        .bypass_replication_write_gate = true,
+        .ordered_apply_receipt = receipt,
+        .ordered_history_commit_time_ns = position.committed_at_ns,
+        .ordered_relational_version = true,
+        .source_producer = .ordinary,
+    });
+}
+
+test "protected Lite documents encrypt the actual document field and enforce scoped role proofs" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "file.json", .data =
+        \\{"active":"disk","keys":[{"id":"disk","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "value.json", .data =
+        \\{"active":"field","keys":[{"id":"field","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var disk: Keyring = .{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "file.json", scratch) };
+    var field: Keyring = .{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "value.json", scratch) };
+    const path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "patients.aflite" });
+    const policy: Policy = .{ .id = @splat(11), .database = "test", .table = "patients", .table_id = 7, .field = "notes", .generation = 1, .catalog_epoch = 4, .read_role = "reader", .write_role = "writer", .decrypt_role = "clinician" };
+    var revision: std.atomic.Value(u64) = .init(8);
+    const signing = "11111111111111111111111111111111";
+    const cfg: Config = .{ .policy = policy, .issuer = "hospital", .signing_secret = signing, .auth_revision = &revision, .file_keys = disk.provider(), .field_keys = field.provider() };
+    const marker = "managed-field-plaintext-41dcd3";
+    const patient = "{\"name\":\"Public\",\"notes\":\"" ++ marker ++ "\"}";
+    {
+        const table = try Table.create(a, io, path, cfg);
+        defer table.close();
+        try std.testing.expect(table.state().connection.db.indexGeneration(@import("../../common/full_text_index_defaults.zig").default_full_text_index_name) == null);
+        {
+            var pinned = cfg;
+            pinned.enrolled_file_id = try table.confirmEnrollment(signing);
+            const other_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "other-patients.aflite" });
+            // The same policy ID, scope, issuer and two providers permit a
+            // separate initial enrollment; its physical receipt must differ.
+            const other = try Table.create(a, io, other_path, cfg);
+            const other_id = try other.confirmEnrollment(signing);
+            other.close();
+            try std.testing.expect(!std.mem.eql(u8, &pinned.enrolled_file_id.?, &other_id));
+            try std.testing.expectError(error.InvalidProtectedFieldPolicy, Table.open(a, io, other_path, pinned, false));
+            try std.testing.expectError(error.InvalidProtectedFieldPolicy, Table.create(a, io, other_path, pinned));
+            var issuing = cfg;
+            issuing.enrollment = .issue;
+            const signed_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "signed.aflite" });
+            const signed_table = try Table.create(a, io, signed_path, issuing);
+            const receipt = try signed_table.signedEnrollment(signing);
+            signed_table.close();
+            try receipt.verify(a, cfg.policy, cfg.issuer, null, signing);
+            const other_signer = "22222222222222222222222222222222";
+            try std.testing.expectError(error.Forbidden, receipt.verify(a, cfg.policy, cfg.issuer, null, other_signer));
+            var changed_policy = cfg.policy;
+            changed_policy.generation += 1;
+            try std.testing.expectError(error.Forbidden, receipt.verify(a, changed_policy, cfg.issuer, null, signing));
+            var signed_cfg = cfg;
+            signed_cfg.enrolled_file_id = receipt.file_id;
+            try std.testing.expectError(error.InvalidProtectedFieldPolicy, Table.open(a, io, signed_path, signed_cfg, false));
+            signed_cfg.enrollment = .{ .confirmed = receipt.tag };
+            signed_cfg.signing_secret = other_signer;
+            try std.testing.expectError(error.Forbidden, Table.open(a, io, signed_path, signed_cfg, true));
+            // Correct public configuration and independently valid outer tag
+            // still have to match the original protected catalog record.
+            signed_cfg.enrollment = .{ .confirmed = signEnrollment(other_signer, table.state().file_keys.binding, receipt.file_id) };
+            try std.testing.expectError(error.InvalidProtectedFieldPolicy, Table.open(a, io, signed_path, signed_cfg, true));
+            signed_cfg.signing_secret = signing;
+            signed_cfg.enrollment = .{ .confirmed = receipt.tag };
+            signed_cfg.field_keys = null;
+            const signed_reader = try Table.open(a, io, signed_path, signed_cfg, true);
+            signed_reader.close();
+            const reserved_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "reserved.aflite" });
+            var reserved_cfg = cfg;
+            const reservation = try EnrollmentReservation.create(a, io, cfg.policy, cfg.issuer, null, signing);
+            reserved_cfg.enrollment = .{ .reserved = reservation };
+            reserved_cfg.file_wrapping_key_id = "wrong-file";
+            try std.testing.expectError(error.InvalidArgument, Table.provision(a, io, reserved_path, reserved_cfg));
+            try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, reserved_path, .{}));
+            reserved_cfg.file_wrapping_key_id = "disk";
+            reserved_cfg.provision_field_wrapping_key_id = "wrong-field";
+            try std.testing.expectError(error.InvalidProtectedFieldPolicy, Table.provision(a, io, reserved_path, reserved_cfg));
+            try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, reserved_path, .{}));
+            reserved_cfg.provision_field_wrapping_key_id = "field";
+            const initialized = try Table.provision(a, io, reserved_path, reserved_cfg);
+            const installed = try initialized.signedEnrollment(signing);
+            initialized.close();
+            try std.testing.expect(reservation.installed_digest != null);
+            try reservation.confirm(installed);
+            var damaged = reservation;
+            damaged.installed_digest.?[0] ^= 1;
+            try std.testing.expectError(error.Forbidden, damaged.confirm(installed));
+            reserved_cfg.enrollment = .{ .reserved = damaged };
+            try std.testing.expectError(error.Forbidden, Table.provision(a, io, reserved_path, reserved_cfg));
+            // A historical embedded reservation still resumes and verifies the installed HMAC.
+            var historical = reservation;
+            historical.installed_digest = null;
+            reserved_cfg.enrollment = .{ .reserved = historical };
+            try std.testing.expectEqual(reservation.file_id, installed.file_id);
+            try std.testing.expect(!std.mem.eql(u8, &reservation.tag, &installed.tag));
+            const resumed = try Table.provision(a, io, reserved_path, reserved_cfg);
+            try std.testing.expectEqual(installed, try resumed.signedEnrollment(signing));
+            resumed.close();
+            // A different valid signed reservation for the same schema and
+            // keys cannot claim this file. A ready tag cannot reserve an ID.
+            const separate = try EnrollmentReservation.create(a, io, cfg.policy, cfg.issuer, null, signing);
+            reserved_cfg.enrollment = .{ .reserved = separate };
+            try std.testing.expectError(error.InvalidProtectedFieldPolicy, Table.provision(a, io, reserved_path, reserved_cfg));
+            reserved_cfg.enrollment = .{ .reserved = .{ .file_id = installed.file_id, .tag = installed.tag } };
+            try std.testing.expectError(error.Forbidden, Table.provision(a, io, reserved_path, reserved_cfg));
+            reserved_cfg.enrollment = .{ .reserved = reservation };
+            reserved_cfg.field_keys = null;
+            try std.testing.expectError(error.ProtectedFieldKeyRequired, Table.provision(a, io, reserved_path, reserved_cfg));
+            var replica_cfg = cfg;
+            replica_cfg.policy.proof_binding = .{ .namespace = "medical", .physical_name = "table:7" };
+            const replica: Replica = .{ .group = .{ .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .metadata_group_id = 1, .group_id = 11, .namespace = .{ .table_id = 7, .shard_id = 9, .range_id = 11 } }, .store_enrollment = @splat(4) };
+            const plan = try EnrollmentReservation.createForOwner(a, io, replica_cfg.policy, cfg.issuer, null, signing, replica);
+            replica_cfg.enrollment = .{ .reserved = plan };
+            replica_cfg.replica = replica;
+            const path_replica = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "replica.aflite" });
+            const existing = try Table.provision(a, io, path_replica, replica_cfg);
+            const installed_replica = try existing.signedEnrollment(signing);
+            existing.close();
+            try plan.confirm(installed_replica);
+            try installed_replica.verifyForOwner(a, replica_cfg.policy, cfg.issuer, null, signing, replica);
+            try std.testing.expectError(error.Forbidden, installed_replica.verify(a, replica_cfg.policy, cfg.issuer, null, signing));
+            var replacement = replica;
+            replacement.store_enrollment = @splat(5);
+            try std.testing.expectError(error.Forbidden, installed_replica.verifyForOwner(a, replica_cfg.policy, cfg.issuer, null, signing, replacement));
+            replica_cfg.replica = replacement;
+            try std.testing.expectError(error.Forbidden, Table.provision(a, io, path_replica, replica_cfg));
+            var another = replica;
+            another.group.namespace.range_id += 1;
+            try std.testing.expectError(error.Forbidden, installed_replica.verifyForOwner(a, replica_cfg.policy, cfg.issuer, null, signing, another));
+            replica_cfg.enrollment = .{ .confirmed = installed_replica.tag };
+            replica_cfg.enrolled_file_id = installed_replica.file_id;
+            try std.testing.expectError(error.Forbidden, Table.open(a, io, path_replica, replica_cfg, true));
+            replica_cfg.replica = replica;
+            const position: CommittedPosition = .{ .term = 1, .index = 2, .committed_at_ns = 123 };
+            {
+                const writer = try Table.open(a, io, path_replica, replica_cfg, false);
+                defer writer.close();
+                try writer.applyCommitted(position, &.{.{ .key = "replica-row", .document = patient }});
+            }
+            const reopened_replica = try Table.open(a, io, path_replica, replica_cfg, true);
+            defer reopened_replica.close();
+            const checkpoint_position: db_types.OrderedApplyReceipt = .{ .term = position.term, .index = position.index };
+            const transfer_id: record.Identity = .{ .scope = "antfly/test/replica-transfer", .key = "document-checkpoint", .revision = 1 };
+            var wire = std.Io.Writer.Allocating.init(a);
+            defer wire.deinit();
+            try reopened_replica.exportReplicaRows(signing, checkpoint_position, disk.provider(), transfer_id, &wire.writer);
+            try std.testing.expect(std.mem.indexOf(u8, wire.written(), marker) == null);
+            var encrypted: std.Io.Reader = .fixed(wire.written());
+            const codec = @import("../encrypted_backup.zig");
+            var transfer = try codec.Opener.initScoped(a, disk.provider(), &encrypted, transfer_id, 16 * 1024 * 1024);
+            defer transfer.deinit(a);
+            var decoded = std.Io.Reader.fixed((try transfer.nextFrame()).?);
+            const row_len = try decoded.takeInt(u32, .little);
+            try std.testing.expectEqualStrings("replica-row", try decoded.take(row_len));
+            const version = try decoded.takeInt(u64, .little);
+            try std.testing.expect(version != 0);
+            try std.testing.expect((try transfer.nextFrame()) == null);
+            const snapshot = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "pinned.aflite" });
+            try table.copyArchiveSnapshot(signing, snapshot);
+            pinned.field_keys = null;
+            const restored = try Table.open(a, io, snapshot, pinned, true);
+            restored.close();
+        }
+        const now: i64 = @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s));
+        const issue = struct {
+            fn token(alloc: A, p: Policy, access: roles.Access, grants: []const []const u8, t: i64) ![]u8 {
+                return roles.sign(alloc, signing, "hospital", .{ .principal = "Alice", .roles = grants, .auth_revision = 8 }, p.principalScope(access), t);
+            }
+        }.token;
+        const put = try issue(scratch, policy, .write, &.{"writer"}, now);
+        const read = try issue(scratch, policy, .read, &.{"reader"}, now);
+        const decrypt = try issue(scratch, policy, .read, &.{ "reader", "clinician" }, now);
+        {
+            var nested_cfg = cfg;
+            nested_cfg.policy.field = "patient.clinical.notes";
+            nested_cfg.policy.table_id += 1;
+            nested_cfg.policy.table = "records";
+            const file = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "records.aflite" });
+            const records = try Table.create(a, io, file, nested_cfg);
+            defer records.close();
+            const author = try issue(scratch, nested_cfg.policy, .write, &.{"writer"}, now);
+            const reader = try issue(scratch, nested_cfg.policy, .read, &.{"reader"}, now);
+            const doctor = try issue(scratch, nested_cfg.policy, .read, &.{ "reader", "clinician" }, now);
+            const input =
+                \\{"patient":{"clinical":{"notes":"nested-secret","visits":2}},"public":{"notes":"public"}}
+            ;
+            try records.put(author, "key", input);
+            const stored = (try records.state().connection.db.get(a, "key")).?;
+            defer a.free(stored);
+            try std.testing.expect(std.mem.indexOf(u8, stored, "nested-secret") == null);
+            try std.testing.expect(std.mem.indexOf(u8, stored, envelope_prefix) != null);
+            var redacted = (try records.get(a, reader, "key", false)).?;
+            defer redacted.deinit(a);
+            try std.testing.expectEqualStrings(
+                \\{"patient":{"clinical":{"visits":2}},"public":{"notes":"public"}}
+            , redacted.bytes);
+            try records.patch(author, "key",
+                \\[{"op":"$inc","path":"patient.clinical.visits","value":1},{"op":"$set","path":"$.patient.clinical.notes","value":"replacement"}]
+            , null);
+            inline for (.{
+                \\[{"op":"$unset","path":"$.patient"}]
+                ,
+                \\[{"op":"$set","path":"patient.clinical","value":{"notes":"clear"}}]
+                ,
+                \\[{"op":"$set","path":"patient.clinical.notes.value","value":"clear"}]
+                ,
+                \\[{"op":"$set","path":"patient..clinical.notes","value":"clear"}]
+                ,
+            }) |invalid| try std.testing.expectError(error.UnsupportedProtectedDocument, records.patch(author, "key", invalid, null));
+            var recovered = (try records.get(a, doctor, "key", true)).?;
+            defer recovered.deinit(a);
+            try std.testing.expectEqualStrings(
+                \\{"patient":{"clinical":{"notes":"replacement","visits":3}},"public":{"notes":"public"}}
+            , recovered.bytes);
+        }
+        {
+            var multi = cfg;
+            multi.policy.id = @splat(31);
+            multi.policy.field = "";
+            multi.policy.fields = &.{ "patient.notes", "patient.diagnosis", "account" };
+            const file = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "multiple-fields.aflite" });
+            const next_file = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "multiple-fields-rekeyed.aflite" });
+            const reports = try Table.create(a, io, file, multi);
+            defer reports.close();
+            const author = try issue(scratch, multi.policy, .write, &.{"writer"}, now);
+            const reader = try issue(scratch, multi.policy, .read, &.{"reader"}, now);
+            const doctor = try issue(scratch, multi.policy, .read, &.{ "reader", "clinician" }, now);
+            const input = "{\"patient\":{\"notes\":\"secret-notes\",\"diagnosis\":\"secret-diagnosis\",\"visits\":2},\"account\":\"secret-account\"}";
+            try reports.put(author, "row", input);
+            try std.testing.expectError(error.ProtectedFieldRequired, reports.put(author, "row", "{\"patient\":{\"notes\":\"incomplete\"},\"account\":\"replacement\"}"));
+            var public = (try reports.get(a, reader, "row", false)).?;
+            defer public.deinit(a);
+            try std.testing.expectEqualStrings("{\"patient\":{\"visits\":2}}", public.bytes);
+            try std.testing.expectError(error.Forbidden, reports.get(a, reader, "row", true));
+            try std.testing.expectError(error.UnsupportedProtectedDocument, reports.patch(author, "row", "[{\"op\":\"$unset\",\"path\":\"patient\"}]", null));
+            try reports.patch(author, "row",
+                \\[{"op":"$set","path":"patient.diagnosis","value":"updated-diagnosis"},{"op":"$set","path":"account","value":"updated-account"},{"op":"$inc","path":"patient.visits","value":1}]
+            , null);
+            var clear = (try reports.get(a, doctor, "row", true)).?;
+            defer clear.deinit(a);
+            try std.testing.expectEqualStrings("{\"patient\":{\"notes\":\"secret-notes\",\"diagnosis\":\"updated-diagnosis\",\"visits\":3},\"account\":\"updated-account\"}", clear.bytes);
+            const successor = try Table.create(a, io, next_file, multi);
+            defer successor.close();
+            const successor_id = try successor.confirmEnrollment(signing);
+            try reports.fieldRekeyFence(signing, successor_id, .install);
+            try std.testing.expect((try reports.copyFieldRekeyPage(successor, signing, 8)).complete);
+            var restored = (try successor.get(a, doctor, "row", true)).?;
+            defer restored.deinit(a);
+            try std.testing.expectEqualStrings(clear.bytes, restored.bytes);
+            const stored = (try reports.state().connection.db.get(a, "row")).?;
+            defer a.free(stored);
+            try std.testing.expect(std.mem.indexOf(u8, stored, "secret-notes") == null);
+            try std.testing.expect(std.mem.indexOf(u8, stored, "updated-diagnosis") == null);
+            try std.testing.expect(std.mem.indexOf(u8, stored, "updated-account") == null);
+            var corrupt = try parseDocument(a, stored, 2 * max_document, true);
+            defer corrupt.deinit();
+            const left = locateField(&corrupt.value, "patient.notes").?.value;
+            const right = locateField(&corrupt.value, "patient.diagnosis").?.value;
+            std.mem.swap(std.json.Value, left, right);
+            const swapped = try std.json.Stringify.valueAlloc(a, corrupt.value, .{});
+            defer a.free(swapped);
+            try reports.state().connection.db.batch(.{ .writes = &.{.{ .key = "row", .value = swapped }}, .sync_level = .write });
+            try std.testing.expectError(error.AuthenticationFailed, reports.get(a, doctor, "row", true));
+        }
+        try table.put(put, "one", patient);
+        {
+            const database = &table.state().connection.db;
+            var hashed = (try database.lookup(a, "one", .{ .include_primary_digest = true })).?;
+            defer hashed.deinit(a);
+            var versioned = (try database.lookup(a, "one", .{ .include_primary_version = true })).?;
+            defer versioned.deinit(a);
+            try std.testing.expect(hashed.expected_content_digest != null);
+            try std.testing.expect(versioned.expected_content_digest == null);
+            try std.testing.expectEqual(hashed.version, versioned.version);
+            try std.testing.expectEqualSlices(u8, hashed.json, versioned.json);
+        }
+        const pair: []const Table.Mutation = &.{ .{ .key = "two", .document = patient }, .{ .key = "three", .document = patient } };
+        try std.testing.expectError(error.Forbidden, table.batch(read, pair));
+        try table.batch(put, pair);
+        {
+            const unrelated_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "unrelated-rows.aflite" });
+            {
+                const unrelated = try Table.create(a, io, unrelated_path, cfg);
+                defer unrelated.close();
+                try unrelated.put(put, "not-in-source", patient);
+                const unrelated_id = try unrelated.confirmEnrollment(signing);
+                try table.fieldRekeyFence(signing, unrelated_id, .install);
+                try std.testing.expectError(error.InvalidProtectedFieldPolicy, table.copyFieldRekeyPage(unrelated, signing, 8));
+                try table.fieldRekeyFence(signing, unrelated_id, .release);
+            }
+            const next_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "field-rekey.aflite" });
+            const newer = try Table.create(a, io, next_path, cfg);
+            const successor = try newer.confirmEnrollment(signing);
+            {
+                defer newer.close();
+                try std.testing.expectError(error.Forbidden, table.copyFieldRekeyPage(newer, read, 1));
+                try std.testing.expectError(error.InvalidProtectedFieldPolicy, table.copyFieldRekeyPage(table, signing, 1));
+                try std.testing.expectError(error.SourceFileChanged, table.copyFieldRekeyPage(newer, signing, 1));
+                const wrong_successor: [16]u8 = @splat(0x71);
+                try table.fieldRekeyFence(signing, wrong_successor, .install);
+                try std.testing.expectError(error.SourceFileChanged, table.copyFieldRekeyPage(newer, signing, 1));
+                try table.fieldRekeyFence(signing, wrong_successor, .release);
+                try table.fieldRekeyFence(signing, successor, .install);
+                table.state().rekey_fence_sync_pending = true;
+                try std.testing.expectError(error.SourceFileChanged, table.copyFieldRekeyPage(newer, signing, 1));
+                try table.fieldRekeyFence(signing, successor, .install);
+                try std.testing.expect(!table.state().rekey_fence_sync_pending);
+                // The row commit survived but the progress record did not.
+                var partial: Table.RekeyBatch = .{ .alloc = a, .target = newer.state() };
+                defer partial.deinit();
+                try Table.copyRekeyRow(table.state(), &partial, "one", false);
+                try partial.flush();
+                const page = try table.copyFieldRekeyPage(newer, signing, 1);
+                try std.testing.expectEqual(@as(u64, 1), page.rows_copied);
+                try std.testing.expectError(error.FileBusy, table.batch(put, pair));
+                try std.testing.expectError(error.FileBusy, table.rewrapFieldKey(signing, "replacement"));
+                try std.testing.expectError(error.FileBusy, table.patch(put, "one", "[{\"op\":\"$set\",\"path\":\"notes\",\"value\":\"changed\"}]", null));
+                try std.testing.expect(!page.complete);
+            }
+            const resumed = try Table.open(a, io, next_path, cfg, false);
+            defer resumed.close();
+            const final = try table.copyFieldRekeyPage(resumed, signing, 2);
+            try std.testing.expect(final.complete);
+            try std.testing.expectEqual(@as(u64, 3), final.rows_copied);
+            try std.testing.expectEqual(final, try table.copyFieldRekeyPage(resumed, signing, 2));
+            try table.fieldRekeyFence(signing, successor, .release);
+            try std.testing.expectError(error.SourceFileChanged, table.copyFieldRekeyPage(resumed, signing, 2));
+            var original_version: u64 = 0;
+            var copied_version: u64 = 0;
+            var original = (try table.getVersioned(a, decrypt, "one", true, &original_version)).?;
+            defer original.deinit(a);
+            var recovered = (try resumed.getVersioned(a, decrypt, "one", true, &copied_version)).?;
+            defer recovered.deinit(a);
+            try std.testing.expectEqual(original_version, copied_version);
+            try std.testing.expectEqualSlices(u8, original.bytes, recovered.bytes);
+            try std.testing.expect(!std.mem.eql(u8, try table.state().secret(), try resumed.state().secret()));
+        }
+
+        const raw_two = (try table.state().connection.db.get(scratch, "two")).?;
+        const raw_three = (try table.state().connection.db.get(scratch, "three")).?;
+        try std.testing.expect(!std.mem.eql(u8, raw_two, raw_three));
+        try std.testing.expect(std.mem.indexOf(u8, raw_two, marker) == null);
+        try std.testing.expectError(error.ProtectedFieldRequired, table.batch(put, &.{ .{ .key = "two", .document = null }, .{ .key = "four", .document = patient }, .{ .key = "five", .document = "{}" } }));
+        try std.testing.expectError(error.InvalidProtectedDocumentKey, table.batch(put, &.{ .{ .key = "two", .document = null }, .{ .key = "two", .document = patient } }));
+        try std.testing.expectEqualStrings(raw_two, (try table.state().connection.db.get(scratch, "two")).?);
+        try std.testing.expect((try table.get(a, read, "four", false)) == null);
+        try table.batch(put, &.{ .{ .key = "two", .document = null }, .{ .key = "four", .document = patient } });
+        try std.testing.expect((try table.get(a, read, "two", false)) == null);
+        var fourth = (try table.get(a, decrypt, "four", true)).?;
+        defer fourth.deinit(a);
+        try std.testing.expectEqualStrings(patient, fourth.bytes);
+        var before_version: u64 = undefined;
+        var before = (try table.getVersioned(a, read, "four", false, &before_version)).?;
+        defer before.deinit(a);
+        const pre = try std.json.parseFromSliceLeaky(std.json.Value, scratch, (try table.state().connection.db.get(scratch, "four")).?, .{});
+        const mutation = "[{\"op\":\"$set\",\"path\":\"$.visits\",\"value\":2},{\"op\":\"$inc\",\"path\":\"visits\",\"value\":1}]";
+        try table.patch(put, "four", mutation, before_version);
+        const post = try std.json.parseFromSliceLeaky(std.json.Value, scratch, (try table.state().connection.db.get(scratch, "four")).?, .{});
+        try std.testing.expectEqualStrings(pre.object.get("notes").?.string, post.object.get("notes").?.string);
+        try std.testing.expectEqual(@as(i64, 3), post.object.get("visits").?.integer);
+        try std.testing.expectError(error.VersionConflict, table.patch(put, "four", mutation, before_version));
+        try std.testing.expectError(error.Forbidden, table.patch(read, "four", mutation, null));
+        try std.testing.expectError(error.UnsupportedProtectedDocument, table.patch(put, "four", "[{\"op\":\"$unset\",\"path\":\"notes\"}]", null));
+        try table.patch(put, "absent", mutation, null);
+        try std.testing.expect((try table.get(a, read, "absent", false)) == null);
+        try table.patch(put, "four", "[{\"op\":\"$set\",\"path\":\"notes\",\"value\":\"replacement\"}]", null);
+        var after_version: u64 = undefined;
+        var after = (try table.getVersioned(a, decrypt, "four", true, &after_version)).?;
+        defer after.deinit(a);
+        try std.testing.expect(before_version != after_version);
+        try std.testing.expect(std.mem.indexOf(u8, after.bytes, "replacement") != null);
+        const stored_patch = (try table.state().connection.db.get(scratch, "four")).?;
+        try std.testing.expect(std.mem.indexOf(u8, stored_patch, "replacement") == null);
+        const raw = (try table.state().connection.db.get(scratch, "one")).?;
+        try std.testing.expect(std.mem.indexOf(u8, raw, marker) == null);
+        try table.put(put, "one", patient);
+        const again = (try table.state().connection.db.get(scratch, "one")).?;
+        try std.testing.expect(!std.mem.eql(u8, raw, again));
+        var public = (try table.get(a, read, "one", false)).?;
+        defer public.deinit(a);
+        try std.testing.expectEqualStrings("{\"name\":\"Public\"}", public.bytes);
+        try std.testing.expectError(error.Forbidden, table.get(a, read, "one", true));
+        try std.testing.expectError(error.Forbidden, table.put(read, "two", patient));
+        var clear = (try table.get(a, decrypt, "one", true)).?;
+        defer clear.deinit(a);
+        try std.testing.expectEqualStrings(patient, clear.bytes);
+        try std.testing.expectError(error.UnsupportedProtectedDocument, table.put(put, "two", "{\"items\":[],\"notes\":\"x\"}"));
+        try std.testing.expectError(error.ProtectedFieldRequired, table.put(put, "two", "{\"name\":\"Missing\"}"));
+        var other = policy;
+        other.table_id += 1;
+        const other_token = try issue(scratch, other, .read, &.{ "reader", "clinician" }, now);
+        try std.testing.expectError(error.Forbidden, table.get(a, other_token, "one", true));
+        // The test can inspect the real row beneath the role API. Even a
+        // transplanted ciphertext in a genuine stored document cannot open.
+        try table.state().connection.db.batch(.{ .writes = &.{.{ .key = "two", .value = raw }}, .sync_level = .write });
+        try std.testing.expectError(error.AuthenticationFailed, table.get(a, decrypt, "two", true));
+        try table.delete(put, "two");
+        try std.testing.expect((try table.get(a, decrypt, "two", true)) == null);
+        revision.store(9, .release);
+        try std.testing.expectError(error.Forbidden, table.get(a, decrypt, "one", true));
+        revision.store(8, .release);
+    }
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, marker) == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "restored.aflite", .data = bytes });
+    const copy = try tmp.dir.realPathFileAlloc(io, "restored.aflite", scratch);
+    try std.testing.expectError(error.LiteFileKeyRequired, db.Connection.open(a, copy, .query_readonly));
+    try std.testing.expectError(error.Unavailable, db.Connection.openWithOptions(a, copy, .query_readonly, .{ .file_key_provider = disk.provider() }));
+    const stage = @import("restore_staging.zig");
+    try std.testing.expectError(error.Unavailable, stage.stageAfliteRestoreBackupWithOptions(a, copy, "patients", "retained", "file:///unused", .{ .file_key_provider = disk.provider(), .staging_dir = std.fs.path.dirname(copy) }));
+    var wrong = cfg;
+    wrong.policy.decrypt_role = "reader2";
+    try std.testing.expectError(error.InvalidProtectedFieldPolicy, Table.open(a, io, copy, wrong, true));
+    var public_cfg = cfg;
+    public_cfg.field_keys = null;
+    const now: i64 = @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s));
+    const token = try roles.sign(scratch, signing, "hospital", .{ .principal = "Alice", .roles = &.{ "reader", "clinician" }, .auth_revision = 8 }, policy.principalScope(.read), now);
+    const author = try roles.sign(scratch, signing, "hospital", .{ .principal = "Alice", .roles = &.{"writer"}, .auth_revision = 8 }, policy.principalScope(.write), now);
+    {
+        const restored = try Table.open(a, io, copy, public_cfg, true);
+        defer restored.close();
+        var visible = (try restored.get(a, token, "one", false)).?;
+        defer visible.deinit(a);
+        try std.testing.expectEqualStrings("{\"name\":\"Public\"}", visible.bytes);
+        try std.testing.expectError(error.ProtectedFieldKeyRequired, restored.get(a, token, "one", true));
+        try std.testing.expectError(error.ReadOnly, restored.delete(author, "one"));
+    }
+    const next = "{\"name\":\"New patient\",\"notes\":\"unrelated\"}";
+    {
+        const resumed = try Table.open(a, io, copy, cfg, false);
+        defer resumed.close();
+        var cold = (try resumed.get(a, token, "one", true)).?;
+        defer cold.deinit(a);
+        try std.testing.expectEqualStrings(patient, cold.bytes);
+        try resumed.delete(author, "one");
+        try std.testing.expect((try resumed.get(a, token, "one", true)) == null);
+        try resumed.put(author, "one", next);
+        var reinserted = (try resumed.get(a, token, "one", true)).?;
+        defer reinserted.deinit(a);
+        try std.testing.expectEqualStrings(next, reinserted.bytes);
+        const raw_before = (try resumed.state().connection.db.get(scratch, "one")).?;
+        try tmp.dir.writeFile(io, .{ .sub_path = "value.json", .data =
+            \\{"active":"field2","keys":[{"id":"field","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},{"id":"field2","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+        });
+        try std.testing.expectError(error.InvalidArgument, resumed.rewrapFieldKey(signing, "not-active"));
+        try std.testing.expect(try resumed.rewrapFieldKey(signing, "field2"));
+        const raw_after = (try resumed.state().connection.db.get(scratch, "one")).?;
+        try std.testing.expectEqualSlices(u8, raw_before, raw_after);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "value.json", .data =
+        \\{"active":"field2","keys":[{"id":"field2","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+    });
+    const rotated = try Table.open(a, io, copy, cfg, false);
+    defer rotated.close();
+    try std.testing.expect(!try rotated.rewrapFieldKey(signing, "field2"));
+    var recovered = (try rotated.get(a, token, "one", true)).?;
+    defer recovered.deinit(a);
+    try std.testing.expectEqualStrings(next, recovered.bytes);
+    const rotated_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "isolated.aflite" });
+    try std.testing.expect(try rotated.fileUsesWrappingKey(signing, "disk"));
+    try std.testing.expect(!try rotated.fileUsesWrappingKey(signing, "different"));
+    try std.testing.expectError(error.Forbidden, rotated.fileUsesWrappingKey(token, "disk"));
+    try tmp.dir.writeFile(io, .{ .sub_path = "recovery.json", .data =
+        \\{"active":"recovery","keys":[{"id":"recovery","key":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}]}
+    });
+    var recovery_disk = Keyring{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "recovery.json", scratch) };
+    try std.testing.expectError(error.Forbidden, rotated.copyRewrappedFile(token, rotated_path, recovery_disk.provider(), "recovery"));
+    try std.testing.expectError(error.InvalidArgument, rotated.copyRewrappedFile(signing, rotated_path, recovery_disk.provider(), "wrong"));
+    const report = try rotated.copyRewrappedFile(signing, rotated_path, recovery_disk.provider(), "recovery");
+    try std.testing.expect(report.page_count > 0);
+    try std.testing.expectError(error.PathAlreadyExists, rotated.copyRewrappedFile(signing, rotated_path, recovery_disk.provider(), "recovery"));
+    try std.testing.expectError(error.Unavailable, Table.open(a, io, rotated_path, cfg, true));
+    var copied_cfg = cfg;
+    copied_cfg.file_keys = recovery_disk.provider();
+    const recopy = try Table.open(a, io, rotated_path, copied_cfg, true);
+    defer recopy.close();
+    try std.testing.expect(try recopy.fileUsesWrappingKey(signing, "recovery"));
+    var after_copy = (try recopy.get(a, token, "one", true)).?;
+    defer after_copy.deinit(a);
+    try std.testing.expectEqualStrings(next, after_copy.bytes);
+    const archive_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "archive.aflite" });
+    try std.testing.expectError(error.Forbidden, recopy.copyArchiveSnapshot(token, archive_path));
+    try recopy.copyArchiveSnapshot(signing, archive_path);
+    try std.testing.expectError(error.PathAlreadyExists, recopy.copyArchiveSnapshot(signing, archive_path));
+    {
+        const archived = try Table.open(a, io, archive_path, copied_cfg, true);
+        defer archived.close();
+        try archived.verifyArchiveAccess(signing);
+        var archived_row = (try archived.get(a, token, "one", true)).?;
+        defer archived_row.deinit(a);
+        try std.testing.expectEqualStrings(next, archived_row.bytes);
+    }
+    var missing_historical_field_key = copied_cfg;
+    missing_historical_field_key.field_keys = disk.provider();
+    const unusable = try Table.open(a, io, archive_path, missing_historical_field_key, true);
+    defer unusable.close();
+    try std.testing.expectError(error.Unavailable, unusable.verifyArchiveAccess(signing));
+    const refused_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "refused.aflite" });
+    try std.testing.expectError(error.Unavailable, unusable.copyArchiveSnapshot(signing, refused_path));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openFile(io, refused_path, .{}));
+}
+
+test "protected Lite relational columns and public indexes enforce live SQL grants" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "disk", .data =
+        \\{"active":"disk","keys":[{"id":"disk","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "private", .data =
+        \\{"active":"private","keys":[{"id":"private","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var disk: Keyring = .{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "disk", scratch) };
+    var field: Keyring = .{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "private", scratch) };
+    const path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "typed.aflite" });
+    const schema =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","relational_indexes":[{"name":"by_visits","keys":[{"column":"visits"}]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"visits":{"type":"integer"},"notes":{"type":"blob"}},"required":["visits","notes"],"additionalProperties":false}}}}
+    ;
+    const rdr = "11111111111111111111111111111111";
+    const wr = "22222222222222222222222222222222";
+    const priv = "33333333333333333333333333333333";
+    const alias = @import("../../system_catalog/privileges.zig").role_alias_prefix;
+    const policy: Policy = .{ .id = @splat(12), .database = "test", .table = "vitals", .table_id = 8, .field = "notes", .generation = 1, .catalog_epoch = 4, .read_role = rdr, .write_role = wr, .decrypt_role = priv };
+    var revision: std.atomic.Value(u64) = .init(7);
+    var epoch: std.atomic.Value(u64) = .init(policy.catalog_epoch);
+    const cfg: Config = .{ .sql_catalog_epoch = &epoch, .policy = policy, .issuer = "hospital", .signing_secret = "11111111111111111111111111111111", .auth_revision = &revision, .file_keys = disk.provider(), .field_keys = field.provider() };
+    const now: i64 = @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s));
+    const author = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "alice", .roles = &.{alias ++ wr}, .sql_roles = &.{wr}, .auth_revision = 7 }, policy.principalScope(.write), now);
+    const doctor = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "alice", .roles = &.{ alias ++ rdr, alias ++ priv }, .sql_roles = &.{ rdr, priv }, .auth_revision = 7 }, policy.principalScope(.read), now);
+    const reader = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "bob", .roles = &.{alias ++ rdr}, .sql_roles = &.{rdr}, .auth_revision = 7 }, policy.principalScope(.read), now);
+    const native = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "native", .roles = &.{ rdr, priv }, .auth_revision = 7 }, policy.principalScope(.read), now);
+    {
+        const multi_schema =
+            \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"visits":{"type":"integer"},"notes":{"type":"blob"},"attachment":{"type":"blob"}},"required":["visits","notes","attachment"],"additionalProperties":false}}}}
+        ;
+        const multi_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "multi.aflite" });
+        var multi = cfg;
+        multi.policy.field = "";
+        multi.policy.fields = &.{ "attachment", "notes" };
+        const notes_reader = "44444444444444444444444444444444";
+        multi.policy.decrypt_role = "";
+        multi.policy.decrypt_roles = &.{ priv, notes_reader };
+        const both = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{
+            .principal = "alice",
+            .roles = &.{ alias ++ rdr, alias ++ priv, alias ++ notes_reader },
+            .sql_roles = &.{ rdr, priv, notes_reader },
+            .auth_revision = 7,
+        }, multi.policy.principalScope(.read), now);
+        const payload = try column_values.encode(scratch, multi.policy.fields, &.{ "", "private-binary\x00\xff" });
+        const owner = try ColumnTable.create(a, io, multi_path, multi, multi_schema);
+        {
+            defer owner.close();
+            try owner.insert(author, "first", "{\"visits\":3}", payload);
+            try std.testing.expectError(error.InvalidProtectedRow, owner.put(author, "first", "{\"visits\":9}", payload[0 .. payload.len - 1]));
+            try std.testing.expectError(error.Forbidden, owner.get(a, reader, "first", true));
+            var full = (try owner.get(a, both, "first", true)).?;
+            defer full.deinit(a);
+            try std.testing.expectEqualStrings("{\"visits\":3}", full.public_json);
+            try std.testing.expectEqualSlices(u8, payload, full.private_value.?.bytes);
+
+            const state = owner.table().state();
+            const underlying = &state.connection.db;
+            const raw = (try underlying.get(a, "first")).?;
+            defer a.free(raw);
+            var stored = try parseDocument(a, raw, max_document, false);
+            defer stored.deinit();
+            const notes = stored.value.object.getPtr("notes").?;
+            const attachment = stored.value.object.getPtr("attachment").?;
+            std.mem.swap(std.json.Value, notes, attachment);
+            const swapped = try std.json.Stringify.valueAlloc(a, stored.value, .{});
+            defer a.free(swapped);
+            try underlying.batch(.{ .writes = &.{.{ .key = "first", .value = swapped }}, .sync_level = .write });
+            try std.testing.expectError(error.AuthenticationFailed, owner.get(a, both, "first", true));
+
+            // A malformed, unrequested envelope is outside this projection.
+            // Use a valid typed blob shorter than the field AEAD envelope.
+            const truncated = try std.json.Stringify.valueAlloc(a, .{ .visits = 3, .attachment = notes.string, .notes = "" }, .{});
+            defer a.free(truncated);
+            try underlying.batch(.{ .writes = &.{.{ .key = "first", .value = truncated }}, .sync_level = .write });
+            var projected_version: u64 = 0;
+            var projected = (try owner.getVersioned(a, doctor, "first", true, &projected_version)).?;
+            defer projected.deinit(a);
+            try std.testing.expect(projected_version != 0);
+            try std.testing.expectEqualStrings("{\"visits\":3}", projected.public_json);
+            const expected_projection = try column_values.encode(scratch, &.{"attachment"}, &.{""});
+            try std.testing.expectEqualSlices(u8, expected_projection, projected.private_value.?.bytes);
+            try std.testing.expectError(error.CorruptInput, owner.get(a, both, "first", true));
+            try underlying.batch(.{ .writes = &.{.{ .key = "first", .value = raw }}, .sync_level = .write });
+
+            var version: u64 = 0;
+            var current = (try owner.getVersioned(a, reader, "first", false, &version)).?;
+            defer current.deinit(a);
+            const subset = try column_values.encode(scratch, &.{"notes"}, &.{"replacement\xff"});
+            try std.testing.expectError(error.VersionConflict, owner.replacePrivateColumns(author, "first", "{\"visits\":9}", version - 1, subset));
+            try owner.replacePrivateColumns(author, "first", "{\"visits\":3}", version, subset);
+            var changed = (try owner.get(a, both, "first", true)).?;
+            defer changed.deinit(a);
+            const expected = try column_values.encode(scratch, multi.policy.fields, &.{ "", "replacement\xff" });
+            try std.testing.expectEqualSlices(u8, expected, changed.private_value.?.bytes);
+            try owner.put(author, "first", "{\"visits\":3}", payload);
+        }
+        var public_keys = multi;
+        public_keys.field_keys = null;
+        {
+            const reopened = try ColumnTable.open(a, io, multi_path, public_keys, multi_schema, false);
+            defer reopened.close();
+            var version: u64 = 0;
+            var public = (try reopened.getVersioned(a, reader, "first", false, &version)).?;
+            defer public.deinit(a);
+            try std.testing.expect(public.private_value == null);
+            try std.testing.expectError(error.ProtectedFieldKeyRequired, reopened.get(a, both, "first", true));
+            try reopened.replacePublic(author, "first", "{\"visits\":4}", version);
+            var result = try reopened.queryPublic(a, reader, "SELECT * FROM vitals WHERE visits = 4", &.{});
+            defer result.deinit();
+            try std.testing.expectEqual(@as(usize, 1), result.output.rows.len);
+        }
+        const reopened = try ColumnTable.open(a, io, multi_path, multi, multi_schema, true);
+        defer reopened.close();
+        var full = (try reopened.get(a, both, "first", true)).?;
+        defer full.deinit(a);
+        try std.testing.expectEqualStrings("{\"visits\":4}", full.public_json);
+        try std.testing.expectEqualSlices(u8, payload, full.private_value.?.bytes);
+    }
+    {
+        const index_role = "44444444444444444444444444444444";
+        var guarded = cfg;
+        guarded.policy.id = @splat(13);
+        guarded.policy.index_read_roles = &.{.{ .index = "by_visits", .role = index_role }};
+        const index_reader = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{
+            .principal = "bob",
+            .roles = &.{ alias ++ rdr, alias ++ index_role },
+            .sql_roles = &.{ rdr, index_role },
+            .auth_revision = 7,
+        }, guarded.policy.principalScope(.read), now);
+        const guarded_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "guarded-index.aflite" });
+        {
+            const owner = try ColumnTable.create(a, io, guarded_path, guarded, schema);
+            defer owner.close();
+            try owner.insert(author, "one", "{\"visits\":3}", "private");
+        }
+        const owner = try ColumnTable.open(a, io, guarded_path, guarded, schema, true);
+        defer owner.close();
+        try std.testing.expectError(error.Forbidden, owner.publicEqual(reader, "by_visits", .{ .integer = 3 }));
+        try std.testing.expectError(error.Forbidden, owner.publicEqual(doctor, "by_visits", .{ .integer = 3 }));
+        const matches = try owner.publicEqual(index_reader, "by_visits", .{ .integer = 3 });
+        defer matches.close();
+        try std.testing.expectError(error.Forbidden, matches.next(a, reader, 1));
+        var page = try matches.next(a, index_reader, 1);
+        defer page.deinit();
+        try std.testing.expectEqual(@as(usize, 1), page.keys.len);
+        try std.testing.expectEqualStrings("one", page.keys[0]);
+
+        for ([_][]const u8{ reader, index_reader }) |token| {
+            var result = try owner.queryPublic(a, token, "SELECT visits FROM vitals WHERE visits = 3", &.{});
+            defer result.deinit();
+            try std.testing.expectEqual(@as(usize, 1), result.output.rows.len);
+            try std.testing.expectEqualStrings("3", result.output.rows[0][0].string);
+        }
+        if (comptime @hasField(ColumnTable.RelationalRows.Reader, "index")) {
+            const underlying = &owner.table().state().connection.db;
+            var request: ColumnTable.RelationalRows.Request = .{
+                .auto_index = true,
+                .fields = &.{"visits"},
+                .conditions = &.{.{ .column = "visits", .op = .eq, .value = .{ .integer = 3 } }},
+                .allowed_indexes = &.{},
+            };
+            var restricted = try underlying.beginRelationalRows(a, request);
+            defer restricted.deinit();
+            try std.testing.expect(restricted.index == null);
+            request.allowed_indexes = &.{"by_visits"};
+            var allowed = try underlying.beginRelationalRows(a, request);
+            defer allowed.deinit();
+            try std.testing.expectEqualStrings("by_visits", allowed.index.?.name);
+            request.index = "by_visits";
+            request.allowed_indexes = &.{};
+            try std.testing.expectError(error.Forbidden, underlying.beginRelationalRows(a, request));
+        }
+        revision.store(8, .release);
+        defer revision.store(7, .release);
+        try std.testing.expectError(error.Forbidden, matches.next(a, index_reader, 1));
+    }
+    const marker = "private-binary-value\x00\xff\x01";
+    const pubrow = "{\"visits\":3}";
+    {
+        var replica_cfg = cfg;
+        replica_cfg.policy.proof_binding = .{ .namespace = "public", .physical_name = "table:8" };
+        const replica: Replica = .{
+            .group = .{
+                .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
+                .metadata_group_id = 1,
+                .group_id = 11,
+                .namespace = .{ .table_id = 8, .shard_id = 9, .range_id = 11 },
+            },
+            .store_enrollment = @splat(4),
+        };
+        replica_cfg.replica = replica;
+        replica_cfg.enrollment = .{ .reserved = try EnrollmentReservation.createForOwner(a, io, replica_cfg.policy, cfg.issuer, schema, cfg.signing_secret, replica) };
+        const replica_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "conditional-relational.aflite" });
+        const initial: []const ColumnTable.ConditionalMutation = &.{.{
+            .key = "visit",
+            .public_json = pubrow,
+            .private_value = marker,
+            .condition = .absent,
+        }};
+        const pre_upgrade: CommittedPosition = .{ .term = 1, .index = 1, .committed_at_ns = 99 };
+        const first: CommittedPosition = .{ .term = 1, .index = 2, .committed_at_ns = 100 };
+        const duplicate: CommittedPosition = .{ .term = 1, .index = 3, .committed_at_ns = 200 };
+        // Admission clocks may go backward when leadership changes. The
+        // version still advances and the actual source time is preserved.
+        const update: CommittedPosition = .{ .term = 2, .index = 4, .committed_at_ns = 90 };
+        const stale: CommittedPosition = .{ .term = 2, .index = 5, .committed_at_ns = 400 };
+        const first_version = try @import("../ttl.zig").orderedRelationalVersion(first.index);
+        const stale_delete: []const ColumnTable.ConditionalMutation = &.{.{ .key = "visit", .public_json = null, .condition = .{ .version = first_version } }};
+        const stale_update: []const ColumnTable.ConditionalMutation = &.{
+            .{ .key = "unpublished", .public_json = pubrow, .private_value = marker, .condition = .absent },
+            .{ .key = "visit", .public_json = pubrow, .condition = .{ .preserve_private = first_version } },
+        };
+        const stale_batch: CommittedPosition = .{ .term = 2, .index = 6, .committed_at_ns = 500 };
+        {
+            const owner = try ColumnTable.provision(a, io, replica_path, replica_cfg, schema);
+            defer owner.close();
+            try owner.applyCommitted(pre_upgrade, &.{.{ .key = "legacy", .row = .{ .public_json = pubrow, .private_value = marker } }});
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.applied, try owner.applyCommittedConditional(first, @splat(1), initial, 0));
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.duplicate_key, try owner.applyCommittedConditional(duplicate, @splat(2), initial, 0));
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.applied, try owner.applyCommittedConditional(update, @splat(3), &.{.{
+                .key = "visit",
+                .public_json = "{\"visits\":7}",
+                .condition = .{ .preserve_private = first_version },
+            }}, 0));
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.version_conflict, try owner.applyCommittedConditional(stale, @splat(4), stale_delete, 0));
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.version_conflict, try owner.applyCommittedConditional(stale_batch, @splat(5), stale_update, 0));
+            const receipt = try owner.signedEnrollment(cfg.signing_secret);
+            replica_cfg.enrollment = .{ .confirmed = receipt.tag };
+            replica_cfg.enrolled_file_id = receipt.file_id;
+        }
+        {
+            const description = try std.json.Stringify.valueAlloc(scratch, replica_cfg.policy, .{});
+            const binding = try bindingForOwner(replica_cfg.policy, description, cfg.issuer, schema, replica);
+            const audit_input: ReplicaKeyAudit = .{
+                .binding = binding,
+                .file_id = replica_cfg.enrolled_file_id.?,
+                .relational = true,
+                .file_keys = disk.provider(),
+                .field_keys = field.provider(),
+            };
+            const keys = try auditReplicaKeys(a, io, replica_path, audit_input);
+            defer keys.deinit(a);
+            try std.testing.expectEqualStrings("disk", keys.file_key);
+            try std.testing.expectEqualStrings("private", keys.field_key);
+            var wrong_identity = audit_input;
+            wrong_identity.relational = false;
+            try std.testing.expectError(error.InvalidProtectedFieldPolicy, auditReplicaKeys(a, io, replica_path, wrong_identity));
+        }
+        const tracked: ColumnTable.Operation = .{
+            .observed_index = 13,
+            .principal = @splat(11),
+            .id = @splat(12),
+            .intent_digest = @splat(13),
+        };
+        const reopened = try ColumnTable.open(a, io, replica_path, replica_cfg, schema, false);
+        var reopened_live = true;
+        defer if (reopened_live) reopened.close();
+        const recovered_receipt = (try reopened.appliedReceipt()).?;
+        try std.testing.expectEqual(stale_batch.term, recovered_receipt.position.term);
+        try std.testing.expectEqual(stale_batch.index, recovered_receipt.position.index);
+        try std.testing.expectEqual(@as([32]u8, @splat(5)), recovered_receipt.proof.?.digest);
+        try std.testing.expectEqual(ColumnTable.CommittedOutcome.version_conflict, recovered_receipt.proof.?.outcome);
+        try std.testing.expectEqual(ColumnTable.CommittedOutcome.applied, try reopened.applyCommittedConditional(first, @splat(1), initial, 0));
+        try std.testing.expectEqual(ColumnTable.CommittedOutcome.duplicate_key, try reopened.applyCommittedConditional(duplicate, @splat(2), initial, 0));
+        try std.testing.expectEqual(ColumnTable.CommittedOutcome.version_conflict, try reopened.applyCommittedConditional(stale, @splat(4), stale_delete, 0));
+        try std.testing.expectEqual(ColumnTable.CommittedOutcome.version_conflict, try reopened.applyCommittedConditional(stale_batch, @splat(5), stale_update, 0));
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, reopened.applyCommittedConditional(duplicate, @splat(6), initial, 0));
+        const retire: CommittedPosition = .{ .term = 2, .index = 7, .committed_at_ns = 600 };
+        try std.testing.expectEqual(ColumnTable.CommittedOutcome.version_conflict, try reopened.applyCommittedConditional(retire, @splat(6), stale_delete, 3));
+        const after_prune = (try reopened.appliedReceipt()).?;
+        try std.testing.expectEqual(retire.index, after_prune.position.index);
+        try std.testing.expectEqual(@as([32]u8, @splat(6)), after_prune.proof.?.digest);
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, reopened.applyCommittedConditional(duplicate, @splat(2), initial, 0));
+        try std.testing.expectEqual(ColumnTable.CommittedOutcome.version_conflict, try reopened.applyCommittedConditional(stale, @splat(4), stale_delete, 3));
+        const replica_reader = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{
+            .principal = "bob",
+            .roles = &.{alias ++ rdr},
+            .sql_roles = &.{rdr},
+            .auth_revision = 7,
+        }, replica_cfg.policy.principalScope(.read), now);
+        const deferred_insert: CommittedPosition = .{ .term = 2, .index = 11, .committed_at_ns = 703 };
+        const new_row: []const ColumnTable.ConditionalMutation = &.{.{
+            .key = "new",
+            .public_json = "{\"visits\":8}",
+            .private_value = marker,
+            .condition = .absent,
+        }};
+        {
+            // After reopening, no key has been loaded into the column owner.
+            // The stale public update can reject the whole batch while the
+            // private key provider is offline.
+            try tmp.dir.rename("private", tmp.dir, "private-offline", io);
+            defer tmp.dir.rename("private-offline", tmp.dir, "private", io) catch unreachable;
+            const offline: CommittedPosition = .{ .term = 2, .index = 8, .committed_at_ns = 700 };
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.version_conflict, try reopened.applyCommittedConditional(offline, @splat(7), stale_update, 3));
+            const mixed: CommittedPosition = .{ .term = 2, .index = 9, .committed_at_ns = 701 };
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.duplicate_key, try reopened.applyCommittedConditional(mixed, @splat(8), &.{
+                initial[0],
+                .{ .key = "legacy", .public_json = pubrow, .condition = .{ .preserve_private = first_version } },
+            }, 3));
+            const offline_duplicate: CommittedPosition = .{ .term = 2, .index = 10, .committed_at_ns = 702 };
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.duplicate_key, try reopened.applyCommittedConditional(offline_duplicate, @splat(9), initial, 3));
+            try std.testing.expectError(error.Unavailable, reopened.applyCommittedConditional(deferred_insert, @splat(10), new_row, 3));
+            try std.testing.expect((try reopened.get(a, replica_reader, "new", false)) == null);
+            var public_version: u64 = undefined;
+            var public_row = (try reopened.getVersioned(a, replica_reader, "visit", false, &public_version)).?;
+            defer public_row.deinit(a);
+            try std.testing.expectEqualStrings("{\"visits\":7}", public_row.public_json);
+            try std.testing.expect(public_row.private_value == null);
+            try std.testing.expectEqual(try @import("../ttl.zig").orderedRelationalVersion(update.index), public_version);
+            for ([_]i64{ 3, 7 }, [_][]const u8{ "legacy", "visit" }) |visits, key| {
+                const matches = try reopened.publicEqual(replica_reader, "by_visits", .{ .integer = visits });
+                defer matches.close();
+                var page = try matches.next(a, replica_reader, 10);
+                defer page.deinit();
+                try std.testing.expectEqual(@as(usize, 1), page.keys.len);
+                try std.testing.expectEqualStrings(key, page.keys[0]);
+                try std.testing.expect(!page.more);
+            }
+            try std.testing.expectError(error.IndexNotFound, reopened.publicEqual(replica_reader, "notes", .{ .keyword = marker }));
+        }
+        try std.testing.expectEqual(ColumnTable.CommittedOutcome.applied, try reopened.applyCommittedConditional(deferred_insert, @splat(10), new_row, 3));
+        const replica_doctor = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "alice", .roles = &.{ alias ++ rdr, alias ++ priv }, .sql_roles = &.{ rdr, priv }, .auth_revision = 7 }, replica_cfg.policy.principalScope(.read), now);
+        var version: u64 = undefined;
+        var recovered = (try reopened.getVersioned(a, replica_doctor, "visit", true, &version)).?;
+        defer recovered.deinit(a);
+        try std.testing.expectEqual(try @import("../ttl.zig").orderedRelationalVersion(update.index), version);
+        try std.testing.expectEqualStrings("{\"visits\":7}", recovered.public_json);
+        try std.testing.expectEqualSlices(u8, marker, recovered.private_value.?.bytes);
+        try std.testing.expect((try reopened.getVersioned(a, replica_doctor, "unpublished", true, &version)) == null);
+        var source_lookup = (try reopened.table().state().connection.db.lookup(a, "visit", .{ .include_all_fields = true })) orelse return error.TestUnexpectedResult;
+        defer source_lookup.deinit(a);
+        try std.testing.expectEqual(update.committed_at_ns, @as(i64, @intCast(source_lookup.version.?)));
+
+        const legacy_wire: CommittedPosition = .{ .term = 2, .index = 12, .committed_at_ns = 90 };
+        try reopened.applyCommittedVersioned(legacy_wire, &.{.{ .key = "visit", .row = .{ .public_json = pubrow, .private_value = marker } }});
+        var refreshed = (try reopened.getVersioned(a, replica_doctor, "visit", false, &version)).?;
+        defer refreshed.deinit(a);
+        try std.testing.expectEqual(try @import("../ttl.zig").orderedRelationalVersion(legacy_wire.index), version);
+        var legacy = (try reopened.getVersioned(a, replica_doctor, "legacy", false, &version)).?;
+        defer legacy.deinit(a);
+        try std.testing.expectEqual(@as(u64, 99), version);
+        const migrate: CommittedPosition = .{ .term = 2, .index = 13, .committed_at_ns = 90 };
+        try std.testing.expectEqual(ColumnTable.CommittedOutcome.applied, try reopened.applyCommittedConditional(migrate, @splat(10), &.{.{
+            .key = "legacy",
+            .public_json = pubrow,
+            .condition = .{ .preserve_private = version },
+        }}, 3));
+        var migrated = (try reopened.getVersioned(a, replica_doctor, "legacy", true, &version)).?;
+        defer migrated.deinit(a);
+        try std.testing.expectEqual(try @import("../ttl.zig").orderedRelationalVersion(migrate.index), version);
+        try std.testing.expectEqualSlices(u8, marker, migrated.private_value.?.bytes);
+        const inserted: CommittedPosition = .{ .term = 3, .index = 14, .committed_at_ns = 100 };
+        const mutation: []const ColumnTable.ConditionalMutation = &.{.{
+            .key = "retry-test",
+            .public_json = pubrow,
+            .private_value = marker,
+            .condition = .absent,
+        }};
+        var tracked_roles: roles.PinnedRoles = .{
+            .principal = "alice",
+            .roles = &.{alias ++ wr},
+            .sql_roles = &.{wr},
+            .auth_revision = 7,
+        };
+        const ordinary_grant = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, tracked_roles, replica_cfg.policy.principalScope(.write), now);
+        try std.testing.expectError(error.Forbidden, reopened.authorizeTrackedConditional(ordinary_grant, mutation, tracked));
+        try std.testing.expectError(error.Forbidden, reopened.readTrackedOperation(ordinary_grant, tracked, 13));
+        tracked_roles.managed_principal_instance = tracked.principal;
+        const tracked_grant = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, tracked_roles, replica_cfg.policy.principalScope(.write), now);
+        try reopened.authorizeTrackedConditional(tracked_grant, mutation, tracked);
+        var different_principal = tracked;
+        different_principal.principal[0] ^= 1;
+        try std.testing.expectError(error.Forbidden, reopened.authorizeTrackedConditional(tracked_grant, mutation, different_principal));
+        try std.testing.expectError(error.Forbidden, reopened.readTrackedOperation(tracked_grant, different_principal, 13));
+        try std.testing.expect((try reopened.readTrackedOperation(tracked_grant, tracked, 13)) == .unknown);
+        try std.testing.expectEqual(ColumnTable.CommittedOutcome.applied, try reopened.applyTrackedConditional(inserted, @splat(14), mutation, 3, tracked));
+        const checkpoint_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "conditional-checkpoint.aflite" });
+        const checkpoint_receipt = (try reopened.appliedReceipt()).?;
+        try std.testing.expectError(error.SourceFileChanged, reopened.copyReplicaArchiveSnapshot(cfg.signing_secret, checkpoint_path, .{ .term = inserted.term, .index = inserted.index - 1 }));
+        try std.testing.expectError(error.SourceFileChanged, reopened.copyReplicaArchiveSnapshot(cfg.signing_secret, checkpoint_path, null));
+        // These rejected staging attempts left the publication name free.
+        try reopened.copyReplicaArchiveSnapshot(cfg.signing_secret, checkpoint_path, checkpoint_receipt.position);
+        reopened.close();
+        reopened_live = false;
+        {
+            const owner = try ColumnTable.open(a, io, replica_path, replica_cfg, schema, false);
+            defer owner.close();
+            const receipt = (try owner.operationResult(tracked, 14)).committed;
+            try std.testing.expectEqual(@as(u64, 3), receipt.term);
+            try std.testing.expectEqual(@as(u64, 14), receipt.index);
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.applied, receipt.outcome);
+            const retry_delete: []const ColumnTable.ConditionalMutation = &.{.{
+                .key = "retry-test",
+                .public_json = null,
+                .condition = .{ .version = try @import("../ttl.zig").orderedRelationalVersion(14) },
+            }};
+            const retry: CommittedPosition = .{ .term = 4, .index = 15, .committed_at_ns = 101 };
+            {
+                try tmp.dir.rename("private", tmp.dir, "private-offline", io);
+                defer tmp.dir.rename("private-offline", tmp.dir, "private", io) catch unreachable;
+                // A retry may carry a newly evaluated preimage. The committed
+                // logical intent determines the result before opening keys.
+                const replacement: []const ColumnTable.ConditionalMutation = &.{.{
+                    .key = "retry-test",
+                    .public_json = "{\"visits\":42}",
+                    .private_value = marker,
+                    .condition = .{ .version = try @import("../ttl.zig").orderedRelationalVersion(14) },
+                }};
+                try std.testing.expectEqual(ColumnTable.CommittedOutcome.applied, try owner.applyTrackedConditional(retry, @splat(15), replacement, 3, tracked));
+            }
+            try std.testing.expectEqualDeep(receipt, (try owner.operationResult(tracked, retry.index)).committed);
+            var different = tracked;
+            different.intent_digest[0] ^= 1;
+            const conflicting: CommittedPosition = .{ .term = 4, .index = 16, .committed_at_ns = 102 };
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.operation_id_conflict, try owner.applyTrackedConditional(conflicting, @splat(16), retry_delete, 3, different));
+            try std.testing.expect((try owner.operationResult(different, conflicting.index)) == .intent_conflict);
+            different.principal[0] ^= 1;
+            try std.testing.expect((try owner.operationResult(different, conflicting.index)) == .unknown);
+            var no_match = tracked;
+            no_match.id[0] ^= 1;
+            no_match.observed_index = conflicting.index;
+            const missing = [_]ColumnTable.ConditionalMutation{.{ .key = "arrives-later", .public_json = null, .condition = .missing }};
+            const missing_position: CommittedPosition = .{ .term = 4, .index = 17, .committed_at_ns = 103 };
+            try std.testing.expectError(error.InvalidBatchRequest, owner.applyCommittedConditional(missing_position, @splat(18), &missing, 3));
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.no_match, try owner.applyTrackedConditional(missing_position, @splat(18), &missing, 3, no_match));
+            const appeared: CommittedPosition = .{ .term = 4, .index = 18, .committed_at_ns = 104 };
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.applied, try owner.applyCommittedConditional(appeared, @splat(19), &.{.{
+                .key = "arrives-later",
+                .public_json = pubrow,
+                .private_value = marker,
+                .condition = .absent,
+            }}, 3));
+            const replayed: CommittedPosition = .{ .term = 5, .index = 19, .committed_at_ns = 105 };
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.no_match, try owner.applyTrackedConditional(replayed, @splat(20), &.{.{
+                .key = "arrives-later",
+                .public_json = null,
+                .condition = .{ .version = try @import("../ttl.zig").orderedRelationalVersion(appeared.index) },
+            }}, 3, no_match));
+            const receipt_no_match = (try owner.operationResult(no_match, replayed.index)).committed;
+            try std.testing.expectEqual(missing_position.index, receipt_no_match.index);
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.no_match, receipt_no_match.outcome);
+            var stale_absence = no_match;
+            stale_absence.id[0] ^= 2;
+            const stale_position: CommittedPosition = .{ .term = 5, .index = 20, .committed_at_ns = 106 };
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.version_conflict, try owner.applyTrackedConditional(stale_position, @splat(21), &missing, 3, stale_absence));
+            const expired: CommittedPosition = .{ .term = 5, .index = tracked.observed_index + ColumnTable.Operation.retention_positions, .committed_at_ns = 107 };
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.operation_id_expired, try owner.applyTrackedConditional(expired, @splat(17), retry_delete, 3, tracked));
+            try std.testing.expect((try owner.operationResult(tracked, expired.index)) == .expired);
+            {
+                const state = owner.table().state();
+                var read = try state.connection.db.core.store.beginReadTxn();
+                defer read.abort();
+                const retired_key = ColumnTable.operationKey(tracked);
+                try std.testing.expectError(error.NotFound, read.get(&retired_key));
+            }
+            const last = (try owner.appliedReceipt()).?;
+            try std.testing.expectEqual(expired.index, last.position.index);
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.operation_id_expired, last.proof.?.outcome);
+            const reader_proof = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{
+                .principal = "bob",
+                .roles = &.{alias ++ rdr},
+                .sql_roles = &.{rdr},
+                .auth_revision = 7,
+            }, replica_cfg.policy.principalScope(.read), now);
+            var kept = (try owner.get(a, reader_proof, "retry-test", false)).?;
+            defer kept.deinit(a);
+            try std.testing.expectEqualStrings(pubrow, kept.public_json);
+            var arrived = (try owner.get(a, reader_proof, "arrives-later", false)).?;
+            defer arrived.deinit(a);
+            try std.testing.expectEqualStrings(pubrow, arrived.public_json);
+
+            const archived = try ColumnTable.open(a, io, checkpoint_path, replica_cfg, schema, true);
+            defer archived.close();
+            try std.testing.expectEqualDeep(checkpoint_receipt, (try archived.appliedReceipt()).?);
+            try std.testing.expectEqualDeep(receipt, (try archived.operationResult(tracked, inserted.index)).committed);
+            var checkpoint_version: u64 = undefined;
+            var checkpoint_row = (try archived.getVersioned(a, replica_doctor, "retry-test", true, &checkpoint_version)).?;
+            defer checkpoint_row.deinit(a);
+            try std.testing.expectEqual(try @import("../ttl.zig").orderedRelationalVersion(inserted.index), checkpoint_version);
+            try std.testing.expectEqualSlices(u8, marker, checkpoint_row.private_value.?.bytes);
+            const checkpoint_ttl = try @import("../ttl.zig").readSourceTimestamp(archived.table().state().connection.db.core.store, a, "retry-test");
+
+            try tmp.dir.writeFile(io, .{ .sub_path = "recipient-keys", .data =
+                \\{"active":"recipient","keys":[{"id":"recipient","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+            });
+            var recipient_keys: Keyring = .{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "recipient-keys", scratch) };
+            {
+                const codec = @import("../encrypted_backup.zig");
+                const transfer_id: record.Identity = .{ .scope = "antfly/test/replica-transfer", .key = "cohort-11/term-3/index-14", .revision = 1 };
+                var wire = std.Io.Writer.Allocating.init(a);
+                defer wire.deinit();
+                try std.testing.expectError(error.SourceFileChanged, archived.exportReplicaRows(replica_cfg.signing_secret, null, recipient_keys.provider(), transfer_id, &wire.writer));
+                try std.testing.expectEqual(@as(usize, 0), wire.written().len);
+                try archived.exportReplicaRows(replica_cfg.signing_secret, checkpoint_receipt.position, recipient_keys.provider(), transfer_id, &wire.writer);
+                try std.testing.expect(std.mem.indexOf(u8, wire.written(), marker) == null);
+                var encrypted_rows: std.Io.Reader = .fixed(wire.written());
+                var opener = try codec.Opener.initScoped(a, recipient_keys.provider(), &encrypted_rows, transfer_id, 16 * 1024 * 1024);
+                defer opener.deinit(a);
+                try std.testing.expectEqualSlices(u8, Table.replica_rows_magic, opener.manifest.bytes[0..8]);
+                try std.testing.expectEqual(checkpoint_receipt.position.index, std.mem.readInt(u64, opener.manifest.bytes[48..56], .little));
+                var found = false;
+                while (try opener.nextFrame()) |frame| found = found or std.mem.indexOf(u8, frame, marker) != null;
+                try std.testing.expect(found);
+            }
+            const recipient_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "recipient.aflite" });
+            var recipient_cfg = replica_cfg;
+            recipient_cfg.file_keys = recipient_keys.provider();
+            recipient_cfg.field_keys = recipient_keys.provider();
+            recipient_cfg.signing_secret = "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr";
+            recipient_cfg.replica.?.store_enrollment = @splat(7);
+            recipient_cfg.enrolled_file_id = null;
+            recipient_cfg.enrollment = .{ .reserved = try EnrollmentReservation.createForOwner(a, io, recipient_cfg.policy, recipient_cfg.issuer, schema, recipient_cfg.signing_secret, recipient_cfg.replica) };
+            const image = try std.Io.Dir.cwd().readFileAlloc(io, checkpoint_path, a, .limited(16 * 1024 * 1024));
+            defer a.free(image);
+            var image_digest: [32]u8 = undefined;
+            Sha.hash(image, &image_digest, .{});
+            {
+                const recipient = try ColumnTable.provision(a, io, recipient_path, recipient_cfg, schema);
+                defer recipient.close();
+                const enrolled = try recipient.signedEnrollment(recipient_cfg.signing_secret);
+                recipient_cfg.enrollment = .{ .confirmed = enrolled.tag };
+                recipient_cfg.enrolled_file_id = enrolled.file_id;
+                try std.testing.expectError(error.Forbidden, archived.copyReplicaImportPage(recipient, replica_cfg.signing_secret, replica_cfg.signing_secret, image_digest, checkpoint_receipt.position, 1));
+                try std.testing.expectError(error.SourceFileChanged, archived.copyReplicaImportPage(recipient, replica_cfg.signing_secret, recipient_cfg.signing_secret, image_digest, null, 1));
+                const page = try archived.copyReplicaImportPage(recipient, replica_cfg.signing_secret, recipient_cfg.signing_secret, image_digest, checkpoint_receipt.position, 1);
+                try std.testing.expectEqual(@as(u64, 1), page.rows_copied);
+                try std.testing.expect(!page.complete);
+                try std.testing.expectError(error.InvalidManagedApplyIdentity, archived.finishReplicaImport(recipient, replica_cfg.signing_secret, recipient_cfg.signing_secret, image_digest, checkpoint_receipt.position));
+            }
+            {
+                const recipient = try ColumnTable.open(a, io, recipient_path, recipient_cfg, schema, false);
+                defer recipient.close();
+                var wrong_image = image_digest;
+                wrong_image[0] ^= 1;
+                try std.testing.expectError(error.SourceFileChanged, archived.copyReplicaImportPage(recipient, replica_cfg.signing_secret, recipient_cfg.signing_secret, wrong_image, checkpoint_receipt.position, 2));
+                const page = try archived.copyReplicaImportPage(recipient, replica_cfg.signing_secret, recipient_cfg.signing_secret, image_digest, checkpoint_receipt.position, 256);
+                try std.testing.expect(page.complete);
+                try std.testing.expect((try recipient.appliedReceipt()) == null);
+                try archived.finishReplicaImport(recipient, replica_cfg.signing_secret, recipient_cfg.signing_secret, image_digest, checkpoint_receipt.position);
+                try archived.finishReplicaImport(recipient, replica_cfg.signing_secret, recipient_cfg.signing_secret, image_digest, checkpoint_receipt.position);
+                const recipient_doctor = try roles.sign(scratch, recipient_cfg.signing_secret, recipient_cfg.issuer, .{
+                    .principal = "alice",
+                    .roles = &.{ alias ++ rdr, alias ++ priv },
+                    .sql_roles = &.{ rdr, priv },
+                    .auth_revision = 7,
+                }, recipient_cfg.policy.principalScope(.read), now);
+                var recovered_version: u64 = undefined;
+                var imported_row = (try recipient.getVersioned(a, recipient_doctor, "retry-test", true, &recovered_version)).?;
+                defer imported_row.deinit(a);
+                try std.testing.expectEqual(checkpoint_version, recovered_version);
+                try std.testing.expectEqual(checkpoint_ttl, try @import("../ttl.zig").readSourceTimestamp(recipient.table().state().connection.db.core.store, a, "retry-test"));
+                try std.testing.expectEqualSlices(u8, marker, imported_row.private_value.?.bytes);
+            }
+            {
+                const recipient = try ColumnTable.open(a, io, recipient_path, recipient_cfg, schema, true);
+                defer recipient.close();
+                try std.testing.expectEqualDeep(checkpoint_receipt, (try recipient.appliedReceipt()).?);
+                try std.testing.expectEqualDeep(receipt, (try recipient.operationResult(tracked, inserted.index)).committed);
+            }
+            {
+                var stream_cfg = recipient_cfg;
+                stream_cfg.replica.?.store_enrollment = @splat(8);
+                stream_cfg.enrolled_file_id = null;
+                stream_cfg.enrollment = .{ .reserved = try EnrollmentReservation.createForOwner(a, io, stream_cfg.policy, stream_cfg.issuer, schema, stream_cfg.signing_secret, stream_cfg.replica) };
+                const stream_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "stream-recipient.aflite" });
+                const stream_recipient = try ColumnTable.provision(a, io, stream_path, stream_cfg, schema);
+                var stream_open = true;
+                defer if (stream_open) stream_recipient.close();
+                const stream_enrollment = try stream_recipient.signedEnrollment(stream_cfg.signing_secret);
+                stream_cfg.enrollment = .{ .confirmed = stream_enrollment.tag };
+                stream_cfg.enrolled_file_id = stream_enrollment.file_id;
+                const transfer_id: record.Identity = .{ .scope = "antfly/test/replica-transfer", .key = "stream-recipient/cut-14", .revision = 1 };
+                var wire = std.Io.Writer.Allocating.init(a);
+                defer wire.deinit();
+                try archived.exportReplicaRows(replica_cfg.signing_secret, checkpoint_receipt.position, recipient_keys.provider(), transfer_id, &wire.writer);
+                var wrong_position: std.Io.Reader = .fixed(wire.written());
+                try std.testing.expectError(error.InvalidManagedApplyIdentity, stream_recipient.importReplicaRows(stream_cfg.signing_secret, null, recipient_keys.provider(), transfer_id, &wrong_position, 16 * 1024 * 1024));
+                var incoming_rows: std.Io.Reader = .fixed(wire.written());
+                try std.testing.expect(try stream_recipient.importReplicaRows(stream_cfg.signing_secret, checkpoint_receipt.position, recipient_keys.provider(), transfer_id, &incoming_rows, 16 * 1024 * 1024) > 1);
+                const stream_doctor = try roles.sign(scratch, stream_cfg.signing_secret, stream_cfg.issuer, .{
+                    .principal = "alice",
+                    .roles = &.{ alias ++ rdr, alias ++ priv },
+                    .sql_roles = &.{ rdr, priv },
+                    .auth_revision = 7,
+                }, stream_cfg.policy.principalScope(.read), now);
+                var version_after_stream: u64 = undefined;
+                var row_after_stream = (try stream_recipient.getVersioned(a, stream_doctor, "retry-test", true, &version_after_stream)).?;
+                defer row_after_stream.deinit(a);
+                try std.testing.expectEqual(checkpoint_version, version_after_stream);
+                try std.testing.expectEqual(checkpoint_ttl, try @import("../ttl.zig").readSourceTimestamp(stream_recipient.table().state().connection.db.core.store, a, "retry-test"));
+                try std.testing.expectEqualSlices(u8, marker, row_after_stream.private_value.?.bytes);
+                stream_recipient.close();
+                stream_open = false;
+                const cold_stream_recipient = try ColumnTable.open(a, io, stream_path, stream_cfg, schema, true);
+                defer cold_stream_recipient.close();
+                try std.testing.expectEqualDeep(checkpoint_receipt, (try cold_stream_recipient.appliedReceipt()).?);
+                try std.testing.expectEqualDeep(receipt, (try cold_stream_recipient.operationResult(tracked, inserted.index)).committed);
+                const successor_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "stream-successor.aflite" });
+                var successor_input: std.Io.Reader = .fixed(wire.written());
+                try cold_stream_recipient.stageReplicaCheckpoint(stream_cfg.signing_secret, checkpoint_receipt, recipient_keys.provider(), transfer_id, &successor_input, 16 * 1024 * 1024, successor_path);
+                const successor = try ColumnTable.open(a, io, successor_path, stream_cfg, schema, true);
+                defer successor.close();
+                try std.testing.expectEqual(stream_enrollment.file_id, try successor.verifiedArchiveFileId(stream_cfg.signing_secret));
+                try std.testing.expectEqualDeep(checkpoint_receipt, (try successor.appliedReceipt()).?);
+                try std.testing.expectEqualDeep(receipt, (try successor.operationResult(tracked, inserted.index)).committed);
+                var original_generation = try cold_stream_recipient.table().state().authenticatedGeneration();
+                defer original_generation.deinit(a);
+                var successor_generation = try successor.table().state().authenticatedGeneration();
+                defer successor_generation.deinit(a);
+                try std.testing.expect(!std.crypto.timing_safe.eql(record.DataKey, original_generation.cipher.key, successor_generation.cipher.key));
+
+                try tmp.dir.writeFile(io, .{ .sub_path = "rotated-file-keys", .data =
+                    \\{"active":"rotated-file","keys":[{"id":"rotated-file","key":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}]}
+                });
+                try tmp.dir.writeFile(io, .{ .sub_path = "rotated-field-keys", .data =
+                    \\{"active":"rotated-field","keys":[{"id":"rotated-field","key":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}]}
+                });
+                var rotated_disk: Keyring = .{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "rotated-file-keys", scratch) };
+                var rotated_field: Keyring = .{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "rotated-field-keys", scratch) };
+                const wrapping: ReplicaCheckpointKeys = .{
+                    .file = rotated_disk.provider(),
+                    .field = rotated_field.provider(),
+                    .file_key_id = "rotated-file",
+                    .field_key_id = "rotated-field",
+                };
+                const rotated_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "rotated-successor.aflite" });
+                var wrong_keys = wrapping;
+                wrong_keys.field_key_id = "recipient";
+                var wrong_input: std.Io.Reader = .fixed(wire.written());
+                try std.testing.expectError(error.InvalidProtectedFieldPolicy, cold_stream_recipient.stageReplicaCheckpointWithKeys(stream_cfg.signing_secret, checkpoint_receipt, recipient_keys.provider(), transfer_id, &wrong_input, 16 * 1024 * 1024, rotated_path, wrong_keys));
+                try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, rotated_path, .{}));
+
+                var rotated_input: std.Io.Reader = .fixed(wire.written());
+                try cold_stream_recipient.stageReplicaCheckpointWithKeys(stream_cfg.signing_secret, checkpoint_receipt, recipient_keys.provider(), transfer_id, &rotated_input, 16 * 1024 * 1024, rotated_path, wrapping);
+                var rotated_cfg = stream_cfg;
+                rotated_cfg.file_keys = wrapping.file;
+                rotated_cfg.field_keys = wrapping.field;
+                rotated_cfg.file_wrapping_key_id = wrapping.file_key_id;
+                rotated_cfg.provision_field_wrapping_key_id = wrapping.field_key_id;
+                const rotated = try ColumnTable.open(a, io, rotated_path, rotated_cfg, schema, true);
+                defer rotated.close();
+                try std.testing.expectEqual(stream_enrollment.file_id, try rotated.verifiedArchiveFileId(rotated_cfg.signing_secret));
+                try std.testing.expectEqualDeep(checkpoint_receipt, (try rotated.appliedReceipt()).?);
+                try std.testing.expectEqualDeep(receipt, (try rotated.operationResult(tracked, inserted.index)).committed);
+                var rotated_row = (try rotated.getVersioned(a, stream_doctor, "retry-test", true, &version_after_stream)).?;
+                defer rotated_row.deinit(a);
+                try std.testing.expectEqual(checkpoint_version, version_after_stream);
+                try std.testing.expectEqualSlices(u8, marker, rotated_row.private_value.?.bytes);
+                var rotated_generation = try rotated.table().state().authenticatedGeneration();
+                defer rotated_generation.deinit(a);
+                try std.testing.expect(!std.crypto.timing_safe.eql(record.DataKey, original_generation.cipher.key, rotated_generation.cipher.key));
+                const before_field = (try cold_stream_recipient.table().state().secret()).*;
+                const after_field = (try rotated.table().state().secret()).*;
+                try std.testing.expect(!std.crypto.timing_safe.eql(record.DataKey, before_field, after_field));
+                if (ColumnTable.open(a, io, rotated_path, stream_cfg, schema, true)) |opened| {
+                    opened.close();
+                    return error.TestUnexpectedResult;
+                } else |_| {}
+            }
+            try std.testing.expect((try archived.get(a, reader_proof, "arrives-later", false)) == null);
+        }
+    }
+    for ([_][]const u8{ "relational_indexes", "primary_key", "unique_constraints", "foreign_keys", "checks", "generated", "ttl", "triggers" }) |kind| {
+        const unsupported = try std.fmt.allocPrint(scratch, "{{\"{s}\":[\"notes\"],{s}", .{ kind, schema[1..] });
+        try std.testing.expectError(error.InvalidProtectedColumnPolicy, ColumnTable.create(a, io, path, cfg, unsupported));
+    }
+    {
+        const t = try ColumnTable.create(a, io, path, cfg, schema);
+        defer t.close();
+        const underlying = &t.table().state().connection.db;
+        try std.testing.expect(underlying.usesRelationalStorage());
+        try std.testing.expect(underlying.indexGeneration(@import("../../common/full_text_index_defaults.zig").default_full_text_index_name) == null);
+        try t.insert(author, "one", pubrow, marker);
+        try std.testing.expectError(error.UniqueConstraintViolation, t.insert(author, "one", "{\"visits\":99}", "replacement"));
+        {
+            const next_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "rekey-column.aflite" });
+            const newer = try ColumnTable.create(a, io, next_path, cfg, schema);
+            defer newer.close();
+            const successor = try newer.confirmEnrollment(cfg.signing_secret);
+            try t.fieldRekeyFence(cfg.signing_secret, successor, .install);
+            const progress = try t.copyFieldRekeyPage(newer, cfg.signing_secret, 4);
+            try t.fieldRekeyFence(cfg.signing_secret, successor, .release);
+            try std.testing.expect(progress.complete and progress.rows_copied == 1);
+            var recovered = (try newer.get(a, doctor, "one", true)).?;
+            defer recovered.deinit(a);
+            try std.testing.expectEqualSlices(u8, marker, recovered.private_value.?.bytes);
+        }
+
+        for ([_][]const u8{ "\x01private", "splitstate:one", "splitdelta:one", "\x00catalog" }) |reserved|
+            try std.testing.expectError(error.InvalidProtectedDocumentKey, t.delete(author, reserved));
+        try std.testing.expectError(error.InvalidProtectedRow, t.put(author, "one", "{\"visits\":\"3\"}", marker));
+        try std.testing.expectError(error.InvalidProtectedRow, t.put(author, "one", "{\"notes\":\"manual\"}", marker));
+        const rk = try @import("../internal_keys.zig").relationalRowKeyAlloc(scratch, "one");
+        const packed_row = (try underlying.core.getStoreValue(scratch, rk)).?;
+        try std.testing.expect(std.mem.startsWith(u8, packed_row, "AROW"));
+        try std.testing.expect(std.mem.indexOf(u8, packed_row, marker) == null);
+        var first_version: u64 = undefined;
+        var redacted = (try t.getVersioned(a, reader, "one", false, &first_version)).?;
+        defer redacted.deinit(a);
+        try std.testing.expectEqualStrings(pubrow, redacted.public_json);
+        try std.testing.expect(redacted.private_value == null and first_version != 0);
+        try t.put(author, "one", pubrow, marker);
+        const overwritten = (try underlying.core.getStoreValue(scratch, rk)).?;
+        try std.testing.expect(!std.mem.eql(u8, packed_row, overwritten));
+        try std.testing.expectError(error.Forbidden, t.get(a, native, "one", false));
+        try std.testing.expectError(error.Forbidden, t.get(a, reader, "one", true));
+        var next_version: u64 = undefined;
+        var plain = (try t.getVersioned(a, doctor, "one", true, &next_version)).?;
+        defer plain.deinit(a);
+        try std.testing.expect(next_version != first_version);
+        try std.testing.expectEqualStrings(pubrow, plain.public_json);
+        try std.testing.expectEqualSlices(u8, marker, plain.private_value.?.bytes);
+        const stored = (try underlying.get(scratch, "one")).?;
+        const state = t.table().state();
+        const admitted_before_freeze = try state.admit(author, .write, false);
+        const successor: [16]u8 = @splat(7);
+        try t.fieldRekeyFence(cfg.signing_secret, successor, .install);
+        try std.testing.expectError(error.FileBusy, state.commitGranted(admitted_before_freeze, .{
+            .writes = &.{.{ .key = "one", .value = stored }},
+            .sync_level = .write,
+        }));
+        try t.fieldRekeyFence(cfg.signing_secret, successor, .release);
+        try std.testing.expectError(error.Forbidden, t.replacePublic(reader, "one", "{\"visits\":4}", next_version));
+        try std.testing.expectError(error.VersionConflict, t.replacePublic(author, "one", "{\"visits\":4}", first_version));
+        try std.testing.expectError(error.VersionConflict, t.replacePublic(author, "absent", "{\"visits\":4}", 0));
+        try std.testing.expectError(error.InvalidProtectedRow, t.replacePublic(author, "one", "{\"visits\":4,\"notes\":\"override\"}", next_version));
+        try t.replacePublic(author, "one", "{\"visits\":4}", next_version);
+        const changed = (try underlying.get(scratch, "one")).?;
+        var prior = try parseDocument(a, stored, 2 * max_document, false);
+        defer prior.deinit();
+        var updated = try parseDocument(a, changed, 2 * max_document, false);
+        defer updated.deinit();
+        try std.testing.expectEqualStrings(prior.value.object.get("notes").?.string, updated.value.object.get("notes").?.string);
+        var changed_version: u64 = undefined;
+        var changed_public = (try t.getVersioned(a, reader, "one", false, &changed_version)).?;
+        defer changed_public.deinit(a);
+        try std.testing.expect(changed_version != next_version);
+        try std.testing.expectEqualStrings("{\"visits\":4}", changed_public.public_json);
+        var preserved = (try t.get(a, doctor, "one", true)).?;
+        defer preserved.deinit(a);
+        try std.testing.expectEqualSlices(u8, marker, preserved.private_value.?.bytes);
+        for ([_]i64{ 3, 4 }) |visits| {
+            const matches = try t.publicEqual(reader, "by_visits", .{ .integer = visits });
+            defer matches.close();
+            var page = try matches.next(a, reader, 2);
+            defer page.deinit();
+            if (visits == 4) {
+                try std.testing.expectEqual(@as(usize, 1), page.keys.len);
+                try std.testing.expectEqualStrings("one", page.keys[0]);
+            } else try std.testing.expectEqual(@as(usize, 0), page.keys.len);
+        }
+        try t.replacePublic(author, "one", pubrow, changed_version);
+        try underlying.batch(.{ .writes = &.{.{ .key = "two", .value = stored }}, .sync_level = .write });
+        try std.testing.expectError(error.AuthenticationFailed, t.get(a, doctor, "two", true));
+        var two_version: u64 = undefined;
+        var second = (try t.getVersioned(a, reader, "two", false, &two_version)).?;
+        defer second.deinit(a);
+        try std.testing.expect(two_version > 1);
+        try std.testing.expectError(error.VersionConflict, t.deleteVersioned(author, "two", two_version - 1));
+        try t.deleteVersioned(author, "two", two_version);
+        try std.testing.expect((try t.get(a, reader, "two", false)) == null);
+    }
+    try std.testing.expectError(error.InvalidProtectedFieldPolicy, Table.open(a, io, path, cfg, true));
+    try std.testing.expectError(error.Unavailable, db.Connection.openWithOptions(a, path, .query_readonly, .{ .file_key_provider = disk.provider() }));
+    try std.testing.expectError(error.Unavailable, db.Connection.openOrCreateWithOptions(a, path, .{ .file_key_provider = disk.provider() }));
+    try std.testing.expectError(error.Unavailable, db.Connection.createWithOptions(a, path, false, .{ .file_key_provider = disk.provider() }));
+    const other_schema = try std.mem.replaceOwned(u8, scratch, schema, "integer", "keyword");
+    try std.testing.expectError(error.InvalidProtectedFieldPolicy, ColumnTable.open(a, io, path, cfg, other_schema, true));
+    try std.testing.expectError(error.Unavailable, @import("restore_staging.zig").stageAfliteRestoreBackupWithOptions(a, path, "vitals", "portable", "file:///unused", .{ .file_key_provider = disk.provider(), .staging_dir = std.fs.path.dirname(path) }));
+    var public_cfg = cfg;
+    public_cfg.field_keys = null;
+    {
+        const t = try ColumnTable.open(a, io, path, public_cfg, schema, true);
+        defer t.close();
+        var public = (try t.get(a, reader, "one", false)).?;
+        defer public.deinit(a);
+        try std.testing.expectEqualStrings(pubrow, public.public_json);
+        try std.testing.expect(public.private_value == null);
+        try std.testing.expectError(error.ProtectedFieldKeyRequired, t.get(a, doctor, "one", true));
+        try std.testing.expectError(error.ReadOnly, t.delete(author, "one"));
+        try std.testing.expectError(error.Forbidden, t.publicEqual(native, "by_visits", .{ .integer = 3 }));
+        try std.testing.expectError(error.IndexNotFound, t.publicEqual(reader, "notes", .{ .integer = 3 }));
+        try std.testing.expectError(error.InvalidProtectedIndexValue, t.publicEqual(reader, "by_visits", .{ .keyword = "3" }));
+        const matches = try t.publicEqual(reader, "by_visits", .{ .integer = 3 });
+        defer matches.close();
+        var page = try matches.next(a, reader, 128);
+        defer page.deinit();
+        try std.testing.expectEqual(@as(usize, 1), page.keys.len);
+        try std.testing.expectEqualStrings("one", page.keys[0]);
+        var sql_rows = try t.queryPublic(a, reader, "SELECT visits FROM vitals WHERE visits = $1", &.{.{ .integer = 3 }});
+        defer sql_rows.deinit();
+        try std.testing.expectEqual(@as(usize, 1), sql_rows.output.rows.len);
+        try std.testing.expectEqual(@import("../../sql/ast.zig").ColumnType.integer, sql_rows.output.columns[0].type);
+        try std.testing.expectEqualStrings("3", sql_rows.output.rows[0][0].string);
+        try std.testing.expectError(error.Forbidden, t.queryPublic(a, native, "SELECT visits FROM vitals", &.{}));
+        try std.testing.expectError(error.UnsupportedProtectedSql, t.queryPublic(a, reader, "DELETE FROM vitals", &.{}));
+        try std.testing.expectError(error.UndefinedColumn, t.queryPublic(a, reader, "SELECT notes FROM vitals", &.{}));
+        try std.testing.expectError(error.UndefinedColumn, t.queryPublic(a, reader, "SELECT visits FROM vitals WHERE notes IS NOT NULL", &.{}));
+        epoch.store(5, .release);
+        try std.testing.expectError(error.Forbidden, matches.next(a, reader, 128));
+        try std.testing.expectError(error.Forbidden, t.get(a, doctor, "one", true));
+        try std.testing.expectError(error.Forbidden, cfg.sqlPrincipalScope(.read, 4));
+    }
+    const fresh_author = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "alice", .roles = &.{alias ++ wr}, .sql_roles = &.{wr}, .auth_revision = 7 }, try cfg.sqlPrincipalScope(.write, 5), now);
+    const fresh_doctor = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "alice", .roles = &.{ alias ++ rdr, alias ++ priv }, .sql_roles = &.{ rdr, priv }, .auth_revision = 7 }, try cfg.sqlPrincipalScope(.read, 5), now);
+    {
+        const writer = try ColumnTable.open(a, io, path, public_cfg, schema, false);
+        defer writer.close();
+        var version: u64 = undefined;
+        var original = (try writer.getVersioned(a, fresh_doctor, "one", false, &version)).?;
+        defer original.deinit(a);
+        try std.testing.expectError(error.ProtectedFieldKeyRequired, writer.put(fresh_author, "one", "{\"visits\":4}", marker));
+        try writer.replacePublic(fresh_author, "one", "{\"visits\":4}", version);
+    }
+    const t = try ColumnTable.open(a, io, path, cfg, schema, false);
+    defer t.close();
+    var cold = (try t.get(a, fresh_doctor, "one", true)).?;
+    defer cold.deinit(a);
+    try std.testing.expectEqualStrings("{\"visits\":4}", cold.public_json);
+    try std.testing.expectEqualSlices(u8, marker, cold.private_value.?.bytes);
+    {
+        const stale = try t.publicEqual(fresh_doctor, "by_visits", .{ .integer = 3 });
+        defer stale.close();
+        var page = try stale.next(a, fresh_doctor, 1);
+        defer page.deinit();
+        try std.testing.expectEqual(@as(usize, 0), page.keys.len);
+    }
+    try t.delete(fresh_author, "one");
+    try std.testing.expect((try t.get(a, fresh_doctor, "one", true)) == null);
+    try t.put(fresh_author, "one", pubrow, "");
+    var empty = (try t.get(a, fresh_doctor, "one", true)).?;
+    defer empty.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), empty.private_value.?.bytes.len);
+    revision.store(8, .release);
+    try std.testing.expectError(error.Forbidden, t.get(a, fresh_doctor, "one", true));
+    // Use the same authenticated credential and SQL role signer as pgwire's
+    // catalog admission. A read-limited API key cannot mint a write proof.
+    const mgr = @import("../../usermgr/user_manager.zig");
+    const sql = @import("../../system_catalog/privileges.zig");
+    var store = mgr.MemoryStore.init(a);
+    defer store.deinit();
+    var policies = @import("antfly_casbin").MemoryAdapter.init(a);
+    defer policies.deinit();
+    var manager = try mgr.UserManager.init(a, store.iface(), try mgr.initDefaultEnforcer(a, policies.iface()));
+    defer manager.deinit();
+    var perm = try mgr.Permission.initOwned(a, .table, policy.table, .read);
+    defer perm.deinit(a);
+    var user = try manager.createUser("hospital_reader", "test-password", &.{perm});
+    defer user.deinit(a);
+    var api_key = try manager.createApiKey(user.username, "public", &.{perm}, &.{}, null);
+    defer api_key.deinit(a);
+    var authenticated = try manager.validateApiKey(api_key.key.key_id, api_key.key_secret);
+    defer authenticated.deinit(a);
+    const credential = try std.fmt.allocPrint(scratch, "api-key:{s}", .{api_key.key.key_id});
+    const read_role: sql.Role = .{ .id = 1, .instance = @splat(0x11), .name = "public_reader", .creator = .bootstrap };
+    var grant: mgr.UserManager.SqlDelegation = .{ .principal_instance = authenticated.user_instance_id, .required = sql.Access.bit(.select), .roles = &.{read_role} };
+    revision.store(manager.role_revision, .release);
+    const sql_reader = try manager.signRowPolicySqlRolesAuthorized(scratch, authenticated.username, credential, policy.table, grant, cfg.signing_secret, cfg.issuer, try cfg.sqlPrincipalScope(.read, 5), now);
+    const public_index = try t.publicEqual(sql_reader, "by_visits", .{ .integer = 3 });
+    defer public_index.close();
+    var public_keys = try public_index.next(a, sql_reader, 1);
+    defer public_keys.deinit();
+    try std.testing.expectEqualStrings("one", public_keys.keys[0]);
+    try std.testing.expectError(error.Forbidden, t.get(a, sql_reader, "one", true));
+    grant.required = sql.Access.bit(.update);
+    try std.testing.expectError(error.Forbidden, manager.signRowPolicySqlRolesAuthorized(scratch, authenticated.username, credential, policy.table, grant, cfg.signing_secret, cfg.issuer, try cfg.sqlPrincipalScope(.write, 5), now));
+}

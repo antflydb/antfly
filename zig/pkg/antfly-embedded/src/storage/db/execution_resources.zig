@@ -1335,10 +1335,13 @@ pub const BatchExecutionOptions = struct {
     restore_replication_request: ?types.BatchRequest = null,
     /// Borrowed upload identity. Finalization retires staged bytes in the
     /// same transaction as either accepted effects or a durable rejection.
+    require_inherited_publication: bool = false,
+    journaled_finalize_outcome: ?@import("replicated_mutation.zig").JournaledFinalizeOutcome = null,
     artifact_upload_finalize: ?@import("artifact_publication_transport.zig").Finalization = null,
     dag_publication_resolution: ?struct {
         upload: @import("artifact_publication_transport.zig").DagCustody,
         request: types.ExternalTransactionResolution,
+        replication_payload: ?[]const u8 = null,
     } = null,
     validate_range_ownership: bool = true,
     store_batch_options: backend_types.BatchOptions = .{},
@@ -1369,6 +1372,9 @@ pub const BatchExecutionOptions = struct {
     online_source_applied_index: ?u64 = null,
     ordered_apply_receipt: ?OrderedApplyReceipt = null,
     ordered_history_commit_time_ns: i64 = 0,
+    /// Use the ordered position as the optimistic version of a relational
+    /// row. Its stored write time and TTL instant still use the source clock.
+    ordered_relational_version: bool = false,
     /// Trusted native ingress classification; missing old transport stays unlabelled.
     source_producer: @import("../source_producer_policy.zig").Producer = .unlabelled,
     /// Metadata-authorized native hidden-child receipt identity. Never
@@ -1381,7 +1387,7 @@ pub const BatchExecutionOptions = struct {
     extra_store_writes: []const docstore_mod.KVPair = &.{},
     /// Outcome-receipt marker committed with the primary write. Internal
     /// metadata: unlike `extra_store_writes`, it never forces a replay record.
-    outcome_marker_write: ?docstore_mod.KVPair = null,
+    outcome_marker_writes: []const docstore_mod.KVPair = &.{},
     extra_store_deletes: []const []const u8 = &.{},
     merge_chunk_expected_progress: ?[32]u8 = null,
     transaction_resolution: ?TransactionResolution = null,

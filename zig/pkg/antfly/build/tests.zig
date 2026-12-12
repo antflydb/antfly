@@ -281,6 +281,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const functions_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = functions_test_mod, .filters = &.{ "decision functions", "function bindings", "decision provider", "provider quotas" } });
     b.step("functions-test", "Run provider and expression decision function contracts").dependOn(&b.addRunArtifact(functions_tests).step);
 
+    const pgcrypto_tests = b.addTest(.{ .root_module = functions_test_mod, .filters = &.{"pgcrypto "} });
+    b.step("antfly-sql-pgcrypto-test", "Run OpenPGP codec and SQL scalar interoperability tests")
+        .dependOn(&addFilteredTestRunArtifact(b, pgcrypto_tests).step);
+
     const admission_api_root = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/admission_api_test_root.zig"),
         .target = target,
@@ -291,6 +295,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const admission_api_tests = b.addTest(.{
         .root_module = admission_api_root,
         .filters = &.{
+            "managed enrollment cannot downgrade",
             "commit requirements",
             "http handler honors public serverless sync levels",
             "public table create index preserves permanent inference budget",
@@ -818,7 +823,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     const replication_catalog_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[8],
-        .filters = &.{ "SQL logical replication native catalog", "SQL logical replication membership", "SQL logical replication capture receipts", "SQL logical replication installation", "SQL logical replication publisher schema", "SQL retained snapshot exports", "logical walsender", "pgoutput", "logical publisher" },
+        .filters = &.{ "SQL logical replication native catalog", "SQL logical replication membership", "SQL logical replication capture receipts", "SQL logical replication installation", "SQL logical replication publisher schema", "SQL retained snapshot exports", "logical walsender", "pgoutput", "logical publisher", "CDC initialization metadata" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const replication_catalog_run = addFilteredTestRunArtifact(b, replication_catalog_tests);
@@ -1560,7 +1565,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     restore_source_imports.configure(b, restore_owner_test_mod, true);
     const restore_owner_tests = b.addTest(.{
         .root_module = restore_owner_test_mod,
-        .filters = &.{ "restore owner SQL population", "restore owner verified decoder", "restore owner independent repository snapshot", "restore decoder", "relational integrity portable decoder resumes bounded row pages across LSM reopen", "relational integrity topology durable backup seal survives restart and later writes", "relational integrity historical restore stays fenced while coherent HA seed preserves namespace", "relational integrity accepted generation survives restart and bounded two-phase GC", "mapped restore admission" },
+        .filters = &.{ "restore owner SQL population", "restore owner verified decoder", "restore owner independent repository snapshot", "store snapshot import restores legacy and streaming v2 records", "restore decoder", "relational integrity portable decoder resumes bounded row pages across LSM reopen", "relational integrity topology durable backup seal survives restart and later writes", "relational integrity historical restore stays fenced while coherent HA seed preserves namespace", "relational integrity accepted generation survives restart and bounded two-phase GC", "mapped restore admission", "restore staging binds audiences only across a verified common cut" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-api-restore-owner-test", "Run authenticated source cache and replicated owner control integration").dependOn(&addFilteredTestRunArtifact(b, restore_owner_tests).step);
@@ -1800,6 +1805,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "failed destination authorization refresh reuses the idempotent restore job",
             "delayed replicated restore refresh cannot regress a running job",
             "restore job store is idempotent and fenced",
+            "native encrypted restore jobs retain immutable archive",
             "restore admission recovers generated identity",
             "restore admission missing row",
             "restore expiry preserves durable ownership",
@@ -1830,6 +1836,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "cluster restore summaries are truthful and bounded",
             "restore job store rejects oversized request state",
             "restore staging driver retains migration pair without source coverage",
+            "restore staging repository companion carries context producers to the hidden owner",
+            "restore staging driver remaps document producers only through adopted cohort identities",
         },
         .test_runner = .{
             .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
@@ -1922,6 +1930,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const portable_backup_tests = b.addTest(.{
         .root_module = portable_backup_test_mod,
         .filters = &.{
+            "encrypted backup stream",
+            "inspection retains small authenticated frames and leaves larger bodies sparse",
             "export and import documents round trip",
             "portable AFB2 delta resolves exact base and deduplicates physical blobs",
             "file import restores Go cross-backend portable fixture",
@@ -1942,17 +1952,28 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "portable accepted-generation proof page reads only canonical sealed decoder metadata",
             "portable restore validates historical rows with their public schema epoch",
             "portable archive accepts long history with a bounded decoded working set",
+            "portable archive schema scratch authenticates ciphertext and record positions",
+            "encrypted positional portable restore reads released AFB1 and AFB2 generations",
+            "portable complete image validation reports legacy canonical map gaps",
+            "identity validation accepts missing canonical rows but rejects conflicts",
+            "visibility deleted side index removes stale live chunks",
+            "complete identity validation keeps a bounded heap across visibility chunks",
             "ordinary portable restore rejects private source graph artifacts",
+            "portable merge source copy preserves recorded context audiences",
+            "direct portable restore fences context outputs with missing archived audiences",
             "ordinal rows bind layout support projection checksum and canonical bytes",
             "relational restore plans",
             "export and import chunk artifacts round trip with public artifact ids",
             "export and import asset artifacts round trip with public artifact ids",
+            "portable artifact batch borrows large values and rejects an invalid final entry atomically",
             "export and import resolution artifacts round trip with public artifact ids",
             "portable graph conversion accepts generation-less v1 edge artifacts",
             "export and import graph edge artifacts round trip with arbitrary ids",
             "portable backup relationships preserve parallel identities and arbitrary endpoints",
             "relationship key value decoding releases truncated and failed allocations",
             "AFB2 relationship inventory requires reader version three",
+            "AFB2 artifact lineage inventory requires the lineage reader",
+            "portable lineage blocks require reader support and decode to passive archive keys",
             "document batch round-trip",
             "file reader detects same-size archive replacement between passes",
             "bounded block readers reject stored payload before allocation and accept exact limits",
@@ -1970,6 +1991,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "incremental plan uploads only blobs absent from complete parent",
             "repository incremental upload streams only blobs absent from exact parent",
             "repository publishes resolves and materializes one complete deduplicated snapshot",
+            "backup attestation binds both signers to the repository, policy and manifest",
+            "version two publication policy requires a supported cipher and preserves the recovery identity",
+            "backup recovery requires exact retained verifier enrollment",
+            "backup signer endpoint rejects redirection, malformed credentials and invalid response lengths",
+            "backup signer configuration validates the launch requirement and configuration path",
+            "backup signer requires the independently pinned repository generation and both keys",
+            "backup signer requires a live deadline before opening its credential",
             "repository epoch fences GC and active publication leases retain candidates",
             "repository reachability fails closed while an active lease manifest is missing",
         },
@@ -3175,6 +3203,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     lib_bedrock_test_step.dependOn(&run_lib_bedrock_tests.step);
 
     const api_http_runtime_default_filters = [_][]const u8{
+        "HTTP managed table principal",
         "backup cohort admission waits for producer drain",
         "backup preparation preserves interruption errors",
         "external lake read refresh hints coalesce",
@@ -3517,7 +3546,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-inference-gateway-test", "Run named inference gateway contract tests").dependOn(&addFilteredTestRunArtifactWithRuntimeFilters(b, gateway_tests, gateway_filters).step);
-    const artifact_http_filters = &.{ "artifact repair body", "artifact repair query params", "document artifact routes declare", "artifact operations apply source document" };
+    const artifact_http_filters = &.{
+        "artifact repair body",
+        "artifact repair query params",
+        "document artifact routes declare",
+        "artifact operations apply source document",
+        "API catalog adapter preserves compact routing for artifact reads",
+    };
     const artifact_http_tests = b.addTest(.{
         .name = "artifact-http-tests",
         .root_module = api_http_runtime_test_mod,
@@ -3926,6 +3961,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // not collect tests declared by the raft library's own root module.
     const raft_runtime_default_filters = [_][]const u8{
         "http host reserves service workers through its runtime and rolls back overcommit",
+        "raft peer TLS policy protects the owned transport and isolated workers",
         "managed raft progress driver advances independently and joins on stop",
         "managed raft progress driver wakes immediately when deferred apply owner opens",
         "managed raft progress driver coalesces request wakes without accelerating ticks",
@@ -3956,6 +3992,82 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         },
     });
     const run_raft_runtime_tests = addFilteredTestRunArtifact(b, raft_runtime_tests);
+
+    const managed_raft_recovery_mod = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/managed_raft_recovery_test_root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_imports.configure(b, managed_raft_recovery_mod, true);
+    managed_raft_recovery_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
+    const managed_raft_recovery_tests = b.addTest(.{
+        .root_module = managed_raft_recovery_mod,
+        // The macOS Debug pgwire and storage fixtures peaked at 16.89 GB.
+        .max_rss = if (b.graph.host.result.os.tag == .macos and target.result.os.tag == .macos and optimize == .debug) 18 * 1024 * 1024 * 1024 else 0,
+        .filters = selectTestFilters(b, &.{
+            "http host negotiates managed snapshots with enrolled peer roots",
+            "managed bootstrap placement checks the local storage owner",
+            "native primary preparation requires an authenticated internal request",
+            "native primary mount proof requires a service credential",
+            "native primary point read requires a service credential",
+            "native primary point write separates preproposal failure",
+            "native primary preparation coordinator requires setting authority",
+            "native primary preparation rejects invalid selectors",
+            "native primary readiness commits exact enrolled voters",
+            "controlled native replica publishes the encrypted primary",
+            "admitted encrypted native replica applies and replays ordered Raft batches",
+            "native Raft link authenticates the committed range plan",
+            "native primary startup sweep mounts only a locally prepared admitted range",
+            "native backup repository publishes only complete current encrypted captures",
+            "native backup transfer checks a split cipher prefix before accepting the body",
+            "three voter encrypted Raft quorum",
+            "managed replica WAL authenticates consensus entries",
+            "wal replica state commit-only Ready avoids sync",
+            "wal replica state batches applied watermark persistence",
+            "managed Raft rollback fixture",
+            "ordinary Raft checkpoint round trips",
+            "resolves snapshot policy for only the selected group",
+            "linked metadata owner resolves a Raft snapshot format",
+            "managed table birth binds hidden owner",
+            "managed hidden table staging rolls back",
+            "httpx managed replica rotation requires",
+            "HTTP managed public document lookup",
+            "HTTP public native encrypted lookup and batch follow the admitted voters",
+            "HTTP public native encrypted CREATE resumes one reservation",
+            "HTTP public native encrypted DROP binds the exact publication",
+            "HTTP published native inventory follows normal public table permissions",
+            "HTTP managed table principal issues live document and typed SQL point grants",
+            "managed point read requires a service credential",
+            "managed coordinator retries only definitely unsubmitted writes",
+            "managed cohort activation requires a valid response from every voter",
+            "managed rotation readiness requires a fresh authenticated quorum",
+            "retained cohort snapshot authenticates all four wrapping dependencies",
+            "retained ordinary Raft state audits all three owners",
+            "retained cohort selection binds the actual wrapper and validated fence",
+            "managed cohort checkpoint offers bind the enrolled sender channel and message type",
+            "managed checkpoint proof",
+            "managed checkpoint route digest",
+            "managed checkpoint activation",
+            "managed checkpoint snapshot retention",
+            "managed checkpoint read capability",
+            "managed checkpoint snapshot routes negotiate",
+            "hosted checkpoint signer",
+            "hosted checkpoint floor",
+            "checkpoint policy activation persists",
+            "managed checkpoint rollout requires one leader",
+            "managed checkpoint authority retains the ordinary wire shape",
+            "store-root enrollment requires cluster admin",
+            "managed relational activation survives cold reopen and rejects mismatched stores",
+            "managed row recovery reconciles the primary receipt with the encrypted WAL projection",
+            "managed multi-column row command",
+            "httpx antfly lookup route preserves projection and headers",
+        }),
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const run_managed_raft_recovery_tests = @import("../../../build_support/antfly/test_support.zig").addRequiredTestRunArtifact(b, managed_raft_recovery_tests, 15 * 60 * 1000);
+    const install_managed_raft_recovery = b.addInstallArtifact(managed_raft_recovery_tests, .{ .dest_sub_path = "managed-raft-recovery-tests" });
+    b.step("install-managed-raft-recovery-tests", "Install the Raft test driver for mixed-package recovery qualification").dependOn(&install_managed_raft_recovery.step);
+    b.step("antfly-managed-raft-recovery-test", "Verify encrypted Raft quorum, enrollment, bootstrap and cold recovery").dependOn(&run_managed_raft_recovery_tests.step);
 
     const raft_restore_tests = b.addTest(.{
         .root_module = raft_restore_test_mod,
@@ -4034,7 +4146,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const leann_replication_runtime_tests = b.addTest(.{
         .root_module = data_implementation_module,
-        .filters = &.{ "leann replication round", "leann dense artifact format admission", "raft proposal preserves isolated catalog admission", "raft proposal preserves guarded graph cleanup", "raft cleanup protocol preflight", "graph endpoint cleanup routing worker requires" },
+        .filters = &.{ "leann replication round", "leann dense artifact format admission", "raft proposal preserves isolated catalog admission", "raft proposal preserves guarded graph cleanup", "raft cleanup protocol preflight", "raft proposal binds context artifact output", "data raft apply rejects context artifact output", "graph endpoint cleanup routing worker requires" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const leann_replication_consumer_tests = @import("linked_tests.zig").add(b, .{
@@ -4466,7 +4578,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     serverless_runtime_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const serverless_runtime_tests = b.addTest(.{
         .root_module = serverless_runtime_test_mod,
-        .filters = selectTestFilters(b, &.{ "managed runtime", "background publisher", "serverless named producers" }),
+        .filters = selectTestFilters(b, &.{ "managed runtime", "background publisher", "serverless named producers", "serverless S3 client pool" }),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const run_serverless_runtime_tests = addFilteredTestRunArtifact(b, serverless_runtime_tests);
@@ -4786,6 +4898,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "metadata http client preserves unrecognized server outcomes for forwarded table mutations",
             "metadata http client does not replay unmarked table mutation rejection proof",
             "metadata http client round-trips server endpoints",
+            "metadata http client bounds graph publication readiness and requires a versioned identity",
             "metadata http client v0.2 snapshot fallback preserves proof budget and cancellation",
             "stamped definition replacement falls back to v0.2 text route",
             "definition replacement does not replay an ambiguous admitted request",
@@ -7388,6 +7501,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     raft_test_step.dependOn(&run_raft_read_gate_tests.step);
     raft_test_step.dependOn(&run_raft_runtime_tests.step);
     raft_test_step.dependOn(&run_raft_restore_tests.step);
+    raft_test_step.dependOn(&run_managed_raft_recovery_tests.step);
     raft_test_step.dependOn(&run_raft_library_tests.step);
     raft_test_step.dependOn(&run_raft_ready_continuation_tests.step);
     raft_test_step.dependOn(&run_raft_storage_tests.step);
@@ -7557,6 +7671,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     unit_test_step.dependOn(&run_raft_snapshot_maintenance_vopr_tests.step);
     unit_test_step.dependOn(&run_raft_runtime_tests.step);
     unit_test_step.dependOn(&run_raft_restore_tests.step);
+    unit_test_step.dependOn(&run_managed_raft_recovery_tests.step);
     // The standalone Raft library owns the ready-continuation selection.
     // Preserve its focused target without repeating it in the aggregate.
 
@@ -8907,7 +9022,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("artifact-repair-publication-test", "Verify producer publication retires prior consumer repair debt").dependOn(&run_repair_publication_tests.step);
     const source_vector_contract_tests = b.addTest(.{
         .root_module = db_test_mod,
-        .filters = &.{ "external vector compatibility declaration", "scalar text asset chunks", "generic scalar chunks reject stale upstream and fence seed replacements", "generic contextual asset publication", "asset producer neighbor context samples", "source semantic media input", "transcript chunk public provenance", "transcript timing stamps", "diarized phrases carry", "transcript spans locate", "grouped artifact text filters use parent ordinals" },
+        .filters = &.{ "external vector compatibility declaration", "scalar text asset chunks", "generic scalar chunks reject stale upstream and fence seed replacements", "generic contextual asset publication", "artifact producer row evidence", "restore remaps complete filter-query lineage", "ordered restore artifact pages preserve", "asset producer neighbor context samples", "source semantic media input", "transcript chunk public provenance", "transcript timing stamps", "diarized phrases carry", "transcript spans locate", "grouped artifact text filters use parent ordinals" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("source-vector-contract-test", "Verify authored source vector compatibility and text-asset chunk lifecycle")
@@ -8975,6 +9090,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "db DAG staged publication",
         "db DAG catalog activation",
         "db ordered DAG source fence persists",
+        "db standby DAG fence replays",
+        "storage.hot_standby DAG fence journal",
         "DAG source packet retains and authenticates authority bindings",
         "db graph projected endpoint retirement",
         "graph replay node clears",
@@ -9249,13 +9366,18 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const db_restore_managed_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = db_test_mod,
-        .filters = &.{
+        .filters = selectTestFilters(b, &.{
             "native backup origin",
             "db native snapshot exports self-contained generation",
+            "db republish managed primary",
+            "db restore snapshot recreates logical store for durable lsm primary backend",
             "db restore snapshot replays managed chunked dense embeddings",
+            "db restore staged pages preserve publication audiences",
+            "db embedded restore unbinds server audiences across encrypted Lite write batches",
+            "relational runtime-only and mixed schema epochs survive portable restore",
             "native restore backend configuration is resolved exactly once",
             "native restore filesystem publication rejects non-publishable storage capabilities",
-        },
+        }),
     });
     const run_db_restore_managed_tests = addFilteredTestRunArtifact(b, db_restore_managed_tests);
     const db_restore_managed_step = b.step("antfly-storage-db-restore-managed-test", "Run focused managed native restore DB tests");
@@ -9508,7 +9630,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.dense_publication_admission.",
             "storage.db.local_runtime_owner.",
             "storage.db.context_api.",
+            "storage.db.context_dependency_db.",
             "storage.db.context_host_json.",
+            "storage.db.context_host_wire.",
             "storage.db.embedding_activity_cache.",
             "storage.db.managed_admission_owner.",
             "storage.db.result_collectors.",
@@ -9574,7 +9698,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.column_read_cache.",
             "storage.db.column_scan_plan.",
             "storage.db.column_source.",
-            "storage.db.core.",
             "storage.db.db.",
             "storage.db.artifact_graph_completion.",
             "storage.db.artifact_input_test.",
@@ -9702,7 +9825,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.lsm_vopr.",
         },
         &.{
-            "storage.backend_scan.",
             "storage.backend_adapter.",
             "storage.backend_scan.",
             "storage.transaction_cohort_proof.",
@@ -9778,7 +9900,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.background_runtime.",
             "storage.backup_bundle.",
             "storage.backup_bundle_io.",
+            "storage.backup_manifest_attestation.",
+            "storage.native_backup_signers.",
             "storage.backup_codec.",
+            "storage.encrypted_backup.",
             "storage.backup_restore.",
             "storage.backup_repository.",
             "storage.coverage_identity.",
@@ -9806,6 +9931,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.kernel_wal_wire.",
             "storage.write.",
             "storage.maintenance.",
+            "storage.managed_operation.",
+            "storage.protected_text_segment.",
             "storage.mem_backend.",
             "storage.mem_ordered.",
             "storage.native_catalog_backend.",
@@ -10531,7 +10658,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         // onward) shares one clone of antfly_test_mod, full_cluster_vopr_consumer_mod;
         // registering any one of its compiles here links the storage-kernel,
         // enrichment-compute, and inference provider archives onto that whole family.
-        .linked_consumer_tests = std.mem.concat(b.allocator, *std.Build.Step.Compile, &.{ api_tests_addTests_result.linked_consumer_tests, data_tests_addTests_result.linked_consumer_tests, &.{ quepaxa_mounted_tests.executable, mounted_batch_tests.executable, lite_cmd_tests, provisioned_query_visibility_tests.consumer.executable, graph_metric_remote_wire_tests.consumer.executable, lib_standalone_runtime_tests, native_schema_submission_tests.executable, standalone_restore_tests, system_catalog_standalone_tests, vopr_cli, vopr_runtime_regression_tests } }) catch @panic("OOM"),
+        .linked_consumer_tests = std.mem.concat(b.allocator, *std.Build.Step.Compile, &.{ api_tests_addTests_result.linked_consumer_tests, data_tests_addTests_result.linked_consumer_tests, &.{ managed_raft_recovery_tests, quepaxa_mounted_tests.executable, mounted_batch_tests.executable, lite_cmd_tests, provisioned_query_visibility_tests.consumer.executable, graph_metric_remote_wire_tests.consumer.executable, lib_standalone_runtime_tests, native_schema_submission_tests.executable, standalone_restore_tests, system_catalog_standalone_tests, vopr_cli, vopr_runtime_regression_tests } }) catch @panic("OOM"),
     };
 }
 

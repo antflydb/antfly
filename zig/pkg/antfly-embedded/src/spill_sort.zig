@@ -24,6 +24,7 @@ pub const Options = struct {
     io: std.Io,
     cancellation: ?@import("antfly_cancellation").CancellationToken = null,
     directory: []const u8,
+    encrypted_runs: bool = false,
     resource_manager: ?*@import("storage/resource_manager.zig").ResourceManager = null,
     max_input_bytes: usize = std.math.maxInt(usize),
     chunk_bytes: usize = 256 * 1024,
@@ -35,6 +36,11 @@ pub const Options = struct {
     /// Existing postings callers normalize cancellation; owner validation
     /// must preserve fallible lease/deadline errors through long merge loops.
     fallible_cancellation: bool = false,
+
+    pub fn openRun(self: Options, alloc: std.mem.Allocator) !*Run {
+        const location = @import("postings_run.zig").Location{ .directory = self.directory, .encrypted = self.encrypted_runs };
+        return location.open(alloc, self.io, self.resource_manager);
+    }
 };
 pub const Record = struct { key: u64, payload: []const u8 };
 pub const Range = struct { start: usize, end: usize, count: usize };
@@ -206,7 +212,7 @@ pub const Sorter = struct {
 
     pub fn init(allocator: Allocator, options: Options) !Sorter {
         if (options.chunk_bytes == 0 or options.chunk_records == 0 or options.fan_in < 2 or options.fan_in > 8) return error.InvalidData;
-        return .{ .allocator = allocator, .options = options, .run = try Run.createWithResources(allocator, options.io, options.directory, options.resource_manager), .payloads = .init(allocator, options.chunk_bytes) };
+        return .{ .allocator = allocator, .options = options, .run = try options.openRun(allocator), .payloads = .init(allocator, options.chunk_bytes) };
     }
     pub fn deinit(self: *Sorter) void {
         self.chunk.deinit(self.allocator);

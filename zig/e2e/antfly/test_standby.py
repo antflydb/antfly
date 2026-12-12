@@ -40,6 +40,7 @@ from conftest import (
     lookup_key_path,
     maybe_preserve_tempdir,
     resolve_binary_path,
+    wait_for_listener,
     wait_for_server,
 )
 from port_reservations import LoopbackPortReservations
@@ -695,11 +696,11 @@ class HACluster:
 
     def seed_identity(self):
         return {
-            "ha_cluster_id": self.primary.cluster_id,
-            "ha_shard_id": self.primary.shard_id or 0,
-            "ha_table_id": self.primary.table_id or 0,
-            "ha_timeline_id": self.primary.timeline_id,
-            "ha_epoch": self.primary.epoch,
+            "cluster_id": self.primary.cluster_id,
+            "shard_id": self.primary.shard_id or 0,
+            "table_id": self.primary.table_id or 0,
+            "timeline_id": self.primary.timeline_id,
+            "epoch": self.primary.epoch,
         }
 
     def activate_captured_seed(self, capture, generation, slot, binding, target):
@@ -1371,6 +1372,350 @@ def test_primary_migrates_legacy_ha_layout_to_canonical_standby_on_restart():
             assert int(after["snapshot"]["current_lsn"]) == before_lsn
         finally:
             canonical_node.close()
+
+
+@pytest.mark.parametrize(
+    "pq_authentication", (False, True), ids=("hybrid", "hybrid-mldsa87")
+)
+def test_standby_requires_hybrid_tls_with_private_ca(
+    ha_cluster: HACluster,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pq_authentication: bool,
+):
+    haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
+    openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
+    if not haproxy or not openssl:
+        pytest.skip("Requires HAProxy and OpenSSL with ML-KEM-1024")
+    group = "SecP384r1MLKEM1024"
+    groups = subprocess.run(
+        [openssl, "list", "-tls1_3", "-tls-groups"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if groups.returncode or group not in groups.stdout.strip().split(":"):
+        pytest.skip(f"The OpenSSL command must support {group}")
+
+    cert = tmp_path / "ca.pem"
+    key = tmp_path / "private.pem"
+    subprocess.run(
+        [
+            openssl,
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost",
+            "-days",
+            "1",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=15,
+    )
+    pem = tmp_path / "proxy.pem"
+    pem.write_bytes(cert.read_bytes() + key.read_bytes())
+    trusted_ca = cert
+    trusted_pem = pem
+    if pq_authentication:
+        signatures = subprocess.run(
+            [openssl, "list", "-tls-signature-algorithms"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if signatures.returncode or "mldsa87" not in signatures.stdout.strip().split(
+            ":"
+        ):
+            pytest.skip("The OpenSSL command must support ML-DSA-87 in TLS")
+
+        def issue_identity(name: str) -> tuple[Path, Path]:
+            issuer = tmp_path / f"{name}-ca.pem"
+            ca_key = tmp_path / f"{name}-ca-key.pem"
+            leaf_request = tmp_path / f"{name}-leaf-request.pem"
+            leaf_cert = tmp_path / f"{name}-leaf.pem"
+            leaf_key = tmp_path / f"{name}-leaf-key.pem"
+            commands = (
+                [
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "ML-DSA-87",
+                    "-nodes",
+                    "-subj",
+                    f"/CN=Antfly standby test CA {name}",
+                    "-days",
+                    "1",
+                    "-addext",
+                    "basicConstraints=critical,CA:TRUE",
+                    "-keyout",
+                    str(ca_key),
+                    "-out",
+                    str(issuer),
+                ],
+                [
+                    "req",
+                    "-new",
+                    "-newkey",
+                    "ML-DSA-87",
+                    "-nodes",
+                    "-subj",
+                    "/CN=localhost",
+                    "-addext",
+                    "subjectAltName=DNS:localhost",
+                    "-keyout",
+                    str(leaf_key),
+                    "-out",
+                    str(leaf_request),
+                ],
+                [
+                    "x509",
+                    "-req",
+                    "-in",
+                    str(leaf_request),
+                    "-CA",
+                    str(issuer),
+                    "-CAkey",
+                    str(ca_key),
+                    "-set_serial",
+                    "2",
+                    "-days",
+                    "1",
+                    "-copy_extensions",
+                    "copy",
+                    "-out",
+                    str(leaf_cert),
+                ],
+            )
+            for command in commands:
+                subprocess.run(
+                    [openssl, *command], check=True, capture_output=True, timeout=15
+                )
+            identity = tmp_path / f"{name}-proxy.pem"
+            identity.write_bytes(leaf_cert.read_bytes() + leaf_key.read_bytes())
+            return issuer, identity
+
+        trusted_ca, trusted_pem = issue_identity("original")
+        replacement_ca, replacement_pem = issue_identity("replacement")
+        overlapping_ca = tmp_path / "overlapping-ca.pem"
+        overlapping_ca.write_bytes(
+            trusted_ca.read_bytes() + replacement_ca.read_bytes()
+        )
+
+    proxy_config = tmp_path / "haproxy.cfg"
+
+    table_name = "standby_pq_transport"
+    ha_cluster.primary.start()
+    ha_cluster.primary.create_table(table_name)
+    shard_id, table_id = _table_identity_from_catalog(ha_cluster.primary, table_name)
+    ha_cluster.primary.reset_ha_state()
+    ha_cluster.configure_table_identity(shard_id=shard_id, table_id=table_id)
+    ha_cluster.primary.start()
+
+    seed = ha_cluster.seed_standby_catalog_from_primary()
+    ha_cluster.standby.start(enable_replication=False)
+    bootstrapped = ha_cluster.standby.admin_post(
+        "/bootstrap",
+        {
+            "manifest_path": str(seed["manifest_path"]),
+            "content_root": str(seed["content_root"]),
+        },
+    )
+    ha_cluster.activate_seeded_slot(seed, bootstrapped)
+    monkeypatch.setenv(
+        "ANTFLY_STANDBY_TLS_KEY_EXCHANGE",
+        "require_mlkem1024_mldsa87" if pq_authentication else "require_mlkem1024",
+    )
+
+    cases = [
+        ("classical_group", "X25519", trusted_ca, trusted_pem, trusted_ca, "TlsAlert"),
+        (
+            "untrusted_ca",
+            group,
+            trusted_ca,
+            trusted_pem,
+            None,
+            "TlsCertificateNotVerified",
+        ),
+    ]
+    if pq_authentication:
+        cases.append(("classical_identity", group, cert, pem, trusted_ca, "TlsAlert"))
+    cases.append(("trusted", group, trusted_ca, trusted_pem, trusted_ca, None))
+    if pq_authentication:
+        cases.extend(
+            [
+                (
+                    "overlap_original",
+                    group,
+                    trusted_ca,
+                    trusted_pem,
+                    overlapping_ca,
+                    None,
+                ),
+                (
+                    "rollover",
+                    group,
+                    replacement_ca,
+                    replacement_pem,
+                    overlapping_ca,
+                    None,
+                ),
+                (
+                    "retired_issuer",
+                    group,
+                    trusted_ca,
+                    trusted_pem,
+                    replacement_ca,
+                    "TlsCertificateNotVerified",
+                ),
+                (
+                    "replacement",
+                    group,
+                    replacement_ca,
+                    replacement_pem,
+                    replacement_ca,
+                    None,
+                ),
+            ]
+        )
+
+    written = {}
+    promoted = None
+    for case, proxy_group, control_ca, proxy_pem, standby_ca, expected_failure in cases:
+        if standby_ca is None:
+            monkeypatch.delenv("ANTFLY_STANDBY_TLS_CA_FILE", raising=False)
+        else:
+            monkeypatch.setenv("ANTFLY_STANDBY_TLS_CA_FILE", str(standby_ca))
+        with LoopbackPortReservations("127.0.0.1") as ports:
+            port = ports.reserve()
+            proxy_config.write_text(
+                "defaults\n"
+                "    mode tcp\n"
+                "    timeout connect 5s\n"
+                "    timeout client 30s\n"
+                "    timeout server 30s\n"
+                "listen wal\n"
+                f"    bind 127.0.0.1:{port} ssl ssl-min-ver TLSv1.3 "
+                f"crt {proxy_pem} curves {proxy_group} alpn http/1.1\n"
+                f"    server primary 127.0.0.1:{ha_cluster.primary.port}\n",
+                encoding="utf-8",
+            )
+            with (tmp_path / f"{case}.log").open("w") as logs:
+                proxy = ports.handoff_to(
+                    (port,),
+                    lambda: subprocess.Popen(
+                        [haproxy, "-db", "-f", str(proxy_config)],
+                        stdout=logs,
+                        stderr=subprocess.STDOUT,
+                    ),
+                )
+                try:
+                    assert wait_for_listener(f"tcp://127.0.0.1:{port}"), (
+                        tmp_path / f"{case}.log"
+                    ).read_text()
+                    control = subprocess.run(
+                        [
+                            openssl,
+                            "s_client",
+                            "-quiet",
+                            "-tls1_3",
+                            "-connect",
+                            f"127.0.0.1:{port}",
+                            "-groups",
+                            proxy_group,
+                            "-verify_return_error",
+                            "-verify_hostname",
+                            "localhost",
+                            "-CAfile",
+                            str(control_ca),
+                        ],
+                        input="GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    assert control.stdout.startswith("HTTP/1.1 200 "), control.stderr
+                    ha_cluster.standby.upstream_url = f"https://localhost:{port}"
+                    if expected_failure is not None:
+                        with pytest.raises(
+                            RuntimeError, match=f"error\\.{expected_failure}"
+                        ):
+                            ha_cluster.standby.restart()
+                        continue
+
+                    ha_cluster.standby.restart()
+                    _wait_for_standby_applied(
+                        ha_cluster, seed["backup_lsn"], require_live_replication=True
+                    )
+                    key = f"doc:{case}"
+                    _write_and_wait_for_standby_durability(
+                        ha_cluster, table_name, {key: {"title": case}}
+                    )
+                    written[key] = case
+                    for key, title in written.items():
+                        assert (
+                            _wait_for_standby_lookup(ha_cluster, table_name, key)[
+                                "title"
+                            ]
+                            == title
+                        )
+                    if case == "replacement":
+                        # Keep the verified upstream available until the
+                        # promotion decision is backed by the durable cut.
+                        required_lsn = _primary_lsn(ha_cluster)
+                        fence = _promotion_fence_request(ha_cluster, required_lsn)
+                        ha_cluster.primary.admin_post("/fence", fence)
+                        ha_cluster.standby.admin_post("/fence", fence)
+                        promoted = ha_cluster.standby.admin_post(
+                            "/promotion/current-fence", {}
+                        )["promotion"]
+                        assert promoted["data_loss_possible"] is False
+                        assert promoted["switch_lsn"] == required_lsn + 1
+                        old_primary_write = ha_cluster.primary.batch_write_response(
+                            table_name, {"doc:fenced": {"title": "must not commit"}}
+                        )
+                        assert old_primary_write.status_code >= 400, (
+                            old_primary_write.text
+                        )
+                        ha_cluster.standby.stop()
+                finally:
+                    proxy.terminate()
+                    try:
+                        proxy.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proxy.kill()
+                        proxy.wait()
+
+    if not pq_authentication:
+        return
+
+    assert promoted is not None
+    ha_cluster.primary.stop()
+    # Use the normal standby startup configuration. The persisted promotion
+    # must take effect before the first fetch to the now-offline upstream.
+    ha_cluster.standby.start()
+
+    write_check = _wait_for_promoted_write_check(
+        ha_cluster,
+        {
+            "role": "standby",
+            "expected_identity": promoted["new_identity"],
+        },
+    )
+    assert write_check["decision"]["action"] == "open_promoted_primary"
+    assert write_check["decision"]["durable_lsn"] == promoted["switch_lsn"]
+    _wait_for_promoted_primary_missing_lookup(ha_cluster, table_name, "doc:fenced")
+    for key, title in written.items():
+        assert ha_cluster.standby.lookup_key(table_name, key)["title"] == title
 
 
 def test_standby_streams_public_writes_restarts_and_rejects_writes(

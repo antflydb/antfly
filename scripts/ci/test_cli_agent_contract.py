@@ -87,6 +87,7 @@ def environment(url=None, **updates):
         "ANTFLY_TOKEN",
         "ANTFLY_USERNAME",
         "ANTFLY_PASSWORD",
+        "ANTFLY_TLS_KEY_EXCHANGE",
         "ANTFLY_DATABASE",
         "ANTFLY_NAMESPACE",
     ):
@@ -471,6 +472,97 @@ def check_review_regressions(binary):
                 str(enrolled.stderr),
             )
 
+        pq_arguments = [*arguments]
+        pq_arguments[2] = "prepare-pq-enrollment"
+        prepared, _ = invoke(binary, ["--no-agent", *pq_arguments], environment())
+        require(prepared.returncode == 0, str(prepared.stderr))
+        pq = json.loads(prepared.stdout)
+        require(len(pq["identity"]["pq_key_id"]) == 64, "missing PQ key identifier")
+        require(
+            len(pq["mldsa87"]["public_key"]) == 5184, "incomplete ML-DSA-87 public key"
+        )
+        require(len(pq["mldsa87"]["signature"]) == 9254, "incomplete ML-DSA-87 proof")
+        repeated, _ = invoke(binary, ["--no-agent", *pq_arguments], environment())
+        require(repeated.returncode == 0, str(repeated.stderr))
+        require(
+            json.loads(repeated.stdout)["identity"] == pq["identity"],
+            "retry changed the prepared store-root verifier",
+        )
+        proof.write_bytes(prepared.stdout)
+        for action, expected in [("enroll", pq), ("status", pq["identity"])]:
+            with server(diagnostic, status=500) as (url, calls):
+                result, _ = invoke(
+                    binary,
+                    ["--agent", "internal", "store-root", action, "--file", str(proof)],
+                    environment(url),
+                )
+            require(
+                len(calls) == 1 and json.loads(calls[0][2]) == expected,
+                f"{action} dropped PQ enrollment data: {result.stderr!r}",
+            )
+
+
+def check_encrypted_restore_request(binary):
+    policy = "1234567890abcdef1234567890abcdef"
+    accepted = {
+        "job_id": "42",
+        "attempt_id": 0,
+        "scope": "table",
+        "table_name": "docs",
+        "backup_id": "daily",
+        "phase": "queued",
+        "cancel_requested": False,
+        "durability_pending_table_count": 0,
+        "published_table_count": 0,
+        "completed_table_count": 0,
+        "created_at_ms": 1,
+        "updated_at_ms": 1,
+    }
+    for flag in ([], ["--destination-primary-key-policy-id", policy]):
+        with server(accepted, 202) as (url, calls):
+            result, _ = invoke(
+                binary,
+                [
+                    "restore",
+                    "--table",
+                    "docs",
+                    "--backup-id",
+                    "daily",
+                    "--connection",
+                    "reader",
+                    "--location",
+                    "file:///backups",
+                    "--idempotency-key",
+                    "restore-docs",
+                    *flag,
+                ],
+                environment(url),
+            )
+        require(result.returncode == 0, f"restore admission failed: {result.stderr!r}")
+        require(len(calls) == 1, f"unexpected restore requests: {len(calls)}")
+        path, headers, encoded = calls[0]
+        expected = {
+            "backup_id": "daily",
+            "connection": "reader",
+            "location": "file:///backups",
+        }
+        if flag:
+            expected["destination_primary_key_policy_id"] = policy
+        require(
+            path == "/db/v1/tables/docs/restore", f"unexpected restore path: {path}"
+        )
+        require(
+            {key.lower(): value for key, value in headers.items()}.get(
+                "idempotency-key"
+            )
+            == "restore-docs",
+            "restore changed idempotency",
+        )
+        require(
+            json.loads(encoded) == expected,
+            "restore changed the destination key policy",
+        )
+
 
 def run(binary):
     report = []
@@ -648,6 +740,21 @@ def run(binary):
             len(lines(result.stderr)) == 1 and "error" in lines(result.stderr)[0],
             str(result.stderr),
         )
+
+    with server(sql([[1]])) as (url, calls):
+        arguments = ["--agent", "sql", "--statement", "SELECT 1"]
+        for policy in ("require_hybrid", "require_mlkem1024", "invalid"):
+            result, _ = invoke(
+                binary, arguments, environment(url, ANTFLY_TLS_KEY_EXCHANGE=policy)
+            )
+            require(
+                result.returncode != 0 and not calls,
+                f"{policy} must stop the request before sending SQL over HTTP",
+            )
+        result, _ = invoke(
+            binary, arguments, environment(url, ANTFLY_TLS_KEY_EXCHANGE="compatible")
+        )
+        require(result.returncode == 0 and len(calls) == 1, str(result.stderr))
 
     with server(
         {
@@ -1117,6 +1224,7 @@ def run(binary):
 
     check_sync_publication_errors(binary)
     check_review_regressions(binary)
+    check_encrypted_restore_request(binary)
 
     child = subprocess.Popen(
         [binary, "--agent", "capabilities"],

@@ -71,6 +71,7 @@ pub const ResumeQuarantineOptions = raft_engine.runtime.multi_raft.ResumeQuarant
 pub const QuarantineReason = raft_engine.runtime.QuarantineReason;
 
 pub const ReplicaDescriptorFactory = struct {
+    encrypted_wal: bool = false,
     ptr: *anyopaque,
     vtable: *const VTable,
 
@@ -134,6 +135,7 @@ pub fn stableRandomSeed(group_id: u64, local_node_id: u64) u64 {
 }
 
 pub const HostDeps = struct {
+    managed_bootstrap_authority: ?@import("transport/managed_snapshot_peer.zig").Authority = null,
     /// Installed on each data group, including groups restored from catalog.
     /// Runs under the same owner serialization as all Raft append paths.
     data_proposal_admission: ?raft_engine.core.ProposalAdmission = null,
@@ -161,8 +163,11 @@ pub const PreparedReplica = struct {
     factory: ReplicaDescriptorFactory,
     descriptor: raft_engine.runtime.ReplicaDescriptor,
     bootstrap_prepared: bool,
+    managed_fetch: ?raft_engine.runtime.MultiRaft.PreparedBootstrap = null,
+    managed_fetch_verified: bool = false,
 
     pub fn deinit(self: *PreparedReplica, alloc: std.mem.Allocator) void {
+        if (self.managed_fetch) |*fetch| fetch.deinit();
         self.factory.freeDescriptor(alloc, &self.descriptor);
         self.* = undefined;
     }
@@ -314,6 +319,25 @@ pub const HttpHostConfig = struct {
     snapshot_artifact_policy: transport.SnapshotArtifactPolicy = .{},
 };
 
+pub fn peerHttpExecutorConfig(configured: transport.StdHttpExecutorConfig) !transport.StdHttpExecutorConfig {
+    const env = @import("antfly_platform").env;
+    return configurePeerTls(configured, env.getenvSlice("ANTFLY_RAFT_TLS_KEY_EXCHANGE"), env.getenvSlice("ANTFLY_RAFT_TLS_CA_FILE"));
+}
+
+fn configurePeerTls(configured: transport.StdHttpExecutorConfig, setting: ?[]const u8, ca_file: ?[]const u8) !transport.StdHttpExecutorConfig {
+    var result = configured;
+    if (setting) |raw| {
+        const Policy = @FieldType(transport.StdHttpExecutorConfig, "tls_key_exchange");
+        const minimum = std.meta.stringToEnum(Policy, raw) orelse return error.InvalidRaftTlsKeyExchange;
+        result.tls_key_exchange = @fromBackingInt(@max(@backingInt(configured.tls_key_exchange), @backingInt(minimum)));
+    }
+    result.tls_ca_file = configured.tls_ca_file orelse ca_file;
+    if (result.tls_ca_file) |path| {
+        if (!std.fs.path.isAbsolute(path)) return error.InvalidCaFilePath;
+    }
+    return result;
+}
+
 pub const HttpHostDeps = struct {
     host: HostDeps = .{},
     snapshot_store: ?transport.http_server.SnapshotStore = null,
@@ -427,7 +451,11 @@ pub const Host = struct {
     deps: HostDeps,
     metrics: HostMetrics = .{},
     runtime_host: raft_engine.runtime.MultiRaft,
+    /// The dedicated managed-storage host has no peer or membership authority.
+    storage_only: bool = false,
+    controlled_cohort: ?*const @import("../data/managed_replica.zig").Replica = null,
     bootstrap_statuses: std.AutoHashMapUnmanaged(u64, OwnedBootstrapStatus) = .empty,
+    startup_managed_reconcile_pending: bool = false,
     admission_conflicts: std.AutoHashMapUnmanaged(u64, raft_engine.runtime.group.ReplicaAdmissionConflict) = .empty,
     inbound_mutex: std.Io.Mutex = .init,
     pending_inbound: std.ArrayListUnmanaged(PendingInboundMessage) = .empty,
@@ -545,6 +573,7 @@ pub const Host = struct {
             return err;
         };
         defer prepared.deinit(self.alloc);
+        try self.verifyPreparedBootstrap(&prepared);
         return try self.installPreparedReplica(record, &prepared);
     }
 
@@ -581,6 +610,8 @@ pub const Host = struct {
         persist_catalog: bool,
     ) !PreparedReplica {
         if (!self.acceptsReplicaRecord(record)) return error.ReplicaAdmissionRejected;
+        const factory = self.deps.descriptor_factory orelse return error.MissingReplicaDescriptorFactory;
+        try @import("transport/managed_snapshot_peer.zig").requireBootstrapStorage(record, factory.encrypted_wal);
         const should_prepare_bootstrap = prepare_bootstrap and record.backup_restore_bootstrap != null;
         if (should_prepare_bootstrap) {
             try record.backup_restore_bootstrap.?.validate();
@@ -591,7 +622,6 @@ pub const Host = struct {
             }
         }
 
-        const factory = self.deps.descriptor_factory orelse return error.MissingReplicaDescriptorFactory;
         var descriptor = try factory.buildDescriptor(record);
         errdefer factory.freeDescriptor(self.alloc, &descriptor);
         try self.configureDataProposalAdmission(record.group_id, &descriptor.group.raft_config);
@@ -616,11 +646,40 @@ pub const Host = struct {
         if (persist_catalog) if (self.deps.replica_catalog) |replica_catalog| {
             try replica_catalog.upsertReplica(record);
         };
+        const managed_peer = @import("transport/managed_snapshot_peer.zig");
+        var fetched: ?raft_engine.runtime.MultiRaft.PreparedBootstrap = null;
+        if (record.snapshot_bootstrap) |pin| if (managed_peer.isArtifactId(pin.snapshot_id)) switch (descriptor.bootstrap) {
+            .empty => return error.ManagedSnapshotPeerRejected,
+            // The encrypted WAL provider changes to persisted only after
+            // recovering a previously installed snapshot.
+            .persisted => {},
+            .fetch_snapshot => |b| {
+                if (!b.fetch_immediately or b.from != pin.from_node_id or b.term != pin.term or b.locator.format != pin.effectiveFormat() or
+                    !std.mem.eql(u8, b.locator.snapshot_id, pin.snapshot_id) or !std.mem.eql(u8, b.locator.uri, pin.uri)) return error.ManagedSnapshotPeerRejected;
+                if (self.deps.managed_bootstrap_authority == null) return error.ManagedSnapshotAuthorityUnavailable;
+                fetched = try self.runtime_host.prepareBootstrapSnapshot(descriptor);
+            },
+        };
         return .{
             .factory = factory,
             .descriptor = descriptor,
             .bootstrap_prepared = should_prepare_bootstrap,
+            .managed_fetch = fetched,
         };
+    }
+
+    /// Reread the current enrollment and desired checkpoint after catalog I/O,
+    /// before this prepared descriptor enters the serialized Raft publication.
+    pub fn verifyPreparedBootstrap(self: *Host, prepared: *PreparedReplica) !void {
+        const fetch = if (prepared.managed_fetch) |*value| value else return;
+        prepared.managed_fetch_verified = false;
+        const peer = @import("transport/managed_snapshot_peer.zig");
+        const authority = self.deps.managed_bootstrap_authority orelse return error.ManagedSnapshotPeerRejected;
+        const req = fetch.request;
+        const t = try peer.ReadGrant.transferFromHeader(fetch.authorization, req.from, try peer.artifactGeneration(req.locator.snapshot_id));
+        if (t.cohort != null or t.group != req.group_id or t.to != self.cfg.local_node_id or t.bootstrap_term != req.term) return error.ManagedSnapshotPeerRejected;
+        try authority.verifyGrantAndCheckpoint(self.alloc, t, fetch.authorization[peer.ReadGrant.proofOffset(t)..], .recipient, .{ .metadata = fetch.snapshot.?.metadata, .leader_term = req.term });
+        prepared.managed_fetch_verified = true;
     }
 
     fn requirePreparedReplicaAdmission(
@@ -670,6 +729,7 @@ pub const Host = struct {
         record: catalog.ReplicaRecord,
     ) !PreparedAdmissionValidation {
         const factory = self.deps.descriptor_factory orelse return error.MissingReplicaDescriptorFactory;
+        try @import("transport/managed_snapshot_peer.zig").requireBootstrapStorage(record, factory.encrypted_wal);
         var descriptor = try factory.buildDescriptor(record);
         errdefer factory.freeDescriptor(self.alloc, &descriptor);
         try self.configureDataProposalAdmission(record.group_id, &descriptor.group.raft_config);
@@ -752,7 +812,10 @@ pub const Host = struct {
         record: catalog.ReplicaRecord,
         prepared: *PreparedReplica,
     ) !raft_engine.runtime.EnsureReplicaResult {
-        const result = self.runtime_host.installDurableReplica(prepared.descriptor) catch |err| {
+        if (prepared.managed_fetch != null and !prepared.managed_fetch_verified) return error.ManagedSnapshotPeerRejected;
+        prepared.managed_fetch_verified = false;
+        const install = if (prepared.managed_fetch) |*fetch| self.runtime_host.installPreparedBootstrap(prepared.descriptor, fetch) else self.runtime_host.installDurableReplica(prepared.descriptor);
+        const result = install catch |err| {
             if (prepared.bootstrap_prepared) {
                 self.noteBootstrapFailure(record.group_id, .backup_db_snapshot_restore, err, record.backup_restore_bootstrap);
             }
@@ -873,11 +936,20 @@ pub const Host = struct {
             const prepare_bootstrap = record.backup_restore_bootstrap != null;
             if (prepare_bootstrap) self.noteReplicaBootstrapPreparing(record);
             var prepared = self.prepareReplicaWithCatalog(record, prepare_bootstrap, false) catch |err| {
+                if (err == error.ManagedSnapshotAuthorityUnavailable) {
+                    // The data server attaches enrollment only after its catalog
+                    // and network services are wired. Leave this desired record
+                    // durable and the replica unpublished until reconciliation.
+                    self.startup_managed_reconcile_pending = true;
+                    std.log.info("managed Raft bootstrap awaiting metadata enrollment group_id={d}", .{record.group_id});
+                    continue;
+                }
                 if (prepare_bootstrap) self.noteReplicaBootstrapPreparationFailure(record, err);
                 return err;
             };
             defer prepared.deinit(self.alloc);
             try self.requirePreparedReplicaAdmission(record, prepared.descriptor);
+            try self.verifyPreparedBootstrap(&prepared);
             const result = try self.installPreparedReplica(record, &prepared);
             if (result.created or result.resumed or result.fetched_snapshot) restored += 1;
         }
@@ -1149,10 +1221,23 @@ pub const Host = struct {
     }
 
     pub fn step(self: *Host, group_id: u64, msg: raft_engine.core.Message) !void {
+        if (self.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         try self.runtime_host.step(group_id, msg);
     }
 
     pub fn enqueueInboundBatch(self: *Host, batch: raft_engine.runtime.transport_iface.PeerBatch) !void {
+        if (self.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
+        return self.queueInboundBatch(batch);
+    }
+
+    pub fn enqueueCohortBatch(self: *Host, authenticated_peer: @import("../metadata/store_root_enrollment.zig").Identity, batch: raft_engine.runtime.transport_iface.PeerBatch) !void {
+        const replica = self.controlled_cohort orelse return error.ManagedPrimaryKeyPolicyUnavailable;
+        if (batch.peer_id != replica.placement.record.local_node_id or batch.groups.len != 1) return error.Forbidden;
+        for (batch.groups[0].messages) |msg| try replica.requireCohortMessage(batch.groups[0].group_id, authenticated_peer, msg);
+        return self.queueInboundBatch(batch);
+    }
+
+    fn queueInboundBatch(self: *Host, batch: raft_engine.runtime.transport_iface.PeerBatch) !void {
         var pending = std.ArrayListUnmanaged(PendingInboundMessage).empty;
         defer pending.deinit(self.alloc);
         errdefer {
@@ -1345,12 +1430,14 @@ pub const Host = struct {
     }
 
     pub fn transferLeader(self: *Host, group_id: u64, transferee: u64) !void {
+        if (self.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         self.runtime_host.transferLeader(group_id, transferee) catch |err| return mapGroupActivityError(err);
     }
 
     pub fn handleSnapshotUpload(self: *Host, upload: transport.http_server.SnapshotUpload) !void {
         var owned = upload;
         errdefer owned.snapshot.deinit(self.alloc);
+        if (self.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         const snapshot_bytes = owned.snapshot.data.len;
         var admission_reserved = owned.admission_reserved;
         if (!admission_reserved) {
@@ -1394,6 +1481,7 @@ pub const Host = struct {
     }
 
     pub fn admitSnapshotUpload(self: *Host, admission: transport.http_server.SnapshotUploadAdmission) !void {
+        if (self.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         const data_len = std.math.cast(usize, admission.data_len) orelse return error.SnapshotTooLarge;
         try self.runtime_host.admitInboundSnapshot(admission.group_id, admission.to, data_len);
     }
@@ -1413,11 +1501,13 @@ pub const Host = struct {
     }
 
     pub fn proposeConfChange(self: *Host, group_id: u64, conf_change: raft_engine.core.ConfChange) !void {
+        if (self.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         self.runtime_host.proposeConfChange(group_id, conf_change) catch |err| return mapGroupActivityError(err);
         self.notifyProgress();
     }
 
     pub fn proposeConfChangeV2(self: *Host, group_id: u64, conf_change: raft_engine.core.ConfChangeV2) !void {
+        if (self.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         self.runtime_host.proposeConfChangeV2(group_id, conf_change) catch |err| return mapGroupActivityError(err);
         self.notifyProgress();
     }
@@ -1560,7 +1650,11 @@ pub const HttpHost = struct {
     server: *transport.HttpServer,
     listener: ?*transport.StdHttpListener,
 
-    pub fn init(alloc: std.mem.Allocator, cfg: HttpHostConfig, deps: HttpHostDeps) !HttpHost {
+    pub fn init(alloc: std.mem.Allocator, configured: HttpHostConfig, deps: HttpHostDeps) !HttpHost {
+        var cfg = configured;
+        cfg.executor = try peerHttpExecutorConfig(cfg.executor);
+        if (deps.request_executor != null and (cfg.executor.tls_key_exchange != .compatible or cfg.executor.tls_ca_file != null))
+            return error.RaftTlsPolicyRequiresNativeExecutor;
         var worker_leases: [5]?backend_runtime_mod.BackendRuntime.WorkerLease = @splat(null);
         errdefer for (&worker_leases) |*slot| {
             if (slot.*) |*lease| lease.release();
@@ -1652,6 +1746,12 @@ pub const HttpHost = struct {
         // canceled request cannot interrupt another lane's connect syscall.
         transport_config.driver.isolated_worker_executors = executor != null;
         transport_config.driver.isolated_worker_executor_config = cfg.executor;
+        if (transport_config.driver.isolated_worker_executors and cfg.executor.tls_key_exchange != .compatible) {
+            // Each sender owns its own client. Retain its authenticated peer
+            // connections so each batch does not start a fresh handshake.
+            transport_config.driver.isolated_worker_executor_config.keep_alive = true;
+            transport_config.driver.isolated_worker_executor_config.reuse_resolved_connections = true;
+        }
         transport_stack.* = try transport.HttpTransportStack.init(
             alloc,
             transport_config,
@@ -1690,6 +1790,7 @@ pub const HttpHost = struct {
             host_deps.io = io;
         };
         host_deps.runtime_hooks = mergeRuntimeHooks(host_deps.runtime_hooks, transport_stack.runtimeHooks());
+        if (transport_config.snapshot.managed_peer_authority) |authority| host_deps.managed_bootstrap_authority = authority;
         host.* = Host.init(alloc, cfg.host, host_deps);
         errdefer host.deinit();
 
@@ -3296,6 +3397,674 @@ test "http host starts listener and serves health route" {
     defer resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 200), resp.status);
     try std.testing.expectEqualStrings("ok", resp.body);
+}
+
+test "raft peer TLS policy protects the owned transport and isolated workers" {
+    const alloc = std.testing.allocator;
+    const ca_file = if (@import("builtin").os.tag == .windows) "C:\\antfly\\raft-ca.pem" else "/antfly/raft-ca.pem";
+    const configured = try configurePeerTls(.{}, "require_mlkem1024", ca_file);
+    try std.testing.expectError(error.InvalidRaftTlsKeyExchange, configurePeerTls(.{}, "invalid", null));
+    try std.testing.expectError(error.InvalidCaFilePath, configurePeerTls(.{}, null, "relative.pem"));
+    const floor = try configurePeerTls(configured, "compatible", null);
+    try std.testing.expectEqual(.require_mlkem1024, floor.tls_key_exchange);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    const cfg: HttpHostConfig = .{
+        .host = .{ .local_node_id = 1 },
+        .executor = floor,
+        .transport = .{ .snapshot = .{ .root_dir = root } },
+    };
+    const Injected = struct {
+        fn execute(_: *anyopaque, _: std.mem.Allocator, _: transport.http_common.HttpRequest) !transport.http_common.HttpResponse {
+            return error.UnexpectedRequest;
+        }
+    };
+    try std.testing.expectError(error.RaftTlsPolicyRequiresNativeExecutor, HttpHost.init(alloc, cfg, .{
+        .request_executor = .{ .ptr = undefined, .vtable = &.{ .execute = Injected.execute } },
+    }));
+    var host = try HttpHost.init(alloc, cfg, .{ .listener_disabled = true });
+    defer host.deinit();
+    try std.testing.expect(host.transport_stack.driver.cfg.isolated_worker_executors);
+    try std.testing.expect(host.transport_stack.driver.cfg.isolated_worker_executor_config.keep_alive);
+    try std.testing.expect(host.transport_stack.driver.cfg.isolated_worker_executor_config.reuse_resolved_connections);
+    try std.testing.expect(!host.cfg.executor.reuse_resolved_connections);
+    try std.testing.expectEqual(.require_mlkem1024, host.transport_stack.driver.cfg.isolated_worker_executor_config.tls_key_exchange);
+    try std.testing.expectEqualStrings(ca_file, host.transport_stack.driver.cfg.isolated_worker_executor_config.tls_ca_file.?);
+    try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, host.request_executor.execute(alloc, .{
+        .method = .POST,
+        .uri = "http://127.0.0.1:1/raft/v1/message",
+    }));
+}
+
+test "http host negotiates managed snapshots with enrolled peer roots before live upload" {
+    const peer = @import("transport/managed_snapshot_peer.zig");
+    const apply = @import("../data/storage/raft_apply_store.zig");
+    const consensus = @import("storage/snapshot_payload_store.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Proxy = struct { listener_port: u16, url: []const u8 };
+    const SnapshotProxies = struct { receiver: Proxy, donor: Proxy };
+    var proxies = if (std.c.getenv("ANTFLY_TEST_MANAGED_SNAPSHOT_TLS_PROXIES")) |encoded|
+        try std.json.parseFromSlice(SnapshotProxies, a, std.mem.span(encoded), .{})
+    else
+        null;
+    defer if (proxies) |*parsed| parsed.deinit();
+    if (proxies) |parsed| {
+        for ([_]Proxy{ parsed.value.receiver, parsed.value.donor }) |route| {
+            try std.testing.expect(route.listener_port != 0);
+            try std.testing.expect(std.mem.startsWith(u8, route.url, "https://"));
+        }
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    const keys = try std.fs.path.join(a, &.{ path, "transfer.json" });
+    defer a.free(keys);
+    const other = try std.fs.path.join(a, &.{ path, "other.json" });
+    defer a.free(other);
+    try tmp.dir.writeFile(io, .{ .sub_path = "transfer.json", .data =
+        \\{"active":"key","keys":[{"id":"key","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "other.json", .data =
+        \\{"active":"key","keys":[{"id":"key","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    {
+        const tm = @import("../metadata/table_manager.zig");
+        const placement = @import("../metadata/managed_primary_placement.zig");
+        var tables = [_]tm.TableRecord{.{ .table_id = 7, .name = "payments" }};
+        var ranges = [_]tm.RangeRecord{.{ .group_id = 31, .table_id = 7, .range_id = 1, .start_key = "" }};
+        var cut: @import("../metadata/api.zig").AdminSnapshot = .{
+            .status = .{ .metadata_group_id = 1, .metadata_epoch = 1, .metrics = .{} },
+            .tables = &tables,
+            .ranges = &ranges,
+            .stores = &.{},
+            .placement_intents = &.{},
+            .split_transitions = &.{},
+            .merge_transitions = &.{},
+        };
+        try std.testing.expect(!try placement.requiresManagedSnapshot(&cut, 31));
+        tables[0].storage.primary_key_policy_id = .{ .bytes = @splat(11) };
+        try std.testing.expect(try placement.requiresManagedSnapshot(&cut, 31));
+        try std.testing.expectError(error.UnknownGroup, placement.requiresManagedSnapshot(&cut, 32));
+        cut.peer_view = true;
+        try std.testing.expectError(error.ReadUnavailable, placement.requiresManagedSnapshot(&cut, 31));
+        cut.peer_view = false;
+        var ambiguous = [_]tm.RangeRecord{ ranges[0], ranges[0] };
+        cut.ranges = &ambiguous;
+        try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, placement.requiresManagedSnapshot(&cut, 31));
+    }
+    const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+    const MetadataOwner = @import("../storage/metadata_raft_apply_client.zig").RaftApplyStore;
+    const enrollment = @import("../metadata/store_root_enrollment.zig");
+    const metadata_group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
+    const TestAuthority = struct {
+        metadata: *MetadataOwner,
+        roots: [2]signing.State,
+        keys: []const u8,
+        wrong_keys: []const u8,
+        destination: apply.RaftApplyStoreConfig = undefined,
+        published_dir: []const u8 = "",
+        published_metadata: raft_engine.core.types.SnapshotMetadata = .{},
+        published_receipt: consensus.PayloadReceipt = undefined,
+        opens: std.atomic.Value(u32) = .init(0),
+        mode: std.atomic.Value(enum(u8) { normal, wrong_key, replaced, revoke_commit, dirty_receiver, old_donor, new_leader_term, expanded_configuration }) = .init(.normal),
+        recipient_reads: std.atomic.Value(u32) = .init(0),
+        installs: std.atomic.Value(u32) = .init(0),
+
+        fn voterIdentity(self: *@This(), index: usize) enrollment.Identity {
+            const root = self.roots[index];
+            return .{ .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .node_id = index + 1, .store_id = 10 * (index + 1), .root_incarnation = root.root_incarnation, .public_key = root.public_key };
+        }
+        fn enroll(self: *@This(), index: usize) !void {
+            const allocator = std.testing.allocator;
+            const identity = self.voterIdentity(index);
+            const signed = try enrollment.Request.sign(identity, self.roots[index].seed);
+            const admitted = try self.metadata.storeRootControlJson(allocator, metadata_group, .{ .preflight_enrollment = signed });
+            defer allocator.free(admitted);
+            try identity.requireEnrolled(allocator, admitted);
+            const encoded = try std.json.Stringify.valueAlloc(allocator, signed, .{});
+            defer allocator.free(encoded);
+            try self.metadata.applyStandaloneCommand(metadata_group, .{ .apply_store_root_enrollment = encoded });
+        }
+
+        fn reopenMetadata(self: *@This(), root_dir: []const u8, open: *bool) !void {
+            self.metadata.deinit();
+            open.* = false;
+            self.metadata.* = try MetadataOwner.init(std.testing.allocator, .{ .root_dir = root_dir });
+            open.* = true;
+        }
+
+        fn place(self: *@This(), index: usize, voters: []const u64, pin: ?catalog.SnapshotBootstrapRecord) !void {
+            const allocator = std.testing.allocator;
+            const identity = self.voterIdentity(index);
+            const current = try self.metadata.listLocalPlacementIntents(allocator, metadata_group, identity.node_id);
+            defer self.metadata.freePlacementIntents(allocator, current);
+            const revision: ?u64 = if (current.len == 0) null else current[0].record.metadata_version;
+            try self.metadata.applyStandaloneCommand(metadata_group, .{ .upsert_replica_intent = .{
+                .expected_metadata_version = revision,
+                .expected_version_fence = revision orelse 0,
+                .expected_target_drain_requested = false,
+                .replacement = .{ .record = .{
+                    .group_id = 31,
+                    .local_node_id = identity.node_id,
+                    .replica_id = identity.node_id,
+                    .metadata_version = revision orelse 0,
+                    .bootstrap_mode = if (pin == null) .persisted else .fetch_snapshot,
+                    .snapshot_bootstrap = pin,
+                }, .store_id = identity.store_id, .peer_node_ids = voters },
+            } });
+            const saved = try self.metadata.listLocalPlacementIntents(allocator, metadata_group, identity.node_id);
+            defer self.metadata.freePlacementIntents(allocator, saved);
+            try std.testing.expectEqual(@as(usize, 1), saved.len);
+            try std.testing.expectEqual((revision orelse 0) + 1, saved[0].record.metadata_version);
+            var persisted_pin = saved[0].record.snapshot_bootstrap;
+            if (persisted_pin) |*locator| locator.format = locator.effectiveFormat();
+            try std.testing.expectEqualDeep(pin, persisted_pin);
+        }
+
+        fn managed(_: *anyopaque, group: u64) !bool {
+            return group == 31;
+        }
+        fn resolve(raw: *anyopaque, alloc: std.mem.Allocator, t: peer.Transfer, role: peer.Role) !peer.Access {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (t.group != 31 or t.from != 1 or t.to != 2 or (t.bootstrap_read and t.bootstrap_term != 3)) return error.ManagedSnapshotPeerRejected;
+            const mode = self.mode.load(.acquire);
+            var recipient = self.roots[1];
+            if (role == .recipient) {
+                const reads = self.recipient_reads.fetchAdd(1, .acq_rel);
+                if (mode == .revoke_commit and reads >= 2) return error.StoreRootEnrollmentChanged;
+                if (mode == .replaced) recipient.root_incarnation += 1;
+            }
+            const fresh = t.bootstrap_read and role == .recipient;
+            const source_identity = self.voterIdentity(0);
+            var target_identity = self.voterIdentity(1);
+            target_identity.root_incarnation = recipient.root_incarnation;
+            for ([_]enrollment.Identity{ source_identity, target_identity }) |identity| {
+                const confirmed = try self.metadata.storeRootControlJson(alloc, metadata_group, .{ .enrollment_status = identity });
+                defer alloc.free(confirmed);
+                try identity.requireEnrolled(alloc, confirmed);
+            }
+            const intents = try self.metadata.listPlacementIntents(alloc, metadata_group);
+            defer self.metadata.freePlacementIntents(alloc, intents);
+            const source_voters = try peer.catalogVoters(intents, t, source_identity);
+            const destination_voters = try peer.catalogVoters(intents, t, target_identity);
+            var voters = [_]u64{ 1, 2, 3 };
+            const current_voters: []u64 = if (mode == .expanded_configuration) voters[0..] else voters[0..2];
+            var status: raft_engine.core.Status = .{
+                .id = if (role == .source) 1 else 2,
+                .group_id = 31,
+                .soft = if (fresh) .{} else .{ .leader_id = 1, .role = if (role == .source) .leader else .follower },
+                .hard = if (fresh) .{} else .{ .current_term = 3, .commit_index = 2 },
+                .conf_state = if (fresh) .{} else .{ .voters = current_voters },
+            };
+            if (role == .source and mode == .new_leader_term) status.hard.current_term += 1;
+            if (fresh and mode == .dirty_receiver) status.last_index = 1;
+            return .{
+                .source = source_identity,
+                .recipient = target_identity,
+                .membership = try peer.localMembership(t, role, .{ source_voters, destination_voters }, status, if (fresh) 0 else if (mode == .old_donor and role == .source) 78 else 79, fresh),
+                .root = if (role == .source) self.roots[0] else recipient,
+                .keyring = .{ .scope = @splat(19), .keyring_path = try alloc.dupe(u8, if (mode == .wrong_key and role == .recipient) self.wrong_keys else self.keys) },
+                .io = std.testing.io,
+            };
+        }
+        fn checkpointGeneration(self: *@This()) !snapshot_transfer.Generation {
+            const allocator = std.testing.allocator;
+            var pinned = try consensus.PublishedCheckpoint.pin(allocator, std.testing.io, self.published_dir, .{ .owner = "donor-wal", .keyring_path = self.keys }, self.published_metadata, self.published_receipt);
+            defer pinned.deinit(allocator);
+            var scratch: [16 * 1024]u8 = undefined;
+            return (try peer.describeCheckpoint(allocator, &pinned, 31, 1, @import("transport/http_snapshot.zig").default_max_snapshot_bytes, &scratch, .{})).id;
+        }
+
+        fn openCheckpoint(raw: *anyopaque, alloc: std.mem.Allocator, t: peer.Transfer) !consensus.PublishedCheckpoint {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (t.group != 31 or t.from != 1 or t.to != 2 or !t.bootstrap_read) return error.InvalidSnapshot;
+            _ = self.opens.fetchAdd(1, .release);
+            return consensus.PublishedCheckpoint.pin(alloc, std.testing.io, self.published_dir, .{ .owner = "donor-wal", .keyring_path = self.keys }, self.published_metadata, self.published_receipt);
+        }
+        fn receive(raw: *anyopaque, req: raft_engine.runtime.snapshot_transport_iface.SnapshotFetchRequest, checkpoint: raft_engine.core.types.Snapshot) !void {
+            return install(raw, .{ .group_id = req.group_id, .from = req.from, .to = 2, .term = req.term, .snapshot = checkpoint });
+        }
+        fn install(raw: *anyopaque, input: transport.http_server.SnapshotUpload) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var owned = input.snapshot;
+            defer owned.deinit(std.testing.allocator);
+            if (!peer.protected(owned.data) or owned.metadata.index != 7 or input.group_id != 31) return error.InvalidSnapshotRetention;
+            var destination = try apply.RaftApplyStore.init(std.testing.allocator, self.destination);
+            defer destination.deinit();
+            try destination.installSnapshot(std.testing.allocator, input.group_id, owned.metadata.index, owned.data);
+            _ = self.installs.fetchAdd(1, .release);
+        }
+    };
+    const dir1 = try std.fs.path.join(a, &.{ path, "source" });
+    defer a.free(dir1);
+    const dir2 = try std.fs.path.join(a, &.{ path, "recipient" });
+    defer a.free(dir2);
+    try tmp.dir.createDir(io, "source", .default_dir);
+    try tmp.dir.createDir(io, "recipient", .default_dir);
+    const metadata_root = try std.fs.path.join(a, &.{ path, "metadata" });
+    defer a.free(metadata_root);
+    var metadata_owner = try MetadataOwner.init(a, .{ .root_dir = metadata_root });
+    var metadata_open = true;
+    defer if (metadata_open) metadata_owner.deinit();
+    var authority = TestAuthority{ .metadata = &metadata_owner, .roots = .{ try signing.loadOrCreate(a, io, dir1), try signing.loadOrCreate(a, io, dir2) }, .keys = keys, .wrong_keys = other };
+    defer for (&authority.roots) |*root| std.crypto.secureZero(u8, &root.seed);
+    try metadata_owner.applyStandaloneCommand(metadata_group, .{ .initialize_metadata_incarnation = authority.voterIdentity(0).metadata_incarnation });
+    for (0..2) |n| {
+        const identity = authority.voterIdentity(n);
+        try metadata_owner.applyStandaloneCommand(metadata_group, .{ .register_node = .{ .node_id = identity.node_id, .role = "data", .lifecycle = @import("../metadata/table_manager.zig").node_lifecycle_active } });
+        try metadata_owner.applyStandaloneCommand(metadata_group, .{ .register_store = .{ .store_id = identity.store_id, .node_id = identity.node_id, .role = "data", .live = true, .reporter_incarnation = 1, .replica_root_incarnation = identity.root_incarnation, .replica_root_public_key = identity.public_key } });
+    }
+    try authority.place(0, &.{ 1, 2 }, null);
+    try authority.place(1, &.{ 2, 1 }, null);
+    try authority.enroll(0);
+    const configured: peer.Authority = .{ .ptr = &authority, .requires_protection = TestAuthority.managed, .resolve = TestAuthority.resolve };
+    const local = @import("antfly_local_sources");
+    var keyring = local.common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = keys };
+    const transfer = @import("../data/storage/managed_apply_snapshot.zig").Authority{ .scope = @splat(19), .provider = keyring.provider() };
+    const source_path = try std.fs.path.join(a, &.{ dir1, "projection" });
+    defer a.free(source_path);
+    const destination_path = try std.fs.path.join(a, &.{ dir2, "projection" });
+    defer a.free(destination_path);
+    var destination_ring = local.common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = other };
+    var source = try apply.RaftApplyStore.init(a, .{ .root_dir = source_path, .managed_keys = .{ .node_scope = @splat(1), .provider = keyring.provider(), .io = io, .snapshot_authority = transfer } });
+    defer source.deinit();
+    authority.destination = .{ .root_dir = destination_path, .managed_keys = .{ .node_scope = @splat(2), .provider = destination_ring.provider(), .io = io, .snapshot_authority = transfer } };
+    const marker = "private-state-through-enrolled-raft-voters";
+    const entry = try @import("state_machine/mod.zig").encodeCommittedEntries(a, &.{.{ .term = 2, .index = 7, .entry_type = .normal, .data = @constCast("put:doc=" ++ marker) }});
+    defer a.free(entry);
+    try source.snapshotBuilder().applyBatch(.{ .group_id = 31, .commit_index = 7, .entries_bytes = entry });
+    const ciphertext = try source.snapshotBuilder().buildSnapshot(a, 31);
+    defer a.free(ciphertext);
+    try std.testing.expect(peer.protected(ciphertext));
+    try std.testing.expect(std.mem.indexOf(u8, ciphertext, marker) == null);
+    for ([_]bool{ false, true }) |upgraded| {
+        var host = try HttpHost.init(a, .{
+            .host = .{ .local_node_id = 2 },
+            .listener = if (proxies) |p| httpListenerConfig("127.0.0.1", p.value.receiver.listener_port) else .{},
+            .transport = .{ .driver = .{ .async_send_worker_count = 0 }, .snapshot = .{ .root_dir = path, .managed_peer_authority = configured, .async_send_worker_count = 1 } },
+        }, .{});
+        defer host.deinit();
+        host.server.snapshot_upload_handler = .{ .ptr = &authority, .vtable = &.{ .handle_snapshot_upload = TestAuthority.install } };
+        const policy_only: peer.Authority = .{ .ptr = &authority, .requires_protection = TestAuthority.managed };
+        host.server.cfg.managed_peer_authority = if (upgraded) configured else policy_only;
+        try host.start();
+        const base = if (proxies) |p| p.value.receiver.url else try host.baseUri(a);
+        defer if (proxies == null) a.free(base);
+        const uri = try transport.routes.Routes.join(a, base, "/raft/v2/snapshot/upload/managed-probe-test");
+        defer a.free(uri);
+        const request: raft_engine.runtime.snapshot_transport_iface.SnapshotSendRequest = .{ .group_id = 31, .from = 1, .to = 2, .term = 3, .snapshot = .{ .metadata = .{ .index = 7, .term = 2, .conf_state = .{ .voters = @constCast(&[_]u64{ 1, 2 }) } }, .data = ciphertext }, .locator = .{ .snapshot_id = "managed-probe-test", .uri = uri, .format = .chunked_manifest_v2 } };
+        const sender = host.transport_stack.snapshot_transport;
+        if (!upgraded) {
+            // Registration alone grants no snapshot access. Commit the operator's
+            // signed enrollment, then re-open the durable metadata owner.
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, sender.publishSnapshotAndWait(request));
+            try std.testing.expectEqual(@as(u32, 0), authority.installs.load(.acquire));
+            try authority.enroll(1);
+            try authority.reopenMetadata(metadata_root, &metadata_open);
+            try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, sender.publishSnapshotAndWait(request));
+            // Dropping the key registry keeps the catalog's format requirement.
+            sender.cfg.managed_peer_authority = policy_only;
+            try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, sender.publishSnapshotAndWait(request));
+            var ordinary_image = request;
+            ordinary_image.snapshot.data = @constCast("ordinary-voter-image");
+            try std.testing.expectError(error.ManagedSnapshotPeerRejected, sender.publishSnapshotAndWait(ordinary_image));
+            try std.testing.expectEqual(@as(u32, 0), authority.installs.load(.acquire));
+            continue;
+        }
+        const manifest = try snapshot_transfer.encode(a, .{ .group_id = request.group_id, .from = request.from, .to = request.to, .request_term = request.term, .metadata = request.snapshot.metadata, .data_len = request.snapshot.data.len, .digest = snapshot_transfer.digest(request.snapshot.data) });
+        defer a.free(manifest);
+        const generation = snapshot_transfer.encodeGeneration(try snapshot_transfer.generationFromEncodedManifest(manifest));
+        const forged: [128]u8 = @splat('0');
+        const headers = [_]transport.RequestHeader{
+            .{ .name = "x-antfly-raft-group-id", .value = "31" },
+            .{ .name = "x-antfly-raft-from-node-id", .value = "1" },
+            .{ .name = "x-antfly-raft-to-node-id", .value = "2" },
+            .{ .name = "x-antfly-raft-term", .value = "3" },
+            .{ .name = "x-antfly-raft-snapshot-protocol", .value = "2" },
+            .{ .name = "x-antfly-raft-snapshot-operation", .value = "begin" },
+            .{ .name = "x-antfly-raft-snapshot-generation", .value = &generation },
+            .{ .name = peer.grant_header, .value = &forged },
+        };
+        for ([_]usize{ 7, 8 }) |count| {
+            var denied = try host.request_executor.execute(a, .{ .method = .POST, .uri = uri, .headers = headers[0..count], .body = manifest });
+            defer denied.deinit(a);
+            try std.testing.expectEqual(@as(u16, 403), denied.status);
+        }
+        if (std.c.getenv("ANTFLY_TEST_LEGACY_RAFT_BASE_URI")) |old_peer| {
+            const old_uri = try transport.routes.Routes.join(a, std.mem.span(old_peer), "/raft/v2/snapshot/upload/managed-probe-test");
+            defer a.free(old_uri);
+            var old_request = request;
+            old_request.locator.?.uri = old_uri;
+            try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, sender.publishSnapshotAndWait(old_request));
+        }
+        const legacy_uri = try transport.routes.Routes.join(a, base, "/raft/v1/snapshot/upload/managed-probe-test");
+        defer a.free(legacy_uri);
+        const legacy_body = try transport.HttpSnapshotTransport.encodeSnapshotEnvelope(a, request.snapshot);
+        defer a.free(legacy_body);
+        var denied_legacy = try host.request_executor.execute(a, .{ .method = .POST, .uri = legacy_uri, .headers = headers[0..4], .body = legacy_body });
+        defer denied_legacy.deinit(a);
+        try std.testing.expectEqual(@as(u16, 403), denied_legacy.status);
+        try std.testing.expectEqual(@as(u32, 0), authority.installs.load(.acquire));
+        inline for (.{ .wrong_key, .replaced, .revoke_commit }) |mode| {
+            authority.mode.store(mode, .release);
+            authority.recipient_reads.store(0, .release);
+            try std.testing.expectError(error.ManagedSnapshotPeerRejected, sender.publishSnapshotAndWait(request));
+            try std.testing.expectEqual(@as(u32, 0), authority.installs.load(.acquire));
+        }
+        authority.mode.store(.normal, .release);
+        var clear = request;
+        clear.snapshot.data = @constCast("clear managed group image");
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, sender.publishSnapshotAndWait(clear));
+        var legacy = request;
+        legacy.locator.?.format = .legacy_envelope_v1;
+        try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, sender.publishSnapshotAndWait(legacy));
+        var old_config = request;
+        old_config.snapshot.metadata.conf_state.voters = @constCast(&[_]u64{ 1, 3 });
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, sender.publishSnapshotAndWait(old_config));
+        var old_term = request;
+        old_term.term = 2;
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, sender.publishSnapshotAndWait(old_term));
+        try sender.publishSnapshotAndWait(request);
+        try std.testing.expectEqual(@as(u32, 1), authority.installs.load(.acquire));
+    }
+    var reopened = try apply.RaftApplyStore.init(a, authority.destination);
+    defer reopened.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const restored = try reopened.groupState(arena.allocator(), 31);
+    try std.testing.expectEqual(@as(usize, 1), restored.len);
+    try std.testing.expectEqualStrings("doc", restored[0].key);
+    try std.testing.expectEqualStrings(marker, restored[0].value);
+
+    const pull_path = try std.fs.path.join(a, &.{ dir2, "bootstrap-projection" });
+    defer a.free(pull_path);
+    authority.destination.root_dir = pull_path;
+    var donor_auth = configured;
+    donor_auth.local_node_id = 1;
+    donor_auth.resolve_cohort = TestAuthority.resolve;
+    donor_auth.open_checkpoint = TestAuthority.openCheckpoint;
+    var recipient_auth = configured;
+    recipient_auth.local_node_id = 2;
+    recipient_auth.resolve_cohort = TestAuthority.resolve;
+    var donor = try HttpHost.init(a, .{
+        .host = .{ .local_node_id = 1 },
+        .listener = if (proxies) |p| httpListenerConfig("127.0.0.1", p.value.donor.listener_port) else .{},
+        .transport = .{ .driver = .{ .async_send_worker_count = 0 }, .snapshot = .{ .root_dir = dir1 } },
+    }, .{});
+    defer donor.deinit();
+    donor.server.cfg.managed_peer_authority = donor_auth;
+    var recipient = try HttpHost.init(a, .{ .host = .{ .local_node_id = 2 }, .transport = .{ .driver = .{ .async_send_worker_count = 0 }, .snapshot = .{ .root_dir = dir2, .managed_peer_authority = recipient_auth } } }, .{});
+    defer recipient.deinit();
+    try donor.start();
+    try recipient.start();
+    const meta: raft_engine.core.types.SnapshotMetadata = .{ .index = 7, .term = 2, .conf_state = .{ .voters = @constCast(&[_]u64{ 1, 2 }) } };
+    authority.published_dir = try std.fs.path.join(arena.allocator(), &.{ dir1, "consensus" });
+    authority.published_metadata = meta;
+    authority.published_receipt = try consensus.writeBytes(a, io, authority.published_dir, meta.index, meta.term, ciphertext, .{ .owner = "donor-wal", .keyring_path = keys });
+    const id = peer.artifactId(try authority.checkpointGeneration());
+    const base = if (proxies) |p| p.value.donor.url else try donor.baseUri(a);
+    defer if (proxies == null) a.free(base);
+    const fetch_path = try transport.routes.Routes.snapshotFetchPathV2(a, &id);
+    defer a.free(fetch_path);
+    const uri = try transport.routes.Routes.join(a, base, fetch_path);
+    defer a.free(uri);
+    const fetch: raft_engine.runtime.snapshot_transport_iface.SnapshotFetchRequest = .{ .group_id = 31, .from = 1, .term = 3, .locator = .{ .snapshot_id = &id, .uri = uri, .format = .chunked_manifest_v2 } };
+    const destination_pin: catalog.SnapshotBootstrapRecord = .{ .from_node_id = fetch.from, .term = fetch.term, .snapshot_id = &id, .uri = uri, .format = .chunked_manifest_v2 };
+    const target: raft_engine.runtime.snapshot_transport_iface.SnapshotReceiver = .{ .ptr = &authority, .vtable = &.{ .receive_snapshot = TestAuthority.receive } };
+    var anonymous = try recipient.request_executor.execute(a, .{ .method = .GET, .uri = uri, .headers = &.{ .{ .name = "x-antfly-raft-snapshot-protocol", .value = "2" }, .{ .name = "x-antfly-raft-snapshot-operation", .value = "manifest" } } });
+    defer anonymous.deinit(a);
+    try std.testing.expectEqual(@as(u16, 403), anonymous.status);
+    try std.testing.expectEqual(@as(u32, 0), authority.opens.load(.acquire));
+    const downloader = recipient.transport_stack.snapshot_transport.transport();
+    var legacy_fetch = fetch;
+    legacy_fetch.locator.format = .legacy_envelope_v1;
+    try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, downloader.fetchSnapshot(legacy_fetch, target));
+    try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, downloader.fetchSnapshot(fetch, target));
+    try authority.place(1, &.{ 2, 3 }, destination_pin);
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, downloader.fetchSnapshot(fetch, target));
+    try authority.place(1, &.{ 2, 1 }, destination_pin);
+    try authority.reopenMetadata(metadata_root, &metadata_open);
+    inline for (.{ .dirty_receiver, .new_leader_term, .old_donor }) |mode| {
+        authority.mode.store(mode, .release);
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, downloader.fetchSnapshot(fetch, target));
+        try std.testing.expectEqual(@as(u32, 0), authority.opens.load(.acquire));
+    }
+    authority.mode.store(.normal, .release);
+    // Even a real, correctly pinned image can have an obsolete voter set.
+    // The donor must refuse it before issuing a serve grant.
+    var stale_meta = meta;
+    stale_meta.conf_state = .{ .voters = @constCast(&[_]u64{ 1, 3 }) };
+    authority.published_metadata = stale_meta;
+    const stale_id = peer.artifactId(try authority.checkpointGeneration());
+    const stale_fetch_path = try transport.routes.Routes.snapshotFetchPathV2(a, &stale_id);
+    defer a.free(stale_fetch_path);
+    const stale_uri = try transport.routes.Routes.join(a, base, stale_fetch_path);
+    defer a.free(stale_uri);
+    var stale_fetch = fetch;
+    stale_fetch.locator = .{ .snapshot_id = &stale_id, .uri = stale_uri, .format = .chunked_manifest_v2 };
+    var stale_pin = destination_pin;
+    stale_pin.snapshot_id = &stale_id;
+    stale_pin.uri = stale_uri;
+    try authority.place(1, &.{ 1, 2 }, stale_pin);
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, downloader.fetchSnapshot(stale_fetch, target));
+    try std.testing.expectEqual(@as(u32, 1), authority.opens.load(.acquire));
+    authority.published_metadata = meta;
+    try authority.place(1, &.{ 1, 2 }, destination_pin);
+    if (std.c.getenv("ANTFLY_TEST_LEGACY_RAFT_BASE_URI")) |old_peer| {
+        const old_uri = try transport.routes.Routes.join(a, std.mem.span(old_peer), fetch_path);
+        defer a.free(old_uri);
+        var old_pin = destination_pin;
+        old_pin.uri = old_uri;
+        try authority.place(1, &.{ 1, 2 }, old_pin);
+        var old_fetch = fetch;
+        old_fetch.locator.uri = old_uri;
+        try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, downloader.fetchSnapshot(old_fetch, target));
+        try authority.place(1, &.{ 1, 2 }, destination_pin);
+    }
+    var wrong_term = fetch;
+    wrong_term.term = 4;
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, downloader.fetchSnapshot(wrong_term, target));
+    authority.mode.store(.wrong_key, .release);
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, downloader.fetchSnapshot(fetch, target));
+    authority.mode.store(.revoke_commit, .release);
+    authority.recipient_reads.store(0, .release);
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, downloader.fetchSnapshot(fetch, target));
+    try std.testing.expectEqual(@as(u32, 2), authority.opens.load(.acquire));
+    var denied_manifest = try recipient.request_executor.execute(a, .{ .method = .GET, .uri = uri, .headers = &.{ .{ .name = "x-antfly-raft-snapshot-protocol", .value = "2" }, .{ .name = "x-antfly-raft-snapshot-operation", .value = "manifest" } } });
+    defer denied_manifest.deinit(a);
+    try std.testing.expectEqual(@as(u16, 403), denied_manifest.status);
+    const encoded_id = snapshot_transfer.encodeGeneration(try peer.artifactGeneration(&id));
+    var denied_release = try recipient.request_executor.execute(a, .{ .method = .DELETE, .uri = uri, .headers = &.{ .{ .name = "x-antfly-raft-snapshot-protocol", .value = "2" }, .{ .name = "x-antfly-raft-snapshot-operation", .value = "release" }, .{ .name = "x-antfly-raft-snapshot-generation", .value = &encoded_id } } });
+    defer denied_release.deinit(a);
+    try std.testing.expectEqual(@as(u16, 403), denied_release.status);
+    authority.mode.store(.normal, .release);
+    try std.testing.expectEqual(@as(u32, 1), authority.installs.load(.acquire));
+    try downloader.fetchSnapshot(fetch, target);
+    try std.testing.expectEqual(@as(u32, 2), authority.installs.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), authority.opens.load(.acquire));
+    const cohort_offer: @import("transport/managed_cohort.zig").CheckpointOffer = .{
+        .leader_term = fetch.term,
+        .term = meta.term,
+        .index = meta.index,
+        .bytes = ciphertext.len,
+        .generation = try peer.artifactGeneration(&id),
+        .manifest_sha256 = @splat(1),
+    };
+    const cohort_fetcher = recipient.transport_stack.snapshot_transport;
+    const commitment: [32]u8 = @splat(11);
+    const cohort_id = peer.cohortArtifactId(cohort_offer.generation);
+    const cohort_path = try transport.routes.Routes.snapshotFetchPathV2(a, &cohort_id);
+    defer a.free(cohort_path);
+    const cohort_uri = try transport.routes.Routes.join(a, base, cohort_path);
+    defer a.free(cohort_uri);
+    var wrong_route = fetch;
+    wrong_route.locator = .{ .snapshot_id = &cohort_id, .uri = cohort_uri, .format = .chunked_manifest_v2 };
+    try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, downloader.fetchSnapshot(wrong_route, target));
+    const artifact_store = donor.server.snapshot_store.?;
+    const mislabelled = try peer.checkpointManifest(a, fetch.group_id, fetch.from, meta, ciphertext.len, snapshot_transfer.digest(ciphertext));
+    try std.testing.expectEqual(cohort_offer.generation, mislabelled.id);
+    try artifact_store.vtable.begin_chunked_snapshot.?(artifact_store.ptr, mislabelled.manifest, &cohort_id);
+    try artifact_store.vtable.put_snapshot_chunk.?(artifact_store.ptr, &cohort_id, mislabelled.id, 0, ciphertext);
+    var misplaced = try artifact_store.vtable.commit_chunked_snapshot.?(artifact_store.ptr, a, &cohort_id, mislabelled.id, false);
+    defer if (misplaced) |*value| value.deinit(a);
+    const probe = try transport.routes.Routes.join(a, base, peer.path);
+    defer a.free(probe);
+    var cancellation: transport.http_common.RequestCancellation = .{};
+    const ordinary_grant = try recipient_auth.negotiateRead(a, recipient.request_executor, probe, .{
+        .group = fetch.group_id,
+        .from = fetch.from,
+        .to = 2,
+        .generation = cohort_offer.generation,
+        .bootstrap_read = true,
+        .bootstrap_term = fetch.term,
+    }, 1000, &cancellation);
+    const ordinary_prefix = peer.ReadGrant.proofOffset(ordinary_grant.transfer);
+    const commitment_hex = std.fmt.bytesToHex(commitment, .lower);
+    const substituted = try std.mem.concat(a, u8, &.{ ordinary_grant.header()[0..ordinary_prefix], &commitment_hex, ordinary_grant.proof() });
+    defer a.free(substituted);
+    var wrong_grant = try recipient.request_executor.execute(a, .{ .method = .GET, .uri = cohort_uri, .headers = &.{
+        .{ .name = "x-antfly-raft-snapshot-protocol", .value = "2" },
+        .{ .name = "x-antfly-raft-snapshot-operation", .value = "manifest" },
+        .{ .name = peer.read_grant_header, .value = substituted },
+    } });
+    defer wrong_grant.deinit(a);
+    try std.testing.expectEqual(@as(u16, 403), wrong_grant.status);
+    var mismatched_offer = cohort_offer;
+    mismatched_offer.bytes += 1;
+    try std.testing.expectError(error.SnapshotTransferIdentityMismatch, cohort_fetcher.fetchCohortCheckpoint(base, fetch.group_id, fetch.from, commitment, meta.conf_state.voters, mismatched_offer, target, null));
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, cohort_fetcher.fetchCohortCheckpoint(base, fetch.group_id, fetch.from, commitment, meta.conf_state.voters, cohort_offer, target, null));
+    try std.testing.expectEqual(@as(u32, 2), authority.installs.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), authority.opens.load(.acquire));
+    try authority.place(0, &.{ 1, 2, 3 }, null);
+    try authority.place(1, &.{ 1, 2, 3 }, destination_pin);
+    authority.mode.store(.expanded_configuration, .release);
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, downloader.fetchSnapshot(fetch, target));
+    try std.testing.expectEqual(@as(u32, 2), authority.opens.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), authority.installs.load(.acquire));
+    try authority.place(1, &.{ 1, 2, 3 }, null);
+    try authority.reopenMetadata(metadata_root, &metadata_open);
+    try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, downloader.fetchSnapshot(fetch, target));
+    try std.testing.expectEqual(@as(u32, 2), authority.opens.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), authority.installs.load(.acquire));
+    var recovered = try apply.RaftApplyStore.init(a, authority.destination);
+    defer recovered.deinit();
+    const pulled = try recovered.groupState(arena.allocator(), 31);
+    try std.testing.expectEqual(@as(usize, 1), pulled.len);
+    try std.testing.expectEqualStrings(marker, pulled[0].value);
+
+    authority.mode.store(.normal, .release);
+    try authority.place(0, &.{ 1, 2 }, null);
+    try authority.place(1, &.{ 1, 2 }, destination_pin);
+    const host_root = try std.fs.path.join(arena.allocator(), &.{ dir2, "reconciled" });
+    var staged_cfg = authority.destination;
+    staged_cfg.root_dir = try std.fs.path.join(arena.allocator(), &.{ host_root, "projection" });
+    const record: catalog.ReplicaRecord = .{ .group_id = 31, .local_node_id = 2, .replica_id = 2, .metadata_version = 2, .bootstrap_mode = .fetch_snapshot, .snapshot_bootstrap = destination_pin };
+    {
+        var projection = try apply.RaftApplyStore.init(a, staged_cfg);
+        defer projection.deinit();
+        var base_store = raft_engine.core.MemoryStorage.init(a);
+        defer base_store.deinit();
+        var factory = @import("vopr_harness.zig").SimulationDescriptorFactory{ .alloc = a, .store = &base_store, .peers = &.{ 1, 2 } };
+        const catalog_path = try std.fs.path.join(arena.allocator(), &.{ host_root, "replicas.json" });
+        {
+            var before_crash = try catalog.FileReplicaCatalog.init(a, catalog_path);
+            defer before_crash.deinit();
+            var prior = record;
+            prior.metadata_version = 1;
+            try before_crash.catalog().upsertReplica(prior);
+        }
+        var live = try @import("managed_host.zig").ManagedHttpHost.init(a, .{
+            .http = .{ .host = .{ .local_node_id = 2, .replica_root_dir = host_root, .replica_catalog_path = catalog_path, .replica_state_backend = .wal }, .transport = .{ .driver = .{ .async_send_worker_count = 0 }, .snapshot = .{ .root_dir = try std.fs.path.join(arena.allocator(), &.{ host_root, "artifacts" }) } } },
+            .wal_replica_state = .{ .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = "reconciled-voter", .keyring_path = other } }, .applied_watermark_persist_interval = 1 },
+        }, .{ .http = .{ .host = .{ .descriptor_factory = factory.iface() } }, .data_snapshot_builder = projection.snapshotBuilder() });
+        defer live.deinit();
+        const host = live.http_host.host;
+        try std.testing.expect(host.startup_managed_reconcile_pending and !host.hasReplica(31));
+        host.deps.managed_bootstrap_authority = recipient_auth;
+        live.http_host.transport_stack.snapshot_transport.cfg.managed_peer_authority = recipient_auth;
+        {
+            var revoked = try host.prepareReplicaUnpublished(record, false);
+            defer revoked.deinit(a);
+            try std.testing.expect(revoked.managed_fetch != null);
+            try std.testing.expect(host.deps.replica_catalog.?.containsReplica(31));
+            try std.testing.expect(!host.hasReplica(31));
+            try std.testing.expectEqual(@as(usize, ciphertext.len), host.metricsSnapshot().pending_inbound_snapshot_bytes);
+            try authority.place(1, &.{ 1, 2 }, null);
+            try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, host.verifyPreparedBootstrap(&revoked));
+            try std.testing.expectError(error.ManagedSnapshotPeerRejected, host.installPreparedReplica(record, &revoked));
+        }
+        try std.testing.expect(!host.hasReplica(31));
+        try std.testing.expectEqual(@as(usize, 0), host.metricsSnapshot().pending_inbound_snapshot_bytes);
+        try authority.place(1, &.{ 1, 2 }, destination_pin);
+        try live.apply(.{ .replica_intent = .{ .upsert = .{ .record = record, .store_id = 20, .peer_node_ids = &.{ 1, 2 } } } });
+        var plan = try live.prepareReconcile();
+        defer plan.deinit();
+        try plan.prepareDurable();
+        try std.testing.expect(!host.hasReplica(31));
+        // The bytes are present before either catalog publication or Raft
+        // mutation. Publication must succeed while the donor is offline.
+        donor.stop();
+        const published = try plan.commit();
+        try std.testing.expectEqual(@as(usize, 1), published.ensured);
+        try std.testing.expect(host.deps.replica_catalog.?.containsReplica(31));
+        try std.testing.expect(try host.runtime_host.processReady(31));
+        try std.testing.expectEqual(@as(u64, 7), host.raftStatus(31).?.applied_index);
+        const local_factory = live.owned_wal_replica_provider.?.descriptorFactory();
+        var repeat = try local_factory.buildDescriptor(record);
+        defer local_factory.freeDescriptor(a, &repeat);
+        try std.testing.expect(repeat.bootstrap == .persisted);
+    }
+    {
+        var cold = try apply.RaftApplyStore.init(a, staged_cfg);
+        defer cold.deinit();
+        const rows = try cold.groupState(arena.allocator(), 31);
+        try std.testing.expectEqual(@as(usize, 1), rows.len);
+        try std.testing.expectEqualStrings(marker, rows[0].value);
+        const storage = @import("storage/mod.zig");
+        var layout = try storage.ReplicaPathLayout.initForLocalNode(a, host_root, 31, 2);
+        defer layout.deinit(a);
+        var wal = try storage.WalReplicaState.init(a, layout, .{ .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = "reconciled-voter", .keyring_path = other, .create_if_missing = false } } });
+        defer wal.deinit();
+        try std.testing.expectEqual(@as(u64, 7), wal.durable_snapshot.index);
+        try std.testing.expectEqual(@as(u64, 7), wal.completedAppliedIndex());
+    }
+    {
+        const storage = @import("storage/mod.zig");
+        const wal_cfg: storage.WalReplicaStateConfig = .{ .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = "reconciled-voter", .keyring_path = other } } };
+        var base_store = raft_engine.core.MemoryStorage.init(a);
+        defer base_store.deinit();
+        var base_factory = @import("vopr_harness.zig").SimulationDescriptorFactory{ .alloc = a, .store = &base_store, .peers = &.{ 1, 2 } };
+        var provider = try storage.WalReplicaProvider.init(a, .{ .root_dir = host_root, .state = wal_cfg }, base_factory.iface());
+        defer provider.deinit();
+        const factory = provider.descriptorFactory();
+        var changed = record;
+        changed.snapshot_bootstrap = stale_pin;
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, factory.buildDescriptor(changed));
+        var valid = try factory.buildDescriptor(record);
+        defer factory.freeDescriptor(a, &valid);
+        try std.testing.expect(valid.bootstrap == .persisted);
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, factory.buildDescriptor(changed));
+
+        const dirty_root = try std.fs.path.join(arena.allocator(), &.{ dir2, "only-log" });
+        {
+            var layout = try storage.ReplicaPathLayout.initForLocalNode(a, dirty_root, 31, 2);
+            defer layout.deinit(a);
+            var suffix = try storage.WalReplicaState.init(a, layout, wal_cfg);
+            defer suffix.deinit();
+            try suffix.groupStorage().persistReady(31, .{
+                .hard_state = .{ .current_term = 3, .commit_index = 1 },
+                .entries = &.{.{ .term = 3, .index = 1, .data = @constCast("earlier history") }},
+            });
+        }
+        var dirty = try storage.WalReplicaProvider.init(a, .{ .root_dir = dirty_root, .state = wal_cfg }, base_factory.iface());
+        defer dirty.deinit();
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, dirty.descriptorFactory().buildDescriptor(record));
+        try std.testing.expect(dirty.stateForGroup(31) == null);
+    }
 }
 
 test "http host reserves service workers through its runtime and rolls back overcommit" {
