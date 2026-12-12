@@ -994,12 +994,19 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
     }
 
     // Background publication uses only existing owners and does not open a DB.
-    const owner_count = (try owner_source.maintenanceSource().maintenanceSnapshot(false)).owner_count;
-    write_source.publishCachedWriterRuntimeStatusesBestEffort(alloc);
-    try std.testing.expectEqual(owner_count, (try owner_source.maintenanceSource().maintenanceSnapshot(false)).owner_count);
     {
-        var published = (try snapshot_cache.snapshot(alloc, "articles")).?;
+        const owner_count = owner_source.ownerCountForTest();
+        const misses = owner_source.cacheStats().miss_count;
+        const clock = @import("antfly_platform").time;
+        const until = clock.monotonicNs() +| std.time.ns_per_s;
+        var published = while (clock.monotonicNs() < until) {
+            write_source.publishCachedWriterRuntimeStatusesBestEffort(alloc);
+            if (try snapshot_cache.snapshot(alloc, "articles")) |observed| break observed;
+            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+        } else return error.ExpectedResidentGroupObservation;
         defer published.deinit(alloc);
+        try std.testing.expectEqual(owner_count, owner_source.ownerCountForTest());
+        try std.testing.expectEqual(misses, owner_source.cacheStats().miss_count);
         try std.testing.expectEqual(@as(usize, 1), published.items.len);
         try std.testing.expectEqual(@as(u64, 7001), published.items[0].group_id);
         try std.testing.expectEqual(@import("antfly_local_sources").api_runtime_status.RuntimeStatusFreshness.fresh, published.items[0].metadata.freshness);
