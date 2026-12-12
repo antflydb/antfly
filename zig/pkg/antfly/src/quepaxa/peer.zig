@@ -26,6 +26,7 @@ const request_identity = @import("../replication/request_identity.zig");
 
 const fs = @import("antfly_runtime_fs").fs_paths;
 const Checkpoint = @import("checkpoint.zig").CheckpointedApply;
+const operation = @import("antfly_local_sources").api_operation;
 
 pub fn Peer(comptime Log: type) type {
     const Wire = Log.PeerProtocol;
@@ -41,6 +42,48 @@ pub fn Peer(comptime Log: type) type {
             message: Wire.Message,
         };
         pub const HandoffClient = @import("handoff_client.zig").Client(Log);
+
+        pub const VoterHistoryClient = struct {
+            config: Log.Config,
+            upper: u64,
+            transfer: HandoffClient,
+
+            pub fn voterHistoryConfig(self: *const VoterHistoryClient) !Log.Config {
+                return self.config;
+            }
+
+            pub fn compactedVoterHistoryEntry(self: *const VoterHistoryClient, a: std.mem.Allocator, index: u64) !HandoffClient.CompactedEntry {
+                if (index == 0 or index > self.upper) return error.WrongSlot;
+                return self.transfer.voterHistoryEntry(a, index);
+            }
+        };
+
+        pub fn voterHistoryClient(self: *const Self, node: u64, upper: u64, context: operation.RequestContext) !VoterHistoryClient {
+            var donor = self.log.config;
+            if (node == donor.node) return error.WrongSnapshotDonor;
+            const voter = std.mem.indexOfScalar(u64, &donor.members, node) orelse return error.UnknownVoter;
+            const receiver = donor.node;
+            donor.node = node;
+            return .{
+                .config = donor,
+                .upper = upper,
+                .transfer = .{
+                    .group = donor.group,
+                    .epoch = donor.epoch,
+                    .donor = node,
+                    .receiver = receiver,
+                    .expected_incarnation = donor.incarnation,
+                    .key = donor.peerKey(self.config.key),
+                    .endpoint = self.config.endpoints[voter],
+                    .peer_resolver = self.config.peer_resolver,
+                    .transport = self.transport,
+                    .max_bytes = self.config.max_frame_bytes,
+                    .timeout_ms = self.config.request_timeout_ms,
+                    .context = context,
+                },
+            };
+        }
+
         pub const Config = struct {
             // Dedicated cluster peer key, supplied through the host's secret
             // configuration. All members are trusted under the crash model.
@@ -137,8 +180,10 @@ pub fn Peer(comptime Log: type) type {
                         owned = e.content;
                         break :blk .{ .history_entry = .{ .epoch = e.slot.configuration, .content = .{ .value = e.value, .request = e.content.request, .bytes = e.content.bytes() } } };
                     },
-                    .compacted_history_lookup => {
-                        const entry = if (inherited)
+                    .compacted_history_lookup, .voter_history_lookup => {
+                        const entry = if (req.message == .voter_history_lookup)
+                            try self.log.compactedVoterHistoryEntry(a, req.slot.index)
+                        else if (inherited)
                             try self.log.compactedInheritedHistoryEntry(a, req.slot.index)
                         else
                             try self.log.compactedHistoryEntry(a, req.slot.index);

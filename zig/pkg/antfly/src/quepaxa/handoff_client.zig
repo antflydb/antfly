@@ -211,7 +211,15 @@ pub fn Client(comptime Log: type) type {
         };
 
         pub fn compactedHistoryEntry(self: *const Self, a: std.mem.Allocator, index: u64) !CompactedEntry {
-            var reply = try self.call(a, index, .compacted_history_lookup);
+            return self.compactedEntry(a, index, .compacted_history_lookup);
+        }
+
+        pub fn voterHistoryEntry(self: *const Self, a: std.mem.Allocator, index: u64) !CompactedEntry {
+            return self.compactedEntry(a, index, .voter_history_lookup);
+        }
+
+        fn compactedEntry(self: *const Self, a: std.mem.Allocator, index: u64, request: Wire.Message) !CompactedEntry {
+            var reply = try self.call(a, index, request);
             errdefer reply.response.deinit(a);
             switch (reply.message) {
                 .history_entry => |entry| {

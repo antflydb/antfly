@@ -162,7 +162,7 @@ pub fn Protocol(comptime voters: usize) type {
             /// Decision digest for the immediately preceding slot in this epoch.
             predecessor: ?u256 = null,
         };
-        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry, decoder_probe, decoder_version, successor_plan_probe, lookup_range, learned_range, candidate_range, handoff_snapshot, handoff_image, handoff_snapshot_unavailable, handoff_snapshot_chunk, handoff_snapshot_piece, history_range, history_entries, compacted_history_lookup, compacted_history_entry };
+        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry, decoder_probe, decoder_version, successor_plan_probe, lookup_range, learned_range, candidate_range, handoff_snapshot, handoff_image, handoff_snapshot_unavailable, handoff_snapshot_chunk, handoff_snapshot_piece, history_range, history_entries, compacted_history_lookup, compacted_history_entry, voter_history_lookup };
         pub const CompactedIdentity = union(enum(u8)) {
             unrecorded = 0,
             absent = 1,
@@ -203,10 +203,11 @@ pub fn Protocol(comptime voters: usize) type {
             history_entries: HistoryRange,
             compacted_history_lookup,
             compacted_history_entry: struct { epoch: u64, value: u256, request: u128, identity: CompactedIdentity },
+            voter_history_lookup,
 
             pub fn isRequest(self: Message) bool {
                 return switch (self) {
-                    .record, .learn, .fetch, .lookup, .read_probe, .candidate, .handoff_info, .history_lookup, .decoder_probe, .successor_plan_probe, .lookup_range, .candidate_range, .handoff_snapshot, .handoff_snapshot_chunk, .history_range, .compacted_history_lookup => true,
+                    .record, .learn, .fetch, .lookup, .read_probe, .candidate, .handoff_info, .history_lookup, .decoder_probe, .successor_plan_probe, .lookup_range, .candidate_range, .handoff_snapshot, .handoff_snapshot_chunk, .history_range, .compacted_history_lookup, .voter_history_lookup => true,
                     else => false,
                 };
             }
@@ -500,6 +501,7 @@ pub fn Protocol(comptime voters: usize) type {
                 } },
                 .history_entry => .{ .history_entry = .{ .epoch = try r.int(u64), .content = try r.readContent() } },
                 .compacted_history_lookup => .compacted_history_lookup,
+                .voter_history_lookup => .voter_history_lookup,
                 .compacted_history_entry => blk: {
                     const epoch = try r.int(u64);
                     const value = try r.int(u256);
@@ -530,7 +532,7 @@ pub fn Protocol(comptime voters: usize) type {
                 .successor_plan_probe => response.message == .ack,
                 .handoff_info => response.message == .history_bound,
                 .history_lookup => response.message == .history_entry,
-                .compacted_history_lookup => response.message == .history_entry or response.message == .compacted_history_entry,
+                .compacted_history_lookup, .voter_history_lookup => response.message == .history_entry or response.message == .compacted_history_entry,
                 .history_range => |range| response.message == .history_entries and
                     response.message.history_entries.count <= range.limit and
                     response.message.history_entries.bytes.len <= range.max_bytes -| range_frame_overhead,

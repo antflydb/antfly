@@ -54,6 +54,73 @@ test "QuePaxa HTTP decoder activation requires every protected voter" {
     try std.testing.expectError(error.ApplicationDecoderUnavailable, cluster.peers[0].requireDecoderVersion(45));
 }
 
+test "QuePaxa HTTP streams compacted history to a voter in the same epoch" {
+    var cluster: Cluster = undefined;
+    try cluster.initGroups(group_id, 31, true, members, null);
+    defer cluster.deinit();
+    const chosen = Log.digest(100, "prunable command");
+    const boundary = Log.digest(101, "snapshot boundary");
+    const donor = &cluster.peers[1];
+    try donor.log.catchUp(members[2], try donor.log.slot(1), chosen, 100, "prunable command");
+    try donor.log.catchUp(members[2], try donor.log.slot(2), boundary, 101, "snapshot boundary");
+    const options: Log.Compaction = .{ .snapshot = .{ .index = 2, .hash = try donor.log.prefixHash(2) }, .key = @splat(29) };
+    var compacted_dir = std.testing.tmpDir(.{});
+    defer compacted_dir.cleanup();
+    const compacted_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/wal", .{compacted_dir.sub_path}, 0);
+    defer a.free(compacted_path);
+    var compacted_wal = try antfly.wal.WAL.open(compacted_path, .{ .backend = .lsm });
+    defer compacted_wal.close();
+    const cut = try donor.log.writeCompactedVoter(a, &compacted_wal, options);
+    var compacted = try Log.recoverCompactedVoter(a, &compacted_wal, donor.log.config, cut, options);
+    defer compacted.deinit();
+    try compacted.confirmCompactedApplication(cut);
+    const full_log = donor.log;
+    donor.mutex.lockUncancelable(donor.io);
+    donor.log = &compacted;
+    donor.mutex.unlock(donor.io);
+    defer {
+        donor.mutex.lockUncancelable(donor.io);
+        donor.log = full_log;
+        donor.mutex.unlock(donor.io);
+    }
+
+    cluster.stop(0);
+    const receiver = &cluster.peers[0];
+    const client = try receiver.voterHistoryClient(members[1], cut.index, .{});
+    const archived = try client.compactedVoterHistoryEntry(a, 1);
+    defer archived.deinit(a);
+    try std.testing.expect(archived.payload == .compacted);
+    try std.testing.expectEqual(chosen, archived.value);
+    try std.testing.expectError(error.WrongSlot, client.compactedVoterHistoryEntry(a, cut.index + 1));
+    const wire = Log.PeerProtocol;
+    const key = donor.log.config.peerKey(donor.config.key);
+    const request = try wire.encode(a, &key, 4096, .{
+        .from = 999,
+        .to = members[1],
+        .slot = try donor.log.slot(1),
+        .message = .voter_history_lookup,
+    });
+    defer a.free(request);
+    var rejected = try cluster.http.executor().execute(a, .{ .method = .POST, .uri = cluster.endpoints[1], .body = request });
+    defer rejected.deinit(a);
+    try std.testing.expectEqual(@as(u16, 403), rejected.status);
+
+    var staged_dir = std.testing.tmpDir(.{});
+    defer staged_dir.cleanup();
+    const staged_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/wal", .{staged_dir.sub_path}, 0);
+    defer a.free(staged_path);
+    var staged = try antfly.wal.WAL.open(staged_path, .{ .backend = .lsm });
+    defer staged.close();
+    try receiver.log.writeCaughtUpVoter(a, &staged, &client, options);
+    var recovered = try Log.recoverCompactedVoter(a, &staged, receiver.log.config, cut, options);
+    defer recovered.deinit();
+    try std.testing.expectError(error.SnapshotRequired, recovered.readUpperBound());
+    try recovered.confirmCompactedApplication(cut);
+    try std.testing.expectEqual(@as(?u64, 1), try recovered.receipt(100, chosen));
+    try std.testing.expectEqual(@as(?u64, 2), try recovered.receipt(101, boundary));
+    try std.testing.expectEqual(cut.index, try recovered.readUpperBound());
+}
+
 test "QuePaxa HTTP identified writes remain retryable while the shard remounts" {
     var host: antfly.data.quepaxa_table.TableHost = .{
         .alloc = a,

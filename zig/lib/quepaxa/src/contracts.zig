@@ -1333,6 +1333,82 @@ test "compacting an ordered voter preserves receipts and unresolved recorder sta
     try std.testing.expectEqual(try Fingerprint.hash(command), try rewritten.requestFingerprint(a, pruned, Fingerprint.hash));
 }
 
+test "a lagging voter stages a donor snapshot with its own identity and custody" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, TestWal);
+    const config: Log.Config = .{ .node = 1, .group = 77, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true, .incarnation = @splat(9) };
+    var donor_config = config;
+    donor_config.node = 2;
+    var recipient_wal: TestWal = .{ .allocator = a };
+    defer recipient_wal.deinit();
+    var donor_wal: TestWal = .{ .allocator = a };
+    defer donor_wal.deinit();
+    var recipient = try Log.create(a, &recipient_wal, config);
+    defer recipient.deinit();
+    var donor = try Log.create(a, &donor_wal, donor_config);
+    defer donor.deinit();
+    const shared = Log.digest(1, "both voters learned this");
+    const pending = Log.digest(2, "retained only by the recipient");
+    const chosen = Log.digest(3, "chosen while the recipient was offline");
+    const tip = Log.digest(4, "last included command");
+    const donor_pending = Log.digest(5, "retained only by the donor");
+    try recipient.catchUp(2, try recipient.slot(1), shared, 1, "both voters learned this");
+    const local_vote: Log.Request = .{ .slot = try recipient.slot(2), .step = 4, .proposal = .{ .value = pending, .priority = 1, .author = 0 } };
+    _ = try recipient.recordWithContent(local_vote, .{ .value = pending, .request = 2, .bytes = "retained only by the recipient" });
+    try donor.catchUp(3, try donor.slot(1), shared, 1, "both voters learned this");
+    try donor.catchUp(3, try donor.slot(2), chosen, 3, "chosen while the recipient was offline");
+    try donor.catchUp(3, try donor.slot(3), tip, 4, "last included command");
+    const remote_vote: Log.Request = .{ .slot = try donor.slot(4), .step = 4, .proposal = .{ .value = donor_pending, .priority = 1, .author = 1 } };
+    _ = try donor.recordWithContent(remote_vote, .{ .value = donor_pending, .request = 5, .bytes = "retained only by the donor" });
+    const options: Log.Compaction = .{ .snapshot = .{ .index = 3, .hash = try donor.prefixHash(3) }, .key = @splat(12) };
+    var compacted_wal: TestWal = .{ .allocator = a };
+    defer compacted_wal.deinit();
+    const cut = try donor.writeCompactedVoter(a, &compacted_wal, options);
+    var compacted = try Log.recoverCompactedVoter(a, &compacted_wal, donor_config, cut, options);
+    defer compacted.deinit();
+    try compacted.confirmCompactedApplication(cut);
+    try std.testing.expectError(error.SnapshotRequired, compacted.fetch(a, chosen));
+
+    var staged: TestWal = .{ .allocator = a };
+    defer staged.deinit();
+    try std.testing.expectError(error.WrongSnapshotDonor, recipient.writeCaughtUpVoter(a, &staged, &recipient, options));
+    try recipient.writeCaughtUpVoter(a, &staged, &compacted, options);
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recoverCompactedVoter(a, &staged, donor_config, cut, options));
+    var recovered = try Log.recoverCompactedVoter(a, &staged, config, cut, options);
+    defer recovered.deinit();
+    try std.testing.expectError(error.SnapshotRequired, recovered.readUpperBound());
+    try recovered.confirmCompactedApplication(cut);
+    try std.testing.expectEqual(@as(u64, 3), try recovered.readUpperBound());
+    try std.testing.expectEqual(@as(?u64, 2), try recovered.receipt(3, chosen));
+    try std.testing.expectError(error.HistoricalSlot, recovered.record(local_vote));
+    try std.testing.expect((try recovered.recordedValue(remote_vote.slot)) == null);
+    try std.testing.expectError(error.MissingPayload, recovered.fetch(a, donor_pending));
+    const retained = try recovered.fetch(a, pending);
+    defer retained.deinit(a);
+    try std.testing.expectEqualStrings("retained only by the recipient", retained.bytes());
+    _ = try recovered.recordWithContent(remote_vote, .{ .value = donor_pending, .request = 5, .bytes = "retained only by the donor" });
+    try recovered.learnFrom(2, remote_vote.slot, donor_pending);
+    try std.testing.expectEqual(@as(?u64, 4), try recovered.receipt(5, donor_pending));
+
+    var broken_wal: TestWal = .{ .allocator = a };
+    defer broken_wal.deinit();
+    var broken = options;
+    broken.snapshot.hash[0] ^= 1;
+    try std.testing.expectError(error.WrongPredecessorHistory, recipient.writeCaughtUpVoter(a, &broken_wal, &compacted, broken));
+    try std.testing.expectError(error.IncompleteVoterCompaction, Log.recoverCompactedVoter(a, &broken_wal, config, broken.snapshot, broken));
+    try std.testing.expectEqual(@as(u64, 2), try recipient.readUpperBound());
+    try std.testing.expectEqual(pending, (try recipient.recordedValue(local_vote.slot)).?);
+
+    var fork_wal: TestWal = .{ .allocator = a };
+    defer fork_wal.deinit();
+    var fork = try Log.create(a, &fork_wal, config);
+    defer fork.deinit();
+    try fork.catchUp(3, try fork.slot(1), Log.digest(1, "different prefix"), 1, "different prefix");
+    var rejected: TestWal = .{ .allocator = a };
+    defer rejected.deinit();
+    try std.testing.expectError(error.ConflictingDecision, fork.writeCaughtUpVoter(a, &rejected, &compacted, options));
+}
+
 test "a Raft return seals exactly its authorized slot and survives an ambiguous sync" {
     const a = std.testing.allocator;
     const Log = qp.ReplicaLog(1, TestWal);
