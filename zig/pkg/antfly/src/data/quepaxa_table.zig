@@ -2065,8 +2065,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         if (!online_merge) {
                             if (try projection.currentMergeSourceState(temp, group)) |donor|
                                 if (donor.phase != .rolled_back) return error.TopologyChanged;
-                            if (try projection.currentMergeReceiverState(temp, group)) |receiver|
-                                try merge_rows.requireRows(receiver, req);
+                            if (try projection.currentMergeReceiverState(temp, group)) |receiver| {
+                                const published = receiver.phase == .finalized and
+                                    (receiver.cutover_qualified or mergeReceiverRoutePublished(&routing, fence, receiver));
+                                if (req.transaction != null and receiver.phase == .accepting) {
+                                    try self.requireOnlineMergeTransaction(temp, table, fence, receiver, req, deadline, cancellation);
+                                } else if (!published) try merge_rows.requireRows(receiver, req);
+                            }
                         }
                         if (req.split_transition) |command| {
                             const source_range = try self.checkSplitAuthority(temp, fence, &routing, command, deadline, cancellation, .control);
@@ -2568,6 +2573,76 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 return source_range;
             }
             return error.TopologyChanged;
+        }
+
+        fn requireOnlineMergeTransaction(
+            self: *Self,
+            a: std.mem.Allocator,
+            table_name: []const u8,
+            fence: metadata.CatalogRouteFence,
+            receiver: local.storage_db_merge_state.State,
+            req: types.BatchRequest,
+            deadline: u64,
+            cancellation: types.CancellationToken,
+        ) !void {
+            const authority = self.split_authority orelse return error.TopologyChanged;
+            var snapshot = (try authority.linearizableSnapshot(.{
+                .deadline_ns = deadline,
+                .deadline_io = self.apply.write_source.catalog.budget(null).io,
+                .cancellation = cancellation,
+            })) orelse return error.CatalogRoutingUnavailable;
+            defer authority.freeAdminSnapshot(&snapshot);
+            if (snapshot.status.metadata_group_id != fence.metadata_group_id or
+                !std.meta.eql(snapshot.status.metadata_incarnation, fence.metadata_incarnation) or
+                receiver.receiver_group_id != fence.route.group_id) return error.TopologyChanged;
+            const table = catalog.findTableByName(snapshot.tables, table_name) orelse return error.TopologyChanged;
+            if (table.table_id != fence.table_id) return error.TopologyChanged;
+            const admin = @import("../metadata/admin.zig");
+            const ranges = try admin.listTableRanges(a, &snapshot, fence.table_id);
+            defer admin.freeRangeRefs(a, ranges);
+            if (catalog.sortedTransactionTopologyEpoch(table.*, ranges) != fence.topology_epoch) return error.TopologyChanged;
+
+            const bounds = receiver.receiver_base_range;
+            const range = for (ranges) |candidate| {
+                if (candidate.group_id == receiver.receiver_group_id) break candidate;
+            } else return error.TopologyChanged;
+            if (!std.mem.eql(u8, range.start_key, bounds.start) or !std.mem.eql(u8, range.end_key orelse "", bounds.end) or
+                table_manager.rangeDocIdentityShardId(range.*) != fence.route.identity_namespace.shard_id or
+                table_manager.rangeDocIdentityRangeId(range.*) != fence.route.identity_namespace.range_id) return error.TopologyChanged;
+
+            const record = for (snapshot.merge_transitions) |transition| {
+                if (transition.transition_id == receiver.transition_id) break transition;
+            } else return error.TopologyChanged;
+            const online = record.online orelse return error.TopologyChanged;
+            if (record.table_contract.table_id != fence.table_id or
+                record.donor_group_id != receiver.donor_group_id or record.receiver_group_id != receiver.receiver_group_id or
+                record.rollback_reason != null or online.scope.copy_attempt.order(receiver.copy_attempt) != .eq) return error.TopologyChanged;
+            try online.validateRecord(record);
+            const txn = req.transaction.?;
+            if ((txn == .begin or txn == .prepare) and !catalog.onlineMergeAllowsTransactions(record))
+                return error.TopologyChanged;
+
+            for (req.writes) |row| try merge_rows.requireKey(bounds, row.key);
+            for (req.transforms) |row| try merge_rows.requireKey(bounds, row.key);
+            for (req.deletes) |key| try merge_rows.requireKey(bounds, key);
+            for (req.predicates) |predicate| try merge_rows.requireKey(bounds, predicate.key);
+        }
+
+        fn mergeReceiverRoutePublished(routing: *const catalog.AuthoritativeTableRoutingSnapshot, fence: metadata.CatalogRouteFence, receiver: local.storage_db_merge_state.State) bool {
+            const merged = receiver.merged_range orelse return false;
+            if (receiver.receiver_group_id != fence.route.group_id) return false;
+            // The committed local finalize and one authoritative catalog view
+            // prove cutover. Check both public ranges even after the catalog
+            // retires the merge record.
+            var receiver_published = false;
+            for (routing.ranges) |range| {
+                if (range.group_id == receiver.donor_group_id) return false;
+                if (range.group_id == receiver.receiver_group_id) {
+                    receiver_published = std.meta.eql(routing.routeForRange(range), fence.route) and
+                        std.mem.eql(u8, range.start_key, merged.start) and std.mem.eql(u8, range.end_key orelse "", merged.end);
+                }
+            }
+            return receiver_published;
         }
 
         fn checkMergeAuthority(
