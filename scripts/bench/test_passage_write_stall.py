@@ -21,7 +21,7 @@ import json
 import threading
 import time
 import unittest
-from io import BytesIO
+from io import BytesIO, StringIO
 from types import SimpleNamespace
 from concurrent.futures import Future
 from unittest.mock import patch
@@ -255,6 +255,23 @@ class OutstandingWriteTest(unittest.TestCase):
 
 
 class ServerRequestTest(unittest.TestCase):
+    def test_interleaved_split_trace_keeps_reading(self):
+        server = Server(SimpleNamespace(port=19836))
+        server.sequence_floor = 10
+        prefix = "info: antfly_bench_derived_worker_hbc index=build_vec "
+        lines = (
+            prefix
+            + "sequence=133info: antfly_stall_dense query=102\n"
+            + prefix
+            + "sequence=12 split_leaf_calls=7 nonroot_split_leaf_calls=2\n"
+        )
+        with TemporaryDirectory() as root:
+            path = Path(root) / "server.log"
+            server.logs(StringIO(lines), path)
+            self.assertEqual(len(path.read_text().splitlines()), 2)
+        self.assertEqual(server.incomplete_split_logs, 1)
+        self.assertEqual((server.leaf_splits, server.splits), (7, 2))
+
     def test_http_error_uses_the_stable_code_or_legacy_error(self):
         server = Server(SimpleNamespace(port=19836, timeout=2))
         for body in (
