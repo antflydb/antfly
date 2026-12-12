@@ -386,12 +386,15 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     while (batch_imports.next()) |entry| batch_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
     batch_root.link_libc = true;
     // The expanded aarch64 Debug suite peaks at 3.7 GB; reserve 6 GiB for cold CI.
-    const native_arm_cuda_fast = b.graph.host.result.os.tag == .linux and b.graph.host.result.cpu.arch == .aarch64 and
+    const native_arm_linux_fast = b.graph.host.result.os.tag == .linux and b.graph.host.result.cpu.arch == .aarch64 and
         ctx.target.result.os.tag == .linux and ctx.target.result.cpu.arch == .aarch64 and
-        ctx.backend.enable_cuda and !ctx.backend.enable_metal and !ctx.backend.enable_pjrt and ctx.optimize == .fast;
+        !ctx.backend.enable_metal and !ctx.backend.enable_pjrt and ctx.optimize == .fast;
+    const native_arm_cuda_fast = native_arm_linux_fast and ctx.backend.enable_cuda;
+    const native_arm_cpu_fast = native_arm_linux_fast and ctx.backend.enable_native and !ctx.backend.enable_cuda and !ctx.strip;
     // The unstripped GB10 ReleaseFast execution-batch compile peaked at
     // 7,697,432,576 bytes. Reserve 25% headroom for this configuration.
-    const batch_compile_gib: usize = if (native_arm_cuda_fast and !ctx.strip) 9 else 6;
+    // CPU-only ReleaseFast peaked at 8,075,128,832 bytes on the same host.
+    const batch_compile_gib: usize = if (native_arm_cpu_fast) 10 else if (native_arm_cuda_fast and !ctx.strip) 9 else 6;
     const batch_tests = b.addTest(.{ .max_rss = batch_compile_gib * 1024 * 1024 * 1024, .root_module = batch_root, .filters = &(execution_batch_filters ++ [_][]const u8{"test_0"}) });
     const run_batch_tests = ctx.addRunArtifact(batch_tests);
     test_step.dependOn(&run_batch_tests.step);
@@ -538,7 +541,8 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     // ReleaseSafe CPU 5,713,297,408 bytes and Metal
     // 7,442,055,168 bytes, ReleaseFast CPU 5,376,081,920 bytes and Metal
     // 6,102,368,256 bytes.
-    // Native ARM Linux ReleaseFast CUDA peaked at 10,340,761,600 bytes.
+    // Native ARM Linux ReleaseFast peaked at 10,340,761,600 bytes with CUDA
+    // and 8,905,408,512 bytes with the unstripped CPU build.
     // Reserve 10% headroom rounded to 128 MiB for measured configurations.
     const measured_microbatch_macos = b.graph.host.result.os.tag == .macos and b.graph.host.result.cpu.arch == .aarch64 and
         ctx.target.result.os.tag == .macos and ctx.target.result.cpu.arch == .aarch64 and
@@ -551,6 +555,8 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
         if (ctx.backend.enable_metal) 6528 else 5760
     else if (native_arm_cuda_fast)
         10_880
+    else if (native_arm_cpu_fast)
+        9344
     else
         4096;
     const microbatch_tests = b.addTest(.{ .max_rss = microbatch_compile_mib * 1024 * 1024, .root_module = microbatch_root, .filters = &(executor_microbatch_filters ++ [_][]const u8{"test_0"}) });

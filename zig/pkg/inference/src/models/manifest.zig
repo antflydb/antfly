@@ -1461,8 +1461,8 @@ fn loadDirectory(allocator: std.mem.Allocator, model_dir_path: []const u8, purpo
             &manifest,
             allocator,
             &direct.catalog,
-            direct.catalog.model_dir_path,
             manifest.gguf_path.?,
+            .direct,
         ));
         if (manifest.isDiffusionGemmaGguf()) {
             manifest.gguf_projector_path = try direct.siblingProjector();
@@ -1814,14 +1814,7 @@ fn loadFromCatalog(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog
         manifest.tokenizer_type = .sentencepiece;
     }
 
-    // Load chat template (from chat_template.jinja file)
-    if (try catalog.readOptional("chat_template.jinja")) |ct| {
-        if (std.mem.trim(u8, ct, &.{ ' ', '\t', '\n', '\r' }).len > 0) {
-            manifest.chat_template = ct;
-        } else {
-            allocator.free(ct);
-        }
-    }
+    try loadChatTemplate(&manifest, catalog);
 
     // The image reader consumes task, MIME and generation limits from fresh
     // sidecars. Its admission never consumes GLiNER token IDs. Construction
@@ -1859,7 +1852,7 @@ fn loadFromCatalog(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog
     }
 
     if (manifest.gguf_path) |gguf_path| {
-        try ignoreNonResourceMetadataError(applyGgufTokenizerMetadata(&manifest, allocator, catalog, model_dir_path, gguf_path));
+        try ignoreNonResourceMetadataError(applyGgufTokenizerMetadata(&manifest, allocator, catalog, gguf_path, .directory));
     }
 
     try applyImplicitSparseOutputLayout(&manifest, catalog);
@@ -2541,12 +2534,22 @@ fn inferModelTypeFromPath(model_dir_path: []const u8) ?ModelType {
     return null;
 }
 
+fn loadChatTemplate(manifest: *ModelManifest, catalog: *const ArtifactCatalog) !void {
+    if (try catalog.readOptional("chat_template.jinja")) |ct| {
+        if (std.mem.trim(u8, ct, &.{ ' ', '\t', '\n', '\r' }).len > 0) {
+            manifest.chat_template = ct;
+        } else {
+            manifest.allocator.free(ct);
+        }
+    }
+}
+
 fn applyGgufTokenizerMetadata(
     manifest: *ModelManifest,
     allocator: std.mem.Allocator,
-    catalog: ?*const ArtifactCatalog,
-    model_dir_path: []const u8,
+    catalog: *const ArtifactCatalog,
     gguf_path: []const u8,
+    source: enum { direct, directory },
 ) !void {
     var region = try c_file.MmapRegion.init(allocator, gguf_path);
     defer region.deinit();
@@ -2554,10 +2557,10 @@ fn applyGgufTokenizerMetadata(
     // Do not issue a whole-file DONTNEED that defeats rolling-worker prefetch.
     region.preserveFileCacheOnDeinit();
 
-    const has_external_tokenizer = try artifactExists(catalog, allocator, model_dir_path, "tokenizer.json") or
-        try artifactExists(catalog, allocator, model_dir_path, "tokenizer.model") or
-        try artifactExists(catalog, allocator, model_dir_path, "vocab.json") or
-        try artifactExists(catalog, allocator, model_dir_path, "vocab.txt");
+    const has_external_tokenizer = try catalog.exists("tokenizer.json") or
+        try catalog.exists("tokenizer.model") or
+        try catalog.exists("vocab.json") or
+        try catalog.exists("vocab.txt");
     var parsed = if (has_external_tokenizer)
         try gguf_format.parseWithExternalTokenizer(allocator, region.data)
     else
@@ -2676,11 +2679,21 @@ fn applyGgufTokenizerMetadata(
         }
     }
 
+    // Directory loading already applied these defaults. For direct files the
+    // architecture is first known here. Keep embedded GGUF overrides last.
+    if (source == .direct and manifest.isDiffusionGemmaGguf()) {
+        try loadChatTemplate(manifest, catalog);
+        if (try catalog.readOptional("tokenizer_config.json")) |bytes| {
+            defer allocator.free(bytes);
+            try ignoreNonResourceMetadataError(parseTokenizerConfig(manifest, allocator, bytes));
+        }
+    }
+
     const gguf_model_name = view.getString("tokenizer.ggml.model");
     if (gguf_model_name) |model_name| {
-        if (try artifactExists(catalog, allocator, model_dir_path, "tokenizer.model")) {
+        if (try catalog.exists("tokenizer.model")) {
             manifest.tokenizer_type = .sentencepiece;
-        } else if (try artifactExists(catalog, allocator, model_dir_path, "tokenizer.json")) {
+        } else if (try catalog.exists("tokenizer.json")) {
             manifest.tokenizer_type = .huggingface;
         } else if (supportsGgufHuggingFaceFallback(model_name) and hasGgufHuggingFaceMetadata(&parsed)) {
             manifest.tokenizer_type = .huggingface;
@@ -2689,7 +2702,7 @@ fn applyGgufTokenizerMetadata(
         } else {
             manifest.tokenizer_type = null;
         }
-    } else if (try artifactExists(catalog, allocator, model_dir_path, "tokenizer.model")) {
+    } else if (try catalog.exists("tokenizer.model")) {
         manifest.tokenizer_type = .sentencepiece;
     }
 
@@ -2701,8 +2714,9 @@ fn applyGgufTokenizerMetadata(
     }
     if (view.getString("tokenizer.chat_template")) |value| {
         if (std.mem.trim(u8, value, &.{ ' ', '\t', '\n', '\r' }).len > 0) {
+            const replacement = try allocator.dupe(u8, value);
             if (manifest.chat_template) |old| allocator.free(old);
-            manifest.chat_template = try allocator.dupe(u8, value);
+            manifest.chat_template = replacement;
         }
     }
 
@@ -2710,16 +2724,6 @@ fn applyGgufTokenizerMetadata(
     applyGgufSpecialTokenString(allocator, &parsed, "tokenizer.ggml.eos_token_id", &manifest.eos_token);
     applyGgufSpecialTokenString(allocator, &parsed, "tokenizer.ggml.unknown_token_id", &manifest.unk_token);
     applyGgufSpecialTokenString(allocator, &parsed, "tokenizer.ggml.padding_token_id", &manifest.pad_token);
-}
-
-fn artifactExists(
-    catalog: ?*const ArtifactCatalog,
-    allocator: std.mem.Allocator,
-    model_dir_path: []const u8,
-    relative_path: []const u8,
-) !bool {
-    if (catalog) |value| return value.exists(relative_path);
-    return c_file.fileExistsInDirChecked(allocator, model_dir_path, relative_path);
 }
 
 fn applyListingGgufArchitecture(manifest: *ModelManifest) !void {
@@ -2733,7 +2737,7 @@ fn applyListingGgufArchitecture(manifest: *ModelManifest) !void {
     region.preserveFileCacheOnDeinit();
     defer region.deinit();
     const arch = gguf_format.readArchitectureFromPrefix(region.data) orelse return;
-    if (std.mem.eql(u8, arch, "diffusion-gemma") or std.mem.eql(u8, arch, "qwen4exp") or std.mem.eql(u8, arch, inkling2_architecture)) {
+    if (std.mem.eql(u8, arch, "diffusion-gemma") or std.mem.eql(u8, arch, "diffusion_gemma") or std.mem.eql(u8, arch, "qwen4exp") or std.mem.eql(u8, arch, inkling2_architecture)) {
         manifest.config_model_arch = try manifest.allocator.dupe(u8, arch);
     } else if (manifest.gguf_projector_path != null and std.mem.eql(u8, arch, "gemma4")) {
         manifest.gguf_generator_gemma4 = true;
@@ -2803,8 +2807,9 @@ fn applyGgufSpecialTokenString(
         .string => |value| value,
         else => return,
     };
+    const replacement = allocator.dupe(u8, token) catch return;
     if (target.*.len > 0) allocator.free(target.*);
-    target.* = allocator.dupe(u8, token) catch return;
+    target.* = replacement;
 }
 
 fn findMetadataEntry(parsed: *const gguf_format.File, key: []const u8) ?*const gguf_format.MetadataEntry {

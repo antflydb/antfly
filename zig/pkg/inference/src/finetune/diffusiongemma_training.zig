@@ -286,6 +286,7 @@ fn copyTokenizerSidecar(io: std.Io, dir: std.Io.Dir, artifacts: *PublishedArtifa
 }
 
 fn exportTokenizer(io: std.Io, dir: std.Io.Dir, manifest: *const model_manifest.ModelManifest, sentencepiece: bool, artifacts: *PublishedArtifacts) !void {
+    if (manifest.chat_template) |template| try dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = template });
     inline for (.{ "vocab.txt", "tokenizer_config.json", "special_tokens_map.json" }, .{
         manifest.vocab_txt_path, manifest.tokenizer_config_path, manifest.special_tokens_map_path,
     }) |name, source| {
@@ -335,11 +336,17 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     defer dir.close(io);
     try exportTokenizer(io, dir, &manifest, loaded.sp != null, &artifacts);
     const encoding: PromptEncoding = .{ .limit = backbone.max_position_embeddings, .add_bos = manifest.add_bos_token, .bos = manifest.bos_token };
-    const projector_path = cfg.projector_path orelse manifest.gguf_projector_path;
-    if (cfg.projector_path == null) {
-        if (projector_path) |selected| try artifacts.verifyPath(selected);
-    }
-    const vision = if (projector_path) |selected| try ImageConditioning.init(a, selected, tokenizer) else null;
+    // An explicit projector can belong to a different managed installation.
+    // Authenticate it against its own receipt and retain the binding until export.
+    var external = if (cfg.projector_path) |path_override| try PublishedArtifacts.init(a, io, path_override, null) else null;
+    defer if (external) |*source| source.deinit();
+    const vision = if (cfg.projector_path orelse manifest.gguf_projector_path) |selected| blk: {
+        const source = if (external) |*override| override else &artifacts;
+        const pinned = try source.constructionPath(selected);
+        defer a.free(pinned);
+        try source.verifyPath(pinned);
+        break :blk try ImageConditioning.init(a, pinned, tokenizer);
+    } else null;
     defer if (vision) |v| v.source.close();
     var data = std.heap.ArenaAllocator.init(a);
     defer data.deinit();
@@ -379,7 +386,6 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
         const bytes = v.source.gguf.tensorStore().ggufArtifactBytes() orelse return error.InvalidCheckpoint;
         try dir.writeFile(io, .{ .sub_path = "mmproj.gguf", .data = bytes });
     }
-    if (manifest.chat_template) |template| try dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = template });
     const report = try std.json.Stringify.valueAlloc(a, .{
         .trainable = parameter_name,
         .parameters = weights.len,
@@ -399,6 +405,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     }, .{ .whitespace = .indent_2 });
     defer a.free(report);
     try dir.writeFile(io, .{ .sub_path = "report.json", .data = report });
+    if (external) |*source| try source.verify();
     try artifacts.verify();
     try stage.publish(destination);
     std.debug.print("DiffusionGemma trained {d} parameters in {d} updates. Eval NLL {d:.5} -> {d:.5}\n", .{ weights.len, trainer.identity().optimizer_step, before.mean(), after.mean() });
@@ -487,6 +494,8 @@ test "DiffusionGemma trainer discovers sibling projector and preserves SentenceP
     defer a.free(gguf);
     try source.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = gguf });
     try source.dir.writeFile(io, .{ .sub_path = "mmproj.gguf", .data = gguf });
+    try source.dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = "custom prompt" });
+    try source.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"add_bos_token\":false,\"add_eos_token\":true,\"chat_template\":\"fallback\"}" });
     // SentencePiece ModelProto with <unk> and "piece" and a BPE TrainerSpec.
     try source.dir.writeFile(io, .{ .sub_path = "tokenizer.model", .data = "\x0a\x09\x0a\x05<unk>\x18\x02\x0a\x07\x0a\x05piece\x12\x02\x18\x02" });
     try source.dir.writeFile(io, .{ .sub_path = "added_tokens.json", .data = "{\"<map>\":9}" });
@@ -506,6 +515,9 @@ test "DiffusionGemma trainer discovers sibling projector and preserves SentenceP
         for ([_][]const u8{ path, destination }, 0..) |model_path, i| {
             var man = try model_manifest.loadFromDir(a, model_path);
             defer man.deinit();
+            try std.testing.expect(man.add_bos_token); // Embedded GGUF flag takes precedence.
+            try std.testing.expect(man.add_eos_token);
+            try std.testing.expectEqualStrings("custom prompt", man.chat_template.?);
             var artifacts = try PublishedArtifacts.init(a, io, model_path, null);
             defer artifacts.deinit();
             var loaded = try tokenizer_loader.loadDiffusionGemma(a, model_path, &man, &artifacts);
