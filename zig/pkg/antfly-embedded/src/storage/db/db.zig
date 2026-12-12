@@ -147702,6 +147702,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
     const native = platform.env.getenvBool("ANTFLY_BENCH_DB_NATIVE");
     const group_limit = if (platform.env.getenv("ANTFLY_BENCH_DB_POSTING_LIMIT")) |value| try std.fmt.parseInt(usize, value, 10) else 0;
     if (group_limit != 0 and !native) return error.InvalidPostingGroupLimit;
+    if (platform.env.getenvBool("ANTFLY_BENCH_DB_ORDERED_READS") and group_limit != 256 * 1024) return error.InvalidPostingGroupLimit;
     if (native and (platform.env.getenv("ANTFLY_BENCH_DB_REBUILD") == null or frozen == null or owner_mode != null or builtin.os.tag != .linux)) return error.RequiresReadOnlyFrozenLinuxFixture;
     const pin_budget = if (platform.env.getenv("ANTFLY_BENCH_DB_PIN_BYTES")) |value| try std.fmt.parseInt(usize, value, 10) else 0;
     if (pin_budget != 0 and !native) return error.RequiresNativeRebuild;

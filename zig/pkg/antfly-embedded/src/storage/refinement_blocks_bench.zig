@@ -230,6 +230,9 @@ test "independent refinement block trace replay" {
     const rows = parsed.value.rows;
     if (rows == 0 or rows > 1_000_000) return error.BadRowCount;
     const column = if (std.c.getenv("ANTFLY_BENCH_COLUMN")) |v| std.meta.stringToEnum(Column, std.mem.span(v)) orelse return error.InvalidColumn else Column.refinement;
+    var plan_digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw, &plan_digest, .{});
+    std.debug.print("\nREFINE_PLAN sha256={s} column={s}\n", .{ std.fmt.bytesToHex(plan_digest, .lower), @tagName(column) });
     const row_bytes: usize = switch (column) {
         .directory => 12,
         .sign => 96,

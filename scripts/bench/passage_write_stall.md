@@ -2302,6 +2302,9 @@ The separate DB digest check covers the original scoring path only.
 
 The cold pass requires zero initial resident pages and verifies each
 touched block once across readers. The warm pass must hash zero bytes.
+`REFINE_PLAN` records the SHA-256 of the exact JSON bytes and the
+projected column. The replay verifier requires the matching plan and
+refinement column in every receipt.
 `REFINE_HASH` measures an additional resident CRC pass. Cold verification
 time includes faults and is summed across threads. RSS includes fixture
 creation. Report validation state bytes separately from process peak.
