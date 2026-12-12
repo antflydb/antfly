@@ -2279,12 +2279,17 @@ Open the verified file with the destination keyring, check indexed reads,
 then switch the service configuration to the new path. Keep the original
 file, its snapshots, and any older plaintext backups on protected storage
 through their retention period.
-The stripped macOS arm64 CLI `d97451129e97` migrated an AES-256-GCM
-destination from a plaintext standalone file after a simulated crash.
+The stripped macOS arm64 CLI `d97451129e97` converted a plaintext
+standalone file to AES-256-GCM after a simulated crash.
 The drill opened the replacement after removing the original and verified
 ranked document search, relational queries, and file integrity. Missing
 and incorrect keyrings failed on cold open. A repeat migration to the
 same output path preserved the original ciphertext.
+A separate run with that Debug package migrated 42.7 MiB of live payload
+across 256 synthetic documents in 2.31 seconds (18.5 MiB/s, 72 MiB peak
+RSS). The fixture disabled full-text indexing. The measurement covers
+conversion and publication. File integrity and three sampled document
+digests passed after reopening.
 [Standalone migration drill](e2e/antfly/test_lite_schema_handoff.py)
 
 ### Use independent Lite database and backup keys
