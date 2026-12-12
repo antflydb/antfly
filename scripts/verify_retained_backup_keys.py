@@ -1507,13 +1507,14 @@ def verify(copy, args, verified_sources, blob_reports=None):
         if args.max_input_bytes is not None and initial.st_size > args.max_input_bytes:
             return {"status": "unverified", "reason": "input_limit_exceeded"}
         deadline = time.monotonic() + args.timeout
-        observed = [(source_path, file_generation(initial))]
-        if managed or profile_generation is not None:
-            observed.append(recovery_generation(Path(keyring)))
+        observed = [
+            (source_path, file_generation(initial)),
+            recovery_generation(Path(keyring)),
+        ]
         if profile_generation is not None:
             observed.append(profile_generation)
         report = native_report(command, args.timeout)
-        if file_generation(source_path.stat()) != file_generation(initial):
+        if not current_generations(observed):
             return {"status": "unverified", "reason": "source_changed"}
         if fmt == "directory_key":
             if report["format"] != fmt:

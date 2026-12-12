@@ -331,6 +331,10 @@ def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_forma
 ):
     source = tmp_path / "image"
     source.write_bytes(b"retained ciphertext")
+    archive_keyring = tmp_path / "archive-keyring"
+    file_keyring = tmp_path / "file-keyring"
+    for keyring in (archive_keyring, file_keyring):
+        keyring.write_text("{}")
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
     manifest = tmp_path / "inventory.json"
     copy = dict(ref="copy:1", path=source.name, format="afe", sha256=digest)
@@ -365,7 +369,7 @@ def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_forma
     args = [
         str(manifest),
         "--archive-keyring",
-        "/archive-keyring",
+        str(archive_keyring),
         "--retiring-archive-cipher",
     ]
     assert retention.main([*args, "xchacha20-poly1305"]) == 0
@@ -376,7 +380,12 @@ def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_forma
     assert result["matched_archive_ciphers"] == ["aes256-gcm"]
     copy["format"] = "aflite"
     manifest.write_text(json.dumps(dict(version=1, copies=[copy])))
-    physical_args = ["--file-keyring", "/file-keyring", "--staging-dir", str(tmp_path)]
+    physical_args = [
+        "--file-keyring",
+        str(file_keyring),
+        "--staging-dir",
+        str(tmp_path),
+    ]
     assert retention.main([*args, "xchacha20-poly1305", *physical_args]) == 1
     assert (
         json.loads(capsys.readouterr().out)["copies"][0]["archive_cipher"]
@@ -1576,6 +1585,8 @@ def test_destruction_records_require_matching_stable_evidence(
         copies.append(
             dict(ref="later", format="afe", path=later.name, sha256=later_digest)
         )
+    keyring = tmp_path / "recovery"
+    keyring.write_text("{}")
 
     def native_scan(command, **kwargs):
         assert mode == "reappeared"
@@ -1597,7 +1608,7 @@ def test_destruction_records_require_matching_stable_evidence(
             "--destruction-records",
             str(records),
             "--archive-keyring",
-            "recovery",
+            str(keyring),
             "--retiring-key",
             "historic",
         ]
@@ -1617,11 +1628,17 @@ def test_destruction_records_require_matching_stable_evidence(
 
 
 @pytest.mark.parametrize("fmt", ["directory_key", "afe", "aflite"])
-def test_native_result_cannot_certify_a_replaced_file(tmp_path, monkeypatch, fmt):
+@pytest.mark.parametrize("replaced_input", ["copy", "keyring"])
+def test_native_result_cannot_certify_replaced_inputs(
+    tmp_path, monkeypatch, fmt, replaced_input
+):
     source = tmp_path / "copy"
     source.write_bytes(b"original")
+    keyring = tmp_path / "recovery.json"
+    keyring.write_text("{}")
+    original = source if replaced_input == "copy" else keyring
     replacement = tmp_path / "replacement"
-    replacement.write_bytes(source.read_bytes())
+    replacement.write_bytes(original.read_bytes())
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
     common = {"wrapping_key_id": "new-key"}
     object_id = "ab" * 16
@@ -1645,7 +1662,7 @@ def test_native_result_cannot_certify_a_replaced_file(tmp_path, monkeypatch, fmt
 
     def native_scan(command, **kwargs):
         if replacement.exists():
-            os.replace(replacement, source)
+            os.replace(replacement, original)
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(reports[fmt]))
 
     monkeypatch.setattr(retention.subprocess, "run", native_scan)
@@ -1653,9 +1670,9 @@ def test_native_result_cannot_certify_a_replaced_file(tmp_path, monkeypatch, fmt
         inventory=tmp_path / "inventory.json",
         retiring_keys={"old-key"},
         antfly="antfly",
-        file_keyring="file",
-        archive_keyring="archive",
-        directory_keyring="directory",
+        file_keyring=str(keyring),
+        archive_keyring=str(keyring),
+        directory_keyring=str(keyring),
         staging_dir=tmp_path,
         max_input_bytes=None,
         max_expanded_bytes=None,
@@ -1715,7 +1732,9 @@ def test_multiple_retiring_ids_are_checked_against_one_inventory(
         )
 
     monkeypatch.setattr(retention.subprocess, "run", native_scan)
-    common = [str(manifest), "--archive-keyring", "recovery.json"]
+    keyring = tmp_path / "recovery.json"
+    keyring.write_text("{}")
+    common = [str(manifest), "--archive-keyring", str(keyring)]
     assert retention.main([*common, "--retiring-key", "primary-id"]) == 0
     single = json.loads(capsys.readouterr().out)
     assert single["retiring_key"] == "primary-id"
@@ -1740,12 +1759,19 @@ def test_multiple_retiring_ids_are_checked_against_one_inventory(
     assert len(calls) == 2
 
 
-def test_inventory_rechecks_previous_copies_at_end(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("replaced_input", ["copy", "keyring"])
+def test_inventory_rechecks_previous_copies_at_end(
+    tmp_path, monkeypatch, capsys, replaced_input
+):
     first = tmp_path / "first.afe"
     second = tmp_path / "second.afe"
+    keyring = tmp_path / "recovery.json"
+    keyring.write_text("{}")
     replacement = tmp_path / "replacement"
-    for path in (first, second, replacement):
+    for path in (first, second):
         path.write_bytes(b"immutable version")
+    original = first if replaced_input == "copy" else keyring
+    replacement.write_bytes(original.read_bytes())
     digest = hashlib.sha256(first.read_bytes()).hexdigest()
     manifest = tmp_path / "retention.json"
     manifest.write_text(
@@ -1768,7 +1794,7 @@ def test_inventory_rechecks_previous_copies_at_end(tmp_path, monkeypatch, capsys
     def native_scan(command, **kwargs):
         path = command[command.index("--input") + 1]
         if path == second:
-            os.replace(replacement, first)
+            os.replace(replacement, original)
         return subprocess.CompletedProcess(
             command,
             0,
@@ -1788,7 +1814,7 @@ def test_inventory_rechecks_previous_copies_at_end(tmp_path, monkeypatch, capsys
             [
                 str(manifest),
                 "--archive-keyring",
-                "recovery.json",
+                str(keyring),
                 "--retiring-key",
                 "retiring-key",
             ]
@@ -1804,8 +1830,12 @@ def test_inventory_rechecks_previous_copies_at_end(tmp_path, monkeypatch, capsys
         "status": "unverified",
         "reason": "source_changed",
     }
-    assert retained["status"] == "requires_key"
-    assert retained["wrapping_key_id"] == "retiring-key"
+    if replaced_input == "keyring":
+        assert retained["status"] == "unverified"
+        assert retained["reason"] == "source_changed"
+    else:
+        assert retained["status"] == "requires_key"
+        assert retained["wrapping_key_id"] == "retiring-key"
 
 
 @pytest.mark.parametrize(

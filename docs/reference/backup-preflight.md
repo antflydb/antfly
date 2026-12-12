@@ -224,8 +224,10 @@ a verified record of destruction.
 Exit 1 means at least one verified
 copy still needs a listed retiring key. Exit 2 means the inventory is invalid
 or at least one copy could not be verified. The check revalidates each
-verified file's identity before reporting. A copy that changes during the
-audit is unverified even if its earlier native scan succeeded.
+verified copy and its recovery files before reporting. A change to the
+copy or its keyring during the audit makes the result unverified even if
+the native scan succeeded. This applies to keyrings supplied on the
+command line or through a recovery profile.
 The per-copy results preserve known dependencies even when another copy
 fails. Repeat `--retiring-key` to check multiple key IDs or known aliases
 in a single inventory scan. A single-ID report contains `retiring_key`.
