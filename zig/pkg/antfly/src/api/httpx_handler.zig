@@ -3808,6 +3808,7 @@ pub const AntflyApiHandler = struct {
                 error.InvalidRestoreStagingCommand, error.RestoreSourceProofMissing, error.InvalidBackupArtifactPath => textResponse(ctx, 400, "invalid restore source proof"),
                 error.RestoreStagingScopeChanged, error.BackupArtifactIntegrityMismatch, error.BackupSealMismatch => textResponse(ctx, 409, "restore owner or artifact changed"),
                 error.Canceled, error.Cancelled => textResponse(ctx, 408, "restore operation canceled"),
+                error.NativeBackupRestoreKeyringUnavailable => jsonResponse(ctx, 503, source_errors.owner_key_unavailable_response),
                 else => textResponse(ctx, 503, "restore owner operation must be retried"),
             };
         };

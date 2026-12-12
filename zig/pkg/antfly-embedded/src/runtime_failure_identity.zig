@@ -1109,6 +1109,7 @@ const mappings = [_]Mapping{
     .{ .status = .extension_owned_object, .err = error.ExtensionOwnedObject },
     .{ .status = .invalid_native_backup_origin, .err = error.InvalidNativeBackupOrigin },
     .{ .status = .native_backup_origin_mismatch, .err = error.NativeBackupOriginMismatch },
+    .{ .status = .native_backup_restore_keyring_unavailable, .err = error.NativeBackupRestoreKeyringUnavailable },
     .{ .status = .table_transition_active, .err = error.TableTransitionActive },
     .{ .status = .invalid_external_decision_owner, .err = error.InvalidExternalDecisionOwner },
     .{ .status = .external_transaction_decision_required, .err = error.ExternalTransactionDecisionRequired },
@@ -1559,6 +1560,7 @@ test "schema owner observation preserves exact conflict and runtime recovery fai
         error.SchemaValidationRuntimeRecoveryRequired,
         error.InvalidNativeBackupOrigin,
         error.NativeBackupOriginMismatch,
+        error.NativeBackupRestoreKeyringUnavailable,
     }) |err| {
         const failure = failureFromError(err, .storage_owner, abi.abi_version, 1);
         try std.testing.expect(failure.status != .internal);

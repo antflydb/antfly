@@ -1122,6 +1122,7 @@ pub const Status = enum(u32) {
     corrupt_input = 1168,
     unavailable = 1169,
     invalid_managed_apply_identity = 1170,
+    native_backup_restore_keyring_unavailable = 1171,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

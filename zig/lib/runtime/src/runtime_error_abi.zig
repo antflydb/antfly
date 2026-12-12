@@ -35,11 +35,11 @@ test "proved aborted graph policy denial retains its stable boundary identity" {
 test "identified batch failures preserve meaning across API and data callbacks" {
     const unsupported = statusFromError(error.IdentifiedBatchUnsupported);
     try std.testing.expectEqual(@backingInt(Code.unsupported), unsupported.code);
-    try std.testing.expectEqual(@as(c_int, 1230), unsupported.detail);
+    try std.testing.expectEqual(@as(c_int, 1235), unsupported.detail);
     try std.testing.expectEqual(error.IdentifiedBatchUnsupported, errorFromStatus(unsupported));
     const conflict = statusFromError(error.RequestConflict);
     try std.testing.expectEqual(@backingInt(Code.conflict), conflict.code);
-    try std.testing.expectEqual(@as(c_int, 1231), conflict.detail);
+    try std.testing.expectEqual(@as(c_int, 1236), conflict.detail);
     try std.testing.expectEqual(error.RequestConflict, errorFromStatus(conflict));
 }
 
@@ -1365,6 +1365,7 @@ pub const Detail = enum(c_int) {
     remote_unavailable = 1262,
     invalid_lsm_wal_cipher = 1263,
     lsm_directory_write_cipher_mismatch = 1264,
+    native_backup_restore_keyring_unavailable = 1265,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2428,6 +2429,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.RemoteUnavailable => status(.unavailable, .remote_unavailable),
         error.InvalidLsmWalCipher => status(.invalid_argument, .invalid_lsm_wal_cipher),
         error.LsmDirectoryWriteCipherMismatch => status(.invalid_argument, .lsm_directory_write_cipher_mismatch),
+        error.NativeBackupRestoreKeyringUnavailable => status(.retryable, .native_backup_restore_keyring_unavailable),
         error.RestoreJobCapacityExceeded => status(.unavailable, .restore_job_capacity_exceeded),
         error.RestoreJobRecordTooLarge => status(.invalid_argument, .restore_job_record_too_large),
         error.TooManyRestoreTables => status(.invalid_argument, .too_many_restore_tables),
@@ -3725,6 +3727,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .remote_unavailable => "RemoteUnavailable",
         .invalid_lsm_wal_cipher => "InvalidLsmWalCipher",
         .lsm_directory_write_cipher_mismatch => "LsmDirectoryWriteCipherMismatch",
+        .native_backup_restore_keyring_unavailable => "NativeBackupRestoreKeyringUnavailable",
         .restore_job_capacity_exceeded => "RestoreJobCapacityExceeded",
         .restore_job_record_too_large => "RestoreJobRecordTooLarge",
         .too_many_restore_tables => "TooManyRestoreTables",
@@ -4169,12 +4172,12 @@ test "signed native restore admission refusal retains its exact callback identit
     const rejected = error.NativeRestoreManifestRequired;
     const wire = statusFromErrorWithFallback(rejected, error.RestoreJobPersistenceUnavailable);
     try std.testing.expectEqual(@backingInt(Code.unavailable), wire.code);
-    try std.testing.expectEqual(@as(c_int, 1255), wire.detail);
+    try std.testing.expectEqual(@as(c_int, 1258), wire.detail);
     try std.testing.expectEqual(rejected, errorFromStatus(wire));
 }
 
 test "native archive streaming preserves retryable callback identities" {
-    for ([_]anyerror{ error.BackupWriteCipherPolicyMismatch, error.RemoteUnavailable }, 1258..) |failure, detail| {
+    for ([_]anyerror{ error.BackupWriteCipherPolicyMismatch, error.RemoteUnavailable }, 1261..) |failure, detail| {
         const wire = statusFromError(failure);
         try std.testing.expectEqual(@backingInt(Code.unavailable), wire.code);
         try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
@@ -4751,7 +4754,7 @@ test "materialized view mutation rejection retains exact runtime boundary identi
 test "dependent catalog objects retain their conflict across runtime callbacks" {
     const result = statusFromError(error.SqlDependentObjectsExist);
     try std.testing.expectEqual(@backingInt(Code.conflict), result.code);
-    try std.testing.expectEqual(@as(c_int, 1232), result.detail);
+    try std.testing.expectEqual(@as(c_int, 1237), result.detail);
     try std.testing.expectEqual(error.SqlDependentObjectsExist, errorFromStatus(result));
 }
 
@@ -5050,10 +5053,17 @@ test "native lock recovery receives the external decision conflict across archiv
 test "checkpoint rollout errors retain their behavior and identity across runtime callbacks" {
     const errors = [_]anyerror{ error.CheckpointLeaderUnavailable, error.InvalidCheckpointActivation, error.InvalidCheckpointVerifier, error.CheckpointActivationChanged, error.CheckpointPolicyAlreadyActivated, error.IncompleteCheckpointActivation, error.InvalidCheckpointProofPolicy, error.CheckpointProofDowngrade };
     const codes = [_]Code{ .unavailable, .invalid_argument, .invalid_argument, .conflict, .conflict, .conflict, .conflict, .forbidden };
-    for (errors, codes, 1242..) |err, code, detail| {
+    for (errors, codes, 1245..) |err, code, detail| {
         const wire = statusFromError(err);
         try std.testing.expectEqual(@backingInt(code), wire.code);
         try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
         try std.testing.expectEqual(err, errorFromStatus(wire));
     }
+}
+
+test "native backup recovery key waits retain their runtime boundary identity" {
+    const wire = statusFromError(error.NativeBackupRestoreKeyringUnavailable);
+    try std.testing.expectEqual(@backingInt(Code.retryable), wire.code);
+    try std.testing.expectEqual(@as(c_int, 1265), wire.detail);
+    try std.testing.expectEqual(error.NativeBackupRestoreKeyringUnavailable, errorFromStatus(wire));
 }

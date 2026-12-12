@@ -4332,7 +4332,12 @@ store ID, and envelope digest in the rollout evidence. Check that the voter
 reopens and serves with a healthy quorum before stopping the next one.
 Rewrapping the live copies leaves original envelopes in retained native
 backups. Keep the historical key available to the recovery identity while
-any retained backup still requires it.
+any retained backup still requires it. If that key is unavailable during a
+native restore, `GET /restore/jobs/{job_id}` reports
+`NativeBackupRestoreKeyringUnavailable` in `error` as the last retry reason.
+The destination remains unpublished. Once the authorized recovery identity
+can unwrap the historical key, the same job resumes from durable progress
+and clears the diagnostic on success.
 
 The stripped macOS arm64 CLI `e7d6a85f7ffa` rewrapped both table envelopes
 on all three voters for document and indexed relational tables. Each
@@ -4343,7 +4348,11 @@ backup after removing the original table. The recovery keyring supplied
 the historical key while creating destination stores with the new active
 key. After removing the historical key from the live keyring and cold
 restarting all data voters, ranked document search and relational index
-lookups returned the restored data.
+lookups returned the restored data. A repeat with the stripped macOS arm64
+CLI `0fd2b8092bd4` withheld the historical key during restore. Both jobs
+reported the key wait while every data endpoint kept the table unpublished.
+Each job completed the same attempt after the key became available and
+cleared the diagnostic on success.
 [QuePaxa rotation and restore drill](e2e/antfly/test_backup_restore.py)
 
 #### Migrating a plaintext Raft table to QuePaxa by backup and restore
@@ -5547,7 +5556,10 @@ The Kubernetes operator in Colony turns encryption policy into cluster
 configuration.
 It selects storage classes, mounts key references, schedules backup and restore
 drills, and coordinates migration or rotation one voter at a time. Quorum
-health and successful Antfly verification gate the next voter.
+health and successful Antfly verification gate the next voter. Use a stable
+restore idempotency key across Kubernetes Job retries and retain the Antfly
+job ID. The operator can report a key wait as a recoverable condition and
+continue observing that job after access is restored.
 
 Colony owns hosted volumes, snapshots, buckets, KMS, workload and recovery
 identities, and cloud retention. The backup writer and recovery identity

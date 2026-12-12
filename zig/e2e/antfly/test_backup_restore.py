@@ -3254,7 +3254,9 @@ def test_three_by_three_cluster_backup_restore_through_metadata_public_api(
     _three_by_three_cluster_backup_restore(three_by_three_backup_cluster)
 
 
-def _restore_fresh_tables(cluster, session, repository, *, request_key):
+def _restore_fresh_tables(
+    cluster, session, repository, *, request_key, before_wait=None
+):
     def admit_restore():
         for base in cluster.metadata_public_urls:
             response = session.post(
@@ -3272,17 +3274,24 @@ def _restore_fresh_tables(cluster, session, repository, *, request_key):
     job_id = wait_until(admit_restore, timeout_s=45, interval_s=0.25)
     assert job_id is not None, cluster.debug_logs()
 
-    def restore_result():
+    def read_job():
         for base in cluster.metadata_public_urls:
             response = session.get(f"{base}/restore/jobs/{job_id}", timeout=3)
             if response.status_code in (404, 503):
                 continue
-            job = _check_response(response)
-            if job["phase"] in ("succeeded", "failed", "cancelled"):
-                return job
+            return _check_response(response)
         return None
 
-    completed = wait_until(restore_result, timeout_s=120, interval_s=0.25)
+    terminal = ("succeeded", "failed", "cancelled")
+    if before_wait is not None:
+        before_wait(read_job, terminal)
+
+    completed = wait_until(
+        read_job,
+        ready_when=lambda job: job is not None and job["phase"] in terminal,
+        timeout_s=120,
+        interval_s=0.25,
+    )
     assert completed and completed["phase"] == "succeeded", (
         f"restore={completed!r}\n{cluster.debug_logs()}"
     )
@@ -3711,11 +3720,42 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 candidate.write_text(json.dumps(contents))
                 candidate.replace(next_primary_ring)
 
-            replace_keyring(recovery_ring)
+            waiting_job = None
+
+            def supply_historical_key_after_rejection(read_job, terminal):
+                nonlocal waiting_job
+
+                def missing_key_observed():
+                    job = read_job()
+                    assert job is None or job["phase"] not in terminal, job
+                    if (
+                        job
+                        and job.get("error") == "NativeBackupRestoreKeyringUnavailable"
+                    ):
+                        return job
+                    return None
+
+                waiting_job = wait_until(
+                    missing_key_observed, timeout_s=45, interval_s=0.25
+                )
+                assert waiting_job, cluster.debug_logs()
+                assert waiting_job["phase"] == "running", waiting_job
+                for base in cluster.data_api_urls:
+                    response = session.get(f"{base}/tables/{table}", timeout=5)
+                    assert response.status_code == 404, response.text
+                replace_keyring(recovery_ring)
+
             try:
                 restored = _restore_fresh_tables(
-                    cluster, session, repository, request_key="rewrapped-table-recovery"
+                    cluster,
+                    session,
+                    repository,
+                    request_key="rewrapped-table-recovery",
+                    before_wait=supply_historical_key_after_rejection,
                 )
+                assert waiting_job is not None
+                assert restored["attempt_id"] == waiting_job["attempt_id"], restored
+                assert "error" not in restored, restored
                 assert restored["result"]["committed_table_count"] == 1, restored
                 assert wait_until(
                     lambda: cluster.refresh_table_identity(table), timeout_s=30

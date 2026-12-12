@@ -121,7 +121,8 @@ fn openSourceDecoder(alloc: std.mem.Allocator, env: Environment, target: *db.DB,
         .start_index_workers = false,
         .start_optional_runtimes = false,
     };
-    const logical_key = artifact.format == .native and directory_owner.* == null and
+    const archived_primary = directory_owner.* != null;
+    const logical_key = artifact.format == .native and !archived_primary and
         try restoreFilePresent(alloc, env.io, path, @import("antfly_local_sources").common_directory_key.basename);
     if (artifact.format == .portable or logical_key) {
         if (protection) |key| {
@@ -130,8 +131,8 @@ fn openSourceDecoder(alloc: std.mem.Allocator, env: Environment, target: *db.DB,
             opts.primary_backend.lsm.directory_key.?.owner = directory_owner.*.?;
         } else if (logical_key) return error.LsmDirectoryKeyRequired;
     } else if (directory_owner.*) |owner| {
-        const primary = target.core.primary_store_owner.lsmBackend() orelse return error.LsmDirectoryKeyRequired;
-        const mounted = primary.directoryKeyForRead() orelse return error.LsmDirectoryKeyRequired;
+        const primary = target.core.primary_store_owner.lsmBackend() orelse return error.NativeBackupRestoreKeyringUnavailable;
+        const mounted = primary.directoryKeyForRead() orelse return error.NativeBackupRestoreKeyringUnavailable;
         // Use the mounted provider's retained keys with the verified source
         // owner. The target's owner identity and its write policy stay local.
         opts.primary_backend.lsm.directory_key = .{ .io = mounted.io, .provider = mounted.provider, .owner = owner };
@@ -143,7 +144,10 @@ fn openSourceDecoder(alloc: std.mem.Allocator, env: Environment, target: *db.DB,
         null;
     defer if (vectors) |view| view.release();
     if (vectors) |view| opts.restore_source_vector_storage = view.storage();
-    return db.DB.open(alloc, path, opts);
+    return db.DB.open(alloc, path, opts) catch |err| {
+        if (archived_primary and err == error.Unavailable) return error.NativeBackupRestoreKeyringUnavailable;
+        return err;
+    };
 }
 
 /// Build a source decoder once per scope, using the existing generation
@@ -2183,7 +2187,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
             _ = try native_backup.writeFileDurable(std.testing.io, path, bytes);
         }
         _ = try native_backup.writeFileDurable(std.testing.io, keyring_path, "{\"active\":\"destination\",\"keys\":[" ++ target_entry ++ "]}");
-        try std.testing.expectError(error.Unavailable, executeResident(alloc, &target, env, resume_request, .{}));
+        try std.testing.expectError(error.NativeBackupRestoreKeyringUnavailable, executeResident(alloc, &target, env, resume_request, .{}));
         _ = try native_backup.writeFileDurable(std.testing.io, keyring_path, keyring);
     }
     // Repository restores publish retained artifacts and projection records

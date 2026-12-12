@@ -1178,7 +1178,11 @@ pub const ApiHttpClient = struct {
             422 => return @import("restore_source_errors.zig").decodeOwnerFailure(self.alloc, response.body),
             413 => return error.InvalidBackupRequest,
             408, 504 => return error.Timeout,
-            404, 503 => return error.RestoreValidationPending,
+            503 => return if (std.mem.eql(u8, response.body, @import("restore_source_errors.zig").owner_key_unavailable_response))
+                error.NativeBackupRestoreKeyringUnavailable
+            else
+                error.RestoreValidationPending,
+            404 => return error.RestoreValidationPending,
             else => return error.UnexpectedHttpStatus,
         }
         const parsed = try std.json.parseFromSlice(@import("restore_owner.zig").Response, self.alloc, response.body, .{});
@@ -6615,6 +6619,8 @@ fn consumerTests() type {
             executor.body = "";
             executor.status = 503;
             try std.testing.expectError(error.RestoreValidationPending, client.fetchRestoreOwner("http://owner", 22, "docs", request, .{}));
+            executor.body = @import("restore_source_errors.zig").owner_key_unavailable_response;
+            try std.testing.expectError(error.NativeBackupRestoreKeyringUnavailable, client.fetchRestoreOwner("http://owner", 22, "docs", request, .{}));
             executor.status = 408;
             try std.testing.expectError(error.Timeout, client.fetchRestoreOwner("http://owner", 22, "docs", request, .{}));
             executor.status = 409;

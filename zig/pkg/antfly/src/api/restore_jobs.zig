@@ -2307,14 +2307,10 @@ pub const Store = struct {
             });
         }
 
-        if (std.mem.eql(u8, err_name, "RestoreStagingYield") or std.mem.eql(u8, err_name, "RestoreStagingWait")) {
-            // Cooperative pages and readiness waits must not write running ->
-            // queued -> running on every turn. Those extra consensus/fsync
-            // barriers dominate small restores on high-latency disks and
-            // inflate failure backoff attempts.
-            // The actual progress has already been durably checkpointed.
-            const encoded = try alloc.dupe(u8, current);
-            errdefer alloc.free(encoded);
+        const key_wait = std.mem.eql(u8, err_name, "NativeBackupRestoreKeyringUnavailable");
+        if (std.mem.eql(u8, err_name, "RestoreStagingYield") or std.mem.eql(u8, err_name, "RestoreStagingWait") or key_wait) {
+            // Cooperative pages and readiness waits reuse the current attempt.
+            // Persist the key wait once so an operator can see what to supply.
             self.compactPendingFullyLocked();
             try self.pending.ensureUnusedCapacity(self.alloc, 1);
             try self.continuations.ensureUnusedCapacity(self.alloc, 1);
@@ -2323,6 +2319,11 @@ pub const Store = struct {
                 .dispatch_sequence = try self.allocateDispatchSequenceLocked(),
                 .not_before_ms = nowMillis() +| (std.math.divCeil(u64, retry_delay_ns, std.time.ns_per_ms) catch std.math.maxInt(u64)),
             };
+            const encoded = if (key_wait and !std.mem.eql(u8, parsed.value.last_error orelse "", err_name))
+                try self.updateLocked(alloc, parsed.value, .{ .phase = .running, .last_error = err_name })
+            else
+                try alloc.dupe(u8, current);
+            errdefer alloc.free(encoded);
             self.continuations.putAssumeCapacity(parsed.value.job_id, .{ .attempt_id = parsed.value.attempt_id, .pending = pending });
             try self.insertPendingSortedLocked(pending);
             return encoded;
@@ -4631,7 +4632,7 @@ test "delayed replicated restore refresh cannot regress a running job" {
     var store = Store.initWithIo(std.testing.allocator, std.testing.io);
     defer store.deinit();
     var incompatible = persistence.persistence();
-    incompatible.version += 1;
+    incompatible.version = ReplicatedPersistence.work_authority_version + 1;
     try std.testing.expectError(
         error.UnsupportedVersion,
         incompatible.load(std.testing.allocator),
@@ -4868,8 +4869,26 @@ test "restore cooperative continuations preserve checkpoints without replicated 
         try std.testing.expect((try store.beginAttempt(alloc, job_id, &attempt)) == null);
     }
     try std.testing.expectEqual(writes, persistence.put_calls);
-    const yielded = try store.retryRunning(alloc, worker.value, "RestoreStagingYield", 60 * std.time.ns_per_s);
-    alloc.free(yielded);
+    const key_wait = "NativeBackupRestoreKeyringUnavailable";
+    const waiting = try store.retryRunning(alloc, worker.value, key_wait, 0);
+    defer alloc.free(waiting);
+    const waiting_job = try std.json.parseFromSlice(JobState, alloc, waiting, .{});
+    defer waiting_job.deinit();
+    try std.testing.expectEqual(Phase.running, waiting_job.value.phase);
+    try std.testing.expectEqualStrings(key_wait, waiting_job.value.last_error.?);
+    try std.testing.expectEqual(@as(u64, 3), waiting_job.value.rewrite_progress.round);
+    try std.testing.expectEqual(writes + 1, persistence.put_calls);
+    const waiting_pending = try store.takePendingIds(alloc, 1);
+    defer alloc.free(waiting_pending);
+    try std.testing.expectEqualSlices(u64, &.{job_id}, waiting_pending);
+    var attempt: u64 = 0;
+    const resumed = (try store.beginAttempt(alloc, job_id, &attempt)).?;
+    defer alloc.free(resumed.encoded);
+    try std.testing.expectEqual(worker.value.attempt_id, attempt);
+    const still_waiting = try store.retryRunning(alloc, worker.value, key_wait, 60 * std.time.ns_per_s);
+    defer alloc.free(still_waiting);
+    try std.testing.expectEqualStrings(waiting, still_waiting);
+    try std.testing.expectEqual(writes + 1, persistence.put_calls);
     try std.testing.expect(store.nextPendingDelayMs().? > 0);
     const pending = try store.takePendingIds(alloc, 1);
     defer alloc.free(pending);

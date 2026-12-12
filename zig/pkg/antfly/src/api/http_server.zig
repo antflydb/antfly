@@ -547,6 +547,7 @@ fn restoreRetryDelayNs(err: anyerror, job_id: u64, attempt_id: u64) u64 {
     return switch (err) {
         error.RestoreStagingYield => 10 * std.time.ns_per_ms,
         error.RestoreStagingWait => restore_staging_wait_ns,
+        error.NativeBackupRestoreKeyringUnavailable => restore_repository_retry_max_ms * std.time.ns_per_ms,
         else => restoreRepositoryRetryDelayNs(job_id, attempt_id),
     };
 }
@@ -26907,6 +26908,7 @@ pub const ApiHttpServer = struct {
         return switch (err) {
             error.RestoreStagingYield => error.RestoreStagingYield,
             error.RestoreStagingWait => error.RestoreStagingWait,
+            error.NativeBackupRestoreKeyringUnavailable => error.NativeBackupRestoreKeyringUnavailable,
             // Routing gaps also occur during global validation and cutover,
             // after the rewrite driver has handed off. Their durable owner
             // progress is still resumable within this same attempt.
@@ -31779,7 +31781,7 @@ pub const ApiHttpServer = struct {
                         return error.RestoreJobFenced;
                 }
                 const failure = switch (err) {
-                    error.StorageOwnerAdmissionPending, error.ReadUnavailable, error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired, error.RaftBatchWriteOutcomeUnknown, error.DeadlineExceeded, error.CatalogGenerationChanged, error.NativeBackupRestoreKeyringUnavailable, error.BackupRepositoryEpochChanged, error.BackupAttestationPolicyUnavailable, error.BackupAttestationPolicyChanged, error.BackupAttestationProviderUnavailable => error.RestoreStagingWait,
+                    error.StorageOwnerAdmissionPending, error.ReadUnavailable, error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired, error.RaftBatchWriteOutcomeUnknown, error.DeadlineExceeded, error.CatalogGenerationChanged, error.BackupRepositoryEpochChanged, error.BackupAttestationPolicyUnavailable, error.BackupAttestationPolicyChanged, error.BackupAttestationProviderUnavailable => error.RestoreStagingWait,
                     else => err,
                 };
                 try self.handleRestoreExecutionFailure(state, failure);
@@ -32713,7 +32715,8 @@ fn restoreJobErrorIsRetryable(err: anyerror) bool {
     return err == error.BackupRepositoryBusy or
         err == error.RestoreStagingYield or
         err == error.RestoreStagingWait or
-        err == error.RestoreValidationPending;
+        err == error.RestoreValidationPending or
+        err == error.NativeBackupRestoreKeyringUnavailable;
 }
 
 fn restoreJobFailureRequiresRecovery(begin_established: bool, err: anyerror) bool {
