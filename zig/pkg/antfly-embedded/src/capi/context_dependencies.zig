@@ -134,8 +134,9 @@ fn executeRequest(ptr: *anyopaque, alloc: std.mem.Allocator, db: *db_mod.DB, req
     if (ctx.cypherRequest(alloc, request_json)) return executeCypher(alloc, root, db, name, request_json, k);
     if (ctx.sqlRequest(alloc, request_json)) return executeSql(alloc, root, db, request_json, k);
     try h.query_api.validateStoragePublicQueryRequest(alloc, request_json);
-    var semantic = @import("db.zig").LiteSemanticResolver{ .handle = root };
-    var owned = try h.query_api.parsePublicQueryRequest(alloc, if (root.lite_profile == .native) semantic.resolver() else null, name, request_json);
+    var semantic = @import("db.zig").LiteSemanticResolver{ .handle = root, .embeds = root.lite_profile == .native };
+    defer semantic.deinit();
+    var owned = try h.query_api.parsePublicQueryRequest(alloc, semantic.resolver(), name, request_json);
     defer owned.deinit(alloc);
     owned.req.include_stored = true;
     owned.req.include_all_fields = true;

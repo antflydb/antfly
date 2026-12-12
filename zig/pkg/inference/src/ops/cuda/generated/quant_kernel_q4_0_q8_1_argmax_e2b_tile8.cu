@@ -15,7 +15,7 @@
 // Dev-only generated kernel candidate from graph/quant_kernel_compiler.zig.
 // plan_id=cuda/q4_0/rows_1/argmax/mmv
 // kernel_id=antfly_q4_0_q8_1_argmax_rows_stage1_tile8_v1
-// production_baseline=termite_linear_q4_0_q8_1_f32_tile4+termite_argmax_last_row_f32
+// production_baseline=antfly_linear_q4_0_q8_1_f32_tile4+antfly_argmax_last_row_f32
 // production_enabled=false
 // Runtime-wired E2B candidate behind ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX;
 // production stays disabled until exact-token and full-chain benchmark gates pass.

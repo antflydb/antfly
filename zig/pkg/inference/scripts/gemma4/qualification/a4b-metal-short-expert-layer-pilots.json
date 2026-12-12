@@ -1,0 +1,558 @@
+{
+  "short-expert-layer": {
+    "host": "Wolfspider",
+    "package": {
+      "sha256": "a550b43b6324f0c03741e0b78126ca7d0b25f206e79f57dbe132c931c71b9449",
+      "revision": "41fba9fd6683f17784a7db045ae1ed868ad31a1b",
+      "compiler": "0.17.0"
+    },
+    "runs": [
+      {
+        "case": "original",
+        "arm": "control",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 5.653094582958147,
+        "diagnostics": [
+          "+2026-12-09T00:47:45Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": true,
+        "timings": {
+          "load_model": 246,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 5195,
+          "total": 5446,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4769,
+          "decode_inner": 425,
+          "text_decode_inner": 0,
+          "total_inner": 5446
+        },
+        "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c"
+      },
+      {
+        "case": "original",
+        "arm": "tiled",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 10.548199207987636,
+        "diagnostics": [
+          "+2026-12-09T00:47:51Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "MoE shader probe: tiled=1 fixed=0 compiled=1",
+          "MoE shader probe: tiled=1 fixed=0 compiled=1",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": false,
+        "timings": {
+          "load_model": 5143,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4957,
+          "total": 10105,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4516,
+          "decode_inner": 440,
+          "text_decode_inner": 0,
+          "total_inner": 10105
+        },
+        "output_sha256": "6de0e45f3ebf99216c0f015fc1164936dda519917995056f372bfc411075b784"
+      },
+      {
+        "case": "original",
+        "arm": "fixed",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 10.14723708294332,
+        "diagnostics": [
+          "+2026-12-09T00:48:02Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "MoE shader probe: tiled=0 fixed=1 compiled=1",
+          "MoE shader probe: tiled=0 fixed=1 compiled=1",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": true,
+        "timings": {
+          "load_model": 5119,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4773,
+          "total": 9897,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4341,
+          "decode_inner": 431,
+          "text_decode_inner": 0,
+          "total_inner": 9897
+        },
+        "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c"
+      },
+      {
+        "case": "original",
+        "arm": "trace-control",
+        "cap": 2,
+        "code": 0,
+        "fresh_s": 4.706098333001137,
+        "diagnostics": [
+          "+2026-12-09T00:48:13Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": true,
+        "timings": {
+          "load_model": 195,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4373,
+          "total": 4573,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4320,
+          "decode_inner": 53,
+          "text_decode_inner": 0,
+          "total_inner": 4573
+        },
+        "output_sha256": "bba00daeb009c4874eff5399a904d2c057cce3135250a24c64430a669b7ba3b8"
+      },
+      {
+        "case": "original",
+        "arm": "trace-tiled",
+        "cap": 2,
+        "code": 0,
+        "fresh_s": 4.84761599986814,
+        "diagnostics": [
+          "+2026-12-09T00:48:18Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "MoE shader probe: tiled=1 fixed=0 compiled=1",
+          "MoE shader probe: tiled=1 fixed=0 compiled=1",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": true,
+        "timings": {
+          "load_model": 189,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4441,
+          "total": 4635,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4389,
+          "decode_inner": 51,
+          "text_decode_inner": 0,
+          "total_inner": 4635
+        },
+        "output_sha256": "bba00daeb009c4874eff5399a904d2c057cce3135250a24c64430a669b7ba3b8"
+      },
+      {
+        "case": "original",
+        "arm": "trace-fixed",
+        "cap": 2,
+        "code": 0,
+        "fresh_s": 4.7408246248960495,
+        "diagnostics": [
+          "+2026-12-09T00:48:23Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "MoE shader probe: tiled=0 fixed=1 compiled=1",
+          "MoE shader probe: tiled=0 fixed=1 compiled=1",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": true,
+        "timings": {
+          "load_model": 185,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4401,
+          "total": 4591,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4349,
+          "decode_inner": 51,
+          "text_decode_inner": 0,
+          "total_inner": 4591
+        },
+        "output_sha256": "bba00daeb009c4874eff5399a904d2c057cce3135250a24c64430a669b7ba3b8"
+      }
+    ],
+    "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "scope": "Preliminary shader substitutions in the existing 41fba9fd66 package. A fresh production package is needed before default promotion.",
+    "capture_checks": {
+      "896": {
+        "tiled": {
+          "ids": true,
+          "router_weights": true,
+          "scaled_weights": true,
+          "scatter": false
+        },
+        "fixed": {
+          "ids": true,
+          "router_weights": true,
+          "scaled_weights": true,
+          "scatter": true
+        }
+      },
+      "166": {
+        "tiled": {
+          "ids": true,
+          "router_weights": true,
+          "scaled_weights": true,
+          "scatter": false
+        },
+        "fixed": {
+          "ids": true,
+          "router_weights": true,
+          "scaled_weights": true,
+          "scatter": true
+        }
+      }
+    }
+  },
+  "fixed-eight-scatter-repeat": {
+    "host": "Wolfspider",
+    "package": {
+      "sha256": "a550b43b6324f0c03741e0b78126ca7d0b25f206e79f57dbe132c931c71b9449",
+      "revision": "41fba9fd6683f17784a7db045ae1ed868ad31a1b",
+      "compiler": "0.17.0"
+    },
+    "runs": [
+      {
+        "case": "original",
+        "arm": "control",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 5.2603419160004705,
+        "diagnostics": [
+          "+2026-12-09T00:49:20Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": true,
+        "timings": {
+          "load_model": 197,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4785,
+          "total": 4987,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4344,
+          "decode_inner": 441,
+          "text_decode_inner": 0,
+          "total_inner": 4987
+        },
+        "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c"
+      },
+      {
+        "case": "original",
+        "arm": "fixed",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 5.167293583974242,
+        "diagnostics": [
+          "+2026-12-09T00:49:26Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "MoE shader probe: tiled=0 fixed=1 compiled=1",
+          "MoE shader probe: tiled=0 fixed=1 compiled=1",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": true,
+        "timings": {
+          "load_model": 188,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4760,
+          "total": 4952,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4319,
+          "decode_inner": 440,
+          "text_decode_inner": 0,
+          "total_inner": 4952
+        },
+        "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c"
+      },
+      {
+        "case": "original",
+        "arm": "fixed",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 5.16937491693534,
+        "diagnostics": [
+          "+2026-12-09T00:49:32Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "MoE shader probe: tiled=0 fixed=1 compiled=1",
+          "MoE shader probe: tiled=0 fixed=1 compiled=1",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": true,
+        "timings": {
+          "load_model": 190,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4761,
+          "total": 4956,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4320,
+          "decode_inner": 440,
+          "text_decode_inner": 0,
+          "total_inner": 4956
+        },
+        "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c"
+      },
+      {
+        "case": "original",
+        "arm": "control",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 5.108728375053033,
+        "diagnostics": [
+          "+2026-12-09T00:49:37Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": true,
+        "timings": {
+          "load_model": 197,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4755,
+          "total": 4957,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4325,
+          "decode_inner": 430,
+          "text_decode_inner": 0,
+          "total_inner": 4957
+        },
+        "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c"
+      },
+      {
+        "case": "alternate",
+        "arm": "control",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 5.154588625067845,
+        "diagnostics": [
+          "+2026-12-09T00:49:43Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "exact": true,
+        "timings": {
+          "load_model": 201,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4771,
+          "total": 4977,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4338,
+          "decode_inner": 433,
+          "text_decode_inner": 0,
+          "total_inner": 4977
+        },
+        "output_sha256": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8"
+      },
+      {
+        "case": "alternate",
+        "arm": "fixed",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 5.0977495410479605,
+        "diagnostics": [
+          "+2026-12-09T00:49:49Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "MoE shader probe: tiled=0 fixed=1 compiled=1",
+          "MoE shader probe: tiled=0 fixed=1 compiled=1",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "exact": true,
+        "timings": {
+          "load_model": 196,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4749,
+          "total": 4949,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4309,
+          "decode_inner": 439,
+          "text_decode_inner": 0,
+          "total_inner": 4949
+        },
+        "output_sha256": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8"
+      },
+      {
+        "case": "alternate",
+        "arm": "fixed",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 5.069028457859531,
+        "diagnostics": [
+          "+2026-12-09T00:49:55Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "MoE shader probe: tiled=0 fixed=1 compiled=1",
+          "MoE shader probe: tiled=0 fixed=1 compiled=1",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "exact": true,
+        "timings": {
+          "load_model": 188,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4755,
+          "total": 4948,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4314,
+          "decode_inner": 440,
+          "text_decode_inner": 0,
+          "total_inner": 4948
+        },
+        "output_sha256": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8"
+      },
+      {
+        "case": "alternate",
+        "arm": "control",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 5.168574874987826,
+        "diagnostics": [
+          "+2026-12-09T00:50:00Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "exact": true,
+        "timings": {
+          "load_model": 200,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4789,
+          "total": 4995,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4348,
+          "decode_inner": 441,
+          "text_decode_inner": 0,
+          "total_inner": 4995
+        },
+        "output_sha256": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8"
+      }
+    ],
+    "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "scope": "Preliminary shader substitutions in the existing 41fba9fd66 package. A fresh production package is needed before default promotion."
+  },
+  "prefill_medians_ms": {
+    "original": {
+      "control": 4334.5,
+      "fixed": 4319.5
+    },
+    "alternate": {
+      "control": 4343.0,
+      "fixed": 4311.5
+    }
+  },
+  "device_directory_checks": {
+    "host": "Wolfspider",
+    "shapes": [
+      1,
+      166,
+      896
+    ],
+    "fixtures": [
+      "uniform",
+      "skew"
+    ],
+    "schedules": [
+      "split",
+      "tiled"
+    ],
+    "checked": [
+      "expert runs",
+      "forward routes",
+      "inverse routes",
+      "projection tiles",
+      "gather rows",
+      "scaled weights",
+      "scatter order",
+      "fixed-eight output"
+    ]
+  }
+}

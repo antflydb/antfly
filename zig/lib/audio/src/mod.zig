@@ -810,7 +810,8 @@ fn decodeInterleavedMp4(allocator: std.mem.Allocator, audio_bytes: []const u8) !
 }
 
 fn decodeInterleavedMp4PureZig(allocator: std.mem.Allocator, audio_bytes: []const u8) !AudioInterleaved {
-    const demuxed = mp4.demux(allocator, audio_bytes) catch |err| switch (err) {
+    const control = work_control.current();
+    const demuxed = @import("antfly_media").mp4_audio.demuxControlled(allocator, audio_bytes, .{ .context = control.context, .check_fn = control.check_fn }) catch |err| switch (err) {
         error.UnsupportedAudioFormat => null,
         else => return err,
     };

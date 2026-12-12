@@ -585,9 +585,15 @@ pub const KvPool = struct {
     }
 
     pub fn readEncodedToken(self: *const KvPool, id: block.KvBlockId, layer_index: usize, token_offset: usize) !EncodedTokenRow {
+        return self.readEncodedTokens(id, layer_index, token_offset, 1);
+    }
+
+    /// Contiguous immutable rows in one layer of one host page. Readers can
+    /// widen F16 directly without sharing the pool's mutable decode scratch.
+    pub fn readEncodedTokens(self: *const KvPool, id: block.KvBlockId, layer_index: usize, token_offset: usize, count: usize) !EncodedTokenRow {
         const entry = self.storage(id) orelse return error.InvalidBlockId;
         if (layer_index >= self.config.num_layers_packed) return error.InvalidLayerIndex;
-        if (token_offset >= self.config.page_size_tokens) return error.InvalidTokenOffset;
+        if (token_offset >= self.config.page_size_tokens or count == 0 or count > self.config.page_size_tokens - token_offset) return error.InvalidTokenOffset;
         if (!self.config.store_cpu_bytes) return error.KvBytesUnavailable;
 
         const key_byte_start = self.keyTokenByteOffset(layer_index, token_offset);
@@ -595,8 +601,8 @@ pub const KvPool = struct {
         const key_row_bytes = self.bytesPerKeyTokenRow();
         const value_row_bytes = self.bytesPerValueTokenRow();
         return .{
-            .k_bytes = entry.k_data[key_byte_start..][0..key_row_bytes],
-            .v_bytes = entry.v_data[value_byte_start..][0..value_row_bytes],
+            .k_bytes = entry.k_data[key_byte_start..][0 .. count * key_row_bytes],
+            .v_bytes = entry.v_data[value_byte_start..][0 .. count * value_row_bytes],
         };
     }
 

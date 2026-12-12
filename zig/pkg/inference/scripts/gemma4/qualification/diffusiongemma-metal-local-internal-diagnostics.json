@@ -1,0 +1,509 @@
+{
+  "scope": "Earlier native and pinned-fork comparisons using the same verified BF16 checkpoint on the local M4 Max internal SSD. Most launches had other workloads at a measured endpoint. The figures are diagnostics and functional checks. The native loaded-generation timer and the fork ready-through-exit interval use different boundaries.",
+  "checkpoint_and_packages": {
+    "host": "local M4 Max",
+    "assets": [
+      {
+        "asset": "generators/diffusiongemma/model.gguf",
+        "size": 50540836096,
+        "sha256": "e7f31d2c3be95fab113bbf7ee6b42241e21e457403de19b84f4efb11f835a066"
+      },
+      {
+        "asset": "generators/diffusiongemma/mmproj.gguf",
+        "size": 1194827616,
+        "sha256": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e"
+      },
+      {
+        "asset": "antfly",
+        "size": 68029848,
+        "sha256": "dab92a928b70afb57c69ad30231161733c19a57a3d61a896d5f404c2a75b78b4"
+      },
+      {
+        "asset": "antfly-fork-raw-media",
+        "size": 17169960,
+        "sha256": "3e6f295ad2e80d14fc44be1686eec606cdb26ba8bf288bbc1429124889541ed6"
+      },
+      {
+        "asset": "invoice.png",
+        "size": 29689,
+        "sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e"
+      },
+      {
+        "asset": "invoice-request.json",
+        "size": 2301,
+        "sha256": "fa4a7138155bb16a78908878ada8cff86e7a079b19e9a6439688a4d59d58e9eb"
+      }
+    ]
+  },
+  "workloads": {
+    "invoice": {
+      "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+      "native_first_pass_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+      "scope": "One fresh-process raw-file pair, fork then native, with the same warm-file procedure.",
+      "runs": [
+        {
+          "engine": "fork",
+          "code": 0,
+          "fresh_s": 471.429540708,
+          "ready_s": 279.39850137499997,
+          "first_output_s": 450.689461458,
+          "first_commit_s": 450.689461458,
+          "max_rss_bytes": 27724988416,
+          "warm_s": 6.986344750000001,
+          "other_compute_before": [
+            {
+              "pid": 33761,
+              "cpu_pct": 99.1,
+              "name": "zig"
+            }
+          ],
+          "other_compute_after": [
+            {
+              "pid": 36380,
+              "cpu_pct": 99.8,
+              "name": "zig"
+            }
+          ],
+          "stats": {
+            "prompt_n": "287",
+            "predicted_n": "15",
+            "prompt_prepare_ms": "0.773",
+            "wall_ms": "171291.137",
+            "decode_ms": "171285.653",
+            "blocks": "1",
+            "steps": "2",
+            "canvas": "256",
+            "n_ctx": "1024"
+          },
+          "correct_answer": true,
+          "placement": "31/31"
+        },
+        {
+          "engine": "native",
+          "code": 0,
+          "fresh_s": 65.20993937499998,
+          "ready_s": null,
+          "first_output_s": 64.774874125,
+          "first_commit_s": 64.669667,
+          "max_rss_bytes": 7795539968,
+          "warm_s": 7.343687332999991,
+          "other_compute_before": [
+            {
+              "pid": 36380,
+              "cpu_pct": 99.4,
+              "name": "zig"
+            }
+          ],
+          "other_compute_after": [
+            {
+              "pid": 36380,
+              "cpu_pct": 99.2,
+              "name": "zig"
+            }
+          ],
+          "correct_answer": true,
+          "output_sha256": "fd3ce82c0ec56ec2f6fae383f914e46129431552342ce5ee8f1e7765458d1536",
+          "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+          "exact": true,
+          "timing": {
+            "peak_cuda_owned_device_buffer_bytes": null,
+            "peak_metal_owned_tensor_bytes": 10332590320,
+            "peak_process_rss_bytes": 7795539968,
+            "architecture": "diffusion-gemma",
+            "prompt_tokens": 287,
+            "output_tokens": 15,
+            "committed_blocks": 1,
+            "decoder_passes": 2,
+            "finish_reason": "eos",
+            "load_and_prompt_ns": 13552441000,
+            "media_projection_ns": 5006974000,
+            "prompt_prefill_ns": 19694439000,
+            "refinement_ns": 31422204000,
+            "committed_block_encode_ns": 0,
+            "request_ns": 51119172000,
+            "total_ns": 64671613000,
+            "first_commit_ns": 64669667000,
+            "first_visible_ns": 64671033000
+          }
+        }
+      ]
+    },
+    "video": {
+      "fixtures": {
+        "forward": {
+          "name": "red-yellow-green-blue.mp4",
+          "sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+          "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+          "first_pass_sha256": "85cc9744262a31133198bba1ad6440e771a9ce4d9876414cae61937c9611b097",
+          "output_ids": [
+            100,
+            45518,
+            107,
+            101,
+            818,
+            2390,
+            7913,
+            528,
+            1900,
+            659,
+            236787,
+            108,
+            236770,
+            236761,
+            4855,
+            107,
+            236778,
+            236761,
+            24369,
+            107,
+            236800,
+            236761,
+            7086,
+            107,
+            236812,
+            236761,
+            9595
+          ],
+          "colors": [
+            "red",
+            "yellow",
+            "green",
+            "blue"
+          ]
+        },
+        "reverse": {
+          "name": "blue-green-yellow-red.mp4",
+          "sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+          "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+          "first_pass_sha256": "3072b2a4b8d9f9cc4887d286560bf15736c970048207556b5c12ce035a004564",
+          "output_ids": [
+            100,
+            45518,
+            107,
+            101,
+            818,
+            2390,
+            7913,
+            528,
+            1900,
+            659,
+            236787,
+            108,
+            236770,
+            236761,
+            9595,
+            107,
+            236778,
+            236761,
+            7086,
+            107,
+            236800,
+            236761,
+            24369,
+            107,
+            236812,
+            236761,
+            4855
+          ],
+          "colors": [
+            "blue",
+            "green",
+            "yellow",
+            "red"
+          ]
+        }
+      },
+      "scope": "Opposite-order raw-media repeats on local M4 Max. Waits until the local process census is clear before each fresh process. End-of-run census marks contention without hiding it. Hashes are verified on the same BF16 model, projector, and media files. Native histories use the same frozen answers and the fork receives the verified 307 prompt IDs and raw MP4.",
+      "runs": [
+        {
+          "engine": "fork",
+          "code": 0,
+          "fresh_s": 450.03188791599996,
+          "ready_s": 259.34247308299996,
+          "first_output_s": 425.602019208,
+          "first_commit_s": 425.602019208,
+          "max_rss_bytes": 26983727104,
+          "warm_s": 7.882061833000023,
+          "other_compute_before": [
+            {
+              "pid": 91246,
+              "cpu_pct": 8.0,
+              "name": "antfly"
+            },
+            {
+              "pid": 91278,
+              "cpu_pct": 28.7,
+              "name": "antfly"
+            }
+          ],
+          "other_compute_after": [
+            {
+              "pid": 93094,
+              "cpu_pct": 99.7,
+              "name": "zig"
+            },
+            {
+              "pid": 93336,
+              "cpu_pct": 100.0,
+              "name": "zig"
+            }
+          ],
+          "colors": [
+            "red",
+            "yellow",
+            "green",
+            "blue"
+          ],
+          "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+          "placement": "31/31",
+          "ready_through_exit_s": 190.689414833,
+          "case": "forward",
+          "clear_endpoint_census": false
+        },
+        {
+          "engine": "native",
+          "code": 0,
+          "fresh_s": 71.81049216600013,
+          "ready_s": null,
+          "first_output_s": 71.71525554100003,
+          "first_commit_s": 71.690171,
+          "max_rss_bytes": 10074963968,
+          "warm_s": 7.858148667000023,
+          "other_compute_before": [],
+          "other_compute_after": [],
+          "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+          "output_sha256": "549215e4d64ad6ee3e460a90fac1429b0c918df9bc9ee8f0cd8b5646d2cce563",
+          "frozen_output": true,
+          "colors": [
+            "red",
+            "yellow",
+            "green",
+            "blue"
+          ],
+          "timing": {
+            "peak_cuda_owned_device_buffer_bytes": null,
+            "peak_metal_owned_tensor_bytes": 10344485104,
+            "peak_process_rss_bytes": 10074963968,
+            "architecture": "diffusion-gemma",
+            "prompt_tokens": 307,
+            "output_tokens": 27,
+            "committed_blocks": 1,
+            "decoder_passes": 3,
+            "finish_reason": "eos",
+            "load_and_prompt_ns": 9817391000,
+            "media_projection_ns": 2757333000,
+            "prompt_prefill_ns": 16563341000,
+            "refinement_ns": 45309212000,
+            "committed_block_encode_ns": 0,
+            "request_ns": 61873493000,
+            "total_ns": 71690884000,
+            "first_commit_ns": 71690171000,
+            "first_visible_ns": 71690642000
+          },
+          "loaded_plus_media_s": 64.630826,
+          "case": "forward",
+          "clear_endpoint_census": true
+        },
+        {
+          "engine": "native",
+          "code": 0,
+          "fresh_s": 83.25030983300007,
+          "ready_s": null,
+          "first_output_s": 82.78189020800005,
+          "first_commit_s": 82.757025,
+          "max_rss_bytes": 10115907584,
+          "warm_s": 8.592198499999995,
+          "other_compute_before": [],
+          "other_compute_after": [
+            {
+              "pid": 96627,
+              "cpu_pct": 99.1,
+              "name": "zig"
+            }
+          ],
+          "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+          "output_sha256": "fa7c3aed1f7ce9ff1c6c87504a6bd1aea9aef63db91158f385d3c0af01bc3d6a",
+          "frozen_output": true,
+          "colors": [
+            "blue",
+            "green",
+            "yellow",
+            "red"
+          ],
+          "timing": {
+            "peak_cuda_owned_device_buffer_bytes": null,
+            "peak_metal_owned_tensor_bytes": 10344485104,
+            "peak_process_rss_bytes": 10115907584,
+            "architecture": "diffusion-gemma",
+            "prompt_tokens": 307,
+            "output_tokens": 27,
+            "committed_blocks": 1,
+            "decoder_passes": 3,
+            "finish_reason": "eos",
+            "load_and_prompt_ns": 11916158000,
+            "media_projection_ns": 2766156000,
+            "prompt_prefill_ns": 18485235000,
+            "refinement_ns": 52355471000,
+            "committed_block_encode_ns": 0,
+            "request_ns": 70841725000,
+            "total_ns": 82757883000,
+            "first_commit_ns": 82757025000,
+            "first_visible_ns": 82757576000
+          },
+          "loaded_plus_media_s": 73.607881,
+          "case": "reverse",
+          "clear_endpoint_census": false
+        },
+        {
+          "engine": "fork",
+          "code": 0,
+          "fresh_s": 624.973444709,
+          "ready_s": 255.33013866700003,
+          "first_output_s": 584.757507459,
+          "first_commit_s": 584.757507459,
+          "max_rss_bytes": 27379023872,
+          "warm_s": 7.819932375000008,
+          "other_compute_before": [],
+          "other_compute_after": [
+            {
+              "pid": 1763,
+              "cpu_pct": 83.6,
+              "name": "zig"
+            },
+            {
+              "pid": 2095,
+              "cpu_pct": 72.7,
+              "name": "zig"
+            },
+            {
+              "pid": 2465,
+              "cpu_pct": 78.9,
+              "name": "zig"
+            },
+            {
+              "pid": 2586,
+              "cpu_pct": 58.2,
+              "name": "zig"
+            },
+            {
+              "pid": 2706,
+              "cpu_pct": 96.6,
+              "name": "zig"
+            },
+            {
+              "pid": 2968,
+              "cpu_pct": 89.2,
+              "name": "zig"
+            }
+          ],
+          "colors": [
+            "blue",
+            "green",
+            "yellow",
+            "red"
+          ],
+          "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+          "placement": "31/31",
+          "ready_through_exit_s": 369.64330604199995,
+          "case": "reverse",
+          "clear_endpoint_census": false
+        }
+      ]
+    },
+    "two_block_text": {
+      "prompt": "Write a detailed 500-word explanation of how a log-structured merge tree handles writes, flushes, compaction, reads and tombstones. Use complete sentences.",
+      "prompt_sha256": "15132a898f72091a99c9fe852617e17319f510376c58154c1fb50f475ea09bdf",
+      "runs": [
+        {
+          "engine": "native",
+          "code": 0,
+          "fresh_s": 572.6548827500001,
+          "ready_s": null,
+          "first_output_s": 292.8492161250001,
+          "first_commit_s": 292.82163,
+          "max_rss_bytes": 8348286976,
+          "warm_s": 7.915276042000187,
+          "other_compute_before": [],
+          "other_compute_after": [
+            {
+              "pid": 8045,
+              "cpu_pct": 100.7,
+              "name": "zig"
+            }
+          ],
+          "timing": {
+            "peak_cuda_owned_device_buffer_bytes": null,
+            "peak_metal_owned_tensor_bytes": 10338898160,
+            "peak_process_rss_bytes": 8348286976,
+            "architecture": "diffusion-gemma",
+            "prompt_tokens": 45,
+            "output_tokens": 512,
+            "committed_blocks": 2,
+            "decoder_passes": 28,
+            "finish_reason": "length",
+            "load_and_prompt_ns": 7750015000,
+            "media_projection_ns": 0,
+            "prompt_prefill_ns": 11119652000,
+            "refinement_ns": 533792178000,
+            "committed_block_encode_ns": 19802727000,
+            "request_ns": 564719298000,
+            "total_ns": 572469313000,
+            "first_commit_ns": 292821630000,
+            "first_visible_ns": 292823199000
+          },
+          "prompt_matches": true,
+          "output_tokens": 512,
+          "output_sha256": "29f8311f2363043d5d61363a5a3734c1831f2b7cef7ee70577a1c46eb551d228",
+          "block_sha256": [
+            "3df58e31184c5b85579b45ece6845a7affa10505c5acec39e3e755c20788b811",
+            "5ce671ce437de52d2f4f66b749d13c29907158690f52f562d4d6179dfdc36d4e"
+          ],
+          "loaded_s": 564.719298,
+          "clear_endpoint_census": false
+        },
+        {
+          "engine": "fork",
+          "code": 0,
+          "fresh_s": 824.9557987909998,
+          "ready_s": 248.06316391600058,
+          "first_output_s": 491.2196446660005,
+          "first_commit_s": 491.2196446660005,
+          "max_rss_bytes": 23121248256,
+          "warm_s": 8.077201292000154,
+          "other_compute_before": [],
+          "other_compute_after": [
+            {
+              "pid": 29562,
+              "cpu_pct": 86.2,
+              "name": "zig"
+            },
+            {
+              "pid": 33063,
+              "cpu_pct": 99.8,
+              "name": "zig"
+            }
+          ],
+          "commits": [
+            "C 0 \"<|channel>thought\\n<channel|>A log-structured merge tree (LSM-tree) is a data structure designed to provide high-write throughput by transforming random writes into sequential operations. Unlike traditional B-trees, which perform in-place updates, LSM-trees treat all incoming data as immutable appends, making them ideal for write-heavy workloads in databases.\\n\\n### The Write Process\\nThe write process begins with an in-memory component typically called a MemTable. When a write request arrives, the data is first recorded in a Write-Ahead Log (WAL) on disk to ensure durability; if the system crashes, the WAL can reconstruct the MemTable. Simultaneously, the data is inserted into the MemTable, which is usually implemented as a balanced binary search tree or a skip list. Because the MemTable resides in RAM, the write operation is extremely fast. Once the MemTable reaches a predefined size threshold, it is \\\"flushed\\\" to disk. During this flush, the sorted data is written to an immutable file known as a Sorted String Table (SSTable). Because these SSTables are immutable and sorted by key, they can be written using sequential I/O, which maximizes disk performance.\\n\\n### Compaction\\nOver time, multiple SSTables accumulate on the\"",
+            "C 1 \"<|channel>thought\\n<channel|>A log-structured merge tree (LSM-tree) is a data structure designed to provide high-write throughput by transforming random writes into sequential operations. Unlike traditional B-trees, which perform in-place updates, LSM-trees treat all incoming data as immutable appends, making them ideal for write-heavy workloads in databases.\\n\\n### The Write Process\\nThe write process begins with an in-memory component typically called a MemTable. When a write request arrives, the data is first recorded in a Write-Ahead Log (WAL) on disk to ensure durability; if the system crashes, the WAL can reconstruct the MemTable. Simultaneously, the data is inserted into the MemTable, which is usually implemented as a balanced binary search tree or a skip list. Because the MemTable resides in RAM, the write operation is extremely fast. Once the MemTable reaches a predefined size threshold, it is \\\"flushed\\\" to disk. During this flush, the sorted data is written to an immutable file known as a Sorted String Table (SSTable). Because these SSTables are immutable and sorted by key, they can be written using sequential I/O, which maximizes disk performance.\\n\\n### Compaction\\nOver time, multiple SSTables accumulate on the disk, leading to fragmentation and redundant versions of the same key. To manage this, the LSM-tree performs a process called compaction. During compaction, the system reads multiple SSTables and merges their contents into a new, larger SSTable. In this merge process, the system identifies the most recent version of any given key and discards older versions. This background process is crucial for reclaiming disk space and ensuring that the number of files the system must search during a read remains manageable.\\n\\n### Read Operations\\nReads in an LSM-tree are generally more complex than writes because the requested data might reside in the MemTable or among various SSTables. To locate a key, the system first checks the MemTable. If the key is not found, the system searches the SSTables, typically starting with the most recent ones. To avoid scanning every SSTable, LSM-trees utilize Bloom filters and indexes. A Bloom filter is a probabilistic data structure that can quickly determine if a key is definitely not in an SSTable, allowing the system to skip unnecessary disk seeks. If the Bloom filter indicates the key might exist, the system performs a binary search within the SSTable to retrieve the specific value.\\n\\n### Tombstones and Deletes\\nSince SSTables are immutable, the system cannot simply\""
+          ],
+          "placement": "31/31",
+          "stats": {
+            "prompt_n": "45",
+            "predicted_n": "512",
+            "prompt_prepare_ms": "1.012",
+            "wall_ms": "530669.389",
+            "decode_ms": "530585.987",
+            "blocks": "2",
+            "steps": "24",
+            "canvas": "256",
+            "n_ctx": "1024"
+          },
+          "ready_through_exit_s": 576.8926348749992,
+          "clear_endpoint_census": false
+        }
+      ],
+      "scope": "Opposite-order repeat on the local M4 Max. The same checkpoint and request use 45 prompt IDs and a 512-token cap. Compare fresh-process and first-commit measurements. Report the engines\u2019 internal phase boundaries separately. The native run must preserve the frozen 512 IDs and both block hashes. A local process census guards the start of each run."
+    }
+  }
+}

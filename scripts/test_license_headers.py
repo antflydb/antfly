@@ -89,7 +89,7 @@ class LicenseHeaderTests(unittest.TestCase):
             self.assertEqual(policy.group_for(name, "all"), "apache")
         self.assertEqual(
             policy.group_for(
-                "zig/pkg/antfly/src/storage/hot_standby/primary.zig", "all"
+                "zig/pkg/antfly/src/replication/hot_standby/primary.zig", "all"
             ),
             "apache",
         )
@@ -158,7 +158,12 @@ class LicenseHeaderTests(unittest.TestCase):
         for name in ("glide_activation", "glide_attention", "glide_delta"):
             with self.subTest(kernel=name):
                 source = (root / f"prototypes/{name}.cu").read_bytes()
-                pin = (root / f"{name}.ptx").read_bytes().split(b"\n", 1)[0]
+                image = (
+                    root
+                    / "families/qwen35/glide"
+                    / f"{name.removeprefix('glide_')}.ptx"
+                )
+                pin = image.read_bytes().split(b"\n", 1)[0]
                 self.assertEqual(
                     pin,
                     b"// source-sha256: " + hashlib.sha256(source).hexdigest().encode(),

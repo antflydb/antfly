@@ -816,7 +816,7 @@ fn encoderForwardTensorWhole(
     // Large encoder matrices benefit from the backend's bounded F16 mirrors
     // of quantized weights. Keep incremental decoding on its original path.
     const eager_mirrors = if (comptime build_options.enable_metal)
-        cb.kind() == .metal and @import("../backends/metal_runtime.zig").appleSimdgroupFeatureEnabled("TERMITE_METAL_FLORENCE2_ENCODER_MIRRORS", true)
+        cb.kind() == .metal and @import("../backends/metal_runtime.zig").appleSimdgroupFeatureEnabled("ANTFLY_METAL_FLORENCE2_ENCODER_MIRRORS", true)
     else
         false;
     if (eager_mirrors) cb.preferEagerQuantMirrors(true);
@@ -4308,11 +4308,11 @@ fn readProfileEnabled() bool {
 }
 
 fn florenceMetalFramesEnabled() bool {
-    return !platform.env.getenvBool("TERMITE_FLORENCE2_METAL_DISABLE_FRAMES");
+    return !platform.env.getenvBool("ANTFLY_FLORENCE2_METAL_DISABLE_FRAMES");
 }
 
 fn florenceMetalStageFramesEnabled() bool {
-    return !platform.env.getenvBool("TERMITE_FLORENCE2_METAL_DISABLE_STAGE_FRAMES");
+    return !platform.env.getenvBool("ANTFLY_FLORENCE2_METAL_DISABLE_STAGE_FRAMES");
 }
 
 const Submission = @import("../execution/submission.zig").Scope;
@@ -4328,13 +4328,13 @@ fn beginFlorenceMetalFrame(cb: *const ComputeBackend, regime: ops.DecoderRuntime
 fn florenceDecoderStageFrameProfilingEnabled(cb: *const ComputeBackend) bool {
     return cb.kind() == .metal and
         readProfileEnabled() and
-        platform.env.getenvBool("TERMITE_FLORENCE2_METAL_PROFILE_DECODER_STAGE_FRAMES");
+        platform.env.getenvBool("ANTFLY_FLORENCE2_METAL_PROFILE_DECODER_STAGE_FRAMES");
 }
 
 fn florenceVisionOpFrameProfilingEnabled(cb: *const ComputeBackend) bool {
     return cb.kind() == .metal and
         readProfileEnabled() and
-        platform.env.getenvBool("TERMITE_FLORENCE2_METAL_PROFILE_VISION_OP_FRAMES");
+        platform.env.getenvBool("ANTFLY_FLORENCE2_METAL_PROFILE_VISION_OP_FRAMES");
 }
 
 fn profileFlorenceVisionOpFrameBoundary(

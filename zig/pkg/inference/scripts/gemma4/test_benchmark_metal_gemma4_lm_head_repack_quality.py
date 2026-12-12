@@ -199,17 +199,17 @@ class EvidenceContractTests(unittest.TestCase):
             os.environ,
             {
                 "HOME": "/safe-home",
-                "TERMITE_METAL_ENABLE_LM_HEAD_Q4_REPACK": "q4_k",
+                "ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK": "q4_k",
                 "UNRELATED_SECRET": "secret",
             },
             clear=True,
         ):
             env = quality.clean_environment(
-                {"TERMITE_METAL_DUMP_GENERATE_LOGITS_F32": "/tmp/out"}
+                {"ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32": "/tmp/out"}
             )
         self.assertEqual("/safe-home", env["HOME"])
-        self.assertEqual("/tmp/out", env["TERMITE_METAL_DUMP_GENERATE_LOGITS_F32"])
-        self.assertNotIn("TERMITE_METAL_ENABLE_LM_HEAD_Q4_REPACK", env)
+        self.assertEqual("/tmp/out", env["ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32"])
+        self.assertNotIn("ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK", env)
         self.assertNotIn("UNRELATED_SECRET", env)
 
     def test_file_provenance_detects_rewrites(self) -> None:

@@ -1,0 +1,98 @@
+{
+  "host": "Spiderbeetle",
+  "native_package": {
+    "sha256": "dd718949d5802c1a2133531d964442b7fcfad2af5472675e0f96148377b79c91",
+    "revision": "28a9eefd86bb750d1a0167d6e2d56e763d04abc6",
+    "compiler": "0.17.0"
+  },
+  "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+  "runs": [
+    {
+      "arm": "native",
+      "prompt_tokens": 870,
+      "output_tokens": 512,
+      "code": 0,
+      "fresh_s": 52.483227875,
+      "prefill_ms": 18950,
+      "decode_ms": 32777,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+      "residency": "mode=streamed budget_mb=2048 kv_mb=512 safety_mb=64 expert_slots=8",
+      "peak_rss_bytes": 570195968,
+      "trial": 0,
+      "exact": true
+    },
+    {
+      "arm": "pinned",
+      "prompt_tokens": 870,
+      "output_tokens": 512,
+      "code": 0,
+      "fresh_s": 92.69831787499999,
+      "prefill_ms": 23657.19,
+      "decode_ms": 29424.8,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+      "placement": [
+        "31/31 GPU layers reported",
+        "CPU_Mapped tensors",
+        "3,681.76 MiB CPU_REPACK"
+      ],
+      "peak_rss_bytes": 12653887488,
+      "trial": 0,
+      "exact": true
+    },
+    {
+      "arm": "pinned",
+      "prompt_tokens": 870,
+      "output_tokens": 512,
+      "code": 0,
+      "fresh_s": 79.73917095799999,
+      "prefill_ms": 21320.25,
+      "decode_ms": 25359.06,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+      "placement": [
+        "31/31 GPU layers reported",
+        "CPU_Mapped tensors",
+        "3,681.76 MiB CPU_REPACK"
+      ],
+      "peak_rss_bytes": 13723680768,
+      "trial": 1,
+      "exact": true
+    },
+    {
+      "arm": "native",
+      "prompt_tokens": 870,
+      "output_tokens": 512,
+      "code": 0,
+      "fresh_s": 42.75314104200001,
+      "prefill_ms": 12059,
+      "decode_ms": 29753,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+      "residency": "mode=streamed budget_mb=2048 kv_mb=512 safety_mb=64 expert_slots=8",
+      "peak_rss_bytes": 371654656,
+      "trial": 1,
+      "exact": true
+    }
+  ],
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "scope": "Two opposite-order 870-input, 512-output comparisons on 16 GiB Spiderbeetle. Antfly used the default 2 GiB streamed weight budget, a 512 MiB KV budget, eight expert slots, and the opt-in parallel RMS path. Pinned llama.cpp used automatic fitting.",
+  "native_environment": {
+    "TERMITE_METAL_ENABLE_A4B_PARALLEL_RMS_NORM": "1"
+  },
+  "sustained_medians": {
+    "native": {
+      "prefill_ms": 15504.5,
+      "decode_ms": 31265.0,
+      "fresh_s": 47.618184458500004,
+      "peak_rss_bytes": 470925312.0
+    },
+    "pinned": {
+      "prefill_ms": 22488.72,
+      "decode_ms": 27391.93,
+      "fresh_s": 86.21874441649999,
+      "peak_rss_bytes": 13188784128.0
+    }
+  }
+}

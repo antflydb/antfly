@@ -162,7 +162,7 @@ def run_filtered_suite(
     subchecks: dict[str, dict[str, Any]] = {}
     for test_filter in FULL_PARITY_FILTERS:
         env = dict(base_env)
-        env["TERMITE_CUDA_PARITY_TEST_FILTER"] = test_filter
+        env["ANTFLY_CUDA_PARITY_TEST_FILTER"] = test_filter
         subchecks[test_filter] = run_command(
             f"full-parity-{test_filter}",
             argv,
@@ -319,8 +319,8 @@ def main() -> int:
         "--verbose",
     ]
     required_env = dict(os.environ)
-    required_env.pop("TERMITE_CUDA_PARITY_TEST_FILTER", None)
-    required_env["TERMITE_REQUIRE_CUDA_TESTS"] = "1"
+    required_env.pop("ANTFLY_CUDA_PARITY_TEST_FILTER", None)
+    required_env["ANTFLY_REQUIRE_CUDA_TESTS"] = "1"
 
     checks: dict[str, dict[str, Any]] = {}
     checks["embedded_artifacts"] = run_command(
@@ -352,7 +352,7 @@ def main() -> int:
     }
     for tool, (test_filter, extra) in sanitizer_specs.items():
         tool_env = dict(required_env)
-        tool_env["TERMITE_CUDA_PARITY_TEST_FILTER"] = test_filter
+        tool_env["ANTFLY_CUDA_PARITY_TEST_FILTER"] = test_filter
         checks[tool] = run_command(
             tool,
             [

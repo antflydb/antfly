@@ -249,6 +249,7 @@ pub const Sparse3DOutputLayout = enum {
 pub const NativeArchHint = enum {
     none,
     whisper,
+    parakeet,
     clip,
     clap,
     florence,
@@ -676,6 +677,14 @@ pub const ModelManifest = struct {
         return self.model_type == .generator and
             std.mem.eql(u8, self.config_model_arch, "qwen3_5") and
             self.hasCapability("lightonocr3");
+    }
+
+    pub fn hasLightOnOcr3GgufProjector(self: *const ModelManifest) bool {
+        return self.isLightOnOcr3() and self.usesGgufWeights() and self.gguf_projector_path != null;
+    }
+
+    pub fn hasQwen3VlGgufProjector(self: *const ModelManifest) bool {
+        return self.isQwen3VlGgufBundle() and self.usesGgufWeights() and self.gguf_projector_path != null;
     }
 
     /// Readers whose vision and text decoder execute through generation,
@@ -2376,7 +2385,7 @@ fn applyImplicitModelTypeHints(manifest: *ModelManifest, model_dir_path: []const
         return;
     }
 
-    if (manifest.native_arch_hint == .whisper) {
+    if (manifest.native_arch_hint == .whisper or manifest.native_arch_hint == .parakeet) {
         manifest.model_type = .transcriber;
         manifest.model_type_origin = .config;
         return;
@@ -3234,6 +3243,8 @@ fn parseConfigJson(manifest: *ModelManifest, allocator: std.mem.Allocator, json_
                 manifest.bert_model_type = .distilbert;
             } else if (std.mem.eql(u8, s, "whisper")) {
                 manifest.native_arch_hint = .whisper;
+            } else if (@import("parakeet.zig").isParakeetModel(s)) {
+                manifest.native_arch_hint = .parakeet;
             } else if (std.mem.eql(u8, s, "florence2") or
                 std.mem.eql(u8, s, "florence-2") or
                 std.mem.startsWith(u8, s, "florence"))
@@ -3404,6 +3415,8 @@ fn parseListingConfigJson(manifest: *ModelManifest, allocator: std.mem.Allocator
             manifest.model_type_origin = .config;
             if (std.mem.eql(u8, s, "whisper")) {
                 manifest.native_arch_hint = .whisper;
+            } else if (@import("parakeet.zig").isParakeetModel(s)) {
+                manifest.native_arch_hint = .parakeet;
             } else if (std.mem.eql(u8, s, "florence2") or
                 std.mem.eql(u8, s, "florence-2") or
                 std.mem.startsWith(u8, s, "florence"))

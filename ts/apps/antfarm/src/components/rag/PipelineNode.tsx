@@ -10,9 +10,9 @@ import {
   Target,
 } from "lucide-react";
 import type React from "react";
+import type { PipelineStepId, PipelineStepStatus } from "@/lib/ask";
 import { cn } from "@/lib/utils";
 import { NODE_HEIGHT, NODE_WIDTH } from "./pipeline-layout";
-import type { PipelineStepId, PipelineStepStatus } from "./pipeline-types";
 
 const STEP_ICONS: Record<PipelineStepId, React.FC<{ className?: string }>> = {
   classification: Sparkles,
@@ -60,9 +60,11 @@ export const PipelineNode: React.FC<PipelineNodeProps> = ({
   };
 
   return (
+    // design-system: allow raw-element because a node of the pipeline diagram is placed and sized by the diagram's layout, which no Button size fits
     <button
       type="button"
       onClick={onClick}
+      aria-pressed={selected}
       className={cn(
         "absolute flex items-center gap-2 rounded-lg border px-3 transition-all cursor-pointer select-none",
         // Status-dependent styles

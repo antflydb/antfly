@@ -1,0 +1,102 @@
+{
+  "workload": "Wolfspider, original 3750 input / 64 output, resident Q4_0, F16 KV, chunk 896, vector router enabled. Same package and first 64 frozen IDs as a4b-metal-decode-vector-router.json. All three arms checked against original.history.i32. No package rebuild.",
+  "method": "Existing stage timing with A4B detail, layer 15, roofline and frame logs; sampled zero-based decode frames 8 to 53 in strides of 5. One command buffer per measured token. Independently captured Metal GPUStartTime/GPUEndTime in all three fresh processes. Raw operation counter spans in ns are summed across layers and averaged over sampled tokens. Instrumentation splits encoders and perturbs execution; these are instrumented costs, not cross-engine gaps.",
+  "raw_directory": "~/antfly/.benchmark-results/a4b/goal-dec-cb-matched/phases",
+  "frames": [
+    8,
+    13,
+    18,
+    23,
+    28,
+    33,
+    38,
+    43,
+    48,
+    53
+  ],
+  "runs": {
+    "control": {
+      "decode_ms": 785,
+      "selected_positions_gpu_ms": [
+        11.3083,
+        11.5143,
+        11.6696,
+        11.5644,
+        11.5039,
+        11.491,
+        11.5265,
+        11.7061,
+        11.485,
+        11.5542
+      ],
+      "other_positions_gpu_mean_ms": 11.5409
+    },
+    "detail": {
+      "decode_ms": 824,
+      "selected_positions_gpu_ms": [
+        15.0525,
+        15.3434,
+        14.8734,
+        14.9291,
+        14.9874,
+        14.1777,
+        14.6459,
+        14.8871,
+        14.9115,
+        14.7283
+      ],
+      "other_positions_gpu_mean_ms": 11.4898
+    },
+    "control-b": {
+      "decode_ms": 767,
+      "selected_positions_gpu_ms": [
+        11.4568,
+        11.0135,
+        11.5867,
+        11.0035,
+        11.2937,
+        11.607,
+        11.0441,
+        11.5496,
+        11.6493,
+        11.5531
+      ],
+      "other_positions_gpu_mean_ms": 11.3654
+    }
+  },
+  "profiled_gpu_mean_ms": 14.8536245,
+  "adjacent_control_gpu_mean_ms": 11.45403,
+  "overhead_percent": 29.680335218259437,
+  "raw_operation_mean_ms": {
+    "token_embedding": 0.00423,
+    "attention_pre_norm": 0.2395,
+    "attention_qkv_linear": 0.98089,
+    "q_head_norm_rope": 0.22395,
+    "k_head_norm_rope": 0.14405,
+    "v_norm": 0.08954,
+    "kv_write": 0.10033,
+    "paged_attention": 1.58518,
+    "attention_output_linear": 0.88714,
+    "attention_post_norm_residual": 0.20021,
+    "ffn_pre_norm_triple": 0.152,
+    "shared_ffn": 1.37672,
+    "router_linear": 0.31674,
+    "router_topk": 0.60187,
+    "moe_gate_up": 1.569,
+    "moe_activation": 0.13663,
+    "moe_down": 0.84051,
+    "moe_reduce": 0.19315,
+    "parallel_ffn_post_residual": 0.25321,
+    "layer_output_scale": 0.06529,
+    "attention_q_linear": 0.21577,
+    "attention_k_linear": 0.08368,
+    "attention_v_linear": 0.04626,
+    "tail_final_norm": 0.00815,
+    "tail_lm_head": 1.60007,
+    "tail_argmax": 0.01313
+  },
+  "paged_attention_by_layer_kind_ms": {
+    "local": 0.9757,
+    "global": 0.60947
+  }
+}

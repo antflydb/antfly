@@ -2,7 +2,7 @@
 // plan_id=cuda/attention/prefill_flash/sm89/e4b/hd256/gqa8-kv2/page16/q2-8192-kv128k/swa512/f32q-f16kv-hmma
 // source_id=antfly_gqa_attention_prefill_flash_sm89_e4b_hd256_swa512_f32_v1
 // kernel_id=antfly_gqa_attention_prefill_flash_sm89_e4b_hd256_swa512_f32_v1
-// production_baseline=termite_gqa_attention_prefill_turboquant_fast_f32
+// production_baseline=antfly_gqa_attention_prefill_turboquant_fast_f32
 // runtime_default_enabled=false
 // exact_token_parity_qualified=false
 #include "../../../graph/templates/cuda_attention_scalar_phases.cuh"

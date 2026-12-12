@@ -1650,7 +1650,27 @@ test "multistage ordering propagates one shot checkpoints and only falls back fo
     try std.testing.expectError(error.OrderExecutionFailed, pipeline.determineOrder(&regions, null, &retained));
 }
 
-fn checkVisionRecognizerCallerOwnership(a: std.mem.Allocator) !void {
+// Growth that resizes in place succeeds or fails with the backing heap's
+// layout, which earlier runs leave behind. Always moving keeps the allocation
+// sequence identical across runs, so every injected failure is reached.
+const MovingAllocator = struct {
+    backing: std.mem.Allocator,
+    fn allocator(self: *@This()) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
+    }
+    fn alloc(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        return self.backing.rawAlloc(len, alignment, ret);
+    }
+    fn free(raw: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.backing.rawFree(memory, alignment, ret);
+    }
+};
+
+fn checkVisionRecognizerCallerOwnership(backing: std.mem.Allocator) !void {
+    var moving = MovingAllocator{ .backing = backing };
+    const a = moving.allocator();
     const memory = @import("../runtime/tier/memory.zig");
     const Fixture = struct {
         encoder: bool,

@@ -55,7 +55,7 @@ int main(int argc, char **argv) {
   CUfunction fn;
   if (cuModuleLoad(&module, argv[1]) ||
       cuModuleGetFunction(&fn, module,
-                          "termite_gqa_attention_decode_turboquant_f32"))
+                          "antfly_gqa_attention_decode_turboquant_f32"))
     return 6;
   CUmodule cand;
   CUfunction candidate;

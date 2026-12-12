@@ -724,7 +724,7 @@ fn fmt(buf: *[160]u8, comptime format: []const u8, args: anytype) ![]const u8 {
 }
 
 fn visionTraceEnabled() bool {
-    return platform.env.getenvBool("TERMITE_COLQWEN_VISION_TRACE");
+    return platform.env.getenvBool("ANTFLY_COLQWEN_VISION_TRACE");
 }
 
 fn nowNs() !u64 {

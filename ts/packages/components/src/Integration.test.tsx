@@ -9,6 +9,13 @@ import QueryBox from "./QueryBox";
 import Results from "./Results";
 import * as utils from "./utils";
 
+// Stage-shaped request accessors.
+const keywordQuery = (query: unknown) =>
+  (query as { retrievers?: { keywords?: { text?: { query?: unknown } } } }).retrievers?.keywords
+    ?.text?.query as Record<string, unknown>;
+const membership = (query: unknown) =>
+  (query as { query?: { bool?: { filter?: unknown[]; must_not?: unknown[] } } }).query?.bool;
+
 // Wrapper component to provide required context
 const TestWrapper = ({ children }: { children: React.ReactNode }) => {
   return (
@@ -762,7 +769,7 @@ describe("Integration Tests", () => {
         const lastCall = msearchSpy.mock.calls[msearchSpy.mock.calls.length - 1];
         const queries = lastCall[1];
         // Results widget should have filterQuery
-        expect(queries[0].query.filter_query).toEqual(filterQuery);
+        expect(membership(queries[0].query)?.filter?.[0]).toEqual(filterQuery);
       });
 
       msearchSpy.mockRestore();
@@ -963,7 +970,7 @@ describe("Integration Tests", () => {
         const lastCall = msearchSpy.mock.calls[msearchSpy.mock.calls.length - 1];
         const queries = lastCall[1];
         // Results widget should have exclusionQuery
-        expect(queries[0].query.exclusion_query).toEqual(exclusionQuery);
+        expect(membership(queries[0].query)?.must_not?.[0]).toEqual(exclusionQuery);
       });
 
       msearchSpy.mockRestore();
@@ -1003,8 +1010,8 @@ describe("Integration Tests", () => {
         const lastCall = msearchSpy.mock.calls[msearchSpy.mock.calls.length - 1];
         const queries = lastCall[1];
         // Results widget should have both filterQuery and exclusionQuery
-        expect(queries[0].query.filter_query).toEqual(filterQuery);
-        expect(queries[0].query.exclusion_query).toEqual(exclusionQuery);
+        expect(membership(queries[0].query)?.filter?.[0]).toEqual(filterQuery);
+        expect(membership(queries[0].query)?.must_not?.[0]).toEqual(exclusionQuery);
       });
 
       msearchSpy.mockRestore();

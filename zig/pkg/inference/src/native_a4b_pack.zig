@@ -16,7 +16,7 @@
 const std = @import("std");
 const compat = @import("io/compat.zig");
 const session_factory = @import("architectures/session_factory.zig");
-const prepared_pack = @import("ops/cuda/a4b_prepared_pack.zig");
+const prepared_pack = @import("ops/cuda/families/gemma4/a4b_prepared_pack.zig");
 
 const Options = struct {
     model_path: []const u8,

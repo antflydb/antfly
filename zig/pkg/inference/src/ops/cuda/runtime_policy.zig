@@ -73,8 +73,7 @@ pub const Policy = struct {
     pub fn resolve() Policy {
         const seq2seq_f16 = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16", false);
         const workspace_mb = env.getenvUsize("ANTFLY_INFERENCE_CUDA_CUBLASLT_WORKSPACE_MB") orelse
-            env.getenvUsize("ANTFLY_CUDA_CUBLASLT_WORKSPACE_MB") orelse
-            env.getenvUsize("TERMITE_CUDA_CUBLASLT_WORKSPACE_MB") orelse 0;
+            env.getenvUsize("ANTFLY_CUDA_CUBLASLT_WORKSPACE_MB") orelse 0;
         var seq2seq: Seq2seq = if (seq2seq_f16) .reduced() else .{};
         seq2seq.im2col = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_IM2COL", seq2seq.im2col);
         seq2seq.vendor_attention = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_CUDNN", seq2seq.vendor_attention);

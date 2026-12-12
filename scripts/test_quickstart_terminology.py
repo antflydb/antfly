@@ -80,7 +80,7 @@ class TerminologyTests(unittest.TestCase):
             page = pages / "live.md"
             page.write_text(
                 "Use Antfly Inference.\n```go\ntype StandaloneTermiteSpec struct {}\n```\n"
-                "The old field is `TermiteReady`.\n~~~text\nTermite\n~~~\n"
+                "The old field is `AntflyReady`.\n~~~text\nTermite\n~~~\n"
             )
             with (
                 patch.object(docs, "REPO", root),

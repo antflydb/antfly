@@ -651,17 +651,28 @@ fn optionalEqual(left: ?[]const u8, right: ?[]const u8) bool {
     return right == null;
 }
 
+/// Bind a serialized request without rounding decimal operands elsewhere in it.
+pub fn parseBoundQuery(a: A, root: V, bytes: []const u8) !V {
+    var query = try std.json.parseFromSliceLeaky(V, a, bytes, .{ .allocate = .alloc_always, .parse_numbers = false });
+    try bindQuery(a, root, &query);
+    return query;
+}
+
 /// Rewrite only structural index names. Never descend into filters, documents,
 /// prompts, or embedding values, which may contain arbitrary user keys.
 pub fn bindQuery(a: A, root: V, query: *V) !void {
     if (query.* != .object) return error.InvalidQueryRequest;
     var fences = query.object.get("_index_alias_fences") orelse V{ .array = std.array_list.Managed(V).init(a) };
     if (fences != .array or fences.array.items.len > max_aliases_per_table) return error.InvalidQueryRequest;
-    for (fences.array.items) |fence| {
-        if (fence != .object) return error.InvalidQueryRequest;
+    for (fences.array.items) |*fence| {
+        if (fence.* != .object) return error.InvalidQueryRequest;
         const name = fence.object.get("name") orelse return error.InvalidQueryRequest;
-        const incarnation = fence.object.get("incarnation") orelse return error.InvalidQueryRequest;
-        if (name != .string or incarnation != .integer or incarnation.integer < 0) return error.InvalidQueryRequest;
+        const incarnation = fence.object.getPtr("incarnation") orelse return error.InvalidQueryRequest;
+        if (incarnation.* == .number_string) {
+            const number = std.fmt.parseInt(i64, incarnation.number_string, 10) catch return error.InvalidQueryRequest;
+            incarnation.* = .{ .integer = number };
+        }
+        if (name != .string or incarnation.* != .integer or incarnation.integer < 0) return error.InvalidQueryRequest;
     }
     if (query.object.getPtr("full_text_index")) |name| {
         if (name.* != .null) {
@@ -736,6 +747,21 @@ fn bindIndexFields(a: A, root: V, value: *V, fences: *V) !void {
             name.* = .{ .string = try a.dupe(u8, try bindName(a, root, name.string, fences)) };
         }
     }
+}
+
+test "alias binding preserves exact operands and accepts existing integer fences" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try std.json.parseFromSliceLeaky(V, a,
+        \\{"v":{"type":"embeddings"},"_index_aliases":{"live":{"index":"v"}}}
+    , .{});
+    const bound = try parseBoundQuery(a, root,
+        \\{"indexes":["live"],"filter_query":{"equals":1.12345678901234567890123},"_index_alias_fences":[{"name":"v","incarnation":42}]}
+    );
+    try std.testing.expectEqualStrings("v", bound.object.get("indexes").?.array.items[0].string);
+    try std.testing.expectEqualStrings("1.12345678901234567890123", bound.object.get("filter_query").?.object.get("equals").?.number_string);
+    try std.testing.expectEqual(@as(i64, 42), bound.object.get("_index_alias_fences").?.array.items[0].object.get("incarnation").?.integer);
 }
 
 test "alias cutover binds names to one immutable catalog and fences deletion" {

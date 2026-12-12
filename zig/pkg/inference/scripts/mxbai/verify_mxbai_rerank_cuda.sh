@@ -187,7 +187,7 @@ PY
 if [[ "$verify_server" == "1" ]]; then
   tmpdir="$(mktemp -d /tmp/antfly-mxbai-rerank-server.XXXXXX)"
   server_log="$tmpdir/server.log"
-  TERMITE_PREFERRED_BACKEND=cuda "$bin" run \
+  ANTFLY_PREFERRED_BACKEND=cuda "$bin" run \
     --host 127.0.0.1 \
     --port "$server_port" \
     --models-dir "$(dirname "$model_dir")" >"$server_log" 2>&1 &

@@ -87,7 +87,7 @@ test "native source descriptions preserve body bytes order and Metal boundaries"
 /// They cannot acquire a second owner. All other direct exports must be in a
 /// generated family; adding an exception requires changing this explicit policy.
 const quant_shells = [_][]const u8{
-    "termite_gliner_boundary_f32",
+    "antfly_gliner_boundary_f32",
     "dt_validate_f32",
     "dt_validate_control",
     "dt_zero",
@@ -96,11 +96,11 @@ const quant_shells = [_][]const u8{
     "dt_dq",
     "dt_dkdv",
     "dt_relative",
-    "termite_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn",
-    "termite_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows2",
-    "termite_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows4",
-    "termite_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows8_c2",
-    "termite_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows16_c1",
+    "antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn",
+    "antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows2",
+    "antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows4",
+    "antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows8_c2",
+    "antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows16_c1",
 };
 
 pub fn audit(contents: []const u8) !void {
@@ -115,7 +115,7 @@ pub fn audit(contents: []const u8) !void {
         }
         if (depth != 0) continue;
         var candidate = std.mem.startsWith(u8, line, "extern \"C\" __global__") or
-            std.mem.startsWith(u8, line, "TERMITE_MSL_ABI_");
+            std.mem.startsWith(u8, line, "ANTFLY_MSL_ABI_");
         const prefix = "\"kernel void ";
         if (std.mem.startsWith(u8, line, prefix)) {
             var end = prefix.len;
@@ -142,7 +142,7 @@ pub fn audit(contents: []const u8) !void {
 test "native ownership rejects new direct and ABI exports but permits generated programs" {
     const cuda = "extern \"C\" __global__ void extra() {}\n";
     const metal = "\"kernel void extra() {}\\n\"\n";
-    const abi = "TERMITE_MSL_ABI_TEST(extra)\n";
+    const abi = "ANTFLY_MSL_ABI_TEST(extra)\n";
     try std.testing.expectError(error.NativeKernelOutsideGenerator, audit(cuda));
     try std.testing.expectError(error.NativeKernelOutsideGenerator, audit("extern \"C\" __global__ void extra() { dt_zero(); }\n"));
     try std.testing.expectError(error.NativeKernelOutsideGenerator, audit(metal));

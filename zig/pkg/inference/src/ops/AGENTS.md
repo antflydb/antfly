@@ -5,6 +5,14 @@
   add a model name to a reusable native program.
 - Keep model-specific tensor names, configuration interpretation and checkpoint
   conventions in model adapters. Pass typed workload/layout metadata to planners.
+- Keep model-family backend code out of `cuda/cuda_compute.zig`,
+  `metal_compute.zig` and `native_compute.zig`. It belongs under that
+  backend's `families/` directory (`cuda/families/gemma4/compute.zig`,
+  `metal/families/gemma4.zig`, ...), with its tests; checkpoints of a shared
+  architecture nest under it (`families/qwen35/lightonocr/`). CUDA family state
+  lives in that file's `State`, reached as `CudaCompute.<family>`. Code that
+  serves several families is named for its operation and stays at the backend
+  level (`cuda/gated_delta_core.zig`).
 - Extend an existing program family before adding another body. Preserve tuned
   tiles, vector widths, reduction orders, scratch lifetimes, fusion and explicit
   rounding as static policies. A shared family can retain several schedules.

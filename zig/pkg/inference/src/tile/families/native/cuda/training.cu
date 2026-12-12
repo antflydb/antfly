@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// native-program:entry termite_training_accumulate_f32
-extern "C" __global__ void termite_training_accumulate_f32(
+// native-program:entry antfly_training_accumulate_f32
+extern "C" __global__ void antfly_training_accumulate_f32(
     float* accum,
     const float* grad,
     unsigned int count,
@@ -26,8 +26,8 @@ extern "C" __global__ void termite_training_accumulate_f32(
     float value = grad[i] * scale;
     accum[i] = first ? value : accum[i] + value;
 }
-// native-program:entry termite_training_adamw_f32
-extern "C" __global__ void termite_training_adamw_f32(ANTFLY_CUDA_TRAIN_ADAMW_PARAMS) {
+// native-program:entry antfly_training_adamw_f32
+extern "C" __global__ void antfly_training_adamw_f32(ANTFLY_CUDA_TRAIN_ADAMW_PARAMS) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     float g = grad[i] * grad_scale;
@@ -40,8 +40,8 @@ extern "C" __global__ void termite_training_adamw_f32(ANTFLY_CUDA_TRAIN_ADAMW_PA
     float w = weight[i];
     weight[i] = w - lr * ({{adamw_update}});
 }
-// native-program:entry termite_training_sum_squares_f32
-extern "C" __global__ void termite_training_sum_squares_f32(
+// native-program:entry antfly_training_sum_squares_f32
+extern "C" __global__ void antfly_training_sum_squares_f32(
     float* output,
     const float* input,
     unsigned int count
@@ -63,8 +63,8 @@ extern "C" __global__ void termite_training_sum_squares_f32(
     {{training_tensor_sum}}
     if (threadIdx.x == 0u) output[0] += partial[0];
 }
-// native-program:entry termite_masked_bce_accumulate_f32
-extern "C" __global__ void termite_masked_bce_accumulate_f32(
+// native-program:entry antfly_masked_bce_accumulate_f32
+extern "C" __global__ void antfly_masked_bce_accumulate_f32(
     float* accum,
     const float* logits,
     const float* labels,
@@ -84,8 +84,8 @@ extern "C" __global__ void termite_masked_bce_accumulate_f32(
     atomicAdd(accum, bce * label_weight * m);
     atomicAdd(accum + 1, label_weight * m);
 }
-// native-program:entry termite_masked_bce_finalize_f32
-extern "C" __global__ void termite_masked_bce_finalize_f32(
+// native-program:entry antfly_masked_bce_finalize_f32
+extern "C" __global__ void antfly_masked_bce_finalize_f32(
     float* accum,
     float eps,
     unsigned int mean_reduction
@@ -94,8 +94,8 @@ extern "C" __global__ void termite_masked_bce_finalize_f32(
         accum[0] /= accum[1] + eps;
     }
 }
-// native-program:entry termite_masked_bce_backward_f32
-extern "C" __global__ void termite_masked_bce_backward_f32(ANTFLY_CUDA_MASKED_BCE_BACKWARD_F32_PARAMS) {
+// native-program:entry antfly_masked_bce_backward_f32
+extern "C" __global__ void antfly_masked_bce_backward_f32(ANTFLY_CUDA_MASKED_BCE_BACKWARD_F32_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= count) return;
     float m = mask[idx];
@@ -110,8 +110,8 @@ extern "C" __global__ void termite_masked_bce_backward_f32(ANTFLY_CUDA_MASKED_BC
     if (mean_reduction) scale /= accum[1] + eps;
     output[idx] = scale * label_weight * m * (sigmoid - label);
 }
-// native-program:entry termite_layer_norm_backward_f32
-extern "C" __global__ void termite_layer_norm_backward_f32(ANTFLY_CUDA_LAYER_NORM_BACKWARD_PARAMS) {
+// native-program:entry antfly_layer_norm_backward_f32
+extern "C" __global__ void antfly_layer_norm_backward_f32(ANTFLY_CUDA_LAYER_NORM_BACKWARD_PARAMS) {
     unsigned int row = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int input_count = rows * dim;
     if (row >= rows) return;
@@ -141,8 +141,8 @@ extern "C" __global__ void termite_layer_norm_backward_f32(ANTFLY_CUDA_LAYER_NOR
         atomicAdd(output + input_count + dim + d, d_y[base + d]);
     }
 }
-// native-program:entry termite_deberta_attention_backward_scores_f32
-extern "C" __global__ void termite_deberta_attention_backward_scores_f32(ANTFLY_CUDA_DEBERTA_ATTENTION_BACKWARD_SCORES_F32_PARAMS) {
+// native-program:entry antfly_deberta_attention_backward_scores_f32
+extern "C" __global__ void antfly_deberta_attention_backward_scores_f32(ANTFLY_CUDA_DEBERTA_ATTENTION_BACKWARD_SCORES_F32_PARAMS) {
     unsigned int row = blockIdx.x;
     unsigned int qi = row % seq_len;
     unsigned int tmp = row / seq_len;
@@ -173,8 +173,8 @@ extern "C" __global__ void termite_deberta_attention_backward_scores_f32(ANTFLY_
         d_scores[pair_base + ki] = probability * (d_probability[ki] - dot_p_dp);
     }
 }
-// native-program:entry termite_deberta_attention_backward_f32
-extern "C" __global__ void termite_deberta_attention_backward_f32(ANTFLY_CUDA_DEBERTA_ATTENTION_BACKWARD_F32_PARAMS) {
+// native-program:entry antfly_deberta_attention_backward_f32
+extern "C" __global__ void antfly_deberta_attention_backward_f32(ANTFLY_CUDA_DEBERTA_ATTENTION_BACKWARD_F32_PARAMS) {
     unsigned int hidden = num_heads * head_dim;
     unsigned int token_elems = batch * seq_len * hidden;
     unsigned int rel_rows = seq_len * 2u - 1u;

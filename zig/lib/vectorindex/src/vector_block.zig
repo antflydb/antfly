@@ -1132,6 +1132,9 @@ pub const Reader = struct {
     shard_count: u32,
     covered_source_sequence: u64,
     encoding: Encoding,
+    /// Logical float32 bytes when every row has a distinct 32-byte key and
+    /// is a live vector. Computed during immutable block admission.
+    distinct_digest_vector_bytes: ?u64 = null,
 
     const Entry = struct {
         hash: u64,
@@ -1183,7 +1186,7 @@ pub const Reader = struct {
         ) catch return error.CorruptedVectorBlock;
         const count = std.math.cast(usize, count_raw) orelse return error.CorruptedVectorBlock;
         if (readU32(footer[32..36]) != Crc32.hash(index_region.slice(data))) return error.VectorBlockIndexChecksumMismatch;
-        const reader: Reader = .{
+        var reader: Reader = .{
             .data = data,
             .index_offset = index_region.offset,
             .count = count,
@@ -1193,7 +1196,7 @@ pub const Reader = struct {
             .covered_source_sequence = covered_source_sequence,
             .encoding = encoding,
         };
-        try reader.validate();
+        reader.distinct_digest_vector_bytes = try reader.validateAndCount();
         return reader;
     }
 
@@ -1441,6 +1444,11 @@ pub const Reader = struct {
     }
 
     pub fn validate(self: Reader) !void {
+        _ = try self.validateAndCount();
+    }
+
+    fn validateAndCount(self: Reader) !?u64 {
+        var unique_bytes: ?u64 = 0;
         var previous: ?Writer.OrderingKey = null;
         for (0..self.count) |i| {
             const current = try self.entry(i);
@@ -1454,8 +1462,18 @@ pub const Reader = struct {
                 .revision = current.revision,
             };
             if (previous) |old| if (compareOrdering(old, ordering) != .lt) return error.CorruptedVectorBlock;
+            if (unique_bytes) |bytes| {
+                // Equal hashes (including distinct colliding keys) use the
+                // source store's full-key merge, as do overlays and tombstones.
+                unique_bytes = if (current_key.len == 32 and current.flags & tombstone_flag == 0 and
+                    (previous == null or previous.?.hash != current.hash))
+                    std.math.add(u64, bytes, @as(u64, current.dims) * 4) catch null
+                else
+                    null;
+            }
             previous = ordering;
         }
+        return unique_bytes;
     }
 
     /// True when every live float16 entry can reconstruct its authoritative

@@ -25,7 +25,7 @@ pub const Decision = struct {
 };
 
 pub fn cudaCoreEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_CUDA_ENABLE_QWEN35_RECURRENT_CORE", true);
+    return platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_QWEN35_RECURRENT_CORE", true);
 }
 
 pub fn supportedGeometry(cfg: gpt.Config) bool {

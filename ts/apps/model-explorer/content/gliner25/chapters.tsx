@@ -319,7 +319,7 @@ export function Gliner25Chapters({ spec }: ChaptersProps) {
         <Scene id="megakernel" graphic={<MegaKernelFigure />}>
           <p>
             Instead of GLiNER2's family of purpose-built kernels, the boundary head ships{" "}
-            <code>termite_gliner_boundary_f32</code>: one kernel switching on a 42-entry{" "}
+            <code>antfly_gliner_boundary_f32</code>: one kernel switching on a 42-entry{" "}
             <code>Kind</code> descriptor — banded attention, SwiGLU, FiLM, rotary, marginals,
             interval means, relation gating, record attention and more. The descriptor struct is a
             private Zig↔Metal ABI with pinned numeric values; descriptors are validated before
@@ -331,7 +331,7 @@ export function Gliner25Chapters({ spec }: ChaptersProps) {
             <CodeLink link={L("gliner25-mega-kernel")} />
           </p>
           <p>
-            <EnvFlagChip name="TERMITE_METAL_DISABLE_DOT_GENERAL_2D_MPS" defaultOn={false} />
+            <EnvFlagChip name="ANTFLY_METAL_DISABLE_DOT_GENERAL_2D_MPS" defaultOn={false} />
           </p>
         </Scene>
         <Scene id="precision" graphic={<PrecisionPolicyFigure />}>

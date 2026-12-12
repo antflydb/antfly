@@ -55,7 +55,7 @@ out="$OUT_DIR/assistant.txt"
 debug_out="$OUT_DIR/debug"
 
 set +e
-TERMITE_DEBUG_METAL_TIMING=1 \
+ANTFLY_DEBUG_METAL_TIMING=1 \
 bash "$DEBUG_METAL_SCRIPT" command \
   --label metal-gemma4-assistant-speculative \
   --out-dir "$debug_out" \

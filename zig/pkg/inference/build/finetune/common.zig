@@ -28,12 +28,12 @@ pub const Import = enum {
     onnx_graph,
     pjrt,
     protobuf,
-    termite_c_file,
+    antfly_c_file,
     inference_finetune_data,
     inference_finetune_tokenizer_batch,
     inference_hf_tokenizer,
     inference_internal,
-    termite_io_compat,
+    antfly_io_compat,
     inference_linalg,
     inference_tokenizer,
 };
@@ -96,7 +96,7 @@ pub const Context = struct {
             .onnx_graph => ctx.onnx.graph,
             .pjrt => ctx.qualification_pjrt_mod,
             .protobuf => ctx.protobuf_mod,
-            .termite_c_file => ctx.b.createModule(.{
+            .antfly_c_file => ctx.b.createModule(.{
                 .root_source_file = ctx.path("src/util/c_file.zig"),
                 .target = ctx.target,
                 .optimize = ctx.optimize,
@@ -124,7 +124,7 @@ pub const Context = struct {
             },
             .inference_hf_tokenizer => ctx.inference_hf_tokenizer_mod,
             .inference_internal => ctx.inference_internal_mod,
-            .termite_io_compat => ctx.b.createModule(.{
+            .antfly_io_compat => ctx.b.createModule(.{
                 .root_source_file = ctx.path("src/io/compat.zig"),
                 .target = ctx.target,
                 .optimize = ctx.optimize,

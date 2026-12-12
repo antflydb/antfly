@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub const physical_wal_test = if (@import("builtin").is_test) @import("antfly_local_sources").storage_lsm_backend_wal else struct {};
+pub const storage_sim = @import("antfly_local_sources").storage_sim_runtime;
 pub const wal = @import("antfly_local_sources").storage_wal;
 
 pub const CommitStats = wal.CommitStats;

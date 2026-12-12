@@ -83,6 +83,51 @@ def server(executable, argv, env, health, log_path):
                     process.wait(timeout=20)
 
 
+BASELINE_DISABLED_CONTROLS = (
+    "ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS",
+    "ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS_M64",
+    "ANTFLY_METAL_ENABLE_QWEN3_EMBED_BATCHING",
+    "ANTFLY_METAL_ENABLE_QWEN3_HEAD_NORM_SG",
+)
+REQUIRED_CONTROLS = {
+    "ANTFLY_INFERENCE_REQUIRED_BACKEND": "metal",
+    "ANTFLY_EMBED_RESIDENT_FAIL_CLOSED": "1",
+}
+REPORTED_CONTROLS = (
+    *REQUIRED_CONTROLS,
+    *BASELINE_DISABLED_CONTROLS,
+    "ANTFLY_EMBED_CAPACITY_DIAGNOSTICS",
+    "ANTFLY_EMBED_RESIDENT_REQUIRED",
+    "ANTFLY_EMBED_TIMING",
+    "ANTFLY_METAL_DISABLE_SMALL_ROWS_NORM_REDUCE",
+    "ANTFLY_METAL_DISABLE_QWEN3_SMALL_ENCODER",
+    "ANTFLY_METAL_DISABLE_QWEN3_FRAME_NORMALIZE",
+    "ANTFLY_METAL_STAGE_TIMING",
+)
+
+
+def legacy_control_name(name):
+    return "TERMITE_" + name[len("ANTFLY_") :]
+
+
+def reported_controls(env):
+    names = (
+        *REPORTED_CONTROLS,
+        *(legacy_control_name(name) for name in REPORTED_CONTROLS),
+    )
+    return {name: env[name] for name in sorted(names) if name in env}
+
+
+def with_legacy_spellings(env, names):
+    # A fixed baseline built before the rename reads TERMITE_* names. Give it
+    # both spellings so its recorded configuration is the one it runs.
+    result = dict(env)
+    for name in names:
+        if name.startswith("ANTFLY_") and name in result:
+            result[legacy_control_name(name)] = result[name]
+    return result
+
+
 def process_tree_memory(pid):
     # The serving executable supervises a replaceable child. Measuring only
     # Popen.pid would report the idle supervisor instead of the model worker.
@@ -657,11 +702,7 @@ def main():
         antfly_args += ["--combined-budget-mb", str(args.combined_budget_mb)]
     url = f"http://127.0.0.1:{args.antfly_port}/ai/v1/embeddings"
     reference = f"http://127.0.0.1:{args.reference_port}"
-    env = dict(
-        os.environ,
-        ANTFLY_INFERENCE_REQUIRED_BACKEND="metal",
-        TERMITE_EMBED_RESIDENT_FAIL_CLOSED="1",
-    )
+    env = {**os.environ, **REQUIRED_CONTROLS}
     (args.output_dir / "provenance.json").write_text(
         json.dumps(
             {
@@ -678,11 +719,7 @@ def main():
                 "query_fixture_sha256": benchmark.sha256_file(args.query_fixture)
                 if args.query_fixture
                 else None,
-                "controls": {
-                    k: v
-                    for k, v in env.items()
-                    if k.startswith(("TERMITE_", "ANTFLY_INFERENCE_"))
-                },
+                "controls": reported_controls(env),
             },
             indent=2,
         )
@@ -723,15 +760,11 @@ def main():
         baseline_args[baseline_args.index("--port") + 1] = str(args.reference_port)
         if args.baseline_antfly:
             baseline_env = dict(env)
-            for flag in (
-                "TERMITE_METAL_ENABLE_Q8_0_SMALL_ROWS",
-                "TERMITE_METAL_ENABLE_Q8_0_SMALL_ROWS_M64",
-                "TERMITE_METAL_ENABLE_QWEN3_EMBED_BATCHING",
-                "TERMITE_METAL_ENABLE_QWEN3_HEAD_NORM_SG",
-            ):
+            for flag in BASELINE_DISABLED_CONTROLS:
                 # Unset flags now select qualified device defaults. The fixed
                 # comparison must explicitly disable these serving changes.
                 baseline_env[flag] = "0"
+            baseline_env = with_legacy_spellings(baseline_env, REPORTED_CONTROLS)
             paired_baseline = stack.enter_context(
                 server(
                     args.baseline_antfly.resolve(),
@@ -748,11 +781,7 @@ def main():
                             args.baseline_antfly
                         ),
                         "argv": baseline_args,
-                        "controls": {
-                            k: v
-                            for k, v in baseline_env.items()
-                            if k.startswith(("TERMITE_", "ANTFLY_INFERENCE_"))
-                        },
+                        "controls": reported_controls(baseline_env),
                         "method": "same-host alternating AB/BA, fixed baseline and candidate; no simultaneous GPU requests",
                         "threshold": 0.95,
                     },

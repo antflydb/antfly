@@ -215,7 +215,7 @@ def main():
                                 "ANTFLY_LAYA_METAL_RESIDENT": "1"
                                 if mode == "resident"
                                 else "0",
-                                "TERMITE_METAL_DISABLE_LAYA_RESIDENT": "0"
+                                "ANTFLY_METAL_DISABLE_LAYA_RESIDENT": "0"
                                 if mode == "resident"
                                 else "1",
                             }
@@ -242,7 +242,7 @@ def main():
                             "environment": {
                                 k: v
                                 for k, v in env.items()
-                                if k.startswith(("ANTFLY_LAYA_", "TERMITE_METAL_"))
+                                if k.startswith(("ANTFLY_LAYA_", "ANTFLY_METAL_"))
                             },
                         }
                         try:

@@ -104,7 +104,7 @@ func (c *CollaborationConnector) microsoftRecordQuarantine(ctx context.Context, 
 	entry := CoverageEntry{Item: item, Reason: string(reason), Attempts: attempts, LastAttemptAt: now, RetryAt: now + int64(delay/time.Second)}
 	if !r.Preview && c.Cache != nil {
 		raw, _ := json.Marshal(entry)
-		if err := c.Cache.Save(ctx, c.microsoftQuarantineKey(r, item), raw); err != nil {
+		if err := saveAcquisitionState(ctx, c.Cache, c.microsoftQuarantineKey(r, item), raw); err != nil {
 			return entry, fmt.Errorf("Microsoft quarantine checkpoint save failed")
 		}
 	}
@@ -172,7 +172,7 @@ func (c *CollaborationConnector) microsoftCoverageHistory(ctx context.Context, r
 	report.RecentFailureRates = history
 	if c.Cache != nil {
 		raw, _ := json.Marshal(report)
-		if err := c.Cache.Save(ctx, key, raw); err != nil {
+		if err := saveAcquisitionState(ctx, c.Cache, key, raw); err != nil {
 			return fmt.Errorf("Microsoft coverage checkpoint save failed")
 		}
 	}

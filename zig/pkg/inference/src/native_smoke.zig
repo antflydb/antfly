@@ -550,7 +550,7 @@ fn parseBackendChoice(value: []const u8) ?BackendChoice {
 }
 
 fn nativeGenerateSchedulerEnabled() bool {
-    return !getenvBool("TERMITE_DISABLE_NATIVE_GENERATE_SCHEDULER");
+    return !getenvBool("ANTFLY_DISABLE_NATIVE_GENERATE_SCHEDULER");
 }
 
 fn getenvBool(comptime name: [*:0]const u8) bool {
@@ -676,7 +676,7 @@ fn estimatePreflightWeightBytes(
 }
 
 fn metalEagerDenseMaxBytes() u64 {
-    const mb = platform.env.getenvUsize("TERMITE_METAL_EAGER_DENSE_MAX_MB") orelse return 1024 * 1024 * 1024;
+    const mb = platform.env.getenvUsize("ANTFLY_METAL_EAGER_DENSE_MAX_MB") orelse return 1024 * 1024 * 1024;
     return mb * 1024 * 1024;
 }
 

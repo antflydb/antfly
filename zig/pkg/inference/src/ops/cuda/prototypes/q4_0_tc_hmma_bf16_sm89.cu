@@ -28,7 +28,7 @@
 // ---------------------------------------------------------------------------
 // Host-side IEEE half <-> float (exact f16->f32; round-to-nearest-even f32->f16)
 // so the host packer and the f64 reference read the same f16 block scale `d`
-// the device kernels read via termite_half_from_le. Self-contained: no reliance
+// the device kernels read via antfly_half_from_le. Self-contained: no reliance
 // on device fp16 intrinsics being callable on the host.
 // ---------------------------------------------------------------------------
 static float half_bits_to_float(uint16_t h) {
@@ -91,22 +91,22 @@ static uint16_t float_to_half_bits(float value) {
 
 // ---------------------------------------------------------------------------
 // Device tile -- an exact excerpt of the production tile for MODE 0, FMT Q4_0.
-// termite_qtc_tile_ops<WmmaElem>::from_float and termite_q4_0_tc_value_at_f32
+// antfly_qtc_tile_ops<WmmaElem>::from_float and antfly_q4_0_tc_value_at_f32
 // match the checked-in kernel; proto_q4_0_tc_hmma_f16 is numerically identical
-// to termite_linear_q4_0_f32_tc_hmma and proto_q4_0_tc_hmma_bf16 to
-// termite_linear_q4_0_f32_tc_hmma_bf16.
+// to antfly_linear_q4_0_f32_tc_hmma and proto_q4_0_tc_hmma_bf16 to
+// antfly_linear_q4_0_f32_tc_hmma_bf16.
 // ---------------------------------------------------------------------------
-static constexpr unsigned int TERMITE_QTC_M = 64u;
-static constexpr unsigned int TERMITE_QTC_N = 32u;
-static constexpr unsigned int TERMITE_QTC_K = 16u;
-static constexpr unsigned int TERMITE_QTC_THREADS = 256u;
+static constexpr unsigned int ANTFLY_QTC_M = 64u;
+static constexpr unsigned int ANTFLY_QTC_N = 32u;
+static constexpr unsigned int ANTFLY_QTC_K = 16u;
+static constexpr unsigned int ANTFLY_QTC_THREADS = 256u;
 
-__device__ __forceinline__ half termite_half_from_le(const unsigned char* src) {
+__device__ __forceinline__ half antfly_half_from_le(const unsigned char* src) {
     unsigned short bits = (unsigned short)src[0] | ((unsigned short)src[1] << 8);
     return __ushort_as_half(bits);
 }
 
-__device__ __forceinline__ float termite_q4_0_tc_value_at_f32(
+__device__ __forceinline__ float antfly_q4_0_tc_value_at_f32(
     const unsigned char* packed,
     unsigned int out_dim,
     unsigned int col,
@@ -117,24 +117,24 @@ __device__ __forceinline__ float termite_q4_0_tc_value_at_f32(
     unsigned int lane = k_abs & 31u;
     unsigned int block_index = col * row_blocks + block;
     unsigned int block_count = out_dim * row_blocks;
-    half d = termite_half_from_le(packed + block_index * 2u);
+    half d = antfly_half_from_le(packed + block_index * 2u);
     unsigned char packed_q = packed[block_count * 2u + block_index * 16u + (lane & 15u)];
     int q = lane < 16u ? (int)(packed_q & 0x0fu) : (int)(packed_q >> 4u);
     return (float)(q - 8) * __half2float(d);
 }
 
 template <typename WmmaElem>
-struct termite_qtc_tile_ops;
+struct antfly_qtc_tile_ops;
 
 template <>
-struct termite_qtc_tile_ops<half> {
+struct antfly_qtc_tile_ops<half> {
     static __device__ __forceinline__ half from_float(float x) {
         return __float2half_rn(x);
     }
 };
 
 template <>
-struct termite_qtc_tile_ops<__nv_bfloat16> {
+struct antfly_qtc_tile_ops<__nv_bfloat16> {
     static __device__ __forceinline__ __nv_bfloat16 from_float(float x) {
         return __float2bfloat16_rn(x);
     }
@@ -154,35 +154,35 @@ __device__ void proto_q4_0_tile(
     if (warp >= 8u) return;
     unsigned int warp_m = warp & 3u;
     unsigned int warp_n = warp >> 2;
-    unsigned int row_base = blockIdx.y * TERMITE_QTC_M;
-    unsigned int col_base = blockIdx.x * TERMITE_QTC_N;
+    unsigned int row_base = blockIdx.y * ANTFLY_QTC_M;
+    unsigned int col_base = blockIdx.x * ANTFLY_QTC_N;
     unsigned int row_blocks = in_dim / 32u;
 
-    __shared__ WmmaElem a_tile[TERMITE_QTC_M * TERMITE_QTC_K];
-    __shared__ WmmaElem b_tile[TERMITE_QTC_K * TERMITE_QTC_N];
-    __shared__ float c_tile[TERMITE_QTC_M * TERMITE_QTC_N];
+    __shared__ WmmaElem a_tile[ANTFLY_QTC_M * ANTFLY_QTC_K];
+    __shared__ WmmaElem b_tile[ANTFLY_QTC_K * ANTFLY_QTC_N];
+    __shared__ float c_tile[ANTFLY_QTC_M * ANTFLY_QTC_N];
 
     nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> acc;
     nvcuda::wmma::fill_fragment(acc, 0.0f);
 
-    for (unsigned int k_base = 0; k_base < in_dim; k_base += TERMITE_QTC_K) {
-        for (unsigned int i = tid; i < TERMITE_QTC_M * TERMITE_QTC_K; i += TERMITE_QTC_THREADS) {
-            unsigned int local_row = i / TERMITE_QTC_K;
-            unsigned int local_k = i - local_row * TERMITE_QTC_K;
+    for (unsigned int k_base = 0; k_base < in_dim; k_base += ANTFLY_QTC_K) {
+        for (unsigned int i = tid; i < ANTFLY_QTC_M * ANTFLY_QTC_K; i += ANTFLY_QTC_THREADS) {
+            unsigned int local_row = i / ANTFLY_QTC_K;
+            unsigned int local_k = i - local_row * ANTFLY_QTC_K;
             unsigned int row = row_base + local_row;
             unsigned int k_abs = k_base + local_k;
             float x = (row < rows && k_abs < in_dim) ? input[row * in_dim + k_abs] : 0.0f;
-            a_tile[i] = termite_qtc_tile_ops<WmmaElem>::from_float(x);
+            a_tile[i] = antfly_qtc_tile_ops<WmmaElem>::from_float(x);
         }
-        for (unsigned int i = tid; i < TERMITE_QTC_K * TERMITE_QTC_N; i += TERMITE_QTC_THREADS) {
-            unsigned int local_k = i / TERMITE_QTC_N;
-            unsigned int local_col = i - local_k * TERMITE_QTC_N;
+        for (unsigned int i = tid; i < ANTFLY_QTC_K * ANTFLY_QTC_N; i += ANTFLY_QTC_THREADS) {
+            unsigned int local_k = i / ANTFLY_QTC_N;
+            unsigned int local_col = i - local_k * ANTFLY_QTC_N;
             unsigned int col = col_base + local_col;
             unsigned int k_abs = k_base + local_k;
-            WmmaElem w = termite_qtc_tile_ops<WmmaElem>::from_float(0.0f);
+            WmmaElem w = antfly_qtc_tile_ops<WmmaElem>::from_float(0.0f);
             if (col < out_dim && k_abs < in_dim) {
-                w = termite_qtc_tile_ops<WmmaElem>::from_float(
-                    termite_q4_0_tc_value_at_f32(packed_weight, out_dim, col, row_blocks, k_abs));
+                w = antfly_qtc_tile_ops<WmmaElem>::from_float(
+                    antfly_q4_0_tc_value_at_f32(packed_weight, out_dim, col, row_blocks, k_abs));
             }
             b_tile[i] = w;
         }
@@ -190,18 +190,18 @@ __device__ void proto_q4_0_tile(
 
         nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, WmmaElem, nvcuda::wmma::row_major> a_frag;
         nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, WmmaElem, nvcuda::wmma::row_major> b_frag;
-        nvcuda::wmma::load_matrix_sync(a_frag, a_tile + warp_m * 16u * TERMITE_QTC_K, TERMITE_QTC_K);
-        nvcuda::wmma::load_matrix_sync(b_frag, b_tile + warp_n * 16u, TERMITE_QTC_N);
+        nvcuda::wmma::load_matrix_sync(a_frag, a_tile + warp_m * 16u * ANTFLY_QTC_K, ANTFLY_QTC_K);
+        nvcuda::wmma::load_matrix_sync(b_frag, b_tile + warp_n * 16u, ANTFLY_QTC_N);
         nvcuda::wmma::mma_sync(acc, a_frag, b_frag, acc);
         __syncthreads();
     }
 
-    nvcuda::wmma::store_matrix_sync(c_tile + warp_m * 16u * TERMITE_QTC_N + warp_n * 16u, acc, TERMITE_QTC_N, nvcuda::wmma::mem_row_major);
+    nvcuda::wmma::store_matrix_sync(c_tile + warp_m * 16u * ANTFLY_QTC_N + warp_n * 16u, acc, ANTFLY_QTC_N, nvcuda::wmma::mem_row_major);
     __syncthreads();
 
-    for (unsigned int i = tid; i < TERMITE_QTC_M * TERMITE_QTC_N; i += TERMITE_QTC_THREADS) {
-        unsigned int local_row = i / TERMITE_QTC_N;
-        unsigned int local_col = i - local_row * TERMITE_QTC_N;
+    for (unsigned int i = tid; i < ANTFLY_QTC_M * ANTFLY_QTC_N; i += ANTFLY_QTC_THREADS) {
+        unsigned int local_row = i / ANTFLY_QTC_N;
+        unsigned int local_col = i - local_row * ANTFLY_QTC_N;
         unsigned int row = row_base + local_row;
         unsigned int col = col_base + local_col;
         if (row >= rows || col >= out_dim) continue;
@@ -360,10 +360,10 @@ static void launch_tile(
     unsigned int i = (unsigned int)in_dim;
     unsigned int o = (unsigned int)out_dim;
     void* args[] = {&d_dst, &d_input, &d_packed, &r, &i, &o};
-    dim3 grid((out_dim + (int)TERMITE_QTC_N - 1) / (int)TERMITE_QTC_N,
-              (rows + (int)TERMITE_QTC_M - 1) / (int)TERMITE_QTC_M,
+    dim3 grid((out_dim + (int)ANTFLY_QTC_N - 1) / (int)ANTFLY_QTC_N,
+              (rows + (int)ANTFLY_QTC_M - 1) / (int)ANTFLY_QTC_M,
               1);
-    CUDA_CHECK(cudaLaunchKernel(kernel, grid, dim3(TERMITE_QTC_THREADS, 1, 1), args, 0, nullptr));
+    CUDA_CHECK(cudaLaunchKernel(kernel, grid, dim3(ANTFLY_QTC_THREADS, 1, 1), args, 0, nullptr));
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 }

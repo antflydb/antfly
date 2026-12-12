@@ -128,7 +128,7 @@ Every `INSERT` and `UPDATE` on the Postgres table now flows in, resolved tickets
 The rows from that initial snapshot are queryable and filterable as soon as they land, but their `subject_body` embeddings fill in a moment after, once the snapshot's internal write batching closes — unlike a row that arrives after `status.phase` is already `streaming`, which embeds before the write that produced it returns. If a semantic query right after the snapshot comes back thin, give the embedding worker a few seconds and query again; `status.phase` reaching `streaming` is a good point to check.
 
 ```bash
-antfly query --table tickets --full-text-search 'status:resolved' --fields subject,team --limit 3
+antfly query --table tickets --text 'status:resolved' --fields subject,team --limit 3
 ```
 
 Cloud SQL, Supabase, Neon, RDS, and self-hosted Postgres each need a small amount of setup on the database side (publications, replication slots, `wal_level`). [Stream PostgreSQL into Antfly](/docs/guides/cdc-replication) has each one.

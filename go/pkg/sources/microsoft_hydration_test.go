@@ -316,3 +316,31 @@ func TestM365CachedTextRetainsPinnedRevisionAcrossRemoteEdit(t *testing.T) {
 	require.Equal(t, "abc", string(text))
 	require.Equal(t, 1, fixture.downloadCalls)
 }
+
+func TestM365DirectNormalizationResume(t *testing.T) {
+	fixture, _, extractions := microsoftHydrationFixture(t)
+	c, r := fixture.connector, fixture.request
+	c.ContentStore = nil
+	c.MicrosoftDirectHydration = true
+	c.Cache = &FileAcquisitionCache{Directory: t.TempDir()}
+	first, err := c.Enumerate(t.Context(), r)
+	require.NoError(t, err)
+	require.Len(t, first.Objects, 1)
+	require.NotNil(t, first.Coverage)
+	resumed := c.newAcquisition()
+	resumed.Cache = c.Cache
+	next, err := resumed.Enumerate(t.Context(), r)
+	require.NoError(t, err)
+	require.Len(t, next.Objects, 1)
+	item := next.Objects[0]
+	require.Empty(t, item.ContentRef)
+	require.EqualValues(t, 3, item.Size)
+	require.Equal(t, 1, *extractions)
+	data, err := resumed.Read(t.Context(), r, item)
+	require.NoError(t, err)
+	require.Equal(t, "abc", string(data))
+	require.Equal(t, 2, *extractions)
+	fixture.itemDenied = map[string]bool{"file": true}
+	_, err = resumed.Read(t.Context(), r, item)
+	require.Error(t, err)
+}

@@ -112,17 +112,17 @@ class ComparisonTests(unittest.TestCase):
         with mock.patch.dict(
             benchmark.os.environ,
             {
-                "TERMITE_METAL_ENABLE_QWEN3VL_PREPARED_FFN": "1",
-                "TERMITE_METAL_ENABLE_QWEN3VL_FORWARD_FRAME": "1",
-                "TERMITE_METAL_DISABLE_QWEN3VL_DECODE_FRAME": "1",
+                "ANTFLY_METAL_ENABLE_QWEN3VL_PREPARED_FFN": "1",
+                "ANTFLY_METAL_ENABLE_QWEN3VL_FORWARD_FRAME": "1",
+                "ANTFLY_METAL_DISABLE_QWEN3VL_DECODE_FRAME": "1",
             },
             clear=True,
         ):
             environment = benchmark.performance_environment()
-        self.assertEqual("1", environment["TERMITE_METAL_ENABLE_QWEN3VL_PREPARED_FFN"])
-        self.assertEqual("1", environment["TERMITE_METAL_ENABLE_QWEN3VL_FORWARD_FRAME"])
-        self.assertEqual("1", environment["TERMITE_METAL_DISABLE_QWEN3VL_DECODE_FRAME"])
-        self.assertIsNone(environment["TERMITE_METAL_ENABLE_Q4_K_HIGH_ROW_MM"])
+        self.assertEqual("1", environment["ANTFLY_METAL_ENABLE_QWEN3VL_PREPARED_FFN"])
+        self.assertEqual("1", environment["ANTFLY_METAL_ENABLE_QWEN3VL_FORWARD_FRAME"])
+        self.assertEqual("1", environment["ANTFLY_METAL_DISABLE_QWEN3VL_DECODE_FRAME"])
+        self.assertIsNone(environment["ANTFLY_METAL_ENABLE_Q4_K_HIGH_ROW_MM"])
         self.assertEqual(set(benchmark.PERFORMANCE_ENVIRONMENT_KEYS), set(environment))
 
     def test_stage_timing_requires_complete_nonfailing_metal_evidence(self) -> None:

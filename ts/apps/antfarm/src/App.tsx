@@ -1,285 +1,294 @@
-import { SidebarInset, SidebarProvider } from "@antfly/design-system";
-import { useEffect, useState } from "react";
+import { QueryClientProvider, useQueryClient } from "@tanstack/react-query";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { ApiConfigProvider } from "@/components/api-config-provider";
-import { AppHeader } from "@/components/app-header";
 import { AuthProvider } from "@/components/auth-provider";
 import { ChatGPTProvider } from "@/components/chatgpt-provider";
 import { CommandPaletteProvider } from "@/components/command-palette-provider";
-import { ConnectionStatusBanner } from "@/components/connection-status-banner";
 import { ErrorBoundary } from "@/components/error-boundary";
 import { GeneratorPreferenceProvider } from "@/components/generator-preference-provider";
+import { AppShell } from "@/components/layout/app-shell";
+import { Console } from "@/components/layout/console";
 import { PrivateRoute } from "@/components/private-route";
-import { AppSidebar } from "@/components/sidebar";
-import { TableProvider } from "@/components/table-provider";
 import { getDefaultRoute, isProductEnabled } from "@/config/products";
-import { useTable } from "@/hooks/use-table";
+import { useApiConfig } from "@/hooks/use-api-config";
+import { useAuth } from "@/hooks/use-auth";
 import { ThemeProvider } from "@/hooks/use-theme";
+import { setDraftOwner } from "@/lib/drafts";
+import { createQueryClient } from "@/lib/query-client";
+import {
+  ADD_SECRET_PATH,
+  CLUSTER_NODES_PATH,
+  CLUSTER_PATH,
+  CLUSTER_RANGES_PATH,
+  CONNECTIONS_PATH,
+  CREATE_GRAPH_PATH,
+  CREATE_TABLE_PATH,
+  CREATE_USER_PATH,
+  GATEWAY_PATH,
+  GRAPH_QUERY_PATH,
+  GRAPHS_PATH,
+  LOGIN_PATH,
+  MODELS_PATH,
+  movedAddress,
+  PLAYGROUND,
+  PREFERENCES_PATH,
+  ROUTES,
+  RUNTIME_PROFILE_PATH,
+  RUNTIME_PROFILE_SETTINGS_PATH,
+  SECRETS_PATH,
+  SQL_PATH,
+  TABLES_PATH,
+  tablePageRoute,
+  USERS_PATH,
+} from "@/lib/routes";
 import { isExternalAuthMode } from "@/runtime-config";
-import AntflyChunkingPlaygroundPage from "./pages/AntflyChunkingPlaygroundPage";
-import AntflyEmbeddingPlaygroundPage from "./pages/AntflyEmbeddingPlaygroundPage";
-import AntflyRerankingPlaygroundPage from "./pages/AntflyRerankingPlaygroundPage";
-import ChatPlaygroundPage from "./pages/ChatPlaygroundPage";
-import ChunkingPlaygroundPage from "./pages/ChunkingPlaygroundPage";
-import ClusterPage from "./pages/ClusterPage";
-import ConnectionsPage from "./pages/ConnectionsPage";
-import CreateTablePage from "./pages/CreateTablePage";
-import EmbeddingPlaygroundPage from "./pages/EmbeddingPlaygroundPage";
-import EvalsPlaygroundPage from "./pages/EvalsPlaygroundPage";
-import ExtractionPlaygroundPage from "./pages/ExtractionPlaygroundPage";
-import GraphCatalogPage from "./pages/GraphCatalogPage";
-import InferenceGatewayPage from "./pages/InferenceGatewayPage";
-import KnowledgeGraphPlaygroundPage from "./pages/KnowledgeGraphPlaygroundPage";
-import { LoginPage } from "./pages/LoginPage";
-import ModelsPage from "./pages/ModelsPage";
-import RagPlaygroundPage from "./pages/RagPlaygroundPage";
-import ReaderPlaygroundPage from "./pages/ReaderPlaygroundPage";
-import RerankingPlaygroundPage from "./pages/RerankingPlaygroundPage";
-import RewritingUnavailablePage from "./pages/RewritingUnavailablePage";
-import { SecretsPage } from "./pages/SecretsPage";
-import SQLWorkbenchPage from "./pages/SQLWorkbenchPage";
-import TableDetailsPage from "./pages/TableDetailsPage";
-import TablesListPage from "./pages/TablesListPage";
-import TranscribePlaygroundPage from "./pages/TranscribePlaygroundPage";
-import { UsersPage } from "./pages/UsersPage";
+import { ArtifactPage } from "./pages/artifacts/ArtifactPage";
+import { ArtifactsPage } from "./pages/artifacts/ArtifactsPage";
+import { ReprocessTablePage } from "./pages/artifacts/ReprocessTablePage";
+import { AnswerPipelinePage } from "./pages/ask/AnswerPipelinePage";
+import { AskPage } from "./pages/ask/AskPage";
+import { ClusterNodesPage } from "./pages/cluster/ClusterNodesPage";
+import { ClusterPage } from "./pages/cluster/ClusterPage";
+import { ClusterRangesPage } from "./pages/cluster/ClusterRangesPage";
+import { ConnectionPage } from "./pages/connections/ConnectionPage";
+import { ConnectionsPage } from "./pages/connections/ConnectionsPage";
+import { AddDocumentPage } from "./pages/documents/AddDocumentPage";
+import { UploadDocumentsPage } from "./pages/documents/UploadDocumentsPage";
+import { AddEvalItemPage } from "./pages/evals/AddEvalItemPage";
+import { CreateEvalSetPage } from "./pages/evals/CreateEvalSetPage";
+import { EvalItemsPage } from "./pages/evals/EvalItemsPage";
+import { EvalSetPage } from "./pages/evals/EvalSetPage";
+import { EvalSetsPage } from "./pages/evals/EvalSetsPage";
+import { EvaluatePage } from "./pages/evals/EvaluatePage";
+import { ImportEvalSetPage } from "./pages/evals/ImportEvalSetPage";
+import { ChunkingExplorerPage } from "./pages/explorers/ChunkingExplorerPage";
+import { EmbeddingExplorerPage } from "./pages/explorers/EmbeddingExplorerPage";
+import { RerankingExplorerPage } from "./pages/explorers/RerankingExplorerPage";
+import { GatewayPage } from "./pages/gateway/GatewayPage";
+import { GraphIndexPage } from "./pages/graph-index/GraphIndexPage";
+import { CreateGraphPage } from "./pages/graphs/CreateGraphPage";
+import { GraphPage } from "./pages/graphs/GraphPage";
+import { GraphQueryPage } from "./pages/graphs/GraphQueryPage";
+import { GraphSettingsPage } from "./pages/graphs/GraphSettingsPage";
+import { GraphsPage } from "./pages/graphs/GraphsPage";
+import { CreateIndexPage } from "./pages/indexes/CreateIndexPage";
+import { IndexesPage } from "./pages/indexes/IndexesPage";
+import { IndexPage } from "./pages/indexes/IndexPage";
+import { ModelPage } from "./pages/models/ModelPage";
+import { ModelsPage } from "./pages/models/ModelsPage";
+import { PreferencesPage } from "./pages/PreferencesPage";
+import { ChunkPlaygroundPage } from "./pages/playground/ChunkPlaygroundPage";
+import { EmbedPlaygroundPage } from "./pages/playground/EmbedPlaygroundPage";
+import { ExtractPlaygroundPage } from "./pages/playground/ExtractPlaygroundPage";
+import { KnowledgeGraphPlaygroundPage } from "./pages/playground/KnowledgeGraphPlaygroundPage";
+import { ReadPlaygroundPage } from "./pages/playground/ReadPlaygroundPage";
+import { RerankPlaygroundPage } from "./pages/playground/RerankPlaygroundPage";
+import { TranscribePlaygroundPage } from "./pages/playground/TranscribePlaygroundPage";
+import { PrivacyFindingsPage } from "./pages/privacy/PrivacyFindingsPage";
+import { PrivacyPage } from "./pages/privacy/PrivacyPage";
+import { PrivacySettingsPage } from "./pages/privacy/PrivacySettingsPage";
+import { RuntimeProfilePage } from "./pages/runtime-profile/RuntimeProfilePage";
+import { RuntimeProfileSettingsPage } from "./pages/runtime-profile/RuntimeProfileSettingsPage";
+import { SignInPage } from "./pages/SignInPage";
+import { SearchComponentPage } from "./pages/search/SearchComponentPage";
+import { SearchPage } from "./pages/search/SearchPage";
+import { AddSecretPage } from "./pages/secrets/AddSecretPage";
+import { SecretPage } from "./pages/secrets/SecretPage";
+import { SecretSettingsPage } from "./pages/secrets/SecretSettingsPage";
+import { SecretsPage } from "./pages/secrets/SecretsPage";
+import { SqlPage } from "./pages/sql/SqlPage";
+import { CreateTablePage } from "./pages/tables/CreateTablePage";
+import { TablePage } from "./pages/tables/TablePage";
+import { TableSettingsPage } from "./pages/tables/TableSettingsPage";
+import { TablesPage } from "./pages/tables/TablesPage";
+import { TimeSeriesPage } from "./pages/time-series/TimeSeriesPage";
+import { AddPermissionPage } from "./pages/users/AddPermissionPage";
+import { CreateUserPage } from "./pages/users/CreateUserPage";
+import { UserPage } from "./pages/users/UserPage";
+import { UserPermissionsPage } from "./pages/users/UserPermissionsPage";
+import { UserSettingsPage } from "./pages/users/UserSettingsPage";
+import { UsersPage } from "./pages/users/UsersPage";
 
-const tableSections = new Set([
-  "overview",
-  "indexes",
-  "schema",
-  "semantic",
-  "graph",
-  "faceted",
-  "time-series",
-  "bulk",
-  "document-builder",
-  "artifacts",
-  "privacy",
-  "reprocess",
-]);
-
-function SQLWorkbenchRoute() {
+/** An address that is not a page: an old one goes where it moved to, and any other to the first page. */
+function UnknownRoute() {
   const location = useLocation();
   return (
-    <SQLWorkbenchPage
-      initialStatement={new URLSearchParams(location.search).get("statement") ?? undefined}
-    />
+    <Navigate to={movedAddress(location.pathname, location.search) ?? getDefaultRoute()} replace />
   );
 }
 
-function TableSectionRedirect({ section, fallback = "/" }: { section: string; fallback?: string }) {
-  const { selectedTable, tables, isLoadingTables } = useTable();
-  const tableName = selectedTable || tables[0]?.name;
-
-  if (tableName) {
-    return (
-      <Navigate
-        to={`/tables/${encodeURIComponent(tableName)}?section=${encodeURIComponent(section)}`}
-        replace
-      />
-    );
-  }
-
-  if (isLoadingTables) {
-    return <div className="py-10 text-sm text-muted-foreground">Loading tables...</div>;
-  }
-
-  if (!tableName) {
-    return <Navigate to={fallback} replace />;
-  }
-
-  return null;
+/** Sends an old address on before the page under it is drawn. */
+function Moved({ children }: { children: ReactNode }) {
+  const location = useLocation();
+  const moved = movedAddress(location.pathname, location.search);
+  return moved ? <Navigate to={moved} replace /> : children;
 }
 
-function SelectedTableRoute({ route }: { route: string }) {
-  const { selectedTable, tables, isLoadingTables } = useTable();
-  const tableName = selectedTable || tables[0]?.name;
-
-  if (!tableName && isLoadingTables) {
-    return <div className="py-10 text-sm text-muted-foreground">Loading tables...</div>;
-  }
-
-  const suffix = tableName ? `?table=${encodeURIComponent(tableName)}` : "";
-  return <Navigate to={`${route}${suffix}`} replace />;
+/**
+ * What one account loaded is never shown to the next: signing in or out
+ * empties the query cache, and the drafts of a person who signed out or was
+ * replaced by another account are removed.
+ */
+function QueriesOfOneAccount({ children }: { children: ReactNode }) {
+  const queryClient = useQueryClient();
+  const username = useAuth().user?.username ?? null;
+  const { apiUrl } = useApiConfig();
+  // Before the pages under it read a draft.
+  setDraftOwner(apiUrl, username);
+  const loadedFor = useRef(username);
+  useEffect(() => {
+    if (loadedFor.current === username) return;
+    loadedFor.current = username;
+    queryClient.clear();
+  }, [username, queryClient]);
+  return children;
 }
 
 function AppContent() {
-  const [currentSection, setCurrentSection] = useState("overview");
-  const location = useLocation();
   const showLocalAdminRoutes = !isExternalAuthMode();
-
-  useEffect(() => {
-    const isTableRoute = location.pathname.startsWith("/tables/");
-    if (!isTableRoute) return;
-
-    const section = new URLSearchParams(location.search).get("section");
-    if (section && tableSections.has(section)) {
-      setCurrentSection(section);
-    } else {
-      setCurrentSection("overview");
-    }
-  }, [location.pathname, location.search]);
 
   return (
     <Routes>
-      <Route path="/login" element={<LoginPage />} />
+      <Route
+        path={LOGIN_PATH}
+        element={
+          <Console>
+            <SignInPage />
+          </Console>
+        }
+      />
       <Route
         path="/*"
         element={
           <PrivateRoute>
-            <SidebarProvider className="af-dashboard">
-              <AppSidebar currentSection={currentSection} onSectionChange={setCurrentSection} />
-              <SidebarInset>
-                <AppHeader />
-                <ConnectionStatusBanner />
-                <div className="af-app-content flex-1 px-4 pt-4 pb-6 sm:px-6">
-                  <Routes>
-                    {/* Antfly routes */}
-                    {isProductEnabled("antfly") && (
-                      <>
-                        <Route path="/" element={<TablesListPage />} />
-                        <Route path="/create" element={<CreateTablePage />} />
-                        <Route path="/sql" element={<SQLWorkbenchRoute />} />
-                        <Route path="/graphs" element={<GraphCatalogPage />} />
-                        <Route
-                          path="/tables/:tableName"
-                          element={<TableDetailsPage currentSection={currentSection} />}
-                        />
-                        <Route
-                          path="/retrieval"
-                          element={<TableSectionRedirect section="semantic" />}
-                        />
-                        <Route
-                          path="/retrieval/search"
-                          element={<TableSectionRedirect section="semantic" />}
-                        />
-                        <Route
-                          path="/retrieval/ask"
-                          element={<SelectedTableRoute route="/data/playground/chat" />}
-                        />
-                        <Route
-                          path="/retrieval/evaluate"
-                          element={<SelectedTableRoute route="/data/playground/evals" />}
-                        />
-                        <Route
-                          path="/retrieval/graph"
-                          element={<TableSectionRedirect section="graph" />}
-                        />
-                        <Route path="/ingest" element={<TableSectionRedirect section="bulk" />} />
-                        <Route
-                          path="/ingest/upload"
-                          element={<TableSectionRedirect section="bulk" />}
-                        />
-                        <Route
-                          path="/ingest/manual"
-                          element={<TableSectionRedirect section="document-builder" />}
-                        />
-                        <Route
-                          path="/ingest/artifacts"
-                          element={<TableSectionRedirect section="artifacts" />}
-                        />
-                        <Route
-                          path="/ingest/reprocess"
-                          element={<TableSectionRedirect section="reprocess" />}
-                        />
-                        {showLocalAdminRoutes && (
-                          <Route
-                            path="/users"
-                            element={
-                              <PrivateRoute
-                                requiredPermission={{
-                                  resource: "*",
-                                  resourceType: "*",
-                                  permissionType: "admin",
-                                }}
-                              >
-                                <UsersPage />
-                              </PrivateRoute>
-                            }
-                          />
-                        )}
-                        {showLocalAdminRoutes && (
-                          <Route
-                            path="/secrets"
-                            element={
-                              <PrivateRoute
-                                requiredPermission={{
-                                  resource: "*",
-                                  resourceType: "*",
-                                  permissionType: "admin",
-                                }}
-                              >
-                                <SecretsPage />
-                              </PrivateRoute>
-                            }
-                          />
-                        )}
-                        <Route path="/cluster" element={<ClusterPage />} />
-                        <Route path="/connections" element={<ConnectionsPage />} />
-                        <Route path="/data/playground/evals" element={<EvalsPlaygroundPage />} />
-                        <Route path="/data/playground/rag" element={<RagPlaygroundPage />} />
-                        <Route path="/data/playground/chat" element={<ChatPlaygroundPage />} />
-                        <Route
-                          path="/data/playground/embed"
-                          element={<AntflyEmbeddingPlaygroundPage />}
-                        />
-                        <Route
-                          path="/data/playground/rerank"
-                          element={<AntflyRerankingPlaygroundPage />}
-                        />
-                        <Route
-                          path="/data/playground/chunk"
-                          element={<AntflyChunkingPlaygroundPage />}
-                        />
-                      </>
-                    )}
+            <Console>
+              <AppShell>
+                <Routes>
+                  {isProductEnabled("antfly") && (
+                    <>
+                      <Route path={TABLES_PATH} element={<TablesPage />} />
+                      <Route path={CREATE_TABLE_PATH} element={<CreateTablePage />} />
+                      <Route
+                        path={tablePageRoute("overview")}
+                        element={
+                          <Moved>
+                            <TablePage />
+                          </Moved>
+                        }
+                      />
+                      <Route path={tablePageRoute("settings")} element={<TableSettingsPage />} />
+                      <Route path={tablePageRoute("indexes")} element={<IndexesPage />} />
+                      <Route path={tablePageRoute("createIndex")} element={<CreateIndexPage />} />
+                      <Route path={ROUTES.index} element={<IndexPage />} />
+                      <Route
+                        path={tablePageRoute("uploadDocuments")}
+                        element={<UploadDocumentsPage />}
+                      />
+                      <Route path={tablePageRoute("addDocument")} element={<AddDocumentPage />} />
+                      <Route path={tablePageRoute("artifacts")} element={<ArtifactsPage />} />
+                      <Route path={ROUTES.artifact} element={<ArtifactPage />} />
+                      <Route path={tablePageRoute("reprocess")} element={<ReprocessTablePage />} />
+                      <Route path={tablePageRoute("privacy")} element={<PrivacyPage />} />
+                      <Route
+                        path={tablePageRoute("privacyFindings")}
+                        element={<PrivacyFindingsPage />}
+                      />
+                      <Route
+                        path={tablePageRoute("privacySettings")}
+                        element={<PrivacySettingsPage />}
+                      />
+                      <Route path={tablePageRoute("search")} element={<SearchPage />} />
+                      <Route
+                        path={tablePageRoute("searchComponent")}
+                        element={<SearchComponentPage />}
+                      />
+                      <Route path={tablePageRoute("ask")} element={<AskPage />} />
+                      <Route
+                        path={tablePageRoute("answerPipeline")}
+                        element={<AnswerPipelinePage />}
+                      />
+                      <Route path={tablePageRoute("timeSeries")} element={<TimeSeriesPage />} />
+                      <Route path={tablePageRoute("graphIndex")} element={<GraphIndexPage />} />
+                      <Route
+                        path={tablePageRoute("exploreEmbeddings")}
+                        element={<EmbeddingExplorerPage />}
+                      />
+                      <Route
+                        path={tablePageRoute("exploreReranking")}
+                        element={<RerankingExplorerPage />}
+                      />
+                      <Route
+                        path={tablePageRoute("exploreChunking")}
+                        element={<ChunkingExplorerPage />}
+                      />
+                      <Route path={tablePageRoute("evals")} element={<EvalSetsPage />} />
+                      <Route path={ROUTES.createEvalSet} element={<CreateEvalSetPage />} />
+                      <Route path={ROUTES.importEvalSet} element={<ImportEvalSetPage />} />
+                      <Route path={ROUTES.evalSet} element={<EvalSetPage />} />
+                      <Route path={ROUTES.evalItems} element={<EvalItemsPage />} />
+                      <Route path={ROUTES.addEvalItem} element={<AddEvalItemPage />} />
+                      <Route path={ROUTES.evaluate} element={<EvaluatePage />} />
+                      <Route path={SQL_PATH} element={<SqlPage />} />
+                      <Route path={GRAPHS_PATH} element={<GraphsPage />} />
+                      <Route path={CREATE_GRAPH_PATH} element={<CreateGraphPage />} />
+                      <Route path={ROUTES.graph} element={<GraphPage />} />
+                      <Route path={ROUTES.graphSettings} element={<GraphSettingsPage />} />
+                      <Route path={GRAPH_QUERY_PATH} element={<GraphQueryPage />} />
+                      <Route path={CONNECTIONS_PATH} element={<ConnectionsPage />} />
+                      <Route path={ROUTES.connection} element={<ConnectionPage />} />
+                      <Route path={CLUSTER_PATH} element={<ClusterPage />} />
+                      <Route path={CLUSTER_NODES_PATH} element={<ClusterNodesPage />} />
+                      <Route path={CLUSTER_RANGES_PATH} element={<ClusterRangesPage />} />
+                      {showLocalAdminRoutes && (
+                        <>
+                          <Route path={USERS_PATH} element={<UsersPage />} />
+                          <Route path={CREATE_USER_PATH} element={<CreateUserPage />} />
+                          <Route path={ROUTES.user} element={<UserPage />} />
+                          <Route path={ROUTES.userPermissions} element={<UserPermissionsPage />} />
+                          <Route path={ROUTES.addPermission} element={<AddPermissionPage />} />
+                          <Route path={ROUTES.userSettings} element={<UserSettingsPage />} />
+                        </>
+                      )}
+                      {showLocalAdminRoutes && (
+                        <>
+                          <Route path={SECRETS_PATH} element={<SecretsPage />} />
+                          <Route path={ADD_SECRET_PATH} element={<AddSecretPage />} />
+                          <Route path={ROUTES.secret} element={<SecretPage />} />
+                          <Route path={ROUTES.secretSettings} element={<SecretSettingsPage />} />
+                        </>
+                      )}
+                    </>
+                  )}
 
-                    {/* Inference routes */}
-                    {isProductEnabled("inference") && (
-                      <>
-                        <Route path="/inference/models" element={<ModelsPage />} />
-                        <Route path="/inference/gateway" element={<InferenceGatewayPage />} />
-                        <Route
-                          path="/inference/playground/chunk"
-                          element={<ChunkingPlaygroundPage />}
-                        />
-                        <Route
-                          path="/inference/playground/extract"
-                          element={<ExtractionPlaygroundPage />}
-                        />
-                        <Route
-                          path="/inference/playground/rewrite"
-                          element={<RewritingUnavailablePage />}
-                        />
-                        <Route
-                          path="/inference/playground/rerank"
-                          element={<RerankingPlaygroundPage />}
-                        />
-                        <Route
-                          path="/inference/playground/kg"
-                          element={<KnowledgeGraphPlaygroundPage />}
-                        />
-                        <Route
-                          path="/inference/playground/embed"
-                          element={<EmbeddingPlaygroundPage />}
-                        />
-                        <Route
-                          path="/inference/playground/read"
-                          element={<ReaderPlaygroundPage />}
-                        />
-                        <Route
-                          path="/inference/playground/transcribe"
-                          element={<TranscribePlaygroundPage />}
-                        />
-                      </>
-                    )}
+                  {isProductEnabled("inference") && (
+                    <>
+                      <Route path={MODELS_PATH} element={<ModelsPage />} />
+                      <Route path={ROUTES.model} element={<ModelPage />} />
+                      <Route path={RUNTIME_PROFILE_PATH} element={<RuntimeProfilePage />} />
+                      <Route
+                        path={RUNTIME_PROFILE_SETTINGS_PATH}
+                        element={<RuntimeProfileSettingsPage />}
+                      />
+                      <Route path={GATEWAY_PATH} element={<GatewayPage />} />
+                      <Route path={PLAYGROUND.chunk} element={<ChunkPlaygroundPage />} />
+                      <Route path={PLAYGROUND.extract} element={<ExtractPlaygroundPage />} />
+                      <Route path={PLAYGROUND.rerank} element={<RerankPlaygroundPage />} />
+                      <Route
+                        path={PLAYGROUND.knowledgeGraph}
+                        element={<KnowledgeGraphPlaygroundPage />}
+                      />
+                      <Route path={PLAYGROUND.embed} element={<EmbedPlaygroundPage />} />
+                      <Route path={PLAYGROUND.read} element={<ReadPlaygroundPage />} />
+                      <Route path={PLAYGROUND.transcribe} element={<TranscribePlaygroundPage />} />
+                    </>
+                  )}
 
-                    {/* Default redirect based on enabled products */}
-                    <Route path="*" element={<Navigate to={getDefaultRoute()} replace />} />
-                  </Routes>
-                </div>
-              </SidebarInset>
-            </SidebarProvider>
+                  <Route path={PREFERENCES_PATH} element={<PreferencesPage />} />
+                  <Route path="*" element={<UnknownRoute />} />
+                </Routes>
+              </AppShell>
+            </Console>
           </PrivateRoute>
         }
       />
@@ -288,22 +297,25 @@ function AppContent() {
 }
 
 function App() {
+  const [queryClient] = useState(createQueryClient);
   return (
     <ThemeProvider>
       <ErrorBoundary>
-        <ApiConfigProvider>
-          <AuthProvider>
-            <ChatGPTProvider>
-              <GeneratorPreferenceProvider>
-                <TableProvider>
-                  <CommandPaletteProvider>
-                    <AppContent />
-                  </CommandPaletteProvider>
-                </TableProvider>
-              </GeneratorPreferenceProvider>
-            </ChatGPTProvider>
-          </AuthProvider>
-        </ApiConfigProvider>
+        <QueryClientProvider client={queryClient}>
+          <ApiConfigProvider>
+            <AuthProvider>
+              <QueriesOfOneAccount>
+                <ChatGPTProvider>
+                  <GeneratorPreferenceProvider>
+                    <CommandPaletteProvider>
+                      <AppContent />
+                    </CommandPaletteProvider>
+                  </GeneratorPreferenceProvider>
+                </ChatGPTProvider>
+              </QueriesOfOneAccount>
+            </AuthProvider>
+          </ApiConfigProvider>
+        </QueryClientProvider>
       </ErrorBoundary>
     </ThemeProvider>
   );

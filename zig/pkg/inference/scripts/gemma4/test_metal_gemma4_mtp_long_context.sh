@@ -40,18 +40,18 @@ PROMPT_REPEAT="${ANTFLY_GEMMA4_MTP_LONG_CONTEXT_PROMPT_REPEAT:-36}"
 PRINT_TIMING="${ANTFLY_GEMMA4_MTP_LONG_CONTEXT_TIMING:-0}"
 OUT_DIR="${OUT_DIR:-/tmp/antfly-gemma4-mtp-long-context-$(date -u +%Y%m%d-%H%M%S)}"
 ring_gate_active=1
-if [[ "${TERMITE_METAL_DISABLE_SPLIT_SWA_KV_RING:-0}" != "0" ]]; then
+if [[ "${ANTFLY_METAL_DISABLE_SPLIT_SWA_KV_RING:-0}" != "0" ]]; then
   ring_gate_active=0
 fi
 hd512_flash_gate_active=1
-if [[ "${TERMITE_METAL_DISABLE_PREFILL_FLASH_HD512:-0}" != "0" ]]; then
+if [[ "${ANTFLY_METAL_DISABLE_PREFILL_FLASH_HD512:-0}" != "0" ]]; then
   hd512_flash_gate_active=0
 fi
 local_flash_gate_active=1
-if [[ "${TERMITE_METAL_DISABLE_FLASH_PREFILL_GENERATED:-0}" != "0" ]]; then
+if [[ "${ANTFLY_METAL_DISABLE_FLASH_PREFILL_GENERATED:-0}" != "0" ]]; then
   local_flash_gate_active=0
 fi
-trace_kv="${TERMITE_METAL_TRACE_KV_GATHER:-0}"
+trace_kv="${ANTFLY_METAL_TRACE_KV_GATHER:-0}"
 if (( ring_gate_active )); then
   trace_kv=1
 fi
@@ -124,23 +124,23 @@ if (( ! auto_prefill )); then
   common_args+=(--prefill-chunk-size "$PREFILL_CHUNK_SIZE")
 fi
 
-TERMITE_GEN_STAGE_DEBUG=1 \
-TERMITE_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR=1 \
-TERMITE_METAL_TRACE_KV_GATHER="$trace_kv" \
+ANTFLY_GEN_STAGE_DEBUG=1 \
+ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR=1 \
+ANTFLY_METAL_TRACE_KV_GATHER="$trace_kv" \
 run_antfly_inference generate "$MODEL" "$PROMPT" \
   "${common_args[@]}" >"$target_out" 2>&1
 
 (
-  unset TERMITE_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR
-  TERMITE_GEN_STAGE_DEBUG=1 \
-  TERMITE_METAL_TRACE_KV_GATHER="$trace_kv" \
+  unset ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR
+  ANTFLY_GEN_STAGE_DEBUG=1 \
+  ANTFLY_METAL_TRACE_KV_GATHER="$trace_kv" \
   run_antfly_inference generate "$MODEL" "$PROMPT" \
     "${common_args[@]}"
 ) >"$whole_model_out" 2>&1
 
-TERMITE_GEN_STAGE_DEBUG=1 \
-TERMITE_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR=1 \
-TERMITE_METAL_TRACE_KV_GATHER="$trace_kv" \
+ANTFLY_GEN_STAGE_DEBUG=1 \
+ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR=1 \
+ANTFLY_METAL_TRACE_KV_GATHER="$trace_kv" \
 run_antfly_inference generate "$MODEL" "$PROMPT" \
   --draft-model "$DRAFT" \
   --speculative-k "$SPECULATIVE_K" \

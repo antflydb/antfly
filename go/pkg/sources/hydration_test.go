@@ -28,6 +28,11 @@ import (
 )
 
 func TestHydrationResumesAcrossConnectorRestarts(t *testing.T) {
+	for _, mode := range []string{"staged", "direct"} {
+		t.Run(mode, func(t *testing.T) { testHydrationResume(t, mode == "direct") })
+	}
+}
+func testHydrationResume(t *testing.T, direct bool) {
 	pages, details := t.TempDir(), t.TempDir()
 	reads := map[string]int{}
 	attempt := 0
@@ -56,7 +61,11 @@ func TestHydrationResumesAcrossConnectorRestarts(t *testing.T) {
 		}
 	})
 	connector := func() *CollaborationConnector {
-		return &CollaborationConnector{ProviderName: ProviderSlack, APIBase: "https://fixture.test", HTTPClient: client, Cache: &FileAcquisitionCache{Directory: pages}, ContentStore: &FileAcquisitionContentStore{Directory: details}}
+		adapter := &CollaborationConnector{ProviderName: ProviderSlack, APIBase: "https://fixture.test", HTTPClient: client, Cache: &FileAcquisitionCache{Directory: pages}, ContentStore: &FileAcquisitionContentStore{Directory: details}}
+		if direct {
+			adapter.ContentStore = nil
+		}
+		return adapter
 	}
 	request := Request{Mode: ImportModeSource, SourceNamespace: "job/test", Config: SourceConfig(`{"team_id":"T1","channel_ids":["C1"],"include_threads":false}`)}
 	_, err := connector().Enumerate(t.Context(), request)
@@ -73,8 +82,13 @@ func TestHydrationResumesAcrossConnectorRestarts(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "private normalized body", string(body))
 	}
-	require.Equal(t, 1, reads["100.000001"])
-	require.Equal(t, 2, reads["100.000002"])
+	if direct {
+		require.Equal(t, 2, reads["100.000001"])
+		require.Equal(t, 3, reads["100.000002"])
+	} else {
+		require.Equal(t, 1, reads["100.000001"])
+		require.Equal(t, 2, reads["100.000002"])
+	}
 	files, err := os.ReadDir(pages)
 	require.NoError(t, err)
 	for _, file := range files {
@@ -84,6 +98,11 @@ func TestHydrationResumesAcrossConnectorRestarts(t *testing.T) {
 	}
 	member = false
 	require.Error(t, c.ValidateInventory(t.Context(), request, inventory))
+	if direct {
+		_, err = connector().Read(t.Context(), request, inventory.Objects[0])
+		require.Error(t, err)
+		return
+	}
 	// A corrupted private blob must fail closed even when SQL metadata is valid.
 	member = true
 	item := inventory.Objects[0]
@@ -93,15 +112,14 @@ func TestHydrationResumesAcrossConnectorRestarts(t *testing.T) {
 }
 
 func TestSlackUsesBodiesFromHistoryPages(t *testing.T) {
-	for _, persistent := range []bool{true, false} {
-		name := "durable page cache"
-		if !persistent {
-			name = "attempt only cache"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, mode := range []string{"staged", "uncached", "direct"} {
+		t.Run(mode, func(t *testing.T) {
 			calls := 0
 			c := &CollaborationConnector{ProviderName: ProviderSlack, APIBase: "https://fixture.test", Cache: &FileAcquisitionCache{Directory: t.TempDir()}, ContentStore: &FileAcquisitionContentStore{Directory: t.TempDir()}}
-			if !persistent {
+			if mode == "direct" {
+				c.ContentStore = nil
+			}
+			if mode == "uncached" {
 				c.Cache = nil
 			}
 			c.HTTPClient = fixtureClient(t, func(r *http.Request) (int, any) {
@@ -125,6 +143,10 @@ func TestSlackUsesBodiesFromHistoryPages(t *testing.T) {
 			inv, err := c.Enumerate(t.Context(), r)
 			require.NoError(t, err)
 			require.Len(t, inv.Objects, 2)
+			require.Equal(t, 1, calls)
+			if mode == "direct" {
+				return
+			} // Direct delivery fetches the pinned message again.
 			for _, item := range inv.Objects {
 				_, err := c.Read(t.Context(), r, item)
 				require.NoError(t, err)
@@ -215,4 +237,70 @@ func TestPreviewReusesExtractionAcrossParentAndAttachments(t *testing.T) {
 		require.NotEmpty(t, data)
 	}
 	require.Equal(t, 1, extractions, "preview reads must not download and OCR the same attachment again")
+}
+
+func TestDirectGmailHydrationResumesWithMetadataOnly(t *testing.T) {
+	pages := t.TempDir()
+	reads := 0
+	body := "private fixture message"
+	client := fixtureClient(t, func(r *http.Request) (int, any) {
+		switch r.URL.Path {
+		case "/profile":
+			return 200, map[string]any{"emailAddress": "fixture@example.test"}
+		case "/messages/id":
+			reads++
+			return 200, map[string]any{"id": "id", "labelIds": []string{"STARRED"}, "payload": map[string]any{"mimeType": "text/plain", "body": map[string]any{"data": base64.RawURLEncoding.EncodeToString([]byte(body))}}}
+		}
+		t.Fatalf("unexpected URL %s", r.URL.Path)
+		return 500, nil
+	})
+	adapter := func() *CollaborationConnector {
+		return &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, GmailBase: "https://fixture.test", Services: []string{"gmail"}, HTTPClient: client, Cache: &FileAcquisitionCache{Directory: pages}}
+	}
+	req := Request{Mode: ImportModeSource, SourceNamespace: "job/test", Config: SourceConfig(`{"resource":"gmail","label_ids":["STARRED"]}`)}
+	cfg := CollaborationConfig{Resource: "gmail", LabelIDs: []string{"STARRED"}}
+	ref := collaborationRef{Resource: "gmail", Container: "fixture@example.test", ID: "id"}
+	first, err := adapter().hydrate(t.Context(), req, cfg, ref, nil)
+	require.NoError(t, err)
+	require.Len(t, first, 1)
+	require.Contains(t, string(first[0].Bytes), body)
+	resumed := adapter()
+	in, err := resumed.hydrate(t.Context(), req, cfg, ref, nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, reads)
+	require.Empty(t, in[0].Bytes)
+	require.Empty(t, in[0].ContentRef)
+	files, err := os.ReadDir(pages)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	data, err := os.ReadFile(filepath.Join(pages, files[0].Name()))
+	require.NoError(t, err)
+	require.NotContains(t, string(data), body)
+	require.NotContains(t, string(data), base64.StdEncoding.EncodeToString(first[0].Bytes))
+	body = "changed private fixture"
+	_, err = resumed.Read(t.Context(), req, in[0].Item)
+	require.ErrorAs(t, err, new(*RevisionChangedError))
+	require.Equal(t, 2, reads)
+}
+
+func TestDirectCheckpointSharedMetadataBudget(t *testing.T) {
+	cache := &FileAcquisitionCache{Directory: t.TempDir()}
+	// The expanded descriptor list alone would exceed the 32 MiB page budget.
+	shared := []string{strings.Repeat("descriptor", 4096)}
+	inputs := make([]Input, 1001)
+	for i := range inputs {
+		inputs[i].Metadata = map[string]any{"attachments": shared, "ordinal": i}
+	}
+	require.NoError(t, saveDirectCheckpoint(t.Context(), cache, "key", inputs))
+	data, found, err := cache.Load(t.Context(), "key")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Less(t, len(data), 1<<20)
+	items, err := directCheckpointItems("key", data)
+	require.NoError(t, err)
+	require.Len(t, items, len(inputs))
+	for i, item := range items {
+		require.EqualValues(t, i, item.Metadata["ordinal"])
+		require.Equal(t, []any{shared[0]}, item.Metadata["attachments"])
+	}
 }

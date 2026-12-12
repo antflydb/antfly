@@ -55,7 +55,10 @@ pub const Transport = struct {
         if (self.server.cfg.deployment_mode != .distributed) return error.UnsupportedSqlExecution;
     }
 
-    fn refreshRoutes(self: *@This(), table: []const u8, context: local.api_operation.RequestContext) !void {
+    /// Resolves the complete route cut for `table` before the first owner is
+    /// prepared, waiting within the request budget for a cut still being
+    /// published. `prepare` calls it; it is public for the transport tests.
+    pub fn refreshRoutes(self: *@This(), table: []const u8, context: local.api_operation.RequestContext) !void {
         var fallback = router.CatalogBackedGroupRouter.init(self.server.catalogSource(), self.server.localSessionNodeId());
         const io = self.server.sharedApiIo() orelse return error.UnsupportedSqlExecution;
         const platform = @import("antfly_platform");

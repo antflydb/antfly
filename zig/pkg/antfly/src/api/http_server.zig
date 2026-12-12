@@ -60,6 +60,7 @@ var restore_staging_diagnostic_gate: @import("antfly_local_sources").api_bounded
 const batch_api = @import("antfly_local_sources").api_internal_batch;
 const cluster_api_http = @import("cluster_api_http.zig");
 const public_table_http = @import("public_table_http.zig");
+const index_selection = @import("antfly_local_sources").api_index_selection;
 const query_request_diagnostics = @import("query_request_diagnostics.zig");
 const graph_query_diagnostic = @import("graph_query_diagnostic.zig");
 const linear_merge_api = @import("linear_merge.zig");
@@ -1442,10 +1443,7 @@ test "cluster backup maintenance queue expires inactive repositories" {
     current.destroy(alloc);
 }
 
-pub const RestoreExecutionGuard = struct {
-    ptr: *anyopaque,
-    is_current: *const fn (ptr: *anyopaque, leadership_term: u64) bool,
-};
+pub const RestoreExecutionGuard = restore_jobs.ExecutionGuard;
 
 fn restoreWorkerAuthorityMatches(
     current_owner_id: u64,
@@ -1596,12 +1594,14 @@ test "imported runtime I/O views override raw runtime including unavailable view
     try std.testing.expect(ApiHttpServer.configuredDurableIo(cfg) == null);
 }
 
-test "session maintenance activation follows current range leadership without follower RPCs" {
+test "cold serving session maintenance activation follows current range leadership without follower RPCs" {
     const Fake = struct {
         leader: u64 = 0,
+        document: bool = false,
         activation_reads: [2]usize = .{ 0, 0 },
         generation_gc_reads: [2]usize = .{ 0, 0 },
         gc_batches: usize = 0,
+        gc_clock: ?std.Io = null,
         fn owns(ptr: *anyopaque, group: u64) bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return self.leader == group;
@@ -1612,9 +1612,12 @@ test "session maintenance activation follows current range leadership without fo
         fn snapshot(ptr: *anyopaque) !?metadata_api.AdminSnapshot {
             return .{
                 .status = try status(ptr),
-                .tables = @constCast(&[_]metadata_table_manager.TableRecord{.{ .table_id = 1, .name = "rows", .schema_json =
-                    \\{"version":1,"storage_mode":"relational","default_type":"row","unique_constraints":[{"name":"pk","columns":["id"]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}}}}}}
-                }}),
+                .tables = if (@as(*@This(), @ptrCast(@alignCast(ptr))).document)
+                    @constCast(&[_]metadata_table_manager.TableRecord{.{ .table_id = 1, .name = "docs", .schema_json = tables_api.default_schema_json }})
+                else
+                    @constCast(&[_]metadata_table_manager.TableRecord{.{ .table_id = 1, .name = "rows", .schema_json =
+                        \\{"version":1,"storage_mode":"relational","default_type":"row","unique_constraints":[{"name":"pk","columns":["id"]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}}}}}}
+                    }}),
                 .ranges = @constCast(&[_]metadata_table_manager.RangeRecord{
                     .{ .table_id = 1, .group_id = 10, .range_id = 10, .start_key = "", .end_key = "m" },
                     .{ .table_id = 1, .group_id = 20, .range_id = 20, .start_key = "m", .end_key = null },
@@ -1635,6 +1638,14 @@ test "session maintenance activation follows current range leadership without fo
                 self.activation_reads[range] += 1;
             } else if (options.relational_topology_json.len != 0 and options.relational_activation_json.len == 0) {
                 try std.testing.expectEqual(raft_mod.ReadConsistency.stale, consistency);
+                if (self.gc_clock) |io| {
+                    const budget: table_catalog.RoutingBudget = .{ .deadline_ns = options.execution_deadline_ns, .io = options.execution_io };
+                    try std.testing.expect(budget.io != null);
+                    try std.testing.expectEqual(@as(?u64, platform_time.awakeNs(io) + 2 * std.time.ns_per_s), budget.deadline_ns);
+                } else {
+                    try std.testing.expect(options.execution_io == null);
+                    try std.testing.expect(options.execution_deadline_ns != null);
+                }
                 self.generation_gc_reads[range] += 1;
                 // The lookup now routes to group 20 for both start keys.
                 return .{ .version = 0, .json = try alloc.dupe(u8,
@@ -1650,6 +1661,8 @@ test "session maintenance activation follows current range leadership without fo
             return {};
         }
     };
+    var sim = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = 17 * std.time.ns_per_ms });
+    defer sim.deinit();
     var fake: Fake = .{};
     var server = ApiHttpServer.init(std.testing.allocator, .{
         .relational_maintenance_leadership = .{ .ptr = &fake, .vtable = &.{ .is_local_leader = Fake.owns } },
@@ -1671,10 +1684,20 @@ test "session maintenance activation follows current range leadership without fo
     try std.testing.expectEqual([2]usize{ 1, 1 }, fake.generation_gc_reads);
     server.cfg.relational_maintenance_leadership = null;
     fake.leader = 0;
-    for (0..2) |_| try server.advanceRelationalActivationOnce();
+    fake.gc_clock = sim.io();
+    server.cfg.imported_runtime_io = .{ .api = fake.gc_clock };
+    for (0..2) |_| {
+        sim.monotonic_ns += 33 * std.time.ns_per_ms;
+        try server.advanceRelationalActivationOnce();
+    }
     try std.testing.expectEqual([2]usize{ 2, 2 }, fake.activation_reads);
     try std.testing.expectEqual([2]usize{ 2, 2 }, fake.generation_gc_reads);
     try std.testing.expectEqual(@as(usize, 2), fake.gc_batches);
+
+    fake.document = true;
+    for (0..2) |_| try server.advanceRelationalActivationOnce();
+    try std.testing.expectEqual([2]usize{ 2, 2 }, fake.activation_reads);
+    try std.testing.expectEqual([2]usize{ 2, 2 }, fake.generation_gc_reads);
 }
 
 pub const ApiHttpServerConfig = struct {
@@ -1769,6 +1792,8 @@ pub const ApiHttpServerConfig = struct {
     shard_ops: ?raft_mod.ShardOperationAdapter = null,
     shard_db_adapter: ?metadata_mod.ShardDbAdapter = null,
     routed_raft_batch_writer: ?internal_group_operations.RoutedRaftBatchWriter = null,
+    native_return_source: ?@import("../replication/return_source_control.zig").Port = null,
+    quepaxa_successor: ?@import("../replication/quepaxa_successor_control.zig").Port = null,
     native_source_plan_control: ?@import("source_plan_operations.zig").ControlPort = null,
     native_source_plan_observe: ?@import("source_plan_operations.zig").ObservePort = null,
     native_source_scope_control: ?@import("source_scope_control_operations.zig").Port = null,
@@ -1788,6 +1813,7 @@ pub const ApiHttpServerConfig = struct {
     native_history_resolution: ?@import("history_resolution_operations.zig").Port = null,
     native_history_decision: ?@import("history_decision_operations.zig").Port = null,
     native_history_owner: ?@import("history_owner_operations.zig").Port = null,
+    routed_history_owner: ?@import("history_owner_operations.zig").Port = null,
     native_split_cut: ?@import("topology_history_operations.zig").Split.Port = null,
     native_merge_cut: ?@import("topology_history_operations.zig").Merge.Port = null,
     native_artifact_history: ?@import("artifact_history_operations.zig").Port = null,
@@ -1797,6 +1823,9 @@ pub const ApiHttpServerConfig = struct {
     /// Borrowed metadata receipt/topology notification generation. It affects
     /// only scheduling; every resumed owner operation revalidates its fences.
     restore_owner_progress_generation: ?*const std.atomic.Value(u64) = null,
+    shard_work_routing: ?@import("../replication/shard_work_routing.zig").Port = null,
+    split_cutover_receipt: ?@import("../metadata/quepaxa_split_cutover.zig").Port = null,
+    split_import: ?@import("../replication/split_import.zig").Port = null,
     restore_owner: ?@import("restore_owner.zig").Port = null,
     restore_parent_activation: ?@import("restore_parent_activation.zig").Port = null,
     fk_generation_parent: ?@import("relational_fk_generation_publication.zig").Port = null,
@@ -1809,6 +1838,8 @@ pub const ApiHttpServerConfig = struct {
     table_retirement_preparation: ?@import("table_retirement_preparation.zig").Port = null,
     row_policy_install: ?@import("row_policy_install.zig").Port = null,
     online_merge_io: ?@import("online_merge_io.zig").Port = null,
+    owned_online_merge_io: ?@import("online_merge_io.zig").OwnedPort = null,
+    online_merge_write: ?@import("../replication/online_merge_write.zig").Port = null,
     secret_store: ?*common_secrets.FileStore = null,
     remote_content: ?*const scraping.RemoteContentConfig = null,
     inference_api_key: ?[]const u8 = null,
@@ -1839,6 +1870,9 @@ pub const ApiHttpServerConfig = struct {
     /// Global external decisions belong to the metadata leader, independently
     /// of which node leads a particular table's data group.
     prepared_transaction_leadership: ?@import("group_work_ownership.zig").Source = null,
+    /// QuePaxa data workers can drive SQL recovery concurrently. Metadata
+    /// transitions and native participant receipts fence each recovery step.
+    sql_transaction_maintenance_concurrent: bool = false,
     dag_preparation: ?@import("distributed_txn.zig").ExternalDagPreparation = null,
     dag_source_resolver: ?@import("distributed_txn.zig").DagSourceResolver = null,
     prepared_transaction_group_id: u64 = @import("antfly_local_sources").common_group_ids.main_metadata_group_id,
@@ -2057,6 +2091,7 @@ pub const SemanticStatusResolver = struct {
             .vtable = &.{
                 .bind_index_aliases = bindIndexAliases,
                 .resolve_dense_query = resolveDenseQuery,
+                .resolve_query = resolveQuery,
             },
         };
     }
@@ -2076,26 +2111,53 @@ pub const SemanticStatusResolver = struct {
             })) orelse return null;
             break :table_indexes table.indexes_json;
         };
+        // A semantic retriever without `index` binds the table's only
+        // eligible embedding index before anything reads the request.
+        const selected_body: ?[]u8 = if (try index_selection.mentionsAuto(a, body)) try bindAutoSemanticIndex(alloc, a, indexes_json, body) else null;
+        const effective_body = selected_body orelse body;
+        errdefer if (selected_body) |owned| alloc.free(owned);
         const aliases = @import("antfly_local_sources").api_index_metadata.aliases;
-        if (std.mem.indexOf(u8, indexes_json, "_index_aliases") == null and std.mem.indexOfScalar(u8, indexes_json, '\\') == null) return null;
+        if (std.mem.indexOf(u8, indexes_json, "_index_aliases") == null and std.mem.indexOfScalar(u8, indexes_json, '\\') == null) {
+            return if (selected_body) |owned| try self.pinInferredCatalog(alloc, indexes_json, owned) else null;
+        }
         const compact = try server.index_alias_cache.project(server.alloc, owner, indexes_json);
         const owned_compact = self.catalog_resolver == null;
         errdefer if (owned_compact) alloc.free(compact);
         const catalog = try std.json.parseFromSliceLeaky(std.json.Value, a, compact, .{});
         if (!catalog.object.contains(aliases.key)) {
+            const inferred = if (selected_body) |owned| try self.pinInferredCatalog(alloc, indexes_json, owned) else null;
             if (owned_compact) alloc.free(compact);
-            return null;
+            return inferred;
         }
         self.pinned_indexes_json = compact;
-        var query = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{ .allocate = .alloc_always });
-        try aliases.bindQuery(a, catalog, &query);
+        var query = try aliases.parseBoundQuery(a, catalog, effective_body);
         if (query.object.getPtr("_index_alias_fences")) |fences| for (fences.array.items) |*fence| {
             if (fence.object.get("incarnation").?.integer != 0) continue;
             const name = fence.object.get("name").?.string;
             const identity = (try indexes_api.indexRuntimeIdentity(a, name, catalog.object.get(name) orelse return error.InvalidTableIndexMetadata)) orelse return error.InvalidTableIndexMetadata;
             try fence.object.put(a, "incarnation", .{ .integer = @intCast(identity.incarnation) });
         };
-        return .{ .body = try std.json.Stringify.valueAlloc(alloc, query, .{}), .indexes_json = if (owned_compact) compact else null };
+        const bound = try std.json.Stringify.valueAlloc(alloc, query, .{});
+        if (selected_body) |owned| alloc.free(owned);
+        return .{ .body = bound, .indexes_json = if (owned_compact) compact else null };
+    }
+    fn pinInferredCatalog(self: *SemanticStatusResolver, alloc: std.mem.Allocator, catalog: []const u8, body: []u8) !query_contract.BoundIndexAliases {
+        const owned = if (self.catalog_resolver == null and self.statement_indexes_json == null) try alloc.dupe(u8, catalog) else null;
+        self.pinned_indexes_json = owned orelse catalog;
+        return .{ .body = body, .indexes_json = owned };
+    }
+
+    /// Binds the placeholder index of a semantic retriever that named none to
+    /// the table's only eligible embedding index (`index_selection.choose`).
+    fn bindAutoSemanticIndex(alloc: std.mem.Allocator, a: std.mem.Allocator, indexes_json: []const u8, body: []const u8) ![]u8 {
+        return switch (try index_selection.bindRequest(alloc, a, indexes_json, body)) {
+            .body => |bound| bound,
+            .none => error.SemanticIndexRequired,
+            .ambiguous => |names| {
+                try query_request_diagnostics.recordIndexCandidates(names);
+                return error.AmbiguousSemanticIndex;
+            },
+        };
     }
 
     fn resolveDenseQuery(
@@ -2107,9 +2169,35 @@ pub const SemanticStatusResolver = struct {
         embedding_template: ?[]const u8,
         limit: u32,
     ) !db_mod.types.DenseKnnQuery {
+        return (try resolveQueryKind(false, ptr, alloc, table_name, index_name, semantic_search, embedding_template, limit)).dense;
+    }
+
+    fn resolveQuery(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        index_name: []const u8,
+        semantic_search: []const u8,
+        embedding_template: ?[]const u8,
+        limit: u32,
+    ) !query_contract.SemanticQuery {
+        return resolveQueryKind(true, ptr, alloc, table_name, index_name, semantic_search, embedding_template, limit);
+    }
+
+    fn resolveQueryKind(
+        allow_sparse: bool,
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        index_name: []const u8,
+        semantic_search: []const u8,
+        embedding_template: ?[]const u8,
+        limit: u32,
+    ) !query_contract.SemanticQuery {
         const self: *SemanticStatusResolver = @ptrCast(@alignCast(ptr));
         try ensureRequestActive(self.query_cancellation);
-        const planned = try internal_query_operations.planSemanticQuery(.{
+        const planned = internal_query_operations.planSemanticQueryKind(allow_sparse, .{
+            .distinguish_missing_index = self.server != null,
             .indexes_json = self.pinned_indexes_json,
             .ptr = self.source.ptr,
             .admin_snapshot = self.source.vtable.admin_snapshot orelse return error.UnsupportedQueryRequest,
@@ -2132,7 +2220,11 @@ pub const SemanticStatusResolver = struct {
             .query_cancellation = self.query_cancellation,
             .request_id = self.request_id,
             .retry_not_before_ns = if (self.catalog_resolver) |resolver| &resolver.query_embedding_retry_not_before_ns else null,
-        }, alloc, table_name, index_name, semantic_search, embedding_template, limit);
+        }, alloc, table_name, index_name, semantic_search, embedding_template, limit) catch |err| {
+            if (err == error.QueryIndexNotFound) try query_request_diagnostics.recordMissingIndex(self.server.?.alloc, index_name);
+            return err;
+        };
+        errdefer planned.deinit(alloc);
         try ensureRequestActive(self.query_cancellation);
         return planned;
     }
@@ -2572,6 +2664,14 @@ pub const StatusSource = struct {
     /// Returns the authoritative resulting job; callers must verify their
     /// exact state/owner receipt instead of treating Raft admission as success.
     pub fn applyRestoreStaging(self: StatusSource, alloc: std.mem.Allocator, command_json: []const u8, request: api_operation.RequestContext) ![]u8 {
+        if (request.restore_work) |owner| {
+            const staging = @import("../metadata/restore_staging.zig");
+            return self.systemCatalog(alloc, request, .{ .restore_worker_apply = .{
+                .owner = owner,
+                .command_json = command_json,
+                .progress_only = try staging.isProgressCommand(alloc, command_json),
+            } });
+        }
         const callback = self.vtable.apply_restore_staging orelse return error.UnsupportedOperation;
         return BoundaryAbi.call("apply_restore_staging", self.boundary_dispatch, callback, .{ self.ptr, alloc, command_json, request });
     }
@@ -4982,6 +5082,10 @@ pub const ApiHttpServer = struct {
         if (self.cfg.deployment_mode != .distributed) return;
         var snapshot = (try self.source.linearizableSnapshot(request)) orelse return error.IndexAliasProtocolUpgradeRequired;
         defer self.source.freeAdminSnapshot(&snapshot);
+        try requireIndexAliasStoreSupport(&snapshot);
+    }
+
+    fn requireIndexAliasStoreSupport(snapshot: *const metadata_api.AdminSnapshot) !void {
         for (snapshot.stores) |store| {
             if (!store.live or !metadata_table_manager.storeServesTableData(store.role)) continue;
             if (!metadata_table_manager.indexAliasLifecycleProtocolSupported(store.reporter_incarnation, store.artifact_sources_protocol_version)) return error.IndexAliasProtocolUpgradeRequired;
@@ -5576,12 +5680,33 @@ pub const ApiHttpServer = struct {
         try self.restore_job_store.attachRuntime(store);
     }
 
+    /// Bind a freshly provisioned agent namespace before serving requests or
+    /// starting maintenance. The host owns the serving registration until this
+    /// server has drained. Existing job namespaces require an explicit cutover.
+    pub fn attachAgentJobGroup(self: *ApiHttpServer, group: @import("../metadata/job_state.zig").FencedAgentGroup) !void {
+        if (self.cfg.deployment_mode != .distributed) return error.InvalidArgument;
+        if (!group.persistence.valid()) return error.UnsupportedVersion;
+        const stores = .{ &self.research_job_store, &self.retrieval_job_store };
+        inline for (stores) |store| {
+            if (store.replicated != null or store.jobs.count() != 0) return error.Conflict;
+            if (store.cfg.max_active_per_owner != @import("../metadata/job_state.zig").max_active_per_owner) return error.InvalidArgument;
+        }
+        inline for (stores) |store| {
+            store.replicated = group.persistence;
+            store.work_authority = group.workAuthority();
+            store.independent_work_group = true;
+        }
+    }
+
     pub fn attachReplicatedRestoreJobStore(self: *ApiHttpServer, persistence: restore_jobs.ReplicatedPersistence) !void {
+        const authority = try persistence.workAuthority();
         try self.restore_job_store.attachReplicated(persistence);
         if (persistence.job_state.valid()) {
             try self.document_job_store.attachReplicated(persistence.job_state);
-            try self.research_job_store.attachReplicated(persistence.job_state);
-            try self.retrieval_job_store.attachReplicated(persistence.job_state);
+            if (!self.research_job_store.independent_work_group) {
+                try self.research_job_store.attachReplicatedWithAuthority(persistence.job_state, authority);
+                try self.retrieval_job_store.attachReplicatedWithAuthority(persistence.job_state, authority);
+            }
         }
     }
 
@@ -5958,10 +6083,14 @@ pub const ApiHttpServer = struct {
         return @intCast(@divTrunc(now_ns, std.time.ns_per_ms));
     }
 
+    fn apiMonotonicNs(self: *ApiHttpServer) u64 {
+        const io = self.sharedApiIo() orelse return platform_time.monotonicNs();
+        return platform_time.awakeNs(io);
+    }
+
     fn joinCtxMonotonicNowNs(ptr: *anyopaque) u64 {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
-        const io = self.sharedApiIo() orelse return platform_time.monotonicNs();
-        return @intCast(@max(0, std.Io.Clock.now(.awake, io).nanoseconds));
+        return self.apiMonotonicNs();
     }
 
     fn joinCtxLocalTableStats(
@@ -6465,11 +6594,13 @@ pub const ApiHttpServer = struct {
             else => std.log.warn("publication capture maintenance deferred err={s}", .{@errorName(err)}),
         };
         if (self.cfg.session_maintenance_local_only) {
-            // Metadata issuers own native source ACK cleanup and the ancestor
-            // journal, independently of data-owner repair/activation work.
-            // A failed local session quantum must not starve either supervisor.
+            // The metadata issuer owns prepared decisions and native source
+            // cleanup even when session maintenance is local-only.
             defer {
-                if (self.mutationBackgroundExecutionPermitted()) self.runSqlLockMaintenanceOnce();
+                if (self.mutationBackgroundExecutionPermitted()) {
+                    self.runPreparedRecoveryOnce();
+                    self.runSqlLockMaintenanceOnce();
+                }
                 self.runScopeRetirementMaintenanceOnce();
             }
             return self.runLocalSessionMaintenanceOnce();
@@ -6579,20 +6710,7 @@ pub const ApiHttpServer = struct {
         self.ensurePendingIndexInstallationWorker() catch |err| {
             std.log.warn("failed to resume pending index installation reconciliation err={s}", .{@errorName(err)});
         };
-        if (self.sql_prepared_work_mutex.tryLock()) {
-            defer self.sql_prepared_work_mutex.unlock();
-            const now = platform_time.monotonicNs();
-            if (now >= self.sql_prepared_work_due_ns) {
-                self.sql_prepared_work_due_ns = now +| std.time.ns_per_s;
-                @import("sql/session/prepared_coordinator.zig").advanceWork(self, &self.sql_prepared_work_cursor) catch |err| switch (err) {
-                    error.UnsupportedSqlExecution, error.TableTopologyProtocolUpgradeRequired, error.CatalogGenerationChanged, error.MetadataMutationOutcomeUnknown, error.CommitDecisionUnknown, error.CommitVisibilityNotSatisfied, error.EnrichmentWaitCanceled, error.EnrichmentWaitTimeout, error.EnrichmentRetryInProgress, error.CommitPropagationIncomplete, error.Timeout, error.Canceled, error.DeadlineExceeded => {},
-                    else => {
-                        diagnosePreparedRecoveryRestoreBound(err);
-                        std.log.warn("prepared transaction participant recovery deferred err={s}", .{@errorName(err)});
-                    },
-                };
-            }
-        }
+        self.runPreparedRecoveryOnce();
         self.scheduleSqlNotificationMaintenance() catch {};
         self.runSqlLockMaintenanceOnce();
         try self.runLocalSessionMaintenanceOnce();
@@ -7064,13 +7182,22 @@ pub const ApiHttpServer = struct {
             }
             return;
         }
+        // Storage mode is fixed for the lifetime of a table. Relational
+        // generation retirement can outlive its last constraint, but it
+        // cannot exist on a document table. Do not open that physical owner.
+        if (table.schema_json.len == 0) return;
+        const mode = try std.json.parseFromSlice(struct { storage_mode: ?@FieldType(schema_mod.ParsedTableSchema, "storage_mode") = null }, self.alloc, table.schema_json, .{ .ignore_unknown_fields = true });
+        defer mode.deinit();
+        if ((mode.value.storage_mode orelse .document) != .relational) return;
         _ = try @import("relational_activation_worker.zig").runPage(self.alloc, reader, writer, snapshot.tables, snapshot.ranges, snapshot.ranges[next]);
         // This read only proposes a GC page. Owner apply rechecks namespace,
         // progress and scanned values before deleting anything. A stale empty
         // response simply leaves discovery to the next scheduled pass.
+        const gc_clock = table_catalog.RoutingBudget.initIo(null, self.sharedApiIo());
         var page_response = (reader.lookup(self.alloc, table.name, owner.start_key, .{
             .relational_topology_json = "{\"mode\":\"generation_gc\"}",
-            .execution_deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_s,
+            .execution_deadline_ns = gc_clock.nowNs() +| 2 * std.time.ns_per_s,
+            .execution_io = gc_clock.io,
         }, .stale) catch |err| switch (err) {
             error.UnsupportedOperation => return,
             else => return err,
@@ -8045,10 +8172,40 @@ pub const ApiHttpServer = struct {
         advance = self.lake_gc_store_index >= observed.stores.len;
     }
 
+    fn runPreparedRecoveryOnce(self: *ApiHttpServer) void {
+        if (!self.sql_prepared_work_mutex.tryLock()) return;
+        defer self.sql_prepared_work_mutex.unlock();
+        const now = self.apiMonotonicNs();
+        if (now < self.sql_prepared_work_due_ns) return;
+        self.sql_prepared_work_due_ns = now +| std.time.ns_per_s;
+        @import("sql/session/prepared_coordinator.zig").advanceWork(self, &self.sql_prepared_work_cursor) catch |err| switch (err) {
+            error.UnsupportedSqlExecution,
+            error.TableTopologyProtocolUpgradeRequired,
+            error.CatalogGenerationChanged,
+            error.MetadataMutationNotApplied,
+            error.MetadataMutationOutcomeUnknown,
+            error.SqlPreparedTransactionNotFound,
+            error.CommitDecisionUnknown,
+            error.CommitVisibilityNotSatisfied,
+            error.EnrichmentWaitCanceled,
+            error.EnrichmentWaitTimeout,
+            error.EnrichmentRetryInProgress,
+            error.CommitPropagationIncomplete,
+            error.Timeout,
+            error.Canceled,
+            error.DeadlineExceeded,
+            => {},
+            else => {
+                diagnosePreparedRecoveryRestoreBound(err);
+                std.log.warn("prepared transaction participant recovery deferred err={s}", .{@errorName(err)});
+            },
+        };
+    }
+
     pub fn runSqlLockMaintenanceOnce(self: *ApiHttpServer) void {
         if (!self.sql_prepared_work_mutex.tryLock()) return;
         defer self.sql_prepared_work_mutex.unlock();
-        const now = platform_time.monotonicNs();
+        const now = self.apiMonotonicNs();
         // Claim only the wake observed at entry. A foreground publication
         // during this slice must survive an empty-work result at its end.
         const notified = self.sql_lock_work_pending.swap(false, .acq_rel);
@@ -8066,7 +8223,7 @@ pub const ApiHttpServer = struct {
                     break :blk false;
                 },
             };
-            if (!pending or platform_time.monotonicNs() >= end) break;
+            if (!pending or self.apiMonotonicNs() >= end) break;
         }
         if (pending) self.sql_lock_work_pending.store(true, .release);
     }
@@ -8094,8 +8251,9 @@ pub const ApiHttpServer = struct {
         // The data runtime can complete many rounds per second. Rate-limit
         // submission before allocating work so an idle server does not churn
         // cleanup jobs. The worker's per-task clocks retain the configured
-        // cleanup and lease-renewal cadence.
-        const now_ns = platform_time.monotonicNs();
+        // cleanup and lease-renewal cadence. Reserve zero for a server
+        // that has never scheduled maintenance.
+        const now_ns = self.apiMonotonicNs() +| 1;
         const pending_locks = self.sql_lock_work_pending.load(.acquire);
         const min_schedule_interval_ns: u64 = if (pending_locks) 100 * std.time.ns_per_ms else std.time.ns_per_s;
         const previous_ns = self.last_session_maintenance_schedule_ns.load(.acquire);
@@ -11117,8 +11275,8 @@ pub const ApiHttpServer = struct {
     }
 
     /// Whether this node may run background agent passes now. A standalone
-    /// node owns its local stores. A cluster node must hold metadata
-    /// leadership and have its replicated stores prepared for that term.
+    /// node owns its local stores. A cluster node needs the assignment for
+    /// its agent group or prepared stores for the metadata leadership term.
     pub fn agentJobDriverPermitted(self: *const ApiHttpServer) bool {
         if (self.agent_jobs_closing.load(.acquire)) return false;
         return switch (self.cfg.deployment_mode) {
@@ -11129,10 +11287,18 @@ pub const ApiHttpServer = struct {
     }
 
     fn agentStoresLeading(self: *const ApiHttpServer) bool {
+        if (self.research_job_store.independent_work_group) {
+            const worker = self.research_job_store.work_authority.?.acquire() catch return false;
+            return worker.generation != 0;
+        }
         const term = self.restore_leadership_term.load(.acquire);
         if (term == 0) return false;
         inline for (.{ &self.research_job_store, &self.retrieval_job_store }) |store| {
             if (!store.agentReplicated() or store.replicated_term.load(.acquire) != term) return false;
+        }
+        if (self.research_job_store.work_authority) |authority| {
+            const grant = authority.acquire() catch return false;
+            return grant.generation == term;
         }
         return true;
     }
@@ -11149,7 +11315,7 @@ pub const ApiHttpServer = struct {
         if (self.agent_jobs_closing.load(.acquire)) return .not_needed;
         if (record.terminal()) return .not_needed;
         const now = research_jobs.nowMillis();
-        if (record.state == .running and now < record.lease_until_ms and record.lease_term == self.agentJobStore(kind).replicated_term.load(.acquire)) return .busy;
+        if (try self.agentJobStore(kind).hasActiveLease(record, now)) return .busy;
         if (record.not_before_ms > now) return .busy;
         const runtime = self.cfg.backend_runtime orelse {
             try self.runAgentJobPass(kind, record.job_id, identity, 1);
@@ -11245,9 +11411,8 @@ pub const ApiHttpServer = struct {
     /// cluster leader the replicated schedule index supplies due work and
     /// expired rows are tombstoned while sweeping it.
     pub fn scheduleAgentJobsOnce(self: *ApiHttpServer) !void {
-        if (!self.agentJobDriverPermitted()) return;
         const runtime = self.cfg.backend_runtime orelse return;
-        if (runtime.threaded_jobs == null) return;
+        if (runtime.threaded_jobs == null or !self.agentJobDriverPermitted()) return;
         var arena_impl = std.heap.ArenaAllocator.init(self.alloc);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
@@ -12005,7 +12170,10 @@ pub const ApiHttpServer = struct {
             defer binding.deinit(self.alloc);
             if (binding.binding.write_policy != .iceberg_writer) return error.UnsupportedQueryRequest;
         }
-        try tables_api.routeQueryRequestToActiveReadIndex(self.alloc, &table, query_req);
+        tables_api.routeQueryRequestToActiveReadIndex(self.alloc, &table, query_req) catch |err| switch (err) {
+            error.IndexNotFound => return error.QueryIndexNotFound,
+            else => return err,
+        };
         query_req.prepared_read_table_id = table.table_id;
         // Internal owners already select the retained DB before schema routing.
         // Only a request-scoped resolver owns capability descriptor memory.
@@ -17022,6 +17190,8 @@ pub const ApiHttpServer = struct {
         sync_level: db_mod.types.SyncLevel,
         request: api_operation.RequestContext,
     ) !?distributed_txn.CommitOutcome {
+        if (request.batch_identity) |identity|
+            return try source.commitIdentifiedBatch(alloc, tables, sync_level, request.cancellation, identity);
         const identity: ?*const ?AuthenticatedIdentity = if (request.row_policy_credential) |ptr| @ptrCast(@alignCast(ptr)) else null;
         if (try @import("sql/session/prepared_coordinator.zig").commitGraphMutation(self, alloc, if (identity) |value| value.* else null, request, tables, sync_level)) |outcome| return outcome;
         return source.commitBatchWithCancellation(alloc, tables, sync_level, request.cancellation);
@@ -17088,6 +17258,7 @@ pub const ApiHttpServer = struct {
             break;
         };
         const coordinated = selected.coordinated;
+        if (coordinated and request.batch_identity != null) return error.IdentifiedBatchUnsupported;
         if (request.relational_recovery != .none) {
             if (tables.len != 1) return error.InvalidBatchRequest;
             const table = for (snapshot.tables) |table| {
@@ -17282,6 +17453,12 @@ pub const ApiHttpServer = struct {
             error.ForeignKeyReferenced => return error.ForeignKeyReferenced,
             error.ForeignKeyMatchFullViolation => return error.ForeignKeyMatchFullViolation,
             error.Forbidden => return error.Forbidden,
+            error.RequestConflict => return error.RequestConflict,
+            error.IdentifiedBatchUnsupported, error.UnsupportedTableCommand, error.UnsupportedWriteGuarantee => {
+                if (request.batch_identity != null) return error.IdentifiedBatchUnsupported;
+                public_table_http.setLastBatchFailureName(err);
+                return error.InternalFailure;
+            },
             error.RowPolicyDenied, error.RowPolicyAuthenticationRequired => return error.Forbidden,
             error.RowPolicyMutationUnsupported, error.RowPolicyTopologyUnsupported => return error.Conflict,
             error.InvalidBatchRequest,
@@ -17416,7 +17593,10 @@ pub const ApiHttpServer = struct {
             // the exact catalog incarnation is installed instead of leaking a
             // storage-layer IndexNotFound as an internal 500.
             error.IndexNotFound => return error.WriteUnavailable,
-            error.StorageBusy, error.LeaderUnavailable, error.GenerationTransitionActive => return error.WriteUnavailable,
+            // A fresh read could not be pinned across a generation transition
+            // (the retry wrapper's form of GenerationTransitionActive), as when
+            // an owner is still opening after DDL.
+            error.StorageBusy, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.GenerationTransitionActive, error.StorageReadTemporarilyUnavailable => return error.WriteUnavailable,
             error.HASyncCommitWouldBlock,
             error.HASyncCommitWaitLimitExceeded,
             error.HASyncCommitWaitMissingContext,
@@ -17519,6 +17699,10 @@ pub const ApiHttpServer = struct {
             error.TopologyChanged => return error.TopologyChanged,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityUnavailable,
             error.IndexRebuilding => return error.IndexRebuilding,
+            error.QueryIndexNotFound => return error.QueryIndexNotFound,
+            error.SemanticIndexRequired => return error.SemanticIndexRequired,
+            error.AmbiguousSemanticIndex => return error.AmbiguousSemanticIndex,
+            error.AmbiguousTextIndex => return error.AmbiguousTextIndex,
             error.HAReadRequiresPrimary, error.ReadRequiresPrimary => return error.ReadRequiresPrimary,
             error.HAReadWaitForApply,
             error.HAReadWaitForMetadata,
@@ -17969,6 +18153,10 @@ pub const ApiHttpServer = struct {
                 => return err,
                 error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
                 error.IndexRebuilding => return error.IndexRebuilding,
+                error.QueryIndexNotFound => return error.QueryIndexNotFound,
+                error.SemanticIndexRequired => return error.SemanticIndexRequired,
+                error.AmbiguousSemanticIndex => return error.AmbiguousSemanticIndex,
+                error.AmbiguousTextIndex => return error.AmbiguousTextIndex,
                 error.HAReadRequiresPrimary, error.ReadRequiresPrimary => return error.ReadRequiresPrimary,
                 error.HAReadWaitForApply,
                 error.HAReadWaitForMetadata,
@@ -18058,6 +18246,10 @@ pub const ApiHttpServer = struct {
             error.CatalogGenerationChanged, error.ReadReceiptGenerationMismatch, error.RetainedQuerySnapshotUnavailable => return err,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.IndexRebuilding => return error.IndexRebuilding,
+            error.QueryIndexNotFound => return error.QueryIndexNotFound,
+            error.SemanticIndexRequired => return error.SemanticIndexRequired,
+            error.AmbiguousSemanticIndex => return error.AmbiguousSemanticIndex,
+            error.AmbiguousTextIndex => return error.AmbiguousTextIndex,
             error.TableNotFound, error.NotFound => return error.NotFound,
             error.HAReadRequiresPrimary, error.ReadRequiresPrimary => return error.ReadRequiresPrimary,
             error.HAReadWaitForApply,
@@ -18184,6 +18376,10 @@ pub const ApiHttpServer = struct {
             => return err,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.IndexRebuilding => return error.IndexRebuilding,
+            error.QueryIndexNotFound => return error.QueryIndexNotFound,
+            error.SemanticIndexRequired => return error.SemanticIndexRequired,
+            error.AmbiguousSemanticIndex => return error.AmbiguousSemanticIndex,
+            error.AmbiguousTextIndex => return error.AmbiguousTextIndex,
             error.HAReadRequiresPrimary, error.ReadRequiresPrimary => return error.ReadRequiresPrimary,
             error.HAReadWaitForApply,
             error.HAReadWaitForMetadata,
@@ -18833,21 +19029,19 @@ pub const ApiHttpServer = struct {
     };
 
     fn tableConfigContainsCompatibleIndex(
-        alloc: std.mem.Allocator,
-        indexes_json: []const u8,
+        indexes: std.json.ObjectMap,
         index_name: []const u8,
         use: CatalogIndexUse,
-    ) !bool {
+    ) bool {
         if (index_name.len == 0) return false;
-        var lookup = (try indexes_api.lookupSingleIndexConfig(alloc, indexes_json, index_name)) orelse return false;
-        defer lookup.deinit();
-        const index_type = indexes_api.inferIndexType(index_name, lookup.config) orelse return false;
+        const config = indexes.get(index_name) orelse return false;
+        const index_type = indexes_api.inferIndexType(index_name, config) orelse return false;
         return switch (use) {
             .full_text => index_type == .full_text,
             .graph => index_type == .graph,
             .dense, .sparse => blk: {
-                if (index_type != .embeddings or lookup.config != .object) break :blk false;
-                const sparse = if (lookup.config.object.get("sparse")) |value|
+                if (index_type != .embeddings or config != .object) break :blk false;
+                const sparse = if (config.object.get("sparse")) |value|
                     value == .bool and value.bool
                 else
                     false;
@@ -18860,24 +19054,17 @@ pub const ApiHttpServer = struct {
     /// first, then the root index if it is text, then the implicit text index
     /// only when the catalog contains exactly one text index.
     fn tableConfigResolvesFilterTextIndex(
-        alloc: std.mem.Allocator,
-        indexes_json: []const u8,
+        indexes: std.json.ObjectMap,
         primary_text_index_name: ?[]const u8,
         root_index_name: ?[]const u8,
-    ) !bool {
+    ) bool {
         if (primary_text_index_name) |name| {
-            if (try tableConfigContainsCompatibleIndex(alloc, indexes_json, name, .full_text)) return true;
+            if (tableConfigContainsCompatibleIndex(indexes, name, .full_text)) return true;
         }
         if (root_index_name) |name| {
-            if (try tableConfigContainsCompatibleIndex(alloc, indexes_json, name, .full_text)) return true;
+            if (tableConfigContainsCompatibleIndex(indexes, name, .full_text)) return true;
         }
 
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{});
-        defer parsed.deinit();
-        const indexes = switch (parsed.value) {
-            .object => |value| value,
-            else => return error.InvalidTableIndexMetadata,
-        };
         var text_count: usize = 0;
         var it = indexes.iterator();
         while (it.next()) |entry| {
@@ -18894,9 +19081,42 @@ pub const ApiHttpServer = struct {
         table_name: []const u8,
         req: db_mod.types.SearchRequest,
     ) !bool {
-        var snapshot = (try self.source.adminSnapshot()) orelse return false;
-        defer self.source.freeAdminSnapshot(&snapshot);
-        const table = tables_api.findTableByName(&snapshot, table_name) orelse return false;
+        return try self.queryIndexCatalogState(table_name, req) == .catalog_valid;
+    }
+
+    const QueryIndexCatalogState = union(enum) {
+        /// Every index the request names is in the catalog: a missing reader
+        /// is a serving convergence gap.
+        catalog_valid,
+        /// The request names this index and the catalog lacks it (or holds it
+        /// as another kind). Borrowed from the request.
+        missing: []const u8,
+        /// The request names no index, or its table is gone.
+        unattributed,
+    };
+
+    fn unavailableCatalogIndex(indexes: std.json.ObjectMap, name: []const u8) QueryIndexCatalogState {
+        return if (indexes.contains(name)) .unattributed else .{ .missing = name };
+    }
+
+    fn queryIndexCatalogState(
+        self: *ApiHttpServer,
+        table_name: []const u8,
+        req: db_mod.types.SearchRequest,
+    ) !QueryIndexCatalogState {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const table = (self.queryTableDefinition(arena.allocator(), null, table_name, .{
+            .deadline_ns = req.execution_deadline_ns,
+            .cancellation = req.cancellation orelse .none,
+        }) catch |err| switch (err) {
+            error.TableNotFound => return .unattributed,
+            else => return err,
+        }) orelse return .unattributed;
+
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), @import("antfly_local_sources").api_local_indexes.indexesJsonSource(table.indexes_json), .{});
+        if (parsed != .object) return error.InvalidTableIndexMetadata;
+        const indexes = parsed.object;
 
         // Validate every explicit index first. If any name is absent from the
         // catalog, IndexNotFound belongs to the request rather than an online
@@ -18905,61 +19125,72 @@ pub const ApiHttpServer = struct {
         if (req.index_name) |name| {
             if (db_query_search.requestBindsRootTextIndex(req)) {
                 referenced = true;
-                if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, name, .full_text)) return false;
+                if (!tableConfigContainsCompatibleIndex(indexes, name, .full_text)) return unavailableCatalogIndex(indexes, name);
             }
             if (req.dense != null) {
                 referenced = true;
-                if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, name, .dense)) return false;
+                if (!tableConfigContainsCompatibleIndex(indexes, name, .dense)) return unavailableCatalogIndex(indexes, name);
             }
             if (req.sparse != null) {
                 referenced = true;
-                if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, name, .sparse)) return false;
+                if (!tableConfigContainsCompatibleIndex(indexes, name, .sparse)) return unavailableCatalogIndex(indexes, name);
             }
             switch (req.query) {
                 .dense_knn => {
                     referenced = true;
-                    if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, name, .dense)) return false;
+                    if (!tableConfigContainsCompatibleIndex(indexes, name, .dense)) return unavailableCatalogIndex(indexes, name);
                 },
                 .sparse_knn => {
                     referenced = true;
-                    if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, name, .sparse)) return false;
+                    if (!tableConfigContainsCompatibleIndex(indexes, name, .sparse)) return unavailableCatalogIndex(indexes, name);
                 },
                 else => {},
             }
         }
         if (db_query_search.requestBindsFilterTextIndex(req)) {
             referenced = true;
-            if (!try tableConfigResolvesFilterTextIndex(
-                self.alloc,
-                table.indexes_json,
+            if (!tableConfigResolvesFilterTextIndex(
+                indexes,
                 req.primary_text_index_name,
                 req.index_name,
-            )) return false;
+            )) return if (req.primary_text_index_name orelse req.index_name) |name| unavailableCatalogIndex(indexes, name) else .unattributed;
         }
         for (req.full_text_queries) |query| {
             referenced = true;
-            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, query.index_name, .full_text)) return false;
+            if (!tableConfigContainsCompatibleIndex(indexes, query.index_name, .full_text)) return unavailableCatalogIndex(indexes, query.index_name);
         }
         for (req.dense_queries) |query| {
             referenced = true;
-            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, query.index_name, .dense)) return false;
+            if (!tableConfigContainsCompatibleIndex(indexes, query.index_name, .dense)) return unavailableCatalogIndex(indexes, query.index_name);
         }
         for (req.sparse_queries) |query| {
             referenced = true;
-            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, query.index_name, .sparse)) return false;
+            if (!tableConfigContainsCompatibleIndex(indexes, query.index_name, .sparse)) return unavailableCatalogIndex(indexes, query.index_name);
         }
         switch (req.query) {
             .graph => |query| {
                 referenced = true;
-                if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, query.index_name, .graph)) return false;
+                if (!tableConfigContainsCompatibleIndex(indexes, query.index_name, .graph)) return unavailableCatalogIndex(indexes, query.index_name);
             },
             else => {},
         }
         for (req.graph_queries) |query| {
             referenced = true;
-            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, query.query.index_name, .graph)) return false;
+            if (!tableConfigContainsCompatibleIndex(indexes, query.query.index_name, .graph)) return unavailableCatalogIndex(indexes, query.query.index_name);
         }
-        if (!referenced) return false;
+        for (req.graph_retrievers) |retriever| {
+            referenced = true;
+            if (!tableConfigContainsCompatibleIndex(indexes, retriever.query.index_name, .graph)) return unavailableCatalogIndex(indexes, retriever.query.index_name);
+        }
+        for (req.graph_metric_queries) |named| {
+            referenced = true;
+            if (!tableConfigContainsCompatibleIndex(indexes, named.query.index_name, .graph)) return unavailableCatalogIndex(indexes, named.query.index_name);
+        }
+        if (req.graph_metric_rerank) |rerank| {
+            referenced = true;
+            if (!tableConfigContainsCompatibleIndex(indexes, rerank.index_name, .graph)) return unavailableCatalogIndex(indexes, rerank.index_name);
+        }
+        if (!referenced) return .unattributed;
 
         // The catalog commit and serving-snapshot publication are deliberately
         // decoupled. IndexNotFound from storage is sufficient proof of that
@@ -18968,7 +19199,7 @@ pub const ApiHttpServer = struct {
         // both misclassifies the gap as a 500 and adds a distributed status
         // read to the error path. Persistent build failures remain available
         // through index status; the query response stays safely retryable.
-        return true;
+        return .catalog_valid;
     }
 
     const MissingIndexLifecycle = union(enum) {
@@ -18979,17 +19210,38 @@ pub const ApiHttpServer = struct {
         const Disposition = enum {
             preserve,
             invalid_request,
+            index_not_found,
             rebuilding,
         };
+
+        /// Fails with QueryIndexNotFound when the request names an index the
+        /// table's catalog lacks; otherwise returns and leaves the error as is.
+        fn rejectMissing(self: @This(), table_name: []const u8, req: db_mod.types.SearchRequest) !void {
+            const server = switch (self) {
+                .resolve => |server| server,
+                else => return,
+            };
+            switch (try server.queryIndexCatalogState(table_name, req)) {
+                .missing => |name| {
+                    try query_request_diagnostics.recordMissingIndex(server.alloc, name);
+                    return error.QueryIndexNotFound;
+                },
+                else => {},
+            }
+        }
 
         fn classify(self: @This(), table_name: []const u8, req: db_mod.types.SearchRequest) !Disposition {
             return switch (self) {
                 .none => .preserve,
                 .rebuilding => .rebuilding,
-                .resolve => |server| if (try server.queryReferencesOnlyCatalogIndexes(table_name, req))
-                    .rebuilding
-                else
-                    .invalid_request,
+                .resolve => |server| switch (try server.queryIndexCatalogState(table_name, req)) {
+                    .catalog_valid => .rebuilding,
+                    .missing => |name| blk: {
+                        try query_request_diagnostics.recordMissingIndex(server.alloc, name);
+                        break :blk .index_not_found;
+                    },
+                    .unattributed => .invalid_request,
+                },
             };
         }
     };
@@ -19091,7 +19343,14 @@ pub const ApiHttpServer = struct {
                 error.IndexNotFound => switch (try missing_index_lifecycle.classify(table_name, req)) {
                     .preserve => return err,
                     .invalid_request => return error.InvalidQueryRequest,
+                    .index_not_found => return error.QueryIndexNotFound,
                     .rebuilding => return error.IndexRebuilding,
+                },
+                // Multi-shard metric scoring is refused before the metric's
+                // index is resolved; a missing index is the more precise answer.
+                error.GraphMetricGlobalMaterializationRequired => {
+                    try missing_index_lifecycle.rejectMissing(table_name, req);
+                    return err;
                 },
                 error.Timeout, error.Cancelled, error.DistributedQueryUnavailable => return err,
                 else => {
@@ -19610,13 +19869,21 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn indexAliasTargetResource(self: *ApiHttpServer, alloc: std.mem.Allocator, table: metadata_table_manager.TableRecord, index: []const u8, request: api_operation.RequestContext) ![]u8 {
-        if (table.storage.engine == .object) {
-            if (self.nativeObjectIndexResource(alloc, table, .{ .get = index }, request) catch |err| switch (err) {
-                error.NotFound, error.Unavailable => return error.IndexAliasTargetNotReady,
-                else => return err,
-            }) |resource| return resource;
-        }
-        return getIndexResourceWithExpected(self, alloc, table.name, index, request, table);
+        try ensureTableOperationActive(request);
+        var snapshot = if (self.cfg.deployment_mode == .distributed) blk: {
+            var cut = (try self.source.linearizableSnapshot(request)) orelse return error.IndexAliasProtocolUpgradeRequired;
+            errdefer self.source.freeAdminSnapshot(&cut);
+            try requireIndexAliasStoreSupport(&cut);
+            break :blk cut;
+        } else (try self.source.adminSnapshot()) orelse return error.NotFound;
+        defer self.source.freeAdminSnapshot(&snapshot);
+        const current = tables_api.findTableByName(&snapshot, table.name) orelse return error.NotFound;
+        if (!metadata_table_manager.tableDefinitionsEqual(table, current.*)) return error.TableGenerationChanged;
+        return self.renderPublicTableGetIndex(alloc, table.name, index, request, &snapshot, current, true) catch |err| switch (err) {
+            error.Unavailable => error.IndexAliasTargetNotReady,
+            error.NotFound => if (table.storage.engine == .object) error.IndexAliasTargetNotReady else err,
+            else => err,
+        };
     }
 
     fn executePublicTableGetIndex(
@@ -19626,29 +19893,17 @@ pub const ApiHttpServer = struct {
         index_name: []const u8,
         request: api_operation.RequestContext,
     ) public_table_http.TableApi.ExecuteGetIndexError![]u8 {
-        return getIndexResourceWithExpected(ptr, alloc, table_name, index_name, request, null);
-    }
-
-    fn getIndexResourceWithExpected(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        table_name: []const u8,
-        index_name: []const u8,
-        request: api_operation.RequestContext,
-        expected: ?metadata_table_manager.TableRecord,
-    ) public_table_http.TableApi.ExecuteGetIndexError![]u8 {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
         try ensureTableOperationActive(request);
         var snapshot = (self.statusAdminSnapshot() catch return error.InternalFailure) orelse return error.NotFound;
         defer self.source.freeAdminSnapshot(&snapshot);
         const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.NotFound;
-        if (expected) |record| if (!metadata_table_manager.tableDefinitionsEqual(record, table.*)) return error.Conflict;
-        const body = try self.renderPublicTableGetIndex(alloc, table_name, index_name, request, &snapshot, table);
+        const body = try self.renderPublicTableGetIndex(alloc, table_name, index_name, request, &snapshot, table, false);
         errdefer alloc.free(body);
         return self.withIndexAnnotations(alloc, table.*, index_name, request, body);
     }
 
-    fn renderPublicTableGetIndex(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, request: api_operation.RequestContext, snapshot: *const metadata_api.AdminSnapshot, table: *const metadata_table_manager.TableRecord) public_table_http.TableApi.ExecuteGetIndexError![]u8 {
+    fn renderPublicTableGetIndex(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, request: api_operation.RequestContext, snapshot: *const metadata_api.AdminSnapshot, table: *const metadata_table_manager.TableRecord, alias_admission: bool) public_table_http.TableApi.ExecuteGetIndexError![]u8 {
         if (table.storage.engine == .object) {
             if (try self.nativeObjectIndexResource(alloc, table.*, .{ .get = index_name }, request)) |resource| return resource;
         }
@@ -19683,8 +19938,15 @@ pub const ApiHttpServer = struct {
             .name = index_name,
             .identity = indexes_api.indexRuntimeIdentity(alloc, index_name, lookup.config) catch return error.InternalFailure,
         };
-        var local_statuses = self.indexTableRuntimeStatusesWithSnapshot(table_name, target, snapshot) catch return error.InternalFailure;
-        defer if (local_statuses) |*status| status.deinit(self.alloc);
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        var local_statuses = if (alias_admission)
+            self.readAliasIndexStatuses(scratch.allocator(), table.*, index_name, snapshot, request) catch |err| return mapDagStatusError(err)
+        else
+            self.indexTableRuntimeStatusesWithSnapshot(table_name, target, snapshot) catch return error.InternalFailure;
+        defer if (!alias_admission) {
+            if (local_statuses) |*status| status.deinit(self.alloc);
+        };
         const body = indexes_api.encodeSingleIndexLookupForTable(
             alloc,
             snapshot,
@@ -19708,6 +19970,39 @@ pub const ApiHttpServer = struct {
         const updated = std.json.Stringify.valueAlloc(alloc, resource, .{}) catch return error.InternalFailure;
         alloc.free(body);
         return updated;
+    }
+
+    fn readAliasIndexStatuses(self: *ApiHttpServer, arena: std.mem.Allocator, table: metadata_table_manager.TableRecord, index: []const u8, snapshot: *const metadata_api.AdminSnapshot, request: api_operation.RequestContext) !runtime_status.LocalTableRuntimeStatuses {
+        const reads = self.table_reads orelse return error.Unavailable;
+        var items: std.ArrayList(runtime_status.LocalTableRuntimeStatus) = .empty;
+        for (snapshot.ranges) |range| {
+            if (range.table_id != table.table_id) continue;
+            try request.ensureActive();
+            var scratch = std.heap.ArenaAllocator.init(self.alloc);
+            defer scratch.deinit();
+            const temp = scratch.allocator();
+            const control = try std.json.Stringify.valueAlloc(temp, .{
+                .mode = "alias_index_status",
+                .alias_target = .{ .name = index, .namespace = .{
+                    .table_id = table.table_id,
+                    .shard_id = metadata_table_manager.rangeDocIdentityShardId(range),
+                    .range_id = metadata_table_manager.rangeDocIdentityRangeId(range),
+                } },
+            }, .{});
+            var result = (try reads.lookup(temp, table.name, range.start_key, .{
+                .relational_topology_json = control,
+                .execution_deadline_ns = request.deadline_ns,
+                .execution_io = request.deadline_io,
+                .cancellation = request.cancellation,
+            }, .read_index)) orelse return error.Unavailable;
+            defer result.deinit(temp);
+            const observation = try std.json.parseFromSliceLeaky(db_mod.types.DBStats.AliasObservation, arena, result.json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+            const stats = observation.asStats();
+            if (stats.indexes.len != 1 or !std.mem.eql(u8, stats.indexes[0].name, index)) return error.Unavailable;
+            try items.append(arena, .{ .group_id = range.group_id, .metadata = .{ .source = .live_writer_publish, .freshness = .fresh }, .stats = stats });
+        }
+        if (items.items.len == 0) return error.Unavailable;
+        return .{ .items = items.items };
     }
 
     const DagStatusContract = @import("antfly_local_sources").storage_db_dag_activation_contract;
@@ -20811,6 +21106,7 @@ pub const ApiHttpServer = struct {
         // create-index mutation uses whole-definition compare-and-swap.
         const mutation_stamp = self.source.replaceTableDefinitionStamped(table_before, replacement) catch |err| switch (err) {
             error.MetadataMutationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
+            error.MetadataMutationNotApplied => return error.MetadataMutationNotApplied,
             error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress => return error.NotLeader,
             error.TableNotFound => return error.NotFound,
             error.IndexAliasGraphConflict, error.IndexReferencedByAlias, error.TableTransitionActive, error.TableGenerationChanged, error.ObjectTableDefinitionConflict, error.ImmutableTableStorageSettings => return error.Conflict,
@@ -21258,10 +21554,11 @@ pub const ApiHttpServer = struct {
         before: metadata_table_manager.TableRecord,
         replacement: metadata_table_manager.TableRecord,
         request: api_operation.RequestContext,
-    ) error{ Canceled, DeadlineExceeded, MetadataMutationOutcomeUnknown, NotLeader, NotFound, Conflict, MethodNotAllowed, InternalFailure }!void {
+    ) error{ Canceled, DeadlineExceeded, MetadataMutationOutcomeUnknown, MetadataMutationNotApplied, NotLeader, NotFound, Conflict, MethodNotAllowed, InternalFailure }!void {
         try ensureTableOperationActive(request);
         _ = self.source.replaceTableDefinitionStamped(before, replacement) catch |err| switch (err) {
             error.MetadataMutationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
+            error.MetadataMutationNotApplied => return error.MetadataMutationNotApplied,
             error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress => return error.NotLeader,
             error.TableNotFound => return error.NotFound,
             error.IndexAliasGraphConflict, error.IndexReferencedByAlias, error.TableTransitionActive, error.TableGenerationChanged, error.ObjectTableDefinitionConflict, error.ImmutableTableStorageSettings => return error.Conflict,
@@ -21319,6 +21616,7 @@ pub const ApiHttpServer = struct {
         try ensureTableOperationActive(request);
         const mutation_stamp = self.source.dropIndexStamped(alloc, table_name, index_name) catch |err| switch (err) {
             error.MetadataMutationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
+            error.MetadataMutationNotApplied => return error.MetadataMutationNotApplied,
             error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress => return error.NotLeader,
             error.TableNotFound, error.IndexNotFound => return error.NotFound,
             error.PrivacyManagedGraph, error.IndexAliasGraphConflict, error.IndexReferencedByAlias, error.TableTransitionActive, error.TableGenerationChanged, error.ObjectTableDefinitionConflict, error.ImmutableTableStorageSettings => return error.Conflict,
@@ -21454,10 +21752,12 @@ pub const ApiHttpServer = struct {
                         // A live traversal filters the rows it reaches; graph
                         // operations run by the query engine return graph
                         // results the filter does not narrow.
-                        if (target.object.get("graph_queries") != null and
-                            !@import("antfly_local_sources").storage_db_enrichment_context_sources.isLiveTraversal(target.object)) return error.Forbidden;
-                        const next = if (target.object.get("filter_query")) |existing| try conjoinJson(a, existing, row_filter) else row_filter;
-                        try target.object.put(a, "filter_query", next);
+                        if (target.object.get("graph") != null or (target.object.get("graph_queries") != null and
+                            !@import("antfly_local_sources").storage_db_enrichment_context_sources.isLiveTraversal(target.object))) return error.Forbidden;
+                        // Narrow whichever membership spelling the source uses.
+                        const key: []const u8 = if (target.object.get("filter_query") == null and target.object.get("query") != null) "query" else "filter_query";
+                        const next = if (target.object.get(key)) |existing| try conjoinJson(a, existing, row_filter) else row_filter;
+                        try target.object.put(a, key, next);
                     } else {
                         // Key lookups cannot be narrowed.
                         return error.Forbidden;
@@ -23253,7 +23553,11 @@ pub const ApiHttpServer = struct {
         };
     }
 
-    const RestoreCancellation = struct { job_id: u64, attempt_id: u64 };
+    const RestoreCancellation = struct {
+        job_id: u64,
+        attempt_id: u64,
+        owner: ?api_operation.GroupWorkToken = null,
+    };
 
     const StagedRestoreControl = struct {
         server: *ApiHttpServer,
@@ -23265,7 +23569,7 @@ pub const ApiHttpServer = struct {
         }
         fn context(self: *const @This()) api_operation.RequestContext {
             const io = self.server.sharedApiIo();
-            return .{ .setting_admin = true, .deadline_ns = platform_time.monotonicNs() + 30 * std.time.ns_per_s, .cancellation = .{ .ptr = self, .is_cancelled_fn = canceled }, .fanout_io = if (io) |value| @import("antfly_runtime_abi").io_abi.Borrow.init(&value) else null };
+            return .{ .setting_admin = true, .restore_work = self.restore.owner, .deadline_ns = platform_time.monotonicNs() + 30 * std.time.ns_per_s, .cancellation = .{ .ptr = self, .is_cancelled_fn = canceled }, .fanout_io = if (io) |value| @import("antfly_runtime_abi").io_abi.Borrow.init(&value) else null };
         }
     };
 
@@ -24757,6 +25061,10 @@ pub const ApiHttpServer = struct {
         try context.ensureActive();
         try request.validate(captured.range.group_id);
         const namespace = try capturedFkNamespace(captured, request.parent_table_id, request.parent_group_id);
+        if (context.retirement_work_token != null) {
+            if (captured.table.sql_persistence != null) return error.GenerationAdmissionPending;
+            return (self.cfg.fk_generation_parent orelse return error.GenerationAdmissionPending).execute(alloc, captured.table.name, captured.range.group_id, request, context);
+        }
         const descriptor = captured.table.sql_persistence orelse return self.executeFkGenerationParent(alloc, captured.table.name, captured.range.group_id, request, context);
         var delivery = try self.capturedNativeFkDelivery(alloc, captured, self.cfg.fk_generation_parent != null, context);
         defer delivery.deinit(alloc);
@@ -24779,6 +25087,10 @@ pub const ApiHttpServer = struct {
         try request.validate(captured.range.group_id);
         const namespace = try capturedFkNamespace(captured, request.child_table_id, request.child_group_id);
         if (!std.mem.eql(u8, request.child_table_name, captured.table.name)) return error.InvalidGenerationPublication;
+        if (context.retirement_work_token != null) {
+            if (captured.table.sql_persistence != null) return error.GenerationAdmissionPending;
+            return (self.cfg.fk_generation_source orelse return error.GenerationAdmissionPending).execute(alloc, captured.table.name, captured.range.group_id, request, context);
+        }
         const descriptor = captured.table.sql_persistence orelse return self.executeFkGenerationSource(alloc, captured.table.name, captured.range.group_id, request, context);
         var delivery = try self.capturedNativeFkDelivery(alloc, captured, self.cfg.fk_generation_source != null, context);
         defer delivery.deinit(alloc);
@@ -25111,9 +25423,8 @@ pub const ApiHttpServer = struct {
         };
     }
 
-    fn resolveStagedRestoreWithoutSource(self: *ApiHttpServer, state: restore_jobs.JobState) !?[]u8 {
+    fn resolveStagedRestoreWithoutSource(self: *ApiHttpServer, state: restore_jobs.JobState, restore: RestoreCancellation) !?[]u8 {
         const stages = @import("../metadata/restore_staging.zig");
-        const restore: RestoreCancellation = .{ .job_id = state.job_id, .attempt_id = state.attempt_id };
         var control = StagedRestoreControl{ .server = self, .restore = restore };
         const context = control.context();
         const id = try stages.idForAttempt(state.job_id, state.staging_attempt_id);
@@ -27346,6 +27657,7 @@ pub const ApiHttpServer = struct {
             if (hint.storage.engine != .object or hint.table_id != expected.table_id or hint.object_storage_generation != expected.generation) return error.TableGenerationChanged;
         }
         if (hint.storage.engine != .object) return null;
+        if (context.batch_identity != null) return try contextual_operations.textAlloc(self.alloc, 400, "Idempotency-Key requires a QuePaxa document shard");
         // Public controls must be rejected before a trusted alias envelope is
         // produced or an object runtime can consume it. Native requests retain
         // their normal parser admission and never bind during this engine probe.
@@ -27933,6 +28245,28 @@ pub const ApiHttpServer = struct {
             error.ModelNotFound => contextual_operations.json(try self.alloc.dupe(u8, "{\"error\":\"MODEL_NOT_FOUND\",\"message\":\"model not found\"}"), false),
             error.DocIdentityNamespaceMismatch => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .doc_identity_unavailable),
             error.IndexRebuilding => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .index_rebuilding),
+            error.QueryIndexNotFound => blk: {
+                var response = try public_table_http.queryIndexNotFoundOwnedResponse(self.alloc);
+                defer response.deinit(self.alloc);
+                break :blk try contextualResponseFromPublicTable(self.alloc, response);
+            },
+            error.SemanticIndexRequired => blk: {
+                var response = try public_table_http.semanticIndexRequiredOwnedResponse(self.alloc);
+                defer response.deinit(self.alloc);
+                break :blk try contextualResponseFromPublicTable(self.alloc, response);
+            },
+            error.AmbiguousSemanticIndex => blk: {
+                var response = try public_table_http.ambiguousSemanticIndexOwnedResponse(self.alloc);
+                defer response.deinit(self.alloc);
+                break :blk try contextualResponseFromPublicTable(self.alloc, response);
+            },
+            error.AmbiguousTextIndex => blk: {
+                var response = try public_table_http.ambiguousTextIndexOwnedResponse(self.alloc);
+                defer response.deinit(self.alloc);
+                break :blk try contextualResponseFromPublicTable(self.alloc, response);
+            },
+            // A `${secret:...}` reference (a foreign source DSN) names no configured secret.
+            error.SecretNotFound => try contextualCodedErrorResponse(true, self.alloc, 404, "secret_not_found", "a ${secret:...} reference in this request names a secret that no configured secret source holds", false),
             error.ReembedBudgetExceeded => try contextualCodedErrorResponse(true, self.alloc, 422, "reembed_budget_exceeded", "re-embedding budget exceeded; increase reembed_budget_ms or set it to zero", false),
             error.ReembedSetupRetry => try contextualCodedErrorResponse(true, self.alloc, 503, "reembed_setup_retry", "re-embedding provider setup temporarily unavailable", true),
             error.IncompletePublishedSnapshot => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .index_rebuilding),
@@ -29579,7 +29913,7 @@ pub const ApiHttpServer = struct {
         self.restore_schedule_mutex.unlock();
     }
 
-    fn executeStoredClusterRestore(self: *ApiHttpServer, state: restore_jobs.JobState, location: *backups_api.BackupLocation, defer_source_checks: bool) cluster_api_http.ClusterApi.ExecuteRestoreError![]u8 {
+    fn executeStoredClusterRestore(self: *ApiHttpServer, state: restore_jobs.JobState, restore: RestoreCancellation, location: *backups_api.BackupLocation, defer_source_checks: bool) cluster_api_http.ClusterApi.ExecuteRestoreError![]u8 {
         return executePublicClusterRestoreWithCancellation(self, self.alloc, .{
             .backup_id = state.backup_id,
             .location = state.location,
@@ -29594,10 +29928,7 @@ pub const ApiHttpServer = struct {
             .defer_source_checks = defer_source_checks,
             .restore_mode = state.restore_mode,
             .routine_mappings = state.routine_mappings,
-        }, location, state.restore_mode, state.destination_authorization_principal, .{
-            .job_id = state.job_id,
-            .attempt_id = state.attempt_id,
-        }, state.active_table_index, state.durability_pending_table_ranges orelse &.{}, state.published_table_ranges orelse &.{}, state.completed_table_ranges orelse &.{});
+        }, location, state.restore_mode, state.destination_authorization_principal, restore, state.active_table_index, state.durability_pending_table_ranges orelse &.{}, state.published_table_ranges orelse &.{}, state.completed_table_ranges orelse &.{});
     }
 
     fn handleRestoreExecutionFailure(self: *ApiHttpServer, state: restore_jobs.JobState, err: anyerror) !void {
@@ -29615,6 +29946,7 @@ pub const ApiHttpServer = struct {
     fn runRestoreJob(
         self: *ApiHttpServer,
         job_id: u64,
+        generation: u64,
         attempt_id_out: *u64,
         begin_established_out: *bool,
     ) !void {
@@ -29623,6 +29955,10 @@ pub const ApiHttpServer = struct {
             try self.restore_job_store.requeuePending(job_id);
             return;
         }
+        const owner: ?api_operation.GroupWorkToken = if (self.cfg.restore_execution_guard) |guard|
+            if (guard.capture) |capture| try capture(guard.ptr, generation) else null
+        else
+            null;
         const begin = (try self.restore_job_store.beginAttempt(
             self.alloc,
             job_id,
@@ -29642,6 +29978,7 @@ pub const ApiHttpServer = struct {
         const state = parsed.value;
         if (state.phase != .running or state.attempt_id != begin.attempt_id)
             return error.CorruptRestoreJobStore;
+        const restore: RestoreCancellation = .{ .job_id = state.job_id, .attempt_id = state.attempt_id, .owner = owner };
         if (self.hotStandbyMutationPolicy().failover_safe_mutations_only and state.scope != .cluster and state.source_kind != .cluster_cohort) {
             const failed = try self.restore_job_store.fail(self.alloc, state, "hot-standby restore requires a dependency-complete native cluster cohort");
             self.alloc.free(failed);
@@ -29650,7 +29987,7 @@ pub const ApiHttpServer = struct {
         if (state.staging_attempt_id != 0) {
             // Owner cleanup/publication never requires source repository
             // credentials or availability after a staging attempt exists.
-            const result = self.resolveStagedRestoreWithoutSource(state) catch |err| {
+            const result = self.resolveStagedRestoreWithoutSource(state, restore) catch |err| {
                 if (err == error.Cancelled or err == error.RestoreStagingFailed or err == error.RestoreNameConflict or err == error.RestoreDependentView) {
                     const failed = try self.restore_job_store.fail(self.alloc, state, if (state.staging_failure.len != 0) state.staging_failure else @errorName(err));
                     self.alloc.free(failed);
@@ -29687,7 +30024,7 @@ pub const ApiHttpServer = struct {
                 // retry before resolving source credentials or opening a root.
                 var unused_root = [_]u8{'.'};
                 var unused_location: backups_api.BackupLocation = .{ .file = &unused_root };
-                const recovered: ?[]u8 = self.executeStoredClusterRestore(state, &unused_location, true) catch |err| switch (err) {
+                const recovered: ?[]u8 = self.executeStoredClusterRestore(state, restore, &unused_location, true) catch |err| switch (err) {
                     error.RestoreValidationPending => null,
                     else => {
                         try self.handleRestoreExecutionFailure(state, err);
@@ -29703,7 +30040,7 @@ pub const ApiHttpServer = struct {
         };
         var repair_cancellation = RestoreRepairCancellation{
             .server = self,
-            .restore = .{ .job_id = state.job_id, .attempt_id = state.attempt_id },
+            .restore = restore,
         };
         var location = backups_api.openBackupLocationWithOptions(self.alloc, state.location, .{
             .secret_store = self.cfg.secret_store,
@@ -29734,7 +30071,7 @@ pub const ApiHttpServer = struct {
                         .admitted_table_ordinals = if (state.cluster_binding) |binding| binding.selected_ordinals else null,
                         .restore_mode = state.restore_mode,
                         .routine_mappings = state.routine_mappings,
-                    }, &location, state.restore_mode, state.destination_authorization_principal, .{ .job_id = state.job_id, .attempt_id = state.attempt_id }, state.active_table_index, state.durability_pending_table_ranges orelse &.{}, state.published_table_ranges orelse &.{}, state.completed_table_ranges orelse &.{}) catch |err| {
+                    }, &location, state.restore_mode, state.destination_authorization_principal, restore, state.active_table_index, state.durability_pending_table_ranges orelse &.{}, state.published_table_ranges orelse &.{}, state.completed_table_ranges orelse &.{}) catch |err| {
                         if (restoreJobErrorIsFenced(err)) return error.RestoreJobFenced;
                         if (restoreJobErrorIsRetryable(err)) {
                             const encoded = try self.restore_job_store.retryRunning(self.alloc, state, @errorName(err), restoreRetryDelayNs(err, state.job_id, state.attempt_id));
@@ -29759,7 +30096,7 @@ pub const ApiHttpServer = struct {
                 var independent = try backups_api.readManifestFromLocationWithArtifactBackupId(self.alloc, &location, state.backup_id, state.backup_id);
                 defer independent.deinit(self.alloc);
                 if (independent.content_policy == .schema_only or try @import("../metadata/restore_staging.zig").needsTriggerHandoff(self.alloc, independent.schema_json)) {
-                    const response = self.admitStagedSnapshotRestore(.{ .backup_id = state.backup_id, .location = state.location, .connection = state.connection, .single_table_destination = table_name, .restore_mode = state.restore_mode, .routine_mappings = state.routine_mappings }, &location, null, &independent, &.{independent.table_name}, .{ .job_id = state.job_id, .attempt_id = state.attempt_id }, state.destination_authorization_principal) catch |failure| {
+                    const response = self.admitStagedSnapshotRestore(.{ .backup_id = state.backup_id, .location = state.location, .connection = state.connection, .single_table_destination = table_name, .restore_mode = state.restore_mode, .routine_mappings = state.routine_mappings }, &location, null, &independent, &.{independent.table_name}, restore, state.destination_authorization_principal) catch |failure| {
                         if (restoreJobErrorIsFenced(failure)) return error.RestoreJobFenced;
                         if (restoreJobErrorIsRetryable(failure)) {
                             const encoded = try self.restore_job_store.retryRunning(self.alloc, state, @errorName(failure), restoreRetryDelayNs(failure, state.job_id, state.attempt_id));
@@ -29784,7 +30121,7 @@ pub const ApiHttpServer = struct {
                 var restored_via_metadata = false;
                 if (!restore_jobs.containsTableIndex(state.published_table_ranges orelse &.{}, 0)) {
                     if (!restore_jobs.tableAttempted(state, 0)) {
-                        self.checkpointRestoreTableStarted(.{ .job_id = state.job_id, .attempt_id = state.attempt_id }, 0) catch |err| {
+                        self.checkpointRestoreTableStarted(restore, 0) catch |err| {
                             if (restoreJobErrorIsFenced(err)) return error.RestoreJobFenced;
                             const failed = try self.restore_job_store.fail(self.alloc, state, @errorName(err));
                             self.alloc.free(failed);
@@ -29813,7 +30150,7 @@ pub const ApiHttpServer = struct {
                         // distributed restore intent to wait on below.
                         error.RestoreDurabilityConfirmed => restored_via_metadata = false,
                         error.RestoreDurabilityPending => {
-                            self.checkpointRestoreTableDurabilityPending(.{ .job_id = state.job_id, .attempt_id = state.attempt_id }, 0) catch |checkpoint_err| {
+                            self.checkpointRestoreTableDurabilityPending(restore, 0) catch |checkpoint_err| {
                                 if (restoreJobErrorIsFenced(checkpoint_err)) return error.RestoreJobFenced;
                                 const failed = try self.restore_job_store.fail(self.alloc, state, @errorName(checkpoint_err));
                                 self.alloc.free(failed);
@@ -29844,7 +30181,7 @@ pub const ApiHttpServer = struct {
                             return;
                         },
                     };
-                    self.checkpointRestoreTablePublished(.{ .job_id = state.job_id, .attempt_id = state.attempt_id }, 0) catch |err| {
+                    self.checkpointRestoreTablePublished(restore, 0) catch |err| {
                         if (restoreJobErrorIsFenced(err)) return error.RestoreJobFenced;
                         const failed = try self.restore_job_store.fail(self.alloc, state, @errorName(err));
                         self.alloc.free(failed);
@@ -29865,14 +30202,14 @@ pub const ApiHttpServer = struct {
                     };
                 }
                 if (restored_via_metadata and !self.cfg.deployment_mode.isStandalone()) {
-                    self.waitForDistributedRestoreCompletion(table_name, state.location, state.backup_id, state.backup_id, .{ .job_id = state.job_id, .attempt_id = state.attempt_id }, null) catch |err| {
+                    self.waitForDistributedRestoreCompletion(table_name, state.location, state.backup_id, state.backup_id, restore, null) catch |err| {
                         if (restoreJobErrorIsFenced(err)) return error.RestoreJobFenced;
                         const failed = try self.restore_job_store.fail(self.alloc, state, @errorName(err));
                         self.alloc.free(failed);
                         return;
                     };
                 }
-                self.checkpointRestoreTableCompleted(.{ .job_id = state.job_id, .attempt_id = state.attempt_id }, 0) catch |err| {
+                self.checkpointRestoreTableCompleted(restore, 0) catch |err| {
                     if (restoreJobErrorIsFenced(err)) return error.RestoreJobFenced;
                     const failed = try self.restore_job_store.fail(self.alloc, state, @errorName(err));
                     self.alloc.free(failed);
@@ -29881,7 +30218,7 @@ pub const ApiHttpServer = struct {
                 if (!self.restoreExecutionPermitted()) return error.RestoreJobFenced;
                 break :blk try backups_api.encodeRestoreTriggered(self.alloc);
             },
-            .cluster => self.executeStoredClusterRestore(state, &location, false) catch |err| {
+            .cluster => self.executeStoredClusterRestore(state, restore, &location, false) catch |err| {
                 try self.handleRestoreExecutionFailure(state, err);
                 return;
             },
@@ -30390,6 +30727,7 @@ const RestoreJobWork = struct {
             var begin_established = false;
             self.server.runRestoreJob(
                 self.job_id,
+                self.leadership_term,
                 &self.attempt_id,
                 &begin_established,
             ) catch |err| {
@@ -30540,6 +30878,7 @@ fn restoreJobErrorIsFenced(err: anyerror) bool {
         err == error.MetadataProposalSuperseded or
         err == error.MetadataProposalApplyTimeout or
         err == error.MetadataMutationOutcomeUnknown or
+        err == error.MetadataMutationNotApplied or
         metadata_authority.isRetryableError(err);
 }
 
@@ -30561,6 +30900,7 @@ test "restore job ownership failures remain retryable" {
     try std.testing.expect(restoreJobErrorIsFenced(error.MetadataProposalSuperseded));
     try std.testing.expect(restoreJobErrorIsFenced(error.MetadataProposalApplyTimeout));
     try std.testing.expect(restoreJobErrorIsFenced(error.MetadataMutationOutcomeUnknown));
+    try std.testing.expect(restoreJobFailureRequiresRecovery(true, error.MetadataMutationNotApplied));
     try std.testing.expect(restoreJobErrorIsFenced(error.ArtifactIndexSourcesTemporarilyUnavailable));
     try std.testing.expect(!restoreJobErrorIsFenced(error.InvalidArguments));
     try std.testing.expect(restoreJobFailureRequiresRecovery(false, error.OutOfMemory));
@@ -30584,7 +30924,7 @@ pub const RestoreWorkerTestDriver = if (builtin.is_test) struct {
     pub fn work(server: *ApiHttpServer, job_id: u64) !void {
         var attempt: u64 = 0;
         var established = false;
-        server.runRestoreJob(job_id, &attempt, &established) catch |err| {
+        server.runRestoreJob(job_id, server.restore_leadership_term.load(.acquire), &attempt, &established) catch |err| {
             if (err == error.AsyncRestoreUnavailable) {
                 // This deterministic fixture drives the same durable FIFO
                 // itself instead of starting a production scheduler lane.
@@ -30865,7 +31205,7 @@ test "staged restore native target progress bypasses unrelated catalog reconcili
     const encoded = try std.json.Stringify.valueAlloc(a, job, .{});
     defer a.free(encoded);
     const restore: ApiHttpServer.RestoreCancellation = .{ .job_id = worker.value.job_id, .attempt_id = worker.value.attempt_id };
-    try std.testing.expectError(error.Timeout, server.driveStagedRestore(restore, worker.value.attempt_id, encoded, &.{table.name}));
+    try std.testing.expectError(error.Timeout, server.driveStagedRestore(restore, worker.value.attempt_id, encoded));
     try std.testing.expectEqual(@as(usize, 1), fixture.deliveries);
     try std.testing.expectEqual(@as(usize, 0), fixture.rounds);
     server.restore_job_store.deinit();
@@ -30881,7 +31221,7 @@ test "staged restore native target progress bypasses unrelated catalog reconcili
     try std.testing.expectEqual(worker.value.attempt_id, resumed.value.staging_attempt_id);
     const retry: ApiHttpServer.RestoreCancellation = .{ .job_id = resumed.value.job_id, .attempt_id = resumed.value.attempt_id };
 
-    try std.testing.expectError(error.Timeout, server.driveStagedRestore(retry, resumed.value.staging_attempt_id, encoded, &.{table.name}));
+    try std.testing.expectError(error.Timeout, server.driveStagedRestore(retry, resumed.value.staging_attempt_id, encoded));
     try std.testing.expectEqual(@as(usize, 2), fixture.deliveries);
     try std.testing.expectEqual(@as(usize, 0), fixture.rounds);
     // Document/mixed/artifact jobs retain their original global preparation.
@@ -30895,7 +31235,7 @@ test "staged restore native target progress bypasses unrelated catalog reconcili
     const ordinary: stages.Job = .{ .plan = ordinary_plan, .plan_digest = try ordinary_plan.digest(a), .state = .activating, .revision = 7 };
     const ordinary_bytes = try std.json.Stringify.valueAlloc(a, ordinary, .{});
     defer a.free(ordinary_bytes);
-    try std.testing.expectError(error.SqlRelationOwnerChanged, server.driveStagedRestore(retry, resumed.value.staging_attempt_id, ordinary_bytes, &.{table.name}));
+    try std.testing.expectError(error.SqlRelationOwnerChanged, server.driveStagedRestore(retry, resumed.value.staging_attempt_id, ordinary_bytes));
     try std.testing.expectEqual(@as(usize, 1), fixture.rounds);
     try std.testing.expectEqual(@as(usize, 2), fixture.deliveries);
 }
@@ -31005,6 +31345,57 @@ test "restore worker authority is fenced across leadership reacquisition" {
     try std.testing.expect(!restoreWorkerAuthorityMatches(41, 7, 41, 7, guard));
     try std.testing.expect(!restoreWorkerAuthorityMatches(41, 9, 41, 7, guard));
     try std.testing.expect(restoreWorkerAuthorityMatches(41, 0, 41, 0, null));
+}
+
+test "restore worker authority is forwarded with a staged mutation" {
+    const Fixture = struct {
+        const token: api_operation.GroupWorkToken = .{
+            .engine = .quepaxa,
+            .group = 11,
+            .node = 13,
+            .generation = 7,
+            .incarnation = @splat(17),
+        };
+        const command = "{\"action\":\"imported\"}";
+        current_generation: u64 = 8,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return error.UnsupportedOperation;
+        }
+
+        fn apply(_: *anyopaque, a: std.mem.Allocator, command_json: []const u8, _: api_operation.RequestContext) ![]u8 {
+            try std.testing.expectEqualStrings(command, command_json);
+            return a.dupe(u8, "legacy");
+        }
+
+        fn catalog(ptr: *anyopaque, a: std.mem.Allocator, request: api_operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(request.setting_admin);
+            try std.testing.expectEqual(.restore_worker_apply, std.meta.activeTag(call));
+            const mutation = call.restore_worker_apply;
+            try std.testing.expectEqualStrings(command, mutation.command_json);
+            try std.testing.expect(mutation.progress_only);
+            try std.testing.expectEqualDeep(token, mutation.owner);
+            if (mutation.owner.generation != self.current_generation) return error.NotLeader;
+            return a.dupe(u8, "owned");
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture: Fixture = .{};
+    const source: StatusSource = .{ .ptr = &fixture, .vtable = &.{
+        .status = Fixture.status,
+        .system_catalog = Fixture.catalog,
+        .apply_restore_staging = Fixture.apply,
+    } };
+    const request: api_operation.RequestContext = .{ .setting_admin = true, .restore_work = Fixture.token };
+    try std.testing.expectError(error.NotLeader, source.applyRestoreStaging(a, Fixture.command, request));
+    fixture.current_generation = Fixture.token.generation;
+    const owned = try source.applyRestoreStaging(a, Fixture.command, request);
+    defer a.free(owned);
+    try std.testing.expectEqualStrings("owned", owned);
+    const legacy = try source.applyRestoreStaging(a, Fixture.command, .{});
+    defer a.free(legacy);
+    try std.testing.expectEqualStrings("legacy", legacy);
 }
 
 fn restoreJobIdFromPath(path: []const u8) ?u64 {
@@ -31208,7 +31599,10 @@ test "exact replacement protects only changed extension-owned state" {
 
 test "authoritative catalog mutation boundaries reject orphaned semantic producers" {
     const orphan_enrichment =
-        "{\"name\":\"orphan_dense_v1\",\"kind\":\"embedding\",\"field\":\"body\",\"expected_dims\":3,\"producer\":{\"version\":2,\"provider\":\"antfly\",\"model\":\"model-a\",\"endpoint\":\"antfly:embedded\",\"region\":\"\",\"request_format\":\"\",\"sparse\":false,\"multimodal\":false,\"input_type\":\"\",\"truncate\":\"\"}}";
+        // Service boundaries see the stored catalog form, where the public
+        // `producer` object has already been normalized to the encoded
+        // `producer_json` string.
+        "{\"name\":\"orphan_dense_v1\",\"kind\":\"embedding\",\"field\":\"body\",\"expected_dims\":3,\"producer_json\":\"{\\\"version\\\":2,\\\"provider\\\":\\\"antfly\\\",\\\"model\\\":\\\"model-a\\\",\\\"endpoint\\\":\\\"antfly:embedded\\\",\\\"region\\\":\\\"\\\",\\\"request_format\\\":\\\"\\\",\\\"sparse\\\":false,\\\"multimodal\\\":false,\\\"input_type\\\":\\\"\\\",\\\"truncate\\\":\\\"\\\"}\"}";
     const FakeService = struct {
         alloc: std.mem.Allocator = std.testing.allocator,
         table: metadata_table_manager.TableRecord = .{
@@ -35173,7 +35567,12 @@ pub fn normalizeQueryOperationalError(err: anyerror) ?anyerror {
 }
 
 fn normalizePublicQueryParseError(err: anyerror) anyerror {
-    if (err == error.ModelNotFound or
+    if (err == error.QueryIndexNotFound or
+        err == error.SemanticIndexRequired or
+        err == error.AmbiguousSemanticIndex or
+        err == error.AmbiguousTextIndex or
+        err == error.EmbeddingIndexNotFound or
+        err == error.ModelNotFound or
         err == error.OutOfMemory or
         err == error.InvalidFilterQueryRequest or
         err == error.InvalidExclusionQueryRequest or
@@ -38659,12 +39058,14 @@ test "api http classifies catalog-to-serving index convergence without runtime s
     ));
 
     const indexes_json = "{\"semantic_idx\":{\"type\":\"embeddings\",\"dimension\":3},\"sparse_idx\":{\"type\":\"embeddings\",\"sparse\":true},\"full_text_index_v0\":{},\"graph_idx\":{\"type\":\"graph\",\"edge_types\":[]}}";
-    try std.testing.expect(try ApiHttpServer.tableConfigContainsCompatibleIndex(alloc, indexes_json, "semantic_idx", .dense));
-    try std.testing.expect(!try ApiHttpServer.tableConfigContainsCompatibleIndex(alloc, indexes_json, "semantic_idx", .sparse));
-    try std.testing.expect(try ApiHttpServer.tableConfigContainsCompatibleIndex(alloc, indexes_json, "sparse_idx", .sparse));
-    try std.testing.expect(!try ApiHttpServer.tableConfigContainsCompatibleIndex(alloc, indexes_json, "sparse_idx", .dense));
-    try std.testing.expect(try ApiHttpServer.tableConfigContainsCompatibleIndex(alloc, indexes_json, "full_text_index_v0", .full_text));
-    try std.testing.expect(try ApiHttpServer.tableConfigContainsCompatibleIndex(alloc, indexes_json, "graph_idx", .graph));
+    const parsed_indexes = try std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{});
+    defer parsed_indexes.deinit();
+    try std.testing.expect(ApiHttpServer.tableConfigContainsCompatibleIndex(parsed_indexes.value.object, "semantic_idx", .dense));
+    try std.testing.expect(!ApiHttpServer.tableConfigContainsCompatibleIndex(parsed_indexes.value.object, "semantic_idx", .sparse));
+    try std.testing.expect(ApiHttpServer.tableConfigContainsCompatibleIndex(parsed_indexes.value.object, "sparse_idx", .sparse));
+    try std.testing.expect(!ApiHttpServer.tableConfigContainsCompatibleIndex(parsed_indexes.value.object, "sparse_idx", .dense));
+    try std.testing.expect(ApiHttpServer.tableConfigContainsCompatibleIndex(parsed_indexes.value.object, "full_text_index_v0", .full_text));
+    try std.testing.expect(ApiHttpServer.tableConfigContainsCompatibleIndex(parsed_indexes.value.object, "graph_idx", .graph));
 
     const mismatched_request: db_mod.types.SearchRequest = .{
         .full_text_queries = &.{.{
@@ -38987,7 +39388,7 @@ test "api http hierarchy traversal preserves policy and cursor across remote hyd
     defer replay.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 2), reads.calls);
     // Ordinary ordered pages still require their retained snapshot token.
-    try std.testing.expectError(error.CatalogGenerationChanged, server.executePlainPublicTableQuery(
+    try std.testing.expectError(error.RetainedQuerySnapshotUnavailable, server.executePlainPublicTableQuery(
         alloc,
         reads.source(),
         "docs",
@@ -39782,6 +40183,24 @@ test "system catalog validates writes against table-specific extension data shap
             if (input == .resolve) {
                 try std.testing.expectEqualStrings("memories", input.resolve.table);
                 return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedTable{ .table_id = 10, .name = "memories" }, .{});
+            }
+            if (input == .policy_publication_status) return a.dupe(u8, "null");
+            if (input == .resolve_many) {
+                // Batch preparation resolves the physical table's binding.
+                for (input.resolve_many.storage_names) |name| try std.testing.expectEqualStrings("memories", name);
+                for (input.resolve_many.targets) |target| try std.testing.expectEqualStrings("memories", target.table);
+                try std.testing.expect(input.resolve_many.targets.len <= 1 and input.resolve_many.storage_names.len <= 1);
+                const binding: ?system_catalog.ResolvedTable = .{ .table_id = 10, .name = "memories", .query_definition = if (input.resolve_many.include_query_definitions) .{ .table_id = 10, .schema_json = "", .read_schema_json = "", .indexes_json = "{}" } else null };
+                const bindings = [_]?system_catalog.ResolvedTable{binding};
+                const name = try (system_catalog.Target{ .table = "memories" }).resourceNameAlloc(a);
+                defer a.free(name);
+                const reverse = input.resolve_many.storage_names.len != 0;
+                return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{
+                    .revision = 1,
+                    .tables = if (reverse) &.{} else bindings[0..input.resolve_many.targets.len],
+                    .logical_names = if (reverse) &.{name} else &.{},
+                    .storage_tables = if (reverse and input.resolve_many.include_storage_bindings) &bindings else &.{},
+                }, .{});
             }
             try std.testing.expect(input == .write_validation);
             try std.testing.expectEqualStrings("memories", input.write_validation);
@@ -50113,6 +50532,29 @@ test "api http server enforces session adoption timeout when configured" {
     try std.testing.expect(!(try server.tryAdoptSession(session.txn_id)));
 }
 
+test "api session maintenance schedules on the shared executor clock" {
+    var clock = try @import("vopr").vopr_io.VoprIo.init(.{});
+    defer clock.deinit();
+    var server = ApiHttpServer.init(std.testing.allocator, .{
+        .session_maintenance_local_only = true,
+        .imported_runtime_io = .{ .api = clock.io() },
+    }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer server.deinit();
+
+    try server.scheduleSessionMaintenance();
+    try std.testing.expectEqual(@as(u64, 1), server.last_full_session_maintenance_schedule_ns.load(.acquire));
+    try clock.advance(100 * std.time.ns_per_ms);
+    try server.scheduleSessionMaintenance();
+    try std.testing.expectEqual(@as(u64, 1), server.last_session_maintenance_schedule_ns.load(.acquire));
+    server.sql_lock_work_pending.store(true, .release);
+    try server.scheduleSessionMaintenance();
+    try std.testing.expectEqual(@as(u64, 100 * std.time.ns_per_ms + 1), server.last_session_maintenance_schedule_ns.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1), server.last_full_session_maintenance_schedule_ns.load(.acquire));
+    try clock.advance(std.time.ns_per_s);
+    try server.scheduleSessionMaintenance();
+    try std.testing.expectEqual(@as(u64, 1100 * std.time.ns_per_ms + 1), server.last_full_session_maintenance_schedule_ns.load(.acquire));
+}
+
 test "api http server keeps session maintenance off public request paths" {
     const alloc = std.testing.allocator;
     var session_path_tmp = try TestDirectory.init("antfly-api-http-session-renew-cadence");
@@ -53163,7 +53605,9 @@ test "api http server exposes ambiguous index mutations without a replay signal"
             .placement_role = "data",
         },
         create_calls: usize = 0,
+        create_failure: anyerror = error.MetadataMutationOutcomeUnknown,
         drop_calls: usize = 0,
+        drop_failure: anyerror = error.MetadataMutationOutcomeUnknown,
 
         fn iface(self: *@This()) StatusSource {
             return .{ .ptr = self, .vtable = &.{
@@ -53201,7 +53645,7 @@ test "api http server exposes ambiguous index mutations without a replay signal"
         ) !?metadata_api.CatalogMutationStamp {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.create_calls += 1;
-            return error.MetadataMutationOutcomeUnknown;
+            return self.create_failure;
         }
 
         fn dropIndexStamped(
@@ -53212,7 +53656,7 @@ test "api http server exposes ambiguous index mutations without a replay signal"
         ) !metadata_api.CatalogMutationStamp {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.drop_calls += 1;
-            return error.MetadataMutationOutcomeUnknown;
+            return self.drop_failure;
         }
     };
 
@@ -53255,6 +53699,35 @@ test "api http server exposes ambiguous index mutations without a replay signal"
     try ant_json.testing.expectEqualJsonText(alloc, expected_body, drop_response.body);
     try std.testing.expectEqual(@as(usize, 1), source.create_calls);
     try std.testing.expectEqual(@as(usize, 1), source.drop_calls);
+
+    source.create_failure = error.MetadataMutationNotApplied;
+    var create_superseded = try executeHttpxTestRequest(&server, .{
+        .method = .POST,
+        .uri = "/tables/docs/indexes/search",
+        .content_type = "application/json",
+        .body = "{\"type\":\"full_text\",\"field\":\"body\"}",
+    });
+    defer create_superseded.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 503), create_superseded.status);
+    try std.testing.expectEqualStrings(metadata_http_routes.Routes.raft_mutation_outcome_not_applied, create_superseded.header(metadata_http_routes.Routes.raft_mutation_outcome_header).?);
+    try std.testing.expectEqualStrings("1", create_superseded.header("Retry-After").?);
+    try std.testing.expectEqual(@as(usize, 2), source.create_calls);
+
+    source.drop_failure = error.MetadataMutationNotApplied;
+    var superseded = try executeHttpxTestRequest(&server, .{
+        .method = .DELETE,
+        .uri = "/tables/docs/indexes/search",
+    });
+    defer superseded.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 503), superseded.status);
+    try std.testing.expectEqualStrings(
+        metadata_http_routes.Routes.raft_mutation_outcome_not_applied,
+        superseded.header(metadata_http_routes.Routes.raft_mutation_outcome_header) orelse
+            return error.MissingMutationOutcomeHeader,
+    );
+    try std.testing.expectEqualStrings("1", superseded.header("Retry-After") orelse return error.MissingRetryHeader);
+    try std.testing.expect(superseded.header(http_common.metadata_mutation_not_admitted_header) == null);
+    try std.testing.expectEqual(@as(usize, 2), source.drop_calls);
 }
 
 test "api http server create index expands schema-derived algebraic config" {
@@ -54438,12 +54911,32 @@ test "api http server marks every proven table mutation pre-admission failure" {
         defer drop_response.deinit(alloc);
         try expectPublicMetadataMutationNotAdmittedTextResponse(drop_response, expected_body);
     }
+
+    var source = FakeSource{ .mutation_error = error.MetadataMutationNotApplied };
+    var server = ApiHttpServer.init(alloc, .{}, source.iface(), null, null);
+    defer server.deinit();
+
+    var superseded = try executeHttpxTestRequest(&server, .{
+        .method = .POST,
+        .uri = "/tables/docs",
+        .content_type = "application/json",
+        .body = "{}",
+    });
+    defer superseded.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 503), superseded.status);
+    try std.testing.expectEqualStrings("1", superseded.header("Retry-After").?);
+    try std.testing.expectEqualStrings(
+        metadata_http_routes.Routes.raft_mutation_outcome_not_applied,
+        superseded.header(metadata_http_routes.Routes.raft_mutation_outcome_header).?,
+    );
+    try std.testing.expect(superseded.header(http_common.metadata_mutation_not_admitted_header) == null);
 }
 
 test "api http server retries only pre-admission public table drop failures" {
     const alloc = std.testing.allocator;
     const FailureMode = enum {
         transient_then_success,
+        superseded,
         explicit_ambiguous,
         linearizable_timeout,
         unexpected_http_status,
@@ -54472,6 +54965,7 @@ test "api http server retries only pre-admission public table drop failures" {
             self.drop_calls += 1;
             switch (self.mode) {
                 .transient_then_success => if (self.drop_calls == 1) return error.NotLeader,
+                .superseded => return error.MetadataMutationNotApplied,
                 .explicit_ambiguous => return error.MetadataMutationOutcomeUnknown,
                 .linearizable_timeout => return error.MetadataLinearizableReadTimeout,
                 .unexpected_http_status => return error.UnexpectedHttpStatus,
@@ -54495,6 +54989,22 @@ test "api http server retries only pre-admission public table drop failures" {
     defer recovered.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 204), recovered.status);
     try std.testing.expectEqual(@as(usize, 2), recovered_source.drop_calls);
+
+    var superseded_source = FakeSource{ .mode = .superseded };
+    var superseded_server = ApiHttpServer.init(alloc, .{}, superseded_source.iface(), null, null);
+    defer superseded_server.deinit();
+    var superseded = try executeHttpxTestRequest(&superseded_server, .{
+        .method = .DELETE,
+        .uri = "/tables/docs",
+    });
+    defer superseded.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 503), superseded.status);
+    try std.testing.expectEqualStrings("1", superseded.header("Retry-After").?);
+    try std.testing.expectEqualStrings(
+        metadata_http_routes.Routes.raft_mutation_outcome_not_applied,
+        superseded.header(metadata_http_routes.Routes.raft_mutation_outcome_header).?,
+    );
+    try std.testing.expectEqual(@as(usize, 1), superseded_source.drop_calls);
 
     const ambiguous_modes = [_]FailureMode{
         .explicit_ambiguous,
@@ -59668,7 +60178,7 @@ test "api http server cluster overwrite restores from read-only repository witho
     server.cfg.node_config = null;
     var attempt_id: u64 = 0;
     var established = false;
-    try server.runRestoreJob(recovery_state.value.job_id, &attempt_id, &established);
+    try server.runRestoreJob(recovery_state.value.job_id, server.restore_leadership_term.load(.acquire), &attempt_id, &established);
     try std.testing.expect(established);
     const finished = (try server.restore_job_store.loadCached(alloc, recovery_state.value.job_id)).?;
     defer alloc.free(finished);
@@ -69448,6 +69958,77 @@ test "trusted principal replication grants are explicit scoped and round trip th
         const encoded = try std.json.Stringify.valueAlloc(a, public[0].type, .{});
         defer a.free(encoded);
         try std.testing.expectEqualStrings("\"replicate\"", encoded);
+    }
+}
+
+test "index alias admission requires a current response from every routed owner" {
+    const Fake = struct {
+        calls: usize = 0,
+        second: enum { missing, incomplete, behind, caught_up } = .missing,
+        tables: [1]metadata_table_manager.TableRecord = .{.{ .table_id = 1, .name = "docs", .indexes_json = "{\"text\":{\"type\":\"full_text\"}}" }},
+        ranges: [2]metadata_table_manager.RangeRecord = .{
+            .{ .group_id = 11, .table_id = 1, .start_key = "", .end_key = "m" },
+            .{ .group_id = 12, .table_id = 1, .start_key = "m", .end_key = null },
+        },
+        fn snapshot(ptr: *anyopaque, _: api_operation.RequestContext) !?metadata_api.AdminSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return .{ .status = .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 0 }, .tables = &self.tables, .ranges = &self.ranges, .stores = &.{}, .placement_intents = &.{}, .split_transitions = &.{}, .merge_transitions = &.{} };
+        }
+        fn lookup(ptr: *anyopaque, alloc: std.mem.Allocator, _: []const u8, key: []const u8, opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?table_reads.LookupResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const range = self.ranges[self.calls];
+            self.calls += 1;
+            try std.testing.expectEqual(.read_index, consistency);
+            try std.testing.expectEqualStrings(range.start_key, key);
+            var control = try std.json.parseFromSlice(std.json.Value, alloc, opts.relational_topology_json, .{});
+            defer control.deinit();
+            const target = control.value.object.get("alias_target").?.object;
+            try std.testing.expectEqualStrings("text", target.get("name").?.string);
+            try std.testing.expectEqual(@as(i64, @intCast(range.group_id)), target.get("namespace").?.object.get("shard_id").?.integer);
+            if (self.calls == 2 and self.second == .missing) return null;
+            const behind = self.calls == 2 and self.second == .behind;
+            var config = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"full_text\"}", .{});
+            defer config.deinit();
+            const identity = (try indexes_api.indexRuntimeIdentity(alloc, "text", config.value)).?;
+            const item: db_mod.types.DBIndexStats = .{
+                .name = "text",
+                .kind = .full_text,
+                .doc_count = 1,
+                .coverage_identity_ready = true,
+                .coverage_generation = identity.incarnation,
+                .coverage_config_hash = identity.config_hash,
+                .replay_applied_sequence = if (behind) 1 else 2,
+                .replay_target_sequence = 2,
+                .replay_catch_up_required = behind,
+                .backfill_active = behind,
+            };
+            var indexes = [_]db_mod.types.DBIndexStats{item};
+            if (self.calls == 2 and self.second == .incomplete)
+                return .{ .json = try std.json.Stringify.valueAlloc(alloc, .{ .indexes = &indexes }, .{}), .version = 0 };
+            const observation = db_mod.types.DBStats.AliasObservation.fromStats(&.{ .source_doc_count = 1, .indexes = &indexes });
+            return .{ .json = try std.json.Stringify.valueAlloc(alloc, observation, .{}), .version = 0 };
+        }
+    };
+    var fake: Fake = .{};
+    var server = ApiHttpServer.init(std.testing.allocator, .{ .deployment_mode = .distributed }, .{
+        .ptr = &fake,
+        .vtable = &.{ .status = undefined, .linearizable_snapshot = Fake.snapshot },
+    }, .{ .ptr = &fake, .vtable = &.{ .lookup = Fake.lookup, .scan = undefined, .query = undefined } }, null);
+    defer server.deinit();
+    try std.testing.expectError(error.IndexAliasTargetNotReady, server.indexAliasTargetResource(std.testing.allocator, fake.tables[0], "text", .{}));
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    fake.calls = 0;
+    fake.second = .incomplete;
+    try std.testing.expectError(error.IndexAliasTargetNotReady, server.indexAliasTargetResource(std.testing.allocator, fake.tables[0], "text", .{}));
+    for ([_]@TypeOf(fake.second){ .behind, .caught_up }) |state| {
+        fake.calls = 0;
+        fake.second = state;
+        const resource = try server.indexAliasTargetResource(std.testing.allocator, fake.tables[0], "text", .{});
+        defer std.testing.allocator.free(resource);
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, resource, .{});
+        defer parsed.deinit();
+        const milestones = parsed.value.object.get("status").?.object.get("milestones").?;
+        try std.testing.expectEqual(state == .caught_up, milestones.object.get("complete").?.object.get("reached").?.bool);
     }
 }
 

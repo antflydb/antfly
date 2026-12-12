@@ -230,10 +230,10 @@ def main():
     try:
         baseline = cuda.load_module(args.reference)
         names = (
-            "termite_rms_norm_f32",
-            "termite_primitive_transpose_f32",
-            "termite_qwen3vl_vision_rope_f32",
-            "termite_scale_f32",
+            "antfly_rms_norm_f32",
+            "antfly_primitive_transpose_f32",
+            "antfly_qwen3vl_vision_rope_f32",
+            "antfly_scale_f32",
         )
         operators = [cuda.function(baseline, name) for name in names]
         fused = cuda.function(

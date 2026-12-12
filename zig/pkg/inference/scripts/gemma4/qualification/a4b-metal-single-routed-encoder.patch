@@ -1,0 +1,34 @@
+--- a/zig/pkg/inference/src/backends/metal_kernels.m
++++ b/zig/pkg/inference/src/backends/metal_kernels.m
+@@ -59863,14 +59863,21 @@
+         antfly_metal_decode_runtime_retain_active_frame_buffer(runtime, (__bridge void *)arena) != 0)
+         return -9;
+     id<MTLComputeCommandEncoder> borrowed = runtime->active_planned_compute_encoder;
++    id<MTLComputeCommandEncoder> owned = nil;
++    if (!borrowed && antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ROUTED_LAYER_ENCODER"))) {
++        owned = antfly_metal_tracked_compute_command_encoder_for(
++            runtime->active_frame_cb, ANTFLY_METAL_COMPUTE_SOURCE_FFN);
++        if (!owned) return -10;
++    }
++    id<MTLComputeCommandEncoder> shared = borrowed ?: owned;
+     if (borrowed)
+         [borrowed memoryBarrierWithScope:MTLBarrierScopeBuffers];
+     id<MTLComputeCommandEncoder> (^begin)(void) = ^{
+-        return borrowed ?: antfly_metal_tracked_compute_command_encoder_for(
++        return shared ?: antfly_metal_tracked_compute_command_encoder_for(
+             runtime->active_frame_cb, ANTFLY_METAL_COMPUTE_SOURCE_FFN);
+     };
+     void (^end)(id<MTLComputeCommandEncoder>) = ^(id<MTLComputeCommandEncoder> e) {
+-        if (borrowed)
++        if (shared)
+             [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+         else
+             [e endEncoding];
+@@ -60095,6 +60102,7 @@
+                                     out_offset, &sp, sizeof(sp));
+     [e dispatchThreads:MTLSizeMake(rows * 2816, 1, 1) threadsPerThreadgroup:group];
+     end(e);
++    [owned endEncoding];
+     return antfly_metal_capture_routed_prefill(runtime, runtime->active_frame_cb, rows, arena, pos[Scaled], out, out_offset);
+ }
+ 

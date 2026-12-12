@@ -968,7 +968,7 @@ pub fn readFileFromDir(allocator: std.mem.Allocator, dir: []const u8, name: []co
 }
 
 test "fileExistsZ on nonexistent" {
-    try std.testing.expect(!fileExistsZ("/tmp/this_file_should_not_exist_termite_zig_test"));
+    try std.testing.expect(!fileExistsZ("/tmp/this_file_should_not_exist_antfly_zig_test"));
 }
 
 test "readFile preserves non-missing open failures" {
@@ -1011,7 +1011,7 @@ test "MmapRegion advice preserves readable mapped data" {
     const allocator = std.testing.allocator;
 
     // Write a temp file with known content.
-    const path_buf = try std.fmt.allocPrint(allocator, "/tmp/termite_mmap_test_data_{d}", .{std.posix.system.getpid()});
+    const path_buf = try std.fmt.allocPrint(allocator, "/tmp/antfly_mmap_test_data_{d}", .{std.posix.system.getpid()});
     defer allocator.free(path_buf);
     const payload = "Hello, mmap! This is test data for the MmapRegion verification test.";
     {
@@ -1045,7 +1045,7 @@ test "MmapRegion advice preserves readable mapped data" {
 
 test "mmapTempCopy maps unlinked temp data" {
     const payload = "temporary mapped payload";
-    var region = try mmapTempCopy(std.testing.allocator, "termite-mmap-temp-test", payload);
+    var region = try mmapTempCopy(std.testing.allocator, "antfly-inference-mmap-temp-test", payload);
     defer region.deinit();
 
     try std.testing.expectEqual(payload.len, region.data.len);

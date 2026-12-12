@@ -89,7 +89,7 @@ For Metal, start the supervised server with a required backend and require the
 resident Qwen embedding route. Use an absolute model root:
 
 ```bash
-ANTFLY_INFERENCE_REQUIRED_BACKEND=metal TERMITE_EMBED_RESIDENT_FAIL_CLOSED=1 \
+ANTFLY_INFERENCE_REQUIRED_BACKEND=metal ANTFLY_EMBED_RESIDENT_FAIL_CLOSED=1 \
   antfly inference run --models-dir /absolute/path/to/models \
   --preload-model embedder:metal:MODEL_ID
 ```
@@ -127,17 +127,17 @@ qualification and its scope are recorded in the
 [default qualification receipt](../../../../../docs/design/inference/history/metal/serving-defaults-m4-2026-10.md).
 Explicit empty, `0`, `false`, `no`, or `off` values disable each feature.
 
-`TERMITE_METAL_ENABLE_Q8_0_SMALL_ROWS=1` enables SG-v2 projections and fused
+`ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS=1` enables SG-v2 projections and fused
 gate/up for 9–64 rows, selecting M32 for short rows and retaining the established
 larger-row selection. It also enables parallel RMS reduction for those rows.
-`TERMITE_METAL_ENABLE_Q8_0_SMALL_ROWS_M64=1` selects the M64 short-row candidate
-for comparison; `TERMITE_METAL_DISABLE_SMALL_ROWS_NORM_REDUCE=1` isolates the
+`ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS_M64=1` selects the M64 short-row candidate
+for comparison; `ANTFLY_METAL_DISABLE_SMALL_ROWS_NORM_REDUCE=1` isolates the
 normalization change. With bounded batching enabled, short frames also reuse
 the serial planned encoder through attention and FFN; set
-`TERMITE_METAL_DISABLE_QWEN3_SMALL_ENCODER=1` to isolate that change. These
+`ANTFLY_METAL_DISABLE_QWEN3_SMALL_ENCODER=1` to isolate that change. These
 disable flags take precedence; the M64 short-row comparison remains opt-in.
 
-`TERMITE_METAL_ENABLE_QWEN3_HEAD_NORM_SG=1` additionally selects a SIMD
+`ANTFLY_METAL_ENABLE_QWEN3_HEAD_NORM_SG=1` additionally selects a SIMD
 reduction and paired rotary stores for bounded 9–64-row frames with full
 128-dimensional rotary heads and 8 or 16 heads per row. Four independent
 32-lane SIMD groups normalize four heads, without a threadgroup reduction.
@@ -147,11 +147,11 @@ isolate the change.
 
 Bounded last-token embeddings also encode the resident L2 normalization tail
 before submitting the decoder frame. Set
-`TERMITE_METAL_DISABLE_QWEN3_FRAME_NORMALIZE=1` to use the separate normalization
+`ANTFLY_METAL_DISABLE_QWEN3_FRAME_NORMALIZE=1` to use the separate normalization
 submission for comparison. Reduced dimensions still truncate and renormalize
 the normalized full-width vector through the existing API route.
 
-`TERMITE_METAL_ENABLE_QWEN3_EMBED_BATCHING=1` enables bounded, unpadded
+`ANTFLY_METAL_ENABLE_QWEN3_EMBED_BATCHING=1` enables bounded, unpadded
 tokenization and length buckets for dynamic resident Metal Qwen3 embeddings.
 The planner starts with at most 2048 padded tokens, then halves a chunk only
 after an identified admission constraint. It preserves API row order, permits
@@ -167,7 +167,7 @@ cold requests still validate metadata before loading assets.
 EOS-only singleton documents use one inactive padding row so they stay on the
 resident dense route. Other models and backend paths retain their existing route.
 
-`TERMITE_EMBED_CAPACITY_DIAGNOSTICS=1` logs attempted chunk geometry, retained
+`ANTFLY_EMBED_CAPACITY_DIAGNOSTICS=1` logs attempted chunk geometry, retained
 workspace, requested/current bytes and applicable limits. Pass-only GPU counters
 that would require splitting a bounded Qwen encoder report an incomplete sample
 instead of changing frame topology. CPU timing and dispatch census remain usable.

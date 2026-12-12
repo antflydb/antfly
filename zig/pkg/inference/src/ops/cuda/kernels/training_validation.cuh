@@ -26,7 +26,7 @@ __device__ __forceinline__ unsigned training_validation_block_or(unsigned flags)
     return flags;
 }
 
-extern "C" __global__ void termite_training_validate_f32(
+extern "C" __global__ void antfly_training_validate_f32(
     unsigned* partials, const __grid_constant__ TrainingValidationBatch batch,
     unsigned tensors) {
     unsigned lo = 0, hi = tensors;
@@ -50,7 +50,7 @@ extern "C" __global__ void termite_training_validate_f32(
     if (threadIdx.x == 0u) partials[blockIdx.x] = flags;
 }
 
-extern "C" __global__ void termite_training_validate_finish(
+extern "C" __global__ void antfly_training_validate_finish(
     unsigned* output, const unsigned* partials, unsigned count) {
     unsigned flags = 0;
     for (unsigned i = threadIdx.x; i < count; i += 256u) flags |= partials[i];

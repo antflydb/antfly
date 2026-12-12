@@ -95,6 +95,35 @@ class BaselineGateTests(unittest.TestCase):
             ],
         }
 
+    def test_reports_never_record_credentials(self):
+        env = {
+            "ANTFLY_API_KEY": "secret",
+            "ANTFLY_AUTH_TOKEN": "secret",
+            "ANTFLY_INFERENCE_REMOTE_BEARER": "secret",
+            "TERMITE_METAL_REMOTE_COOKIE": "secret",
+            "TERMITE_EMBED_TIMING": "1",
+            "ANTFLY_METAL_ENABLE_QWEN3_EMBED_BATCHING": "0",
+            "ANTFLY_INFERENCE_REQUIRED_BACKEND": "metal",
+            "HOME": "/tmp",
+        }
+        self.assertEqual(
+            qualification.reported_controls(env),
+            {
+                "ANTFLY_INFERENCE_REQUIRED_BACKEND": "metal",
+                "ANTFLY_METAL_ENABLE_QWEN3_EMBED_BATCHING": "0",
+                "TERMITE_EMBED_TIMING": "1",
+            },
+        )
+
+    def test_fixed_baseline_receives_both_control_spellings(self):
+        env = qualification.with_legacy_spellings(
+            {"ANTFLY_METAL_ENABLE_QWEN3_EMBED_BATCHING": "0", "OTHER": "1"},
+            ("ANTFLY_METAL_ENABLE_QWEN3_EMBED_BATCHING",),
+        )
+        self.assertEqual(env["TERMITE_METAL_ENABLE_QWEN3_EMBED_BATCHING"], "0")
+        self.assertEqual(env["ANTFLY_METAL_ENABLE_QWEN3_EMBED_BATCHING"], "0")
+        self.assertNotIn("TERMITE_OTHER", env)
+
     def test_regression_is_measured_against_fixed_baseline(self):
         self.assertTrue(
             qualification.baseline_regression(self.report(9), self.report(10))["pass"]

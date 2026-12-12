@@ -52,7 +52,7 @@ from gemma4_metal_long_output import (  # noqa: E402
 
 METADATA_SCHEMA = "antfly.gemma4_a4b_metal_ab.metadata.v1"
 SUMMARY_SCHEMA = "antfly.gemma4_a4b_metal_ab.summary.v1"
-POLICY_ENV_PREFIXES = ("TERMITE_", "ANTFLY_GEMMA4_", "ANTFLY_INFERENCE_")
+POLICY_ENV_PREFIXES = ("ANTFLY_", "ANTFLY_GEMMA4_", "ANTFLY_INFERENCE_")
 HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
 A4B_RUNTIME = re.compile(
     r"^(?:info:\s+)?gemma4_a4b_runtime:\s+mode=(auto|streamed|resident)\s+"
@@ -299,7 +299,7 @@ def _effective_environment(explicit: dict[str, str]) -> dict[str, str]:
         if not key.startswith(POLICY_ENV_PREFIXES)
     }
     environment.update(explicit)
-    environment["TERMITE_GEN_STAGE_DEBUG"] = "1"
+    environment["ANTFLY_GEN_STAGE_DEBUG"] = "1"
     environment["ANTFLY_INFERENCE_JSON_TOKEN_IDS"] = "1"
     return environment
 
@@ -594,7 +594,7 @@ def run_experiment(args: argparse.Namespace) -> dict[str, Any]:
             "policy_prefixes_cleared": list(POLICY_ENV_PREFIXES),
             "explicit": dict(sorted(args.environment.items())),
             "runner_owned": {
-                "TERMITE_GEN_STAGE_DEBUG": "1",
+                "ANTFLY_GEN_STAGE_DEBUG": "1",
                 "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
             },
         },

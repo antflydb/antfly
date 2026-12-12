@@ -18,7 +18,7 @@ const inference_audio = @import("src/mod.zig");
 
 const Allocator = std.mem.Allocator;
 
-const default_root_dir = "/tmp/termite-audio-misc-corpora";
+const default_root_dir = "/tmp/antfly-audio-misc-corpora";
 const max_fixture_bytes = 128 * 1024 * 1024;
 
 const Source = struct {

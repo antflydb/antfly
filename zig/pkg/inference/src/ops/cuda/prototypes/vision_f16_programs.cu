@@ -52,7 +52,7 @@ antfly_row_layer_norm<256,true>(dim,eps,sums,sumsq, \
         out[Destination+i]=__float2half_rn((x-mean)*inverse*gamma[i]+beta[i]); \
     });
 
-// Same reduction tree and FP32 expression as termite_layer_norm_f32;
+// Same reduction tree and FP32 expression as antfly_layer_norm_f32;
 // only the final storage cast changes (the next GEMM already consumes FP16).
 extern "C" __global__ void antfly_layer_norm_warp_finish_f16(
     __half* out, const float* input, const float* gamma, const float* beta,

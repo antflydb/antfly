@@ -125,7 +125,10 @@ comptime {
     exportInternal(&storage_kernel_exports.metadataApplyStoreClose, "antfly_metadata_apply_store_close");
     exportInternal(&storage_kernel_exports.metadataApplyStoreRelationPublication, "antfly_metadata_apply_store_relation_publication");
     exportInternal(&storage_kernel_exports.metadataApplyStoreApplyBatch, "antfly_metadata_apply_store_apply_batch");
+    exportInternal(&storage_kernel_exports.metadataApplyStoreEnrollQuePaxaGroup, "antfly_metadata_apply_store_enroll_quepaxa_group");
+    exportInternal(&storage_kernel_exports.metadataApplyStoreApplyQuePaxaEntry, "antfly_metadata_apply_store_apply_quepaxa_entry");
     exportInternal(&storage_kernel_exports.metadataApplyStoreBuildSnapshot, "antfly_metadata_apply_store_build_snapshot");
+    exportInternal(&storage_kernel_exports.metadataApplyStoreInstallQuePaxaSnapshot, "antfly_metadata_apply_store_install_quepaxa_snapshot");
     exportInternal(&storage_kernel_exports.metadataApplyStoreInstallSnapshot, "antfly_metadata_apply_store_install_snapshot");
     exportInternal(&storage_kernel_exports.metadataApplyStorePrepareSnapshot, "antfly_metadata_apply_store_prepare_snapshot");
     exportInternal(&storage_kernel_exports.metadataApplyPreparedSnapshotMaterialize, "antfly_metadata_apply_prepared_snapshot_materialize");
@@ -145,6 +148,7 @@ comptime {
     exportInternal(&storage_kernel_exports.dataApplyStoreOpen, "antfly_data_apply_store_open");
     exportInternal(&storage_kernel_exports.dataApplyStoreClose, "antfly_data_apply_store_close");
     exportInternal(&storage_kernel_exports.dataApplyStoreApplyBatch, "antfly_data_apply_store_apply_batch");
+    exportInternal(&storage_kernel_exports.dataApplyStoreIdentifiedEntry, "antfly_data_apply_store_identified_entry");
     exportInternal(&storage_kernel_exports.dataApplyStoreBuildSnapshot, "antfly_data_apply_store_build_snapshot");
     exportInternal(&storage_kernel_exports.dataApplyStoreInstallSnapshot, "antfly_data_apply_store_install_snapshot");
     exportInternal(&storage_kernel_exports.dataApplyStorePrepareSnapshot, "antfly_data_apply_store_prepare_snapshot");
@@ -160,6 +164,7 @@ comptime {
     exportInternal(&storage_kernel_exports.dataApplyStoreReconcileOwner, "antfly_data_apply_store_reconcile_owner");
     exportInternal(&storage_kernel_exports.dataApplyStoreRetainGroups, "antfly_data_apply_store_retain_groups");
     exportInternal(&storage_kernel_exports.dataApplyStoreBeginGroupTransition, "antfly_data_apply_store_begin_group_transition");
+    exportInternal(&storage_kernel_exports.dataApplyStoreBeginStagedGroup, "antfly_data_apply_store_begin_staged_group");
     exportInternal(&storage_kernel_exports.dataApplyStoreCommitGroupTransition, "antfly_data_apply_store_commit_group_transition");
     exportInternal(&storage_kernel_exports.dataApplyStoreAbortGroupTransition, "antfly_data_apply_store_abort_group_transition");
     exportInternal(&storage_kernel_exports.dataApplyStoreDestroyGroupTransition, "antfly_data_apply_store_destroy_group_transition");
@@ -200,6 +205,7 @@ comptime {
     exportInternal(&storage_kernel_exports.storageOwnerOrderedSourcePlanOutcome, "antfly_storage_owner_ordered_source_plan_outcome");
     exportInternal(&storage_kernel_exports.storageOwnerOrderedHistoryControlJson, "antfly_storage_owner_ordered_history_control_json");
     exportInternal(&storage_kernel_exports.storageOwnerArtifactPublicationHistory, "antfly_storage_owner_artifact_publication_history");
+    exportInternal(&storage_kernel_exports.storageOwnerSplitImportProgress, "antfly_storage_owner_split_import_progress");
     exportInternal(&storage_kernel_exports.storageOwnerSplitHistoryPolicy, "antfly_storage_owner_split_history_policy");
     exportInternal(&storage_kernel_exports.storageOwnerSplitHistoryCut, "antfly_storage_owner_split_history_cut");
     exportInternal(&storage_kernel_exports.storageOwnerMergeHistoryCut, "antfly_storage_owner_merge_history_cut");
@@ -242,6 +248,7 @@ comptime {
     exportInternal(&storage_kernel_exports.storageOwnerOnlineMergeIoJson, "antfly_storage_owner_online_merge_io_json");
     exportInternal(&storage_kernel_exports.storageBackupPinReclaimJson, "antfly_storage_backup_pin_reclaim_json");
     exportInternal(&storage_kernel_exports.storageSnapshotPrepare, "antfly_storage_snapshot_prepare");
+    exportInternal(&storage_kernel_exports.storageSnapshotPrepareImport, "antfly_storage_snapshot_prepare_import");
     exportInternal(&storage_kernel_exports.storageOwnerSnapshotCapture, "antfly_storage_owner_snapshot_capture");
     exportInternal(&storage_kernel_exports.storageSnapshotCaptureDestroy, "antfly_storage_snapshot_capture_destroy");
     exportInternal(&storage_kernel_exports.storageSnapshotCaptureBindLease, "antfly_storage_snapshot_capture_bind_lease");

@@ -99,7 +99,7 @@ class ResidentQualificationTest(unittest.TestCase):
                     log = "prompt_token_ids: " + " ".join(map(str, prompt_ids)) + "\n"
                     dispatch = [
                         [
-                            "termite_q4_0_linear_id_a4b_gate_up",
+                            "antfly_q4_0_linear_id_a4b_gate_up",
                             176,
                             8,
                             1,
@@ -108,7 +108,7 @@ class ResidentQualificationTest(unittest.TestCase):
                             1,
                         ],
                         [
-                            "termite_q4_0_linear_id_a4b_down",
+                            "antfly_q4_0_linear_id_a4b_down",
                             352,
                             8,
                             1,
@@ -119,11 +119,11 @@ class ResidentQualificationTest(unittest.TestCase):
                     ]
                     if rms:
                         dispatch.append(
-                            ["termite_apply_rms_norm_rows", 32, 870, 1, 32, 1, 1]
+                            ["antfly_apply_rms_norm_rows", 32, 870, 1, 32, 1, 1]
                         )
                     elif "scalar32" in active:
                         dispatch.append(
-                            ["termite_apply_rms_norm_rows", 870, 1, 1, 32, 1, 1]
+                            ["antfly_apply_rms_norm_rows", 870, 1, 1, 32, 1, 1]
                         )
                     encoders = [dict(dispatches=dispatch)]
                 else:

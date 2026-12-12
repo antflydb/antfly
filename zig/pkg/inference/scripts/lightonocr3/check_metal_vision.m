@@ -26,7 +26,7 @@
 @implementation VisionCheck
 @end
 
-static VisionCheck *make_case_heads(termite_metal_decode_runtime *r, size_t batch, size_t seq, size_t heads) {
+static VisionCheck *make_case_heads(antfly_metal_decode_runtime *r, size_t batch, size_t seq, size_t heads) {
     VisionCheck *c = [VisionCheck new];
     c->batch = batch;
     c->seq = seq;
@@ -47,11 +47,11 @@ static VisionCheck *make_case_heads(termite_metal_decode_runtime *r, size_t batc
     }
     return c;
 }
-static VisionCheck *make_case(termite_metal_decode_runtime *r, size_t batch, size_t seq) {
+static VisionCheck *make_case(antfly_metal_decode_runtime *r, size_t batch, size_t seq) {
     return make_case_heads(r, batch, seq, 12);
 }
-static int encode_case(termite_metal_decode_runtime *r, VisionCheck *c, BOOL reference) {
-    return termite_metal_decode_runtime_sdpa_f32_device(
+static int encode_case(antfly_metal_decode_runtime *r, VisionCheck *c, BOOL reference) {
+    return antfly_metal_decode_runtime_sdpa_f32_device(
         r, (__bridge void *)c->q, 16, (__bridge void *)c->k, 16, (__bridge void *)c->v, 16, NULL, 0, NULL, 0,
         c->batch, c->seq, c->heads, 64, 0, 0, 1, 1, 0, (__bridge void *)(reference ? c->reference : c->out),
         16);
@@ -101,42 +101,42 @@ static void compare_case(VisionCheck *c) {
     fprintf(stderr, "vision heads=%zu batch=%zu seq=%zu full_output=pass cpu=pass canaries=pass max_abs=%g\n",
             c->heads, c->batch, c->seq, worst);
 }
-static void run_case(termite_metal_decode_runtime *r, VisionCheck *c, BOOL expected) {
-    setenv("TERMITE_METAL_DISABLE_LIGHTONOCR3_VISION_MPP", "1", 1);
+static void run_case(antfly_metal_decode_runtime *r, VisionCheck *c, BOOL expected) {
+    setenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_VISION_MPP", "1", 1);
     assert(!encode_case(r, c, YES));
-    unsetenv("TERMITE_METAL_DISABLE_LIGHTONOCR3_VISION_MPP");
+    unsetenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_VISION_MPP");
     if (expected) {
         assert(!encode_case(r, c, NO));
         compare_case(c);
         assert(!r->lightonocr3_vision_pack_buffers[0] && !r->lightonocr3_vision_pack_buffers[1]);
     }
     uint64_t before = r->lightonocr3_vision_mpp_dispatches;
-    assert(!termite_metal_decode_runtime_begin_frame(r));
-    assert(!termite_metal_decode_runtime_begin_planned_compute_scope(
-        r, TERMITE_METAL_COMPUTE_SOURCE_DENSE_LINEAR, TERMITE_METAL_COMPUTE_REGION_FFN));
+    assert(!antfly_metal_decode_runtime_begin_frame(r));
+    assert(!antfly_metal_decode_runtime_begin_planned_compute_scope(
+        r, ANTFLY_METAL_COMPUTE_SOURCE_DENSE_LINEAR, ANTFLY_METAL_COMPUTE_REGION_FFN));
     id<MTLBuffer> source = [r->device newBufferWithBytes:c->q.contents
                                                   length:c->q.length
                                                  options:MTLResourceStorageModeShared];
     id<MTLBuffer> zero = [r->device newBufferWithLength:c->q.length options:MTLResourceStorageModeShared];
     memset(zero.contents, 0, zero.length);
     memset(c->q.contents, 0, c->q.length);
-    assert(!termite_metal_decode_runtime_apply_add_device(
+    assert(!antfly_metal_decode_runtime_apply_add_device(
         r, (__bridge void *)source, 16, (__bridge void *)zero, 16, c->count, (__bridge void *)c->q, 16));
     assert(!encode_case(r, c, NO));
     assert((r->lightonocr3_vision_mpp_dispatches != before) == expected);
-    assert(!termite_metal_decode_runtime_end_planned_compute_scope(r));
-    assert(termite_metal_decode_runtime_clear_lightonocr3_vision_workspace(r) != 0);
-    assert(!termite_metal_decode_runtime_submit_frame(r));
-    assert(!termite_metal_decode_runtime_wait_frame(r));
+    assert(!antfly_metal_decode_runtime_end_planned_compute_scope(r));
+    assert(antfly_metal_decode_runtime_clear_lightonocr3_vision_workspace(r) != 0);
+    assert(!antfly_metal_decode_runtime_submit_frame(r));
+    assert(!antfly_metal_decode_runtime_wait_frame(r));
     compare_case(c);
-    assert(!termite_metal_decode_runtime_clear_lightonocr3_vision_workspace(r));
+    assert(!antfly_metal_decode_runtime_clear_lightonocr3_vision_workspace(r));
     assert(!r->lightonocr3_vision_pack_buffers[0] && !r->lightonocr3_vision_pack_buffers[1]);
 }
 int main(void) {
     @autoreleasepool {
-        termite_metal_decode_runtime *r = termite_metal_decode_runtime_create();
+        antfly_metal_decode_runtime *r = antfly_metal_decode_runtime_create();
         assert(r);
-        termite_metal_decode_runtime_set_lightonocr3_projections(r, 1);
+        antfly_metal_decode_runtime_set_lightonocr3_projections(r, 1);
         assert(r->lightonocr3_vision_mpp_pipeline && r->lightonocr3_vision_pack_pipeline);
         for (size_t b = 1; b <= 4; b++)
             run_case(r, make_case(r, b, b == 1 ? 257 : b == 2 ? 578 : b == 3 ? 1672 : 2160), YES);
@@ -166,10 +166,10 @@ int main(void) {
         // release a submitted owner's allocation. A larger call in one buffer
         // declines instead of retaining old and new allocations simultaneously.
         VisionCheck *a = make_case(r, 1, 578), *b = make_case(r, 1, 1672);
-        setenv("TERMITE_METAL_DISABLE_LIGHTONOCR3_VISION_MPP", "1", 1);
+        setenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_VISION_MPP", "1", 1);
         assert(!encode_case(r, a, YES));
-        unsetenv("TERMITE_METAL_DISABLE_LIGHTONOCR3_VISION_MPP");
-        assert(!termite_metal_decode_runtime_begin_frame(r));
+        unsetenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_VISION_MPP");
+        assert(!antfly_metal_decode_runtime_begin_frame(r));
         id<MTLSharedEvent> event = [r->device newSharedEvent];
         [r->active_frame_cb encodeWaitForEvent:event value:1];
         assert(!encode_case(r, a, NO));
@@ -179,32 +179,32 @@ int main(void) {
         assert(!encode_case(r, b, NO));
         assert(r->lightonocr3_vision_mpp_dispatches == before);
         assert(r->lightonocr3_vision_pack_buffers[0] == first);
-        assert(!termite_metal_decode_runtime_submit_frame(r));
-        assert(!termite_metal_decode_runtime_begin_frame(r));
+        assert(!antfly_metal_decode_runtime_submit_frame(r));
+        assert(!antfly_metal_decode_runtime_begin_frame(r));
         assert(!encode_case(r, b, NO));
         assert(r->lightonocr3_vision_pack_buffers[1] && r->lightonocr3_vision_pack_buffers[1] != first);
-        assert(termite_metal_decode_runtime_clear_lightonocr3_vision_workspace(r) != 0);
-        assert(!termite_metal_decode_runtime_cancel_frame(r));
+        assert(antfly_metal_decode_runtime_clear_lightonocr3_vision_workspace(r) != 0);
+        assert(!antfly_metal_decode_runtime_cancel_frame(r));
         event.signaledValue = 1;
-        assert(!termite_metal_decode_runtime_wait_frame(r));
+        assert(!antfly_metal_decode_runtime_wait_frame(r));
         compare_case(a);
-        assert(!termite_metal_decode_runtime_clear_lightonocr3_vision_workspace(r));
+        assert(!antfly_metal_decode_runtime_clear_lightonocr3_vision_workspace(r));
         // GPU completion alone must not recycle a submitted frame's slot
         // before host frame retirement has released its resource bookkeeping.
-        assert(!termite_metal_decode_runtime_begin_frame(r));
+        assert(!antfly_metal_decode_runtime_begin_frame(r));
         assert(!encode_case(r, a, NO));
         id<MTLBuffer> completed_slot = r->lightonocr3_vision_pack_buffers[0];
         assert(completed_slot);
-        assert(!termite_metal_decode_runtime_submit_frame(r));
+        assert(!antfly_metal_decode_runtime_submit_frame(r));
         [r->submitted_frame_cb waitUntilCompleted];
-        assert(!termite_metal_decode_runtime_begin_frame(r));
+        assert(!antfly_metal_decode_runtime_begin_frame(r));
         assert(!encode_case(r, b, NO));
         assert(r->lightonocr3_vision_pack_buffers[0] == completed_slot &&
                r->lightonocr3_vision_pack_buffers[1] != nil);
-        assert(!termite_metal_decode_runtime_cancel_frame(r));
-        assert(!termite_metal_decode_runtime_wait_frame(r));
+        assert(!antfly_metal_decode_runtime_cancel_frame(r));
+        assert(!antfly_metal_decode_runtime_wait_frame(r));
         assert(!r->lightonocr3_vision_pack_buffers[0] && !r->lightonocr3_vision_pack_buffers[1]);
-        termite_metal_decode_runtime_destroy(r);
+        antfly_metal_decode_runtime_destroy(r);
         fprintf(stderr, "All packed vision checks passed\n");
         return 0;
     }

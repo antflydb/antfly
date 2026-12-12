@@ -7,7 +7,14 @@ import {
 } from "@antfly/sdk";
 import { type ReactNode, useEffect, useRef } from "react";
 import { useSharedContext, type Widget } from "./SharedContext";
-import { conjunctsFrom, defer, type MultiqueryRequest, multiquery, resolveTable } from "./utils";
+import {
+  conjunctsFrom,
+  defer,
+  type MultiqueryRequest,
+  multiquery,
+  resolveTable,
+  stageQuery,
+} from "./utils";
 
 interface ListenerProps {
   children: ReactNode;
@@ -238,23 +245,21 @@ export default function Listener({ children, onChange }: ListenerProps) {
                 // Build the query object
                 const queryObj: Record<string, unknown> = {
                   table: tableName,
-                  semantic_search: semantic?.query,
-                  indexes: semantic?.indexes,
+                  ...stageQuery({
+                    fullText:
+                      filteredQueries.size > 0 || !semantic
+                        ? conjunctsFrom(filteredQueries)
+                        : undefined,
+                    semantic,
+                    filterQuery: r.filterQuery,
+                    exclusionQuery: r.exclusionQuery,
+                  }),
                   limit: itemsPerPage,
                   offset: (page - 1) * itemsPerPage,
                   order_by: sort,
                 };
-                if (filteredQueries.size > 0 || !semantic) {
-                  queryObj.full_text_search = conjunctsFrom(filteredQueries);
-                }
                 if (config.fields) {
                   queryObj.fields = config.fields;
-                }
-                if (r.filterQuery) {
-                  queryObj.filter_query = r.filterQuery;
-                }
-                if (r.exclusionQuery) {
-                  queryObj.exclusion_query = r.exclusionQuery;
                 }
                 // Add aggregation options if present (for autosuggest facets)
                 if (r.facetOptions && r.facetOptions.length > 0) {
@@ -364,18 +369,15 @@ export default function Listener({ children, onChange }: ListenerProps) {
 
                   const facetQueryObj: Record<string, unknown> = {
                     table: tableName,
-                    semantic_search: semantic?.query,
-                    indexes: semantic?.indexes,
+                    ...stageQuery({
+                      fullText: fullTextQuery,
+                      semantic,
+                      filterQuery: f.filterQuery ?? ownerWidget?.filterQuery,
+                      exclusionQuery: f.exclusionQuery ?? ownerWidget?.exclusionQuery,
+                    }),
                     limit: semantic ? (semantic.limit ?? 10) : 0,
-                    full_text_search: fullTextQuery,
                     aggregations: result,
                   };
-                  if (f.filterQuery || ownerWidget?.filterQuery) {
-                    facetQueryObj.filter_query = f.filterQuery ?? ownerWidget?.filterQuery;
-                  }
-                  if (f.exclusionQuery || ownerWidget?.exclusionQuery) {
-                    facetQueryObj.exclusion_query = f.exclusionQuery ?? ownerWidget?.exclusionQuery;
-                  }
 
                   return facetQueryObj;
                 }

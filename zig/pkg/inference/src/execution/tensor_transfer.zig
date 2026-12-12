@@ -73,7 +73,7 @@ fn receive(
     known_shape: ?[]const i64,
     allow_untyped_float32: bool,
 ) !CT {
-    const trace = platform.env.getenvBoolDefault("TERMITE_GRAPH_EXECUTOR_TRACE_TRANSFERS", false);
+    const trace = platform.env.getenvBoolDefault("ANTFLY_GRAPH_EXECUTOR_TRACE_TRANSFERS", false);
     if (trace) std.debug.print("graph_executor_transfer_stage: begin from={s} to={s}\n", .{ @tagName(from.kind()), @tagName(to.kind()) });
     if (try to.copyTensorFromBackend(from, value)) |copied| return copied;
     const runtime_shape_needed = if (known_shape) |shape| blk: {

@@ -1,0 +1,470 @@
+{
+  "package_sha256": "cf5f19814de839596254dfa873b46dc3ba244a9dc711462fd89ff6aa560397bc",
+  "checkpoint_verification_receipt": "e7f31d2c3be95fab113bbf7ee6b42241e21e457403de19b84f4efb11f835a066,9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+  "mp4_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+  "host": "Wolfspider",
+  "wall_s": 231.8156667088624,
+  "no_source_overrides": true,
+  "selected_qualified_bf16_profile": true,
+  "exact_input": true,
+  "exact_output": true,
+  "colors": [
+    "blue",
+    "green",
+    "yellow",
+    "red"
+  ],
+  "first_pass_bytes": 268435456,
+  "first_pass_sha256": "3072b2a4b8d9f9cc4887d286560bf15736c970048207556b5c12ce035a004564",
+  "reference_first_pass_sha256": "3072b2a4b8d9f9cc4887d286560bf15736c970048207556b5c12ce035a004564",
+  "timing": {
+    "peak_cuda_owned_device_buffer_bytes": null,
+    "peak_metal_owned_tensor_bytes": 10344485104,
+    "peak_process_rss_bytes": 10274832384,
+    "model_dir": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-metal-internal-projector-recovery",
+    "architecture": "diffusion-gemma",
+    "prompt_tokens": 307,
+    "output_tokens": 27,
+    "committed_blocks": 1,
+    "decoder_passes": 3,
+    "finish_reason": "eos",
+    "load_and_prompt_ns": 42113555000,
+    "media_projection_ns": 2054004000,
+    "prompt_prefill_ns": 52878486000,
+    "refinement_ns": 135756119000,
+    "committed_block_encode_ns": 0,
+    "request_ns": 188635914000,
+    "total_ns": 230749469000,
+    "first_commit_ns": 230748193000,
+    "first_commit_monotonic_ns": 1849536925263000,
+    "first_visible_ns": 230749343000
+  },
+  "scope": "One raw reverse-video launch, with the canonical BF16 weights on the external T9 and the verified projector on Wolfspider\u2019s internal SSD. No source or performance override. The first-pass dump is an instrumentation setting. The provider and per-operation defaults were selected by the package.",
+  "build": {
+    "compiler": "Nix Zig 0.17.0",
+    "summary": "31/31 steps succeeded",
+    "target": "Wolfspider native Metal ReleaseFast"
+  },
+  "candidate_scope": "The per-layer CUDA TF32 mask and the local follow-up preserving explicit-option truthy parsing do not affect this unset-environment Metal pilot.",
+  "additional_raw_media": [
+    {
+      "package_sha256": "cf5f19814de839596254dfa873b46dc3ba244a9dc711462fd89ff6aa560397bc",
+      "checkpoint_verification_receipt": "e7f31d2c3be95fab113bbf7ee6b42241e21e457403de19b84f4efb11f835a066,9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+      "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "case": "invoice",
+      "host": "Wolfspider",
+      "wall_s": 183.30597458290868,
+      "no_source_overrides": true,
+      "selected_qualified_bf16_profile": true,
+      "exact_input": true,
+      "exact_output": true,
+      "answer": "The invoice number is 12345.",
+      "first_pass_bytes": 268435456,
+      "first_pass_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+      "reference_first_pass_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+      "timing": {
+        "peak_cuda_owned_device_buffer_bytes": null,
+        "peak_metal_owned_tensor_bytes": 10332590320,
+        "peak_process_rss_bytes": 9582149632,
+        "model_dir": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-metal-internal-projector-recovery",
+        "architecture": "diffusion-gemma",
+        "prompt_tokens": 287,
+        "output_tokens": 15,
+        "committed_blocks": 1,
+        "decoder_passes": 2,
+        "finish_reason": "eos",
+        "load_and_prompt_ns": 42534299000,
+        "media_projection_ns": 3082057000,
+        "prompt_prefill_ns": 57187615000,
+        "refinement_ns": 83225281000,
+        "committed_block_encode_ns": 0,
+        "request_ns": 140413715000,
+        "total_ns": 182948014000,
+        "first_commit_ns": 182947207000,
+        "first_commit_monotonic_ns": 1850017636631000,
+        "first_visible_ns": 182947282000
+      }
+    },
+    {
+      "package_sha256": "cf5f19814de839596254dfa873b46dc3ba244a9dc711462fd89ff6aa560397bc",
+      "checkpoint_verification_receipt": "e7f31d2c3be95fab113bbf7ee6b42241e21e457403de19b84f4efb11f835a066,9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+      "media_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+      "case": "forward",
+      "host": "Wolfspider",
+      "wall_s": 232.37626066594385,
+      "no_source_overrides": true,
+      "selected_qualified_bf16_profile": true,
+      "exact_input": true,
+      "exact_output": true,
+      "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+      "first_pass_bytes": 268435456,
+      "first_pass_sha256": "85cc9744262a31133198bba1ad6440e771a9ce4d9876414cae61937c9611b097",
+      "reference_first_pass_sha256": "85cc9744262a31133198bba1ad6440e771a9ce4d9876414cae61937c9611b097",
+      "timing": {
+        "peak_cuda_owned_device_buffer_bytes": null,
+        "peak_metal_owned_tensor_bytes": 10344485104,
+        "peak_process_rss_bytes": 9606299648,
+        "model_dir": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-metal-internal-projector-recovery",
+        "architecture": "diffusion-gemma",
+        "prompt_tokens": 307,
+        "output_tokens": 27,
+        "committed_blocks": 1,
+        "decoder_passes": 3,
+        "finish_reason": "eos",
+        "load_and_prompt_ns": 41261170000,
+        "media_projection_ns": 2027909000,
+        "prompt_prefill_ns": 54023403000,
+        "refinement_ns": 136715178000,
+        "committed_block_encode_ns": 0,
+        "request_ns": 190739983000,
+        "total_ns": 232001153000,
+        "first_commit_ns": 231999771000,
+        "first_commit_monotonic_ns": 1850250605589000,
+        "first_visible_ns": 232000555000
+      }
+    }
+  ],
+  "additional_scope": "Invoice and forward video each ran once under the same auto-selected profile and with the same verified checkpoint placement as reverse video.",
+  "short_text": {
+    "package_sha256": "cf5f19814de839596254dfa873b46dc3ba244a9dc711462fd89ff6aa560397bc",
+    "host": "Wolfspider",
+    "wall_s": 138.9518964579329,
+    "no_source_overrides": true,
+    "selected_qualified_bf16_profile": true,
+    "first_pass_bytes": 268435456,
+    "first_pass_sha256": "9480a2349bba10e96b4f527484752d86fa4b24ac06b3c3af45a0ceb2662ea971",
+    "reference_first_pass_sha256": "9480a2349bba10e96b4f527484752d86fa4b24ac06b3c3af45a0ceb2662ea971",
+    "ids": [
+      100,
+      45518,
+      107,
+      101,
+      50429
+    ],
+    "prompt_ids": [
+      2,
+      105,
+      2364,
+      107,
+      3689,
+      563,
+      506,
+      5279,
+      529,
+      7001,
+      236881,
+      23097,
+      1164,
+      506,
+      3207,
+      1463,
+      236761,
+      106,
+      107,
+      105,
+      4368,
+      107
+    ],
+    "answer": "Paris",
+    "timing": {
+      "peak_cuda_owned_device_buffer_bytes": null,
+      "peak_metal_owned_tensor_bytes": 10213191920,
+      "peak_process_rss_bytes": 8497135616,
+      "model_dir": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-metal-internal-projector-recovery",
+      "architecture": "diffusion-gemma",
+      "prompt_tokens": 22,
+      "output_tokens": 5,
+      "committed_blocks": 1,
+      "decoder_passes": 2,
+      "finish_reason": "eos",
+      "load_and_prompt_ns": 39774573000,
+      "media_projection_ns": 0,
+      "prompt_prefill_ns": 29740322000,
+      "refinement_ns": 69163856000,
+      "committed_block_encode_ns": 0,
+      "request_ns": 98905334000,
+      "total_ns": 138679907000,
+      "first_commit_ns": 138678758000,
+      "first_commit_monotonic_ns": 1850545115236000,
+      "first_visible_ns": 138679531000
+    }
+  },
+  "quiet_same_checkpoint_paris": {
+    "native_sha256": "4505a8786507562b4aa024dd4e5063e7d0e5a22815155ac3b01f72e76cc55f41",
+    "fork_sha256": "3e6f295ad2e80d14fc44be1686eec606cdb26ba8bf288bbc1429124889541ed6",
+    "runs": [
+      {
+        "arm": "native",
+        "code": 0,
+        "warm_s": 51.073019665898755,
+        "fresh_s": 137.69250962487422,
+        "exact_prompt": true,
+        "exact_output": true,
+        "correct": true,
+        "timing": {
+          "peak_cuda_owned_device_buffer_bytes": null,
+          "peak_metal_owned_tensor_bytes": 10213191920,
+          "peak_process_rss_bytes": 8384397312,
+          "model_dir": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-metal-internal-projector-recovery",
+          "architecture": "diffusion-gemma",
+          "prompt_tokens": 22,
+          "output_tokens": 5,
+          "committed_blocks": 1,
+          "decoder_passes": 2,
+          "finish_reason": "eos",
+          "load_and_prompt_ns": 40203857000,
+          "media_projection_ns": 0,
+          "prompt_prefill_ns": 28783425000,
+          "refinement_ns": 68344736000,
+          "committed_block_encode_ns": 0,
+          "request_ns": 97130218000,
+          "total_ns": 137334075000,
+          "first_commit_ns": 137332275000,
+          "first_commit_monotonic_ns": 1861436027064000,
+          "first_visible_ns": 137333832000
+        }
+      },
+      {
+        "arm": "fork",
+        "code": 0,
+        "warm_s": 51.50661529204808,
+        "fresh_s": 306.968417749973,
+        "ready_s": 130.63478216598742,
+        "first_commit_s": 306.4413888331037,
+        "correct": true,
+        "placement": "14/31",
+        "stats": [
+          "STATS prompt_n=22 predicted_n=5 prompt_prepare_ms=0.218 wall_ms=175807.263 decode_ms=175806.543 blocks=1 steps=2 canvas=256 n_ctx=1024"
+        ],
+        "commits": [
+          "C 0 \"<|channel>thought\\n<channel|>Paris\""
+        ]
+      }
+    ],
+    "scope": "Two quiet Wolfspider pairs in opposite order with the verified 50.54 GB BF16 checkpoint. Sequential read before both fresh processes. Native prompt and every result ID checked against frozen artifacts. Comparator requests the same 22 prompt IDs and up to one 256-token block on 14 GPU-offloaded layers.",
+    "comparable_generation_interval": "Native request_ns includes prompt prefill through the first committed result. Fork STATS wall_ms includes prompt preparation and generation; its ready-to-first-commit duration is also recorded.",
+    "reverse_order_runs": [
+      {
+        "arm": "fork",
+        "code": 0,
+        "warm_s": 40.00381745793857,
+        "fresh_s": 268.3351713339798,
+        "ready_s": 91.42979474994354,
+        "first_commit_s": 267.7534527499229,
+        "process_memory_bytes": {
+          "maximum_resident_set_size": 30800216064,
+          "peak_memory_footprint": 6334669480
+        },
+        "correct": true,
+        "placement": "14/31",
+        "stats": [
+          "STATS prompt_n=22 predicted_n=5 prompt_prepare_ms=1.232 wall_ms=176323.228 decode_ms=176322.728 blocks=1 steps=2 canvas=256 n_ctx=1024"
+        ],
+        "commits": [
+          "C 0 \"<|channel>thought\\n<channel|>Paris\""
+        ]
+      },
+      {
+        "arm": "native",
+        "code": 0,
+        "warm_s": 40.359486541943625,
+        "fresh_s": 103.18483820813708,
+        "process_memory_bytes": {
+          "maximum_resident_set_size": 8035581952,
+          "peak_memory_footprint": 13603037152
+        },
+        "exact_prompt": true,
+        "exact_output": true,
+        "correct": true,
+        "timing": {
+          "peak_cuda_owned_device_buffer_bytes": null,
+          "peak_metal_owned_tensor_bytes": 10213191920,
+          "peak_process_rss_bytes": 8035581952,
+          "model_dir": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-metal-internal-projector-recovery",
+          "architecture": "diffusion-gemma",
+          "prompt_tokens": 22,
+          "output_tokens": 5,
+          "committed_blocks": 1,
+          "decoder_passes": 2,
+          "finish_reason": "eos",
+          "load_and_prompt_ns": 29157047000,
+          "media_projection_ns": 0,
+          "prompt_prefill_ns": 25183345000,
+          "refinement_ns": 48524323000,
+          "committed_block_encode_ns": 0,
+          "request_ns": 73709080000,
+          "total_ns": 102866127000,
+          "first_commit_ns": 102864838000,
+          "first_commit_monotonic_ns": 1862280908091000,
+          "first_visible_ns": 102865991000
+        }
+      }
+    ],
+    "reverse_memory_scope": "macOS time -l maximum resident set size and peak physical footprint; both in bytes. Native runtime also reports its own tracked device tensor allocation."
+  },
+  "quiet_same_checkpoint_45_512": {
+    "native_sha256": "56f3648b9cfc757f527696722c10d6f6e93d15b9ff6794805883e5ad49615542",
+    "fork_sha256": "3e6f295ad2e80d14fc44be1686eec606cdb26ba8bf288bbc1429124889541ed6",
+    "runs": [
+      {
+        "arm": "native",
+        "correct": true,
+        "exact_prompt": true,
+        "exact_output": true,
+        "output_sha256": "29f8311f2363043d5d61363a5a3734c1831f2b7cef7ee70577a1c46eb551d228",
+        "block_sha256": [
+          "3df58e31184c5b85579b45ece6845a7affa10505c5acec39e3e755c20788b811",
+          "5ce671ce437de52d2f4f66b749d13c29907158690f52f562d4d6179dfdc36d4e"
+        ],
+        "timing": {
+          "peak_cuda_owned_device_buffer_bytes": null,
+          "peak_metal_owned_tensor_bytes": 10338898160,
+          "peak_process_rss_bytes": 8391983104,
+          "model_dir": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-metal-internal-projector-recovery",
+          "architecture": "diffusion-gemma",
+          "prompt_tokens": 45,
+          "output_tokens": 512,
+          "committed_blocks": 2,
+          "decoder_passes": 28,
+          "finish_reason": "length",
+          "load_and_prompt_ns": 38789499000,
+          "media_projection_ns": 0,
+          "prompt_prefill_ns": 39523016000,
+          "refinement_ns": 1381982284000,
+          "committed_block_encode_ns": 49045638000,
+          "request_ns": 1470552362000,
+          "total_ns": 1509341861000,
+          "first_commit_ns": 776219514000,
+          "first_commit_monotonic_ns": 1866971015778000,
+          "first_visible_ns": 776219591000
+        },
+        "first_commit_s": 776.219514,
+        "cli_total_s": 1509.341861,
+        "wrapper_deadline_s": 1500,
+        "timing_scope": "Native CLI timing and frozen token artifacts survived the external time-wrapper deadline. Launch-to-exit was unavailable."
+      },
+      {
+        "arm": "fork",
+        "code": 0,
+        "warm_s": 51.33372841682285,
+        "fresh_s": 3201.0475509159733,
+        "ready_s": 99.72867391584441,
+        "first_commit_s": 1707.3820709998254,
+        "process_memory_bytes": {
+          "maximum_resident_set_size": 30982832128,
+          "peak_memory_footprint": 6823289848
+        },
+        "correct": true,
+        "placement": "14/31",
+        "stats": [
+          "STATS prompt_n=45 predicted_n=512 prompt_prepare_ms=1.767 wall_ms=3100618.410 decode_ms=3100523.611 blocks=2 steps=29 canvas=256 n_ctx=1024"
+        ],
+        "commits": [
+          "C 0 \"<|channel>thought\\n<channel|>A Log-Structured Merge tree (LSM-tree) is a data structure designed to provide high-write throughput by transforming random writes into sequential ones. Unlike traditional B-trees, which perform in-place updates on disk blocks, an LSM-tree utilizes a tiered architecture to manage data across memory and multiple levels of storage.\\n\\n**Writes and Flushes**\\nWhen a write request arrives, it is first recorded in a Write-Ahead Log (WAL). The WAL ensures durability by allowing the system to recover the data in the event of a power failure. Simultaneously, the data is inserted into an in-memory data structure known as the MemTable. The MemTable is typically implemented as a balanced search tree or a skip list, keeping the keys in sorted order. Because these operations happen in RAM, they are extremely fast. \\n\\nOnce the MemTable reaches a predefined size threshold, it is \\\"flushed\\\" to disk. This process involves converting the sorted in-memory data into an immutable file file called a Sorted String Table (SSTable). Because the MemTable was already sorted, the SSTable is written sequentially, which maximizes disk I/O efficiency. After the flush is complete, a new MemTable is initialized for incoming writes.\"",
+          "C 1 \"<|channel>thought\\n<channel|>A Log-Structured Merge tree (LSM-tree) is a data structure designed to provide high-write throughput by transforming random writes into sequential ones. Unlike traditional B-trees, which perform in-place updates on disk blocks, an LSM-tree utilizes a tiered architecture to manage data across memory and multiple levels of storage.\\n\\n**Writes and Flushes**\\nWhen a write request arrives, it is first recorded in a Write-Ahead Log (WAL). The WAL ensures durability by allowing the system to recover the data in the event of a power failure. Simultaneously, the data is inserted into an in-memory data structure known as the MemTable. The MemTable is typically implemented as a balanced search tree or a skip list, keeping the keys in sorted order. Because these operations happen in RAM, they are extremely fast. \\n\\nOnce the MemTable reaches a predefined size threshold, it is \\\"flushed\\\" to disk. This process involves converting the sorted in-memory data into an immutable file file called a Sorted String Table (SSTable). Because the MemTable was already sorted, the SSTable is written sequentially, which maximizes disk I/O efficiency. After the flush is complete, a new MemTable is initialized for incoming writes.\\n\\n**Compaction**\\nOver time, the number of SSTables on disk grows, which can lead to fragmented read performance. To manage this, the LSM-tree employs a process called compaction. During compaction, the system selects multiple SSTables from different levels and merges them into a new, larger SSTable. During this merge, the system identifies duplicate entries for the same key and keeps only the most recent version, discarding the older records. This process is essential for reclaiming disk space and ensuring that the number of files the system must search during a read operation remains manageable.\\n\\n**Reads**\\nRead operations in an LSM-tree are more complex than writes because the requested data might reside in the MemTable or in any of the various SSTables. To perform a read, the system first checks the MemTable. If the key is found, the value is returned immediately. If not, the system searches the SSTables, usually starting with the most recent level. To avoid scanning every SSTable, LSM-trees use Bloom filters. A Bloom filter is a space-efficient probabilistic data structure that can determine if a key is definitely *not* in an SSTable, allowing the system to skip unnecessary disk seeks. If the key is found in multiple SSTables, the system\""
+        ],
+        "request_preparation_through_generation_s": 3100.6201770000002
+      }
+    ],
+    "scope": "One serialized same-checkpoint comparison on Wolfspider, using the external T9 BF16 weights and each engine\u2019s own two-block trajectory. The native CLI completed after its external wrapper deadline. Fork first commit is measured from launch and fork total includes exit. Native uses its internal first-commit and total timers. Request boundaries and memory measures are reported independently."
+  },
+  "quiet_same_checkpoint_raw_media_pairs": {
+    "native_sha256": "56f3648b9cfc757f527696722c10d6f6e93d15b9ff6794805883e5ad49615542",
+    "fork_sha256": "3e6f295ad2e80d14fc44be1686eec606cdb26ba8bf288bbc1429124889541ed6",
+    "projector_sha256": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+    "checkpoint_verification_receipt": "e7f31d2c3be95fab113bbf7ee6b42241e21e457403de19b84f4efb11f835a066,9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+    "scope": "Public Antfly and pinned fork with same Wolfspider BF16 decoder and projector. Each process receives the raw file. The fork receives the frozen expanded prompt IDs. Warm sequential checkpoint read precedes each timed fresh process. Native emits frozen IDs and each arm must return the correct answer with one commit.",
+    "runs": [
+      {
+        "case": "invoice",
+        "engine": "native",
+        "rotation": 0,
+        "code": 0,
+        "warm_s": 43.9376381249167,
+        "fresh_s": 159.35733304196037,
+        "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+        "prompt_tokens": 287,
+        "process_memory_bytes": {
+          "maximum_resident_set_size": 8715485184,
+          "peak_memory_footprint": 14283351856
+        },
+        "native_timing": {
+          "peak_cuda_owned_device_buffer_bytes": null,
+          "peak_metal_owned_tensor_bytes": 10332590320,
+          "peak_process_rss_bytes": 8715485184,
+          "model_dir": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-metal-internal-projector-recovery",
+          "architecture": "diffusion-gemma",
+          "prompt_tokens": 287,
+          "output_tokens": 15,
+          "committed_blocks": 1,
+          "decoder_passes": 2,
+          "finish_reason": "eos",
+          "load_and_prompt_ns": 21426446000,
+          "media_projection_ns": 6924842000,
+          "prompt_prefill_ns": 55799676000,
+          "refinement_ns": 81793644000,
+          "committed_block_encode_ns": 0,
+          "request_ns": 137594349000,
+          "total_ns": 159020795000,
+          "first_commit_ns": 159019942000,
+          "first_commit_monotonic_ns": 1871371720944000,
+          "first_visible_ns": 159020554000
+        },
+        "first_commit_s": 159.019942,
+        "output_tokens": 15,
+        "passes": 2,
+        "exact_prompt": true,
+        "exact_output": true,
+        "output_sha256": "fd3ce82c0ec56ec2f6fae383f914e46129431552342ce5ee8f1e7765458d1536",
+        "correct": true
+      },
+      {
+        "case": "invoice",
+        "engine": "fork",
+        "rotation": 0,
+        "code": 0,
+        "warm_s": 51.640847749775276,
+        "fresh_s": 610.2640055830125,
+        "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+        "prompt_tokens": 287,
+        "ready_s": 100.77132270787843,
+        "process_memory_bytes": {
+          "maximum_resident_set_size": 30466867200,
+          "peak_memory_footprint": 6731375704
+        },
+        "stats": {
+          "prompt_n": "287",
+          "predicted_n": "15",
+          "prompt_prepare_ms": "0.702",
+          "wall_ms": "508843.661",
+          "decode_ms": "508841.575",
+          "blocks": "1",
+          "steps": "4",
+          "canvas": "256",
+          "n_ctx": "1024"
+        },
+        "first_commit_s": 609.613206082955,
+        "output_tokens": 15,
+        "passes": 4,
+        "correct": true
+      }
+    ],
+    "followup": {},
+    "invoice_repeat": {
+      "case": "invoice",
+      "engine": "fork",
+      "rotation": 1,
+      "code": -15,
+      "warm_s": 45.20488716685213,
+      "fresh_s": 1501.0193548339885,
+      "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+      "prompt_tokens": 287,
+      "ready_s": 969.2948508751579,
+      "process_memory_bytes": {},
+      "failure_tail": "ipeline: base = 'kernel_bin_fuse_f32_f32_f32_4', name = 'kernel_bin_fuse_f32_f32_f32_4_op=2_nf=1_rb=0_cb=0'\nggml_metal_library_compile_pipeline: loaded kernel_bin_fuse_f32_f32_f32_4_op=2_nf=1_rb=0_cb=0      0x7e47c0000 | th_max = 1024 | th_width =   32\nencode: output embedding shape [2816, 270, 1]\nmtmd raw frames=1 rows=270 width=2816\nggml_metal_free: deallocating\nset_causal_attn: value = 0\ndecode: cannot decode batches with this context (calling encode() instead)\nggml_metal_library_compile_pipeline: compiling pipeline: base = 'kernel_mul_mm_id_map0_ne20_8', name = 'kernel_mul_mm_id_map0_ne20_8_ne02=128'\nggml_metal_library_compile_pipeline: loaded kernel_mul_mm_id_map0_ne20_8_ne02=128         0x7e402c700 | th_max = 1024 | th_width =   32\nggml_metal_library_compile_pipeline: compiling pipeline: base = 'kernel_mul_mm_id_zero', name = 'kernel_mul_mm_id_zero'\nggml_metal_library_compile_pipeline: loaded kernel_mul_mm_id_zero                         0x7e402ca80 | th_max = 1024 | th_width =   32\nggml_metal_library_compile_pipeline: compiling pipeline: base = 'kernel_mul_mm_id_bf16_f32', name = 'kernel_mul_mm_id_bf16_f32_bci=0'\nggml_metal_library_compile_pipeline: loaded kernel_mul_mm_id_bf16_f32_bci=0               0x7e402ce00 | th_max = 1024 | th_width =   32\nggml_metal_library_compile_pipeline: compiling pipeline: base = 'kernel_mul_mat_scale', name = 'kernel_mul_mat_scale'\nggml_metal_library_compile_pipeline: loaded kernel_mul_mat_scale                          0x7e47c3800 | th_max = 1024 | th_width =   32\nggml_metal_library_compile_pipeline: compiling pipeline: base = 'kernel_moe_reduce_f32', name = 'kernel_moe_reduce_f32_n_expert_used=8'\nggml_metal_library_compile_pipeline: loaded kernel_moe_reduce_f32_n_expert_used=8         0x7e47c3b80 | th_max = 1024 | th_width =   32\n"
+    }
+  }
+}

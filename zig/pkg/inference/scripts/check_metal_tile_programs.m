@@ -18,7 +18,7 @@
 #undef main
 
 static void logits_reference(const float *values, const int32_t *suppress,
-    const uint32_t *grammar, const termite_metal_whisper_logits_params_host *p,
+    const uint32_t *grammar, const antfly_metal_whisper_logits_params_host *p,
     float *output) {
     unsigned blocks=(p->out_dim+1023)/1024;
     unsigned text=(p->mode&1)?grammar[0]:p->text_allowed;
@@ -76,13 +76,13 @@ int main(int argc,const char **argv){@autoreleasepool{
         MTLCompileOptions*options=[MTLCompileOptions new];if(mode)options.mathMode=MTLMathModeSafe;
         id<MTLLibrary>prototype=[d newLibraryWithSource:model options:options error:&error];if(!prototype)fprintf(stderr,"%s\n",error.description.UTF8String);require_family(prototype!=nil,"prototype model library");
         for(NSString*name in prototype.functionNames)require_family([d newComputePipelineStateWithFunction:[prototype newFunctionWithName:name] error:&error]!=nil,"prototype pipeline");
-        id<MTLLibrary>old=[d newLibraryWithSource:termite_metal_shader_source() options:options error:&error];require_family(old!=nil,"production library");
+        id<MTLLibrary>old=[d newLibraryWithSource:antfly_metal_shader_source() options:options error:&error];require_family(old!=nil,"production library");
         id<MTLLibrary>tile=[d newLibraryWithSource:[NSString stringWithUTF8String:antfly_tile_whisper_logits_partials_msl] options:options error:&error];if(!tile)fprintf(stderr,"%s\n",error.description.UTF8String);require_family(tile!=nil,"tile logits library");
-        id<MTLComputePipelineState>pipelines[2]={[d newComputePipelineStateWithFunction:[old newFunctionWithName:@"termite_whisper_logits_partials"] error:&error],[d newComputePipelineStateWithFunction:[tile newFunctionWithName:@"antfly_tile_whisper_logits_partials"] error:&error]};require_family(pipelines[0]&&pipelines[1],"logits pipelines");
+        id<MTLComputePipelineState>pipelines[2]={[d newComputePipelineStateWithFunction:[old newFunctionWithName:@"antfly_whisper_logits_partials"] error:&error],[d newComputePipelineStateWithFunction:[tile newFunctionWithName:@"antfly_tile_whisper_logits_partials"] error:&error]};require_family(pipelines[0]&&pipelines[1],"logits pipelines");
         // Exercise the real catalog hook and its typed field publication.
-        termite_metal_decode_runtime *catalog=calloc(1,sizeof(*catalog));require_family(catalog!=NULL,"catalog allocation");
+        antfly_metal_decode_runtime *catalog=calloc(1,sizeof(*catalog));require_family(catalog!=NULL,"catalog allocation");
         setenv("ANTFLY_TILE_WHISPER_LOGITS","1",1);
-        termite_metal_load_pipeline_catalog(catalog,d,old,old,antfly_metal_index_whisper_logits_partials_pipeline,1);
+        antfly_metal_load_pipeline_catalog(catalog,d,old,old,antfly_metal_index_whisper_logits_partials_pipeline,1);
         unsetenv("ANTFLY_TILE_WHISPER_LOGITS");
         require_family(catalog->whisper_logits_partials_pipeline!=nil,"catalog Tile hook");
         pipelines[1]=catalog->whisper_logits_partials_pipeline;
@@ -94,7 +94,7 @@ int main(int argc,const char **argv){@autoreleasepool{
             uint32_t grammar[8]={shape&1,n/2,n-1};memcpy(g.contents,grammar,32);
             if(shape==1)for(unsigned i=0;i<n;i++)((float*)x.contents)[i]=2; // ties
             if(shape==7)for(unsigned i=0;i<n;i++)((float*)x.contents)[i]=-INFINITY;
-            termite_metal_whisper_logits_params_host p={.out_dim=n,.suppress_count=4,.ts_begin=n/2,.text_allowed=1,.ts_min=n/2,.ts_max=n,.eot=n-1,.mode=shape&1};
+            antfly_metal_whisper_logits_params_host p={.out_dim=n,.suppress_count=4,.ts_begin=n/2,.text_allowed=1,.ts_min=n/2,.ts_max=n,.eot=n-1,.mode=shape&1};
             float *reference=calloc(16*blocks,sizeof(float));require_family(reference!=NULL,"reference allocation");logits_reference(x.contents,suppressed,grammar,&p,reference);
             // Index 3 is replaced by the params bytes, grammar stays at 4.
             NSArray*buffers[2]={@[x,s,output[0],g,g],@[x,s,output[1],g,g]};

@@ -68,7 +68,7 @@ const SearchDoc = struct {
 };
 
 const SearchPayload = struct {
-    provider: enum { openai, termite },
+    provider: enum { openai, antfly },
     model: []const u8,
     request_id: []const u8,
     docs: []const SearchDoc,

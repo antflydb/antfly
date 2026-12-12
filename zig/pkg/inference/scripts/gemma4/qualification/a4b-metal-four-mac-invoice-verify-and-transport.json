@@ -235,77 +235,88 @@
         "input_wait_ns": 18541888000,
         "compute_readback_ns": 46763000,
         "write_ns": 25000,
-        "round_trip_ns": 147944333
+        "round_trip_ns": 147944333,
+        "outside_compute_readback_ns": 101181333
       },
       {
         "position": 296,
         "input_wait_ns": 567342000,
         "compute_readback_ns": 15840000,
         "write_ns": 28000,
-        "round_trip_ns": 103728958
+        "round_trip_ns": 103728958,
+        "outside_compute_readback_ns": 87888958
       },
       {
         "position": 297,
         "input_wait_ns": 394005000,
         "compute_readback_ns": 18665000,
         "write_ns": 26000,
-        "round_trip_ns": 181971042
+        "round_trip_ns": 181971042,
+        "outside_compute_readback_ns": 163306042
       },
       {
         "position": 298,
         "input_wait_ns": 573911000,
         "compute_readback_ns": 15125000,
         "write_ns": 27000,
-        "round_trip_ns": 147276125
+        "round_trip_ns": 147276125,
+        "outside_compute_readback_ns": 132151125
       },
       {
         "position": 299,
         "input_wait_ns": 366998000,
         "compute_readback_ns": 20630000,
         "write_ns": 27000,
-        "round_trip_ns": 37774458
+        "round_trip_ns": 37774458,
+        "outside_compute_readback_ns": 17144458
       },
       {
         "position": 300,
         "input_wait_ns": 128353000,
         "compute_readback_ns": 14245000,
         "write_ns": 31000,
-        "round_trip_ns": 26499958
+        "round_trip_ns": 26499958,
+        "outside_compute_readback_ns": 12254958
       },
       {
         "position": 301,
         "input_wait_ns": 913911000,
         "compute_readback_ns": 20666000,
         "write_ns": 27000,
-        "round_trip_ns": 414437417
+        "round_trip_ns": 414437417,
+        "outside_compute_readback_ns": 393771417
       },
       {
         "position": 302,
         "input_wait_ns": 793843000,
         "compute_readback_ns": 17777000,
         "write_ns": 30000,
-        "round_trip_ns": 46498083
+        "round_trip_ns": 46498083,
+        "outside_compute_readback_ns": 28721083
       },
       {
         "position": 303,
         "input_wait_ns": 192832000,
         "compute_readback_ns": 17081000,
         "write_ns": 26000,
-        "round_trip_ns": 100006709
+        "round_trip_ns": 100006709,
+        "outside_compute_readback_ns": 82925709
       },
       {
         "position": 304,
         "input_wait_ns": 1617081000,
         "compute_readback_ns": 47025000,
         "write_ns": 27000,
-        "round_trip_ns": 545168750
+        "round_trip_ns": 545168750,
+        "outside_compute_readback_ns": 498143750
       },
       {
         "position": 305,
         "input_wait_ns": 665929000,
         "compute_readback_ns": 15858000,
         "write_ns": 26000,
-        "round_trip_ns": 170914042
+        "round_trip_ns": 170914042,
+        "outside_compute_readback_ns": 155056042
       }
     ],
     [
@@ -314,77 +325,88 @@
         "input_wait_ns": 14068398000,
         "compute_readback_ns": 39238000,
         "write_ns": 27000,
-        "round_trip_ns": 39587041
+        "round_trip_ns": 39587041,
+        "outside_compute_readback_ns": 349041
       },
       {
         "position": 296,
         "input_wait_ns": 545066000,
         "compute_readback_ns": 20095000,
         "write_ns": 10000,
-        "round_trip_ns": 20510625
+        "round_trip_ns": 20510625,
+        "outside_compute_readback_ns": 415625
       },
       {
         "position": 297,
         "input_wait_ns": 389047000,
         "compute_readback_ns": 34369000,
         "write_ns": 12000,
-        "round_trip_ns": 34699292
+        "round_trip_ns": 34699292,
+        "outside_compute_readback_ns": 330292
       },
       {
         "position": 298,
         "input_wait_ns": 671698000,
         "compute_readback_ns": 13972000,
         "write_ns": 10000,
-        "round_trip_ns": 14230167
+        "round_trip_ns": 14230167,
+        "outside_compute_readback_ns": 258167
       },
       {
         "position": 299,
         "input_wait_ns": 251900000,
         "compute_readback_ns": 10790000,
         "write_ns": 11000,
-        "round_trip_ns": 11065041
+        "round_trip_ns": 11065041,
+        "outside_compute_readback_ns": 275041
       },
       {
         "position": 300,
         "input_wait_ns": 132156000,
         "compute_readback_ns": 12948000,
         "write_ns": 10000,
-        "round_trip_ns": 13259334
+        "round_trip_ns": 13259334,
+        "outside_compute_readback_ns": 311334
       },
       {
         "position": 301,
         "input_wait_ns": 951683000,
         "compute_readback_ns": 37253000,
         "write_ns": 11000,
-        "round_trip_ns": 37498708
+        "round_trip_ns": 37498708,
+        "outside_compute_readback_ns": 245708
       },
       {
         "position": 302,
         "input_wait_ns": 747376000,
         "compute_readback_ns": 10532000,
         "write_ns": 10000,
-        "round_trip_ns": 10774375
+        "round_trip_ns": 10774375,
+        "outside_compute_readback_ns": 242375
       },
       {
         "position": 303,
         "input_wait_ns": 268517000,
         "compute_readback_ns": 44875000,
         "write_ns": 12000,
-        "round_trip_ns": 45197875
+        "round_trip_ns": 45197875,
+        "outside_compute_readback_ns": 322875
       },
       {
         "position": 304,
         "input_wait_ns": 1951380000,
         "compute_readback_ns": 24698000,
         "write_ns": 14000,
-        "round_trip_ns": 25028125
+        "round_trip_ns": 25028125,
+        "outside_compute_readback_ns": 330125
       },
       {
         "position": 305,
         "input_wait_ns": 382581000,
         "compute_readback_ns": 22308000,
         "write_ns": 20000,
-        "round_trip_ns": 22636084
+        "round_trip_ns": 22636084,
+        "outside_compute_readback_ns": 328084
       }
     ],
     [
@@ -393,77 +415,88 @@
         "input_wait_ns": 1688500000,
         "compute_readback_ns": 139584000,
         "write_ns": 5000,
-        "round_trip_ns": 338255500
+        "round_trip_ns": 338255500,
+        "outside_compute_readback_ns": 198671500
       },
       {
         "position": 296,
         "input_wait_ns": 372573000,
         "compute_readback_ns": 15853000,
         "write_ns": 24000,
-        "round_trip_ns": 84858667
+        "round_trip_ns": 84858667,
+        "outside_compute_readback_ns": 69005667
       },
       {
         "position": 297,
         "input_wait_ns": 359048000,
         "compute_readback_ns": 13630000,
         "write_ns": 23000,
-        "round_trip_ns": 402479500
+        "round_trip_ns": 402479500,
+        "outside_compute_readback_ns": 388849500
       },
       {
         "position": 298,
         "input_wait_ns": 759192000,
         "compute_readback_ns": 13496000,
         "write_ns": 23000,
-        "round_trip_ns": 119996208
+        "round_trip_ns": 119996208,
+        "outside_compute_readback_ns": 106500208
       },
       {
         "position": 299,
         "input_wait_ns": 164397000,
         "compute_readback_ns": 12553000,
         "write_ns": 23000,
-        "round_trip_ns": 38630583
+        "round_trip_ns": 38630583,
+        "outside_compute_readback_ns": 26077583
       },
       {
         "position": 300,
         "input_wait_ns": 520906000,
         "compute_readback_ns": 14360000,
         "write_ns": 22000,
-        "round_trip_ns": 425589208
+        "round_trip_ns": 425589208,
+        "outside_compute_readback_ns": 411229208
       },
       {
         "position": 301,
         "input_wait_ns": 1125089000,
         "compute_readback_ns": 14529000,
         "write_ns": 23000,
-        "round_trip_ns": 574939459
+        "round_trip_ns": 574939459,
+        "outside_compute_readback_ns": 560410459
       },
       {
         "position": 302,
         "input_wait_ns": 219321000,
         "compute_readback_ns": 13634000,
         "write_ns": 21000,
-        "round_trip_ns": 56017417
+        "round_trip_ns": 56017417,
+        "outside_compute_readback_ns": 42383417
       },
       {
         "position": 303,
         "input_wait_ns": 1291720000,
         "compute_readback_ns": 124197000,
         "write_ns": 14000,
-        "round_trip_ns": 1184419167
+        "round_trip_ns": 1184419167,
+        "outside_compute_readback_ns": 1060222167
       },
       {
         "position": 304,
         "input_wait_ns": 881363000,
         "compute_readback_ns": 13730000,
         "write_ns": 22000,
-        "round_trip_ns": 71116833
+        "round_trip_ns": 71116833,
+        "outside_compute_readback_ns": 57386833
       },
       {
         "position": 305,
         "input_wait_ns": 480800000,
         "compute_readback_ns": 13063000,
         "write_ns": 21000,
-        "round_trip_ns": 159408875
+        "round_trip_ns": 159408875,
+        "outside_compute_readback_ns": 146345875
       }
     ],
     [
@@ -472,77 +505,88 @@
         "input_wait_ns": 548094000,
         "compute_readback_ns": 79991000,
         "write_ns": 11000,
-        "round_trip_ns": 102835500
+        "round_trip_ns": 102835500,
+        "outside_compute_readback_ns": 22844500
       },
       {
         "position": 296,
         "input_wait_ns": 227531000,
         "compute_readback_ns": 103771000,
         "write_ns": 15000,
-        "round_trip_ns": 121901791
+        "round_trip_ns": 121901791,
+        "outside_compute_readback_ns": 18130791
       },
       {
         "position": 297,
         "input_wait_ns": 638861000,
         "compute_readback_ns": 101962000,
         "write_ns": 12000,
-        "round_trip_ns": 121686458
+        "round_trip_ns": 121686458,
+        "outside_compute_readback_ns": 19724458
       },
       {
         "position": 298,
         "input_wait_ns": 300779000,
         "compute_readback_ns": 76290000,
         "write_ns": 8000,
-        "round_trip_ns": 93929917
+        "round_trip_ns": 93929917,
+        "outside_compute_readback_ns": 17639917
       },
       {
         "position": 299,
         "input_wait_ns": 109421000,
         "compute_readback_ns": 42587000,
         "write_ns": 6000,
-        "round_trip_ns": 66782959
+        "round_trip_ns": 66782959,
+        "outside_compute_readback_ns": 24195959
       },
       {
         "position": 300,
         "input_wait_ns": 486529000,
         "compute_readback_ns": 91179000,
         "write_ns": 12000,
-        "round_trip_ns": 111487333
+        "round_trip_ns": 111487333,
+        "outside_compute_readback_ns": 20308333
       },
       {
         "position": 301,
         "input_wait_ns": 1048354000,
         "compute_readback_ns": 104901000,
         "write_ns": 15000,
-        "round_trip_ns": 125751250
+        "round_trip_ns": 125751250,
+        "outside_compute_readback_ns": 20850250
       },
       {
         "position": 302,
         "input_wait_ns": 130275000,
         "compute_readback_ns": 93457000,
         "write_ns": 10000,
-        "round_trip_ns": 112287708
+        "round_trip_ns": 112287708,
+        "outside_compute_readback_ns": 18830708
       },
       {
         "position": 303,
         "input_wait_ns": 1427074000,
         "compute_readback_ns": 124189000,
         "write_ns": 20000,
-        "round_trip_ns": 221530125
+        "round_trip_ns": 221530125,
+        "outside_compute_readback_ns": 97341125
       },
       {
         "position": 304,
         "input_wait_ns": 661038000,
         "compute_readback_ns": 121747000,
         "write_ns": 22000,
-        "round_trip_ns": 141679000
+        "round_trip_ns": 141679000,
+        "outside_compute_readback_ns": 19932000
       },
       {
         "position": 305,
         "input_wait_ns": 372759000,
         "compute_readback_ns": 122520000,
         "write_ns": 4000,
-        "round_trip_ns": 142299334
+        "round_trip_ns": 142299334,
+        "outside_compute_readback_ns": 19779334
       }
     ]
   ],
@@ -558,5 +602,107 @@
     3,
     30
   ],
-  "binary_sha256": "bb87b251077ef1634634ed2db3fb155fb7516b60f6d3a755f50ce799ebde1e61"
+  "binary_sha256": "bb87b251077ef1634634ed2db3fb155fb7516b60f6d3a755f50ce799ebde1e61",
+  "shard_decode_round_trip_summary": [
+    {
+      "frames": 11,
+      "round_trip_ns": 1922219875,
+      "compute_readback_ns": 249675000,
+      "outside_compute_readback_ns": 1672544875,
+      "percentiles": {
+        "round_trip_ns": {
+          "p50": 147276125,
+          "p95": 545168750,
+          "max": 545168750
+        },
+        "compute_readback_ns": {
+          "p50": 17777000,
+          "p95": 47025000,
+          "max": 47025000
+        },
+        "outside_compute_readback_ns": {
+          "p50": 101181333,
+          "p95": 498143750,
+          "max": 498143750
+        }
+      }
+    },
+    {
+      "frames": 11,
+      "round_trip_ns": 274486667,
+      "compute_readback_ns": 271078000,
+      "outside_compute_readback_ns": 3408667,
+      "percentiles": {
+        "round_trip_ns": {
+          "p50": 22636084,
+          "p95": 45197875,
+          "max": 45197875
+        },
+        "compute_readback_ns": {
+          "p50": 22308000,
+          "p95": 44875000,
+          "max": 44875000
+        },
+        "outside_compute_readback_ns": {
+          "p50": 322875,
+          "p95": 415625,
+          "max": 415625
+        }
+      }
+    },
+    {
+      "frames": 11,
+      "round_trip_ns": 3455711417,
+      "compute_readback_ns": 388629000,
+      "outside_compute_readback_ns": 3067082417,
+      "percentiles": {
+        "round_trip_ns": {
+          "p50": 159408875,
+          "p95": 1184419167,
+          "max": 1184419167
+        },
+        "compute_readback_ns": {
+          "p50": 13730000,
+          "p95": 139584000,
+          "max": 139584000
+        },
+        "outside_compute_readback_ns": {
+          "p50": 146345875,
+          "p95": 1060222167,
+          "max": 1060222167
+        }
+      }
+    },
+    {
+      "frames": 11,
+      "round_trip_ns": 1362171375,
+      "compute_readback_ns": 1062594000,
+      "outside_compute_readback_ns": 299577375,
+      "percentiles": {
+        "round_trip_ns": {
+          "p50": 121686458,
+          "p95": 221530125,
+          "max": 221530125
+        },
+        "compute_readback_ns": {
+          "p50": 101962000,
+          "p95": 124189000,
+          "max": 124189000
+        },
+        "outside_compute_readback_ns": {
+          "p50": 19932000,
+          "p95": 97341125,
+          "max": 97341125
+        }
+      }
+    }
+  ],
+  "same_fixture_single_mac_control": {
+    "receipt": "a4b-metal-public-mac-generation.json",
+    "scope": "Separate public-package control using the same 294 expanded prompt IDs, raw image, and 11 output IDs. The single worker used a direct CLI over SSH. The four-Mac runner included checkpoint verification in its full process time.",
+    "single_host": "Wolfspider",
+    "single_cli_process_seconds": 2.974002,
+    "four_mac_process_seconds": 24.533938,
+    "four_mac_after_verification_seconds": 17.473087416000002
+  }
 }

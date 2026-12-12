@@ -24,18 +24,21 @@ const options = {
 describe("time-series query contracts", () => {
   it("builds half-open ranges, composite series and bounded empty buckets", () => {
     const query = seriesQuery({ ...options, dimensions: { device_id: "sensor" } });
-    expect(query.filter_query).toEqual({
-      conjuncts: [
-        {
-          field: "observed_at",
-          start: options.start,
-          end: options.end,
-          inclusive_start: true,
-          inclusive_end: false,
-        },
-        { field: "device_id", equals: "sensor" },
-      ],
+    expect(query.query).toEqual({
+      bool: {
+        filter: [
+          {
+            field: "observed_at",
+            start: options.start,
+            end: options.end,
+            inclusive_start: true,
+            inclusive_end: false,
+          },
+          { field: "device_id", equals: "sensor" },
+        ],
+      },
     });
+    expect(query.filter_query).toBeUndefined();
     expect(query.aggregations?.series.sub_aggregations?.points).toMatchObject({
       fixed_interval: "5m",
       date_bounds: { start: options.start, end: options.end },
@@ -676,7 +679,7 @@ it("returns latest-series results in selection order with bounded concurrency", 
     peak = Math.max(peak, ++active);
     await Promise.resolve();
     active--;
-    return { table: JSON.stringify(request.filter_query) };
+    return { table: JSON.stringify(request.query) };
   });
   const series = Array.from({ length: 20 }, (_, i) => ({ device_id: String(i) }));
   const results = await client.latestSeries({ ...options, series });
@@ -684,7 +687,7 @@ it("returns latest-series results in selection order with bounded concurrency", 
   expect(active).toBe(0);
   for (const [i, result] of results.entries()) {
     expect(result?.table).toBe(
-      JSON.stringify(seriesRead({ ...options, dimensions: series[i] }).filter_query)
+      JSON.stringify(seriesRead({ ...options, dimensions: series[i] }).query)
     );
   }
 });

@@ -90,7 +90,7 @@ const stringSliceContains = assets.stringSliceContains;
 
 test "gliner2 checkpoint inspection reads config and tensor summary" {
     const allocator = std.testing.allocator;
-    const root = try std.fmt.allocPrint(allocator, "/tmp/termite_gliner2_inspect_test_{d}", .{std.posix.system.getpid()});
+    const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_gliner2_inspect_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
     std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};
     try std.Io.Dir.cwd().createDirPath(compat.testingIo(), root);
@@ -194,7 +194,7 @@ test "gliner2 lora artifact family writes v1 and accepts legacy v1alpha1" {
 
 test "gliner2 bootstrap and inspect lora bundle" {
     const allocator = std.testing.allocator;
-    const root = try std.fmt.allocPrint(allocator, "/tmp/termite_gliner2_bootstrap_test_{d}", .{std.posix.system.getpid()});
+    const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_gliner2_bootstrap_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
     std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};
     try std.Io.Dir.cwd().createDirPath(compat.testingIo(), root);
@@ -384,7 +384,7 @@ test "gliner2 bootstrap and inspect lora bundle" {
 
 test "gliner2 exports autodiff adapter params as inspectable PEFT bundle" {
     const allocator = std.testing.allocator;
-    const root = try std.fmt.allocPrint(allocator, "/tmp/termite_gliner2_autodiff_export_test_{d}", .{std.posix.system.getpid()});
+    const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_gliner2_autodiff_export_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
     std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};
     try std.Io.Dir.cwd().createDirPath(compat.testingIo(), root);
@@ -462,7 +462,7 @@ test "gliner2 exports autodiff adapter params as inspectable PEFT bundle" {
 
 test "gliner2 classifier task head reloads and scores golden hidden rows" {
     const allocator = std.testing.allocator;
-    const root = try std.fmt.allocPrint(allocator, "/tmp/termite_gliner2_task_head_score_test_{d}", .{std.posix.system.getpid()});
+    const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_gliner2_task_head_score_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
     std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};
     try std.Io.Dir.cwd().createDirPath(compat.testingIo(), root);

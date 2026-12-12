@@ -3517,6 +3517,10 @@ pub fn encodeQueryRequestWithOptions(
             try appendJsonFieldNames(alloc, &out, &first, "indexes", &index_names);
         }
     }
+    if (req.doc_value_aggregations_json.len != 0) {
+        try appendJsonFieldName(alloc, &out, &first, "_doc_value_aggregations");
+        try out.appendSlice(alloc, req.doc_value_aggregations_json);
+    }
     if (req.primary_text_index_name orelse if (req.full_text != null or req.filter_text != null or req.exclusion_text != null)
         req.index_name
     else

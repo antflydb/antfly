@@ -34,6 +34,7 @@ pub const changefeed_projection = @import("../common/changefeed_projection.zig")
 const table_create_contract = @import("table_create_contract.zig");
 const backup_contract = @import("backup_contract.zig");
 const distributed_txn = @import("distributed_txn_contract.zig");
+const ShardWriteIdentity = @import("operation.zig").ShardWriteIdentity;
 const table_drop_contract = @import("table_drop_contract.zig");
 const metadata_api = @import("../metadata/catalog_mutation_stamp.zig");
 const runtime_status = @import("runtime_status.zig");
@@ -104,8 +105,12 @@ pub const TableWriteSource = struct {
     /// Group-local reads and batches acquire the same identity-checked
     /// owner registry. Callers may admit both while excluding transitions.
     shares_group_owner_with_reads: bool = false,
+    stages_startup_reconciliation: bool = false,
 
     pub const VTable = struct {
+        /// The owner serializes primary commits and has no external ordered
+        /// replication effects. Applies only to ordinary local document batches.
+        concurrent_document_batches: ?*const fn (*anyopaque) bool = null,
         activate_range_tracking: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, @import("operation.zig").RequestContext) anyerror!void = null,
         txn_status_group_local_with_request: ?*const fn (
             ptr: *anyopaque,
@@ -710,6 +715,15 @@ pub const TableWriteSource = struct {
             alloc: std.mem.Allocator,
             table_name: []const u8,
         ) anyerror!?runtime_status.LocalTableRuntimeStatuses = null,
+
+        commit_identified_batch: ?*const fn (
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            tables: []const distributed_txn.TableCommitRequest,
+            sync_level: db_mod.types.SyncLevel,
+            cancellation: db_mod.types.CancellationToken,
+            identity: ShardWriteIdentity,
+        ) anyerror!distributed_txn.CommitOutcome = null,
     };
 
     pub fn activateRangeTracking(self: TableWriteSource, alloc: std.mem.Allocator, table: []const u8, context: @import("operation.zig").RequestContext) !void {
@@ -1095,6 +1109,22 @@ pub const TableWriteSource = struct {
         const fn_ptr = self.vtable.commit_batch_with_cancellation orelse
             return try self.commitBatch(alloc, tables, sync_level);
         return producerOutcome(producer, try BoundaryAbi.call("commit_batch_with_cancellation", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, tables, sync_level, cancellation }));
+    }
+
+    pub fn commitIdentifiedBatch(
+        self: TableWriteSource,
+        alloc: std.mem.Allocator,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        cancellation: db_mod.types.CancellationToken,
+        identity: ShardWriteIdentity,
+    ) !distributed_txn.CommitOutcome {
+        const producer = try self.transactionProducer(tables);
+        if (producer != .ordinary and producer != .unlabelled) return error.IdentifiedBatchUnsupported;
+        const fn_ptr = self.vtable.commit_identified_batch orelse return error.IdentifiedBatchUnsupported;
+        return BoundaryAbi.call("commit_identified_batch", self.boundary_dispatch, fn_ptr, .{
+            self.ptr, alloc, tables, sync_level, cancellation, identity,
+        });
     }
 
     pub fn commitTransactionWithId(

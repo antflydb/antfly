@@ -123,7 +123,7 @@ pub const Pipeline = struct {
     ) !Pipeline {
         try cb.checkExecutionControl();
         if (gpt_config.family != .qwen3_vl or gpt_config.image_token_index < 0 or
-            projector_path.len == 0 or config.max_images == 0 or config.max_images > 8 or
+            (projector_path.len == 0 and cb.session_projector == null) or config.max_images == 0 or config.max_images > 8 or
             config.max_length < qwen3vl_reranker.protected_assistant_suffix_tokens or
             config.max_prompt_bytes == 0 or config.max_merged_tokens_per_image < 64 or
             config.max_merged_tokens_per_image > 1024 or

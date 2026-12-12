@@ -12,7 +12,7 @@ on those routes fail explicitly.
 antfly --agent capabilities
 antfly --agent schema --database default --namespace public --table docs
 antfly --agent sql --statement 'SELECT count(*) FROM docs'
-antfly --agent query --table docs --full-text-search antfly --limit 10
+antfly --agent query --table docs --text antfly --limit 10
 antfly --agent lookup --table docs --key doc:1
 ```
 
@@ -318,7 +318,7 @@ end-to-end savings.
 
 ```sh
 antfly --agent --fingerprint ordered sql --statement 'SELECT id FROM docs ORDER BY id'
-antfly --agent --fingerprint multiset query --table docs --full-text-search antfly
+antfly --agent --fingerprint multiset query --table docs --text antfly
 ```
 
 Fingerprints cover the complete **received** response before display sampling.

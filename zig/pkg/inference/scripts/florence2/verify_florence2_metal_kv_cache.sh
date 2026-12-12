@@ -169,12 +169,12 @@ run_case() {
   printf 'running %s...\n' "$name" >&2
   if [[ "$disable_kv_cache" == "1" ]]; then
     env ANTFLY_INFERENCE_FLORENCE_DISABLE_KV_CACHE=1 \
-      TERMITE_FLORENCE2_METAL_STRICT_RESIDENT="$strict_resident" \
+      ANTFLY_FLORENCE2_METAL_STRICT_RESIDENT="$strict_resident" \
       ANTFLY_INFERENCE_READ_PROFILE="${ANTFLY_INFERENCE_READ_PROFILE:-0}" \
       "${command[@]}" >"$json_file" 2>"$stderr_file"
   else
     env -u ANTFLY_INFERENCE_FLORENCE_DISABLE_KV_CACHE \
-      TERMITE_FLORENCE2_METAL_STRICT_RESIDENT="$strict_resident" \
+      ANTFLY_FLORENCE2_METAL_STRICT_RESIDENT="$strict_resident" \
       ANTFLY_INFERENCE_READ_PROFILE="${ANTFLY_INFERENCE_READ_PROFILE:-0}" \
       "${command[@]}" >"$json_file" 2>"$stderr_file"
   fi

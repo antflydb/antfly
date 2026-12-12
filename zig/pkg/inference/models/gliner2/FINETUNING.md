@@ -51,9 +51,9 @@ the training manifest.
 
 The same graph owns native, Metal, and CUDA training. The required backend parity
 test compares token, span-start, and full GLiNER2 total-loss gradients for
-every trainable parameter. `TERMITE_REQUIRE_METAL_TESTS=1` makes a disabled
+every trainable parameter. `ANTFLY_REQUIRE_METAL_TESTS=1` makes a disabled
 Metal build or missing device an error instead of a skip.
-`TERMITE_REQUIRE_CUDA_TESTS=1` provides the equivalent fail-closed CUDA gate.
+`ANTFLY_REQUIRE_CUDA_TESTS=1` provides the equivalent fail-closed CUDA gate.
 
 The full-task parity defect fixed on this branch was native buffer donation
 through zero-copy reshape aliases: an early loss branch could overwrite
@@ -417,9 +417,9 @@ zig build test-gliner2-autodiff-trainer -Doptimize=safe -Dmetal=true
 zig build test-gliner2-run-validation -Doptimize=safe
 zig build test-gliner2-graph-cache -Doptimize=safe -Dmetal=true
 zig build test-gliner2-native-eval -Doptimize=safe
-TERMITE_REQUIRE_METAL_TESTS=1 zig build \
+ANTFLY_REQUIRE_METAL_TESTS=1 zig build \
   test-gliner2-backend-grad-parity -Dmetal=true -Doptimize=safe
-TERMITE_REQUIRE_CUDA_TESTS=1 zig build \
+ANTFLY_REQUIRE_CUDA_TESTS=1 zig build \
   test-gliner2-backend-grad-parity -Dcuda=true \
   -Dcuda-artifacts=sm89 -Doptimize=fast
 

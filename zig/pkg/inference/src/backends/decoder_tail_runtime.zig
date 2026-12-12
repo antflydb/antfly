@@ -56,15 +56,15 @@ fn monotonicNowNs() u64 {
 }
 
 fn preparedTailDisabled() bool {
-    const value = c_std.getenv("TERMITE_METAL_DISABLE_PREPARED_TAIL") orelse return false;
+    const value = c_std.getenv("ANTFLY_METAL_DISABLE_PREPARED_TAIL") orelse return false;
     const slice = std.mem.span(value);
     return slice.len > 0 and !std.mem.eql(u8, slice, "0");
 }
 
 pub fn repackQualityRawLogitsEnabled() bool {
-    const value = c_std.getenv("TERMITE_METAL_LM_HEAD_Q4_REPACK_QUALITY_RAW_LOGITS") orelse return false;
+    const value = c_std.getenv("ANTFLY_METAL_LM_HEAD_Q4_REPACK_QUALITY_RAW_LOGITS") orelse return false;
     if (!std.mem.eql(u8, std.mem.span(value), "1")) return false;
-    const dump_path = c_std.getenv("TERMITE_METAL_DUMP_GENERATE_LOGITS_F32") orelse return false;
+    const dump_path = c_std.getenv("ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32") orelse return false;
     return std.mem.span(dump_path).len != 0;
 }
 

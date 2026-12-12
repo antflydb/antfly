@@ -94,7 +94,7 @@ POSSIBILITY OF SUCH DAMAGE.
 // 128 lanes per row, Welford statistics, and fixed reductions match the pinned
 // PyTorch CUDA arithmetic. No atomics or host tensor transfers are used.
 // Algorithm reference: pytorch v2.9.1 aten/src/ATen/native/cuda/layer_norm_kernel.cu.
-namespace termite_training_norm {
+namespace antfly_training_norm {
 struct Moment { float mean, m2, count; };
 __device__ __forceinline__ Moment join(Moment b, Moment a) {
     float count = a.count + b.count;
@@ -186,22 +186,22 @@ __device__ void parameters(float* output, const float* x, const float* dy,
         }
     }
 }
-} // namespace termite_training_norm
+} // namespace antfly_training_norm
 
 // phase 0: forward. phase 1: recompute statistics and write dX.
 // phase 2: deterministically reduce parameter gradients into the packed output.
-extern "C" __global__ void termite_gliner25_layer_norm_f32(
+extern "C" __global__ void antfly_gliner25_layer_norm_f32(
     float* output, const float* x, const float* gamma, const float* beta,
     const float* dy, float* stats, unsigned rows, unsigned width, float eps, unsigned phase
 ) {
     extern __shared__ float shared[];
     if (phase == 2) {
-        termite_training_norm::parameters(output, x, dy, stats, rows, width, shared);
+        antfly_training_norm::parameters(output, x, dy, stats, rows, width, shared);
         return;
     }
     const unsigned row = blockIdx.x;
     if (row >= rows) return;
-    float2 normalized = termite_training_norm::moments(x + row * width, width, eps, shared);
+    float2 normalized = antfly_training_norm::moments(x + row * width, width, eps, shared);
     const float mean = normalized.x, inverse = normalized.y;
     if (phase == 0) {
         for (unsigned j = threadIdx.x; j < width; j += 128)
@@ -218,8 +218,8 @@ extern "C" __global__ void termite_gliner25_layer_norm_f32(
             b += value * (x[row * width + j] - mean) * inverse;
         }
     }
-    a = termite_training_norm::row_sum(a, shared);
-    b = termite_training_norm::row_sum(b, shared);
+    a = antfly_training_norm::row_sum(a, shared);
+    b = antfly_training_norm::row_sum(b, shared);
     if (threadIdx.x == 0) { shared[0] = a; shared[1] = b; }
     __syncthreads();
     a = shared[0]; b = shared[1];

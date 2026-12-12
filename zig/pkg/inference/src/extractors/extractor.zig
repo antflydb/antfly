@@ -605,7 +605,7 @@ fn readTextsForExtraction(
     image_datas: []const []const u8,
     read_options: readers_mod.ReadOptions,
 ) ![][]const u8 {
-    const fallback_enabled = platform.env.getenv("TERMITE_EXTRACT_DEFAULT_READER_MODEL") == null and ctx.reader_resolver != null;
+    const fallback_enabled = platform.env.getenv("ANTFLY_EXTRACT_DEFAULT_READER_MODEL") == null and ctx.reader_resolver != null;
     var last_candidate_error: ?anyerror = null;
     var attempts: usize = 0;
     while (attempts <= max_reader_fallback_attempts) : (attempts += 1) {
@@ -615,7 +615,7 @@ fn readTextsForExtraction(
         };
         defer ctx.allocator.free(model_path);
 
-        const selected = if (platform.env.getenv("TERMITE_EXTRACT_DEFAULT_READER_MODEL")) |override|
+        const selected = if (platform.env.getenv("ANTFLY_EXTRACT_DEFAULT_READER_MODEL")) |override|
             try resolveNamedModelSelection(ctx, override, "readers")
         else selected: {
             const owned_path = try ctx.allocator.dupe(u8, model_path);
@@ -697,7 +697,7 @@ fn readTextsWithReader(
 }
 
 fn resolveReaderModelPathForExtraction(ctx: Context, extractor_model_name: []const u8) ![]const u8 {
-    if (platform.env.getenv("TERMITE_EXTRACT_DEFAULT_READER_MODEL")) |override| {
+    if (platform.env.getenv("ANTFLY_EXTRACT_DEFAULT_READER_MODEL")) |override| {
         return resolveSupportedNamedReaderPath(ctx, override);
     }
 

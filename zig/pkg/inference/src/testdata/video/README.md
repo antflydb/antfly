@@ -77,3 +77,9 @@ aspect ratio, generated with FFmpeg (`testsrc`, `setsar=2/1`, H.264 Baseline and
 `h264-sps-intra-geometry.mp4` is the lib/video non-IDR intra geometry transition fixture used to verify independent chunk replay.
 
 `h264-cropped-coded-width.mp4` contains one 4112×64 AVC picture cropped to 4096×64 in the SPS. Generate the elementary stream with `ffmpeg -f lavfi -i color=s=4112x64:r=1 -frames:v 1 -threads 1 -pix_fmt yuv420p -c:v libx264 -x264-params crop-rect=0,0,16,0 -f h264 crop.h264`, then remux with `ffmpeg -r 1 -i crop.h264 -c copy -movflags +faststart h264-cropped-coded-width.mp4`.
+
+`vp8-opus-speech.webm` pairs four 192×192 solid gray VP8 frames at 1 FPS with
+the repository's synthetic English `zig/e2e/inference/testdata/whisper_quality.wav`.
+PyAV 16.0.1 encoded the pictures as YUV420P (Y=80, U=V=128) with libvpx and
+resampled the mono soundtrack to 48 kHz for libopus. The expected transcript is
+“The quick brown fox jumps over the lazy dog.”

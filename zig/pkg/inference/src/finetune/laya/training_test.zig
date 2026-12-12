@@ -449,7 +449,7 @@ test "laya finetuned export probabilities and tokenization match PyTorch" {
         const batch_tasks = try scratch.alloc(pipeline.Task, batch);
         const times = try scratch.alloc(u64, samples);
         var cold_ns: u64 = 0;
-        var resident_before: ?@import("../../ops/laya_metal.zig").Stats = null;
+        var resident_before: ?@import("../../ops/metal/families/laya.zig").Stats = null;
         for (0..samples + 10) |iteration| {
             var request_arena = std.heap.ArenaAllocator.init(a);
             defer request_arena.deinit();

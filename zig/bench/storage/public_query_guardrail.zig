@@ -3628,7 +3628,6 @@ fn spawnStandalone(
             try env_map.put("ANTFLY_STORAGE_LOCAL_BASE_DIR", root_path);
             try env_map.put("ANTFLY_HEALTH_PORT", health_port_arg);
             try env_map.put("ANTFLY_LOG_STYLE", "logfmt");
-            try env_map.put("ANTFLY_STANDALONE_TERMITE", "false");
             if (process_memory_budget_arg) |arg| try env_map.put("ANTFLY_PROCESS_MEMORY_BUDGET_MB", arg);
 
             return try std.process.spawn(io, .{
@@ -3651,7 +3650,6 @@ fn spawnStandalone(
                     store_raft,
                     "--health-port",
                     health_port_arg,
-                    "--termite=false",
                 },
                 .cwd = .{ .path = cwd },
                 .environ_map = &env_map,

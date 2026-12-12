@@ -11,8 +11,9 @@ def test_series_query_preserves_nanosecond_bounds_and_half_open_range():
         measurement="value",
         dimensions={"device_id": "sensor"},
     )
-    assert query["filter_query"]["conjuncts"][0]["inclusive_end"] is False
-    assert query["filter_query"]["conjuncts"][1] == {"field": "device_id", "equals": "sensor"}
+    assert "filter_query" not in query
+    assert query["query"]["bool"]["filter"][0]["inclusive_end"] is False
+    assert query["query"]["bool"]["filter"][1] == {"field": "device_id", "equals": "sensor"}
     assert query["aggregations"]["points"]["date_bounds"]["start"].endswith("000000001Z")
 
 

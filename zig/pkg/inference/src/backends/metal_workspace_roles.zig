@@ -25,7 +25,7 @@ const backing = @import("../execution/backing_retirement.zig");
 
 pub const geometry = @import("metal_workspace_geometry.zig");
 
-pub const capacity = 48; // TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY, checked at concrete capture.
+pub const capacity = 48; // ANTFLY_METAL_GRAPH_PLAN_SLOT_CAPACITY, checked at concrete capture.
 const dense_f16_key_slot = 46;
 const dense_f16_value_slot = 47;
 extern fn antfly_metal_dense_f16kv_capabilities(runtime: *anyopaque) u32;
@@ -677,9 +677,9 @@ test "Metal dense F16 attention pair actual cold warm growth captures exact SDK 
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     const runtime = @import("metal_runtime.zig");
     if (!runtime.metalDeviceAvailable()) return error.SkipZigTest;
-    const raw = runtime.termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer runtime.termite_metal_decode_runtime_destroy(raw);
-    if (runtime.termite_metal_decode_runtime_ready(raw) == 0) return error.SkipZigTest;
+    const raw = runtime.antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer runtime.antfly_metal_decode_runtime_destroy(raw);
+    if (runtime.antfly_metal_decode_runtime_ready(raw) == 0) return error.SkipZigTest;
     const provider = .{ .raw_decode_runtime = @as(?*runtime.RawMetalDecodeRuntime, raw) };
     const Produce = struct {
         fn capture(runtime_ptr: *anyopaque, attention: geometry.DenseAttention) !Plan {
@@ -699,7 +699,7 @@ test "Metal dense F16 attention pair actual cold warm growth captures exact SDK 
             for (values, 0..) |*value, index| value.* = @as(f32, @floatFromInt(index % 17)) / 64;
             var input = try runtime.MetalTensor.deviceAllocate(@ptrCast(actual.raw_decode_runtime.?), count * 4, .private, &.{ @intCast(sequence), 128 });
             defer input.deinit();
-            try std.testing.expectEqual(@as(c_int, 0), runtime.termite_metal_buffer_upload(actual.raw_decode_runtime, input.deviceHandle(), 0, values.ptr, count * 4));
+            try std.testing.expectEqual(@as(c_int, 0), runtime.antfly_metal_buffer_upload(actual.raw_decode_runtime, input.deviceHandle(), 0, values.ptr, count * 4));
             var output = (try runtime.decoderRuntimeApplyBatchedAttentionF32DevicePreallocated(actual, .{ .q = input, .k = input, .v = input, .batch = @as(usize, 1), .q_len = sequence, .num_heads = @as(usize, 1), .num_kv_heads = @as(usize, 1), .head_dim = @as(usize, 128) })) orelse return error.ExpectedActualDenseAttention;
             defer output.deinit();
         }

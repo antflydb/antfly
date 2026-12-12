@@ -20,11 +20,11 @@ const metal_phases = @import("metal_phases.zig");
 
 pub const source_0 =
     program.join(&.{
-        \\           "kernel void termite_apply_linear_bf16_multi_row_tiled32_m16(device const float *input [[buffer(0)]], device const ushort *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant termite_metal_linear_params &p [[buffer(4)]], ushort2 tid [[thread_position_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
+        \\           "kernel void antfly_apply_linear_bf16_multi_row_tiled32_m16(device const float *input [[buffer(0)]], device const ushort *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_linear_params &p [[buffer(4)]], ushort2 tid [[thread_position_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
         \\           "    threadgroup float a_tile[16][32]; threadgroup float b_tile[32][32];\n"
-        \\           "    termite_dense_tile<16u, 32u, false>(input, weight, bias, output, p, 0u, &a_tile[0][0], &b_tile[0][0], tid, tg);\n"
+        \\           "    antfly_dense_tile<16u, 32u, false>(input, weight, bias, output, p, 0u, &a_tile[0][0], &b_tile[0][0], tid, tg);\n"
         \\           "}\n"
         \\
         ,
-        program.metal(program.render(metal_phases.dense_rows, .{ .scalar_name = "termite_apply_linear_bf16_multi_row", .reduce_name = "termite_apply_linear_bf16_multi_row_reduce", .weight_type = "ushort" })),
+        program.metal(program.render(metal_phases.dense_rows, .{ .scalar_name = "antfly_apply_linear_bf16_multi_row", .reduce_name = "antfly_apply_linear_bf16_multi_row_reduce", .weight_type = "ushort" })),
     });

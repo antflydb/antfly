@@ -126,6 +126,15 @@ type QueryRequest struct {
 	// Table name to query
 	Table string `json:"table,omitempty"`
 
+	// Text is shorthand for one text retriever named "text" matching every
+	// text field. To scope a field, use Retrievers.
+	Text string `json:"text,omitempty"`
+
+	// Vector is shorthand for one semantic retriever named "vector" over the
+	// table's only embeddings index of its dimension. With Text, the two
+	// lists are fused. To name the index, use Retrievers.
+	Vector []float32 `json:"vector,omitempty"`
+
 	// Query is the canonical query AST. With Retrievers it decides membership
 	// only and never scores.
 	Query json.RawMessage `json:"query,omitempty"`
@@ -160,10 +169,14 @@ type QueryRequest struct {
 	// Count-only requests do not support OrderBy, SearchAfter, or SearchBefore.
 	Count bool `json:"count,omitempty"`
 
-	// DistanceOver minimum distance for semantic similarity search
+	// DistanceOver minimum distance for semantic similarity search.
+	//
+	// Deprecated: v0.4 alias; use a semantic retriever's min_distance.
 	DistanceOver *float32 `json:"distance_over,omitempty"`
 
-	// DistanceUnder maximum distance for semantic similarity search
+	// DistanceUnder maximum distance for semantic similarity search.
+	//
+	// Deprecated: v0.4 alias; use a semantic retriever's max_distance.
 	DistanceUnder *float32 `json:"distance_under,omitempty"`
 
 	// Embeddings supplies dense or sparse vectors directly. Its keys select indexes
@@ -171,7 +184,9 @@ type QueryRequest struct {
 	// Supports both dense ([]float32 via Embedding0) and sparse ({Indices, Values} via Embedding1) embeddings.
 	Embeddings map[string]Embedding `json:"embeddings,omitempty"`
 
-	// ExclusionQuery strongly-typed Bleve search query for exclusions
+	// ExclusionQuery strongly-typed Bleve search query for exclusions.
+	//
+	// Deprecated: v0.4 alias; use Query with bool.must_not.
 	ExclusionQuery *query.Query `json:"-"`
 
 	// Aggregations to compute
@@ -183,17 +198,23 @@ type QueryRequest struct {
 	// FilterPrefix restricts results to keys starting with this literal text.
 	FilterPrefix string `json:"filter_prefix,omitempty"`
 
-	// FilterQuery strongly-typed Bleve search query for filtering
+	// FilterQuery strongly-typed Bleve search query for filtering.
+	//
+	// Deprecated: v0.4 alias; use Query.
 	FilterQuery *query.Query `json:"-"`
 
-	// FullTextSearch strongly-typed Bleve search query for full-text search
+	// FullTextSearch strongly-typed Bleve search query for full-text search.
+	//
+	// Deprecated: v0.4 alias; use Retrievers (text) or Text.
 	FullTextSearch *query.Query `json:"-"`
 
 	// FullTextIndex selects the named full-text index used by FullTextSearch.
 	// When omitted, the server uses the table schema's active full-text index.
 	FullTextIndex string `json:"full_text_index,omitempty"`
 
-	// Indexes to search (required for semantic search)
+	// Indexes to search (required for semantic search).
+	//
+	// Deprecated: v0.4 alias; name each index in a semantic retriever.
 	Indexes []string `json:"indexes,omitempty"`
 
 	// LimitSet preserves an explicit zero limit. Leave false to use the server default.
@@ -202,7 +223,9 @@ type QueryRequest struct {
 	// Limit maximum number of results to return or topk for semantic_search
 	Limit int `json:"limit,omitempty"`
 
-	// MergeConfig for combining results from semantic_search and full_text_search
+	// MergeConfig for combining results from semantic_search and full_text_search.
+	//
+	// Deprecated: v0.4 alias; use Fusion.
 	MergeConfig MergeConfig `json:"merge_config"`
 
 	// Offset number of results to skip for pagination.
@@ -221,16 +244,22 @@ type QueryRequest struct {
 	// Requires OrderBy and is not supported for semantic search or count-only requests.
 	SearchBefore []any `json:"search_before,omitempty"`
 
-	// Reranker configuration for reranking results
+	// Reranker configuration for reranking results.
+	//
+	// Deprecated: v0.4 alias; use Rerank with a model stage.
 	Reranker *RerankerConfig `json:"reranker,omitempty"`
 
 	// Pruner configuration for pruning search results based on score quality
 	Pruner Pruner `json:"pruner,omitzero"`
 
-	// SemanticSearch text to use for semantic similarity search
+	// SemanticSearch text to use for semantic similarity search.
+	//
+	// Deprecated: v0.4 alias; use a semantic retriever.
 	SemanticSearch string `json:"semantic_search,omitempty"`
 
 	// GraphQueries contains declarative graph matching, traversal, and path queries.
+	//
+	// Deprecated: v0.4 alias; use Graph.
 	GraphQueries map[string]GraphQuery `json:"graph_queries,omitempty"`
 
 	// GraphMetric reads one globally ranked, published graph metric generation.
@@ -292,6 +321,8 @@ func (q QueryRequest) MarshalJSON() ([]byte, error) {
 		GraphQueries:   q.GraphQueries,
 		Hierarchy:      q.Hierarchy,
 		ForeignSources: q.ForeignSources,
+		Text:           q.Text,
+		Vector:         q.Vector,
 		Query:          q.Query,
 		Retrievers:     q.Retrievers,
 		Rerank:         q.Rerank,
@@ -415,6 +446,8 @@ func (q *QueryRequest) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	q.LimitSet = presence.Limit != nil
+	q.Text = oapiReq.Text
+	q.Vector = oapiReq.Vector
 	q.MergeConfig = oapiReq.MergeConfig
 	q.Offset = oapiReq.Offset
 	q.OrderBy = oapiReq.OrderBy

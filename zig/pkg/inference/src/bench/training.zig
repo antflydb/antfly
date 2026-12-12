@@ -409,7 +409,7 @@ fn parseMode(value: []const u8) !BenchMode {
 
 fn printUsage() !void {
     std.debug.print(
-        \\Usage: termite-training-bench [options]
+        \\Usage: antfly-inference-training-bench [options]
         \\  --mode optimizer|graph|both
         \\  --optimizer-len N
         \\  --optimizer-steps N

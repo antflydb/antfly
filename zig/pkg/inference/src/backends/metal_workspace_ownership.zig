@@ -1380,18 +1380,18 @@ fn testPermanentCloseSdkCase(close_first: bool) !void {
     }
     try slot.initial_use.bindInitialBackingBeforePublication(&slot.root.backing);
     try slot.initial_use.retire(.{ .boundary = &a });
-    const handle = metal.termite_metal_buffer_alloc_fresh(runtime, 512, 1) orelse return error.OutOfMemory;
+    const handle = metal.antfly_metal_buffer_alloc_fresh(runtime, 512, 1) orelse return error.OutOfMemory;
     var handle_live = true;
-    defer if (handle_live) metal.termite_metal_buffer_release(handle);
-    try slot.publish(handle, metal.termite_metal_buffer_allocated_size(handle), &a);
+    defer if (handle_live) metal.antfly_metal_buffer_release(handle);
+    try slot.publish(handle, metal.antfly_metal_buffer_allocated_size(handle), &a);
     try provider.workspace_creators.adopt(&slot.root);
     var tensor = Tensor.deviceOwned(@ptrCast(runtime), handle, 0, 512, &.{128});
     handle_live = false;
     var tensor_live = true;
     defer if (tensor_live) tensor.deinitWithCleanup(.{ .outside_execution = true });
-    const external = metal.termite_metal_buffer_retain_external(runtime, handle, 512) orelse return error.ExpectedActualSdkRetain;
+    const external = metal.antfly_metal_buffer_retain_external(runtime, handle, 512) orelse return error.ExpectedActualSdkRetain;
     var external_live = true;
-    defer if (external_live) metal.termite_metal_buffer_release(external);
+    defer if (external_live) metal.antfly_metal_buffer_release(external);
     try std.testing.expect(external == handle);
     try std.testing.expect(slot.root.logical_references.load(.acquire) >= 2);
     const before_close_releases = probe.releases;
@@ -1419,7 +1419,7 @@ fn testPermanentCloseSdkCase(close_first: bool) !void {
     }
     var held_gate = !close_first;
     defer if (held_gate) provider.linear_slot_index_mutex.unlock();
-    metal.termite_metal_buffer_release(external);
+    metal.antfly_metal_buffer_release(external);
     external_live = false;
     _ = retirement.pollRawController(&controller);
     try std.testing.expectEqual(bound, controller.snapshot().backend_scratch_bytes);

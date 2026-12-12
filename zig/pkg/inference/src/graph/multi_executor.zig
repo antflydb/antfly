@@ -139,7 +139,7 @@ fn graphShapeDims(shape: ml.graph.Shape, buf: *[ml.graph.shape.max_rank]i64) ![]
 }
 
 fn traceOutputsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_GRAPH_EXECUTOR_TRACE_OUTPUTS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_GRAPH_EXECUTOR_TRACE_OUTPUTS", false);
 }
 
 /// Partitions may schedule independent branches in a different order from
@@ -695,7 +695,7 @@ fn isBorrowedRuntimeInputValue(
 }
 
 fn tracePartitionsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_GRAPH_EXECUTOR_TRACE_PARTITIONS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_GRAPH_EXECUTOR_TRACE_PARTITIONS", false);
 }
 
 fn printPartitionTrace(

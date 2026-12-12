@@ -32,8 +32,17 @@ class QueryRetriever:
                 graph_metric_global_materialization_required instead of merging mathematically incompatible shard-local scores.
             traverse (QueryRetrieverTraverse | Unset): Ranked traversal: GraphTraversal fields plus `index`. `start` must be
                 `{"result_ref": "$retrievers.<name>", "limit": n}` naming another retriever,
-                including another traversal (cycles are rejected). Each reached node scores 1 / (1 + path distance), the hop
-                count for unweighted traversals, and the list fuses with the others. Nodes keep
+                including another traversal (cycles are rejected). `score` orders the list,
+                which then fuses with the others: `path_cost` (the default, 1 / (1 + path
+                distance), the hop count for unweighted traversals), `inverse_depth`
+                (1 / (1 + hops)), or `{"expression": ...}`, a pure computed value over
+                `_traverse.depth`, `_traverse.path_cost`, `_traverse.edge_weight` (the edge
+                that reached the node) and `_traverse.seed_score` (the score of the start node
+                it came from), for example
+                `{"expression": {"divide": [{"field": "_traverse.seed_score"}, {"add": [{"literal": 1}, {"field":
+                "_traverse.depth"}]}]}}`.
+                `edge_weight` and `seed_score` need `include_paths: true` and are null without it;
+                an expression that yields null scores 0. Nodes keep
                 the request's `query` membership filter; nodes in other tables are dropped.
                 On a multi-shard table the coordinator runs it across every shard from the
                 global list and fuses once.

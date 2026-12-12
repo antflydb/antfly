@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// native-program:entry termite_conv2d_f32
-extern "C" __global__ void termite_conv2d_f32(ANTFLY_CUDA_CONV2D_F32_PARAMS) {
+// native-program:entry antfly_conv2d_f32
+extern "C" __global__ void antfly_conv2d_f32(ANTFLY_CUDA_CONV2D_F32_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
 {{direct2d}}}

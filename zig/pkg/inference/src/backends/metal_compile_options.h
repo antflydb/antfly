@@ -17,7 +17,7 @@
 
 #import <Metal/Metal.h>
 
-static inline void termite_metal_set_precise_math(MTLCompileOptions *options) {
+static inline void antfly_metal_set_precise_math(MTLCompileOptions *options) {
     // fastMathEnabled=NO selected both safe arithmetic and precise intrinsic
     // functions. mathMode alone leaves the latter in its default fast mode.
     options.mathMode = MTLMathModeSafe;

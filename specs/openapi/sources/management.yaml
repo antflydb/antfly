@@ -807,6 +807,11 @@
             "type": "integer",
             "format": "int64"
           },
+          "retry_at": {
+            "description": "Earliest scheduled retry, as Unix seconds.",
+            "type": "integer",
+            "format": "int64"
+          },
           "finished_at": {
             "type": "integer",
             "format": "int64"

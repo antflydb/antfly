@@ -1822,7 +1822,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
             if (item != .string) return error.InvalidBatchRequest;
             break :key item.string;
         } else "";
-        if ((kind == .prepare or kind == .start) and split_key.len == 0) return error.InvalidBatchRequest;
+        if ((kind == .prepare or kind == .start or kind == .cancel) and split_key.len == 0) return error.InvalidBatchRequest;
         out.split_transition_key = try alloc.dupe(u8, split_key);
         break :transition .{
             .kind = kind,
@@ -2751,6 +2751,7 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
         if ((!atomic_owner and (req.transaction == null or req.transaction.? != .prepare)) or req.writes.len != 0 or req.deletes.len != 0 or req.transforms.len != 0 or req.predicates.len != 0 or req.integrity.len != 0 or req.integrity_commands.len != 0 or req.relational_activation != null or req.relational_retirement != null or req.relational_repair or req.restore_staging_scope != null) return error.InvalidBatchRequest;
     }
     try db_types.validateMergeArtifacts(req);
+    if (req.split_transition) |transition| if (transition.kind == .cancel and transition.split_key.len == 0) return error.InvalidBatchRequest;
     if (req.predicates.len > 0 and req.transaction == null and !local_owner) {
         return error.UnsupportedBatchRequestEncoding;
     }

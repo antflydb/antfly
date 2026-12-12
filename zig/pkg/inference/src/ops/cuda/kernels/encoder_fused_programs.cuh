@@ -18,7 +18,7 @@
 #include <cuda_bf16.h>
 
 // Split a packed QKV or gate/up GEMM without changing BF16 values.
-extern "C" __global__ void termite_embedding_gemma2_split_columns_bf16(
+extern "C" __global__ void antfly_embedding_gemma2_split_columns_bf16(
     __nv_bfloat16* a, __nv_bfloat16* b, __nv_bfloat16* c,
     const __nv_bfloat16* input, unsigned rows, unsigned wa, unsigned wb, unsigned wc) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -32,7 +32,7 @@ extern "C" __global__ void termite_embedding_gemma2_split_columns_bf16(
 
 // Match the F32 rotary and Q scaling boundaries, rounding once into the BF16
 // SDPA inputs. Positions retain the existing two-axis half-head layout.
-extern "C" __global__ void termite_embedding_gemma2_vision_rope_pack_bf16(
+extern "C" __global__ void antfly_embedding_gemma2_vision_rope_pack_bf16(
     __nv_bfloat16* qo, __nv_bfloat16* ko, const __nv_bfloat16* q,
     const __nv_bfloat16* k, const unsigned* positions, unsigned count, float theta, float scale) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -51,7 +51,7 @@ extern "C" __global__ void termite_embedding_gemma2_vision_rope_pack_bf16(
 // Native head-64 online attention with the same tiled reduction as the
 // bundled F32-boundary kernel. Rotary-packed BF16 inputs and BF16 output
 // eliminate whole-tensor widening/conversion passes.
-extern "C" __global__ __launch_bounds__(256) void termite_embedding_gemma2_native_vision_bf16(
+extern "C" __global__ __launch_bounds__(256) void antfly_embedding_gemma2_native_vision_bf16(
     __nv_bfloat16* dst,
     const __nv_bfloat16* q,
     const __nv_bfloat16* k,
@@ -61,13 +61,13 @@ extern "C" __global__ __launch_bounds__(256) void termite_embedding_gemma2_nativ
     unsigned int num_heads,
     unsigned int head_dim
 ) {
-#define TERMITE_VISION_BF16_NATIVE_IO
+#define ANTFLY_VISION_BF16_NATIVE_IO
 #include "vision_bf16_attention_m32n16.cuh"
 }
 
 // Each operation keeps the original BF16 rounding point. All reductions use
-// the same 256-thread row schedule as termite_embedding_gemma2_rms_norm_bf16.
-extern "C" __global__ void termite_embedding_gemma2_norm_residual_bf16(
+// the same 256-thread row schedule as antfly_embedding_gemma2_rms_norm_bf16.
+extern "C" __global__ void antfly_embedding_gemma2_norm_residual_bf16(
     __nv_bfloat16* hidden, __nv_bfloat16* next, const __nv_bfloat16* branch,
     const __nv_bfloat16* post_weight, const __nv_bfloat16* next_weight,
     const __nv_bfloat16* scalar, unsigned rows, unsigned width, float eps) {
@@ -92,7 +92,7 @@ extern "C" __global__ void termite_embedding_gemma2_norm_residual_bf16(
         });
 }
 
-extern "C" __global__ void termite_embedding_gemma2_audio_segment_conv_f32(
+extern "C" __global__ void antfly_embedding_gemma2_audio_segment_conv_f32(
     float* out, const float* input, const float* weight, const float* starts,
     unsigned rows, unsigned dim, unsigned kernel_size) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -104,7 +104,7 @@ extern "C" __global__ void termite_embedding_gemma2_audio_segment_conv_f32(
 
 // One block owns a complete head. RMS reduction and every BF16 conversion
 // match the separate norm/rotary kernels; packed GEMM rows remain immutable.
-extern "C" __global__ void termite_embedding_gemma2_packed_heads_bf16(
+extern "C" __global__ void antfly_embedding_gemma2_packed_heads_bf16(
     __nv_bfloat16* q, __nv_bfloat16* k, __nv_bfloat16* v,
     const __nv_bfloat16* input, const __nv_bfloat16* qw, const __nv_bfloat16* kw,
     const long long* mask, const unsigned* positions, unsigned rows, unsigned seq,
@@ -156,7 +156,7 @@ extern "C" __global__ void termite_embedding_gemma2_packed_heads_bf16(
         }
     }
 }
-extern "C" __global__ void termite_embedding_gemma2_packed_gelu_bf16(
+extern "C" __global__ void antfly_embedding_gemma2_packed_gelu_bf16(
     __nv_bfloat16* out, const __nv_bfloat16* input, unsigned rows, unsigned width) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)rows * width) return;
@@ -181,7 +181,7 @@ __device__ __forceinline__ void antfly_spatial_pool_prepare(
     if (bias) value = __fmul_rn(__fsub_rn(value, bias[channel]), scale[channel]);
     output[i] = value;
 }
-extern "C" __global__ void termite_embedding_gemma2_spatial_pool_f32(
+extern "C" __global__ void antfly_embedding_gemma2_spatial_pool_f32(
     float* output, const float* input, const float* bias, const float* scale,
     unsigned rows, unsigned gx, unsigned gy, unsigned merge, unsigned dim, float factor) {
     antfly_spatial_pool_prepare(output,input,bias,scale,rows,gx,gy,merge,dim,factor);

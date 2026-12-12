@@ -165,3 +165,40 @@ func TestDiscordFullThreadEnumerationStillPaginates(t *testing.T) {
 		})
 	}
 }
+
+func TestDiscordDirectResumeRechecksMessage(t *testing.T) {
+	reads := 0
+	body := "original"
+	c := discordSamplingFixture(t, 0, func(r *http.Request) (int, any) {
+		switch r.URL.Path {
+		case "/channels/2/messages":
+			if r.URL.Query().Get("before") != "" {
+				return 200, []any{}
+			}
+			return 200, []any{map[string]any{"id": "4"}}
+		case "/channels/2/messages/4":
+			reads++
+			return 200, map[string]any{"id": "4", "channel_id": "2", "content": body, "author": map[string]any{"id": "3"}}
+		case "/guilds/1/threads/active":
+			return 200, map[string]any{"threads": []any{}}
+		}
+		if strings.Contains(r.URL.Path, "/threads/archived/") {
+			return 200, map[string]any{"threads": []any{}, "has_more": false}
+		}
+		t.Fatalf("unexpected request %s", r.URL)
+		return 500, nil
+	})
+	c.Cache = &FileAcquisitionCache{Directory: t.TempDir()}
+	r := Request{Mode: ImportModeSource, SourceNamespace: "job/test", Config: SourceConfig(`{"guild_id":"1","channel_ids":["2"]}`)}
+	_, err := c.Enumerate(t.Context(), r)
+	require.NoError(t, err)
+	resumed := c.newAcquisition()
+	resumed.Cache = c.Cache
+	inv, err := resumed.Enumerate(t.Context(), r)
+	require.NoError(t, err)
+	require.Len(t, inv.Objects, 1)
+	require.Equal(t, 1, reads)
+	body = "edited"
+	_, err = resumed.Read(t.Context(), r, inv.Objects[0])
+	require.ErrorAs(t, err, new(*RevisionChangedError))
+}

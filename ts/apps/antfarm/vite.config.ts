@@ -1,13 +1,8 @@
 // https://vite.dev/config/
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { storybookTest } from "@storybook/addon-vitest/vitest-plugin";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type ViteUserConfig } from "vitest/config";
-
-const dirname =
-  typeof __dirname !== "undefined" ? __dirname : path.dirname(fileURLToPath(import.meta.url));
 
 // Backend proxy target — override at startup with ANTFARM_API_PROXY_TARGET
 // to point Antfarm at a different Antfly backend (e.g. one preloaded with
@@ -16,7 +11,6 @@ const apiProxyTarget = process.env.ANTFARM_API_PROXY_TARGET ?? "http://127.0.0.1
 const apiProxyHostname = new URL(apiProxyTarget).hostname;
 const localApiProxy = ["127.0.0.1", "localhost", "[::1]"].includes(apiProxyHostname);
 
-// More info at: https://storybook.js.org/docs/next/writing-tests/integrations/vitest-addon
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   define: {
@@ -96,25 +90,6 @@ export default defineConfig({
           name: "unit",
           include: ["src/**/*.test.ts", "src/**/*.test.tsx"],
           environment: "jsdom",
-        },
-      },
-      // Storybook component tests
-      {
-        extends: true,
-        plugins: [
-          // The plugin will run tests for the stories defined in your Storybook config
-          // See options at: https://storybook.js.org/docs/next/writing-tests/integrations/vitest-addon#storybooktest
-          storybookTest({
-            configDir: path.join(dirname, ".storybook"),
-          }),
-        ],
-        test: {
-          name: "storybook",
-          browser: {
-            enabled: true,
-            headless: true,
-          },
-          setupFiles: [".storybook/vitest.setup.ts"],
         },
       },
     ],

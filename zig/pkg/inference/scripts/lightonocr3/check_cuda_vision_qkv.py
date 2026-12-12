@@ -89,7 +89,7 @@ def main():
                     if i < 2:
                         rotated = torch.empty_like(source)
                         gpu.launch(
-                            "termite_qwen3vl_vision_rope_f32",
+                            "antfly_qwen3vl_vision_rope_f32",
                             ((rows * hidden + 255) // 256, 1),
                             256,
                             pointer(rotated),
@@ -103,7 +103,7 @@ def main():
                         )
                         source = rotated
                     gpu.launch(
-                        "termite_f32_to_bf16",
+                        "antfly_f32_to_bf16",
                         ((rows * hidden + 255) // 256, 1),
                         256,
                         pointer(expected[i]),

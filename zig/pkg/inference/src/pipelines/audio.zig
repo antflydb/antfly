@@ -147,7 +147,7 @@ pub fn whisperMelFromPcmSecondsMels(
     const prepared = try copyOrResample(allocator, window, sample_rate, WHISPER_SAMPLE_RATE);
     defer allocator.free(prepared);
     const bounded = prepared[0..@min(prepared.len, @as(usize, seconds) * WHISPER_SAMPLE_RATE)];
-    if (blas_available and !platform.env.getenvBool("TERMITE_WHISPER_DISABLE_BLAS_MEL")) {
+    if (blas_available and !platform.env.getenvBool("ANTFLY_WHISPER_DISABLE_BLAS_MEL")) {
         return whisperLogMelBlas(allocator, bounded, seconds, n_mels);
     }
     var config = WHISPER_CONFIG;

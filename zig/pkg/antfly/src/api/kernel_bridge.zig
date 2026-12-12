@@ -175,6 +175,11 @@ const OpaqueApiHttpServer = struct {
         try callFallible(backend_erased.Store, void, self.functions.attach_runtime_restore_store, self.opaque_handle, store, null);
     }
 
+    pub fn attachAgentJobGroup(self: *OpaqueApiHttpServer, group: @import("../metadata/job_state.zig").FencedAgentGroup) !void {
+        if (!abi.validFunctionTable(self.functions, abi.Capability.agent_job_group)) return error.UnsupportedVersion;
+        try callFallible(@TypeOf(group), void, self.functions.attach_agent_job_group, self.opaque_handle, &group, null);
+    }
+
     pub fn attachReplicatedRestoreJobStore(self: *OpaqueApiHttpServer, persistence: restore_jobs.ReplicatedPersistence) !void {
         var input = persistence;
         try callError(self.functions.attach_replicated_restore_store(abi.abi_version, self.opaque_handle, &input));
@@ -376,6 +381,7 @@ const OpaqueHttpxHandler = struct {
         all,
         all_without_probes,
         generated_with_probes,
+        restore,
     };
 
     handle: *anyopaque,
@@ -489,6 +495,7 @@ const OpaqueHttpxHandler = struct {
                 .all => {},
                 .all_without_probes => if (is_probe) continue,
                 .generated_with_probes => if (!is_generated and !is_probe) continue,
+                .restore => if (!@import("http_routes.zig").isPublicRestorePath(path)) continue,
             }
             const route = try alloc.create(RuntimeRoute);
             errdefer alloc.destroy(route);
@@ -635,6 +642,11 @@ fn copyKernelResponse(
 /// Installs kernel-owned authentication for host-registered `/internal/v1`
 /// routes. Test builds use the direct registrar, which already installs the
 /// same middleware; production opaque builds cross the ABI explicitly.
+pub fn registerRestoreRoutes(handler: *HttpxHandler, server: *httpx.Server) !void {
+    if (comptime direct_codegen) return error.UnsupportedOperation;
+    try handler.registerRoutesWithOptions(server, .restore);
+}
+
 pub fn installHostInternalServiceAuth(handler: *HttpxHandler, server: *httpx.Server) !void {
     if (comptime direct_codegen) return;
     try handler.installHostInternalServiceAuth(server);

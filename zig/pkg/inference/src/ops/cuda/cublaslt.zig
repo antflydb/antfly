@@ -2626,7 +2626,7 @@ test "LightOnOCR3 CUDA projection descriptor policy keeps actual rows and conser
 test "GLiNER BF16 projections bounded plan replacement preserves borrowers and captured replay" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     var ctx = context_mod.CudaContext.initDefault() catch |err| {
-        if (@import("antfly_platform").env.getenvBool("TERMITE_REQUIRE_CUDA_TESTS")) return err;
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_REQUIRE_CUDA_TESTS")) return err;
         return error.SkipZigTest;
     };
     defer ctx.deinit();

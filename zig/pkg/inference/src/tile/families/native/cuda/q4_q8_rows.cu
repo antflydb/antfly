@@ -13,9 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// native-program:entry termite_q4_0_q8_1_rows_impl
+// native-program:entry antfly_q4_0_q8_1_rows_impl
 template<unsigned int Rows>
-__device__ __forceinline__ void termite_q4_0_q8_1_rows_impl(
+__device__ __forceinline__ void antfly_q4_0_q8_1_rows_impl(
     float* dst,
     const unsigned char* q8_input,
     const unsigned char* weight,

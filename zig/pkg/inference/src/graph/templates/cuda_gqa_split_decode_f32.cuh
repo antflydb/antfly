@@ -286,7 +286,7 @@ __device__ __forceinline__ void antfly_gqa_serial(ANTFLY_GQA_SERIAL_PARAMS) {
             const unsigned int k_base = ki * kv_hidden + kv_head * head_dim;
             partial = q[q_base + lane] * k[k_base + lane];
         }
-        const float dot = termite_block_reduce_sum_f32(partial, warp_sums);
+        const float dot = antfly_block_reduce_sum_f32(partial, warp_sums);
         if (lane == 0u) {
             const float score = dot * scale;
             const float next_max = fmaxf(shared_max_score, score);

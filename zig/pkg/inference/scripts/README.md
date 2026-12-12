@@ -183,7 +183,7 @@ live page still acquires its own admission lease; the existing memory limits and
 live-memory reserve apply.
 
 The preset retains the reader's default precision. The separate optional setting
-`TERMITE_METAL_LIGHTONOCR3_BF16_PREFILL_INPUTS=1` rounds prefill projection inputs to
+`ANTFLY_METAL_LIGHTONOCR3_BF16_PREFILL_INPUTS=1` rounds prefill projection inputs to
 BF16; benchmark it separately when selecting a 4B configuration. The 4B preset also
 reserves its bounded shared immutable side-weight cache.
 

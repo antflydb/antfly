@@ -76,7 +76,7 @@ def serving_identity(args, campaign, *, check_cooperative_mode=True):
             k
             for k in values
             if k.startswith(
-                ("ANTFLY_INFERENCE_CUDA_", "ANTFLY_LIGHTONOCR3_", "TERMITE_WHISPER_")
+                ("ANTFLY_INFERENCE_CUDA_", "ANTFLY_LIGHTONOCR3_", "ANTFLY_WHISPER_")
             )
         )
         selected = {k: values.get(k) for k in sorted(keys)}

@@ -17,7 +17,7 @@ test "GLiDE CUDA focused test closure" {
     _ = @import("architectures/session_factory.zig");
     _ = @import("finetune/glide_training.zig");
     _ = @import("ops/cuda/cuda_compute.zig");
-    _ = @import("ops/cuda/glide_delta.zig");
+    _ = @import("ops/cuda/families/qwen35/glide/delta.zig");
 }
 
 test "GLiDE CUDA decoder training row sums retain the small residual in the reference warp order" {

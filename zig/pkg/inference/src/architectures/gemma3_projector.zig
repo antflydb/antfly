@@ -209,9 +209,9 @@ fn shapeI32(allocator: std.mem.Allocator, shape: []const i64) ![]i32 {
     return out;
 }
 
-test "supports termite gemma3 projector metadata" {
+test "supports antfly gemma3 projector metadata" {
     const allocator = std.testing.allocator;
-    const path = try std.fs.path.join(allocator, &.{ "/tmp", "termite-gemma3-projector-classify.gguf" });
+    const path = try std.fs.path.join(allocator, &.{ "/tmp", "antfly-gemma3-projector-classify.gguf" });
     defer allocator.free(path);
     defer std.Io.Dir.cwd().deleteFile(compat.testingIo(), path) catch {};
 
@@ -236,7 +236,7 @@ test "supports termite gemma3 projector metadata" {
 
 test "rejects clip projector metadata" {
     const allocator = std.testing.allocator;
-    const path = try std.fs.path.join(allocator, &.{ "/tmp", "termite-gemma3-projector-reject.gguf" });
+    const path = try std.fs.path.join(allocator, &.{ "/tmp", "antfly-gemma3-projector-reject.gguf" });
     defer allocator.free(path);
     defer std.Io.Dir.cwd().deleteFile(compat.testingIo(), path) catch {};
 

@@ -4193,7 +4193,7 @@ fn lessThanString(_: void, a: []const u8, b: []const u8) bool {
 
 test "load gliner2 examples and compute stats" {
     const allocator = std.testing.allocator;
-    const root = try std.fmt.allocPrint(allocator, "/tmp/termite_gliner2_data_stats_test_{d}", .{std.posix.system.getpid()});
+    const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_gliner2_data_stats_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
     std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};
     try std.Io.Dir.cwd().createDirPath(compat.testingIo(), root);

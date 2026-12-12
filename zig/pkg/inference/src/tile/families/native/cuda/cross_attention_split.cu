@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// native-program:entry termite_cross_split_hd64_f32
+// native-program:entry antfly_cross_split_hd64_f32
 #include <cuda_fp16.h>
 // Dense BSHD layout and KV dtype are static program properties. The key tile
 // is 128 and its four warps retain the tuned two-lane dot/reduction order.
@@ -77,23 +77,23 @@ __device__ void antfly_cross_split_hd64_impl(float* partial, const float* q,
     __syncthreads();
     if (t == 0) { out[0] = maximum; out[1] = scores[0] + scores[1] + scores[2] + scores[3]; }
 }
-extern "C" __global__ void termite_cross_split_hd64_f32(float* partial,
+extern "C" __global__ void antfly_cross_split_hd64_f32(float* partial,
     const float* q, const float* k, const float* v, const long long* mask,
     unsigned queries, unsigned keys, unsigned heads, unsigned splits) {
     __shared__ float scores[128], weights[128];
     antfly_cross_split_hd64_impl<float, AntflyCrossBshd64, 128>(partial, q, k, v, mask,
         queries, keys, heads, splits, scores, weights);
 }
-// native-program:entry termite_cross_split_hd64_f16
-extern "C" __global__ void termite_cross_split_hd64_f16(float* partial,
+// native-program:entry antfly_cross_split_hd64_f16
+extern "C" __global__ void antfly_cross_split_hd64_f16(float* partial,
     const float* q, const __half* k, const __half* v, const long long* mask,
     unsigned queries, unsigned keys, unsigned heads, unsigned splits) {
     __shared__ float scores[128], weights[128];
     antfly_cross_split_hd64_impl<__half, AntflyCrossBshd64, 128>(partial, q, k, v, mask,
         queries, keys, heads, splits, scores, weights);
 }
-// native-program:entry termite_cross_split_hd64_merge_f32
-extern "C" __global__ void termite_cross_split_hd64_merge_f32(float* out,
+// native-program:entry antfly_cross_split_hd64_merge_f32
+extern "C" __global__ void antfly_cross_split_hd64_merge_f32(float* out,
     const float* partial, unsigned splits) {
     const unsigned c = threadIdx.x;
     const float* base = partial + size_t(blockIdx.x) * splits * 66;

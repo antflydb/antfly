@@ -167,6 +167,32 @@ fn expectSameGradients(expected: Run, actual: Run, absolute: f32, relative: f32)
     return worst;
 }
 
+fn firstDifference(label: []const u8, first: Run, second: Run) void {
+    if (!std.mem.eql(u8, std.mem.sliceAsBytes(first.hidden), std.mem.sliceAsBytes(second.hidden)))
+        std.debug.print("ModernBERT trunk mismatch: {s} hidden output changed between runs\n", .{label});
+    for (first.gradients, second.gradients, first.names) |a, b, name| {
+        for (a, b, 0..) |x, y, i| if (@as(u32, @bitCast(x)) != @as(u32, @bitCast(y))) {
+            std.debug.print("ModernBERT trunk mismatch: {s} is not deterministic, first at {s}[{d}]: {d} then {d}\n", .{ label, name, i, x, y });
+            return;
+        };
+    }
+    std.debug.print("ModernBERT trunk mismatch: {s} reproduced its gradients bit for bit\n", .{label});
+}
+
+fn reportMismatch(cpu: Run, metal: Run, cpu_again: Run, metal_again: Run, absolute: f32, relative: f32) void {
+    firstDifference("CPU", cpu, cpu_again);
+    firstDifference("Metal", metal, metal_again);
+    for (cpu.gradients, metal.gradients, cpu_again.gradients, metal_again.gradients, cpu.names) |want, got, want2, got2, name| {
+        var scale: f32 = 0;
+        for (want) |v| scale = @max(scale, @abs(v));
+        var shown: usize = 0;
+        for (want, got, 0..) |w, g, i| if (@abs(w - g) > absolute + relative * scale and shown < 8) {
+            std.debug.print("ModernBERT trunk mismatch: {s}[{d}] cpu {d} (rerun {d}) metal {d} (rerun {d})\n", .{ name, i, w, want2[i], g, got2[i] });
+            shown += 1;
+        };
+    }
+}
+
 test "modern bert trunk fused attention equals the materialized trunk on valid rows and every gradient" {
     const a = std.testing.allocator;
     var store = native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
@@ -222,6 +248,15 @@ test "modern bert trunk fused attention trains 4096 tokens on Metal where materi
         if (v != 0) nonzero += 1;
     };
     try std.testing.expect(nonzero > 0);
-    const worst = try expectSameGradients(on_cpu, on_metal, 1e-4, 2e-3);
+    const worst = expectSameGradients(on_cpu, on_metal, 1e-4, 2e-3) catch |err| {
+        // A mismatch has been seen only once, in a long run under memory
+        // pressure. Rerun both sides so the report names the side that moved.
+        var metal_again = try runTrunk(a, &metal_cb, cfg, l, &lengths, .fused_v1);
+        defer metal_again.deinit(a);
+        var cpu_again = try runTrunk(a, &native_cb, cfg, l, &lengths, .fused_v1);
+        defer cpu_again.deinit(a);
+        reportMismatch(on_cpu, on_metal, cpu_again, metal_again, 1e-4, 2e-3);
+        return err;
+    };
     std.debug.print("ModernBERT trunk 4096 tokens fused on Metal: forward+backward {d:.1} ms, max gradient difference vs CPU {d}\n", .{ @as(f64, @floatFromInt(metal_ns)) / 1e6, worst });
 }

@@ -917,7 +917,7 @@ pub const TranscriptionPipeline = struct {
     ) !PipelinedTermination {
         const allocator = self.allocator;
         const max_len = try self.output_token_budget.decodeEnd(dec_len.*, self.config.max_length);
-        const trace = platform.env.getenvBool("TERMITE_WHISPER_TRACE_PIPELINE");
+        const trace = platform.env.getenvBool("ANTFLY_WHISPER_TRACE_PIPELINE");
         suppress_scratch.clearRetainingCapacity();
         try suppress_scratch.appendSlice(allocator, self.config.decode.suppress_tokens);
         if (rules_active) try suppress_scratch.append(allocator, rules.no_timestamps);
@@ -1144,7 +1144,7 @@ test "exhausted transcription fails before touching model resources" {
 
 fn checkTranscriptionPendingFault(fail_on_encode: usize, choice_token: i32, expected: ?PipelinedTermination, remaining: ?usize) !void {
     if (comptime !build_options.enable_native) return error.SkipZigTest;
-    if (!platform.env.getenvBool("TERMITE_WHISPER_ENABLE_PIPELINED_DECODE")) return error.SkipZigTest;
+    if (!platform.env.getenvBool("ANTFLY_WHISPER_ENABLE_PIPELINED_DECODE")) return error.SkipZigTest;
     const a = std.testing.allocator;
     const native = @import("../ops/native_compute.zig");
     const fixture = @import("../ops/media_residency_test.zig");

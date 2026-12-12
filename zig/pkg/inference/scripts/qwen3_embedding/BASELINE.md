@@ -110,9 +110,9 @@ are all made identical.
 
 For Metal stage attribution when a cell regresses:
 
-- `TERMITE_METAL_STAGE_TIMING=1` — per-stage GPU timing (attention/ffn/tail/etc.)
-- `TERMITE_METAL_PREFILL_TRACE=1` — prefill dispatch trace
-- `TERMITE_EMBED_RESIDENT_FAIL_CLOSED=1` — fail instead of silently falling back
+- `ANTFLY_METAL_STAGE_TIMING=1` — per-stage GPU timing (attention/ffn/tail/etc.)
+- `ANTFLY_METAL_PREFILL_TRACE=1` — prefill dispatch trace
+- `ANTFLY_EMBED_RESIDENT_FAIL_CLOSED=1` — fail instead of silently falling back
   off the resident Qwen3 path (the pretokenized bench already fails closed on
   metal via `resident_projection_required`)
 

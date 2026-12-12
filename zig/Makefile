@@ -81,7 +81,7 @@ inference-e2e-models: ## Prefetch the curated inference E2E model set with `antf
 # TLA+ Verification Commands
 # ====================================================================================
 
-.PHONY: generate generated-check tls-compat-check openapi-generate openapi-check mcp-schema-fragments-generate mcp-schema-fragments-check snowball-generate snowball-check sql-grammar-generate sql-grammar-check cabi-header-generate cabi-header-check license-headers license-check tla-tools tla-check tla-check-txn tla-check-split tla-check-snap tla-check-lsm tla-trace-raft tla-trace-txn
+.PHONY: generate generated-check tls-compat-check openapi-generate openapi-check mcp-schema-fragments-generate mcp-schema-fragments-check snowball-generate snowball-check sql-grammar-generate sql-grammar-check cabi-header-generate cabi-header-check license-headers license-check tla-tools tla-check tla-check-txn tla-check-split tla-check-snap tla-check-lsm tla-check-quepaxa-round tla-check-quepaxa-slow-recovery tla-check-quepaxa-read tla-check-quepaxa-owner tla-check-quepaxa-placement tla-check-quepaxa-application tla-check-quepaxa-result tla-check-quepaxa-membership tla-check-quepaxa-split-placement tla-check-quepaxa-raft-handoff tla-trace-raft tla-trace-txn
 
 generate: engine-errors-generate openapi-generate snowball-generate sql-grammar-generate cabi-header-generate source-catalog-generate ## Regenerate checked-in generated sources.
 
@@ -150,7 +150,7 @@ license-check: ## Check first-party source files have license headers.
 tla-tools:
 	@bash ../scripts/tla-tools.sh
 
-tla-check: tla-check-txn tla-check-split tla-check-snap tla-check-lsm
+tla-check: tla-check-txn tla-check-split tla-check-snap tla-check-lsm tla-check-quepaxa-round tla-check-quepaxa-read tla-check-quepaxa-owner tla-check-quepaxa-placement tla-check-quepaxa-application tla-check-quepaxa-result tla-check-quepaxa-membership tla-check-quepaxa-split-placement tla-check-quepaxa-raft-handoff
 
 tla-check-txn: tla-tools
 	@echo "==> Model checking transaction spec..."
@@ -179,6 +179,76 @@ tla-check-lsm: tla-tools
 	"$$TLA_JAVA" -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
 	  -config specs/tla/AntflyLsmLifecycle.cfg specs/tla/AntflyLsmLifecycle.tla \
 	  -workers auto -deadlock
+
+tla-check-quepaxa-round: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -Xmx1g -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaRound.cfg specs/tla/QuePaxaRound.tla \
+	  -metadir .zig-cache/tlc/quepaxa-round -workers 2 -deadlock
+
+tla-check-quepaxa-slow-recovery: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -Xmx320m -XX:+UseSerialGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaSlowRecovery.cfg specs/tla/QuePaxaSlowRecovery.tla \
+	  -metadir .zig-cache/tlc/quepaxa-slow-recovery -workers 1 -deadlock
+
+tla-check-quepaxa-read: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaRead.cfg specs/tla/QuePaxaRead.tla \
+	  -metadir .zig-cache/tlc/quepaxa-read -workers 2 -deadlock
+
+tla-check-quepaxa-owner: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaJobOwner.cfg specs/tla/QuePaxaJobOwner.tla \
+	  -metadir .zig-cache/tlc/quepaxa-owner -workers 2 -deadlock
+
+tla-check-quepaxa-placement: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaAgentPlacement.cfg specs/tla/QuePaxaAgentPlacement.tla \
+	  -metadir .zig-cache/tlc/quepaxa-placement -workers 2 -deadlock
+
+tla-check-quepaxa-application: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaApplication.cfg specs/tla/QuePaxaApplication.tla \
+	  -metadir .zig-cache/tlc/quepaxa-application -workers 2 -deadlock
+
+tla-check-quepaxa-result: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaResult.cfg specs/tla/QuePaxaResult.tla \
+	  -metadir .zig-cache/tlc/quepaxa-result -workers 2 -deadlock
+
+tla-check-quepaxa-membership: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaMembership.cfg specs/tla/QuePaxaMembership.tla \
+	  -metadir .zig-cache/tlc/quepaxa-membership -workers 2 -deadlock
+
+tla-check-quepaxa-split-placement: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -Xmx192m -XX:+UseSerialGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaSplitPlacement.cfg specs/tla/QuePaxaSplitPlacement.tla \
+	  -metadir .zig-cache/tlc/split-placement -workers 1 -deadlock
+
+tla-check-quepaxa-raft-handoff: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaRaftHandoff.cfg specs/tla/QuePaxaRaftHandoff.tla \
+	  -metadir .zig-cache/tlc/quepaxa-raft-handoff -workers 2 -deadlock
 
 tla-trace-raft: tla-tools
 ifndef TRACE_FILES

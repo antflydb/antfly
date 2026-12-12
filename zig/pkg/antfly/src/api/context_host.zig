@@ -278,6 +278,13 @@ fn rejectEmbeddingSearches(a: Allocator, sources: []const ctx.Source) !void {
         if (source.kind != .search or source.search.request.len == 0) continue;
         const request = std.json.parseFromSliceLeaky(std.json.Value, a, source.search.request, .{}) catch return error.InvalidContextSourcesConfig;
         if (request != .object) continue;
+        if (request.object.get("retrievers")) |retrievers| {
+            if (retrievers == .object) for (retrievers.object.values()) |retriever| {
+                if (retriever != .object) continue;
+                const stage = retriever.object.get("semantic") orelse continue;
+                if (stage == .object and stage.object.contains("text")) return error.UnsupportedContextPredicate;
+            };
+        }
         const semantic = request.object.get("semantic_search") orelse continue;
         switch (semantic) {
             .null => {},
@@ -902,6 +909,12 @@ test "distributed admission refuses snapshot searches that need a query embeddin
     };
     const Case = struct { raw: []const u8, admitted: bool };
     for ([_]Case{
+        .{ .raw =
+        \\{"h":{"query":{"table":"orgs","retrievers":{"lookup":{"semantic":{"text":{"$source":"/topic"}}}}},"fields":["t"]}}
+        , .admitted = false },
+        .{ .raw =
+        \\{"h":{"query":{"table":"orgs","retrievers":{"lookup":{"semantic":{"vector":[1,0]}}}},"fields":["t"]}}
+        , .admitted = true },
         .{ .raw =
         \\{"h":{"query":{"table":"orgs","semantic_search":"x","indexes":["emb"]},"fields":["t"]}}
         , .admitted = false },

@@ -21,7 +21,7 @@
 #ifndef OCR_PAIR_BRIDGE_SHA
 #define OCR_PAIR_BRIDGE_SHA "unknown"
 #endif
-static termite_metal_decode_runtime *pair_runtime;
+static antfly_metal_decode_runtime *pair_runtime;
 @interface OCRPairCase : NSObject {
   @public
     size_t kind, rows, in_dim, out_dim;
@@ -33,9 +33,9 @@ static termite_metal_decode_runtime *pair_runtime;
 - (void)dealloc {
     if (weight_storage) {
         if (pair_runtime) {
-            (void)termite_metal_decode_runtime_clear_linear_slot(pair_runtime, 0);
+            (void)antfly_metal_decode_runtime_clear_linear_slot(pair_runtime, 0);
             if (kind == 3)
-                (void)termite_metal_decode_runtime_clear_linear_slot(pair_runtime, 1);
+                (void)antfly_metal_decode_runtime_clear_linear_slot(pair_runtime, 1);
         }
         free(weight_storage);
     }
@@ -47,13 +47,13 @@ void *ocr_pair_create(size_t kind, size_t rows, size_t in_dim, size_t out_dim, c
                       const float *values, const float *norm, const float *gates) {
     @autoreleasepool {
         if (!pair_runtime) {
-            pair_runtime = termite_metal_decode_runtime_create();
+            pair_runtime = antfly_metal_decode_runtime_create();
             if (!pair_runtime)
                 return NULL;
-            termite_metal_decode_runtime_set_lightonocr3_projections(pair_runtime, 1);
-            termite_metal_decode_runtime_set_qwen35_ocr_vector_loads(pair_runtime, 1);
+            antfly_metal_decode_runtime_set_lightonocr3_projections(pair_runtime, 1);
+            antfly_metal_decode_runtime_set_qwen35_ocr_vector_loads(pair_runtime, 1);
         }
-        termite_metal_decode_runtime *r = pair_runtime;
+        antfly_metal_decode_runtime *r = pair_runtime;
         if (rows == 0 || rows > 16384 || in_dim == 0 || in_dim > 32768 || out_dim == 0 || out_dim > 248320 ||
             kind > 3)
             return NULL;
@@ -82,10 +82,10 @@ void *ocr_pair_create(size_t kind, size_t rows, size_t in_dim, size_t out_dim, c
             float *bias = calloc(out_dim, 4);
             if (!bias)
                 return NULL;
-            int rc = termite_metal_decode_runtime_prepare_linear_bf16_no_copy(
+            int rc = antfly_metal_decode_runtime_prepare_linear_bf16_no_copy(
                 r, 0, (const uint8_t *)weights, in_dim * out_dim * 2, bias, in_dim, out_dim);
             if (!rc && kind == 3)
-                rc = termite_metal_decode_runtime_prepare_linear_bf16_no_copy(
+                rc = antfly_metal_decode_runtime_prepare_linear_bf16_no_copy(
                     r, 1, (const uint8_t *)(weights + in_dim * out_dim), in_dim * out_dim * 2, bias, in_dim,
                     out_dim);
             free(bias);
@@ -100,7 +100,7 @@ void *ocr_pair_create(size_t kind, size_t rows, size_t in_dim, size_t out_dim, c
                     return NULL;
             }
         } else if (kind == 1) {
-            if (!norm || termite_metal_decode_runtime_prepare_rms_norm(r, 0, norm, in_dim))
+            if (!norm || antfly_metal_decode_runtime_prepare_rms_norm(r, 0, norm, in_dim))
                 return NULL;
         } else {
             if (!gates || rows < 128 || (out_dim != 16 && out_dim != 32) || in_dim != (32 + out_dim) * 128)
@@ -503,12 +503,12 @@ static id<MTLComputePipelineState> pair_norm, pair_segment8, pair_segment16, pai
     pair_gate_reduce;
 void ocr_pair_set_variant(size_t variant) {
     pair_variant = variant;
-    if (variant == 50) setenv("TERMITE_METAL_DISABLE_LIGHTONOCR3_LOCAL_KERNELS", "1", 1);
-    else unsetenv("TERMITE_METAL_DISABLE_LIGHTONOCR3_LOCAL_KERNELS");
-    if (variant == 51) setenv("TERMITE_METAL_DISABLE_LIGHTONOCR3_MERGER_MPP", "1", 1);
-    else unsetenv("TERMITE_METAL_DISABLE_LIGHTONOCR3_MERGER_MPP");
-    if (variant == 63) setenv("TERMITE_METAL_DISABLE_LIGHTONOCR3_PREFILL_PROJECTIONS", "1", 1);
-    else unsetenv("TERMITE_METAL_DISABLE_LIGHTONOCR3_PREFILL_PROJECTIONS");
+    if (variant == 50) setenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_LOCAL_KERNELS", "1", 1);
+    else unsetenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_LOCAL_KERNELS");
+    if (variant == 51) setenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_MERGER_MPP", "1", 1);
+    else unsetenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_MERGER_MPP");
+    if (variant == 63) setenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_PROJECTIONS", "1", 1);
+    else unsetenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_PROJECTIONS");
 }
 size_t ocr_pair_candidate_applies(void *handle) {
     OCRPairCase *c = (__bridge OCRPairCase *)handle;
@@ -885,134 +885,134 @@ static NSString *pair_decode_exact_source(void){return @""
 ;}
 static int ocr_pair_encode_candidate(OCRPairCase *c) {
     if(pair_variant>=101&&pair_variant<=106){
-        static id<MTLComputePipelineState>pipelines[6][3];termite_metal_decode_runtime*r=pair_runtime;
+        static id<MTLComputePipelineState>pipelines[6][3];antfly_metal_decode_runtime*r=pair_runtime;
         const size_t caps[6]={4,4,4,4,2,2},lanes[6]={16,16,32,32,16,32},tiles[6]={2,4,4,8,4,8};
         if(!pipelines[0][0]){MTLCompileOptions*o=[MTLCompileOptions new];o.languageVersion=MTLLanguageVersion4_0;o.mathMode=MTLMathModeFast;NSError*err=nil;
           id<MTLLibrary>lib=[r->device newLibraryWithSource:pair_decode_exact_source() options:o error:&err];if(!lib){fprintf(stderr,"decode exact: %s\n",err.localizedDescription.UTF8String);return -1;}
-          for(size_t j=0;j<6;j++)for(size_t i=0;i<3;i++)pipelines[j][i]=termite_metal_make_pipeline(r->device,lib,[NSString stringWithFormat:@"pair_exact_%zu_%zu_%zu_%zu",i+5,caps[j],lanes[j],tiles[j]]);
+          for(size_t j=0;j<6;j++)for(size_t i=0;i<3;i++)pipelines[j][i]=antfly_metal_make_pipeline(r->device,lib,[NSString stringWithFormat:@"pair_exact_%zu_%zu_%zu_%zu",i+5,caps[j],lanes[j],tiles[j]]);
         }
         size_t index=pair_variant-101,B=caps[index],N=4*(32/lanes[index])*tiles[index];id<MTLComputePipelineState>pipe=pipelines[index][c->rows-5];
         if(!pipe||pipe.maxTotalThreadsPerThreadgroup<128)return -1;
-        termite_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
-        id<MTLComputeCommandEncoder>e=termite_metal_tracked_compute_command_encoder_for(r->active_frame_cb,TERMITE_METAL_COMPUTE_SOURCE_DENSE_LINEAR);if(!e)return -1;
-        termite_metal_linear_params p={(uint32_t)c->rows,(uint32_t)c->in_dim,(uint32_t)c->out_dim,0};[e setComputePipelineState:pipe];[e setBuffer:c->input offset:0 atIndex:0];[e setBuffer:r->linear_weight_buffers[0] offset:0 atIndex:1];[e setBuffer:r->linear_bias_buffers[0] offset:0 atIndex:2];[e setBuffer:c->output offset:0 atIndex:3];[e setBytes:&p length:sizeof(p) atIndex:4];[e dispatchThreadgroups:MTLSizeMake(c->out_dim/N,(c->rows+B-1)/B,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];[e endEncoding];return 0;
+        antfly_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
+        id<MTLComputeCommandEncoder>e=antfly_metal_tracked_compute_command_encoder_for(r->active_frame_cb,ANTFLY_METAL_COMPUTE_SOURCE_DENSE_LINEAR);if(!e)return -1;
+        antfly_metal_linear_params p={(uint32_t)c->rows,(uint32_t)c->in_dim,(uint32_t)c->out_dim,0};[e setComputePipelineState:pipe];[e setBuffer:c->input offset:0 atIndex:0];[e setBuffer:r->linear_weight_buffers[0] offset:0 atIndex:1];[e setBuffer:r->linear_bias_buffers[0] offset:0 atIndex:2];[e setBuffer:c->output offset:0 atIndex:3];[e setBytes:&p length:sizeof(p) atIndex:4];[e dispatchThreadgroups:MTLSizeMake(c->out_dim/N,(c->rows+B-1)/B,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];[e endEncoding];return 0;
     }
     if(pair_variant>=95&&pair_variant<=100){
-        static id<MTLComputePipelineState>pipelines[4][4];termite_metal_decode_runtime*r=pair_runtime;
+        static id<MTLComputePipelineState>pipelines[4][4];antfly_metal_decode_runtime*r=pair_runtime;
         const size_t lanes[4]={16,16,32,32},tiles[4]={2,4,4,8};
         if(!pipelines[0][0]){MTLCompileOptions*o=[MTLCompileOptions new];o.languageVersion=MTLLanguageVersion4_0;o.mathMode=MTLMathModeFast;NSError*err=nil;
           id<MTLLibrary>lib=[r->device newLibraryWithSource:pair_decode_chunk_source() options:o error:&err];if(!lib){fprintf(stderr,"decode chunk: %s\n",err.localizedDescription.UTF8String);return -1;}
-          for(size_t j=0;j<4;j++)for(size_t i=0;i<4;i++)pipelines[j][i]=termite_metal_make_pipeline(r->device,lib,[NSString stringWithFormat:@"pair_chunk_%zu_%zu_%zu",i+1,lanes[j],tiles[j]]);
+          for(size_t j=0;j<4;j++)for(size_t i=0;i<4;i++)pipelines[j][i]=antfly_metal_make_pipeline(r->device,lib,[NSString stringWithFormat:@"pair_chunk_%zu_%zu_%zu",i+1,lanes[j],tiles[j]]);
         }
         size_t variant=pair_variant-95,index=variant<4?variant:variant==4?1:3,B=MIN(c->rows,variant<4?(size_t)4:(size_t)2),N=4*(32/lanes[index])*tiles[index];id<MTLComputePipelineState>pipe=pipelines[index][B-1];
         if(!pipe||pipe.maxTotalThreadsPerThreadgroup<128)return -1;
-        termite_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
-        id<MTLComputeCommandEncoder>e=termite_metal_tracked_compute_command_encoder_for(r->active_frame_cb,TERMITE_METAL_COMPUTE_SOURCE_DENSE_LINEAR);if(!e)return -1;
-        termite_metal_linear_params p={(uint32_t)c->rows,(uint32_t)c->in_dim,(uint32_t)c->out_dim,0};[e setComputePipelineState:pipe];[e setBuffer:c->input offset:0 atIndex:0];[e setBuffer:r->linear_weight_buffers[0] offset:0 atIndex:1];[e setBuffer:r->linear_bias_buffers[0] offset:0 atIndex:2];[e setBuffer:c->output offset:0 atIndex:3];[e setBytes:&p length:sizeof(p) atIndex:4];[e dispatchThreadgroups:MTLSizeMake(c->out_dim/N,(c->rows+B-1)/B,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];[e endEncoding];return 0;
+        antfly_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
+        id<MTLComputeCommandEncoder>e=antfly_metal_tracked_compute_command_encoder_for(r->active_frame_cb,ANTFLY_METAL_COMPUTE_SOURCE_DENSE_LINEAR);if(!e)return -1;
+        antfly_metal_linear_params p={(uint32_t)c->rows,(uint32_t)c->in_dim,(uint32_t)c->out_dim,0};[e setComputePipelineState:pipe];[e setBuffer:c->input offset:0 atIndex:0];[e setBuffer:r->linear_weight_buffers[0] offset:0 atIndex:1];[e setBuffer:r->linear_bias_buffers[0] offset:0 atIndex:2];[e setBuffer:c->output offset:0 atIndex:3];[e setBytes:&p length:sizeof(p) atIndex:4];[e dispatchThreadgroups:MTLSizeMake(c->out_dim/N,(c->rows+B-1)/B,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];[e endEncoding];return 0;
     }
     if(pair_variant>=89&&pair_variant<=94){
-        static id<MTLComputePipelineState>pipelines[6][8];termite_metal_decode_runtime*r=pair_runtime;
+        static id<MTLComputePipelineState>pipelines[6][8];antfly_metal_decode_runtime*r=pair_runtime;
         if(!pipelines[0][0]){MTLCompileOptions*o=[MTLCompileOptions new];o.languageVersion=MTLLanguageVersion4_0;o.mathMode=MTLMathModeFast;NSError*err=nil;
           id<MTLLibrary>lib=[r->device newLibraryWithSource:pair_decode_stream_source() options:o error:&err];if(!lib){fprintf(stderr,"decode stream: %s\n",err.localizedDescription.UTF8String);return -1;}
-          for(size_t j=0;j<6;j++)for(size_t i=0;i<8;i++)pipelines[j][i]=termite_metal_make_pipeline(r->device,lib,[NSString stringWithFormat:@"pair_stream_%zu_%zu_%zu",i+1,(size_t)8<<(j%3),j<3?(size_t)4:(size_t)8]);
+          for(size_t j=0;j<6;j++)for(size_t i=0;i<8;i++)pipelines[j][i]=antfly_metal_make_pipeline(r->device,lib,[NSString stringWithFormat:@"pair_stream_%zu_%zu_%zu",i+1,(size_t)8<<(j%3),j<3?(size_t)4:(size_t)8]);
         }
         size_t index=pair_variant-89,SN=8<<(index%3),threads=SN*4;id<MTLComputePipelineState>pipe=pipelines[index][c->rows-1];
         if(!pipe||pipe.maxTotalThreadsPerThreadgroup<threads)return -1;
-        termite_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
-        id<MTLComputeCommandEncoder>e=termite_metal_tracked_compute_command_encoder_for(r->active_frame_cb,TERMITE_METAL_COMPUTE_SOURCE_DENSE_LINEAR);if(!e)return -1;
-        termite_metal_linear_params p={(uint32_t)c->rows,(uint32_t)c->in_dim,(uint32_t)c->out_dim,0};[e setComputePipelineState:pipe];[e setBuffer:c->input offset:0 atIndex:0];[e setBuffer:r->linear_weight_buffers[0] offset:0 atIndex:1];[e setBuffer:r->linear_bias_buffers[0] offset:0 atIndex:2];[e setBuffer:c->output offset:0 atIndex:3];[e setBytes:&p length:sizeof(p) atIndex:4];[e dispatchThreadgroups:MTLSizeMake(c->out_dim/4,1,1) threadsPerThreadgroup:MTLSizeMake(threads,1,1)];[e endEncoding];return 0;
+        antfly_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
+        id<MTLComputeCommandEncoder>e=antfly_metal_tracked_compute_command_encoder_for(r->active_frame_cb,ANTFLY_METAL_COMPUTE_SOURCE_DENSE_LINEAR);if(!e)return -1;
+        antfly_metal_linear_params p={(uint32_t)c->rows,(uint32_t)c->in_dim,(uint32_t)c->out_dim,0};[e setComputePipelineState:pipe];[e setBuffer:c->input offset:0 atIndex:0];[e setBuffer:r->linear_weight_buffers[0] offset:0 atIndex:1];[e setBuffer:r->linear_bias_buffers[0] offset:0 atIndex:2];[e setBuffer:c->output offset:0 atIndex:3];[e setBytes:&p length:sizeof(p) atIndex:4];[e dispatchThreadgroups:MTLSizeMake(c->out_dim/4,1,1) threadsPerThreadgroup:MTLSizeMake(threads,1,1)];[e endEncoding];return 0;
     }
     if(pair_variant>=83&&pair_variant<=88){
-        static id<MTLComputePipelineState>pipelines[6][8];termite_metal_decode_runtime*r=pair_runtime;
+        static id<MTLComputePipelineState>pipelines[6][8];antfly_metal_decode_runtime*r=pair_runtime;
         const size_t splits[6]={4,8,8,16,32,16},lanes[6]={4,4,32,32,32,16},tiles[6]={4,4,1,1,1,2};
         if(!pipelines[0][0]){MTLCompileOptions*o=[MTLCompileOptions new];o.languageVersion=MTLLanguageVersion4_0;o.mathMode=MTLMathModeFast;NSError*err=nil;
           id<MTLLibrary>lib=[r->device newLibraryWithSource:pair_decode_unroll_source() options:o error:&err];if(!lib){fprintf(stderr,"decode unroll: %s\n",err.localizedDescription.UTF8String);return -1;}
-          for(size_t j=0;j<6;j++)for(size_t i=0;i<8;i++)pipelines[j][i]=termite_metal_make_pipeline(r->device,lib,[NSString stringWithFormat:@"pair_decode_unroll_%zu_%zu_%zu_%zu",i+1,splits[j],lanes[j],tiles[j]]);
+          for(size_t j=0;j<6;j++)for(size_t i=0;i<8;i++)pipelines[j][i]=antfly_metal_make_pipeline(r->device,lib,[NSString stringWithFormat:@"pair_decode_unroll_%zu_%zu_%zu_%zu",i+1,splits[j],lanes[j],tiles[j]]);
         }
         size_t index=pair_variant-83,S=splits[index],N=(32/lanes[index])*tiles[index];id<MTLComputePipelineState>pipe=pipelines[index][c->rows-1];
         if(!pipe||pipe.maxTotalThreadsPerThreadgroup<S*32)return -1;
-        termite_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
-        id<MTLComputeCommandEncoder>e=termite_metal_tracked_compute_command_encoder_for(r->active_frame_cb,TERMITE_METAL_COMPUTE_SOURCE_DENSE_LINEAR);if(!e)return -1;
-        termite_metal_linear_params p={(uint32_t)c->rows,(uint32_t)c->in_dim,(uint32_t)c->out_dim,0};[e setComputePipelineState:pipe];[e setBuffer:c->input offset:0 atIndex:0];[e setBuffer:r->linear_weight_buffers[0] offset:0 atIndex:1];[e setBuffer:r->linear_bias_buffers[0] offset:0 atIndex:2];[e setBuffer:c->output offset:0 atIndex:3];[e setBytes:&p length:sizeof(p) atIndex:4];[e setThreadgroupMemoryLength:S*8*N*sizeof(float) atIndex:0];[e dispatchThreadgroups:MTLSizeMake((c->out_dim+N-1)/N,1,1) threadsPerThreadgroup:MTLSizeMake(S*32,1,1)];[e endEncoding];return 0;
+        antfly_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
+        id<MTLComputeCommandEncoder>e=antfly_metal_tracked_compute_command_encoder_for(r->active_frame_cb,ANTFLY_METAL_COMPUTE_SOURCE_DENSE_LINEAR);if(!e)return -1;
+        antfly_metal_linear_params p={(uint32_t)c->rows,(uint32_t)c->in_dim,(uint32_t)c->out_dim,0};[e setComputePipelineState:pipe];[e setBuffer:c->input offset:0 atIndex:0];[e setBuffer:r->linear_weight_buffers[0] offset:0 atIndex:1];[e setBuffer:r->linear_bias_buffers[0] offset:0 atIndex:2];[e setBuffer:c->output offset:0 atIndex:3];[e setBytes:&p length:sizeof(p) atIndex:4];[e setThreadgroupMemoryLength:S*8*N*sizeof(float) atIndex:0];[e dispatchThreadgroups:MTLSizeMake((c->out_dim+N-1)/N,1,1) threadsPerThreadgroup:MTLSizeMake(S*32,1,1)];[e endEncoding];return 0;
     }
     if(pair_variant>=79&&pair_variant<=82){
-        static id<MTLComputePipelineState>pipelines[4][8];termite_metal_decode_runtime*r=pair_runtime;
+        static id<MTLComputePipelineState>pipelines[4][8];antfly_metal_decode_runtime*r=pair_runtime;
         if(!pipelines[0][0]){MTLCompileOptions*o=[MTLCompileOptions new];o.languageVersion=MTLLanguageVersion4_0;o.mathMode=MTLMathModeFast;NSError*err=nil;
           id<MTLLibrary>lib=[r->device newLibraryWithSource:pair_decode_split_source() options:o error:&err];if(!lib){fprintf(stderr,"decode split: %s\n",err.localizedDescription.UTF8String);return -1;}
-          for(size_t j=0;j<4;j++)for(size_t i=0;i<8;i++)pipelines[j][i]=termite_metal_make_pipeline(r->device,lib,[NSString stringWithFormat:@"pair_decode_split_%zu_%zu_%zu_4",i+1,j%2?(size_t)8:(size_t)4,j<2?(size_t)4:(size_t)8]);
+          for(size_t j=0;j<4;j++)for(size_t i=0;i<8;i++)pipelines[j][i]=antfly_metal_make_pipeline(r->device,lib,[NSString stringWithFormat:@"pair_decode_split_%zu_%zu_%zu_4",i+1,j%2?(size_t)8:(size_t)4,j<2?(size_t)4:(size_t)8]);
         }
         size_t index=pair_variant-79,S=index%2?8:4,N=index<2?32:16;id<MTLComputePipelineState>pipe=pipelines[index][c->rows-1];
         if(!pipe||pipe.maxTotalThreadsPerThreadgroup<S*32)return -1;
-        termite_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
-        id<MTLComputeCommandEncoder>e=termite_metal_tracked_compute_command_encoder_for(r->active_frame_cb,TERMITE_METAL_COMPUTE_SOURCE_DENSE_LINEAR);if(!e)return -1;
-        termite_metal_linear_params p={(uint32_t)c->rows,(uint32_t)c->in_dim,(uint32_t)c->out_dim,0};[e setComputePipelineState:pipe];[e setBuffer:c->input offset:0 atIndex:0];[e setBuffer:r->linear_weight_buffers[0] offset:0 atIndex:1];[e setBuffer:r->linear_bias_buffers[0] offset:0 atIndex:2];[e setBuffer:c->output offset:0 atIndex:3];[e setBytes:&p length:sizeof(p) atIndex:4];[e setThreadgroupMemoryLength:S*8*N*sizeof(float) atIndex:0];[e dispatchThreadgroups:MTLSizeMake((c->out_dim+N-1)/N,1,1) threadsPerThreadgroup:MTLSizeMake(S*32,1,1)];[e endEncoding];return 0;
+        antfly_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
+        id<MTLComputeCommandEncoder>e=antfly_metal_tracked_compute_command_encoder_for(r->active_frame_cb,ANTFLY_METAL_COMPUTE_SOURCE_DENSE_LINEAR);if(!e)return -1;
+        antfly_metal_linear_params p={(uint32_t)c->rows,(uint32_t)c->in_dim,(uint32_t)c->out_dim,0};[e setComputePipelineState:pipe];[e setBuffer:c->input offset:0 atIndex:0];[e setBuffer:r->linear_weight_buffers[0] offset:0 atIndex:1];[e setBuffer:r->linear_bias_buffers[0] offset:0 atIndex:2];[e setBuffer:c->output offset:0 atIndex:3];[e setBytes:&p length:sizeof(p) atIndex:4];[e setThreadgroupMemoryLength:S*8*N*sizeof(float) atIndex:0];[e dispatchThreadgroups:MTLSizeMake((c->out_dim+N-1)/N,1,1) threadsPerThreadgroup:MTLSizeMake(S*32,1,1)];[e endEncoding];return 0;
     }
     if(pair_variant==76){size_t saved=pair_variant;pair_variant=52;int rc=ocr_pair_encode_candidate(c);pair_variant=saved;return rc;}
     if(pair_variant>=73&&pair_variant<=78){
-        static id<MTLComputePipelineState>pipelines[5];termite_metal_decode_runtime*r=pair_runtime;
+        static id<MTLComputePipelineState>pipelines[5];antfly_metal_decode_runtime*r=pair_runtime;
         if(!pipelines[0]){MTLCompileOptions*o=[MTLCompileOptions new];o.languageVersion=MTLLanguageVersion4_0;o.mathMode=MTLMathModeSafe;NSError*err=nil;
           id<MTLLibrary>lib=[r->device newLibraryWithSource:pair_decode_nax_source() options:o error:&err];if(!lib){fprintf(stderr,"decode NAX: %s\n",err.localizedDescription.UTF8String);return -1;}
-          const size_t ns[5]={16,32,64,32,64},sgs[5]={1,1,1,2,4};for(size_t i=0;i<5;i++)pipelines[i]=termite_metal_make_pipeline(r->device,lib,[NSString stringWithFormat:@"pair_decode_nax16_%zu_%zu",ns[i],sgs[i]]);
+          const size_t ns[5]={16,32,64,32,64},sgs[5]={1,1,1,2,4};for(size_t i=0;i<5;i++)pipelines[i]=antfly_metal_make_pipeline(r->device,lib,[NSString stringWithFormat:@"pair_decode_nax16_%zu_%zu",ns[i],sgs[i]]);
         }
         size_t index=pair_variant<=75?pair_variant-73:pair_variant-74,N=index==0?16:index==1||index==3?32:64,SG=index<3?1:index==3?2:4;id<MTLComputePipelineState>pipe=pipelines[index];
         if(!pipe||pipe.maxTotalThreadsPerThreadgroup<SG*32)return -1;
-        termite_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
-        id<MTLComputeCommandEncoder>e=termite_metal_tracked_compute_command_encoder_for(r->active_frame_cb,TERMITE_METAL_COMPUTE_SOURCE_DENSE_LINEAR);if(!e)return -1;
-        termite_metal_linear_params p={(uint32_t)c->rows,(uint32_t)c->in_dim,(uint32_t)c->out_dim,0};[e setComputePipelineState:pipe];[e setBuffer:c->input offset:0 atIndex:0];[e setBuffer:r->linear_weight_buffers[0] offset:0 atIndex:1];[e setBuffer:r->linear_bias_buffers[0] offset:0 atIndex:2];[e setBuffer:c->output offset:0 atIndex:3];[e setBytes:&p length:sizeof(p) atIndex:4];[e dispatchThreadgroups:MTLSizeMake((c->out_dim+N-1)/N,1,1) threadsPerThreadgroup:MTLSizeMake(SG*32,1,1)];[e endEncoding];return 0;
+        antfly_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
+        id<MTLComputeCommandEncoder>e=antfly_metal_tracked_compute_command_encoder_for(r->active_frame_cb,ANTFLY_METAL_COMPUTE_SOURCE_DENSE_LINEAR);if(!e)return -1;
+        antfly_metal_linear_params p={(uint32_t)c->rows,(uint32_t)c->in_dim,(uint32_t)c->out_dim,0};[e setComputePipelineState:pipe];[e setBuffer:c->input offset:0 atIndex:0];[e setBuffer:r->linear_weight_buffers[0] offset:0 atIndex:1];[e setBuffer:r->linear_bias_buffers[0] offset:0 atIndex:2];[e setBuffer:c->output offset:0 atIndex:3];[e setBytes:&p length:sizeof(p) atIndex:4];[e dispatchThreadgroups:MTLSizeMake((c->out_dim+N-1)/N,1,1) threadsPerThreadgroup:MTLSizeMake(SG*32,1,1)];[e endEncoding];return 0;
     }
     if(pair_variant>=70&&pair_variant<=72){
-        termite_metal_decode_runtime*r=pair_runtime;size_t columns=pair_variant==70?(c->rows<=4?2:4):c->out_dim==16?16:c->out_dim==32?32:pair_variant==71?32:64,threads=pair_variant==70?32:columns/8*32;
+        antfly_metal_decode_runtime*r=pair_runtime;size_t columns=pair_variant==70?(c->rows<=4?2:4):c->out_dim==16?16:c->out_dim==32?32:pair_variant==71?32:64,threads=pair_variant==70?32:columns/8*32;
         id<MTLComputePipelineState>pipe=nil;
         if(pair_variant==70)pipe=r->lightonocr3_tiled_pipelines[c->rows];
         else{static id<MTLComputePipelineState>pipelines[3];if(!pipelines[0]){MTLCompileOptions*o=[MTLCompileOptions new];o.languageVersion=MTLLanguageVersion4_0;o.mathMode=MTLMathModeFast;NSError*err=nil;
             id<MTLLibrary>lib=[r->device newLibraryWithSource:pair_decode_mma_source() options:o error:&err];if(!lib){fprintf(stderr,"decode MMA: %s\n",err.localizedDescription.UTF8String);return -1;}
-            for(size_t i=0;i<3;i++)pipelines[i]=termite_metal_make_pipeline(r->device,lib,[NSString stringWithFormat:@"pair_decode_mma%zu",2ul<<i]);}
+            for(size_t i=0;i<3;i++)pipelines[i]=antfly_metal_make_pipeline(r->device,lib,[NSString stringWithFormat:@"pair_decode_mma%zu",2ul<<i]);}
             pipe=pipelines[columns==16?0:columns==32?1:2];}
         if(!pipe||pipe.maxTotalThreadsPerThreadgroup<threads)return -1;
-        termite_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
-        id<MTLComputeCommandEncoder>e=termite_metal_tracked_compute_command_encoder_for(r->active_frame_cb,TERMITE_METAL_COMPUTE_SOURCE_DENSE_LINEAR);if(!e)return -1;
-        termite_metal_linear_params p={(uint32_t)c->rows,(uint32_t)c->in_dim,(uint32_t)c->out_dim,0};[e setComputePipelineState:pipe];[e setBuffer:c->input offset:0 atIndex:0];[e setBuffer:r->linear_weight_buffers[0] offset:0 atIndex:1];[e setBuffer:r->linear_bias_buffers[0] offset:0 atIndex:2];[e setBuffer:c->output offset:0 atIndex:3];[e setBytes:&p length:sizeof(p) atIndex:4];[e dispatchThreadgroups:MTLSizeMake((c->out_dim+columns-1)/columns,1,1) threadsPerThreadgroup:MTLSizeMake(threads,1,1)];[e endEncoding];return 0;
+        antfly_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
+        id<MTLComputeCommandEncoder>e=antfly_metal_tracked_compute_command_encoder_for(r->active_frame_cb,ANTFLY_METAL_COMPUTE_SOURCE_DENSE_LINEAR);if(!e)return -1;
+        antfly_metal_linear_params p={(uint32_t)c->rows,(uint32_t)c->in_dim,(uint32_t)c->out_dim,0};[e setComputePipelineState:pipe];[e setBuffer:c->input offset:0 atIndex:0];[e setBuffer:r->linear_weight_buffers[0] offset:0 atIndex:1];[e setBuffer:r->linear_bias_buffers[0] offset:0 atIndex:2];[e setBuffer:c->output offset:0 atIndex:3];[e setBytes:&p length:sizeof(p) atIndex:4];[e dispatchThreadgroups:MTLSizeMake((c->out_dim+columns-1)/columns,1,1) threadsPerThreadgroup:MTLSizeMake(threads,1,1)];[e endEncoding];return 0;
     }
     if(pair_variant>=64&&pair_variant<=68){
         const size_t saved=pair_variant;pair_variant=saved==64?41:saved==65?44:saved==66?55:saved==67?54:6;
         int rc=ocr_pair_encode_candidate(c);pair_variant=saved;return rc;
     }
     if(pair_variant==69){
-        termite_metal_decode_runtime*r=pair_runtime;size_t S=c->out_dim==16?8:16,N=c->out_dim==16?16:32;
+        antfly_metal_decode_runtime*r=pair_runtime;size_t S=c->out_dim==16?8:16,N=c->out_dim==16?16:32;
         id<MTLComputePipelineState>pipe=N==16?r->lightonocr3_prefill_gate8_16:r->lightonocr3_prefill_gate16_32;
         if(!pipe||pipe.maxTotalThreadsPerThreadgroup<S*32)return -1;
-        termite_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
-        id<MTLComputeCommandEncoder>e=termite_metal_tracked_compute_command_encoder_for(r->active_frame_cb,TERMITE_METAL_COMPUTE_SOURCE_DENSE_LINEAR);if(!e)return -1;
-        termite_metal_linear_params p={(uint32_t)c->rows,(uint32_t)c->in_dim,(uint32_t)c->out_dim,0};
+        antfly_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
+        id<MTLComputeCommandEncoder>e=antfly_metal_tracked_compute_command_encoder_for(r->active_frame_cb,ANTFLY_METAL_COMPUTE_SOURCE_DENSE_LINEAR);if(!e)return -1;
+        antfly_metal_linear_params p={(uint32_t)c->rows,(uint32_t)c->in_dim,(uint32_t)c->out_dim,0};
         [e setComputePipelineState:pipe];[e setBuffer:c->input offset:0 atIndex:0];[e setBuffer:r->linear_weight_buffers[0] offset:0 atIndex:1];[e setBuffer:r->linear_bias_buffers[0] offset:0 atIndex:2];[e setBuffer:c->output offset:0 atIndex:3];[e setBytes:&p length:sizeof(p) atIndex:4];[e setThreadgroupMemoryLength:S*8*N*4 atIndex:0];[e dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(S*32,1,1)];[e endEncoding];return 0;
     }
     if(pair_variant>=56&&pair_variant<=62){
-        static id<MTLComputePipelineState>pipelines[7];termite_metal_decode_runtime*r=pair_runtime;
+        static id<MTLComputePipelineState>pipelines[7];antfly_metal_decode_runtime*r=pair_runtime;
         if(!pipelines[0]){MTLCompileOptions*o=[MTLCompileOptions new];o.languageVersion=MTLLanguageVersion4_0;o.mathMode=MTLMathModeSafe;NSError*err=nil;
-            id<MTLLibrary>lib=[r->device newLibraryWithSource:[termite_metal_tensor_program_source() stringByAppendingString:pair_prefill_source()] options:o error:&err];
+            id<MTLLibrary>lib=[r->device newLibraryWithSource:[antfly_metal_tensor_program_source() stringByAppendingString:pair_prefill_source()] options:o error:&err];
             if(!lib){fprintf(stderr,"prefill TG: %s\n",err.localizedDescription.UTF8String);return -1;}
-            for(size_t i=0;i<7;i++)pipelines[i]=termite_metal_make_pipeline(r->device,lib,[NSString stringWithFormat:@"pair_prefill_gate%zu_%zu_%zu",i<3?4ul<<i:8ul<<((i-3)%2),i<3?16ul:32ul,i<5?8ul:16ul]);
+            for(size_t i=0;i<7;i++)pipelines[i]=antfly_metal_make_pipeline(r->device,lib,[NSString stringWithFormat:@"pair_prefill_gate%zu_%zu_%zu",i<3?4ul<<i:8ul<<((i-3)%2),i<3?16ul:32ul,i<5?8ul:16ul]);
         }
         size_t index=pair_variant-56,S=index<3?4ul<<index:8ul<<((index-3)%2),N=index<3?16:32,M=index<5?8:16;id<MTLComputePipelineState>pipe=pipelines[index];
         if(!pipe||pipe.maxTotalThreadsPerThreadgroup<S*32||S*M*N*4>r->device.maxThreadgroupMemoryLength)return -1;
-        termite_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
-        id<MTLComputeCommandEncoder>e=termite_metal_tracked_compute_command_encoder_for(r->active_frame_cb,TERMITE_METAL_COMPUTE_SOURCE_DENSE_LINEAR);if(!e)return -1;
-        termite_metal_linear_params p={(uint32_t)c->rows,(uint32_t)c->in_dim,(uint32_t)c->out_dim,0};
+        antfly_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
+        id<MTLComputeCommandEncoder>e=antfly_metal_tracked_compute_command_encoder_for(r->active_frame_cb,ANTFLY_METAL_COMPUTE_SOURCE_DENSE_LINEAR);if(!e)return -1;
+        antfly_metal_linear_params p={(uint32_t)c->rows,(uint32_t)c->in_dim,(uint32_t)c->out_dim,0};
         [e setComputePipelineState:pipe];[e setBuffer:c->input offset:0 atIndex:0];[e setBuffer:r->linear_weight_buffers[0] offset:0 atIndex:1];[e setBuffer:r->linear_bias_buffers[0] offset:0 atIndex:2];[e setBuffer:c->output offset:0 atIndex:3];[e setBytes:&p length:sizeof(p) atIndex:4];[e setThreadgroupMemoryLength:S*M*N*4 atIndex:0];
         [e dispatchThreadgroups:MTLSizeMake((c->out_dim+N-1)/N,(c->rows+M-1)/M,1) threadsPerThreadgroup:MTLSizeMake(S*32,1,1)];[e endEncoding];return 0;
     }
     if(pair_variant>=52&&pair_variant<=55){
-        termite_metal_decode_runtime*r=pair_runtime;
+        antfly_metal_decode_runtime*r=pair_runtime;
         id<MTLComputePipelineState>pipe=pair_variant==52?r->lightonocr3_mpp_f32_pipeline:pair_variant==53?r->lightonocr3_mpp_f32_n32_pipeline:pair_variant==54?r->lightonocr3_mpp_small_tile_pipeline:r->lightonocr3_mpp_four_row_pipeline;
         size_t tm=pair_variant==52?32:pair_variant==53?64:8,tn=pair_variant==52?64:pair_variant==55?16:32,threads=pair_variant>=54?32:128;
         if(!pipe||pipe.maxTotalThreadsPerThreadgroup<threads)return -1;
-        termite_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
-        id<MTLComputeCommandEncoder>e=termite_metal_tracked_compute_command_encoder_for(r->active_frame_cb,TERMITE_METAL_COMPUTE_SOURCE_DENSE_LINEAR);if(!e)return -1;
-        termite_metal_linear_params p={(uint32_t)c->rows,(uint32_t)c->in_dim,(uint32_t)c->out_dim,0};
+        antfly_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
+        id<MTLComputeCommandEncoder>e=antfly_metal_tracked_compute_command_encoder_for(r->active_frame_cb,ANTFLY_METAL_COMPUTE_SOURCE_DENSE_LINEAR);if(!e)return -1;
+        antfly_metal_linear_params p={(uint32_t)c->rows,(uint32_t)c->in_dim,(uint32_t)c->out_dim,0};
         [e setComputePipelineState:pipe];[e setBuffer:c->input offset:0 atIndex:0];[e setBuffer:r->linear_weight_buffers[0] offset:0 atIndex:1];[e setBuffer:r->linear_bias_buffers[0] offset:0 atIndex:2];[e setBuffer:c->output offset:0 atIndex:3];[e setBytes:&p length:sizeof(p) atIndex:4];
         [e dispatchThreadgroups:MTLSizeMake((c->out_dim+tn-1)/tn,(c->rows+tm-1)/tm,1) threadsPerThreadgroup:MTLSizeMake(threads,1,1)];[e endEncoding];return 0;
     }
-    termite_metal_decode_runtime *r = pair_runtime;
+    antfly_metal_decode_runtime *r = pair_runtime;
     if (pair_variant >= 45 && pair_variant <= 47) {
         if (!pair_tg_library) {
             MTLCompileOptions *opt = [MTLCompileOptions new];
@@ -1030,17 +1030,17 @@ static int ocr_pair_encode_candidate(OCRPairCase *c) {
         const size_t index = pair_variant - 45, splits = index == 2 ? 16 : 8, columns = index == 1 ? 32 : 16;
         id<MTLComputePipelineState> pipe = pair_tg_projections[index];
         if (!pipe) {
-            pipe = termite_metal_make_pipeline(
+            pipe = antfly_metal_make_pipeline(
                 r->device, pair_tg_library, [NSString stringWithFormat:@"tg_proj%zu_%zu", splits, columns]);
             pair_tg_projections[index] = pipe;
         }
         if (!pipe || pipe.maxTotalThreadsPerThreadgroup < splits * 32)
             return -1;
-        id<MTLComputeCommandEncoder> e = termite_metal_tracked_compute_command_encoder_for(
-            r->active_frame_cb, TERMITE_METAL_COMPUTE_SOURCE_OTHER);
+        id<MTLComputeCommandEncoder> e = antfly_metal_tracked_compute_command_encoder_for(
+            r->active_frame_cb, ANTFLY_METAL_COMPUTE_SOURCE_OTHER);
         if (!e)
             return -1;
-        termite_metal_linear_params p = {(uint32_t)c->rows, (uint32_t)c->in_dim, (uint32_t)c->out_dim, 0};
+        antfly_metal_linear_params p = {(uint32_t)c->rows, (uint32_t)c->in_dim, (uint32_t)c->out_dim, 0};
         [e setComputePipelineState:pipe];
         [e setBuffer:c->input offset:0 atIndex:0];
         [e setBuffer:r->linear_weight_buffers[0] offset:0 atIndex:1];
@@ -1074,16 +1074,16 @@ static int ocr_pair_encode_candidate(OCRPairCase *c) {
         if (!pipe) {
             NSString *name = [NSString
                 stringWithFormat:@"%s%zu_%zu_%zu", (v < 3 || v == 9) ? "tile" : "proj", c->rows, sn, tm];
-            pipe = termite_metal_make_pipeline(r->device, pair_vector_library, name);
+            pipe = antfly_metal_make_pipeline(r->device, pair_vector_library, name);
             pair_vector_tiles[v][c->rows - 2] = pipe;
         }
         if (!pipe || pipe.maxTotalThreadsPerThreadgroup < 128)
             return -1;
-        id<MTLComputeCommandEncoder> e = termite_metal_tracked_compute_command_encoder_for(
-            r->active_frame_cb, TERMITE_METAL_COMPUTE_SOURCE_OTHER);
+        id<MTLComputeCommandEncoder> e = antfly_metal_tracked_compute_command_encoder_for(
+            r->active_frame_cb, ANTFLY_METAL_COMPUTE_SOURCE_OTHER);
         if (!e)
             return -1;
-        termite_metal_linear_params p = {(uint32_t)c->rows, (uint32_t)c->in_dim, (uint32_t)c->out_dim, 0};
+        antfly_metal_linear_params p = {(uint32_t)c->rows, (uint32_t)c->in_dim, (uint32_t)c->out_dim, 0};
         [e setComputePipelineState:pipe];
         [e setBuffer:c->input offset:0 atIndex:0];
         [e setBuffer:r->linear_weight_buffers[0] offset:0 atIndex:1];
@@ -1116,9 +1116,9 @@ static int ocr_pair_encode_candidate(OCRPairCase *c) {
                 fprintf(stderr, "TG gate: %s\n", err.localizedDescription.UTF8String);
                 return -1;
             }
-            pair_tg4 = termite_metal_make_pipeline(r->device, pair_tg_library, @"tg_gate4_16");
-            pair_tg2 = termite_metal_make_pipeline(r->device, pair_tg_library, @"tg_gate2_16");
-            pair_tg32 = termite_metal_make_pipeline(r->device, pair_tg_library, @"tg_gate4_32");
+            pair_tg4 = antfly_metal_make_pipeline(r->device, pair_tg_library, @"tg_gate4_16");
+            pair_tg2 = antfly_metal_make_pipeline(r->device, pair_tg_library, @"tg_gate2_16");
+            pair_tg32 = antfly_metal_make_pipeline(r->device, pair_tg_library, @"tg_gate4_32");
         }
         id<MTLComputePipelineState> pipe = pair_variant == 33   ? pair_tg4
                                            : pair_variant == 34 ? pair_tg2
@@ -1126,11 +1126,11 @@ static int ocr_pair_encode_candidate(OCRPairCase *c) {
         const size_t splits = pair_variant == 34 ? 2 : 4, columns = pair_variant == 35 ? 32 : 16;
         if (!pipe || pipe.maxTotalThreadsPerThreadgroup < splits * 32)
             return -1;
-        id<MTLComputeCommandEncoder> e = termite_metal_tracked_compute_command_encoder_for(
-            r->active_frame_cb, TERMITE_METAL_COMPUTE_SOURCE_OTHER);
+        id<MTLComputeCommandEncoder> e = antfly_metal_tracked_compute_command_encoder_for(
+            r->active_frame_cb, ANTFLY_METAL_COMPUTE_SOURCE_OTHER);
         if (!e)
             return -1;
-        termite_metal_linear_params p = {(uint32_t)c->rows, (uint32_t)c->in_dim, (uint32_t)c->out_dim, 0};
+        antfly_metal_linear_params p = {(uint32_t)c->rows, (uint32_t)c->in_dim, (uint32_t)c->out_dim, 0};
         [e setComputePipelineState:pipe];
         [e setBuffer:c->input offset:0 atIndex:0];
         [e setBuffer:r->linear_weight_buffers[0] offset:0 atIndex:1];
@@ -1157,9 +1157,9 @@ static int ocr_pair_encode_candidate(OCRPairCase *c) {
             fprintf(stderr, "stream gate: %s\n", error.localizedDescription.UTF8String);
             return -1;
         }
-        pair_stream_gate = termite_metal_make_pipeline(r->device, pair_stream_gate_library, @"gate4");
-        pair_vec2 = termite_metal_make_pipeline(r->device, pair_stream_gate_library, @"pair_vec2");
-        pair_vec3 = termite_metal_make_pipeline(r->device, pair_stream_gate_library, @"pair_vec3");
+        pair_stream_gate = antfly_metal_make_pipeline(r->device, pair_stream_gate_library, @"gate4");
+        pair_vec2 = antfly_metal_make_pipeline(r->device, pair_stream_gate_library, @"pair_vec2");
+        pair_vec3 = antfly_metal_make_pipeline(r->device, pair_stream_gate_library, @"pair_vec3");
     }
     if (pair_variant == 3 || pair_variant == 4 || pair_variant == 5 || pair_variant == 12 ||
         pair_variant == 13 || pair_variant == 15 || pair_variant == 16) {
@@ -1175,9 +1175,9 @@ static int ocr_pair_encode_candidate(OCRPairCase *c) {
                 fprintf(stderr, "candidate: %s\n", error.localizedDescription.UTF8String);
                 return -1;
             }
-            pair_norm = termite_metal_make_pipeline(r->device, pair_variant_library, @"pair_norm");
-            pair_segment8 = termite_metal_make_pipeline(r->device, pair_variant_library, @"segment_8");
-            pair_segment16 = termite_metal_make_pipeline(r->device, pair_variant_library, @"segment_16");
+            pair_norm = antfly_metal_make_pipeline(r->device, pair_variant_library, @"pair_norm");
+            pair_segment8 = antfly_metal_make_pipeline(r->device, pair_variant_library, @"segment_8");
+            pair_segment16 = antfly_metal_make_pipeline(r->device, pair_variant_library, @"segment_16");
         }
     }
     if ((pair_variant == 17 || pair_variant == 19) && !pair_gate_library) {
@@ -1194,7 +1194,7 @@ static int ocr_pair_encode_candidate(OCRPairCase *c) {
                                                  withString:pair_variant == 17 ? @"G(8)" : @"G(64)"];
         NSError *error = nil;
         pair_gate_library = [r->device
-            newLibraryWithSource:[termite_metal_tensor_program_source() stringByAppendingString:extra]
+            newLibraryWithSource:[antfly_metal_tensor_program_source() stringByAppendingString:extra]
                          options:options
                            error:&error];
         if (!pair_gate_library) {
@@ -1202,25 +1202,25 @@ static int ocr_pair_encode_candidate(OCRPairCase *c) {
             return -1;
         }
         if (pair_variant == 17)
-            pair_gate8 = termite_metal_make_pipeline(r->device, pair_gate_library, @"pair_gate8");
+            pair_gate8 = antfly_metal_make_pipeline(r->device, pair_gate_library, @"pair_gate8");
         else
-            pair_gate64 = termite_metal_make_pipeline(r->device, pair_gate_library, @"pair_gate64");
+            pair_gate64 = antfly_metal_make_pipeline(r->device, pair_gate_library, @"pair_gate64");
     }
     if (pair_variant == 12) {
         if (!pair_cached1024)
             pair_cached1024 =
-                termite_metal_make_pipeline(r->device, pair_variant_library, @"pair_cached_1024");
+                antfly_metal_make_pipeline(r->device, pair_variant_library, @"pair_cached_1024");
         if (!pair_cached2560)
             pair_cached2560 =
-                termite_metal_make_pipeline(r->device, pair_variant_library, @"pair_cached_2560");
+                antfly_metal_make_pipeline(r->device, pair_variant_library, @"pair_cached_2560");
     }
     if (pair_variant == 16 && !pair_packed)
-        pair_packed = termite_metal_make_pipeline(r->device, pair_variant_library, @"pair_packed");
+        pair_packed = antfly_metal_make_pipeline(r->device, pair_variant_library, @"pair_packed");
     if (pair_variant == 13 && !pair_exact)
-        pair_exact = termite_metal_make_pipeline(r->device, pair_variant_library, @"pair_exact");
+        pair_exact = antfly_metal_make_pipeline(r->device, pair_variant_library, @"pair_exact");
     if (pair_variant == 15 && !pair_stream_bfloat)
         pair_stream_bfloat =
-            termite_metal_make_pipeline(r->device, pair_variant_library, @"pair_stream_bfloat");
+            antfly_metal_make_pipeline(r->device, pair_variant_library, @"pair_stream_bfloat");
     if ((pair_variant == 7 || pair_variant == 28 || pair_variant == 30) && !pair_split_library) {
         MTLCompileOptions *opt = [MTLCompileOptions new];
         opt.languageVersion = MTLLanguageVersion4_0;
@@ -1233,8 +1233,8 @@ static int ocr_pair_encode_candidate(OCRPairCase *c) {
             fprintf(stderr, "candidate: %s\n", error.localizedDescription.UTF8String);
             return -1;
         }
-        pair_gate_split = termite_metal_make_pipeline(r->device, pair_split_library, @"fused16");
-        pair_gate_reduce = termite_metal_make_pipeline(r->device, pair_split_library, @"fusedreduce");
+        pair_gate_split = antfly_metal_make_pipeline(r->device, pair_split_library, @"fused16");
+        pair_gate_reduce = antfly_metal_make_pipeline(r->device, pair_split_library, @"fusedreduce");
     }
     if ((pair_variant == 15 && !pair_stream_bfloat) ||
         (pair_variant == 12 && (!pair_cached1024 || !pair_cached2560)) ||
@@ -1286,7 +1286,7 @@ static int ocr_pair_encode_candidate(OCRPairCase *c) {
                               (pair_variant == 29 || pair_variant == 31 || pair_variant == 32) ||
                               pair_variant == 24 || pair_variant == 25) ||
                              (pair_variant == 7 || pair_variant == 28 || pair_variant == 30))
-                                ? termite_metal_decode_gqa_split_scratch_for_encoding(r)
+                                ? antfly_metal_decode_gqa_split_scratch_for_encoding(r)
                                 : nil;
     size_t splits = pair_variant == 30   ? 2
                     : pair_variant == 31 ? 4
@@ -1306,11 +1306,11 @@ static int ocr_pair_encode_candidate(OCRPairCase *c) {
          scratch.length < splits * c->rows * c->out_dim * 4 *
                               ((pair_variant == 7 || pair_variant == 28 || pair_variant == 30) ? 2 : 1)))
         return -1;
-    id<MTLComputeCommandEncoder> e = termite_metal_tracked_compute_command_encoder_for(
-        r->active_frame_cb, TERMITE_METAL_COMPUTE_SOURCE_OTHER);
+    id<MTLComputeCommandEncoder> e = antfly_metal_tracked_compute_command_encoder_for(
+        r->active_frame_cb, ANTFLY_METAL_COMPUTE_SOURCE_OTHER);
     if (!e)
         return -1;
-    termite_metal_linear_params p = {(uint32_t)c->rows, (uint32_t)c->in_dim, (uint32_t)c->out_dim,
+    antfly_metal_linear_params p = {(uint32_t)c->rows, (uint32_t)c->in_dim, (uint32_t)c->out_dim,
                                      (uint32_t)splits};
     if (pair_variant == 26 || pair_variant == 27) {
         [e setComputePipelineState:selected];
@@ -1356,7 +1356,7 @@ static int ocr_pair_encode_candidate(OCRPairCase *c) {
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else if (pair_variant == 3 || pair_variant == 9 || pair_variant == 10 || pair_variant == 11 ||
                pair_variant == 12) {
-        termite_metal_apply_row_norm_params np = {(uint32_t)c->rows, (uint32_t)c->in_dim, 1e-6f};
+        antfly_metal_apply_row_norm_params np = {(uint32_t)c->rows, (uint32_t)c->in_dim, 1e-6f};
         [e setComputePipelineState:pair_variant == 12
                                        ? (c->in_dim == 1024 ? pair_cached1024 : pair_cached2560)
                                    : pair_variant == 3 ? pair_norm
@@ -1432,7 +1432,7 @@ static int ocr_pair_encode_candidate(OCRPairCase *c) {
              atIndex:2];
         [e setBuffer:c->output offset:0 atIndex:3];
         if (pair_variant == 6) {
-            termite_metal_apply_linear_params sp = {(uint32_t)c->in_dim, (uint32_t)c->out_dim};
+            antfly_metal_apply_linear_params sp = {(uint32_t)c->in_dim, (uint32_t)c->out_dim};
             [e setBytes:&sp length:sizeof(sp) atIndex:4];
         } else if ((pair_variant == 2 || pair_variant == 8 ||
                     (pair_variant == 29 || pair_variant == 31 || pair_variant == 32) || pair_variant == 24 ||
@@ -1492,15 +1492,15 @@ int ocr_pair_flush(size_t mib) {
                 fprintf(stderr, "cache flush: %s\n", error.localizedDescription.UTF8String);
                 return -1;
             }
-            pair_norm = termite_metal_make_pipeline(pair_runtime->device, pair_variant_library, @"pair_norm");
+            pair_norm = antfly_metal_make_pipeline(pair_runtime->device, pair_variant_library, @"pair_norm");
             pair_segment8 =
-                termite_metal_make_pipeline(pair_runtime->device, pair_variant_library, @"segment_8");
+                antfly_metal_make_pipeline(pair_runtime->device, pair_variant_library, @"segment_8");
             pair_segment16 =
-                termite_metal_make_pipeline(pair_runtime->device, pair_variant_library, @"segment_16");
+                antfly_metal_make_pipeline(pair_runtime->device, pair_variant_library, @"segment_16");
         }
         if (!pair_flush_pipeline)
             pair_flush_pipeline =
-                termite_metal_make_pipeline(pair_runtime->device, pair_variant_library, @"pair_flush");
+                antfly_metal_make_pipeline(pair_runtime->device, pair_variant_library, @"pair_flush");
         size_t bytes = mib * 1024 * 1024;
         if (!pair_flush_buffer || pair_flush_buffer.length != bytes)
             pair_flush_buffer = [pair_runtime->device newBufferWithLength:bytes
@@ -1526,39 +1526,39 @@ int ocr_pair_flush(size_t mib) {
 uint64_t ocr_pair_run(void *handle) {
     @autoreleasepool {
         OCRPairCase *c = (__bridge OCRPairCase *)handle;
-        termite_metal_decode_runtime *r = pair_runtime;
-        if (!c || !r || termite_metal_decode_runtime_begin_frame(r))
+        antfly_metal_decode_runtime *r = pair_runtime;
+        if (!c || !r || antfly_metal_decode_runtime_begin_frame(r))
             return 0;
         int rc = 0;
         if (ocr_pair_candidate_applies(handle))
             rc = ocr_pair_encode_candidate(c);
         else if (c->kind == 0)
             rc = c->rows == 1
-                     ? termite_metal_decode_runtime_apply_linear_device(r, 0, (__bridge void *)c->input, 0,
+                     ? antfly_metal_decode_runtime_apply_linear_device(r, 0, (__bridge void *)c->input, 0,
                                                                         c->in_dim, c->out_dim,
                                                                         (__bridge void *)c->output, 0)
-                     : termite_metal_decode_runtime_apply_linear_multi_row_device(
+                     : antfly_metal_decode_runtime_apply_linear_multi_row_device(
                            r, 0, (__bridge void *)c->input, 0, c->rows, c->in_dim, c->out_dim,
                            (__bridge void *)c->output, 0);
         else if (c->kind == 1)
-            rc = termite_metal_decode_runtime_apply_rms_norm_rows_device(
+            rc = antfly_metal_decode_runtime_apply_rms_norm_rows_device(
                 r, 0, (__bridge void *)c->input, 0, c->rows, c->in_dim, 1e-6f, (__bridge void *)c->output, 0);
         else if (c->kind == 3) {
-            if (termite_metal_decode_runtime_should_apply_bf16_gate_up(r, 0, 1, 0, c->rows, c->in_dim,
+            if (antfly_metal_decode_runtime_should_apply_bf16_gate_up(r, 0, 1, 0, c->rows, c->in_dim,
                                                                        c->out_dim))
-                rc = termite_metal_decode_runtime_apply_bf16_gate_up_device(
+                rc = antfly_metal_decode_runtime_apply_bf16_gate_up_device(
                     r, 0, 1, (__bridge void *)c->input, 0, c->rows, c->in_dim, c->out_dim,
                     (__bridge void *)c->output, 0);
             else {
-                rc = termite_metal_decode_runtime_apply_linear_multi_row_device(
+                rc = antfly_metal_decode_runtime_apply_linear_multi_row_device(
                     r, 0, (__bridge void *)c->input, 0, c->rows, c->in_dim, c->out_dim,
                     (__bridge void *)c->gates, 0);
                 if (!rc)
-                    rc = termite_metal_decode_runtime_apply_linear_multi_row_device(
+                    rc = antfly_metal_decode_runtime_apply_linear_multi_row_device(
                         r, 1, (__bridge void *)c->input, 0, c->rows, c->in_dim, c->out_dim,
                         (__bridge void *)c->state, 0);
                 if (!rc)
-                    rc = termite_metal_decode_runtime_apply_activation_multiply_device(
+                    rc = antfly_metal_decode_runtime_apply_activation_multiply_device(
                         r, 2, (__bridge void *)c->gates, 0, (__bridge void *)c->state, 0, c->rows, c->out_dim,
                         (__bridge void *)c->output, 0);
             }
@@ -1566,8 +1566,8 @@ uint64_t ocr_pair_run(void *handle) {
             // Same production kernel and launch used by the qualified prefill
             // selector; compare the recurrent stage independently of its core.
             uint32_t p[6] = {(uint32_t)c->rows, 16, (uint32_t)c->out_dim, 128, 4, 0};
-            id<MTLComputeCommandEncoder> e = termite_metal_tracked_compute_command_encoder_for(
-                r->active_frame_cb, TERMITE_METAL_COMPUTE_SOURCE_OTHER);
+            id<MTLComputeCommandEncoder> e = antfly_metal_tracked_compute_command_encoder_for(
+                r->active_frame_cb, ANTFLY_METAL_COMPUTE_SOURCE_OTHER);
             if (!e)
                 rc = -1;
             else {
@@ -1583,10 +1583,10 @@ uint64_t ocr_pair_run(void *handle) {
             }
         }
         if (rc) {
-            (void)termite_metal_decode_runtime_cancel_frame(r);
+            (void)antfly_metal_decode_runtime_cancel_frame(r);
             return 0;
         }
-        if (termite_metal_decode_runtime_submit_frame(r) || termite_metal_decode_runtime_wait_frame(r))
+        if (antfly_metal_decode_runtime_submit_frame(r) || antfly_metal_decode_runtime_wait_frame(r))
             return 0;
         return r->last_frame_gpu_nanos;
     }
@@ -1603,7 +1603,7 @@ void ocr_pair_release(void *handle) {
 }
 void ocr_pair_shutdown(void) {
     if (pair_runtime) {
-        termite_metal_decode_runtime_destroy(pair_runtime);
+        antfly_metal_decode_runtime_destroy(pair_runtime);
         pair_runtime = NULL;
     }
 }

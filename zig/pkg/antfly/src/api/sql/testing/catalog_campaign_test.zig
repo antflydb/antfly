@@ -400,7 +400,11 @@ const Owner = struct {
         // source adoption and root publication still execute native commands
         // and obtain the receiver's verified source/candidate proof.
         _ = try self.apply(.{ .initialize_metadata_incarnation = activation.incarnation });
-        const bytes = try std.json.Stringify.valueAlloc(a, activation, .{});
+        // The decoder floor covers DATABASE/SCHEMA drops, which retire their
+        // scope; relation reconciliation keeps proving its own version.
+        var decoders = activation;
+        decoders.version = @max(activation.version, @import("../../../metadata/topology_protocol.zig").sql_scope_retirement_version);
+        const bytes = try std.json.Stringify.valueAlloc(a, decoders, .{});
         defer a.free(bytes);
         _ = try self.apply(.{ .activate_topology_protocol = bytes });
         try self.settlePublication();
@@ -527,6 +531,25 @@ const Owner = struct {
                 break :blk try std.json.Stringify.valueAlloc(a, found, .{});
             },
             .snapshot => try @import("../../../system_catalog/operations.zig").snapshotJson(self, a, context),
+            // DROP DATABASE/SCHEMA retire their scope through the metadata
+            // owner, exactly as the production system catalog routes them.
+            .scope_retirement_prepare => |prepare| blk: {
+                if (!context.setting_admin) return error.Forbidden;
+                break :blk try self.store.prepareScopeRetirementManifestJsonWithContext(a, self.metadata_group_id, prepare, context);
+            },
+            .scope_retirement_submit => |submit| try @import("../../../system_catalog/operations.zig").submitScopeRetirement(self, a, context, submit),
+            .scope_retirement_work => |after| blk: {
+                if (!context.setting_admin or !context.schema_validation_authority) return error.Forbidden;
+                break :blk try self.store.scopeRetirementWorkJson(a, self.metadata_group_id, after);
+            },
+            .scope_retirement_manifest => |lookup| blk: {
+                if (!context.setting_admin or !context.schema_validation_authority) return error.Forbidden;
+                break :blk try self.store.scopeRetirementManifestJson(a, self.metadata_group_id, lookup);
+            },
+            .scope_retirement_observation => |query| blk: {
+                if (!context.setting_admin or !context.schema_validation_authority) return error.Forbidden;
+                break :blk try self.store.scopeRetirementObservationJson(a, self.metadata_group_id, query);
+            },
             else => return error.UnexpectedCatalogCall,
         };
         if (call == .mutate and self.lose_reply_once) {
@@ -547,6 +570,42 @@ fn request(a: A, handler: *handler_mod.AntflyApiHandler, sql: []const u8) !httpx
     var context = httpx.Context.init(a, std.testing.io, &input);
     defer context.deinit();
     return handler.executeSQL(&context);
+}
+
+/// Executes an original whose catalog effect may finish asynchronously. A
+/// DATABASE drop retires its scope through the background coordinator, so a
+/// pending receipt is driven through that lifecycle and must then recover as
+/// committed; the immediate reply only proves admission.
+fn executeOriginal(a: A, handler: *handler_mod.AntflyApiHandler, owner: *Owner, sql: []const u8, tag: ?[]const u8, admitted_index: *u64) !void {
+    var response = try request(a, handler, sql);
+    defer response.deinit();
+    admitted_index.* = owner.next_index;
+    if (response.status.code == 200) {
+        const result = try std.json.parseFromSlice(wire.SQLResponse, a, response.body.?, .{});
+        defer result.deinit();
+        if (tag) |expected| try std.testing.expectEqualStrings(expected, result.value.command_tag);
+        return;
+    }
+    if (response.status.code != 202) std.debug.print("SQL catalog campaign failure: {s}: {s}\n", .{ sql, response.body orelse "" });
+    try std.testing.expectEqual(@as(u16, 202), response.status.code);
+    const result = try std.json.parseFromSlice(wire.SQLResponse, a, response.body.?, .{});
+    defer result.deinit();
+    try std.testing.expectEqual(wire.SQLMutationOutcome.committed_pending, result.value.mutation_outcome.?);
+    const token = result.value.catalog_receipt.?.recovery_token;
+    const server = handler.api_server;
+    // This single-owner fixture is the standalone metadata leader that the
+    // background coordinator steps on.
+    server.cfg.deployment_mode = .standalone;
+    server.cfg.prepared_transaction_group_id = owner.metadata_group_id;
+    const context: operation.RequestContext = .{ .setting_admin = true, .schema_validation_authority = true };
+    for (0..64) |_| {
+        _ = try @import("../../scope_retirement_coordinator.zig").step(server, 0, context);
+        var receipt = try @import("../recovery/catalog_recovery.zig").recover(server, null, .{}, a, token);
+        defer receipt.deinit(a);
+        if (receipt.state == .committed) return;
+        try std.testing.expectEqual(.pending, receipt.state);
+    }
+    return error.TestScopeRetirementIncomplete;
 }
 
 fn execute(a: A, handler: *handler_mod.AntflyApiHandler, sql: []const u8, tag: ?[]const u8) !void {
@@ -675,8 +734,11 @@ test "httpx SQL catalog originals commit through native authority and recover to
         defer before.deinit();
         const prior_id = if (case.prior_name) |old| before.value.find(case.kind, parent(case.kind), old).?.id else null;
         const before_index = owner.next_index;
-        try execute(a, &handler, original.sql, case.command_tag);
-        try std.testing.expectEqual(before_index + @intFromBool(!case.unchanged), owner.next_index);
+        // Admission is one native proposal; a driven scope retirement adds
+        // its own lifecycle proposals afterwards.
+        var admitted_index: u64 = 0;
+        try executeOriginal(a, &handler, &owner, original.sql, case.command_tag, &admitted_index);
+        try std.testing.expectEqual(before_index + @intFromBool(!case.unchanged), admitted_index);
         try verify(a, &owner, case, prior_id);
         if (case.repeat_noop) {
             const index = owner.next_index;

@@ -1591,7 +1591,10 @@ test "reader solo-fit uses its source baseline once at cold, partial and full ca
     const page = memory.AdmissionAmounts{ .backend_scratch_bytes = solo_without_host_source - backend - other_host };
     const capped = memory.Limits{ .combined_limit_bytes = 17_750 * 1024 * 1024 };
     for ([_]usize{ 0, 1_073_741_824, source }) |prepaid| {
+        // Cache growth always checks live memory. This exercises admission
+        // policy, so it must not depend on the test host's free memory.
         var controller = memory.AdmissionController{};
+        controller.configureLiveMemoryForTesting(.{ .total_bytes = 64 << 30, .available_bytes = 64 << 30, .live_admission_policy = .explicit_process_envelope });
         defer controller.deinit();
         const owned = memory.AdmissionAmounts{ .backend_weight_bytes = backend, .host_weight_bytes = prepaid + other_host };
         var model = try controller.tryAcquire(.gpu, .{}, owned, false);

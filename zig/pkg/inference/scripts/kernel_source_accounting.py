@@ -150,7 +150,11 @@ def shader(text):
     # programs. Their complete maintained representation is device source.
     # Use the factory boundary, so braces in quoted Metal cannot end a span.
     factories = list(
-        re.finditer(r"(?m)^static NSString \*termite_metal_\w*source\(void\) \{", text)
+        # Revisions before the antfly rename spell factories termite_metal_*.
+        re.finditer(
+            r"(?m)^static NSString \*(?:antfly|termite)_metal_\w*source\(void\) \{",
+            text,
+        )
     )
     spans = [(match.start(), text.index("\n}", match.end()) + 2) for match in factories]
     # Native source-fragment owners expand inside the shader, while their C
@@ -161,7 +165,7 @@ def shader(text):
     for line in lines:
         offsets.append(offsets[-1] + len(line))
     for index, line in enumerate(lines):
-        if not line.startswith("#define TERMITE_MSL_"):
+        if not line.startswith(("#define ANTFLY_MSL_", "#define TERMITE_MSL_")):
             continue
         first = index
         while first > 0 and lines[first - 1].startswith("//"):
@@ -319,7 +323,17 @@ def account(root, baseline, candidate=None):
                 group = "authored_cuda_device"
             elif name.endswith(("/cuda/kernels.zig", "/cuda/launch_abi.zig")):
                 group = "authored_cuda_launch"
-            elif name.endswith(("/native_compute.zig", "/cuda/cuda_compute.zig")):
+            elif (
+                "/native/families/" in name
+                or "/cuda/families/" in name
+                or name.endswith(
+                    (
+                        "/native_compute.zig",
+                        "/cuda/cuda_compute.zig",
+                        "/cuda/gated_delta_core.zig",
+                    )
+                )
+            ):
                 group = "authored_cpu_and_result_ownership"
             elif "/src/tile/" in name or name.startswith("zig/lib/tile/"):
                 group = "authored_tile_program_owners"

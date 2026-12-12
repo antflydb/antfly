@@ -27,6 +27,7 @@
 // would produce an invalid transition.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const tokenizer_mod = @import("inference_tokenizer");
 
 /// Pre-decoded token byte table. Decodes all vocab tokens once so that
@@ -853,7 +854,7 @@ pub const GbnfGrammar = struct {
             for (rule.alternatives, ids) |alternative, *id| {
                 const bytes = alternative.elements[0].element.literal;
                 id.* = required.get(bytes).? orelse {
-                    std.log.warn("token_logprobs requires a standalone vocabulary token for value {s}", .{bytes});
+                    if (!builtin.is_test) std.log.warn("token_logprobs requires a standalone vocabulary token for value {s}", .{bytes});
                     return error.UnsupportedConstrainedProbabilities;
                 };
             }

@@ -35,7 +35,7 @@ const ChunkingForm: React.FC<ChunkingFormProps> = ({ fieldPrefix = "" }) => {
       <FormField
         control={control}
         name={`${prefix}provider`}
-        render={({ field }) => <input type="hidden" {...field} value="antfly" />}
+        render={({ field }) => <Input type="hidden" {...field} value="antfly" />}
       />
 
       <FormField

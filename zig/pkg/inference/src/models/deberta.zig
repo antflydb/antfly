@@ -65,7 +65,7 @@ pub const GlinerCountLayer = enum { count_lstm, count_lstm_v2 };
 /// session uses this same policy so its prepared encoder slots agree.
 pub fn glinerPrefersWeightMirrors(config: Config) bool {
     if (config.hidden_size < 1024 or !config.gliner_quantized_weights) return true;
-    return @import("antfly_platform").env.getenvBool("TERMITE_METAL_GLINER_LARGE_WEIGHT_MIRRORS");
+    return @import("antfly_platform").env.getenvBool("ANTFLY_METAL_GLINER_LARGE_WEIGHT_MIRRORS");
 }
 
 pub fn parseConfig(allocator: std.mem.Allocator, json_bytes: []const u8) !Config {

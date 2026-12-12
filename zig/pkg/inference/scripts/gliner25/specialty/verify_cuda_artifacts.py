@@ -33,9 +33,9 @@ from qualify_cuda_sanitizers import PII_KERNELS
 
 KERNELS = (
     *PII_KERNELS,
-    "termite_add_bias_relu_rows_f32",
-    "termite_linear_f32",
-    "termite_linear_f32_tiled",
+    "antfly_add_bias_relu_rows_f32",
+    "antfly_linear_f32",
+    "antfly_linear_f32_tiled",
 )
 IMAGES = (
     ("a100", "sm_80", "inference_cuda_kernels.fatbin"),

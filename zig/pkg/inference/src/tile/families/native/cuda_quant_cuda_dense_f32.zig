@@ -20,7 +20,7 @@ const Dot = @import("antfly_tile").native_projection.Dot;
 const dots = .{ .shared_tree = @import("antfly_tile").native_statistics.Tree.native(.{ .integer = "unsigned int", .lane = "tid", .threads = "blockDim.x", .barrier = "__syncthreads();", .planes = &.{.{ .partial = "partial", .value = "acc" }} }), .serial = (Dot{ .integer = "unsigned int", .index = "k", .end = "in_dim", .left = "input[row * in_dim + k]", .right = "weight[col * in_dim + k]" }).native(), .parallel = (Dot{ .integer = "unsigned int", .index = "i", .begin = "tid", .end = "in_dim", .step = "blockDim.x", .left = "input[row * in_dim + i]", .right = "weight[col * in_dim + i]" }).native() };
 
 pub const source_0 = program.render(
-    \\extern "C" __global__ void termite_linear_f32(ANTFLY_CUDA_LINEAR_F32_PARAMS) {
+    \\extern "C" __global__ void antfly_linear_f32(ANTFLY_CUDA_LINEAR_F32_PARAMS) {
     \\    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     \\    unsigned int total = rows * out_dim;
     \\    if (idx >= total) return;
@@ -31,7 +31,7 @@ pub const source_0 = program.render(
     \\    dst[idx] = acc;
     \\}
     \\
-    \\extern "C" __global__ void termite_linear_f32_tiled(ANTFLY_CUDA_LINEAR_F32_PARAMS) {
+    \\extern "C" __global__ void antfly_linear_f32_tiled(ANTFLY_CUDA_LINEAR_F32_PARAMS) {
     \\    unsigned int global = blockIdx.x;
     \\    unsigned int total = rows * out_dim;
     \\    if (global >= total) return;
@@ -47,7 +47,7 @@ pub const source_0 = program.render(
     \\
 , dots) ++
     \\#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    \\__device__ __forceinline__ float termite_rms_sum_tree_256_f32(float value, float* partial);
+    \\__device__ __forceinline__ float antfly_rms_sum_tree_256_f32(float value, float* partial);
     \\extern "C" __global__ void antfly_linear_f32_tree_k2816(ANTFLY_CUDA_LINEAR_F32_PARAMS) {
     \\    __shared__ float partial[256];
     \\    float sum = 0.0f;
@@ -56,7 +56,7 @@ pub const source_0 = program.render(
     \\        const unsigned i = threadIdx.x + j * 256;
     \\        sum += input[i] * weight[(size_t)blockIdx.x * 2816 + i];
     \\    }
-    \\    sum = termite_rms_sum_tree_256_f32(sum, partial);
+    \\    sum = antfly_rms_sum_tree_256_f32(sum, partial);
     \\    if (threadIdx.x == 0) dst[blockIdx.x] = sum;
     \\}
     \\extern "C" __global__ void antfly_linear_f32_m32n32k32_k2816_n128(ANTFLY_CUDA_LINEAR_F32_PARAMS) {
@@ -99,21 +99,21 @@ pub const source_0 = program.render(
 ;
 
 pub const source_1 =
-    \\extern "C" __global__ void termite_linear_bf16_weight_f32_tiled(ANTFLY_CUDA_LINEAR_BF16_WEIGHT_F32_TILED_PARAMS) {
-    \\    termite_linear_u16_weight_f32_tiled_impl<true>(dst, input, weight, rows, in_dim, out_dim);
+    \\extern "C" __global__ void antfly_linear_bf16_weight_f32_tiled(ANTFLY_CUDA_LINEAR_BF16_WEIGHT_F32_TILED_PARAMS) {
+    \\    antfly_linear_u16_weight_f32_tiled_impl<true>(dst, input, weight, rows, in_dim, out_dim);
     \\}
     \\
 ;
 
 pub const source_2 =
-    \\extern "C" __global__ void termite_linear_f16_weight_f32_tiled(ANTFLY_CUDA_LINEAR_BF16_WEIGHT_F32_TILED_PARAMS) {
-    \\    termite_linear_u16_weight_f32_tiled_impl<false>(dst, input, weight, rows, in_dim, out_dim);
+    \\extern "C" __global__ void antfly_linear_f16_weight_f32_tiled(ANTFLY_CUDA_LINEAR_BF16_WEIGHT_F32_TILED_PARAMS) {
+    \\    antfly_linear_u16_weight_f32_tiled_impl<false>(dst, input, weight, rows, in_dim, out_dim);
     \\}
     \\
 ;
 
 pub const source_3 = program.render(
-    \\extern "C" __global__ void termite_linear_bias_f32(
+    \\extern "C" __global__ void antfly_linear_bias_f32(
     \\    float* dst,
     \\    const float* input,
     \\    const float* weight,

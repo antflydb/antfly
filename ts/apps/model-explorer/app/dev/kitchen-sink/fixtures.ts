@@ -76,7 +76,7 @@ export const fixtureSpec: ModelSpec = {
           attrs: {},
           kernelRouteIds: [],
           kernels: [],
-          envFlagNames: ["TERMITE_METAL_DECODE_GQA_SPLIT_COUNT"],
+          envFlagNames: ["ANTFLY_METAL_DECODE_GQA_SPLIT_COUNT"],
           backend: "metal",
           fusedOps: [],
         },
@@ -169,13 +169,13 @@ export const fixtureFrame: FrameScenario = {
         { label: "rms_norm", family: "norm_rope", estBytes: 4096 },
         {
           label: "qkv project",
-          kernel: "termite_q4_0_linear_1x_reduce",
+          kernel: "antfly_q4_0_linear_1x_reduce",
           family: "matvec",
           estBytes: 5_000_000,
         },
         {
           label: "head_rms⋄rope",
-          kernel: "termite_apply_head_rms_rope",
+          kernel: "antfly_apply_head_rms_rope",
           family: "fusion",
           estBytes: 65536,
         },
@@ -188,7 +188,7 @@ export const fixtureFrame: FrameScenario = {
       ops: [
         {
           label: "paged attention",
-          kernel: "termite_paged_attention_kv_decode_gqa_split_stage",
+          kernel: "antfly_paged_attention_kv_decode_gqa_split_stage",
           family: "attention",
           estBytes: 9_000_000,
         },
@@ -201,13 +201,13 @@ export const fixtureFrame: FrameScenario = {
       ops: [
         {
           label: "gate+up (pair)",
-          kernel: "termite_q4_0_pair_activation_multiply_rms_scale_1r_ext",
+          kernel: "antfly_q4_0_pair_activation_multiply_rms_scale_1r_ext",
           family: "fusion",
           estBytes: 30_000_000,
         },
         {
           label: "down",
-          kernel: "termite_q4_0_linear_1x_reduce",
+          kernel: "antfly_q4_0_linear_1x_reduce",
           family: "matvec",
           estBytes: 15_000_000,
         },
@@ -220,13 +220,13 @@ export const fixtureFrame: FrameScenario = {
       ops: [
         {
           label: "lm head top8",
-          kernel: "termite_lm_head_top8_reduce",
+          kernel: "antfly_lm_head_top8_reduce",
           family: "sampling",
           estBytes: 20_000_000,
         },
         {
           label: "gumbel-max",
-          kernel: "termite_sample_gumbel_partials",
+          kernel: "antfly_sample_gumbel_partials",
           family: "sampling",
           estBytes: 128_000,
         },

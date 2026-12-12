@@ -92,7 +92,8 @@ def main():
     image = C.create_string_buffer(
         (
             options.ptx
-            or Path(__file__).resolve().parents[2] / "src/ops/cuda/glide_attention.ptx"
+            or Path(__file__).resolve().parents[2]
+            / "src/ops/cuda/families/qwen35/glide/attention.ptx"
         ).read_bytes()
     )
     check(lib.cuModuleLoadDataEx(C.byref(module), image, 0, None, None))

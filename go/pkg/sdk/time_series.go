@@ -70,7 +70,8 @@ func NewSeriesQuery(options SeriesQueryOptions) (*QueryRequest, error) {
 	for field, value := range options.Dimensions {
 		clauses = append(clauses, map[string]any{"field": field, "equals": value})
 	}
-	wire := map[string]any{"table": options.Table, "limit": 0, "filter_query": map[string]any{"conjuncts": clauses}, "aggregations": aggregations}
+	// A non-scoring filter: the temporal materializations recognize bool.filter.
+	wire := map[string]any{"table": options.Table, "limit": 0, "query": map[string]any{"bool": map[string]any{"filter": clauses}}, "aggregations": aggregations}
 	data, err := json.Marshal(wire)
 	if err != nil {
 		return nil, err

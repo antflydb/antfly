@@ -127,7 +127,7 @@
      "attrs": {},
      "kernelRouteIds": [],
      "kernels": [
-      "termite_embedding_lookup"
+      "antfly_embedding_lookup"
      ],
      "envFlagNames": [],
      "backend": "metal",
@@ -331,7 +331,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [
-      "termite_apply_mrope"
+      "antfly_apply_mrope"
      ],
      "envFlagNames": [],
      "backend": "metal",
@@ -391,8 +391,8 @@
      "kernelRouteIds": [],
      "kernels": [],
      "envFlagNames": [
-      "TERMITE_METAL_DISABLE_QWEN3VL_DECODE_FRAME",
-      "TERMITE_METAL_DISABLE_QWEN3VL_PREFILL_SG_ATTENTION"
+      "ANTFLY_METAL_DISABLE_QWEN3VL_DECODE_FRAME",
+      "ANTFLY_METAL_DISABLE_QWEN3VL_PREFILL_SG_ATTENTION"
      ],
      "backend": "metal",
      "fusedOps": []
@@ -501,7 +501,7 @@
      "kernelRouteIds": [],
      "kernels": [],
      "envFlagNames": [
-      "TERMITE_METAL_DISABLE_QWEN3VL_PREPARED_FFN"
+      "ANTFLY_METAL_DISABLE_QWEN3VL_PREPARED_FFN"
      ],
      "backend": "metal",
      "fusedOps": [
@@ -1204,7 +1204,7 @@
      "attrs": {},
      "kernelRouteIds": [],
      "kernels": [
-      "termite_embedding_lookup"
+      "antfly_embedding_lookup"
      ],
      "envFlagNames": [],
      "backend": "metal",
@@ -1454,7 +1454,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [
-      "termite_apply_mrope"
+      "antfly_apply_mrope"
      ],
      "envFlagNames": [],
      "backend": "metal",
@@ -1514,8 +1514,8 @@
      "kernelRouteIds": [],
      "kernels": [],
      "envFlagNames": [
-      "TERMITE_METAL_DISABLE_QWEN3VL_DECODE_FRAME",
-      "TERMITE_METAL_DISABLE_QWEN3VL_PREFILL_SG_ATTENTION"
+      "ANTFLY_METAL_DISABLE_QWEN3VL_DECODE_FRAME",
+      "ANTFLY_METAL_DISABLE_QWEN3VL_PREFILL_SG_ATTENTION"
      ],
      "backend": "metal",
      "fusedOps": []
@@ -1624,7 +1624,7 @@
      "kernelRouteIds": [],
      "kernels": [],
      "envFlagNames": [
-      "TERMITE_METAL_DISABLE_QWEN3VL_PREPARED_FFN"
+      "ANTFLY_METAL_DISABLE_QWEN3VL_PREPARED_FFN"
      ],
      "backend": "metal",
      "fusedOps": [

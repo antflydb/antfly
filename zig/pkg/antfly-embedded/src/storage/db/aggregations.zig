@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const antfly_json = @import("antfly-json");
 const storage_engine = @import("../engine_selection.zig");
 const Allocator = std.mem.Allocator;
 pub const contract = @import("aggregations_contract.zig");
@@ -7077,12 +7078,9 @@ fn computeNumericMetricAggregation(
 
     for (hits) |hit| {
         const stored = hit.stored_data orelse continue;
-        var parsed = std.json.parseFromSlice(std.json.Value, alloc, stored, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => continue,
-        };
-        defer parsed.deinit();
-        const value = extractValueAtPath(parsed.value, request.field) orelse continue;
+        var field = try storedFieldValue(alloc, stored, request.field) orelse continue;
+        defer field.deinit();
+        const value = field.value;
         accumulateNumericJsonValue(value, &sum, &sum_squares, &count, &min_value, &max_value);
     }
 
@@ -7132,9 +7130,9 @@ fn computeCardinalityAggregation(
 
     for (hits) |hit| {
         const stored = hit.stored_data orelse continue;
-        var parsed = std.json.parseFromSlice(std.json.Value, alloc, stored, .{}) catch continue;
-        defer parsed.deinit();
-        const value = extractValueAtPath(parsed.value, request.field) orelse continue;
+        var field = try storedFieldValue(alloc, stored, request.field) orelse continue;
+        defer field.deinit();
+        const value = field.value;
         try collectCardinalityValues(alloc, &seen, value);
     }
 
@@ -7172,9 +7170,9 @@ fn computeTermsAggregation(
 
     for (hits) |hit| {
         const stored = hit.stored_data orelse continue;
-        var parsed = std.json.parseFromSlice(std.json.Value, alloc, stored, .{}) catch continue;
-        defer parsed.deinit();
-        const value = extractValueAtPath(parsed.value, request.field) orelse continue;
+        var field = try storedFieldValue(alloc, stored, request.field) orelse continue;
+        defer field.deinit();
+        const value = field.value;
         try appendTermAggregationValues(alloc, &counts, &grouped, hit, value, request.exclude_null);
     }
 
@@ -7265,9 +7263,6 @@ fn computeCompositeTermsAggregation(
 
     for (hits) |hit| {
         const stored = hit.stored_data orelse continue;
-        var parsed = std.json.parseFromSlice(std.json.Value, alloc, stored, .{}) catch continue;
-        defer parsed.deinit();
-
         var components = try alloc.alloc(CompositeTermComponents, request.fields.len);
         var components_filled: usize = 0;
         defer {
@@ -7276,11 +7271,12 @@ fn computeCompositeTermsAggregation(
         }
         var missing_field = false;
         for (request.fields, 0..) |field, i| {
-            const value = extractValueAtPath(parsed.value, field) orelse {
+            var stored_field = try storedFieldValue(alloc, stored, field) orelse {
                 missing_field = true;
                 break;
             };
-            components[i] = try compositeTermComponentsAlloc(alloc, value, request.exclude_null);
+            defer stored_field.deinit();
+            components[i] = try compositeTermComponentsAlloc(alloc, stored_field.value, request.exclude_null);
             components_filled = i + 1;
             if (components[i].items.len == 0) {
                 missing_field = true;
@@ -7416,9 +7412,9 @@ fn computeSignificantTermsAggregation(
     var foreground_memberships: usize = 0;
     for (hits) |hit| {
         const stored = hit.stored_data orelse continue;
-        var parsed = std.json.parseFromSlice(std.json.Value, alloc, stored, .{}) catch continue;
-        defer parsed.deinit();
-        const value = extractValueAtPath(parsed.value, request.field) orelse continue;
+        var field = try storedFieldValue(alloc, stored, request.field) orelse continue;
+        defer field.deinit();
+        const value = field.value;
 
         var seen_terms = std.StringHashMap(void).init(alloc);
         defer {
@@ -7555,9 +7551,9 @@ fn computeSignificantTermsAggregation(
         var selected_memberships: usize = 0;
         for (hits) |hit| {
             const stored = hit.stored_data orelse continue;
-            var parsed = std.json.parseFromSlice(std.json.Value, alloc, stored, .{}) catch continue;
-            defer parsed.deinit();
-            const value = extractValueAtPath(parsed.value, request.field) orelse continue;
+            var field = try storedFieldValue(alloc, stored, request.field) orelse continue;
+            defer field.deinit();
+            const value = field.value;
             var seen_terms = std.StringHashMap(void).init(alloc);
             defer {
                 var seen_it = seen_terms.keyIterator();
@@ -7717,9 +7713,9 @@ fn computeHistogramAggregation(
 
     for (hits) |hit| {
         const stored = hit.stored_data orelse continue;
-        var parsed = std.json.parseFromSlice(std.json.Value, alloc, stored, .{}) catch continue;
-        defer parsed.deinit();
-        const value = extractValueAtPath(parsed.value, request.field) orelse continue;
+        var field = try storedFieldValue(alloc, stored, request.field) orelse continue;
+        defer field.deinit();
+        const value = field.value;
         if (jsonValueToF64(value)) |numeric| {
             const bucket_index = @as(i64, @intFromFloat(@floor(numeric / request.interval)));
             const entry = try bucket_counts.getOrPut(bucket_index);
@@ -7804,10 +7800,7 @@ fn computeDateHistogramAggregation(
 
     for (hits) |hit| {
         const stored = hit.stored_data orelse continue;
-        const value = extractTimestampFieldFromStoredJson(alloc, stored, request.field) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => null,
-        };
+        const value = try extractTimestampFieldFromStoredJson(alloc, stored, request.field);
         if (value) |ns| {
             try agg.collect(ns);
             const bucket_key = try search_agg_mod.truncateSignedToInterval(ns, interval);
@@ -16102,10 +16095,9 @@ fn distanceToMeters(value: f64, unit: []const u8) !f64 {
 }
 
 fn extractGeoPointFieldFromStoredJson(alloc: Allocator, raw_json: []const u8, field_path: []const u8) !?geo_mod.GeoPoint {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw_json, .{});
-    defer parsed.deinit();
-
-    const value = extractValueAtPath(parsed.value, field_path) orelse return null;
+    var field = try storedFieldValue(alloc, raw_json, field_path) orelse return null;
+    defer field.deinit();
+    const value = field.value;
     return switch (value) {
         .object => |obj| blk: {
             const lat_value = obj.get("lat") orelse break :blk null;
@@ -16217,21 +16209,21 @@ fn civilDateToBucketNs(year: i64, month: i64, day: i64) !i128 {
 }
 
 fn extractNumericFieldFromStoredJson(alloc: Allocator, raw_json: []const u8, field_path: []const u8) !?f64 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw_json, .{});
-    defer parsed.deinit();
-    const value = extractValueAtPath(parsed.value, field_path) orelse return null;
+    var field = try storedFieldValue(alloc, raw_json, field_path) orelse return null;
+    defer field.deinit();
+    const value = field.value;
     return jsonValueToF64(value);
 }
 
 fn extractTimestampFieldFromStoredJson(alloc: Allocator, raw_json: []const u8, field_path: []const u8) !?i128 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw_json, .{});
-    defer parsed.deinit();
-    const value = extractValueAtPath(parsed.value, field_path) orelse return null;
+    var field = try storedFieldValue(alloc, raw_json, field_path) orelse return null;
+    defer field.deinit();
+    const value = field.value;
     return switch (value) {
         .integer => value.integer,
         .float => null,
         .number_string => std.fmt.parseInt(i128, value.number_string, 10) catch null,
-        .string => try parseRfc3339ToSignedNs(value.string),
+        .string => @import("../../datetime.zig").parseDateTimeToSignedNs(value.string),
         else => null,
     };
 }
@@ -16276,6 +16268,71 @@ fn civilFromDays(days: i64) CivilDate {
     const m = mp + (if (mp < 10) @as(i64, 3) else @as(i64, -9));
     y += if (m <= 2) @as(i64, 1) else @as(i64, 0);
     return .{ .year = y, .month = m, .day = d };
+}
+
+/// One field of a stored document, decoded on its own. An on-demand lookup
+/// skips every other member without decoding it, so a document's long text
+/// costs a byte scan rather than a full parse and DOM build per aggregation.
+const StoredField = struct {
+    parsed: std.json.Parsed(std.json.Value),
+    value: std.json.Value,
+
+    fn deinit(self: *StoredField) void {
+        self.parsed.deinit();
+    }
+};
+
+/// Null when the document lacks the field or cannot be read, as a full
+/// parse followed by `extractValueAtPath` would decide.
+fn storedFieldValue(alloc: Allocator, stored: []const u8, field_path: []const u8) Allocator.Error!?StoredField {
+    const raw = antfly_json.rawAtPath(stored, field_path, '.') catch return wholeStoredFieldValue(alloc, stored, field_path);
+    const slice = raw orelse {
+        // A non-object document answers `body` with itself.
+        if (std.mem.eql(u8, field_path, "body")) return wholeStoredFieldValue(alloc, stored, field_path);
+        return null;
+    };
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, slice, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return .{ .parsed = parsed, .value = parsed.value };
+}
+
+test "stored field values match a full parse without decoding other members" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { doc: []const u8, path: []const u8, want: ?[]const u8 }{
+        .{ .doc = "{\"body\":\"long \\\"text\\\" {\",\"attrs\":{\"n\":3}}", .path = "attrs.n", .want = "3" },
+        .{ .doc = "{\"tags\":[\"a\",\"b\"]}", .path = "tags", .want = "[\"a\",\"b\"]" },
+        .{ .doc = "{\"tags\":[\"a\"]}", .path = "tags.a", .want = null },
+        // Escaped keys take the full parse.
+        .{ .doc = "{\"t\\u0061g\":\"red\"}", .path = "tag", .want = "\"red\"" },
+        // A non-object document answers `body` with itself.
+        .{ .doc = "\"plain\"", .path = "body", .want = "\"plain\"" },
+        .{ .doc = "{\"a\":[1,", .path = "a", .want = null },
+    };
+    for (cases) |case| {
+        var field = try storedFieldValue(a, case.doc, case.path) orelse {
+            try std.testing.expect(case.want == null);
+            continue;
+        };
+        defer field.deinit();
+        const got = try std.json.Stringify.valueAlloc(a, field.value, .{});
+        defer a.free(got);
+        try std.testing.expectEqualStrings(case.want.?, got);
+    }
+}
+
+/// Escaped keys and malformed documents take the full parse.
+fn wholeStoredFieldValue(alloc: Allocator, stored: []const u8, field_path: []const u8) Allocator.Error!?StoredField {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, stored, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const value = extractValueAtPath(parsed.value, field_path) orelse {
+        parsed.deinit();
+        return null;
+    };
+    return .{ .parsed = parsed, .value = value };
 }
 
 fn extractValueAtPath(root: std.json.Value, field_path: []const u8) ?std.json.Value {

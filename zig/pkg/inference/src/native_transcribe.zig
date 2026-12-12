@@ -29,6 +29,7 @@ const transcription = @import("pipelines/transcription.zig");
 const whisper_prompt = @import("pipelines/whisper_prompt.zig");
 const enc_dec_mod = @import("pipelines/encoder_decoder.zig");
 const hf_tokenizer = @import("inference_hf_tokenizer");
+const native_parakeet = @import("native_parakeet.zig");
 
 const print = std.debug.print;
 
@@ -53,6 +54,8 @@ const Options = struct {
 };
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    // Parakeet has its own checkpoint formats and precision options.
+    if (args.len >= 1 and native_parakeet.isModelDir(allocator, args[0])) return native_parakeet.transcribeMain(allocator, io, args);
     const opts = try parseArgs(args);
     try opts.pjrt.validateTask(.transcription);
     try ensureRequestedBackendAvailable(opts.backend);

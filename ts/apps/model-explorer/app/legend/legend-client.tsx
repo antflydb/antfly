@@ -178,8 +178,8 @@ export function LegendClient() {
           <OpKindBadge opKind="dot_general" group="primitive" />
           <OpKindBadge opKind="gqa_paged_attention" group="fused" />
           <FusionChip ops={["head_rms", "rope"]} />
-          <EnvFlagChip name="TERMITE_METAL_ENABLE_PIPELINED_DECODE_FRAME" defaultOn />
-          <EnvFlagChip name="TERMITE_METAL_DISABLE_A4B_ZERO_BIAS_ELISION" defaultOn={false} />
+          <EnvFlagChip name="ANTFLY_METAL_ENABLE_PIPELINED_DECODE_FRAME" defaultOn />
+          <EnvFlagChip name="ANTFLY_METAL_DISABLE_A4B_ZERO_BIAS_ELISION" defaultOn={false} />
         </div>
         <p className="mt-2 text-sm text-muted-foreground">
           Quant chips group storage formats by payload precision; scale and block metadata add

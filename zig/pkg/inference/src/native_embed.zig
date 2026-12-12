@@ -811,7 +811,7 @@ fn printUsage() void {
         \\  Runs local embedding and prints a JSON response to stdout.
         \\  Input order is preserved across repeated --text/--image/--audio/--video flags.
         \\  graph-runtime controls imported static graph execution; default is environment fallback, then interpreter.
-        \\  Benchmark gates: TERMITE_GRAPH_RUNTIME_FAIL_CLOSED=1, TERMITE_GRAPH_EXECUTOR_STATS=1, TERMITE_GRAPH_PARTITION_REPORT=1.
+        \\  Benchmark gates: ANTFLY_GRAPH_RUNTIME_FAIL_CLOSED=1, ANTFLY_GRAPH_EXECUTOR_STATS=1, ANTFLY_GRAPH_PARTITION_REPORT=1.
         \\  --print-timing prints phase timings to stderr.
         \\  EmbeddingGemma 2: --task-type <task>, --dimensions 1..768 (trained: 128/256/512/768).
         \\  --combined embeds repeated input flags as one ordered EmbeddingGemma 2 input.

@@ -15,7 +15,7 @@
 
 // Recursive graph conversion engine.
 //
-// Converts an ONNX GraphProto into a termite Graph by walking from
+// Converts an ONNX GraphProto into an ml Graph by walking from
 // outputs back to inputs, converting each ONNX node via ops.zig,
 // and memoizing results to avoid duplicate work. The recursive walk
 // naturally produces topological order (dependencies before dependents).
@@ -410,7 +410,7 @@ pub const Model = struct {
         return tensor_mod.extractFloat32WithReader(allocator, tensor, self.base_dir, self.external_reader);
     }
 
-    /// Convert the ONNX graph to a termite Graph.
+    /// Convert the ONNX graph to an ml Graph.
     /// `graph_inputs` maps ONNX input names to pre-created NodeIds.
     pub fn buildGraph(
         self: *Model,
@@ -423,7 +423,7 @@ pub const Model = struct {
         errdefer inference_graph.deinit();
         var builder = Builder.init(&inference_graph);
 
-        // Memoization: ONNX output name → termite NodeId
+        // Memoization: ONNX output name → graph NodeId
         var converted: std.StringHashMapUnmanaged(NodeId) = .empty;
         defer converted.deinit(allocator);
 
@@ -723,7 +723,7 @@ fn inputShapeWithOverrides(info: *const ValueInfoProto, overrides: ?*const DimOv
     const type_proto = info.type_proto orelse return null;
     const tensor_type = type_proto.tensor_type orelse return null;
     const shape_proto = tensor_type.shape orelse return null;
-    const dtype = tensor_mod.onnxDTypeToTermite(tensor_type.elem_type) catch return null;
+    const dtype = tensor_mod.onnxDTypeToGraphDType(tensor_type.elem_type) catch return null;
 
     if (shape_proto.dims.len > 8) return null;
     var dims: [8]i64 = @splat(0);
@@ -958,8 +958,8 @@ test "Model.loadInitializerData loads external small constants" {
     const values = [_]f32{ 0.25, 0.5, 0.75, 1.0 };
     const raw = std.mem.sliceAsBytes(&values);
     const base_dir = "/tmp";
-    const file_name = "termite_onnx_model_ext.bin";
-    const full_path = "/tmp/termite_onnx_model_ext.bin";
+    const file_name = "antfly_onnx_model_ext.bin";
+    const full_path = "/tmp/antfly_onnx_model_ext.bin";
     {
         var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
         defer io_impl.deinit();
@@ -1009,8 +1009,8 @@ test "Model.convertToGraph inlines external small constants when base_dir is set
     const bias_values = [_]f32{ 0.1, 0.2, 0.3, 0.4 };
     const bias_raw = std.mem.sliceAsBytes(&bias_values);
     const base_dir = "/tmp";
-    const file_name = "termite_onnx_convert_ext.bin";
-    const full_path = "/tmp/termite_onnx_convert_ext.bin";
+    const file_name = "antfly_onnx_convert_ext.bin";
+    const full_path = "/tmp/antfly_onnx_convert_ext.bin";
     {
         var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
         defer io_impl.deinit();
@@ -1565,7 +1565,7 @@ test "end-to-end: multi-node graph with optimization passes" {
         model.input_set.deinit(allocator);
     }
 
-    // Convert to termite graph
+    // Convert to an ml graph
     var result = try model.convertToGraph(allocator);
     defer result.deinit(allocator);
 
@@ -1593,7 +1593,7 @@ test "Model.initFromLazy: convertToGraph round-trips via lazy parser" {
     const allocator = std.testing.allocator;
 
     // Build a small ONNX model via the export serializer, then parse it
-    // back through the lazy path and convert to a termite graph.
+    // back through the lazy path and convert to an ml graph.
     const @"export" = @import("export.zig");
 
     var graph = ml.graph.Graph.init(allocator);
@@ -1734,7 +1734,7 @@ fn readModelFile(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
 test "integration: PaddleOCR det.onnx parse and convert" {
     const allocator = std.testing.allocator;
 
-    const data = try readModelFile(allocator, "/Users/ajroetker/.termite/models/readers/monkt/paddleocr-onnx/det.onnx");
+    const data = try readModelFile(allocator, "/Users/ajroetker/.antfly/inference/models/readers/monkt/paddleocr-onnx/det.onnx");
     defer allocator.free(data);
 
     // Parse
@@ -1769,7 +1769,7 @@ test "integration: PaddleOCR det.onnx parse and convert" {
 test "integration: GPT-2 decoder_model.onnx parse and convert" {
     const allocator = std.testing.allocator;
 
-    const data = readModelFile(allocator, "/Users/ajroetker/.termite/models/openai-community/gpt2/onnx/decoder_model.onnx") catch |e| switch (e) {
+    const data = readModelFile(allocator, "/Users/ajroetker/.antfly/inference/models/openai-community/gpt2/onnx/decoder_model.onnx") catch |e| switch (e) {
         error.SkipZigTest => return e,
         else => return e,
     };
@@ -1818,7 +1818,7 @@ test "integration: GPT-2 decoder_model.onnx parse and convert" {
 test "integration: clipclap text_model position_ids initializer metadata" {
     const allocator = std.testing.allocator;
 
-    const data = readModelFile(allocator, "/Users/ajroetker/.termite/models/antflydb/clipclap/text_model.onnx") catch |e| switch (e) {
+    const data = readModelFile(allocator, "/Users/ajroetker/.antfly/inference/models/antflydb/clipclap/text_model.onnx") catch |e| switch (e) {
         error.SkipZigTest => return e,
         else => return e,
     };
@@ -1827,7 +1827,7 @@ test "integration: clipclap text_model position_ids initializer metadata" {
     var model = try Model.initFromLazy(
         allocator,
         try proto.parseLazyModelProto(allocator, data),
-        "/Users/ajroetker/.termite/models/antflydb/clipclap",
+        "/Users/ajroetker/.antfly/inference/models/antflydb/clipclap",
     );
     defer model.deinit();
 
@@ -1848,7 +1848,7 @@ test "integration: clipclap text_model position_ids initializer metadata" {
 test "integration: clipclap text_model emits fused_sdpa" {
     const allocator = std.testing.allocator;
 
-    const data = readModelFile(allocator, "/Users/ajroetker/.termite/models/antflydb/clipclap/text_model.onnx") catch |e| switch (e) {
+    const data = readModelFile(allocator, "/Users/ajroetker/.antfly/inference/models/antflydb/clipclap/text_model.onnx") catch |e| switch (e) {
         error.SkipZigTest => return e,
         else => return e,
     };
@@ -1857,7 +1857,7 @@ test "integration: clipclap text_model emits fused_sdpa" {
     var model = try Model.initFromLazy(
         allocator,
         try proto.parseLazyModelProto(allocator, data),
-        "/Users/ajroetker/.termite/models/antflydb/clipclap",
+        "/Users/ajroetker/.antfly/inference/models/antflydb/clipclap",
     );
     defer model.deinit();
 

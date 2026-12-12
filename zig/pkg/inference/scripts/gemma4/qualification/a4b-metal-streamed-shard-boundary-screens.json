@@ -1,0 +1,1472 @@
+{
+  "scope": "Tailscale SSH, one local streamed layer on Spiderbeetle and 29 resident layers on Stinkbug. The single-worker control runs all layers on Stinkbug. All natural generations checked the exact 870 prompt IDs and 32 frozen outputs. Cold worker timings include verification separately in the raw timing.json. Standalone streamed-model staging uses 870 inputs and nine outputs. The absent ordinary-slot counters represent an inactive instrumented path.",
+  "network": {
+    "icmp_samples": 5,
+    "lost": 0,
+    "min_ms": 12.128,
+    "mean_ms": 263.249,
+    "max_ms": 682.616,
+    "stddev_ms": 256.515
+  },
+  "placements": {
+    "shards-2048": {
+      "shard_boundary_traffic": [
+        {
+          "prefill": {
+            "frames": 1,
+            "worker_to_coordinator_bytes": 9799688,
+            "coordinator_to_next_bytes": 9799688,
+            "coordinator_header_wait_ns": 561251333,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 17584456792,
+            "coordinator_send_ns": 17576138375,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 31,
+            "worker_to_coordinator_bytes": 349432,
+            "coordinator_to_next_bytes": 349432,
+            "coordinator_header_wait_ns": 17461658710,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 5126291,
+            "coordinator_send_ns": 3383460,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        },
+        {
+          "prefill": {
+            "frames": 1,
+            "worker_to_coordinator_bytes": 12,
+            "coordinator_to_next_bytes": 4,
+            "coordinator_header_wait_ns": 24198453083,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 9458,
+            "token_feedback_messages": 1,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 31,
+            "worker_to_coordinator_bytes": 372,
+            "coordinator_to_next_bytes": 120,
+            "coordinator_header_wait_ns": 11632507580,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 1105291,
+            "token_feedback_messages": 30,
+            "stop_messages": 0
+          }
+        }
+      ],
+      "shard_worker_timings": [
+        {
+          "prefill": {
+            "frames": 1,
+            "input_wait_ns": 1000,
+            "compute_readback_ns": 466967000,
+            "write_ns": 17495061000,
+            "input_setup_ns": 25499000,
+            "forward_call_ns": 432228000,
+            "output_prepare_ns": 9240000
+          },
+          "decode": {
+            "frames": 31,
+            "input_wait_ns": 17002512000,
+            "compute_readback_ns": 540471000,
+            "write_ns": 707000,
+            "input_setup_ns": 99538000,
+            "forward_call_ns": 416616000,
+            "output_prepare_ns": 24317000
+          }
+        },
+        {
+          "prefill": {
+            "frames": 1,
+            "input_wait_ns": 19357025000,
+            "compute_readback_ns": 4804183000,
+            "write_ns": 8000,
+            "input_setup_ns": 3170000,
+            "forward_call_ns": 4795999000,
+            "output_prepare_ns": 5014000
+          },
+          "decode": {
+            "frames": 31,
+            "input_wait_ns": 8790111000,
+            "compute_readback_ns": 2844137000,
+            "write_ns": 277000,
+            "input_setup_ns": 315000,
+            "forward_call_ns": 2776309000,
+            "output_prepare_ns": 67513000
+          }
+        }
+      ],
+      "shard_decode_wall_breakdown": {
+        "wall_ns": 11634820541,
+        "worker_compute_readback_ns": 3384608000,
+        "outside_worker_compute_readback_ns": 8250212541
+      },
+      "workers": [
+        [
+          "local",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-spider-ordered-slot-2048-pilot/antfly-inference-postmerge",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b/matched-visual/model/decoder.gguf",
+          "1"
+        ],
+        [
+          "100.67.114.40",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-medium-encoder-attribution/metal-package",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/multimodal/model/decoder.gguf",
+          "30"
+        ]
+      ],
+      "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "stage_residency": [
+        {
+          "mode": "streamed",
+          "budget_mb": 2048
+        },
+        {
+          "mode": "resident",
+          "budget_mb": 14500
+        }
+      ],
+      "prompt_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "end_to_end_seconds": 36.988106917,
+      "coalesce_decode": false,
+      "startup_seconds": 1.0312345,
+      "prefill_seconds": 24.198978167,
+      "decode_seconds": 11.634820540999996,
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+    },
+    "shards-6144": {
+      "shard_boundary_traffic": [
+        {
+          "prefill": {
+            "frames": 1,
+            "worker_to_coordinator_bytes": 9799688,
+            "coordinator_to_next_bytes": 9799688,
+            "coordinator_header_wait_ns": 463768250,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 4529687084,
+            "coordinator_send_ns": 4523185579,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 31,
+            "worker_to_coordinator_bytes": 349432,
+            "coordinator_to_next_bytes": 349432,
+            "coordinator_header_wait_ns": 29329599542,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 4666544,
+            "coordinator_send_ns": 3050167,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        },
+        {
+          "prefill": {
+            "frames": 1,
+            "worker_to_coordinator_bytes": 12,
+            "coordinator_to_next_bytes": 4,
+            "coordinator_header_wait_ns": 10341098333,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 45000,
+            "token_feedback_messages": 1,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 31,
+            "worker_to_coordinator_bytes": 372,
+            "coordinator_to_next_bytes": 120,
+            "coordinator_header_wait_ns": 25706931749,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 1150253,
+            "token_feedback_messages": 30,
+            "stop_messages": 0
+          }
+        }
+      ],
+      "shard_worker_timings": [
+        {
+          "prefill": {
+            "frames": 1,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 379121000,
+            "write_ns": 4528390000,
+            "input_setup_ns": 16174000,
+            "forward_call_ns": 360411000,
+            "output_prepare_ns": 2536000
+          },
+          "decode": {
+            "frames": 31,
+            "input_wait_ns": 28574182000,
+            "compute_readback_ns": 750339000,
+            "write_ns": 615000,
+            "input_setup_ns": 324158000,
+            "forward_call_ns": 403381000,
+            "output_prepare_ns": 22800000
+          }
+        },
+        {
+          "prefill": {
+            "frames": 1,
+            "input_wait_ns": 5476629000,
+            "compute_readback_ns": 4811612000,
+            "write_ns": 6000,
+            "input_setup_ns": 3938000,
+            "forward_call_ns": 4802541000,
+            "output_prepare_ns": 5133000
+          },
+          "decode": {
+            "frames": 31,
+            "input_wait_ns": 20804033000,
+            "compute_readback_ns": 3418910000,
+            "write_ns": 270000,
+            "input_setup_ns": 363000,
+            "forward_call_ns": 3350880000,
+            "output_prepare_ns": 67667000
+          }
+        }
+      ],
+      "shard_decode_wall_breakdown": {
+        "wall_ns": 25709365333,
+        "worker_compute_readback_ns": 4169249000,
+        "outside_worker_compute_readback_ns": 21540116333
+      },
+      "workers": [
+        [
+          "local",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-spider-ordered-slot-2048-pilot/antfly-inference-postmerge",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b/matched-visual/model/decoder.gguf",
+          "1"
+        ],
+        [
+          "100.67.114.40",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-medium-encoder-attribution/metal-package",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/multimodal/model/decoder.gguf",
+          "30"
+        ]
+      ],
+      "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "stage_residency": [
+        {
+          "mode": "streamed",
+          "budget_mb": 6144
+        },
+        {
+          "mode": "resident",
+          "budget_mb": 14500
+        }
+      ],
+      "prompt_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "end_to_end_seconds": 36.466961958,
+      "coalesce_decode": false,
+      "startup_seconds": 0.4128194169999997,
+      "prefill_seconds": 10.341465207999999,
+      "decode_seconds": 25.709365332999997,
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+    },
+    "coalesced": {
+      "shard_boundary_traffic": [
+        {
+          "prefill": {
+            "frames": 1,
+            "worker_to_coordinator_bytes": 9799688,
+            "coordinator_to_next_bytes": 9799688,
+            "coordinator_header_wait_ns": 885274125,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 5379272458,
+            "coordinator_send_ns": 5371126582,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 31,
+            "worker_to_coordinator_bytes": 349432,
+            "coordinator_to_next_bytes": 349432,
+            "coordinator_header_wait_ns": 0,
+            "coordinator_packet_wait_ns": 33949402458,
+            "activation_forward_ns": 4459954,
+            "coordinator_send_ns": 3901126,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        },
+        {
+          "prefill": {
+            "frames": 1,
+            "worker_to_coordinator_bytes": 12,
+            "coordinator_to_next_bytes": 4,
+            "coordinator_header_wait_ns": 12861758958,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 41250,
+            "token_feedback_messages": 1,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 31,
+            "worker_to_coordinator_bytes": 372,
+            "coordinator_to_next_bytes": 120,
+            "coordinator_header_wait_ns": 27481705165,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 1171120,
+            "token_feedback_messages": 30,
+            "stop_messages": 0
+          }
+        }
+      ],
+      "shard_worker_timings": [
+        {
+          "prefill": {
+            "frames": 1,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 794078000,
+            "write_ns": 5358637000,
+            "input_setup_ns": 424882000,
+            "forward_call_ns": 366583000,
+            "output_prepare_ns": 2613000
+          },
+          "decode": {
+            "frames": 31,
+            "input_wait_ns": 33336304000,
+            "compute_readback_ns": 624414000,
+            "write_ns": 652000,
+            "input_setup_ns": 195743000,
+            "forward_call_ns": 409703000,
+            "output_prepare_ns": 18968000
+          }
+        },
+        {
+          "prefill": {
+            "frames": 1,
+            "input_wait_ns": 6438749000,
+            "compute_readback_ns": 4803551000,
+            "write_ns": 6000,
+            "input_setup_ns": 2622000,
+            "forward_call_ns": 4795898000,
+            "output_prepare_ns": 5031000
+          },
+          "decode": {
+            "frames": 31,
+            "input_wait_ns": 25838632000,
+            "compute_readback_ns": 3181756000,
+            "write_ns": 301000,
+            "input_setup_ns": 266000,
+            "forward_call_ns": 3111615000,
+            "output_prepare_ns": 69875000
+          }
+        }
+      ],
+      "shard_decode_wall_breakdown": {
+        "wall_ns": 27484016459,
+        "worker_compute_readback_ns": 3806170000,
+        "outside_worker_compute_readback_ns": 23677846459
+      },
+      "workers": [
+        [
+          "local",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-spider-ordered-slot-2048-pilot/antfly-inference-postmerge",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b/matched-visual/model/decoder.gguf",
+          "1"
+        ],
+        [
+          "100.67.114.40",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-medium-encoder-attribution/metal-package",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/multimodal/model/decoder.gguf",
+          "30"
+        ]
+      ],
+      "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "stage_residency": [
+        {
+          "mode": "streamed",
+          "budget_mb": 2048
+        },
+        {
+          "mode": "resident",
+          "budget_mb": 14500
+        }
+      ],
+      "prompt_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "end_to_end_seconds": 41.283373333,
+      "coalesce_decode": true,
+      "startup_seconds": 0.5546225830000004,
+      "prefill_seconds": 12.86217275,
+      "decode_seconds": 27.484016459000003,
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+    },
+    "ordinary": {
+      "shard_boundary_traffic": [
+        {
+          "prefill": {
+            "frames": 1,
+            "worker_to_coordinator_bytes": 9799688,
+            "coordinator_to_next_bytes": 9799688,
+            "coordinator_header_wait_ns": 638041167,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 15192640250,
+            "coordinator_send_ns": 15184711752,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 31,
+            "worker_to_coordinator_bytes": 349432,
+            "coordinator_to_next_bytes": 349432,
+            "coordinator_header_wait_ns": 18846019753,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 4965164,
+            "coordinator_send_ns": 3215877,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        },
+        {
+          "prefill": {
+            "frames": 1,
+            "worker_to_coordinator_bytes": 12,
+            "coordinator_to_next_bytes": 4,
+            "coordinator_header_wait_ns": 26953185792,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 43583,
+            "token_feedback_messages": 1,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 31,
+            "worker_to_coordinator_bytes": 372,
+            "coordinator_to_next_bytes": 120,
+            "coordinator_header_wait_ns": 7879837955,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 1101793,
+            "token_feedback_messages": 30,
+            "stop_messages": 0
+          }
+        }
+      ],
+      "shard_worker_timings": [
+        {
+          "prefill": {
+            "frames": 1,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 548312000,
+            "write_ns": 12860982000,
+            "input_setup_ns": 58880000,
+            "forward_call_ns": 481434000,
+            "output_prepare_ns": 7998000
+          },
+          "decode": {
+            "frames": 31,
+            "input_wait_ns": 20680813000,
+            "compute_readback_ns": 490098000,
+            "write_ns": 651000,
+            "input_setup_ns": 96899000,
+            "forward_call_ns": 374424000,
+            "output_prepare_ns": 18775000
+          }
+        },
+        {
+          "prefill": {
+            "frames": 1,
+            "input_wait_ns": 22053265000,
+            "compute_readback_ns": 4815805000,
+            "write_ns": 5000,
+            "input_setup_ns": 3234000,
+            "forward_call_ns": 4807658000,
+            "output_prepare_ns": 4913000
+          },
+          "decode": {
+            "frames": 31,
+            "input_wait_ns": 5007398000,
+            "compute_readback_ns": 2810665000,
+            "write_ns": 266000,
+            "input_setup_ns": 249000,
+            "forward_call_ns": 2740897000,
+            "output_prepare_ns": 69519000
+          }
+        }
+      ],
+      "shard_decode_wall_breakdown": {
+        "wall_ns": 7882054625,
+        "worker_compute_readback_ns": 3300763000,
+        "outside_worker_compute_readback_ns": 4581291625
+      },
+      "workers": [
+        [
+          "local",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-spider-ordered-slot-2048-pilot/antfly-inference-postmerge",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b/matched-visual/model/decoder.gguf",
+          "1"
+        ],
+        [
+          "100.67.114.40",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-medium-encoder-attribution/metal-package",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/multimodal/model/decoder.gguf",
+          "30"
+        ]
+      ],
+      "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "stage_residency": [
+        {
+          "mode": "streamed",
+          "budget_mb": 2048
+        },
+        {
+          "mode": "resident",
+          "budget_mb": 14500
+        }
+      ],
+      "prompt_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "end_to_end_seconds": 39.995268458000005,
+      "coalesce_decode": false,
+      "startup_seconds": 4.384394625,
+      "prefill_seconds": 26.953666166,
+      "decode_seconds": 7.882054625000002,
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+    },
+    "single": {
+      "shard_boundary_traffic": [
+        {
+          "prefill": {
+            "frames": 1,
+            "worker_to_coordinator_bytes": 12,
+            "coordinator_to_next_bytes": 0,
+            "coordinator_header_wait_ns": 2872341958,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 0,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 31,
+            "worker_to_coordinator_bytes": 372,
+            "coordinator_to_next_bytes": 0,
+            "coordinator_header_wait_ns": 749786040,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 0,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        }
+      ],
+      "shard_worker_timings": [
+        {
+          "prefill": {
+            "frames": 1,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 2813545000,
+            "write_ns": 8000,
+            "input_setup_ns": 7870000,
+            "forward_call_ns": 2800664000,
+            "output_prepare_ns": 5011000
+          },
+          "decode": {
+            "frames": 31,
+            "input_wait_ns": 1000,
+            "compute_readback_ns": 662600000,
+            "write_ns": 92000,
+            "input_setup_ns": 8801000,
+            "forward_call_ns": 588008000,
+            "output_prepare_ns": 65791000
+          }
+        }
+      ],
+      "shard_decode_wall_breakdown": {
+        "wall_ns": 750229875,
+        "worker_compute_readback_ns": 662600000,
+        "outside_worker_compute_readback_ns": null
+      },
+      "workers": [
+        [
+          "100.67.114.40",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-medium-encoder-attribution/metal-package",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/multimodal/model/decoder.gguf",
+          "30"
+        ]
+      ],
+      "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "stage_residency": [
+        {
+          "mode": "resident",
+          "budget_mb": 14500
+        }
+      ],
+      "prompt_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "end_to_end_seconds": 4.017602333000001,
+      "coalesce_decode": false,
+      "startup_seconds": 0.3928363749999999,
+      "prefill_seconds": 2.872840250000001,
+      "decode_seconds": 0.7502298749999987,
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+    },
+    "floor": {
+      "coord": "spider",
+      "prefix": "spider",
+      "suffix": "stink",
+      "verified_rows": 901,
+      "verified_tokens": 32,
+      "decode_s": 0.45414899999999925,
+      "median_ms": 11.982584,
+      "mean_ms": 14.644041612903226
+    },
+    "floor-end": {
+      "coord": "spider",
+      "prefix": "spider",
+      "suffix": "stink",
+      "verified_rows": 901,
+      "verified_tokens": 32,
+      "decode_s": 3.4357372920000007,
+      "median_ms": 18.255666,
+      "mean_ms": 110.82186829032258
+    }
+  },
+  "standalone_staging": {
+    "host": "Spiderbeetle",
+    "cap": 9,
+    "package_sha256": "3c13a711810117d69cc24ffd19eb383bbcd25d68b85bbe8eb1c0bd9398f3d5a3",
+    "runs": [
+      {
+        "arm": "ordinary",
+        "budget_mib": 2048,
+        "trace": true,
+        "fresh_s": 24.834484292,
+        "prefill_ms": 20728,
+        "decode_ms": 3685,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "resource_usage": {
+          "maximum resident set size": 421675008,
+          "page reclaims": 84975,
+          "page faults": 23122,
+          "block input operations": 0
+        },
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 127379124,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 52851329,
+            "embedding": 74527795,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 29520750,
+            "attention": 13820857,
+            "ffn": 15671985,
+            "ple": 0,
+            "tail": 27908,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "ordered",
+        "budget_mib": 4096,
+        "trace": true,
+        "fresh_s": 32.121558667,
+        "prefill_ms": 17371,
+        "decode_ms": 14145,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 240,
+        "mapped_batches": 233,
+        "hits": 883,
+        "misses": 1037,
+        "upload_bytes": 3482992640,
+        "pack_ns": 9170670000,
+        "directory_ns": 1875000,
+        "upload_ns": 9288000,
+        "route_select_ns": 4498570000,
+        "slot_prepare_ns": 1415000,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 240,
+        "resource_usage": {
+          "maximum resident set size": 3477716992,
+          "page reclaims": 402334,
+          "page faults": 132036,
+          "block input operations": 0
+        },
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 123958750,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 52911191,
+            "embedding": 71047559,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 30306916,
+            "attention": 14364239,
+            "ffn": 15916330,
+            "ple": 0,
+            "tail": 26347,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "ordered",
+        "budget_mib": 2048,
+        "trace": true,
+        "fresh_s": 26.525918582999992,
+        "prefill_ms": 16495,
+        "decode_ms": 9422,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 240,
+        "mapped_batches": 240,
+        "hits": 585,
+        "misses": 1335,
+        "upload_bytes": 4483891200,
+        "pack_ns": 6604144000,
+        "directory_ns": 1623000,
+        "upload_ns": 10366000,
+        "route_select_ns": 2504975000,
+        "slot_prepare_ns": 739000,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 240,
+        "resource_usage": {
+          "maximum resident set size": 3533635584,
+          "page reclaims": 505372,
+          "page faults": 93408,
+          "block input operations": 0
+        },
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 120491125,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 52961087,
+            "embedding": 67530038,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 6234083,
+            "attention": 2968175,
+            "ffn": 3259765,
+            "ple": 0,
+            "tail": 6143,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "ordinary",
+        "budget_mib": 4096,
+        "trace": true,
+        "fresh_s": 21.989664833999996,
+        "prefill_ms": 17215,
+        "decode_ms": 4075,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "resource_usage": {
+          "maximum resident set size": 437993472,
+          "page reclaims": 85756,
+          "page faults": 23075,
+          "block input operations": 0
+        },
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 140046708,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 55358390,
+            "embedding": 84688318,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 34912040,
+            "attention": 16574765,
+            "ffn": 18308974,
+            "ple": 0,
+            "tail": 28301,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      }
+    ]
+  },
+  "batched_file_read_screen": {
+    "host": "Spiderbeetle",
+    "cap": 9,
+    "purpose": "same-package Spiderbeetle 2 GiB file-slot staging screen",
+    "package_sha256": "4505a8786507562b4aa024dd4e5063e7d0e5a22815155ac3b01f72e76cc55f41",
+    "runs": [
+      {
+        "arm": "ordinary",
+        "cap": 9,
+        "budget_mib": 2048,
+        "trace": true,
+        "fresh_s": 28.907842084,
+        "prefill_ms": 20046,
+        "decode_ms": 3666,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "resource_usage": {
+          "maximum resident set size": 507756544,
+          "page reclaims": 90165,
+          "page faults": 24095,
+          "block input operations": 0
+        },
+        "file_read_bytes": 0,
+        "parallel_batches": 0,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 120466875,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 52917045,
+            "embedding": 67549830,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 63146791,
+            "attention": 32613693,
+            "ffn": 30481339,
+            "ple": 0,
+            "tail": 51759,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "file",
+        "cap": 9,
+        "budget_mib": 2048,
+        "trace": true,
+        "fresh_s": 22.895453375,
+        "prefill_ms": 17469,
+        "decode_ms": 4897,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 240,
+        "mapped_batches": 240,
+        "hits": 585,
+        "misses": 1335,
+        "upload_bytes": 4483891200,
+        "pack_ns": 2225923000,
+        "directory_ns": 6041000,
+        "upload_ns": 14117000,
+        "route_select_ns": 2328455000,
+        "slot_prepare_ns": 2061000,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 240,
+        "resource_usage": {
+          "maximum resident set size": 405225472,
+          "page reclaims": 361914,
+          "page faults": 20571,
+          "block input operations": 0
+        },
+        "file_read_bytes": 4466119680,
+        "parallel_batches": 0,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 125437749,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 52956230,
+            "embedding": 72481519,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 29785623,
+            "attention": 15037559,
+            "ffn": 14720996,
+            "ple": 0,
+            "tail": 27068,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "parallel",
+        "cap": 9,
+        "budget_mib": 2048,
+        "trace": true,
+        "fresh_s": 20.651834459,
+        "prefill_ms": 17003,
+        "decode_ms": 3071,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 240,
+        "mapped_batches": 240,
+        "hits": 585,
+        "misses": 1335,
+        "upload_bytes": 4483891200,
+        "pack_ns": 1098739000,
+        "directory_ns": 3386000,
+        "upload_ns": 5291000,
+        "route_select_ns": 1779570000,
+        "slot_prepare_ns": 1148000,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 240,
+        "resource_usage": {
+          "maximum resident set size": 464027648,
+          "page reclaims": 365445,
+          "page faults": 20976,
+          "block input operations": 0
+        },
+        "file_read_bytes": 4466119680,
+        "parallel_batches": 236,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 120397042,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 52923670,
+            "embedding": 67473372,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 27254249,
+            "attention": 13741358,
+            "ffn": 13488500,
+            "ple": 0,
+            "tail": 24391,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "parallel",
+        "cap": 32,
+        "budget_mib": 2048,
+        "trace": false,
+        "fresh_s": 25.990293957999995,
+        "prefill_ms": 17205,
+        "decode_ms": 8180,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "resource_usage": {
+          "maximum resident set size": 447381504,
+          "page reclaims": 1032794,
+          "page faults": 21198,
+          "block input operations": 0
+        },
+        "file_read_bytes": 0,
+        "parallel_batches": 0,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 0,
+          "supported": 0,
+          "complete": 0,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 0,
+            "gpu": 0,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 0,
+            "embedding": 0,
+            "other": 0
+          },
+          "decode": {
+            "frames": 0,
+            "gpu": 0,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 0,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "file",
+        "cap": 32,
+        "budget_mib": 2048,
+        "trace": false,
+        "fresh_s": 28.83137570800001,
+        "prefill_ms": 15427,
+        "decode_ms": 12822,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "resource_usage": {
+          "maximum resident set size": 496992256,
+          "page reclaims": 1036166,
+          "page faults": 17908,
+          "block input operations": 0
+        },
+        "file_read_bytes": 0,
+        "parallel_batches": 0,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 0,
+          "supported": 0,
+          "complete": 0,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 0,
+            "gpu": 0,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 0,
+            "embedding": 0,
+            "other": 0
+          },
+          "decode": {
+            "frames": 0,
+            "gpu": 0,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 0,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "ordinary",
+        "cap": 32,
+        "budget_mib": 2048,
+        "trace": false,
+        "fresh_s": 28.650606917000005,
+        "prefill_ms": 16384,
+        "decode_ms": 11589,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "resource_usage": {
+          "maximum resident set size": 496861184,
+          "page reclaims": 87910,
+          "page faults": 23812,
+          "block input operations": 0
+        },
+        "file_read_bytes": 0,
+        "parallel_batches": 0,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 0,
+          "supported": 0,
+          "complete": 0,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 0,
+            "gpu": 0,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 0,
+            "embedding": 0,
+            "other": 0
+          },
+          "decode": {
+            "frames": 0,
+            "gpu": 0,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 0,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      }
+    ],
+    "advance": true
+  },
+  "batched_file_read_sustained": {
+    "host": "Spiderbeetle",
+    "cap": 9,
+    "purpose": "same-package Spiderbeetle 2 GiB file-slot staging screen",
+    "package_sha256": "4505a8786507562b4aa024dd4e5063e7d0e5a22815155ac3b01f72e76cc55f41",
+    "runs": [
+      {
+        "arm": "ordinary",
+        "cap": 128,
+        "budget_mib": 2048,
+        "trace": false,
+        "fresh_s": 49.141540291,
+        "prefill_ms": 17121,
+        "decode_ms": 31481,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "resource_usage": {
+          "maximum resident set size": 399671296,
+          "page reclaims": 85296,
+          "page faults": 27663,
+          "block input operations": 0
+        },
+        "file_read_bytes": 0,
+        "parallel_batches": 0,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 0,
+          "supported": 0,
+          "complete": 0,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 0,
+            "gpu": 0,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 0,
+            "embedding": 0,
+            "other": 0
+          },
+          "decode": {
+            "frames": 0,
+            "gpu": 0,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 0,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "parallel",
+        "cap": 128,
+        "budget_mib": 2048,
+        "trace": false,
+        "fresh_s": 43.855887708000004,
+        "prefill_ms": 14464,
+        "decode_ms": 28821,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "resource_usage": {
+          "maximum resident set size": 438009856,
+          "page reclaims": 3805047,
+          "page faults": 15850,
+          "block input operations": 0
+        },
+        "file_read_bytes": 0,
+        "parallel_batches": 0,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 0,
+          "supported": 0,
+          "complete": 0,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 0,
+            "gpu": 0,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 0,
+            "embedding": 0,
+            "other": 0
+          },
+          "decode": {
+            "frames": 0,
+            "gpu": 0,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 0,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "parallel",
+        "cap": 128,
+        "budget_mib": 2048,
+        "trace": false,
+        "fresh_s": 46.165998375,
+        "prefill_ms": 16480,
+        "decode_ms": 29088,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "resource_usage": {
+          "maximum resident set size": 447414272,
+          "page reclaims": 3800086,
+          "page faults": 19858,
+          "block input operations": 0
+        },
+        "file_read_bytes": 0,
+        "parallel_batches": 0,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 0,
+          "supported": 0,
+          "complete": 0,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 0,
+            "gpu": 0,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 0,
+            "embedding": 0,
+            "other": 0
+          },
+          "decode": {
+            "frames": 0,
+            "gpu": 0,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 0,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "ordinary",
+        "cap": 128,
+        "budget_mib": 2048,
+        "trace": false,
+        "fresh_s": 48.523390750000004,
+        "prefill_ms": 16135,
+        "decode_ms": 31788,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "resource_usage": {
+          "maximum resident set size": 463994880,
+          "page reclaims": 82713,
+          "page faults": 27131,
+          "block input operations": 0
+        },
+        "file_read_bytes": 0,
+        "parallel_batches": 0,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 0,
+          "supported": 0,
+          "complete": 0,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 0,
+            "gpu": 0,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 0,
+            "embedding": 0,
+            "other": 0
+          },
+          "decode": {
+            "frames": 0,
+            "gpu": 0,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 0,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      }
+    ]
+  }
+}

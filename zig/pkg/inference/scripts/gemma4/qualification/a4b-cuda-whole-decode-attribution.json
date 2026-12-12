@@ -1,0 +1,3543 @@
+{
+  "scope": "Glowworm 29 input and 512 frozen output IDs. The first output comes from prompt prefill; the 511 intervals between consecutive output-head anchors cover all decode steps. Every interval is accounted as exclusive device timeline time. Simultaneous kernel families receive a separate category. Copies overlapping a kernel are charged to that kernel. No kernel or copy is a device-timeline observation, not CPU wait attribution. Native anchors at final index reduction and pinned at the vocabulary matvec; these comparable repeating boundaries may distribute first/last operations differently. Both traces have Nsight graph-node instrumentation. Untraced latency remains the performance gate. Independently measured family unions overlap and must not be summed across families. An exclusive decrease can mean more engine overlap; compare both before assigning a gap to a kernel.",
+  "native": {
+    "trace_sha256": "4bc369ac5f9c9f275eb2aa13369206135c3294bcab044ba3e2ea862f36a6ea50",
+    "windows": [
+      {
+        "first_anchor": 0,
+        "last_anchor": 63,
+        "steps": 63,
+        "span_ms_per_step": 13.401967746031747,
+        "family_union_ms_per_step": {
+          "KV publication": 0.073679,
+          "activation quantization": 0.253076,
+          "attention": 0.258785,
+          "normalization and RoPE": 0.388228,
+          "other quantized projections (including QKV)": 4.382703,
+          "remaining kernels": 0.222408,
+          "routed down": 1.323742,
+          "routed gate/up": 2.547608,
+          "router projection and top-k": 0.342002,
+          "vocabulary projection and selection": 2.756808
+        },
+        "largest_concurrent_families": [
+          {
+            "families": [
+              "activation quantization",
+              "routed down"
+            ],
+            "ms_per_step": 0.000496
+          },
+          {
+            "families": [
+              "activation quantization",
+              "routed gate/up"
+            ],
+            "ms_per_step": 0.000479
+          },
+          {
+            "families": [
+              "normalization and RoPE",
+              "remaining kernels"
+            ],
+            "ms_per_step": 4.8e-05
+          },
+          {
+            "families": [
+              "remaining kernels",
+              "routed down"
+            ],
+            "ms_per_step": 2e-06
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE"
+            ],
+            "ms_per_step": 1e-06
+          }
+        ],
+        "exclusive_ms_per_step": {
+          "KV publication": 0.073679,
+          "activation quantization": 0.252101,
+          "attention": 0.258785,
+          "copy only": 0.005786,
+          "multiple kernel families active": 0.001025,
+          "no kernel or copy": 0.848167,
+          "normalization and RoPE": 0.388179,
+          "other quantized projections (including QKV)": 4.382703,
+          "remaining kernels": 0.222359,
+          "routed down": 1.323245,
+          "routed gate/up": 2.547129,
+          "router projection and top-k": 0.342002,
+          "vocabulary projection and selection": 2.756808
+        },
+        "largest_kernel_shapes": [
+          {
+            "kernel": "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b",
+            "grid_xy": [
+              32768,
+              1
+            ],
+            "calls": 63,
+            "inclusive_ms_per_step": 2.702341
+          },
+          {
+            "kernel": "antfly_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32",
+            "grid_xy": [
+              1408,
+              1
+            ],
+            "calls": 1890,
+            "inclusive_ms_per_step": 2.547608
+          },
+          {
+            "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+            "grid_xy": [
+              1408,
+              1
+            ],
+            "calls": 3780,
+            "inclusive_ms_per_step": 1.54075
+          },
+          {
+            "kernel": "antfly_linear_q4_0_qkv_q8_1_f32_tile2_w4",
+            "grid_xy": [
+              4096,
+              1
+            ],
+            "calls": 1575,
+            "inclusive_ms_per_step": 1.513934
+          },
+          {
+            "kernel": "antfly_routed_down_q4_0_q8_1_f32_tile2_w2",
+            "grid_xy": [
+              8,
+              704
+            ],
+            "calls": 1890,
+            "inclusive_ms_per_step": 1.323742
+          },
+          {
+            "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+            "grid_xy": [
+              1056,
+              1
+            ],
+            "calls": 3780,
+            "inclusive_ms_per_step": 0.991285
+          },
+          {
+            "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+            "grid_xy": [
+              4096,
+              1
+            ],
+            "calls": 315,
+            "inclusive_ms_per_step": 0.292603
+          },
+          {
+            "kernel": "antfly_linear_f32_tree_k2816",
+            "grid_xy": [
+              128,
+              1
+            ],
+            "calls": 1890,
+            "inclusive_ms_per_step": 0.226927
+          },
+          {
+            "kernel": "antfly_quantize_f32_q8_1_rows",
+            "grid_xy": [
+              22,
+              1
+            ],
+            "calls": 7938,
+            "inclusive_ms_per_step": 0.145949
+          },
+          {
+            "kernel": "antfly_value_contiguous_f16_cols4_full_tiles_warp_prefix",
+            "grid_xy": [
+              32,
+              1
+            ],
+            "calls": 1575,
+            "inclusive_ms_per_step": 0.123497
+          },
+          {
+            "kernel": "antfly_top8_f32_warp_128",
+            "grid_xy": [
+              1,
+              1
+            ],
+            "calls": 1890,
+            "inclusive_ms_per_step": 0.115075
+          },
+          {
+            "kernel": "antfly_contiguous_score_f16_hd256_vec2",
+            "grid_xy": [
+              1088,
+              1
+            ],
+            "calls": 1575,
+            "inclusive_ms_per_step": 0.09653
+          }
+        ]
+      },
+      {
+        "first_anchor": 63,
+        "last_anchor": 175,
+        "steps": 112,
+        "span_ms_per_step": 13.270095714285715,
+        "family_union_ms_per_step": {
+          "KV publication": 0.074675,
+          "activation quantization": 0.251193,
+          "attention": 0.404031,
+          "normalization and RoPE": 0.383608,
+          "other quantized projections (including QKV)": 4.396976,
+          "remaining kernels": 0.222002,
+          "routed down": 1.324309,
+          "routed gate/up": 2.548431,
+          "router projection and top-k": 0.344477,
+          "vocabulary projection and selection": 2.7604
+        },
+        "largest_concurrent_families": [
+          {
+            "families": [
+              "activation quantization",
+              "routed down"
+            ],
+            "ms_per_step": 0.000423
+          },
+          {
+            "families": [
+              "activation quantization",
+              "routed gate/up"
+            ],
+            "ms_per_step": 0.00041
+          },
+          {
+            "families": [
+              "activation quantization",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.000178
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE"
+            ],
+            "ms_per_step": 1e-06
+          },
+          {
+            "families": [
+              "activation quantization",
+              "router projection and top-k"
+            ],
+            "ms_per_step": 1e-06
+          }
+        ],
+        "exclusive_ms_per_step": {
+          "KV publication": 0.074675,
+          "activation quantization": 0.25018,
+          "attention": 0.404031,
+          "copy only": 0.003874,
+          "multiple kernel families active": 0.001013,
+          "no kernel or copy": 0.557133,
+          "normalization and RoPE": 0.383606,
+          "other quantized projections (including QKV)": 4.396798,
+          "remaining kernels": 0.222002,
+          "routed down": 1.323886,
+          "routed gate/up": 2.548021,
+          "router projection and top-k": 0.344477,
+          "vocabulary projection and selection": 2.7604
+        },
+        "largest_kernel_shapes": [
+          {
+            "kernel": "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b",
+            "grid_xy": [
+              32768,
+              1
+            ],
+            "calls": 112,
+            "inclusive_ms_per_step": 2.705629
+          },
+          {
+            "kernel": "antfly_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32",
+            "grid_xy": [
+              1408,
+              1
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 2.548431
+          },
+          {
+            "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+            "grid_xy": [
+              1408,
+              1
+            ],
+            "calls": 6720,
+            "inclusive_ms_per_step": 1.546277
+          },
+          {
+            "kernel": "antfly_linear_q4_0_qkv_q8_1_f32_tile2_w4",
+            "grid_xy": [
+              4096,
+              1
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 1.51882
+          },
+          {
+            "kernel": "antfly_routed_down_q4_0_q8_1_f32_tile2_w2",
+            "grid_xy": [
+              8,
+              704
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 1.324309
+          },
+          {
+            "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+            "grid_xy": [
+              1056,
+              1
+            ],
+            "calls": 6720,
+            "inclusive_ms_per_step": 0.993194
+          },
+          {
+            "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+            "grid_xy": [
+              4096,
+              1
+            ],
+            "calls": 560,
+            "inclusive_ms_per_step": 0.29439
+          },
+          {
+            "kernel": "antfly_linear_f32_tree_k2816",
+            "grid_xy": [
+              128,
+              1
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 0.229141
+          },
+          {
+            "kernel": "antfly_value_contiguous_f16_cols4_full_tiles_warp_prefix",
+            "grid_xy": [
+              32,
+              1
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 0.213563
+          },
+          {
+            "kernel": "antfly_quantize_f32_q8_1_rows",
+            "grid_xy": [
+              22,
+              1
+            ],
+            "calls": 14112,
+            "inclusive_ms_per_step": 0.145166
+          },
+          {
+            "kernel": "antfly_contiguous_score_f16_hd256_vec2",
+            "grid_xy": [
+              1088,
+              1
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 0.130709
+          },
+          {
+            "kernel": "antfly_top8_f32_warp_128",
+            "grid_xy": [
+              1,
+              1
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 0.115556
+          }
+        ]
+      },
+      {
+        "first_anchor": 175,
+        "last_anchor": 287,
+        "steps": 112,
+        "span_ms_per_step": 13.417525999999999,
+        "family_union_ms_per_step": {
+          "KV publication": 0.074429,
+          "activation quantization": 0.251307,
+          "attention": 0.608503,
+          "normalization and RoPE": 0.385128,
+          "other quantized projections (including QKV)": 4.38986,
+          "remaining kernels": 0.223279,
+          "routed down": 1.323218,
+          "routed gate/up": 2.532288,
+          "router projection and top-k": 0.342783,
+          "vocabulary projection and selection": 2.75102
+        },
+        "largest_concurrent_families": [
+          {
+            "families": [
+              "activation quantization",
+              "remaining kernels"
+            ],
+            "ms_per_step": 0.000476
+          },
+          {
+            "families": [
+              "activation quantization",
+              "routed down"
+            ],
+            "ms_per_step": 0.000357
+          },
+          {
+            "families": [
+              "activation quantization",
+              "routed gate/up"
+            ],
+            "ms_per_step": 0.000319
+          },
+          {
+            "families": [
+              "activation quantization",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 5e-06
+          },
+          {
+            "families": [
+              "normalization and RoPE",
+              "remaining kernels"
+            ],
+            "ms_per_step": 1e-06
+          }
+        ],
+        "exclusive_ms_per_step": {
+          "KV publication": 0.074429,
+          "activation quantization": 0.250151,
+          "attention": 0.608503,
+          "copy only": 0.003627,
+          "multiple kernel families active": 0.001158,
+          "no kernel or copy": 0.533241,
+          "normalization and RoPE": 0.385127,
+          "other quantized projections (including QKV)": 4.389855,
+          "remaining kernels": 0.222803,
+          "routed down": 1.322861,
+          "routed gate/up": 2.531969,
+          "router projection and top-k": 0.342783,
+          "vocabulary projection and selection": 2.75102
+        },
+        "largest_kernel_shapes": [
+          {
+            "kernel": "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b",
+            "grid_xy": [
+              32768,
+              1
+            ],
+            "calls": 112,
+            "inclusive_ms_per_step": 2.696295
+          },
+          {
+            "kernel": "antfly_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32",
+            "grid_xy": [
+              1408,
+              1
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 2.532288
+          },
+          {
+            "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+            "grid_xy": [
+              1408,
+              1
+            ],
+            "calls": 6720,
+            "inclusive_ms_per_step": 1.544378
+          },
+          {
+            "kernel": "antfly_linear_q4_0_qkv_q8_1_f32_tile2_w4",
+            "grid_xy": [
+              4096,
+              1
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 1.518245
+          },
+          {
+            "kernel": "antfly_routed_down_q4_0_q8_1_f32_tile2_w2",
+            "grid_xy": [
+              8,
+              704
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 1.323218
+          },
+          {
+            "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+            "grid_xy": [
+              1056,
+              1
+            ],
+            "calls": 6720,
+            "inclusive_ms_per_step": 0.988389
+          },
+          {
+            "kernel": "antfly_value_contiguous_f16_cols4_full_tiles_warp_prefix",
+            "grid_xy": [
+              32,
+              1
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 0.324463
+          },
+          {
+            "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+            "grid_xy": [
+              4096,
+              1
+            ],
+            "calls": 560,
+            "inclusive_ms_per_step": 0.294165
+          },
+          {
+            "kernel": "antfly_linear_f32_tree_k2816",
+            "grid_xy": [
+              128,
+              1
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 0.228307
+          },
+          {
+            "kernel": "antfly_contiguous_score_f16_hd256_vec2",
+            "grid_xy": [
+              1088,
+              1
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 0.19567
+          },
+          {
+            "kernel": "antfly_quantize_f32_q8_1_rows",
+            "grid_xy": [
+              22,
+              1
+            ],
+            "calls": 14112,
+            "inclusive_ms_per_step": 0.144981
+          },
+          {
+            "kernel": "antfly_top8_f32_warp_128",
+            "grid_xy": [
+              1,
+              1
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 0.114477
+          }
+        ]
+      },
+      {
+        "first_anchor": 287,
+        "last_anchor": 399,
+        "steps": 112,
+        "span_ms_per_step": 13.709104285714286,
+        "family_union_ms_per_step": {
+          "KV publication": 0.075943,
+          "activation quantization": 0.253106,
+          "attention": 0.82471,
+          "normalization and RoPE": 0.384936,
+          "other quantized projections (including QKV)": 4.414296,
+          "remaining kernels": 0.224254,
+          "routed down": 1.326695,
+          "routed gate/up": 2.546146,
+          "router projection and top-k": 0.344927,
+          "vocabulary projection and selection": 2.763387
+        },
+        "largest_concurrent_families": [
+          {
+            "families": [
+              "activation quantization",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.000325
+          },
+          {
+            "families": [
+              "activation quantization",
+              "routed down"
+            ],
+            "ms_per_step": 0.00031
+          },
+          {
+            "families": [
+              "activation quantization",
+              "routed gate/up"
+            ],
+            "ms_per_step": 0.000302
+          },
+          {
+            "families": [
+              "KV publication",
+              "attention"
+            ],
+            "ms_per_step": 8e-06
+          },
+          {
+            "families": [
+              "activation quantization",
+              "router projection and top-k"
+            ],
+            "ms_per_step": 1e-06
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE"
+            ],
+            "ms_per_step": 0.0
+          }
+        ],
+        "exclusive_ms_per_step": {
+          "KV publication": 0.075935,
+          "activation quantization": 0.252168,
+          "attention": 0.824702,
+          "copy only": 0.004193,
+          "multiple kernel families active": 0.000946,
+          "no kernel or copy": 0.547457,
+          "normalization and RoPE": 0.384936,
+          "other quantized projections (including QKV)": 4.413971,
+          "remaining kernels": 0.224254,
+          "routed down": 1.326385,
+          "routed gate/up": 2.545844,
+          "router projection and top-k": 0.344926,
+          "vocabulary projection and selection": 2.763387
+        },
+        "largest_kernel_shapes": [
+          {
+            "kernel": "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b",
+            "grid_xy": [
+              32768,
+              1
+            ],
+            "calls": 112,
+            "inclusive_ms_per_step": 2.708125
+          },
+          {
+            "kernel": "antfly_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32",
+            "grid_xy": [
+              1408,
+              1
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 2.546146
+          },
+          {
+            "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+            "grid_xy": [
+              1408,
+              1
+            ],
+            "calls": 6720,
+            "inclusive_ms_per_step": 1.553522
+          },
+          {
+            "kernel": "antfly_linear_q4_0_qkv_q8_1_f32_tile2_w4",
+            "grid_xy": [
+              4096,
+              1
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 1.524991
+          },
+          {
+            "kernel": "antfly_routed_down_q4_0_q8_1_f32_tile2_w2",
+            "grid_xy": [
+              8,
+              704
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 1.326695
+          },
+          {
+            "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+            "grid_xy": [
+              1056,
+              1
+            ],
+            "calls": 6720,
+            "inclusive_ms_per_step": 0.995246
+          },
+          {
+            "kernel": "antfly_value_contiguous_f16_cols4_full_tiles_warp_prefix",
+            "grid_xy": [
+              32,
+              1
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 0.441474
+          },
+          {
+            "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+            "grid_xy": [
+              4096,
+              1
+            ],
+            "calls": 560,
+            "inclusive_ms_per_step": 0.295833
+          },
+          {
+            "kernel": "antfly_contiguous_score_f16_hd256_vec2",
+            "grid_xy": [
+              1088,
+              1
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 0.262715
+          },
+          {
+            "kernel": "antfly_linear_f32_tree_k2816",
+            "grid_xy": [
+              128,
+              1
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 0.230111
+          },
+          {
+            "kernel": "antfly_quantize_f32_q8_1_rows",
+            "grid_xy": [
+              22,
+              1
+            ],
+            "calls": 14112,
+            "inclusive_ms_per_step": 0.146551
+          },
+          {
+            "kernel": "antfly_top8_f32_warp_128",
+            "grid_xy": [
+              1,
+              1
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 0.114816
+          }
+        ]
+      },
+      {
+        "first_anchor": 399,
+        "last_anchor": 511,
+        "steps": 112,
+        "span_ms_per_step": 13.835758,
+        "family_union_ms_per_step": {
+          "KV publication": 0.075045,
+          "activation quantization": 0.250901,
+          "attention": 1.025399,
+          "normalization and RoPE": 0.384128,
+          "other quantized projections (including QKV)": 4.390138,
+          "remaining kernels": 0.222763,
+          "routed down": 1.323138,
+          "routed gate/up": 2.530162,
+          "router projection and top-k": 0.342185,
+          "vocabulary projection and selection": 2.749959
+        },
+        "largest_concurrent_families": [
+          {
+            "families": [
+              "activation quantization",
+              "routed down"
+            ],
+            "ms_per_step": 0.000322
+          },
+          {
+            "families": [
+              "activation quantization",
+              "routed gate/up"
+            ],
+            "ms_per_step": 0.000308
+          },
+          {
+            "families": [
+              "KV publication",
+              "normalization and RoPE"
+            ],
+            "ms_per_step": 0.000137
+          },
+          {
+            "families": [
+              "normalization and RoPE",
+              "remaining kernels"
+            ],
+            "ms_per_step": 2e-06
+          },
+          {
+            "families": [
+              "other quantized projections (including QKV)",
+              "router projection and top-k"
+            ],
+            "ms_per_step": 1e-06
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE"
+            ],
+            "ms_per_step": 0.0
+          }
+        ],
+        "exclusive_ms_per_step": {
+          "KV publication": 0.074908,
+          "activation quantization": 0.250271,
+          "attention": 1.025399,
+          "copy only": 0.003782,
+          "multiple kernel families active": 0.00077,
+          "no kernel or copy": 0.538927,
+          "normalization and RoPE": 0.383988,
+          "other quantized projections (including QKV)": 4.390137,
+          "remaining kernels": 0.222761,
+          "routed down": 1.322816,
+          "routed gate/up": 2.529855,
+          "router projection and top-k": 0.342185,
+          "vocabulary projection and selection": 2.749959
+        },
+        "largest_kernel_shapes": [
+          {
+            "kernel": "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b",
+            "grid_xy": [
+              32768,
+              1
+            ],
+            "calls": 112,
+            "inclusive_ms_per_step": 2.694891
+          },
+          {
+            "kernel": "antfly_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32",
+            "grid_xy": [
+              1408,
+              1
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 2.530162
+          },
+          {
+            "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+            "grid_xy": [
+              1408,
+              1
+            ],
+            "calls": 6720,
+            "inclusive_ms_per_step": 1.547562
+          },
+          {
+            "kernel": "antfly_linear_q4_0_qkv_q8_1_f32_tile2_w4",
+            "grid_xy": [
+              4096,
+              1
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 1.514954
+          },
+          {
+            "kernel": "antfly_routed_down_q4_0_q8_1_f32_tile2_w2",
+            "grid_xy": [
+              8,
+              704
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 1.323138
+          },
+          {
+            "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+            "grid_xy": [
+              1056,
+              1
+            ],
+            "calls": 6720,
+            "inclusive_ms_per_step": 0.98931
+          },
+          {
+            "kernel": "antfly_value_contiguous_f16_cols4_full_tiles_warp_prefix",
+            "grid_xy": [
+              32,
+              1
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 0.551184
+          },
+          {
+            "kernel": "antfly_contiguous_score_f16_hd256_vec2",
+            "grid_xy": [
+              1088,
+              1
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 0.322774
+          },
+          {
+            "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+            "grid_xy": [
+              4096,
+              1
+            ],
+            "calls": 560,
+            "inclusive_ms_per_step": 0.294003
+          },
+          {
+            "kernel": "antfly_linear_f32_tree_k2816",
+            "grid_xy": [
+              128,
+              1
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 0.227844
+          },
+          {
+            "kernel": "antfly_quantize_f32_q8_1_rows",
+            "grid_xy": [
+              22,
+              1
+            ],
+            "calls": 14112,
+            "inclusive_ms_per_step": 0.145086
+          },
+          {
+            "kernel": "antfly_top8_f32_warp_128",
+            "grid_xy": [
+              1,
+              1
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 0.114341
+          }
+        ]
+      }
+    ],
+    "first_63_breakout": [
+      {
+        "first_anchor": 0,
+        "last_anchor": 3,
+        "steps": 3,
+        "span_ms_per_step": 15.325344,
+        "family_union_ms_per_step": {
+          "KV publication": 0.083531,
+          "activation quantization": 0.282784,
+          "attention": 0.217589,
+          "normalization and RoPE": 0.465003,
+          "other quantized projections (including QKV)": 4.670475,
+          "remaining kernels": 0.206464,
+          "routed down": 1.358443,
+          "routed gate/up": 2.625717,
+          "router projection and top-k": 0.347456,
+          "vocabulary projection and selection": 2.748021
+        },
+        "largest_concurrent_families": [],
+        "exclusive_ms_per_step": {
+          "KV publication": 0.083531,
+          "activation quantization": 0.282784,
+          "attention": 0.217589,
+          "copy only": 0.053707,
+          "no kernel or copy": 2.266155,
+          "normalization and RoPE": 0.465003,
+          "other quantized projections (including QKV)": 4.670475,
+          "remaining kernels": 0.206464,
+          "routed down": 1.358443,
+          "routed gate/up": 2.625717,
+          "router projection and top-k": 0.347456,
+          "vocabulary projection and selection": 2.748021
+        },
+        "largest_kernel_shapes": [
+          {
+            "kernel": "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b",
+            "grid_xy": [
+              32768,
+              1
+            ],
+            "calls": 3,
+            "inclusive_ms_per_step": 2.693707
+          },
+          {
+            "kernel": "antfly_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32",
+            "grid_xy": [
+              1408,
+              1
+            ],
+            "calls": 90,
+            "inclusive_ms_per_step": 2.625717
+          },
+          {
+            "kernel": "antfly_linear_q4_0_qkv_q8_1_f32_tile2_w4",
+            "grid_xy": [
+              4096,
+              1
+            ],
+            "calls": 75,
+            "inclusive_ms_per_step": 1.629077
+          },
+          {
+            "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+            "grid_xy": [
+              1408,
+              1
+            ],
+            "calls": 180,
+            "inclusive_ms_per_step": 1.621227
+          },
+          {
+            "kernel": "antfly_routed_down_q4_0_q8_1_f32_tile2_w2",
+            "grid_xy": [
+              8,
+              704
+            ],
+            "calls": 90,
+            "inclusive_ms_per_step": 1.358443
+          },
+          {
+            "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+            "grid_xy": [
+              1056,
+              1
+            ],
+            "calls": 180,
+            "inclusive_ms_per_step": 1.067669
+          },
+          {
+            "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+            "grid_xy": [
+              4096,
+              1
+            ],
+            "calls": 15,
+            "inclusive_ms_per_step": 0.305333
+          },
+          {
+            "kernel": "antfly_linear_f32_tree_k2816",
+            "grid_xy": [
+              128,
+              1
+            ],
+            "calls": 90,
+            "inclusive_ms_per_step": 0.233483
+          },
+          {
+            "kernel": "antfly_quantize_f32_q8_1_rows",
+            "grid_xy": [
+              22,
+              1
+            ],
+            "calls": 378,
+            "inclusive_ms_per_step": 0.156149
+          },
+          {
+            "kernel": "antfly_top8_f32_warp_128",
+            "grid_xy": [
+              1,
+              1
+            ],
+            "calls": 90,
+            "inclusive_ms_per_step": 0.113973
+          },
+          {
+            "kernel": "antfly_rms_norm_heads_rope_f32",
+            "grid_xy": [
+              16,
+              1
+            ],
+            "calls": 90,
+            "inclusive_ms_per_step": 0.107285
+          },
+          {
+            "kernel": "antfly_contiguous_score_f16_hd256_vec2",
+            "grid_xy": [
+              1088,
+              1
+            ],
+            "calls": 75,
+            "inclusive_ms_per_step": 0.097291
+          }
+        ]
+      },
+      {
+        "first_anchor": 3,
+        "last_anchor": 63,
+        "steps": 60,
+        "span_ms_per_step": 13.305798933333334,
+        "family_union_ms_per_step": {
+          "KV publication": 0.073187,
+          "activation quantization": 0.25159,
+          "attention": 0.260845,
+          "normalization and RoPE": 0.384389,
+          "other quantized projections (including QKV)": 4.368314,
+          "remaining kernels": 0.223205,
+          "routed down": 1.322007,
+          "routed gate/up": 2.543702,
+          "router projection and top-k": 0.34173,
+          "vocabulary projection and selection": 2.757247
+        },
+        "largest_concurrent_families": [
+          {
+            "families": [
+              "activation quantization",
+              "routed down"
+            ],
+            "ms_per_step": 0.000521
+          },
+          {
+            "families": [
+              "activation quantization",
+              "routed gate/up"
+            ],
+            "ms_per_step": 0.000503
+          },
+          {
+            "families": [
+              "normalization and RoPE",
+              "remaining kernels"
+            ],
+            "ms_per_step": 5e-05
+          },
+          {
+            "families": [
+              "remaining kernels",
+              "routed down"
+            ],
+            "ms_per_step": 2e-06
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE"
+            ],
+            "ms_per_step": 1e-06
+          }
+        ],
+        "exclusive_ms_per_step": {
+          "KV publication": 0.073187,
+          "activation quantization": 0.250566,
+          "attention": 0.260845,
+          "copy only": 0.00339,
+          "multiple kernel families active": 0.001076,
+          "no kernel or copy": 0.777268,
+          "normalization and RoPE": 0.384338,
+          "other quantized projections (including QKV)": 4.368314,
+          "remaining kernels": 0.223154,
+          "routed down": 1.321485,
+          "routed gate/up": 2.543199,
+          "router projection and top-k": 0.34173,
+          "vocabulary projection and selection": 2.757247
+        },
+        "largest_kernel_shapes": [
+          {
+            "kernel": "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b",
+            "grid_xy": [
+              32768,
+              1
+            ],
+            "calls": 60,
+            "inclusive_ms_per_step": 2.702773
+          },
+          {
+            "kernel": "antfly_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32",
+            "grid_xy": [
+              1408,
+              1
+            ],
+            "calls": 1800,
+            "inclusive_ms_per_step": 2.543702
+          },
+          {
+            "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+            "grid_xy": [
+              1408,
+              1
+            ],
+            "calls": 3600,
+            "inclusive_ms_per_step": 1.536726
+          },
+          {
+            "kernel": "antfly_linear_q4_0_qkv_q8_1_f32_tile2_w4",
+            "grid_xy": [
+              4096,
+              1
+            ],
+            "calls": 1500,
+            "inclusive_ms_per_step": 1.508177
+          },
+          {
+            "kernel": "antfly_routed_down_q4_0_q8_1_f32_tile2_w2",
+            "grid_xy": [
+              8,
+              704
+            ],
+            "calls": 1800,
+            "inclusive_ms_per_step": 1.322007
+          },
+          {
+            "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+            "grid_xy": [
+              1056,
+              1
+            ],
+            "calls": 3600,
+            "inclusive_ms_per_step": 0.987466
+          },
+          {
+            "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+            "grid_xy": [
+              4096,
+              1
+            ],
+            "calls": 300,
+            "inclusive_ms_per_step": 0.291967
+          },
+          {
+            "kernel": "antfly_linear_f32_tree_k2816",
+            "grid_xy": [
+              128,
+              1
+            ],
+            "calls": 1800,
+            "inclusive_ms_per_step": 0.226599
+          },
+          {
+            "kernel": "antfly_quantize_f32_q8_1_rows",
+            "grid_xy": [
+              22,
+              1
+            ],
+            "calls": 7560,
+            "inclusive_ms_per_step": 0.145439
+          },
+          {
+            "kernel": "antfly_value_contiguous_f16_cols4_full_tiles_warp_prefix",
+            "grid_xy": [
+              32,
+              1
+            ],
+            "calls": 1500,
+            "inclusive_ms_per_step": 0.125045
+          },
+          {
+            "kernel": "antfly_top8_f32_warp_128",
+            "grid_xy": [
+              1,
+              1
+            ],
+            "calls": 1800,
+            "inclusive_ms_per_step": 0.11513
+          },
+          {
+            "kernel": "antfly_contiguous_score_f16_hd256_vec2",
+            "grid_xy": [
+              1088,
+              1
+            ],
+            "calls": 1500,
+            "inclusive_ms_per_step": 0.096492
+          }
+        ]
+      }
+    ]
+  },
+  "pinned": {
+    "trace_sha256": "5fc0b85d351d7cd8c4d10b76afa10da830c166cd0b7b6903745054cc40211d0e",
+    "windows": [
+      {
+        "first_anchor": 0,
+        "last_anchor": 63,
+        "steps": 63,
+        "span_ms_per_step": 13.27185219047619,
+        "family_union_ms_per_step": {
+          "KV publication": 0.076612,
+          "activation quantization": 0.934055,
+          "attention": 0.404092,
+          "normalization and RoPE": 0.7674,
+          "other quantized projections (including QKV)": 4.757161,
+          "remaining kernels": 0.488819,
+          "routed down": 1.260765,
+          "routed gate/up": 2.520794,
+          "router projection and top-k": 0.38868,
+          "vocabulary projection and selection": 2.964764
+        },
+        "largest_concurrent_families": [
+          {
+            "families": [
+              "activation quantization",
+              "attention",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.28359
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.141443
+          },
+          {
+            "families": [
+              "activation quantization",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.129259
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE",
+              "other quantized projections (including QKV)",
+              "remaining kernels"
+            ],
+            "ms_per_step": 0.096443
+          },
+          {
+            "families": [
+              "normalization and RoPE",
+              "remaining kernels"
+            ],
+            "ms_per_step": 0.066468
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE"
+            ],
+            "ms_per_step": 0.057232
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE",
+              "routed gate/up"
+            ],
+            "ms_per_step": 0.05657
+          },
+          {
+            "families": [
+              "normalization and RoPE",
+              "remaining kernels",
+              "router projection and top-k"
+            ],
+            "ms_per_step": 0.055534
+          },
+          {
+            "families": [
+              "remaining kernels",
+              "router projection and top-k"
+            ],
+            "ms_per_step": 0.043566
+          },
+          {
+            "families": [
+              "activation quantization",
+              "remaining kernels"
+            ],
+            "ms_per_step": 0.029873
+          }
+        ],
+        "exclusive_ms_per_step": {
+          "KV publication": 0.036981,
+          "activation quantization": 0.03279,
+          "attention": 0.085336,
+          "copy only": 0.025577,
+          "multiple kernel families active": 1.136602,
+          "no kernel or copy": 0.612602,
+          "normalization and RoPE": 0.190981,
+          "other quantized projections (including QKV)": 4.099531,
+          "remaining kernels": 0.169248,
+          "routed down": 1.246248,
+          "routed gate/up": 2.436275,
+          "router projection and top-k": 0.241037,
+          "vocabulary projection and selection": 2.958643
+        },
+        "largest_kernel_shapes": [
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              262144,
+              1
+            ],
+            "calls": 63,
+            "inclusive_ms_per_step": 2.964764
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              1408,
+              8
+            ],
+            "calls": 1890,
+            "inclusive_ms_per_step": 2.520794
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              2816,
+              1
+            ],
+            "calls": 3780,
+            "inclusive_ms_per_step": 1.764462
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              704,
+              8
+            ],
+            "calls": 1890,
+            "inclusive_ms_per_step": 1.260765
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              2112,
+              1
+            ],
+            "calls": 3780,
+            "inclusive_ms_per_step": 0.964929
+          },
+          {
+            "kernel": "rms_norm_f32",
+            "grid_xy": [
+              1,
+              1
+            ],
+            "calls": 15183,
+            "inclusive_ms_per_step": 0.908448
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              4096,
+              1
+            ],
+            "calls": 1575,
+            "inclusive_ms_per_step": 0.851413
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              2048,
+              1
+            ],
+            "calls": 3150,
+            "inclusive_ms_per_step": 0.821146
+          },
+          {
+            "kernel": "quantize_q8_1",
+            "grid_xy": [
+              12,
+              1
+            ],
+            "calls": 11088,
+            "inclusive_ms_per_step": 0.538295
+          },
+          {
+            "kernel": "mul_mat_vec_f",
+            "grid_xy": [
+              128,
+              1
+            ],
+            "calls": 1890,
+            "inclusive_ms_per_step": 0.319073
+          },
+          {
+            "kernel": "flash_attn_ext_vec",
+            "grid_xy": [
+              1,
+              1
+            ],
+            "calls": 1575,
+            "inclusive_ms_per_step": 0.318993
+          },
+          {
+            "kernel": "quantize_q8_1",
+            "grid_xy": [
+              16,
+              1
+            ],
+            "calls": 1575,
+            "inclusive_ms_per_step": 0.31775
+          }
+        ]
+      },
+      {
+        "first_anchor": 63,
+        "last_anchor": 175,
+        "steps": 112,
+        "span_ms_per_step": 13.239505428571428,
+        "family_union_ms_per_step": {
+          "KV publication": 0.080931,
+          "activation quantization": 0.939023,
+          "attention": 0.412539,
+          "normalization and RoPE": 0.770823,
+          "other quantized projections (including QKV)": 4.791951,
+          "remaining kernels": 0.489978,
+          "routed down": 1.275032,
+          "routed gate/up": 2.542381,
+          "router projection and top-k": 0.390162,
+          "vocabulary projection and selection": 2.984341
+        },
+        "largest_concurrent_families": [
+          {
+            "families": [
+              "activation quantization",
+              "attention",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.282374
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.148001
+          },
+          {
+            "families": [
+              "activation quantization",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.12855
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE",
+              "other quantized projections (including QKV)",
+              "remaining kernels"
+            ],
+            "ms_per_step": 0.095759
+          },
+          {
+            "families": [
+              "normalization and RoPE",
+              "remaining kernels"
+            ],
+            "ms_per_step": 0.065996
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE"
+            ],
+            "ms_per_step": 0.057294
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE",
+              "routed gate/up"
+            ],
+            "ms_per_step": 0.056426
+          },
+          {
+            "families": [
+              "normalization and RoPE",
+              "remaining kernels",
+              "router projection and top-k"
+            ],
+            "ms_per_step": 0.054339
+          },
+          {
+            "families": [
+              "remaining kernels",
+              "router projection and top-k"
+            ],
+            "ms_per_step": 0.044825
+          },
+          {
+            "families": [
+              "activation quantization",
+              "remaining kernels"
+            ],
+            "ms_per_step": 0.03002
+          }
+        ],
+        "exclusive_ms_per_step": {
+          "KV publication": 0.039342,
+          "activation quantization": 0.032775,
+          "attention": 0.09417,
+          "copy only": 0.025195,
+          "multiple kernel families active": 1.141651,
+          "no kernel or copy": 0.476268,
+          "normalization and RoPE": 0.190189,
+          "other quantized projections (including QKV)": 4.130097,
+          "remaining kernels": 0.170448,
+          "routed down": 1.260303,
+          "routed gate/up": 2.458296,
+          "router projection and top-k": 0.242626,
+          "vocabulary projection and selection": 2.978145
+        },
+        "largest_kernel_shapes": [
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              262144,
+              1
+            ],
+            "calls": 112,
+            "inclusive_ms_per_step": 2.984341
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              1408,
+              8
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 2.542381
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              2816,
+              1
+            ],
+            "calls": 6720,
+            "inclusive_ms_per_step": 1.774481
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              704,
+              8
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 1.275032
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              2112,
+              1
+            ],
+            "calls": 6720,
+            "inclusive_ms_per_step": 0.971811
+          },
+          {
+            "kernel": "rms_norm_f32",
+            "grid_xy": [
+              1,
+              1
+            ],
+            "calls": 26992,
+            "inclusive_ms_per_step": 0.903137
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              4096,
+              1
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 0.858556
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              2048,
+              1
+            ],
+            "calls": 5600,
+            "inclusive_ms_per_step": 0.829131
+          },
+          {
+            "kernel": "quantize_q8_1",
+            "grid_xy": [
+              12,
+              1
+            ],
+            "calls": 19712,
+            "inclusive_ms_per_step": 0.543775
+          },
+          {
+            "kernel": "mul_mat_vec_f",
+            "grid_xy": [
+              128,
+              1
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 0.320561
+          },
+          {
+            "kernel": "flash_attn_ext_vec",
+            "grid_xy": [
+              1,
+              1
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 0.317754
+          },
+          {
+            "kernel": "quantize_q8_1",
+            "grid_xy": [
+              16,
+              1
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 0.316557
+          }
+        ]
+      },
+      {
+        "first_anchor": 175,
+        "last_anchor": 287,
+        "steps": 112,
+        "span_ms_per_step": 13.185867142857143,
+        "family_union_ms_per_step": {
+          "KV publication": 0.075398,
+          "activation quantization": 1.025859,
+          "attention": 0.533878,
+          "normalization and RoPE": 0.754726,
+          "other quantized projections (including QKV)": 4.806295,
+          "remaining kernels": 0.481663,
+          "routed down": 1.220076,
+          "routed gate/up": 2.448871,
+          "router projection and top-k": 0.383991,
+          "vocabulary projection and selection": 2.955977
+        },
+        "largest_concurrent_families": [
+          {
+            "families": [
+              "activation quantization",
+              "attention",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.362501
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.139154
+          },
+          {
+            "families": [
+              "activation quantization",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.126792
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE",
+              "other quantized projections (including QKV)",
+              "remaining kernels"
+            ],
+            "ms_per_step": 0.094504
+          },
+          {
+            "families": [
+              "normalization and RoPE",
+              "remaining kernels"
+            ],
+            "ms_per_step": 0.065492
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE"
+            ],
+            "ms_per_step": 0.056523
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE",
+              "routed gate/up"
+            ],
+            "ms_per_step": 0.05553
+          },
+          {
+            "families": [
+              "normalization and RoPE",
+              "remaining kernels",
+              "router projection and top-k"
+            ],
+            "ms_per_step": 0.053133
+          },
+          {
+            "families": [
+              "remaining kernels",
+              "router projection and top-k"
+            ],
+            "ms_per_step": 0.042597
+          },
+          {
+            "families": [
+              "activation quantization",
+              "attention"
+            ],
+            "ms_per_step": 0.042191
+          }
+        ],
+        "exclusive_ms_per_step": {
+          "KV publication": 0.036485,
+          "activation quantization": 0.032586,
+          "attention": 0.11385,
+          "copy only": 0.024143,
+          "multiple kernel families active": 1.223618,
+          "no kernel or copy": 0.559396,
+          "normalization and RoPE": 0.189228,
+          "other quantized projections (including QKV)": 4.07736,
+          "remaining kernels": 0.167551,
+          "routed down": 1.20629,
+          "routed gate/up": 2.36536,
+          "router projection and top-k": 0.240071,
+          "vocabulary projection and selection": 2.949929
+        },
+        "largest_kernel_shapes": [
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              262144,
+              1
+            ],
+            "calls": 112,
+            "inclusive_ms_per_step": 2.955977
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              1408,
+              8
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 2.448871
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              2816,
+              1
+            ],
+            "calls": 6720,
+            "inclusive_ms_per_step": 1.834294
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              704,
+              8
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 1.220076
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              2112,
+              1
+            ],
+            "calls": 6720,
+            "inclusive_ms_per_step": 0.957602
+          },
+          {
+            "kernel": "rms_norm_f32",
+            "grid_xy": [
+              1,
+              1
+            ],
+            "calls": 26992,
+            "inclusive_ms_per_step": 0.891184
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              4096,
+              1
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 0.845293
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              2048,
+              1
+            ],
+            "calls": 5600,
+            "inclusive_ms_per_step": 0.817832
+          },
+          {
+            "kernel": "quantize_q8_1",
+            "grid_xy": [
+              12,
+              1
+            ],
+            "calls": 19712,
+            "inclusive_ms_per_step": 0.52983
+          },
+          {
+            "kernel": "quantize_q8_1",
+            "grid_xy": [
+              16,
+              1
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 0.418223
+          },
+          {
+            "kernel": "mul_mat_vec_f",
+            "grid_xy": [
+              128,
+              1
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 0.31477
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              8192,
+              1
+            ],
+            "calls": 560,
+            "inclusive_ms_per_step": 0.301726
+          }
+        ]
+      },
+      {
+        "first_anchor": 287,
+        "last_anchor": 399,
+        "steps": 112,
+        "span_ms_per_step": 13.28411857142857,
+        "family_union_ms_per_step": {
+          "KV publication": 0.078228,
+          "activation quantization": 1.127474,
+          "attention": 0.647668,
+          "normalization and RoPE": 0.758618,
+          "other quantized projections (including QKV)": 4.910345,
+          "remaining kernels": 0.482862,
+          "routed down": 1.232744,
+          "routed gate/up": 2.471748,
+          "router projection and top-k": 0.386805,
+          "vocabulary projection and selection": 2.980019
+        },
+        "largest_concurrent_families": [
+          {
+            "families": [
+              "activation quantization",
+              "attention",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.44357
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.142793
+          },
+          {
+            "families": [
+              "activation quantization",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.126555
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE",
+              "other quantized projections (including QKV)",
+              "remaining kernels"
+            ],
+            "ms_per_step": 0.094519
+          },
+          {
+            "families": [
+              "normalization and RoPE",
+              "remaining kernels"
+            ],
+            "ms_per_step": 0.065396
+          },
+          {
+            "families": [
+              "activation quantization",
+              "attention"
+            ],
+            "ms_per_step": 0.05977
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE"
+            ],
+            "ms_per_step": 0.056378
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE",
+              "routed gate/up"
+            ],
+            "ms_per_step": 0.055632
+          },
+          {
+            "families": [
+              "normalization and RoPE",
+              "remaining kernels",
+              "router projection and top-k"
+            ],
+            "ms_per_step": 0.053351
+          },
+          {
+            "families": [
+              "remaining kernels",
+              "router projection and top-k"
+            ],
+            "ms_per_step": 0.0438
+          }
+        ],
+        "exclusive_ms_per_step": {
+          "KV publication": 0.038022,
+          "activation quantization": 0.032688,
+          "attention": 0.127584,
+          "copy only": 0.023556,
+          "multiple kernel families active": 1.327711,
+          "no kernel or copy": 0.45687,
+          "normalization and RoPE": 0.189245,
+          "other quantized projections (including QKV)": 4.097086,
+          "remaining kernels": 0.168388,
+          "routed down": 1.218757,
+          "routed gate/up": 2.388741,
+          "router projection and top-k": 0.241533,
+          "vocabulary projection and selection": 2.973938
+        },
+        "largest_kernel_shapes": [
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              262144,
+              1
+            ],
+            "calls": 112,
+            "inclusive_ms_per_step": 2.980019
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              1408,
+              8
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 2.471748
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              2816,
+              1
+            ],
+            "calls": 6720,
+            "inclusive_ms_per_step": 1.917902
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              704,
+              8
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 1.232744
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              2112,
+              1
+            ],
+            "calls": 6720,
+            "inclusive_ms_per_step": 0.964161
+          },
+          {
+            "kernel": "rms_norm_f32",
+            "grid_xy": [
+              1,
+              1
+            ],
+            "calls": 26992,
+            "inclusive_ms_per_step": 0.892687
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              4096,
+              1
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 0.852454
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              2048,
+              1
+            ],
+            "calls": 5600,
+            "inclusive_ms_per_step": 0.82133
+          },
+          {
+            "kernel": "quantize_q8_1",
+            "grid_xy": [
+              12,
+              1
+            ],
+            "calls": 19712,
+            "inclusive_ms_per_step": 0.533286
+          },
+          {
+            "kernel": "flash_attn_combine_results",
+            "grid_xy": [
+              1,
+              16
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 0.517327
+          },
+          {
+            "kernel": "quantize_q8_1",
+            "grid_xy": [
+              16,
+              1
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 0.515763
+          },
+          {
+            "kernel": "flash_attn_ext_vec",
+            "grid_xy": [
+              1,
+              2
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 0.512206
+          }
+        ]
+      },
+      {
+        "first_anchor": 399,
+        "last_anchor": 511,
+        "steps": 112,
+        "span_ms_per_step": 13.277702000000001,
+        "family_union_ms_per_step": {
+          "KV publication": 0.076237,
+          "activation quantization": 1.166531,
+          "attention": 0.716257,
+          "normalization and RoPE": 0.755205,
+          "other quantized projections (including QKV)": 4.929181,
+          "remaining kernels": 0.479945,
+          "routed down": 1.214657,
+          "routed gate/up": 2.448966,
+          "router projection and top-k": 0.384336,
+          "vocabulary projection and selection": 2.959449
+        },
+        "largest_concurrent_families": [
+          {
+            "families": [
+              "activation quantization",
+              "attention",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.489939
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.138499
+          },
+          {
+            "families": [
+              "activation quantization",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.126385
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE",
+              "other quantized projections (including QKV)",
+              "remaining kernels"
+            ],
+            "ms_per_step": 0.094445
+          },
+          {
+            "families": [
+              "normalization and RoPE",
+              "remaining kernels"
+            ],
+            "ms_per_step": 0.065308
+          },
+          {
+            "families": [
+              "activation quantization",
+              "attention"
+            ],
+            "ms_per_step": 0.057457
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE"
+            ],
+            "ms_per_step": 0.056513
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE",
+              "routed gate/up"
+            ],
+            "ms_per_step": 0.055876
+          },
+          {
+            "families": [
+              "normalization and RoPE",
+              "remaining kernels",
+              "router projection and top-k"
+            ],
+            "ms_per_step": 0.053313
+          },
+          {
+            "families": [
+              "remaining kernels",
+              "router projection and top-k"
+            ],
+            "ms_per_step": 0.042582
+          }
+        ],
+        "exclusive_ms_per_step": {
+          "KV publication": 0.036768,
+          "activation quantization": 0.032608,
+          "attention": 0.153249,
+          "copy only": 0.023847,
+          "multiple kernel families active": 1.365079,
+          "no kernel or copy": 0.474603,
+          "normalization and RoPE": 0.189324,
+          "other quantized projections (including QKV)": 4.074042,
+          "remaining kernels": 0.167755,
+          "routed down": 1.200759,
+          "routed gate/up": 2.365818,
+          "router projection and top-k": 0.240391,
+          "vocabulary projection and selection": 2.953456
+        },
+        "largest_kernel_shapes": [
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              262144,
+              1
+            ],
+            "calls": 112,
+            "inclusive_ms_per_step": 2.959449
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              1408,
+              8
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 2.448966
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              2816,
+              1
+            ],
+            "calls": 6720,
+            "inclusive_ms_per_step": 1.958232
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              704,
+              8
+            ],
+            "calls": 3360,
+            "inclusive_ms_per_step": 1.214657
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              2112,
+              1
+            ],
+            "calls": 6720,
+            "inclusive_ms_per_step": 0.956219
+          },
+          {
+            "kernel": "rms_norm_f32",
+            "grid_xy": [
+              1,
+              1
+            ],
+            "calls": 26992,
+            "inclusive_ms_per_step": 0.890558
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              4096,
+              1
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 0.845455
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              2048,
+              1
+            ],
+            "calls": 5600,
+            "inclusive_ms_per_step": 0.815247
+          },
+          {
+            "kernel": "flash_attn_combine_results",
+            "grid_xy": [
+              1,
+              16
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 0.576467
+          },
+          {
+            "kernel": "quantize_q8_1",
+            "grid_xy": [
+              16,
+              1
+            ],
+            "calls": 2800,
+            "inclusive_ms_per_step": 0.559081
+          },
+          {
+            "kernel": "quantize_q8_1",
+            "grid_xy": [
+              12,
+              1
+            ],
+            "calls": 19712,
+            "inclusive_ms_per_step": 0.528838
+          },
+          {
+            "kernel": "flash_attn_ext_vec",
+            "grid_xy": [
+              1,
+              2
+            ],
+            "calls": 2100,
+            "inclusive_ms_per_step": 0.383921
+          }
+        ]
+      }
+    ],
+    "first_63_breakout": [
+      {
+        "first_anchor": 0,
+        "last_anchor": 3,
+        "steps": 3,
+        "span_ms_per_step": 18.197557333333332,
+        "family_union_ms_per_step": {
+          "KV publication": 0.128885,
+          "activation quantization": 1.057621,
+          "attention": 0.439147,
+          "normalization and RoPE": 0.866112,
+          "other quantized projections (including QKV)": 5.341171,
+          "remaining kernels": 0.554965,
+          "routed down": 1.50162,
+          "routed gate/up": 2.899281,
+          "router projection and top-k": 0.471755,
+          "vocabulary projection and selection": 3.136203
+        },
+        "largest_concurrent_families": [
+          {
+            "families": [
+              "activation quantization",
+              "attention",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.296117
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.211573
+          },
+          {
+            "families": [
+              "activation quantization",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.145216
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE",
+              "other quantized projections (including QKV)",
+              "remaining kernels"
+            ],
+            "ms_per_step": 0.110112
+          },
+          {
+            "families": [
+              "remaining kernels",
+              "router projection and top-k"
+            ],
+            "ms_per_step": 0.075648
+          },
+          {
+            "families": [
+              "normalization and RoPE",
+              "remaining kernels",
+              "router projection and top-k"
+            ],
+            "ms_per_step": 0.073301
+          },
+          {
+            "families": [
+              "normalization and RoPE",
+              "remaining kernels"
+            ],
+            "ms_per_step": 0.066069
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE",
+              "routed gate/up"
+            ],
+            "ms_per_step": 0.059413
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE"
+            ],
+            "ms_per_step": 0.054069
+          },
+          {
+            "families": [
+              "activation quantization",
+              "remaining kernels"
+            ],
+            "ms_per_step": 0.030869
+          }
+        ],
+        "exclusive_ms_per_step": {
+          "KV publication": 0.067477,
+          "activation quantization": 0.029387,
+          "attention": 0.098261,
+          "copy only": 0.028757,
+          "multiple kernel families active": 1.320651,
+          "no kernel or copy": 4.041492,
+          "normalization and RoPE": 0.181867,
+          "other quantized projections (including QKV)": 4.568766,
+          "remaining kernels": 0.171071,
+          "routed down": 1.484319,
+          "routed gate/up": 2.806289,
+          "router projection and top-k": 0.272096,
+          "vocabulary projection and selection": 3.127125
+        },
+        "largest_kernel_shapes": [
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              262144,
+              1
+            ],
+            "calls": 3,
+            "inclusive_ms_per_step": 3.136203
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              1408,
+              8
+            ],
+            "calls": 90,
+            "inclusive_ms_per_step": 2.899281
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              2816,
+              1
+            ],
+            "calls": 180,
+            "inclusive_ms_per_step": 1.926224
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              704,
+              8
+            ],
+            "calls": 90,
+            "inclusive_ms_per_step": 1.50162
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              2112,
+              1
+            ],
+            "calls": 180,
+            "inclusive_ms_per_step": 1.080921
+          },
+          {
+            "kernel": "rms_norm_f32",
+            "grid_xy": [
+              1,
+              1
+            ],
+            "calls": 723,
+            "inclusive_ms_per_step": 1.00592
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              4096,
+              1
+            ],
+            "calls": 75,
+            "inclusive_ms_per_step": 0.971687
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              2048,
+              1
+            ],
+            "calls": 150,
+            "inclusive_ms_per_step": 0.932836
+          },
+          {
+            "kernel": "quantize_q8_1",
+            "grid_xy": [
+              12,
+              1
+            ],
+            "calls": 528,
+            "inclusive_ms_per_step": 0.636043
+          },
+          {
+            "kernel": "mul_mat_vec_f",
+            "grid_xy": [
+              128,
+              1
+            ],
+            "calls": 90,
+            "inclusive_ms_per_step": 0.398453
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              8192,
+              1
+            ],
+            "calls": 15,
+            "inclusive_ms_per_step": 0.357845
+          },
+          {
+            "kernel": "k_bin_bcast",
+            "grid_xy": [
+              11,
+              1
+            ],
+            "calls": 186,
+            "inclusive_ms_per_step": 0.349653
+          }
+        ]
+      },
+      {
+        "first_anchor": 3,
+        "last_anchor": 63,
+        "steps": 60,
+        "span_ms_per_step": 13.025566933333332,
+        "family_union_ms_per_step": {
+          "KV publication": 0.073998,
+          "activation quantization": 0.927876,
+          "attention": 0.402339,
+          "normalization and RoPE": 0.762464,
+          "other quantized projections (including QKV)": 4.727961,
+          "remaining kernels": 0.485512,
+          "routed down": 1.248722,
+          "routed gate/up": 2.501869,
+          "router projection and top-k": 0.384526,
+          "vocabulary projection and selection": 2.956192
+        },
+        "largest_concurrent_families": [
+          {
+            "families": [
+              "activation quantization",
+              "attention",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.282963
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.137936
+          },
+          {
+            "families": [
+              "activation quantization",
+              "other quantized projections (including QKV)"
+            ],
+            "ms_per_step": 0.128461
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE",
+              "other quantized projections (including QKV)",
+              "remaining kernels"
+            ],
+            "ms_per_step": 0.09576
+          },
+          {
+            "families": [
+              "normalization and RoPE",
+              "remaining kernels"
+            ],
+            "ms_per_step": 0.066488
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE"
+            ],
+            "ms_per_step": 0.05739
+          },
+          {
+            "families": [
+              "activation quantization",
+              "normalization and RoPE",
+              "routed gate/up"
+            ],
+            "ms_per_step": 0.056428
+          },
+          {
+            "families": [
+              "normalization and RoPE",
+              "remaining kernels",
+              "router projection and top-k"
+            ],
+            "ms_per_step": 0.054646
+          },
+          {
+            "families": [
+              "remaining kernels",
+              "router projection and top-k"
+            ],
+            "ms_per_step": 0.041962
+          },
+          {
+            "families": [
+              "activation quantization",
+              "remaining kernels"
+            ],
+            "ms_per_step": 0.029823
+          }
+        ],
+        "exclusive_ms_per_step": {
+          "KV publication": 0.035457,
+          "activation quantization": 0.032961,
+          "attention": 0.08469,
+          "copy only": 0.025418,
+          "multiple kernel families active": 1.1274,
+          "no kernel or copy": 0.441157,
+          "normalization and RoPE": 0.191437,
+          "other quantized projections (including QKV)": 4.07607,
+          "remaining kernels": 0.169157,
+          "routed down": 1.234344,
+          "routed gate/up": 2.417774,
+          "router projection and top-k": 0.239484,
+          "vocabulary projection and selection": 2.950219
+        },
+        "largest_kernel_shapes": [
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              262144,
+              1
+            ],
+            "calls": 60,
+            "inclusive_ms_per_step": 2.956192
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              1408,
+              8
+            ],
+            "calls": 1800,
+            "inclusive_ms_per_step": 2.501869
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              2816,
+              1
+            ],
+            "calls": 3600,
+            "inclusive_ms_per_step": 1.756374
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              704,
+              8
+            ],
+            "calls": 1800,
+            "inclusive_ms_per_step": 1.248722
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              2112,
+              1
+            ],
+            "calls": 3600,
+            "inclusive_ms_per_step": 0.959129
+          },
+          {
+            "kernel": "rms_norm_f32",
+            "grid_xy": [
+              1,
+              1
+            ],
+            "calls": 14460,
+            "inclusive_ms_per_step": 0.903574
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              4096,
+              1
+            ],
+            "calls": 1500,
+            "inclusive_ms_per_step": 0.845399
+          },
+          {
+            "kernel": "mul_mat_vec_q",
+            "grid_xy": [
+              2048,
+              1
+            ],
+            "calls": 3000,
+            "inclusive_ms_per_step": 0.815561
+          },
+          {
+            "kernel": "quantize_q8_1",
+            "grid_xy": [
+              12,
+              1
+            ],
+            "calls": 10560,
+            "inclusive_ms_per_step": 0.533407
+          },
+          {
+            "kernel": "flash_attn_ext_vec",
+            "grid_xy": [
+              1,
+              1
+            ],
+            "calls": 1500,
+            "inclusive_ms_per_step": 0.318175
+          },
+          {
+            "kernel": "quantize_q8_1",
+            "grid_xy": [
+              16,
+              1
+            ],
+            "calls": 1500,
+            "inclusive_ms_per_step": 0.316746
+          },
+          {
+            "kernel": "mul_mat_vec_f",
+            "grid_xy": [
+              128,
+              1
+            ],
+            "calls": 1800,
+            "inclusive_ms_per_step": 0.315103
+          }
+        ]
+      }
+    ]
+  },
+  "whole_trace_overlap": {
+    "native": {
+      "stream_ids": [
+        14
+      ],
+      "multi_family_ms": 0.499808,
+      "top_pairs_inclusive": [
+        {
+          "families": [
+            "activation quantization",
+            "routed down"
+          ],
+          "ms": 0.189
+        },
+        {
+          "families": [
+            "activation quantization",
+            "routed gate/up"
+          ],
+          "ms": 0.18
+        },
+        {
+          "families": [
+            "activation quantization",
+            "other quantized projections (including QKV)"
+          ],
+          "ms": 0.057
+        },
+        {
+          "families": [
+            "activation quantization",
+            "remaining kernels"
+          ],
+          "ms": 0.053
+        },
+        {
+          "families": [
+            "KV publication",
+            "normalization and RoPE"
+          ],
+          "ms": 0.015
+        },
+        {
+          "families": [
+            "normalization and RoPE",
+            "remaining kernels"
+          ],
+          "ms": 0.003
+        },
+        {
+          "families": [
+            "KV publication",
+            "attention"
+          ],
+          "ms": 0.001
+        },
+        {
+          "families": [
+            "activation quantization",
+            "normalization and RoPE"
+          ],
+          "ms": 0.0
+        },
+        {
+          "families": [
+            "activation quantization",
+            "router projection and top-k"
+          ],
+          "ms": 0.0
+        },
+        {
+          "families": [
+            "remaining kernels",
+            "routed down"
+          ],
+          "ms": 0.0
+        }
+      ],
+      "top_sets_exclusive": [
+        {
+          "families": [
+            "activation quantization",
+            "routed down"
+          ],
+          "ms": 0.189
+        },
+        {
+          "families": [
+            "activation quantization",
+            "routed gate/up"
+          ],
+          "ms": 0.18
+        },
+        {
+          "families": [
+            "activation quantization",
+            "other quantized projections (including QKV)"
+          ],
+          "ms": 0.057
+        },
+        {
+          "families": [
+            "activation quantization",
+            "remaining kernels"
+          ],
+          "ms": 0.053
+        },
+        {
+          "families": [
+            "KV publication",
+            "normalization and RoPE"
+          ],
+          "ms": 0.015
+        },
+        {
+          "families": [
+            "normalization and RoPE",
+            "remaining kernels"
+          ],
+          "ms": 0.003
+        },
+        {
+          "families": [
+            "KV publication",
+            "attention"
+          ],
+          "ms": 0.001
+        },
+        {
+          "families": [
+            "activation quantization",
+            "normalization and RoPE"
+          ],
+          "ms": 0.0
+        },
+        {
+          "families": [
+            "activation quantization",
+            "router projection and top-k"
+          ],
+          "ms": 0.0
+        },
+        {
+          "families": [
+            "remaining kernels",
+            "routed down"
+          ],
+          "ms": 0.0
+        }
+      ]
+    },
+    "pinned": {
+      "stream_ids": [
+        16
+      ],
+      "multi_family_ms": 638.10848,
+      "top_pairs_inclusive": [
+        {
+          "families": [
+            "activation quantization",
+            "other quantized projections (including QKV)"
+          ],
+          "ms": 381.146
+        },
+        {
+          "families": [
+            "activation quantization",
+            "attention"
+          ],
+          "ms": 216.249
+        },
+        {
+          "families": [
+            "activation quantization",
+            "normalization and RoPE"
+          ],
+          "ms": 204.77
+        },
+        {
+          "families": [
+            "attention",
+            "other quantized projections (including QKV)"
+          ],
+          "ms": 194.778
+        },
+        {
+          "families": [
+            "normalization and RoPE",
+            "other quantized projections (including QKV)"
+          ],
+          "ms": 123.479
+        },
+        {
+          "families": [
+            "normalization and RoPE",
+            "remaining kernels"
+          ],
+          "ms": 121.536
+        },
+        {
+          "families": [
+            "activation quantization",
+            "remaining kernels"
+          ],
+          "ms": 76.182
+        },
+        {
+          "families": [
+            "normalization and RoPE",
+            "router projection and top-k"
+          ],
+          "ms": 52.126
+        },
+        {
+          "families": [
+            "remaining kernels",
+            "router projection and top-k"
+          ],
+          "ms": 49.694
+        },
+        {
+          "families": [
+            "other quantized projections (including QKV)",
+            "remaining kernels"
+          ],
+          "ms": 49.284
+        }
+      ],
+      "top_sets_exclusive": [
+        {
+          "families": [
+            "activation quantization",
+            "attention",
+            "other quantized projections (including QKV)"
+          ],
+          "ms": 194.645
+        },
+        {
+          "families": [
+            "activation quantization",
+            "normalization and RoPE",
+            "other quantized projections (including QKV)"
+          ],
+          "ms": 72.577
+        },
+        {
+          "families": [
+            "activation quantization",
+            "other quantized projections (including QKV)"
+          ],
+          "ms": 65.071
+        },
+        {
+          "families": [
+            "activation quantization",
+            "normalization and RoPE",
+            "other quantized projections (including QKV)",
+            "remaining kernels"
+          ],
+          "ms": 48.549
+        },
+        {
+          "families": [
+            "normalization and RoPE",
+            "remaining kernels"
+          ],
+          "ms": 33.553
+        },
+        {
+          "families": [
+            "activation quantization",
+            "normalization and RoPE"
+          ],
+          "ms": 28.997
+        },
+        {
+          "families": [
+            "activation quantization",
+            "normalization and RoPE",
+            "routed gate/up"
+          ],
+          "ms": 28.592
+        },
+        {
+          "families": [
+            "normalization and RoPE",
+            "remaining kernels",
+            "router projection and top-k"
+          ],
+          "ms": 27.482
+        },
+        {
+          "families": [
+            "remaining kernels",
+            "router projection and top-k"
+          ],
+          "ms": 22.211
+        },
+        {
+          "families": [
+            "activation quantization",
+            "attention"
+          ],
+          "ms": 21.124
+        }
+      ]
+    },
+    "method": "Totals over 511 intervals. Each pair includes time with other concurrent kernel families; only maximal active-family sets in top_sets_exclusive are disjoint. CUDA timestamps measure execution envelopes and do not imply equivalent independent throughput."
+  },
+  "dependent_launch_ablation": {
+    "pinned_source": "3b14f21c34",
+    "pinned_library_sha256": "0865335d53314f42185c1d3d6f6453e04aff6e03c59194ba342f217af1c9a619",
+    "pinned_abba": [
+      {
+        "start_ns": 1796858287433388504,
+        "arm": "default",
+        "order": 0,
+        "fresh_s": 10.170507873874158,
+        "decode_ms": 6446.79,
+        "prefill_ms": 225.26,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+      },
+      {
+        "start_ns": 1796858298548975121,
+        "arm": "off",
+        "order": 1,
+        "fresh_s": 9.859187038149685,
+        "decode_ms": 6552.12,
+        "prefill_ms": 229.96,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+      },
+      {
+        "start_ns": 1796858309365696432,
+        "arm": "off",
+        "order": 2,
+        "fresh_s": 9.867889053188264,
+        "decode_ms": 6555.15,
+        "prefill_ms": 218.78,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+      },
+      {
+        "start_ns": 1796858320177566293,
+        "arm": "default",
+        "order": 3,
+        "fresh_s": 9.820346242748201,
+        "decode_ms": 6453.01,
+        "prefill_ms": 228.02,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+      }
+    ],
+    "pinned_median_decode_ms": {
+      "ordinary": 6449.9,
+      "GGML_CUDA_PDL=0": 6553.635
+    },
+    "native_abba": [
+      {
+        "start_ns": 1796858497834086280,
+        "arm": "ordinary",
+        "binary_sha256": "e833d2a196a3d98150e1bb963cac51d2a53b6290a5e0075ff217213556143a48",
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "frozen_prefix": 512,
+        "local_matches": 0,
+        "global_matches": 0,
+        "score_matches": null,
+        "decode_ms": 6572,
+        "prefill_ms": 117,
+        "fresh_s": 9.390077605843544,
+        "accepted_edges": 0
+      },
+      {
+        "start_ns": 1796858508326385715,
+        "arm": "native-score-value-pdl",
+        "binary_sha256": "e833d2a196a3d98150e1bb963cac51d2a53b6290a5e0075ff217213556143a48",
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "frozen_prefix": 512,
+        "local_matches": 0,
+        "global_matches": 0,
+        "score_matches": null,
+        "decode_ms": 6556,
+        "prefill_ms": 118,
+        "fresh_s": 9.394452648237348,
+        "accepted_edges": 100
+      },
+      {
+        "start_ns": 1796858518619242334,
+        "arm": "native-score-value-pdl",
+        "binary_sha256": "e833d2a196a3d98150e1bb963cac51d2a53b6290a5e0075ff217213556143a48",
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "frozen_prefix": 512,
+        "local_matches": 0,
+        "global_matches": 0,
+        "score_matches": null,
+        "decode_ms": 6555,
+        "prefill_ms": 118,
+        "fresh_s": 9.486802425701171,
+        "accepted_edges": 100
+      },
+      {
+        "start_ns": 1796858529134899653,
+        "arm": "ordinary",
+        "binary_sha256": "e833d2a196a3d98150e1bb963cac51d2a53b6290a5e0075ff217213556143a48",
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "frozen_prefix": 512,
+        "local_matches": 0,
+        "global_matches": 0,
+        "score_matches": null,
+        "decode_ms": 6568,
+        "prefill_ms": 116,
+        "fresh_s": 9.522758396808058,
+        "accepted_edges": 0
+      }
+    ],
+    "native_median_decode_ms": {
+      "ordinary": 6570,
+      "local_score_to_value_pdl": 6555.5
+    },
+    "native_protocol": "Separate cubin, same tested package, no persistent runtime changes. Every CTA in the local vector score producer calls griddepcontrol.launch_dependents before computation. The four-column full-tile value consumer performs griddepcontrol.wait with a memory clobber before its first score read. The driver hook uses cuLaunchKernelEx with CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION on the consumer only when the immediately preceding observed launch was that producer, on the same stream, with exactly the same scores pointer and width 256. The initial score launch retains ordinary dependencies. Both candidate processes reached 100 direct capture/launch edges and preserved all 512 outputs. A graph can replay a captured edge repeatedly. The host alternated engines on a quiet GPU; only the media series was sampled continuously for competing PIDs.",
+    "native_prototype_sha256": {
+      "pdl-hook.c": "5535ec9738d061a4f1ced2601547a67734c914875f0937bcc5b79b3ca5c4f2df",
+      "pdl-native.cu": "9884de30e84bb5920a59172e36917f7745601c823f6673eb699001090e53804e"
+    },
+    "prototype_location": "Glowworm .benchmark-results/a4b/goal-cuda-whole-graph-media/",
+    "production_prerequisite": "Add optional cuLaunchKernelEx resolution to the CUDA driver and a typed capture-safe paired launch. Annotate both generated kernel owners, declaring producer completion and consumer visibility. Port only explicitly linked buffers with tested ordering on supported architectures. Guard the ordinary fallback and graph executable update. Native score/value PDL accounted for 14.5 ms of the separate native screen; this does not establish the larger pinned gain for other Antfly boundaries.",
+    "documentation": "https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/programmatic-dependent-launch.html"
+  },
+  "value_schedule_screen": {
+    "scope": "Local width 256 and global width 512 on captured early and late histories, with 64 rotating K/V copies. Five CUDA event rounds per shape. ordered_s1 tests sparse chronological rescale and p32/p64 set the prefetch distance in rows. Final CLI tests only the local-width s0p32 arm; local frozen native outputs were natural.",
+    "replays": {
+      "antfly_value_contiguous_f16_cols4_full_tiles_warp_prefix": {
+        "width256_keys484": {
+          "checked_words": 4096,
+          "maximum_mismatches": 0,
+          "us": [
+            24.546,
+            24.339001,
+            24.331501,
+            24.359999,
+            25.988501
+          ],
+          "median_us": 24.359999
+        },
+        "width256_keys148": {
+          "checked_words": 4096,
+          "maximum_mismatches": 0,
+          "us": [
+            10.226,
+            10.197,
+            10.254001,
+            10.219999,
+            10.5395
+          ],
+          "median_us": 10.226
+        },
+        "width512_keys484": {
+          "checked_words": 8192,
+          "maximum_mismatches": 0,
+          "us": [
+            22.446501,
+            22.449501,
+            22.473499,
+            22.476999,
+            22.441999
+          ],
+          "median_us": 22.449501
+        },
+        "width512_keys148": {
+          "checked_words": 8192,
+          "maximum_mismatches": 0,
+          "us": [
+            8.049,
+            8.0405,
+            8.0435,
+            8.0425,
+            8.0425
+          ],
+          "median_us": 8.0425
+        }
+      },
+      "ordered_s0p32": {
+        "width256_keys484": {
+          "checked_words": 4096,
+          "maximum_mismatches": 0,
+          "us": [
+            23.054499,
+            23.1255,
+            23.0495,
+            23.1455,
+            23.019999
+          ],
+          "median_us": 23.054499
+        },
+        "width256_keys148": {
+          "checked_words": 4096,
+          "maximum_mismatches": 0,
+          "us": [
+            10.23,
+            10.227501,
+            10.219501,
+            10.2545,
+            10.254001
+          ],
+          "median_us": 10.23
+        },
+        "width512_keys484": {
+          "checked_words": 8192,
+          "maximum_mismatches": 0,
+          "us": [
+            22.441999,
+            22.647999,
+            22.504,
+            22.473499,
+            22.574499
+          ],
+          "median_us": 22.504
+        },
+        "width512_keys148": {
+          "checked_words": 8192,
+          "maximum_mismatches": 0,
+          "us": [
+            8.992499,
+            8.1065,
+            8.076,
+            8.080501,
+            8.0755
+          ],
+          "median_us": 8.080501
+        }
+      },
+      "ordered_s0p64": {
+        "width256_keys484": {
+          "checked_words": 4096,
+          "maximum_mismatches": 0,
+          "us": [
+            23.414001,
+            23.595501,
+            23.3745,
+            23.6075,
+            23.499001
+          ],
+          "median_us": 23.499001
+        },
+        "width256_keys148": {
+          "checked_words": 4096,
+          "maximum_mismatches": 0,
+          "us": [
+            10.2545,
+            10.226501,
+            10.2525,
+            10.254001,
+            10.254001
+          ],
+          "median_us": 10.254001
+        },
+        "width512_keys484": {
+          "checked_words": 8192,
+          "maximum_mismatches": 0,
+          "us": [
+            22.519501,
+            22.5175,
+            22.5375,
+            22.506001,
+            22.507
+          ],
+          "median_us": 22.5175
+        },
+        "width512_keys148": {
+          "checked_words": 8192,
+          "maximum_mismatches": 0,
+          "us": [
+            8.0885,
+            8.0755,
+            8.0775,
+            8.0765,
+            8.201
+          ],
+          "median_us": 8.0775
+        }
+      },
+      "ordered_s1p0": {
+        "width256_keys484": {
+          "checked_words": 4096,
+          "maximum_mismatches": 0,
+          "us": [
+            26.642,
+            26.773499,
+            26.6355,
+            26.636499,
+            26.632999
+          ],
+          "median_us": 26.636499
+        },
+        "width256_keys148": {
+          "checked_words": 4096,
+          "maximum_mismatches": 0,
+          "us": [
+            12.1085,
+            11.9875,
+            15.6915,
+            14.58,
+            12.0175
+          ],
+          "median_us": 12.1085
+        },
+        "width512_keys484": {
+          "checked_words": 8192,
+          "maximum_mismatches": 0,
+          "us": [
+            24.052502,
+            23.921501,
+            24.217499,
+            24.012501,
+            24.136999
+          ],
+          "median_us": 24.052502
+        },
+        "width512_keys148": {
+          "checked_words": 8192,
+          "maximum_mismatches": 0,
+          "us": [
+            8.3985,
+            8.333,
+            8.334,
+            8.334,
+            8.4375
+          ],
+          "median_us": 8.334
+        }
+      },
+      "ordered_s1p32": {
+        "width256_keys484": {
+          "checked_words": 4096,
+          "maximum_mismatches": 0,
+          "us": [
+            26.646,
+            29.553499,
+            26.634001,
+            26.635,
+            26.634499
+          ],
+          "median_us": 26.635
+        },
+        "width256_keys148": {
+          "checked_words": 4096,
+          "maximum_mismatches": 0,
+          "us": [
+            11.959499,
+            11.924001,
+            11.945,
+            11.881499,
+            11.9185
+          ],
+          "median_us": 11.924001
+        },
+        "width512_keys484": {
+          "checked_words": 8192,
+          "maximum_mismatches": 0,
+          "us": [
+            22.546001,
+            22.580502,
+            22.572001,
+            22.540501,
+            22.6985
+          ],
+          "median_us": 22.572001
+        },
+        "width512_keys148": {
+          "checked_words": 8192,
+          "maximum_mismatches": 0,
+          "us": [
+            8.5675,
+            8.5875,
+            8.592501,
+            8.59,
+            8.623501
+          ],
+          "median_us": 8.59
+        }
+      }
+    },
+    "native_abba": [
+      {
+        "start_ns": 1796857768267235078,
+        "arm": "control",
+        "binary_sha256": "e833d2a196a3d98150e1bb963cac51d2a53b6290a5e0075ff217213556143a48",
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "frozen_prefix": 512,
+        "local_matches": 0,
+        "global_matches": 0,
+        "score_matches": null,
+        "decode_ms": 6558,
+        "prefill_ms": 117,
+        "fresh_s": 9.533982106950134
+      },
+      {
+        "start_ns": 1796857778828548464,
+        "arm": "prefetch",
+        "binary_sha256": "e833d2a196a3d98150e1bb963cac51d2a53b6290a5e0075ff217213556143a48",
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "frozen_prefix": 512,
+        "local_matches": 0,
+        "global_matches": 0,
+        "score_matches": null,
+        "decode_ms": 6558,
+        "prefill_ms": 117,
+        "fresh_s": 9.381079993210733
+      },
+      {
+        "start_ns": 1796857789236968273,
+        "arm": "prefetch",
+        "binary_sha256": "e833d2a196a3d98150e1bb963cac51d2a53b6290a5e0075ff217213556143a48",
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "frozen_prefix": 512,
+        "local_matches": 0,
+        "global_matches": 0,
+        "score_matches": null,
+        "decode_ms": 6567,
+        "prefill_ms": 116,
+        "fresh_s": 9.564252839889377
+      },
+      {
+        "start_ns": 1796857799707571815,
+        "arm": "control",
+        "binary_sha256": "e833d2a196a3d98150e1bb963cac51d2a53b6290a5e0075ff217213556143a48",
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "frozen_prefix": 512,
+        "local_matches": 0,
+        "global_matches": 0,
+        "score_matches": null,
+        "decode_ms": 6564,
+        "prefill_ms": 120,
+        "fresh_s": 9.503111285157502
+      }
+    ],
+    "prefetch_substitutions_per_candidate_process": 100,
+    "control_median_decode_ms": 6561,
+    "candidate_median_decode_ms": 6562.5,
+    "decision": "Keep current kernel. The replay gain at 484 keys did not survive the whole request."
+  }
+}

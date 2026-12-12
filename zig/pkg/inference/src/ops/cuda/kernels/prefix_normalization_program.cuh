@@ -110,11 +110,11 @@ __device__ __forceinline__ void antfly_prefix_accumulate_vjp(
 }
 
 // Historical exports keep the qualified 768-column specialization.
-extern "C" __global__ void termite_embedding_gemma2_mrl_normalize_f32(
+extern "C" __global__ void antfly_embedding_gemma2_mrl_normalize_f32(
     float* out, const float* input, unsigned rows, unsigned width) {
     antfly_prefix_normalize<768>(out,input,rows,width,768);
 }
-extern "C" __global__ void termite_embedding_gemma2_mrl_normalize_vjp_f32(
+extern "C" __global__ void antfly_embedding_gemma2_mrl_normalize_vjp_f32(
     float* dinput, const float* dout, const float* input, unsigned rows, unsigned width, float objective_weight) {
     antfly_prefix_accumulate_vjp<768>(dinput,dout,input,rows,width,objective_weight,768);
 }

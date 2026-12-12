@@ -580,7 +580,7 @@ pub fn nativeMetalRotary(comptime name: []const u8, comptime planes: []const Rot
     for (planes) |p| buffers = buffers ++ [_]NativeBuffer{.{ .name = p.output, .writable = true }};
     const body = "    uint total = p.total_chunks * p.head_dim; if (gid >= total) return; uint chunk = gid / p.head_dim; uint d = gid - chunk * p.head_dim; uint base = chunk * p.head_dim;\n" ++
         "    if (p.rope_dim < 2u) { " ++ copies ++ "return; }\n    uint idx0 = 0u; uint idx1 = 0u; uint j = 0u;\n" ++
-        "    if (!termite_rope_pair_indices(d, p.head_dim, p.rope_dim, p.consecutive_pairs, idx0, idx1, j)) { " ++ copies ++ "return; }\n" ++
+        "    if (!antfly_rope_pair_indices(d, p.head_dim, p.rope_dim, p.consecutive_pairs, idx0, idx1, j)) { " ++ copies ++ "return; }\n" ++
         "    float pos = float(positions[chunk]); float freq = 1.0f / pow(p.theta, float(2u * j) / float(p.rope_dim)); float angle = pos * p.freq_scale * freq; float cos_val = cos(angle); float sin_val = sin(angle);\n" ++ loads ++
         "    if (d == idx0) { " ++ lower ++ "} else if (d == idx1) { " ++ upper ++ "} else { " ++ copies ++ "}\n";
     // A single optional policy specializes regular integer indexing. The
@@ -601,7 +601,7 @@ pub fn nativeMetalRotary(comptime name: []const u8, comptime planes: []const Rot
         const new_chunk = "uint chunk = antfly_rope_effective_position_policy == 0 ? gid / p.head_dim : antfly_rope_divide_u32(gid, p.head_dim, positions[7], positions[8]);";
         const chunk_index = std.mem.indexOf(u8, positioned_body, old_chunk).?;
         const specialized_body = positioned_body[0..chunk_index] ++ new_chunk ++ positioned_body[chunk_index + old_chunk.len ..];
-        return policies ++ nativeMetalExport(name, buffers, "termite_metal_rope_params", &.{"uint gid [[thread_position_in_grid]]"}, specialized_body);
+        return policies ++ nativeMetalExport(name, buffers, "antfly_metal_rope_params", &.{"uint gid [[thread_position_in_grid]]"}, specialized_body);
     }
-    return nativeMetalExport(name, buffers, "termite_metal_rope_params", &.{"uint gid [[thread_position_in_grid]]"}, body);
+    return nativeMetalExport(name, buffers, "antfly_metal_rope_params", &.{"uint gid [[thread_position_in_grid]]"}, body);
 }

@@ -113,7 +113,7 @@ and [models/gliner2/CUDA.md](models/gliner2/CUDA.md#remaining-work).
 
 - [ ] **Server-side multi-rank orchestration** for rerank and GLiNER
   `/extract`. Pipelines read `runtime.distributed.configFromEnv()`
-  (`TERMITE_DISTRIBUTED_*`, `src/runtime/distributed.zig`) in
+  (`ANTFLY_DISTRIBUTED_*`, `src/runtime/distributed.zig`) in
   `src/server/model_manager.zig` and `src/server/server.zig`, but no server
   path dispatches a request to peer ranks or reports per-rank results.
 

@@ -437,7 +437,7 @@ def campaign(args):
         for k, v in os.environ.items()
         if not k.startswith(
             (
-                "TERMITE_",
+                "ANTFLY_",
                 "ANTFLY_INFERENCE_",
                 "ANTFLY_METAL_",
                 "PYTORCH_MPS_",
@@ -545,7 +545,7 @@ def campaign(args):
             for k, v in env.items()
             if k.startswith(
                 (
-                    "TERMITE_",
+                    "ANTFLY_",
                     "ANTFLY_INFERENCE_",
                     "ANTFLY_METAL_",
                     "PYTORCH_",

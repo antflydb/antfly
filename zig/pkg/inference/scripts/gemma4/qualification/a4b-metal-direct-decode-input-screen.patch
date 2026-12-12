@@ -1,0 +1,158 @@
+--- a/zig/pkg/inference/src/a4b_pipeline.py
++++ b/zig/pkg/inference/src/a4b_pipeline.py
+@@ -489,6 +489,11 @@
+                 *(
+                     ["ANTFLY_METAL_ENABLE_A4B_STAGE_DECODE_FRAME=1"]
+                     if idx in decode_frame_stages
++                    else []
++                ),
++                *(
++                    ["ANTFLY_A4B_DIRECT_DECODE_INPUT=1"]
++                    if idx > 0 and getattr(args, "direct_decode_input", False)
+                     else []
+                 ),
+                 *(
+@@ -757,6 +762,7 @@
+             "share_media_prompt": share_media_prompt,
+             "suffix_device_kv": suffix_device_kv,
+             "decode_frame_stages": decode_frame_stages,
++            "direct_decode_input": getattr(args, "direct_decode_input", False),
+             "reuse_decode_readback": getattr(args, "reuse_decode_readback", False),
+             "text_device_kv_stages": [] if media else device_kv_stages,
+             "media_device_kv_stages": device_kv_stages if media else [],
+@@ -887,6 +893,11 @@
+         "--overlap-verified-startup",
+         action="store_true",
+         help="Start each verified worker while later stages finish hashing their files",
++    )
++    parser.add_argument(
++        "--direct-decode-input",
++        action="store_true",
++        help="Receive each suffix decode row directly into its Metal backend input tensor",
+     )
+     parser.add_argument(
+         "--reuse-decode-readback",
+@@ -1258,6 +1269,7 @@
+         "trace_shard_boundaries",
+         "overlap_verified_startup",
+         "reuse_decode_readback",
++        "direct_decode_input",
+         "compress_prefill",
+         "coalesce_decode",
+         "prefill_read_ahead",
+--- a/zig/pkg/inference/src/a4b_pipeline_stage.zig
++++ b/zig/pkg/inference/src/a4b_pipeline_stage.zig
+@@ -131,6 +131,12 @@
+     const clock = @import("antfly_platform").time.monotonicNs;
+     const trace_boundaries = @import("antfly_platform").env.getenvBool("ANTFLY_A4B_TRACE_BOUNDARIES");
+     const direct_readback = !last and @import("antfly_platform").env.getenvBool("ANTFLY_A4B_REUSE_DECODE_READBACK");
++    const direct_input = !first and @import("antfly_platform").env.getenvBool("ANTFLY_A4B_DIRECT_DECODE_INPUT");
++    var direct_host_rows: usize = 0;
++    var direct_shared_rows: usize = 0;
++    defer if (trace_boundaries and direct_input) {
++        std.log.info("a4b_direct_decode_input host_rows={d} shared_rows={d}", .{ direct_host_rows, direct_shared_rows });
++    };
+     var generated: usize = 0;
+     var consumed: usize = 0;
+     var previous: i64 = 0;
+@@ -142,6 +148,7 @@
+         var context = state.gptDecodeContext(seq, rows);
+         const begin_ns = if (trace_boundaries) clock() else 0;
+         var input_ready_ns = begin_ns;
++        var direct_setup_ns: u64 = 0;
+         const hidden = if (embedding) |weight| blk: {
+             if (prefill) {
+                 if (prepared_embeddings) |prepared| break :blk try cb.sliceRows2D(allocator, prepared, consumed, rows, cfg.hidden_size);
+@@ -158,6 +165,22 @@
+             const position = try r.takeInt(u32, .little);
+             if (return_text and !prefill and position == stop_word) return;
+             if (position != seq or try r.takeInt(u32, .little) != rows) return error.InvalidArguments;
++            if (comptime @import("build_options").enable_metal) {
++                if (!prefill and direct_input and cb.kind() == .metal) {
++                    const alloc_start_ns = if (trace_boundaries) clock() else 0;
++                    if (try @import("ops/metal_compute.zig").MetalCompute.allocateDecodeInputRow(cb, cfg.hidden_size)) |row| {
++                        errdefer cb.free(row.tensor);
++                        if (trace_boundaries) direct_setup_ns = clock() - alloc_start_ns;
++                        try r.readSliceAll(row.bytes);
++                        if (row.shared) {
++                            direct_shared_rows += 1;
++                            @import("execution/transfer_audit.zig").upload(row.bytes.len);
++                        } else direct_host_rows += 1;
++                        if (trace_boundaries) input_ready_ns = clock();
++                        break :blk row.tensor;
++                    }
++                }
++            }
+             const values = incoming[0 .. rows * cfg.hidden_size];
+             if (prefill and rows > 1 and scratch != null) {
+                 try scratch.?.read(r, std.mem.sliceAsBytes(values));
+@@ -174,7 +197,7 @@
+         try w.writeInt(u32, @intCast(rows), .little);
+         var output_ready_ns: u64 = 0;
+         defer if (trace_boundaries and output_ready_ns != 0) {
+-            std.log.info("a4b_boundary seq={d} rows={d} prefill={d} input_wait_ns={d} compute_readback_ns={d} write_ns={d} input_setup_ns={d} forward_call_ns={d} output_prepare_ns={d}", .{ seq, rows, @intFromBool(prefill), input_ready_ns - begin_ns, output_ready_ns - input_ready_ns, clock() - output_ready_ns, forward_start_ns - input_ready_ns, forward_return_ns - forward_start_ns, output_ready_ns - forward_return_ns });
++            std.log.info("a4b_boundary seq={d} rows={d} prefill={d} input_wait_ns={d} compute_readback_ns={d} write_ns={d} input_setup_ns={d} forward_call_ns={d} output_prepare_ns={d}", .{ seq, rows, @intFromBool(prefill), input_ready_ns - begin_ns - direct_setup_ns, output_ready_ns - input_ready_ns + direct_setup_ns, clock() - output_ready_ns, forward_start_ns - input_ready_ns + direct_setup_ns, forward_return_ns - forward_start_ns, output_ready_ns - forward_return_ns });
+         };
+         if (!last) {
+             // The header occupies eight bytes in the freshly flushed writer.
+--- a/zig/pkg/inference/src/ops/metal_compute.zig
++++ b/zig/pkg/inference/src/ops/metal_compute.zig
+@@ -7057,6 +7057,31 @@
+         const source = MetalTensor.borrowed(@constCast(values.ptr), values.len, &shape);
+         try source.copyInto(&output);
+         return try self.ctFromOwnedMetalTensor(output);
++    }
++
++    /// Initialize all bytes before publishing the tensor. Match fromFloat32ShapeOp's
++    /// placement because device residency changes the paired K/V projection schedule.
++    pub fn allocateDecodeInputRow(cb: *const ops.ComputeBackend, width: usize) !?struct { tensor: CT, bytes: []u8, shared: bool } {
++        if (!isCanonicalVTable(cb.vtable)) return null;
++        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
++        const dim = std.math.cast(i32, width) orelse return error.InvalidTensorShape;
++        if (dim == 0) return error.InvalidTensorShape;
++        try cb.checkExecutionControl();
++        const shape = [_]i32{ 1, dim };
++        if (!(self.upload_f32_inputs or uploadFloat32InputsToDevice()) or !shouldUploadFloat32ShapeToMetal(width, &shape)) {
++            const values = try self.allocator.alloc(f32, width);
++            errdefer self.allocator.free(values);
++            return .{ .tensor = try denseBuf(self.allocator, values, true, &shape), .bytes = std.mem.sliceAsBytes(values), .shared = false };
++        }
++        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
++        if (!metal_runtime_mod.antfly_metal_host_input_shared_supported(runtime)) return null;
++        const size = try std.math.mul(usize, width, @sizeOf(f32));
++        if (uploadStorageMode(size) != .shared) return null;
++        var row = try MetalTensor.deviceAllocateFreshWithAllocator(self.allocator, @ptrCast(runtime), size, .shared, &shape);
++        errdefer self.retireFailedWorkspaceTensor(&row);
++        const contents = metal_runtime.antfly_metal_buffer_contents(row.deviceHandle()) orelse return error.InvalidPhysicalAllocation;
++        const bytes: [*]u8 = @ptrCast(contents);
++        return .{ .tensor = try self.ctFromOwnedMetalTensor(row), .bytes = bytes[0..size], .shared = true };
+     }
+ 
+     pub fn trainingUploadF32(self: *MetalCompute, data: []const f32, shape: []const i32) !CT {
+--- a/zig/pkg/inference/scripts/gemma4/test_benchmark_a4b_pipeline.py
++++ b/zig/pkg/inference/scripts/gemma4/test_benchmark_a4b_pipeline.py
+@@ -247,6 +247,7 @@
+ if mode.startswith(b'GEZ'):
+     import os
+     assert os.environ['ANTFLY_A4B_REUSE_DECODE_READBACK'] == '1'
++    assert (os.environ.get('ANTFLY_A4B_DIRECT_DECODE_INPUT') == '1') == (lo > 0 and mode == b'GEZF')
+ out = []
+ for step in range(limit):
+     h = struct.pack('<II', step + 1, 1)
+@@ -378,7 +379,7 @@
+                 (
+                     "compressed-fixed",
+                     4,
+-                    ["--compress-prefill", "--reuse-decode-readback", "--ignore-eos"],
++                    ["--compress-prefill", "--reuse-decode-readback", "--direct-decode-input", "--ignore-eos"],
+                     [0, 1, 2, 3],
+                     "length",
+                     "猫!",
+@@ -432,6 +433,7 @@
+                         result["reuse_decode_readback"],
+                         "--reuse-decode-readback" in extra,
+                     )
++                    self.assertEqual(result["direct_decode_input"], "--direct-decode-input" in extra)
+                     if name == "compressed-fixed":
+                         wall = result["shard_decode_wall_breakdown"]
+                         self.assertEqual(wall["worker_compute_readback_ns"], 27)

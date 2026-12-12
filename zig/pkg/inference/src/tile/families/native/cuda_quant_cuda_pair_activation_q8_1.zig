@@ -19,12 +19,12 @@ const program = @import("../../native_program.zig");
 const cuda_phases = @import("cuda_phases.zig");
 
 pub const source_0 = program.render(pair_activation_program, cuda_phases.projection) ++
-    \\extern "C" __global__ void termite_linear_q4_0_pair_activation_q8_1_f32_tile4(ANTFLY_CUDA_Q8_INPUT_PAIR_ACTIVATION_PARAMS) {
-    \\    termite_q4_0_pair_activation_q8_1_tile4_impl<4u>(dst, q8_input, weight_gate, weight_up, rows, in_dim, out_dim, activation);
+    \\extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_f32_tile4(ANTFLY_CUDA_Q8_INPUT_PAIR_ACTIVATION_PARAMS) {
+    \\    antfly_q4_0_pair_activation_q8_1_tile4_impl<4u>(dst, q8_input, weight_gate, weight_up, rows, in_dim, out_dim, activation);
     \\}
     \\
-    \\extern "C" __global__ void termite_linear_q4_0_pair_activation_q8_1_f32_tile4_w8(ANTFLY_CUDA_Q8_INPUT_PAIR_ACTIVATION_PARAMS) {
-    \\    termite_q4_0_pair_activation_q8_1_tile4_impl<8u>(dst, q8_input, weight_gate, weight_up, rows, in_dim, out_dim, activation);
+    \\extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_f32_tile4_w8(ANTFLY_CUDA_Q8_INPUT_PAIR_ACTIVATION_PARAMS) {
+    \\    antfly_q4_0_pair_activation_q8_1_tile4_impl<8u>(dst, q8_input, weight_gate, weight_up, rows, in_dim, out_dim, activation);
     \\}
     \\
 ;
@@ -32,7 +32,7 @@ pub const source_0 = program.render(pair_activation_program, cuda_phases.project
 // Static native helper owned alongside its specialization exports.
 const pair_activation_program =
     \\template<unsigned int Warps>
-    \\__device__ __forceinline__ void termite_q4_0_pair_activation_q8_1_tile4_impl(
+    \\__device__ __forceinline__ void antfly_q4_0_pair_activation_q8_1_tile4_impl(
     \\    float* dst,
     \\    const unsigned char* q8_input,
     \\    const unsigned char* weight_gate,

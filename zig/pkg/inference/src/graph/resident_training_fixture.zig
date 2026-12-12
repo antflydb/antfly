@@ -58,14 +58,14 @@ pub const Device = struct {
 };
 
 /// CUDA fixture shares the graph, bindings and pinned source data with Metal.
-/// Qualification runners must set TERMITE_REQUIRE_CUDA_TESTS=1: an unavailable
+/// Qualification runners must set ANTFLY_REQUIRE_CUDA_TESTS=1: an unavailable
 /// driver then fails instead of turning a missing GPU into a passing report.
 pub const CudaDevice = struct {
     allocator: Allocator,
     backend: *@import("../ops/cuda/cuda_compute.zig").CudaCompute,
 
     pub fn requireAvailable() !void {
-        const required = @import("antfly_platform").env.getenvBoolDefault("TERMITE_REQUIRE_CUDA_TESTS", false);
+        const required = @import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false);
         if (comptime !@import("build_options").enable_cuda) {
             if (required) return error.RequiredCudaBuildDisabled;
             return error.SkipZigTest;

@@ -18,8 +18,10 @@
 pub const storage = @import("storage/mod.zig");
 pub const raft_batch = @import("raft_batch.zig");
 
-pub const RaftApplyStore = storage.RaftApplyStore;
-pub const RaftApplyStoreConfig = storage.RaftApplyStoreConfig;
+pub const ApplyStore = storage.ApplyStore;
+pub const RaftApplyStore = ApplyStore;
+pub const ApplyStoreConfig = storage.ApplyStoreConfig;
+pub const RaftApplyStoreConfig = ApplyStoreConfig;
 pub const AppliedDataBatch = storage.AppliedDataBatch;
 pub const AppliedDataKV = storage.AppliedDataKV;
 pub const AppliedDataRange = storage.AppliedDataRange;

@@ -109,6 +109,8 @@ pub const TableApi = struct {
     pub const ExecuteBatchError = error{
         RelationalIndexKeyTooLarge,
         InvalidBatchRequest,
+        IdentifiedBatchUnsupported,
+        RequestConflict,
         Forbidden,
         UnsupportedSyncLevel,
         UnsupportedCommitRequirement,
@@ -207,6 +209,10 @@ pub const TableApi = struct {
         TopologyChanged,
         QueryEmbeddingInputTooLarge,
         EmbeddingIndexNotFound,
+        QueryIndexNotFound,
+        SemanticIndexRequired,
+        AmbiguousSemanticIndex,
+        AmbiguousTextIndex,
         QueryEmbeddingOverloaded,
         EmbedRateLimited,
         EmbedTransientFailure,
@@ -335,6 +341,7 @@ pub const TableApi = struct {
         Canceled,
         DeadlineExceeded,
         MetadataMutationOutcomeUnknown,
+        MetadataMutationNotApplied,
         NotLeader,
         NotFound,
         Conflict,
@@ -367,6 +374,7 @@ pub const TableApi = struct {
         Canceled,
         DeadlineExceeded,
         MetadataMutationOutcomeUnknown,
+        MetadataMutationNotApplied,
         NotLeader,
         NotFound,
         Conflict,
@@ -836,9 +844,7 @@ pub const testing = if (builtin.is_test) struct {
     }
 } else struct {};
 
-pub const MetadataMutationOutcome = enum {
-    unknown,
-};
+pub const MetadataMutationOutcome = @import("../metadata/authority.zig").MutationOutcome;
 
 const index_mutation_outcome_unknown_json =
     "{\"error\":\"metadata_mutation_outcome_unknown\",\"message\":\"index mutation outcome is unknown; observe index state before retrying\",\"retryable\":false}";
@@ -862,6 +868,20 @@ fn indexMutationOutcomeUnknownResponse(alloc: std.mem.Allocator) !OwnedResponse 
         .body = try alloc.dupe(u8, index_mutation_outcome_unknown_json),
         .json = true,
         .metadata_mutation_outcome = .unknown,
+    };
+}
+
+fn indexMutationNotAppliedResponse(alloc: std.mem.Allocator, message: []const u8) !OwnedResponse {
+    return .{
+        .status = 503,
+        .body = try std.json.Stringify.valueAlloc(alloc, .{
+            .@"error" = "metadata_mutation_not_applied",
+            .message = message,
+            .retryable = true,
+        }, .{}),
+        .json = true,
+        .retry_after_seconds = 1,
+        .metadata_mutation_outcome = .not_applied,
     };
 }
 
@@ -978,6 +998,49 @@ pub fn foreignSourceFailureOwnedResponse(alloc: std.mem.Allocator, source: []con
             .message = message,
             .retryable = false,
         }, .{}),
+        .json = true,
+    };
+}
+
+/// 404 `index_not_found` naming the index; never retryable, since the request
+/// names an index the table does not declare.
+pub fn queryIndexNotFoundOwnedResponse(alloc: std.mem.Allocator) !OwnedResponse {
+    const name = query_request_diagnostics.missingIndex() orelse
+        return queryDependencyErrorOwnedResponse(alloc, 404, "index_not_found", "index not found", false);
+    const message = try std.fmt.allocPrint(alloc, "index {s} not found", .{name});
+    defer alloc.free(message);
+    return .{
+        .status = 404,
+        .body = try std.json.Stringify.valueAlloc(alloc, .{ .code = "index_not_found", .message = message, .index = name, .retryable = false }, .{}),
+        .json = true,
+    };
+}
+
+/// 400 `semantic_index_required`: no embedding index on the table can serve
+/// a semantic retriever that names none.
+pub fn semanticIndexRequiredOwnedResponse(alloc: std.mem.Allocator) !OwnedResponse {
+    return queryDependencyErrorOwnedResponse(alloc, 400, "semantic_index_required", "no embedding index on this table can serve the semantic retriever; name one with index", false);
+}
+
+/// 400 `ambiguous_text_index`: a text retriever without `index` on a table
+/// with several full-text indexes and none active; name one.
+pub fn ambiguousTextIndexOwnedResponse(alloc: std.mem.Allocator) !OwnedResponse {
+    return candidatesResponse(alloc, "ambiguous_text_index", "several full-text indexes match");
+}
+
+/// 400 `ambiguous_semantic_index` listing the indexes a semantic retriever
+/// without `index` could use. Name one; Antfly never guesses between them.
+pub fn ambiguousSemanticIndexOwnedResponse(alloc: std.mem.Allocator) !OwnedResponse {
+    return candidatesResponse(alloc, "ambiguous_semantic_index", "several embedding indexes match");
+}
+
+fn candidatesResponse(alloc: std.mem.Allocator, code: []const u8, lead: []const u8) !OwnedResponse {
+    const candidates = query_request_diagnostics.indexCandidates();
+    const message = try std.fmt.allocPrint(alloc, "{s}; name one with index", .{lead});
+    defer alloc.free(message);
+    return .{
+        .status = 400,
+        .body = try std.json.Stringify.valueAlloc(alloc, .{ .code = code, .message = message, .candidates = candidates, .retryable = false }, .{}),
         .json = true,
     };
 }
@@ -1810,6 +1873,8 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
     api.executeTableBatch(alloc, table_name, execute_req) catch |err| switch (err) {
         error.RelationalIndexKeyTooLarge => return .{ .status = 413, .json = true, .body = try alloc.dupe(u8, "{\"error\":\"RelationalIndexKeyTooLarge\",\"message\":\"encoded relational index keys, including the document ID, must not exceed 1048576 bytes\"}") },
         error.Forbidden => return .{ .status = 403, .body = try alloc.dupe(u8, "write permission required for every table affected by this mutation") },
+        error.IdentifiedBatchUnsupported => return .{ .status = 400, .body = try alloc.dupe(u8, "Idempotency-Key requires a single document shard with idempotent writes enabled and sync_level=write") },
+        error.RequestConflict => return .{ .status = 409, .body = try alloc.dupe(u8, "Idempotency-Key was already used for a different batch") },
         error.InvalidBatchRequest => return .{ .status = 400, .body = try alloc.dupe(u8, "invalid batch request") },
         error.UnsupportedCommitRequirement => return .{ .status = 400, .body = try alloc.dupe(u8, "unsupported commit_requires on this mutation surface") },
         error.UnsupportedSyncLevel => return .{ .status = 400, .body = try alloc.dupe(u8, "unsupported sync_level") },
@@ -2165,6 +2230,10 @@ pub fn handleTableQueryRequest(
             error.EmbeddingIndexNotFound => {
                 return try queryDependencyErrorOwnedResponse(alloc, 422, "embedding_index_not_found", "embedding index not found", false);
             },
+            error.QueryIndexNotFound => return try queryIndexNotFoundOwnedResponse(alloc),
+            error.SemanticIndexRequired => return try semanticIndexRequiredOwnedResponse(alloc),
+            error.AmbiguousSemanticIndex => return try ambiguousSemanticIndexOwnedResponse(alloc),
+            error.AmbiguousTextIndex => return try ambiguousTextIndexOwnedResponse(alloc),
             error.QueryEmbeddingOverloaded => {
                 return try queryDependencyErrorOwnedResponse(alloc, 429, "query_embedding_overloaded", "query embedding overloaded", true);
             },
@@ -2613,6 +2682,7 @@ pub fn handleTableCreateIndex(
     const response_body = api.executeTableCreateIndex(alloc, table_name, index_name, body) catch |err| switch (err) {
         error.Canceled, error.DeadlineExceeded => return err,
         error.MetadataMutationOutcomeUnknown => return try indexMutationOutcomeUnknownResponse(alloc),
+        error.MetadataMutationNotApplied => return try indexMutationNotAppliedResponse(alloc, "index creation was superseded before application"),
         error.NotLeader => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "{\"error\":\"not_found\",\"message\":\"not found\",\"retryable\":false}"), .json = true },
         error.Conflict => return .{ .status = 409, .body = try alloc.dupe(u8, "{\"error\":\"table_mutation_conflict\",\"message\":\"table mutation conflict; retry request\",\"retryable\":true}"), .json = true },
@@ -2661,6 +2731,7 @@ pub fn handleTableDeleteIndex(
     api.executeTableDeleteIndex(alloc, table_name, index_name) catch |err| switch (err) {
         error.Canceled, error.DeadlineExceeded => return err,
         error.MetadataMutationOutcomeUnknown => return try indexMutationOutcomeUnknownResponse(alloc),
+        error.MetadataMutationNotApplied => return try indexMutationNotAppliedResponse(alloc, "index deletion was superseded before application"),
         error.NotLeader => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "{\"error\":\"not_found\",\"message\":\"not found\",\"retryable\":false}"), .json = true },
         error.Conflict => return .{ .status = 409, .body = try alloc.dupe(u8, "{\"error\":\"table_mutation_conflict\",\"message\":\"table mutation conflict; retry request\",\"retryable\":true}"), .json = true },

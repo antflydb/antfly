@@ -24,7 +24,7 @@ pub const names = [_][]const u8{
     "vision_full_f32_flash_dispatches",
 };
 pub const Snapshot = [names.len]u64;
-extern fn termite_metal_telemetry_snapshot(values: [*]u64) void;
+extern fn antfly_metal_telemetry_snapshot(values: [*]u64) void;
 pub const memory_names = [_][]const u8{
     "owned_buffer_live_bytes",        "owned_buffer_peak_bytes",
     "private_buffer_live_bytes",      "private_buffer_peak_bytes",
@@ -34,14 +34,14 @@ pub const memory_names = [_][]const u8{
     "alias_buffer_live_count",        "alias_buffer_peak_count",
 };
 pub const MemorySnapshot = [memory_names.len]u64;
-extern fn termite_metal_buffer_memory_snapshot(values: [*]u64) void;
+extern fn antfly_metal_buffer_memory_snapshot(values: [*]u64) void;
 
 /// Tracked runtime MTLBuffer lifetimes, including temporary and command-retained
 /// buffers. Owned bytes use allocatedSize; aliases use logical mapped length.
 /// These synchronized gauges are not physical residency.
 pub fn memorySnapshot(comptime enabled: bool) MemorySnapshot {
     var result: MemorySnapshot = @splat(0);
-    if (enabled) termite_metal_buffer_memory_snapshot(&result);
+    if (enabled) antfly_metal_buffer_memory_snapshot(&result);
     return result;
 }
 
@@ -57,7 +57,7 @@ pub fn renderMemory(writer: *std.Io.Writer, values: MemorySnapshot) !void {
 /// runtime command factory timestamps count only successfully completed buffers.
 pub fn snapshot(comptime enabled: bool) Snapshot {
     var result: Snapshot = @splat(0);
-    if (enabled) termite_metal_telemetry_snapshot(&result);
+    if (enabled) antfly_metal_telemetry_snapshot(&result);
     return result;
 }
 
@@ -129,10 +129,10 @@ pub fn runtimeProcessSnapshot() @import("../execution/runtime_telemetry.zig").Pr
 }
 
 const purpose_count = @import("../execution/storage_accounting.zig").owned_purpose_count;
-extern fn termite_metal_buffer_purpose_count() usize;
-extern fn termite_metal_buffer_interval_begin(storage: *anyopaque, capacity: usize) usize;
-extern fn termite_metal_buffer_interval_snapshot(storage: *anyopaque, values: [*]u64) void;
-extern fn termite_metal_buffer_interval_finish(storage: *anyopaque, values: [*]u64) void;
+extern fn antfly_metal_buffer_purpose_count() usize;
+extern fn antfly_metal_buffer_interval_begin(storage: *anyopaque, capacity: usize) usize;
+extern fn antfly_metal_buffer_interval_snapshot(storage: *anyopaque, values: [*]u64) void;
+extern fn antfly_metal_buffer_interval_finish(storage: *anyopaque, values: [*]u64) void;
 pub const BufferIntervalReport = struct {
     scope: enum { worker_process_tracked_mtlbuffer_interval_including_other_contexts } = .worker_process_tracked_mtlbuffer_interval_including_other_contexts,
     backing: enum { owned_allocatedSize_and_separate_logical_alias_length_not_residency } = .owned_allocatedSize_and_separate_logical_alias_length_not_residency,
@@ -157,12 +157,12 @@ pub const BufferInterval = struct {
     root_identity: usize = 0,
     /// Like Registry.begin, call only at the final address until finish.
     pub fn begin(self: *BufferInterval, comptime enabled: bool) void {
-        self.root_identity = if (enabled and termite_metal_buffer_purpose_count() == purpose_count) termite_metal_buffer_interval_begin(&self.storage, self.storage.len) else 0;
+        self.root_identity = if (enabled and antfly_metal_buffer_purpose_count() == purpose_count) antfly_metal_buffer_interval_begin(&self.storage, self.storage.len) else 0;
     }
     pub fn snapshot(self: *BufferInterval, comptime enabled: bool) ?BufferIntervalReport {
         if (!enabled or self.root_identity == 0) return null;
         var values: [12 + 2 * purpose_count]u64 = undefined;
-        termite_metal_buffer_interval_snapshot(&self.storage, &values);
+        antfly_metal_buffer_interval_snapshot(&self.storage, &values);
         return report(self.root_identity, values);
     }
     fn report(identity: usize, values: [12 + 2 * purpose_count]u64) BufferIntervalReport {
@@ -171,7 +171,7 @@ pub const BufferInterval = struct {
     pub fn finish(self: *BufferInterval, comptime enabled: bool) ?BufferIntervalReport {
         if (!enabled or self.root_identity == 0) return null;
         var values: [12 + 2 * purpose_count]u64 = undefined;
-        termite_metal_buffer_interval_finish(&self.storage, &values);
+        antfly_metal_buffer_interval_finish(&self.storage, &values);
         const identity = self.root_identity;
         self.root_identity = 0;
         return report(identity, values);
@@ -186,6 +186,6 @@ test "disabled Metal buffer intervals neither link SDK nor allocate" {
 test "Metal purpose interval ABI agrees with typed classes and preserves fixed caller storage" {
     const build_options = @import("build_options");
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    try std.testing.expectEqual(purpose_count, termite_metal_buffer_purpose_count());
+    try std.testing.expectEqual(purpose_count, antfly_metal_buffer_purpose_count());
     try std.testing.expectEqual(@as(usize, 128), @sizeOf(@FieldType(BufferInterval, "storage")));
 }

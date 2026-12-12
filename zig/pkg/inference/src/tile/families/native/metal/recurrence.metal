@@ -13,9 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// native-program:entry termite_lightonocr3_recurrent_parallel
+// native-program:entry antfly_lightonocr3_recurrent_parallel
 // native-program:indent 8
-kernel void termite_lightonocr3_recurrent_parallel(constant CoreRow *rows [[buffer(0)]],
+kernel void antfly_lightonocr3_recurrent_parallel(constant CoreRow *rows [[buffer(0)]],
                                                    uint2 group [[threadgroup_position_in_grid]],
                                                    uint d [[thread_index_in_threadgroup]],
                                                    ushort lane [[thread_index_in_simdgroup]],
@@ -106,9 +106,9 @@ kernel void termite_lightonocr3_recurrent_parallel(constant CoreRow *rows [[buff
         }
     }
 }
-// native-program:entry termite_qwen35_fused_decode
+// native-program:entry antfly_qwen35_fused_decode
 // native-program:indent 11
-kernel void termite_qwen35_fused_decode(
+kernel void antfly_qwen35_fused_decode(
     device const float *mixed [[buffer(0)]], device const float *weight [[buffer(1)]],
     device const float *beta [[buffer(2)]], device const float *a [[buffer(3)]],
     device const float *alog [[buffer(4)]], device const float *dt [[buffer(5)]],
@@ -116,7 +116,7 @@ kernel void termite_qwen35_fused_decode(
     device float *state [[buffer(8)]], device float *conv [[buffer(9)]],
     device float *gates [[buffer(10)]], device float *core [[buffer(11)]],
     device const float *z [[buffer(12)]], device const float *norm [[buffer(13)]],
-    device float *output [[buffer(14)]], constant termite_qwen35_params &p [[buffer(15)]],
+    device float *output [[buffer(14)]], constant antfly_qwen35_params &p [[buffer(15)]],
     uint h [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]], ushort simd [[simdgroup_index_in_threadgroup]]) {
     threadgroup float q[128], k[128], reduction[12], scales[4];
@@ -147,7 +147,7 @@ kernel void termite_qwen35_fused_decode(
 }
 // native-program:entry antfly_gdn_causal_conv_vec4_f32
 // native-program:indent 11
-kernel void antfly_gdn_causal_conv_vec4_f32(device const float*mixed[[buffer(0)]],device const float*weight[[buffer(1)]],device const float*history[[buffer(6)]],device float*conv[[buffer(9)]],constant termite_qwen35_params&p[[buffer(15)]],uint gid[[thread_position_in_grid]]){
+kernel void antfly_gdn_causal_conv_vec4_f32(device const float*mixed[[buffer(0)]],device const float*weight[[buffer(1)]],device const float*history[[buffer(6)]],device float*conv[[buffer(9)]],constant antfly_qwen35_params&p[[buffer(15)]],uint gid[[thread_position_in_grid]]){
  uint channels=(2*p.key_heads+p.value_heads)*p.dim;
  if(gid>=p.seq*(channels/4))return;uint t=gid/(channels/4),c=gid%(channels/4)*4;
  float4 w0=*((device const float4*)(weight+c*4)),w1=*((device const float4*)(weight+(c+1)*4)),w2=*((device const float4*)(weight+(c+2)*4)),w3=*((device const float4*)(weight+(c+3)*4));
@@ -158,13 +158,13 @@ kernel void antfly_gdn_causal_conv_vec4_f32(device const float*mixed[[buffer(0)]
 }
 // native-program:entry antfly_gdn_causal_conv_f32
 // native-program:indent 11
-kernel void antfly_gdn_causal_conv_f32(device const float *mixed [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *history [[buffer(6)]], device float *conv [[buffer(9)]], constant termite_qwen35_params &p [[buffer(15)]], uint gid [[thread_position_in_grid]]) {
+kernel void antfly_gdn_causal_conv_f32(device const float *mixed [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *history [[buffer(6)]], device float *conv [[buffer(9)]], constant antfly_qwen35_params &p [[buffer(15)]], uint gid [[thread_position_in_grid]]) {
     uint channels=(2*p.key_heads+p.value_heads)*p.dim;if(gid>=p.seq*channels)return;
     conv[gid]=antfly_causal_depthwise<true,true,true,false>(mixed,weight,history,gid/channels,gid%channels,channels,p.kernel_size,p.initialized);
 }
-// native-program:entry termite_qwen35_recurrent_decode
+// native-program:entry antfly_qwen35_recurrent_decode
 // native-program:indent 11
-kernel void termite_qwen35_recurrent_decode(device float *state [[buffer(8)]], device const float *conv [[buffer(9)]], device const float *gates [[buffer(10)]], device float *output [[buffer(11)]], constant termite_qwen35_params &p [[buffer(15)]], uint gid [[thread_position_in_grid]]) {
+kernel void antfly_qwen35_recurrent_decode(device float *state [[buffer(8)]], device const float *conv [[buffer(9)]], device const float *gates [[buffer(10)]], device float *output [[buffer(11)]], constant antfly_qwen35_params &p [[buffer(15)]], uint gid [[thread_position_in_grid]]) {
     if(gid>=p.value_heads*p.dim)return;
     uint h=gid/p.dim,col=gid%p.dim,kh=h/(p.value_heads/p.key_heads);
     uint channels=(2*p.key_heads+p.value_heads)*p.dim;
@@ -188,12 +188,12 @@ kernel void termite_qwen35_recurrent_decode(device float *state [[buffer(8)]], d
         output[(t*p.value_heads+h)*p.dim+col]=out;
     }
 }
-// native-program:entry termite_qwen35_recurrent_columns4
+// native-program:entry antfly_qwen35_recurrent_columns4
 // native-program:indent 11
-kernel void termite_qwen35_recurrent_columns4(device float*s[[buffer(8)]],device const float*x[[buffer(9)]],device const float*g[[buffer(10)]],device float*y[[buffer(11)]],constant termite_qwen35_params&p[[buffer(15)]],uint gid[[thread_position_in_grid]],uint lane[[thread_index_in_simdgroup]]){termite_qwen35_recurrent_columns_body<4>(s,x,g,y,p,gid,lane);}
-// native-program:entry termite_qwen35_recurrent
+kernel void antfly_qwen35_recurrent_columns4(device float*s[[buffer(8)]],device const float*x[[buffer(9)]],device const float*g[[buffer(10)]],device float*y[[buffer(11)]],constant antfly_qwen35_params&p[[buffer(15)]],uint gid[[thread_position_in_grid]],uint lane[[thread_index_in_simdgroup]]){antfly_qwen35_recurrent_columns_body<4>(s,x,g,y,p,gid,lane);}
+// native-program:entry antfly_qwen35_recurrent
 // native-program:indent 11
-kernel void termite_qwen35_recurrent(device float *state [[buffer(8)]], device const float *conv [[buffer(9)]], device const float *gates [[buffer(10)]], device float *output [[buffer(11)]], constant termite_qwen35_params &p [[buffer(15)]], uint gid [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+kernel void antfly_qwen35_recurrent(device float *state [[buffer(8)]], device const float *conv [[buffer(9)]], device const float *gates [[buffer(10)]], device float *output [[buffer(11)]], constant antfly_qwen35_params &p [[buffer(15)]], uint gid [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
     uint column=gid/32;
     if(column>=p.value_heads*128)return;
     uint h=column/128,col=column%128,kh=h/(p.value_heads/p.key_heads);
@@ -222,7 +222,7 @@ kernel void termite_qwen35_recurrent(device float *state [[buffer(8)]], device c
 kernel void antfly_gated_delta_f32_strict_columns4(
     device float *state [[buffer(8)]], device const float *conv [[buffer(9)]],
     device const float *gates [[buffer(10)]], device float *output [[buffer(11)]],
-    constant termite_qwen35_params &p [[buffer(15)]], uint gid [[thread_position_in_grid]],
+    constant antfly_qwen35_params &p [[buffer(15)]], uint gid [[thread_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]]) {
     const uint group = gid / 32u;
     const uint head = group / 32u;

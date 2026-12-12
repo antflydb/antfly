@@ -1062,7 +1062,7 @@ test "capi lite merged indexes JSON discovers a standalone asset extractor and c
     // Standalone `asset` enrichment with a model-backed (non-"copy") extractor
     // producer: also nested nowhere.
     const asset_enrichment_json =
-        \\{"name":"standalone_extract_v1","kind":"asset","field":"body","producer_json":"{\"type\":\"extractor\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-extract\"}}"}
+        \\{"name":"standalone_extract_v1","kind":"asset","field":"body","producer":{"type":"extractor","config":{"provider":"antfly","model":"test-extract"}}}
     ;
     try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_add_enrichment_json(handle, .{
         .ptr = asset_enrichment_json,
@@ -5504,7 +5504,7 @@ test "capi lite open options validate and configure ttl cleanup" {
     defer antfly_db_close(handle);
 
     const schema_json =
-        \\{"default_type":"doc","ttl_duration_ns":1,"ttl_field":"expires_at","document_schemas":{"doc":{"schema":{"type":"object","properties":{"expires_at":{"type":"datetime"},"title":{"type":"text"}}}}}}
+        \\{"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"expires_at":{"type":"datetime"},"title":{"type":"text"}}}}},"ttl":{"field":"expires_at","duration":"1ns"}}
     ;
     try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_set_schema_json(handle, .{
         .ptr = schema_json,
@@ -5680,6 +5680,112 @@ test "capi search rejects stale identity generation before readable lease hook" 
         null,
         null,
     ));
+}
+
+test "capi search json computes aggregations over named relations" {
+    var test_tmp = try TestDirectory.init("capi");
+    defer test_tmp.cleanup();
+    const alloc = std.testing.allocator;
+    const path = try tempTestPath(alloc, test_tmp.path(), "capi-search-relation-aggregations");
+    defer alloc.free(path);
+    cleanupTestDir(path);
+
+    var handle = Handle{
+        .alloc = alloc,
+        .db = try db_mod.DB.open(alloc, path, .{}),
+    };
+    const handle_id = try registerTestHandle(&handle);
+    defer unregisterTestHandle(handle_id);
+    defer {
+        handle.db.close();
+        cleanupTestDir(path);
+    }
+    try handle.db.addIndex(.{ .name = "dv_v1", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true}" });
+    try handle.db.addIndex(.{ .name = "ft_v1", .kind = .full_text, .config_json = "{}" });
+    try handle.db.batch(.{ .writes = &.{
+        .{ .key = "doc:a", .value = "{\"_embeddings\":{\"dv_v1\":[1,0]},\"title\":\"alpha\",\"tag\":\"x\"}" },
+        .{ .key = "doc:b", .value = "{\"_embeddings\":{\"dv_v1\":[0.9,0.1]},\"title\":\"alpha beta\",\"tag\":\"y\"}" },
+        .{ .key = "doc:c", .value = "{\"_embeddings\":{\"dv_v1\":[0,1]},\"title\":\"gamma\",\"tag\":\"y\"}" },
+    }, .sync_level = .full_index });
+
+    const legacy =
+        \\{"mode":"full_text","index_name":"ft_v1","limit":1,"aggregations":[{"name":"all","type":"count","field":""}]}
+    ;
+    var legacy_out: capi.Buffer = .{};
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_search_json(handle_id, .fromSlice(legacy), &legacy_out));
+    defer freeRawBuffer(legacy_out.ptr, legacy_out.len);
+    const legacy_response = try std.json.parseFromSlice(std.json.Value, alloc, legacy_out.ptr.?[0..legacy_out.len], .{});
+    defer legacy_response.deinit();
+    try std.testing.expectEqualStrings("3", legacy_response.value.object.get("aggregations").?.array.items[0].object.get("value_json").?.string);
+
+    try std.testing.expect(try requestLooksLikePublicQueryJson(alloc, "{\"vector\":[1,0]}"));
+    try std.testing.expect(try requestLooksLikePublicQueryJson(alloc, "{\"text\":\"mode\"}"));
+    try std.testing.expect(!try requestLooksLikePublicQueryJson(alloc, "{\"text\":\"query\",\"mode\":\"full_text\"}"));
+
+    // Ordinary aggregations count every match; `from` reads one relation.
+    const request =
+        \\{"retrievers":{"text":{"text":{"index":"ft_v1","query":{"match":{"field":"title","text":"alpha"}}}},
+        \\ "vec":{"semantic":{"index":"dv_v1","vector":[1,0],"k":3}}},
+        \\ "fusion":{"window_size":3},
+        \\ "aggregations":{"all":{"type":"terms","field":"tag"},
+        \\   "page":{"type":"terms","field":"tag","from":"$hits"},
+        \\   "semantic":{"type":"terms","field":"tag","from":"$retrievers.vec"},
+        \\   "lexical":{"type":"terms","field":"tag","from":"$retrievers.text"}},
+        \\ "limit":1}
+    ;
+    var out: capi.Buffer = .{};
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_search_json(handle_id, .{ .ptr = request.ptr, .len = request.len }, &out));
+    defer freeRawBuffer(out.ptr, out.len);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.ptr.?[0..out.len], .{});
+    defer parsed.deinit();
+    const response = parsed.value.object.get("responses").?.array.items[0].object;
+    const aggregations = response.get("aggregations").?.object;
+    const Count = struct {
+        fn total(value: std.json.Value) i64 {
+            var sum: i64 = 0;
+            const buckets = value.object.get("buckets") orelse return 0;
+            for (buckets.array.items) |bucket| sum += bucket.object.get("doc_count").?.integer;
+            return sum;
+        }
+    };
+    try std.testing.expectEqual(@as(i64, 1), Count.total(aggregations.get("page").?));
+    try std.testing.expectEqual(@as(i64, 3), Count.total(aggregations.get("semantic").?));
+    // Each list keeps the fusion window, so the text list holds both "alpha"
+    // documents while the page holds one.
+    try std.testing.expectEqual(@as(i64, 2), Count.total(aggregations.get("lexical").?));
+    try std.testing.expectEqual(@as(i64, 3), Count.total(aggregations.get("all").?));
+}
+
+test "capi Lite binds an unnamed semantic index like the server" {
+    var test_tmp = try TestDirectory.init("capi");
+    defer test_tmp.cleanup();
+    const alloc = std.testing.allocator;
+    const path = try tempTestPath(alloc, test_tmp.path(), "capi-lite-index-selection");
+    defer alloc.free(path);
+    cleanupTestDir(path);
+    var handle = Handle{ .alloc = alloc, .db = try db_mod.DB.open(alloc, path, .{}) };
+    defer {
+        handle.db.close();
+        cleanupTestDir(path);
+    }
+    var resolver_state = LiteSemanticResolver{ .handle = &handle };
+    defer resolver_state.deinit();
+    const resolver = resolver_state.resolver();
+    const bind = resolver.vtable.bind_index_aliases.?;
+    const vector_request = "{\"indexes\":[\"$auto/index\"],\"embeddings\":{\"$auto/index\":[1,0]}}";
+    try std.testing.expectError(error.SemanticIndexRequired, bind(resolver.ptr, alloc, "t", vector_request));
+    try handle.db.addIndex(.{ .name = "first", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\"}" });
+    // A request that names its index is left alone.
+    try std.testing.expect(try bind(resolver.ptr, alloc, "t", "{\"indexes\":[\"first\"]}") == null);
+    const bound = (try bind(resolver.ptr, alloc, "t", vector_request)).?;
+    defer bound.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, bound.body, "\"first\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bound.body, "$auto/index") == null);
+    // A raw vector index has no embedder, so query text has nothing to bind.
+    try std.testing.expectError(error.SemanticIndexRequired, bind(resolver.ptr, alloc, "t", "{\"indexes\":[\"$auto/index\"],\"semantic_search\":\"raft\"}"));
+    try handle.db.addIndex(.{ .name = "second", .kind = .dense_vector, .config_json = "{\"field\":\"other\",\"dims\":2,\"metric\":\"l2_squared\"}" });
+    try std.testing.expectError(error.AmbiguousSemanticIndex, bind(resolver.ptr, alloc, "t", vector_request));
+    try std.testing.expectEqualStrings("first, second", resolver_state.candidates.items);
 }
 
 test "capi search json returns stamped identity generation" {
@@ -6439,7 +6545,7 @@ test "capi local model drains a Lite embedder through the embedded inference pro
     }));
 
     const enrichment_json =
-        \\{"name":"body_embedder","kind":"embedding","field":"body","vector_space":"body_embedding","producer_json":"{\"type\":\"embedder\",\"config\":{\"provider\":\"antfly\",\"model\":\"Qwen/Qwen3-Embedding-0.6B-GGUF\"}}"}
+        \\{"name":"body_embedder","kind":"embedding","field":"body","vector_space":"body_embedding","producer":{"type":"embedder","config":{"provider":"antfly","model":"Qwen/Qwen3-Embedding-0.6B-GGUF"}}}
     ;
     try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_add_enrichment_json(handle, .{
         .ptr = enrichment_json.ptr,
@@ -8610,7 +8716,7 @@ test "capi native resolver maintenance retries transient inference and survives 
         extern fn antfly_db_create_table_json(?*anyopaque, capi.Slice, capi.Slice) capi.ErrorCode;
     }.antfly_db_create_table_json(handle, .fromSlice("concepts"), .fromSlice("{}")));
     const config =
-        \\{"source":{"artifact":"extraction","path":"$.relations[*]","format":"extraction_relation","mention_edge_type":"about"},"artifact":{"name":"extraction","kind":"asset","source":{"type":"field","value":"text"},"content_type":"application/json","producer_json":{"type":"generator","config":{"provider":"antfly","model":"test-generator"}}},"edge_types":[{"name":"about"}],"resolvers":[{"name":"concepts","table":"concepts","source_artifact":"extraction","resolution_artifact":"resolution","key_template":"concept/{{ uslug _entity.text }}"}]}
+        \\{"source":{"artifact":"extraction","path":"$.relations[*]","format":"extraction_relation","mention_edge_type":"about"},"artifact":{"name":"extraction","kind":"asset","source":{"type":"field","value":"text"},"content_type":"application/json","producer":{"type":"generator","config":{"provider":"antfly","model":"test-generator"}}},"edge_types":[{"name":"about"}],"resolvers":[{"name":"concepts","table":"concepts","source_artifact":"extraction","resolution_artifact":"resolution","key_template":"concept/{{ uslug _entity.text }}"}]}
     ;
     const index = try std.json.Stringify.valueAlloc(a, .{ .name = "kg", .kind = "graph", .config_json = config }, .{});
     defer a.free(index);

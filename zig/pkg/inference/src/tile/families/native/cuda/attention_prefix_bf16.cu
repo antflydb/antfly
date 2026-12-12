@@ -13,20 +13,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// native-program:entry termite_softmax_scores_bf16_prefix
+// native-program:entry antfly_softmax_scores_bf16_prefix
 #include "../kernels/score_softmax_bf16_program.cuh"
-extern "C" __global__ void termite_softmax_scores_bf16_prefix(
+extern "C" __global__ void antfly_softmax_scores_bf16_prefix(
     ANTFLY_CUDA_SOFTMAX_SCORES_BF16_PREFIX_PARAMS) {
     antfly_score_softmax_bf16<AntflyScoreMask::prefix_keys, AntflyProbabilityPublication::normalized_bf16>(
         probs, scores, nullptr, sequence, 0u, rows, 0u, tile_capacity, valid_keys);
 }
 
-// native-program:entry termite_attention_bf16_bshd_native_masked_m32n16
-extern "C" __global__ __launch_bounds__(256) void termite_attention_bf16_bshd_native_masked_m32n16(
+// native-program:entry antfly_attention_bf16_bshd_native_masked_m32n16
+extern "C" __global__ __launch_bounds__(256) void antfly_attention_bf16_bshd_native_masked_m32n16(
     ANTFLY_CUDA_ATTENTION_BF16_BSHD_NATIVE_MASKED_M32N16_PARAMS) {
     if (valid_sequence == 0u || valid_sequence > seq_len) return;
-#define TERMITE_VISION_BF16_NATIVE_IO
-#define TERMITE_VISION_BF16_KEY_LIMIT valid_sequence
+#define ANTFLY_VISION_BF16_NATIVE_IO
+#define ANTFLY_VISION_BF16_KEY_LIMIT valid_sequence
 #include "../kernels/vision_bf16_attention_m32n16.cuh"
 }
 

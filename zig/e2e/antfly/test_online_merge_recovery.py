@@ -157,6 +157,15 @@ def parse_owner_control(body, path):
         control = json.loads(body)
     except (ValueError, UnicodeDecodeError):
         return {}
+    if path.endswith("/quepaxa/online-merge-write"):
+        if not isinstance(control, dict) or not isinstance(
+            control.get("batch_json"), str
+        ):
+            return {}
+        try:
+            control = json.loads(control["batch_json"])
+        except ValueError:
+            return {}
     # Ordinary writes tag the begin request with the transaction producer.
     # The fault needs this coordinator's accepted decision before it can
     # intercept a participant's reply for the same transaction.
@@ -500,6 +509,18 @@ def test_owner_link_failed_response_diagnostics_survive_heal_and_stay_bounded():
     assert fault.failed_responses() == observations
     assert not fault.observed()
     assert not fault.transaction_observations
+
+
+def test_owner_link_fault_matches_quepaxa_release_envelope():
+    path = "/internal/v1/groups/17/tables/rows/quepaxa/online-merge-write"
+    control = {"_online_source": {"release": {}}}
+    envelope = json.dumps({"batch_json": json.dumps(control)})
+    parsed = parse_owner_control(envelope, path)
+    fault = OwnerLinkFault("release")
+
+    assert fault.matches(parsed)
+    assert parsed["_fault_path"] == path
+    assert not fault.matches(parse_owner_control('{"batch_json":"bad"}', path))
 
 
 def test_ordered_accept_fault_holds_effects_only_after_committed_reply_loss():
@@ -1500,6 +1521,67 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
             )
 
 
+@backups.both_replication_backends
+@pytest.mark.parametrize("owner_link_fault", ["release"], indirect=True)
+def test_online_merge_recovers_cold_donor_after_cutover(
+    faulted_merge_cluster, owner_link_fault
+):
+    fault = owner_link_fault
+
+    def interrupt(cluster, table_id, donor, receiver, _table_name, _documents):
+        assert wait_until(fault.observed, timeout_s=90, interval_s=0.1), (
+            f"never reached release\n{cluster.debug_logs()}"
+        )
+
+        def published_cutover():
+            for snapshot in cluster.metadata_snapshots(request_timeout_s=3):
+                if snapshot is None:
+                    continue
+                online = next(
+                    (
+                        record.get("online")
+                        for record in snapshot["merge_transitions"]
+                        if int(record["donor_group_id"]) == donor
+                        and int(record["receiver_group_id"]) == receiver
+                    ),
+                    None,
+                )
+                if online is None or online["phase"] != "release":
+                    continue
+                live = {
+                    int(record["group_id"])
+                    for record in snapshot["ranges"]
+                    if int(record["table_id"]) == table_id
+                }
+                assert donor not in live and receiver in live and len(live) == 2
+                return online
+            return None
+
+        online = wait_until(published_cutover, timeout_s=30, interval_s=0.25)
+        assert online is not None, cluster.debug_logs()
+
+        # A cold restart forces release to find the physical donor after its
+        # public route has gone, even when no data process kept it mounted.
+        for process in cluster.data_procs:
+            process.kill()
+        for process in cluster.data_procs:
+            process.wait(timeout=10)
+        fault.clear_observed()
+        try:
+            for index in range(len(cluster.data_procs)):
+                cluster.restart_crashed_node(metadata=False, index=index)
+            assert wait_until(fault.observed, timeout_s=60, interval_s=0.1), (
+                f"cold donor never resumed release\n{cluster.debug_logs()}"
+            )
+        finally:
+            fault.heal()
+        return online
+
+    backups._exercise_online_document_merge(
+        faulted_merge_cluster, after_accept=interrupt
+    )
+
+
 @pytest.mark.parametrize(
     "owner_link_fault,crash",
     [
@@ -1507,7 +1589,6 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
         ("snapshot", "owner"),
         ("finalize", "owner"),
         ("release", "coordinator"),
-        ("release", "donor_restart"),
         ("snapshot", "raft_quorum"),
         ("snapshot", "status_latency"),
         ("release", "reply_loss"),
@@ -1661,25 +1742,6 @@ def test_online_merge_recovers_after_owner_link_outage_and_crash(
                     cluster, session, table_name, tail
                 )
             documents.update(tail)
-        if crash == "donor_restart":
-            # Every source owner becomes cold after its serving range has
-            # retired. Recovery must prepare it from lifecycle authority;
-            # cached handles on another replica cannot hide the missing route.
-            for process in cluster.data_procs:
-                process.kill()
-            for process in cluster.data_procs:
-                process.wait(timeout=10)
-            fault.clear_observed()
-            try:
-                for index in range(len(cluster.data_procs)):
-                    cluster.restart_crashed_node(metadata=False, index=index)
-                assert wait_until(fault.observed, timeout_s=60, interval_s=0.1), (
-                    "cold donor never resumed release",
-                    cluster.debug_logs(),
-                )
-            finally:
-                fault.heal()
-            return online
         if crash == "status_latency":
             fault.status_delay_s = 1.1
             fault.heal()

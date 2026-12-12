@@ -740,8 +740,11 @@ type Run struct {
 	Id            string       `json:"id"`
 	Operation     RunOperation `json:"operation,omitempty,omitzero"`
 	Outcome       RunOutcome   `json:"outcome"`
-	SourceId      string       `json:"source_id"`
-	State         RunState     `json:"state"`
+
+	// RetryAt Earliest scheduled retry, as Unix seconds.
+	RetryAt  int64    `json:"retry_at,omitempty,omitzero"`
+	SourceId string   `json:"source_id"`
+	State    RunState `json:"state"`
 }
 
 // RunOperation defines model for Run.Operation.

@@ -39,8 +39,9 @@ class ResearchAgentRequest:
         Attributes:
             query (str): The research question. Example: How do Antfly's hybrid search and reranking interact, and what are
                 the tuning trade-offs?.
-            queries (list[QueryRequest]): Authorized table scopes, as for the retrieval agent. `filter_query`
-                and `exclusion_query` are mandatory predicates for every researcher.
+            queries (list[QueryRequest]): Authorized table scopes, as for the retrieval agent. A query's `query`
+                filter and exclusion clauses (or the v0.4 `filter_query` and
+                `exclusion_query` aliases) are mandatory predicates for every researcher.
                 May be empty when web search is enabled.
             context_management (AgentContextManagement | Unset): Opt-in conversation/evidence preparation before agent model
                 calls. The

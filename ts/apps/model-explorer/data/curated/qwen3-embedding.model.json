@@ -86,7 +86,7 @@
               }
             ]
           },
-          "kernels": ["termite_embedding_lookup"],
+          "kernels": ["antfly_embedding_lookup"],
           "backend": "metal"
         },
         {
@@ -137,7 +137,7 @@
               }
             ]
           },
-          "kernels": ["termite_q8_0_linear_mm_sg"],
+          "kernels": ["antfly_q8_0_linear_mm_sg"],
           "attrs": {
             "note": "Q width=16×128=2048; K and V each have width=8×128=1024. Projection widths need not equal model hidden width. Exact dispatch depends on shape.",
             "weightFormat": "q8_0 weights; activations use the displayed dtype",
@@ -201,7 +201,7 @@
               }
             ]
           },
-          "kernels": ["termite_apply_rope"],
+          "kernels": ["antfly_apply_rope"],
           "backend": "metal"
         },
         {
@@ -263,10 +263,10 @@
               }
             ]
           },
-          "kernels": ["termite_attention_f32_dense_causal_sg_q16_f16kv_gqa2"],
+          "kernels": ["antfly_attention_f32_dense_causal_sg_q16_f16kv_gqa2"],
           "envFlagNames": [
-            "TERMITE_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION_Q16",
-            "TERMITE_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION_F16KV"
+            "ANTFLY_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION_Q16",
+            "ANTFLY_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION_F16KV"
           ],
           "attrs": {
             "gqa": "2 query heads share each KV head",
@@ -293,7 +293,7 @@
               }
             ]
           },
-          "kernels": ["termite_q8_0_linear_mm_sg"],
+          "kernels": ["antfly_q8_0_linear_mm_sg"],
           "backend": "metal",
           "attrs": {
             "weightFormat": "q8_0 weights; activations use the displayed dtype",
@@ -341,7 +341,7 @@
               }
             ]
           },
-          "kernels": ["termite_q8_0_linear_mm_sg"],
+          "kernels": ["antfly_q8_0_linear_mm_sg"],
           "attrs": {
             "note": "Schematic fused gate/up activation: SiLU(gate) × up produces one T×3072 activation. No measured speedup is implied.",
             "weightFormat": "q8_0 weights; activations use the displayed dtype"
@@ -367,7 +367,7 @@
               }
             ]
           },
-          "kernels": ["termite_q8_0_linear_mm_sg"],
+          "kernels": ["antfly_q8_0_linear_mm_sg"],
           "backend": "metal",
           "attrs": {
             "weightFormat": "q8_0 weights; activations use the displayed dtype"

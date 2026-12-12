@@ -218,7 +218,8 @@ pub fn parsePacketStreamsAlloc(allocator: std.mem.Allocator, ogg_bytes: []const 
             if (available_lace_len < lace_len) break;
             if (lace < 255) {
                 const granule_applies = !truncated_page and lace_index == last_completed_lace.?;
-                try packets.append(allocator, .{
+                try packets.ensureUnusedCapacity(allocator, 1);
+                packets.appendAssumeCapacity(.{
                     .bytes = try current_packet.toOwnedSlice(allocator),
                     .page_granule_position = current_packet_page_granule,
                     .granule_applies = granule_applies,
@@ -260,7 +261,8 @@ fn finishPacketStreamAlloc(
     serial: u32,
 ) !void {
     if (packets.items.len == 0) return error.UnsupportedAudioFormat;
-    try streams.append(allocator, .{
+    try streams.ensureUnusedCapacity(allocator, 1);
+    streams.appendAssumeCapacity(.{
         .packets = try packets.toOwnedSlice(allocator),
         .serial = serial,
         .allocator = allocator,

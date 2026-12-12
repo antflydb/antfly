@@ -68,9 +68,9 @@ UPSTREAM_SAMPLING_DEFAULTS: dict[str, bool | float | int] = {
 
 
 DEFAULT_PYTHON = "/private/tmp/gliner2-parity-venv/bin/python"
-DEFAULT_MODEL_DIR = "/private/tmp/termite-models/gliner2"
+DEFAULT_MODEL_DIR = "/private/tmp/antfly-inference-models/gliner2"
 DEFAULT_PYTHON_MODEL = "fastino/gliner2-base-v1"
-DEFAULT_OUT_DIR = "/private/tmp/termite-gliner2-apples-to-apples"
+DEFAULT_OUT_DIR = "/private/tmp/antfly-inference-gliner2-apples-to-apples"
 DEFAULT_LABELS = "person,organization,location"
 LORA_TARGETS = "encoder,span_rep,classifier,count_embed,count_pred"
 
@@ -171,7 +171,7 @@ def convert_limited_to_python_jsonl(
 def prepare_python_model_dir(model_dir: Path, out_dir: Path) -> Path:
     """Create a Python-loader-compatible view of the local GLiNER2 bundle.
 
-    The Termite local model cache may omit `encoder_config.model_type`; the
+    The Antfly Inference local model cache may omit `encoder_config.model_type`; the
     upstream Python package delegates that file to Hugging Face AutoConfig,
     which requires it.  Patch only the comparison copy and symlink large files.
     """
@@ -3379,7 +3379,7 @@ def run_python_side(
 def zig_training_environment(args: argparse.Namespace) -> dict[str, str]:
     env: dict[str, str] = {}
     if args.zig_backend in ("metal", "cuda") and args.zig_training_graph_executor:
-        env["TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR"] = "1"
+        env["ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR"] = "1"
     return env
 
 

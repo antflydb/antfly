@@ -28,7 +28,7 @@ int main(void) {
             legacy.fastMathEnabled = NO;
 #pragma clang diagnostic pop
             MTLCompileOptions *candidate = [MTLCompileOptions new];
-            termite_metal_set_precise_math(candidate);
+            antfly_metal_set_precise_math(candidate);
             if (legacy.mathMode != candidate.mathMode ||
                 legacy.mathFloatingPointFunctions != candidate.mathFloatingPointFunctions) {
                 fprintf(stderr, "Metal precise math options differ from the legacy contract\n");

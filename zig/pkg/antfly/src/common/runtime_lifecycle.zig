@@ -57,52 +57,73 @@ const ShutdownWatchdog = struct {
     const State = enum(u8) { idle, armed, disarmed, expired };
     const Expiration = struct {
         context: ?*anyopaque = null,
-        run: *const fn (?*anyopaque) void = terminateProcess,
+        run: *const fn (?*anyopaque, u64) void = terminateProcess,
+        report: ?*const fn (?*anyopaque, u64) void = reportExpiration,
 
-        fn terminateProcess(_: ?*anyopaque) void {
-            // Do not run destructors after the graceful deadline: they may
-            // free memory still referenced by the task that failed to drain.
-            std.process.exit(1);
+        fn terminateProcess(_: ?*anyopaque, _: u64) void {
+            // Give the reporter one polling interval. It may be blocked in
+            // stderr or thread startup, so the hard exit never joins it.
+            sleepWatchdog(shutdown_watchdog_poll_ns);
+            @import("antfly_platform").process.exitImmediately(1);
+        }
+
+        fn reportExpiration(_: ?*anyopaque, timeout_ms: u64) void {
+            std.log.err("graceful shutdown watchdog forcing exit timeout_ms={d}", .{timeout_ms});
         }
     };
 
     state: std.atomic.Value(State) = .init(.idle),
     deadline_ns: u64 = 0,
+    timeout_ms: u64 = 0,
     expiration: Expiration = .{},
     thread: ?std.Thread = null,
+    reporter: ?std.Thread = null,
 
-    fn arm(self: *ShutdownWatchdog, deadline: ShutdownDeadline) void {
+    fn arm(self: *ShutdownWatchdog, deadline: ShutdownDeadline, timeout_ms: u64) void {
         std.debug.assert(self.thread == null);
         std.debug.assert(self.state.load(.acquire) == .idle);
         self.deadline_ns = deadline.deadline_ns;
+        self.timeout_ms = timeout_ms;
         self.state.store(.armed, .release);
         self.thread = std.Thread.spawn(.{}, run, .{self}) catch {
             // Without an executor-independent watchdog the promised hard
             // deadline cannot be upheld. Failing immediately is safer than
             // entering teardown with an unbounded or use-after-free outcome.
-            self.expiration.run(self.expiration.context);
-            unreachable;
+            @import("antfly_platform").process.exitImmediately(1);
         };
+        // Arm hard termination first. Even a stalled pthread_create or
+        // logger on the diagnostic path cannot prevent the deadline.
+        if (self.expiration.report != null)
+            self.reporter = std.Thread.spawn(.{}, report, .{self}) catch null;
     }
 
     fn disarm(self: *ShutdownWatchdog) void {
-        const previous = self.state.swap(.disarmed, .acq_rel);
+        _ = self.state.cmpxchgStrong(.armed, .disarmed, .acq_rel, .acquire);
         if (self.thread) |thread| thread.join();
+        if (self.reporter) |reporter| reporter.join();
         self.thread = null;
-        if (previous == .idle) self.state.store(.disarmed, .release);
+        self.reporter = null;
+        self.state.store(.disarmed, .release);
     }
 
-    fn run(self: *ShutdownWatchdog) void {
+    fn expired(self: *ShutdownWatchdog) bool {
         while (self.state.load(.acquire) == .armed) {
             const now: u64 = @intCast(@max(platform_time.monotonicNs(), 0));
             if (now >= self.deadline_ns) {
-                if (self.state.cmpxchgStrong(.armed, .expired, .acq_rel, .acquire) == null) {
-                    self.expiration.run(self.expiration.context);
-                }
-                return;
+                _ = self.state.cmpxchgStrong(.armed, .expired, .acq_rel, .acquire);
+                break;
             }
             sleepWatchdog(@min(self.deadline_ns - now, shutdown_watchdog_poll_ns));
         }
+        return self.state.load(.acquire) == .expired;
+    }
+
+    fn run(self: *ShutdownWatchdog) void {
+        if (self.expired()) self.expiration.run(self.expiration.context, self.timeout_ms);
+    }
+
+    fn report(self: *ShutdownWatchdog) void {
+        if (self.expired()) self.expiration.report.?(self.expiration.context, self.timeout_ms);
     }
 };
 
@@ -317,7 +338,7 @@ pub const RuntimeSupervisor = struct {
     pub fn deadline(self: *RuntimeSupervisor) ShutdownDeadline {
         const deadline_value = ShutdownDeadline.shared(&self.shutdown_deadline, self.shutdown_timeout_ms);
         if (self.shutdown_watchdog.state.load(.acquire) == .idle)
-            self.shutdown_watchdog.arm(deadline_value);
+            self.shutdown_watchdog.arm(deadline_value, self.shutdown_timeout_ms);
         return deadline_value;
     }
 
@@ -632,8 +653,16 @@ test "runtime lifecycle supervisor retains first failure and one shutdown deadli
 test "runtime supervisor hard deadline expires outside std Io" {
     const ExpirationState = struct {
         fired: std.atomic.Value(bool) = .init(false),
+        reported_timeout_ms: u64 = 0,
 
-        fn expire(raw: ?*anyopaque) void {
+        fn report(raw: ?*anyopaque, timeout_ms: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return));
+            // Model a blocked logger. Hard expiration must run independently.
+            while (!self.fired.load(.acquire)) sleepWatchdog(std.time.ns_per_ms);
+            self.reported_timeout_ms = timeout_ms;
+        }
+
+        fn expire(raw: ?*anyopaque, _: u64) void {
             const self: *@This() = @ptrCast(@alignCast(raw orelse return));
             self.fired.store(true, .release);
         }
@@ -644,9 +673,11 @@ test "runtime supervisor hard deadline expires outside std Io" {
     supervisor.shutdown_watchdog.expiration = .{
         .context = &expiration,
         .run = ExpirationState.expire,
+        .report = ExpirationState.report,
     };
     _ = supervisor.deadline();
     while (!expiration.fired.load(.acquire)) sleepWatchdog(std.time.ns_per_ms);
     try std.testing.expectEqual(ShutdownWatchdog.State.expired, supervisor.shutdown_watchdog.state.load(.acquire));
     supervisor.markStopped();
+    try std.testing.expectEqual(@as(u64, 1), expiration.reported_timeout_ms);
 }

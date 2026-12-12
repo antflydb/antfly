@@ -430,25 +430,25 @@ fn hasFutureParameterCtAlias(
 }
 
 fn graphExecTraceEnabled() bool {
-    const value = platform.env.getenv("TERMITE_GRAPH_EXEC_TRACE") orelse return false;
+    const value = platform.env.getenv("ANTFLY_GRAPH_EXEC_TRACE") orelse return false;
     return value.len > 0 and !std.mem.eql(u8, value, "0") and !std.ascii.eqlIgnoreCase(value, "false");
 }
 
 fn graphOpProfileEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_GRAPH_OP_PROFILE", false);
+    return platform.env.getenvBoolDefault("ANTFLY_GRAPH_OP_PROFILE", false);
 }
 
 fn graphFiniteTraceEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_GRAPH_FINITE_TRACE", false);
+    return platform.env.getenvBoolDefault("ANTFLY_GRAPH_FINITE_TRACE", false);
 }
 
 fn graphFiniteTraceMaxElems() usize {
-    const value = platform.env.getenv("TERMITE_GRAPH_FINITE_TRACE_MAX_ELEMS") orelse return 200_000;
+    const value = platform.env.getenv("ANTFLY_GRAPH_FINITE_TRACE_MAX_ELEMS") orelse return 200_000;
     return std.fmt.parseUnsigned(usize, value, 10) catch 200_000;
 }
 
 fn graphOpSlowThresholdNs() u64 {
-    const value = platform.env.getenv("TERMITE_GRAPH_OP_SLOW_MS") orelse return 0;
+    const value = platform.env.getenv("ANTFLY_GRAPH_OP_SLOW_MS") orelse return 0;
     const ms = std.fmt.parseFloat(f64, value) catch return 0;
     if (ms <= 0) return 0;
     return @intFromFloat(ms * 1_000_000.0);
@@ -498,7 +498,7 @@ fn checkNodeFinite(
             return error.NonFiniteGraphNode;
         }
     }
-    if (platform.env.getenvBoolDefault("TERMITE_GRAPH_ABS_TRACE", false)) {
+    if (platform.env.getenvBoolDefault("ANTFLY_GRAPH_ABS_TRACE", false)) {
         var abs_sum: f64 = 0;
         for (data) |value| abs_sum += @abs(value);
         std.debug.print("[abs] {d} {d:.6}\n", .{ node_id, abs_sum });
@@ -514,7 +514,7 @@ fn checkNodeFinite(
             );
         }
     }
-    if (platform.env.getenv("TERMITE_GRAPH_NODE_VALUES")) |spec| {
+    if (platform.env.getenv("ANTFLY_GRAPH_NODE_VALUES")) |spec| {
         var it = std.mem.splitScalar(u8, spec, ',');
         while (it.next()) |tok| {
             const want = std.fmt.parseUnsigned(u32, std.mem.trim(u8, tok, " "), 10) catch continue;
@@ -531,7 +531,7 @@ fn checkNodeFinite(
 }
 
 fn graphZeroTraceEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_GRAPH_ZERO_TRACE", false);
+    return platform.env.getenvBoolDefault("ANTFLY_GRAPH_ZERO_TRACE", false);
 }
 
 fn graphExecDiag(comptime fmt: []const u8, args: anytype) void {
@@ -1948,7 +1948,7 @@ fn erfApproxF32(x: f32) f32 {
 }
 
 fn graphTraceShapesEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_GRAPH_TRACE_SHAPES", false);
+    return platform.env.getenvBoolDefault("ANTFLY_GRAPH_TRACE_SHAPES", false);
 }
 
 fn logNodeRuntimeShape(graph: *const Graph, cb: *const ComputeBackend, node_id: NodeId, value: CT) void {
@@ -1956,7 +1956,7 @@ fn logNodeRuntimeShape(graph: *const Graph, cb: *const ComputeBackend, node_id: 
     const actual = cb.tensorShape(value, std.heap.page_allocator) catch return;
     defer std.heap.page_allocator.free(actual);
     const inputs = graph.node(node_id).getInputs();
-    std.log.info("termite graph shape node_id={d} op={s} inputs={any} declared={any} actual={any}", .{
+    std.log.info("inference graph shape node_id={d} op={s} inputs={any} declared={any} actual={any}", .{
         node_id,
         @tagName(std.meta.activeTag(graph.node(node_id).op)),
         inputs,
@@ -8742,6 +8742,9 @@ test "native GatherND widens floating weight slices when exact import is unavail
         // only the legacy F32 download API. Both decline exact float import.
         for ([_]bool{ true, false }) |raw_export| {
             var vtable = backend.vtable.*;
+            // Native now imports these dtypes exactly; the exact path has its
+            // own test. Decline import here to exercise the F32 fallback.
+            vtable.fromConstantBytes = null;
             if (!raw_export) vtable.exportTensorData = null;
             var cb = backend;
             cb.vtable = &vtable;

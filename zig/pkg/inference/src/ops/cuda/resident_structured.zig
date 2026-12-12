@@ -251,7 +251,7 @@ fn kernelInto(self: *Compute, request: boundary.Kernel, output: CT) !void {
     const layout = try request.layout();
     const out = try checkWritable(self, output, .f32, .{});
     if (out.elem_count != layout.output_elements) return error.InvalidBoundaryDeviceShape;
-    self.gliner_relative_cache.invalidateNormForWrite(out.buffer.ptr, out.elem_count * 4);
+    self.gliner.relative_cache.invalidateNormForWrite(out.buffer.ptr, out.elem_count * 4);
     out.gliner_norm_generation = null;
     var inputs: [10]buffer.DeviceBuffer = @splat(.{});
     var bf16_inputs: u32 = 0;
@@ -260,7 +260,7 @@ fn kernelInto(self: *Compute, request: boundary.Kernel, output: CT) !void {
             if (input != null) return error.InvalidBoundaryDeviceShape;
             continue;
         }
-        const native_bf16 = request.kind == .deberta_attention and i < 5 and self.gliner_deberta_bf16 and tensor(input orelse return error.InvalidBoundaryDeviceShape).dtype == .bf16;
+        const native_bf16 = request.kind == .deberta_attention and i < 5 and self.gliner.deberta_bf16 and tensor(input orelse return error.InvalidBoundaryDeviceShape).dtype == .bf16;
         if (native_bf16) bf16_inputs |= @as(u32, 1) << @intCast(i);
         const t = try check(self, input orelse return error.InvalidBoundaryDeviceShape, if (native_bf16) .bf16 else if (request.kind == .cast_half and i == 0) .f16 else if (layout.integer_inputs & (@as(u16, 1) << @intCast(i)) != 0) .i32 else .f32, .{});
         if (t.elem_count != layout.input_elements[i]) return error.InvalidBoundaryDeviceShape;
@@ -269,7 +269,7 @@ fn kernelInto(self: *Compute, request: boundary.Kernel, output: CT) !void {
     if (bf16_inputs != 0 and bf16_inputs != 31) return error.UnsupportedResidentTrainingDType;
     var params = request.params();
     if (request.kind == .deberta_attention) params.dims[5] = bf16_inputs;
-    if (self.gliner_deberta_bf16 and (request.kind == .norm or (request.kind == .add_norm_centered and request.dims[2] == 0))) {
+    if (self.gliner.deberta_bf16 and (request.kind == .norm or (request.kind == .add_norm_centered and request.dims[2] == 0))) {
         const norm_inputs = if (request.kind == .norm) [4]buffer.DeviceBuffer{ inputs[0], .{}, inputs[1], inputs[2] } else inputs[0..4].*;
         if (try cuda.gliner25NormMirror(self, out.buffer, norm_inputs, request.dims[0], request.dims[1], request.scalars[0], if (request.kind == .norm) 0 else 1)) |generation| {
             out.gliner_norm_generation = generation.generation;
@@ -2821,10 +2821,10 @@ test "GLiNER CUDA boundary inference attention preserves masked FP32 semantics" 
         inputs[6] = try upload(device.backend, i32, mask, &.{@intCast(mask.len)}, .{});
         @memcpy(request.inputs[0..7], &inputs);
         // The previous serial online-softmax kernel is an independent oracle.
-        device.backend.gliner_boundary_inference = false;
+        device.backend.gliner.boundary_inference = false;
         const reference = try kernel(device.backend, request);
         defer cb.free(reference);
-        device.backend.gliner_boundary_inference = true;
+        device.backend.gliner.boundary_inference = true;
         const output = try kernel(device.backend, request);
         defer cb.free(output);
         const actual = try a.alloc(f32, count);
@@ -2839,8 +2839,8 @@ test "GLiNER CUDA boundary inference attention preserves masked FP32 semantics" 
         }
         if (shape[1] == 64) {
             try std.testing.expect(device.backend.kernels.gliner_boundary_attention_tc_f16 != null);
-            device.backend.gliner_mixed_attention = true;
-            defer device.backend.gliner_mixed_attention = false;
+            device.backend.gliner.mixed_attention = true;
+            defer device.backend.gliner.mixed_attention = false;
             const mixed = try kernel(device.backend, request);
             defer cb.free(mixed);
             try cb.glinerBoundaryDownload(mixed, actual);

@@ -1967,7 +1967,7 @@ pub const MetalPartitionExecutor = struct {
         const compatibility_banks = !owned_frame and !synchronous_regions;
         const graph_plan_start_ns = if (collect_loop_profile) metalPartitionNowNs() else 0;
         if (compatibility_banks and (reservePartitionGraphPlanForExecution(chunk_ops) or
-            (planned_primitives and !platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_PARTITION_GRAPH_PLAN", false))))
+            (planned_primitives and !platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_PARTITION_GRAPH_PLAN", false))))
         {
             var metal_graph_plan = try buildMetalGraphPlan(allocator, buffer_plan, partition_view);
             defer metal_graph_plan.deinit(allocator);
@@ -2186,7 +2186,7 @@ pub const MetalPartitionExecutor = struct {
         const elision_protected_nodes: []bool = if (owned_frame) &.{} else try allocator.alloc(bool, values.len);
         defer allocator.free(elision_protected_nodes);
         @memset(elision_protected_nodes, false);
-        // TERMITE_DISABLE_GRAPH_OUTPUT_ELISION_OVERRIDE=1 leaves the
+        // ANTFLY_DISABLE_GRAPH_OUTPUT_ELISION_OVERRIDE=1 leaves the
         // protection set empty, disabling every downstream use of the
         // mechanism (skip override, defer-heuristic exemption) at its
         // single source.
@@ -2860,7 +2860,7 @@ pub const MetalPartitionExecutor = struct {
                 try copyPartitionGraphOutputsToOwnedStorage(cb, values, partition_view, rt_map, options.physical_frame, exec_ctx.stats);
             }
             // syncPartitionGraphOutputs also materializes pending lazy
-            // products; the TERMITE_DISABLE_OUTPUT_HOST_MIRROR_RESYNC
+            // products; the ANTFLY_DISABLE_OUTPUT_HOST_MIRROR_RESYNC
             // kill-switch is honored inside syncOutputTensor so only the
             // mirror re-download is skipped.
             try syncPartitionGraphOutputs(cb, values, partition_view);
@@ -3343,27 +3343,27 @@ fn traceFirstMissingInput(
 }
 
 fn metalPartitionOpStatsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_PARTITION_OP_STATS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_PARTITION_OP_STATS", false);
 }
 
 fn metalPartitionLoopProfileEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_PARTITION_LOOP_PROFILE", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_PARTITION_LOOP_PROFILE", false);
 }
 
 fn metalPartitionResidencyStatsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_PARTITION_RESIDENCY_STATS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_PARTITION_RESIDENCY_STATS", false);
 }
 
 fn traceMetalHostOutputsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_HOST_OUTPUTS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_HOST_OUTPUTS", false);
 }
 
 fn traceRuntimeCommandFallbacksEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_RUNTIME_COMMAND_FALLBACKS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_RUNTIME_COMMAND_FALLBACKS", false);
 }
 
 fn metalPartitionOpRunsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_PARTITION_OP_RUNS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_PARTITION_OP_RUNS", false);
 }
 
 fn hostOutputReasonName(execution_kind: ?MetalExecutionKind) []const u8 {
@@ -3888,52 +3888,52 @@ fn nsToMs(ns: u64) f64 {
 }
 
 fn traceMetalGraphNodesEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_GRAPH_EXECUTOR_TRACE_NODES", false);
+    return platform.env.getenvBoolDefault("ANTFLY_GRAPH_EXECUTOR_TRACE_NODES", false);
 }
 
 fn slotBoundOutputsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_SLOT_BOUND_OUTPUTS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_SLOT_BOUND_OUTPUTS", false);
 }
 
 fn slotBoundOutputMinBytes() u64 {
-    return @intCast(platform.env.getenvUsize("TERMITE_METAL_SLOT_BOUND_MIN_BYTES") orelse (4 * 1024 * 1024));
+    return @intCast(platform.env.getenvUsize("ANTFLY_METAL_SLOT_BOUND_MIN_BYTES") orelse (4 * 1024 * 1024));
 }
 
 fn slotBoundOutputPoolMaxBytes() u64 {
-    return @intCast(platform.env.getenvUsize("TERMITE_METAL_SLOT_BOUND_POOL_MAX_BYTES") orelse (1024 * 1024 * 1024));
+    return @intCast(platform.env.getenvUsize("ANTFLY_METAL_SLOT_BOUND_POOL_MAX_BYTES") orelse (1024 * 1024 * 1024));
 }
 
 fn metalEagerArenaEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_EAGER_ARENA", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_EAGER_ARENA", false);
 }
 
 fn metalEagerArenaMinBytes() u64 {
-    return @intCast(platform.env.getenvUsize("TERMITE_METAL_EAGER_ARENA_MIN_BYTES") orelse (1024 * 1024));
+    return @intCast(platform.env.getenvUsize("ANTFLY_METAL_EAGER_ARENA_MIN_BYTES") orelse (1024 * 1024));
 }
 
 fn metalEagerArenaMaxBytes() u64 {
-    return @intCast(platform.env.getenvU64("TERMITE_METAL_EAGER_ARENA_MAX_BYTES") orelse (@as(u64, 4) * 1024 * 1024 * 1024));
+    return @intCast(platform.env.getenvU64("ANTFLY_METAL_EAGER_ARENA_MAX_BYTES") orelse (@as(u64, 4) * 1024 * 1024 * 1024));
 }
 
 fn metalEagerArenaReclaimAliasesEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_EAGER_ARENA_RECLAIM_ALIASES", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_EAGER_ARENA_RECLAIM_ALIASES", false);
 }
 
 fn metalChunkLocalOutputsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_CHUNK_LOCAL_OUTPUTS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_CHUNK_LOCAL_OUTPUTS", false);
 }
 
 fn metalChunkLocalOutputsMinBytes() u64 {
-    return @intCast(platform.env.getenvUsize("TERMITE_METAL_CHUNK_LOCAL_OUTPUT_MIN_BYTES") orelse (1024 * 1024));
+    return @intCast(platform.env.getenvUsize("ANTFLY_METAL_CHUNK_LOCAL_OUTPUT_MIN_BYTES") orelse (1024 * 1024));
 }
 
 fn metalChunkLocalOutputsMaxBytes() u64 {
-    return @intCast(platform.env.getenvU64("TERMITE_METAL_CHUNK_LOCAL_OUTPUT_MAX_BYTES") orelse (@as(u64, 4) * 1024 * 1024 * 1024));
+    return @intCast(platform.env.getenvU64("ANTFLY_METAL_CHUNK_LOCAL_OUTPUT_MAX_BYTES") orelse (@as(u64, 4) * 1024 * 1024 * 1024));
 }
 
 fn metalFrameChunkExpiredBytesThreshold() u64 {
-    if (!platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_EXPERIMENTAL_LIVENESS_BOUNDARIES", false)) return 0;
-    return @intCast(platform.env.getenvUsize("TERMITE_METAL_FRAME_CHUNK_ON_EXPIRED_BYTES") orelse 0);
+    if (!platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_EXPERIMENTAL_LIVENESS_BOUNDARIES", false)) return 0;
+    return @intCast(platform.env.getenvUsize("ANTFLY_METAL_FRAME_CHUNK_ON_EXPIRED_BYTES") orelse 0);
 }
 
 fn currentFrameChunkBoundaryPos(node_count: usize, node_pos: usize, chunk_ops: usize, chunk_executed: usize) ?usize {
@@ -4144,28 +4144,28 @@ fn transposeIsSimpleEnoughForHint(attrs: anytype, input_shape: Shape) bool {
 }
 
 fn traceChunkLocalOutputHintsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_CHUNK_LOCAL_OUTPUT_HINTS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_CHUNK_LOCAL_OUTPUT_HINTS", false);
 }
 
 fn metalGraphProgressInterval() usize {
-    return platform.env.getenvUsize("TERMITE_METAL_PARTITION_PROGRESS_INTERVAL") orelse 0;
+    return platform.env.getenvUsize("ANTFLY_METAL_PARTITION_PROGRESS_INTERVAL") orelse 0;
 }
 
 fn metalGraphProgressStart() usize {
-    return platform.env.getenvUsize("TERMITE_METAL_PARTITION_PROGRESS_START") orelse std.math.maxInt(usize);
+    return platform.env.getenvUsize("ANTFLY_METAL_PARTITION_PROGRESS_START") orelse std.math.maxInt(usize);
 }
 
 fn metalGraphProgressEnd() usize {
-    return platform.env.getenvUsize("TERMITE_METAL_PARTITION_PROGRESS_END") orelse std.math.maxInt(usize);
+    return platform.env.getenvUsize("ANTFLY_METAL_PARTITION_PROGRESS_END") orelse std.math.maxInt(usize);
 }
 
 fn metalPartitionFrameDisabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_PARTITION_DISABLE_FRAME", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_PARTITION_DISABLE_FRAME", false);
 }
 
 const controlled_frame_chunk_ops: usize = 32;
 
-/// Coarse frame chunking: when `TERMITE_METAL_FRAME_CHUNK_OPS=N` (N>0), the
+/// Coarse frame chunking: when `ANTFLY_METAL_FRAME_CHUNK_OPS=N` (N>0), the
 /// partition's single command-buffer frame is split — after every N executed
 /// nodes the executor closes the planned scope, submits+waits the frame (which
 /// releases that chunk's dead/pooled device buffers), then reopens a new frame
@@ -4178,7 +4178,7 @@ const controlled_frame_chunk_ops: usize = 32;
 /// An explicit 0 disables chunking. Without an override, controlled requests
 /// use a bounded chunk while offline/uncontrolled execution stays single-frame.
 fn frameChunkOpsForExecution(options: ?interpreter.ExecuteOptions) usize {
-    if (platform.env.getenvUsize("TERMITE_METAL_FRAME_CHUNK_OPS")) |configured| return configured;
+    if (platform.env.getenvUsize("ANTFLY_METAL_FRAME_CHUNK_OPS")) |configured| return configured;
     const execution_options = options orelse return 0;
     if (execution_options.execution_control == null) return 0;
     // A controlled request needs real submit/wait boundaries: checking while
@@ -4214,48 +4214,48 @@ fn deferredProducerConsumerStaysInFrameChunk(
 }
 
 fn reservePartitionGraphPlanForExecution(chunk_ops: usize) bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_PARTITION_GRAPH_PLAN", false)) return false;
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_PARTITION_GRAPH_PLAN", false)) return false;
     if (chunk_ops == 0) return true;
-    return platform.env.getenvBoolDefault("TERMITE_METAL_RESERVE_PARTITION_GRAPH_PLAN_WITH_CHUNKS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_RESERVE_PARTITION_GRAPH_PLAN_WITH_CHUNKS", false);
 }
 
-/// TERMITE_DISABLE_GRAPH_OUTPUT_OWNED_COPY=1 skips the partition-end
+/// ANTFLY_DISABLE_GRAPH_OUTPUT_OWNED_COPY=1 skips the partition-end
 /// deep copy of graph outputs into exclusively owned device buffers.
 /// Diagnostic kill-switch for bisecting graph-output zero reads.
 fn graphOutputOwnedCopyDisabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_DISABLE_GRAPH_OUTPUT_OWNED_COPY", false);
+    return platform.env.getenvBoolDefault("ANTFLY_DISABLE_GRAPH_OUTPUT_OWNED_COPY", false);
 }
 
-/// TERMITE_DISABLE_GRAPH_OUTPUT_ELISION_OVERRIDE=1 disables the
+/// ANTFLY_DISABLE_GRAPH_OUTPUT_ELISION_OVERRIDE=1 disables the
 /// graph-output/scalar-tail elision-override protection (no node is
 /// forced back into execution after a fused pattern or runtime region
 /// elided it). Diagnostic kill-switch for bisecting graph-output zero
 /// reads.
 fn graphOutputElisionOverrideDisabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_DISABLE_GRAPH_OUTPUT_ELISION_OVERRIDE", false);
+    return platform.env.getenvBoolDefault("ANTFLY_DISABLE_GRAPH_OUTPUT_ELISION_OVERRIDE", false);
 }
 
 fn metalPartitionPlannedScopeDisabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_PARTITION_DISABLE_PLANNED_SCOPE", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_PARTITION_DISABLE_PLANNED_SCOPE", false);
 }
 
 fn partitionViewCacheEnabled() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_PARTITION_VIEW_CACHE", false)) return false;
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_PARTITION_VIEW_CACHE", false)) return true;
-    return platform.env.getenvBoolDefault("TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
-        !platform.env.getenvBoolDefault("TERMITE_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_PARTITION_VIEW_CACHE", false)) return false;
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_PARTITION_VIEW_CACHE", false)) return true;
+    return platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
+        !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
 }
 
 fn tracePartitionViewCacheEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_PARTITION_VIEW_CACHE", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_PARTITION_VIEW_CACHE", false);
 }
 
 fn metalPartitionFusedPatternsDisabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_PARTITION_DISABLE_FUSED_PATTERNS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_PARTITION_DISABLE_FUSED_PATTERNS", false);
 }
 
 fn metalPartitionRuntimeCommandsDisabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_PARTITION_DISABLE_RUNTIME_COMMANDS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_PARTITION_DISABLE_RUNTIME_COMMANDS", false);
 }
 
 fn fusedPatternProbingDisabled(exec_ctx: PartitionExecutor.ExecutionContext) bool {
@@ -4270,7 +4270,7 @@ fn traceMetalGraphProgressNode(node_pos: usize, interval: usize, start: usize, e
 }
 
 fn traceMetalValueLifetimeNode() ?NodeId {
-    const raw = platform.env.getenvUsize("TERMITE_METAL_TRACE_VALUE_LIFETIME_NODE") orelse return null;
+    const raw = platform.env.getenvUsize("ANTFLY_METAL_TRACE_VALUE_LIFETIME_NODE") orelse return null;
     return @intCast(raw);
 }
 
@@ -4319,57 +4319,57 @@ fn printMetalProgressNode(
 }
 
 fn traceMetalGraphFusionsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_GRAPH_FUSIONS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_GRAPH_FUSIONS", false);
 }
 
 fn traceRuntimeRegionsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_RUNTIME_REGIONS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_RUNTIME_REGIONS", false);
 }
 
 fn traceLoraQkvMatchingEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_LORA_QKV_MATCH", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_LORA_QKV_MATCH", false);
 }
 
 fn traceDebertaAttentionMatchingEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_DEBERTA_ATTENTION_MATCH", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_DEBERTA_ATTENTION_MATCH", false);
 }
 
 fn traceDebertaFfnForwardMatchingEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_DEBERTA_FFN_FORWARD_MATCH", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_DEBERTA_FFN_FORWARD_MATCH", false);
 }
 
 fn traceFfnGeluBackwardMatchingEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_FFN_GELU_BACKWARD_MATCH", false) or traceMetalGraphFusionsEnabled();
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_FFN_GELU_BACKWARD_MATCH", false) or traceMetalGraphFusionsEnabled();
 }
 
 fn traceRankAdapterBackwardMatchingEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_RANK_ADAPTER_BACKWARD_MATCH", false) or traceMetalGraphFusionsEnabled();
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_RANK_ADAPTER_BACKWARD_MATCH", false) or traceMetalGraphFusionsEnabled();
 }
 
 fn traceDebertaEncoderLoraLayerMatchingEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_DEBERTA_ENCODER_LORA_LAYER_MATCH", false) or
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_DEBERTA_ENCODER_LORA_LAYER_MATCH", false) or
         traceDebertaFfnForwardMatchingEnabled();
 }
 
 fn debertaAttentionRuntimeRegionEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_ENABLE_DEBERTA_ATTENTION_RUNTIME_REGION", false);
+    return platform.env.getenvBoolDefault("ANTFLY_ENABLE_DEBERTA_ATTENTION_RUNTIME_REGION", false);
 }
 
 fn debertaFfnForwardRuntimeRegionEnabled() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_DEBERTA_FFN_FORWARD_RUNTIME_REGION", false)) return false;
-    return platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_DEBERTA_FFN_FORWARD_RUNTIME_REGION", false);
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_DEBERTA_FFN_FORWARD_RUNTIME_REGION", false)) return false;
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_DEBERTA_FFN_FORWARD_RUNTIME_REGION", false);
 }
 
 fn headMlpForwardRuntimeRegionEnabled() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_HEAD_MLP_FORWARD_RUNTIME_REGION", false)) return false;
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_HEAD_MLP_FORWARD_RUNTIME_REGION", false)) return false;
     // ponytail: schema parity caught this fusion; keep it opt-in until the head-MLP contract is fixed.
-    return platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_HEAD_MLP_FORWARD_RUNTIME_REGION", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_HEAD_MLP_FORWARD_RUNTIME_REGION", false);
 }
 
 fn groupedHeadDotRuntimeCommandEnabled() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_GROUPED_HEAD_DOT", false)) return false;
-    return platform.env.getenvBoolDefault("TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
-        !platform.env.getenvBoolDefault("TERMITE_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_GROUPED_HEAD_DOT", false)) return false;
+    return platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
+        !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
 }
 
 /// When set, promote a gather's input operand to device residency before the
@@ -4378,11 +4378,11 @@ fn groupedHeadDotRuntimeCommandEnabled() bool {
 /// uploads the (possibly large) input per step, so it is an experiment knob
 /// pending a persistent frozen-parameter device cache.
 fn gatherPromoteInputEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_GATHER_PROMOTE_INPUT", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_GATHER_PROMOTE_INPUT", false);
 }
 
 fn reducePromoteInputEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_REDUCE_PROMOTE_INPUT", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_REDUCE_PROMOTE_INPUT", false);
 }
 
 fn lowSyncResidentInputSource(graph: *const Graph, node_id: NodeId) ?NodeId {
@@ -4398,43 +4398,43 @@ fn lowSyncResidentInputSource(graph: *const Graph, node_id: NodeId) ?NodeId {
 }
 
 fn runtimeRegionPlanDisabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_RUNTIME_REGION_PLAN", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_RUNTIME_REGION_PLAN", false);
 }
 
 fn loraBackwardRuntimeRegionEnabled() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_LORA_BACKWARD_RUNTIME_REGION", false)) return false;
-    return platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_LORA_BACKWARD_RUNTIME_REGION", true);
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_LORA_BACKWARD_RUNTIME_REGION", false)) return false;
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_LORA_BACKWARD_RUNTIME_REGION", true);
 }
 
 fn lowRankLoraBackwardRuntimeRegionEnabled() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_LOW_RANK_LORA_BACKWARD_RUNTIME_REGION", false)) return false;
-    return platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_LOW_RANK_LORA_BACKWARD_RUNTIME_REGION", false);
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_LOW_RANK_LORA_BACKWARD_RUNTIME_REGION", false)) return false;
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_LOW_RANK_LORA_BACKWARD_RUNTIME_REGION", false);
 }
 
 fn rankAdapterBackwardRuntimeRegionEnabled() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_RANK_ADAPTER_BACKWARD_RUNTIME_REGION", false)) return false;
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_RANK_ADAPTER_BACKWARD_RUNTIME_REGION", false)) return true;
-    return platform.env.getenvBoolDefault("TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
-        !platform.env.getenvBoolDefault("TERMITE_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_RANK_ADAPTER_BACKWARD_RUNTIME_REGION", false)) return false;
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_RANK_ADAPTER_BACKWARD_RUNTIME_REGION", false)) return true;
+    return platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
+        !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
 }
 
 fn ffnGeluBackwardRuntimeRegionEnabled() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_FFN_GELU_BACKWARD_RUNTIME_REGION", false)) return false;
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_FFN_GELU_BACKWARD_RUNTIME_REGION", false)) return true;
-    return platform.env.getenvBoolDefault("TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
-        !platform.env.getenvBoolDefault("TERMITE_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_FFN_GELU_BACKWARD_RUNTIME_REGION", false)) return false;
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_FFN_GELU_BACKWARD_RUNTIME_REGION", false)) return true;
+    return platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
+        !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
 }
 
 fn rank1DotSpecializationEnabled() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_RANK1_DOT_SPECIALIZATION", false)) return false;
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_RANK1_DOT_SPECIALIZATION", false)) return true;
-    return platform.env.getenvBoolDefault("TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
-        !platform.env.getenvBoolDefault("TERMITE_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_RANK1_DOT_SPECIALIZATION", false)) return false;
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_RANK1_DOT_SPECIALIZATION", false)) return true;
+    return platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
+        !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
 }
 
 fn rawLinearBiasPairRuntimeRegionEnabled() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_RAW_LINEAR_BIAS_PAIR_RUNTIME_REGION", false)) return false;
-    return platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_RAW_LINEAR_BIAS_PAIR_RUNTIME_REGION", true);
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_RAW_LINEAR_BIAS_PAIR_RUNTIME_REGION", false)) return false;
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_RAW_LINEAR_BIAS_PAIR_RUNTIME_REGION", true);
 }
 
 /// Training-graph-executor runs require bit-parity with the direct
@@ -4445,34 +4445,34 @@ fn rawLinearBiasPairRuntimeRegionEnabled() bool {
 /// training graph (first at the [127,768] x [768,768]ᵀ relative-position
 /// projection). When the training graph executor is active, decline those
 /// region matches so the dots execute through the interpreter-equivalent
-/// dot_general command instead. `TERMITE_METAL_ENABLE_RAW_LINEAR_RUNTIME_REGIONS_IN_TRAINING=1`
+/// dot_general command instead. `ANTFLY_METAL_ENABLE_RAW_LINEAR_RUNTIME_REGIONS_IN_TRAINING=1`
 /// restores the previous behavior.
 fn rawLinearRuntimeRegionsSuppressedForTraining() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_RAW_LINEAR_RUNTIME_REGIONS_IN_TRAINING", false)) return false;
-    return platform.env.getenvBoolDefault("TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
-        !platform.env.getenvBoolDefault("TERMITE_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_RAW_LINEAR_RUNTIME_REGIONS_IN_TRAINING", false)) return false;
+    return platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
+        !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
 }
 
 fn gatedFfnGraphFusionDisabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_GATED_FFN_GRAPH_FUSION", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_GATED_FFN_GRAPH_FUSION", false);
 }
 
 fn gatedFfnGraphFusionEnabled() bool {
     if (gatedFfnGraphFusionDisabled()) return false;
-    return platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_GATED_FFN_GRAPH_FUSION", true);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_GATED_FFN_GRAPH_FUSION", true);
 }
 
 fn attentionOutputResidualGraphFusionDisabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_ATTENTION_OUTPUT_RESIDUAL_GRAPH_FUSION", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_ATTENTION_OUTPUT_RESIDUAL_GRAPH_FUSION", false);
 }
 
 fn attentionOutputResidualGraphFusionEnabled() bool {
     if (attentionOutputResidualGraphFusionDisabled()) return false;
-    return platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_ATTENTION_OUTPUT_RESIDUAL_GRAPH_FUSION", true);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_ATTENTION_OUTPUT_RESIDUAL_GRAPH_FUSION", true);
 }
 
 fn debertaEncoderLoraLayerRuntimeRegionEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_DEBERTA_ENCODER_LAYER_LORA_REGION", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_DEBERTA_ENCODER_LAYER_LORA_REGION", false);
 }
 
 fn buildRuntimeRegionPlan(
@@ -5264,7 +5264,7 @@ fn collectRuntimeFrameLayers(graph: ?*const Graph, plan: RuntimeRegionPlan) Runt
 }
 
 fn traceRuntimeFrameOrder(graph: ?*const Graph, plan: RuntimeRegionPlan, collection: RuntimeFrameLayerCollection) void {
-    if (!platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_RUNTIME_FRAME_ORDER", false)) return;
+    if (!platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_RUNTIME_FRAME_ORDER", false)) return;
     std.debug.print(
         "runtime_frame_order: regions={d} layers={d} completed={d} reason={s}\n",
         .{ plan.region_count, collection.count, collection.completed_layers, @tagName(collection.reason) },
@@ -5316,7 +5316,7 @@ fn traceRuntimeFrameMetadataDeclined(
     ffn: RuntimeRegion,
     ple: ?PleResidualPattern,
 ) void {
-    if (!platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_FRAME_METADATA", false)) return;
+    if (!platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_FRAME_METADATA", false)) return;
     const q_layer = if (qkv) |q| q.layer_index else std.math.maxInt(usize);
     const q_rows = if (qkv) |q| q.rows else 0;
     const q_hidden = if (qkv) |q| q.hidden_size else 0;
@@ -9309,7 +9309,7 @@ fn executeFfnGeluBackwardOutputPattern(
     pattern: FfnGeluBackwardPattern,
     skipped_nodes: []bool,
 ) !bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_FFN_GELU_BACKWARD_OUTPUT_CHAIN", false)) {
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_FFN_GELU_BACKWARD_OUTPUT_CHAIN", false)) {
         traceFfnGeluBackwardOutputDecline("disabled", pattern, 0, 0);
         return false;
     }
@@ -9473,10 +9473,10 @@ fn executeFfnGeluBackwardChainPattern(
     pattern: FfnGeluBackwardPattern,
     skipped_nodes: []bool,
 ) !bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_FFN_GELU_BACKWARD_CHAIN", false)) return false;
-    if (!platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_FFN_GELU_BACKWARD_CHAIN", false) and
-        !(platform.env.getenvBoolDefault("TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
-            !platform.env.getenvBoolDefault("TERMITE_DISABLE_TRAINING_GRAPH_EXECUTOR", false)))
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_FFN_GELU_BACKWARD_CHAIN", false)) return false;
+    if (!platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_FFN_GELU_BACKWARD_CHAIN", false) and
+        !(platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
+            !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false)))
     {
         return false;
     }
@@ -16738,7 +16738,7 @@ fn evalPartitionBoundaryOutputs(
     }
 }
 
-/// TERMITE_METAL_OUTPUT_LIFETIME_DEBUG=1 keeps the ORIGINAL (runtime-
+/// ANTFLY_METAL_OUTPUT_LIFETIME_DEBUG=1 keeps the ORIGINAL (runtime-
 /// recycled) source value of each copied graph output alive in this
 /// registry so training extraction can compare it against the owned copy
 /// after a full device drain. Decisive diagnostic for copy-captured-zeros:
@@ -16748,7 +16748,7 @@ fn evalPartitionBoundaryOutputs(
 var metal_output_lifetime_debug_sources = std.AutoHashMapUnmanaged(NodeId, CT).empty;
 
 pub fn metalOutputLifetimeDebugEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_OUTPUT_LIFETIME_DEBUG", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_OUTPUT_LIFETIME_DEBUG", false);
 }
 
 /// Original (pre-copy) source value recorded for a graph-output node, if

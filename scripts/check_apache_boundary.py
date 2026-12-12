@@ -444,11 +444,12 @@ SERVER_ENTRYPOINTS = (
 
 def server_only_sources() -> set[str]:
     owners = set(SERVER_ENTRYPOINTS)
-    directory = ROOT / SERVER_SOURCE_ROOT / "storage/hot_standby"
-    owners.update(
-        path.relative_to(ROOT / SERVER_SOURCE_ROOT).as_posix()
-        for path in directory.rglob("*.zig")
-    )
+    source_root = ROOT / SERVER_SOURCE_ROOT
+    for directory in ("replication/hot_standby", "storage/hot_standby"):
+        owners.update(
+            path.relative_to(source_root).as_posix()
+            for path in (source_root / directory).rglob("*.zig")
+        )
     return owners
 
 

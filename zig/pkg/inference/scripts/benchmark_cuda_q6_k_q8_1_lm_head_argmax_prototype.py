@@ -40,6 +40,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
+CUDA_ERROR_NOT_FOUND = 500
+
 
 IN_DIM = 2560
 MAX_VOCAB = 262144
@@ -60,9 +62,9 @@ INVALID_INDEX = 0xFFFFFFFF
 NEG_FLT_MAX_BITS = 0xFF7FFFFF
 UPLOAD_CHUNK_ROWS = 4096
 
-BASELINE_FIXED = "termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b"
-BASELINE_GENERIC = "termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8"
-REDUCER = "termite_argmax_reduce_rows_pairs_f32_w16"
+BASELINE_FIXED = "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b"
+BASELINE_GENERIC = "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8"
+REDUCER = "antfly_argmax_reduce_rows_pairs_f32_w16"
 CANDIDATES = {
     "tile8": (
         "antfly_q6_k_q8_1_lm_head_argmax_persistent_tile8_sm89_prototype",
@@ -258,12 +260,17 @@ class Cuda:
 
     def function(self, module: ctypes.c_void_p, name: str) -> ctypes.c_void_p:
         function = ctypes.c_void_p()
-        self.check(
-            self.cuModuleGetFunction(
-                ctypes.byref(function), module, name.encode("ascii")
-            ),
-            f"cuModuleGetFunction({name})",
+        code = self.cuModuleGetFunction(
+            ctypes.byref(function), module, name.encode("ascii")
         )
+        # Images built before the rename export termite_ entry points.
+        # Resolve the spelling separately for each module.
+        if code == CUDA_ERROR_NOT_FOUND and name.startswith("antfly_"):
+            name = "termite_" + name[len("antfly_") :]
+            code = self.cuModuleGetFunction(
+                ctypes.byref(function), module, name.encode("ascii")
+            )
+        self.check(code, f"cuModuleGetFunction({name})")
         return function
 
     def alloc(self, size: int) -> int:

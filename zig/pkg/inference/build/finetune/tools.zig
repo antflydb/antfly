@@ -236,7 +236,7 @@ pub const specs = [_]common.CommandSpec{
     .{
         .name = "train-eval-reranker-head",
         .root_source_file = "src/finetune/train/train_eval_reranker_head.zig",
-        .description = "Train and evaluate a bounded termite-owned reranker head",
+        .description = "Train and evaluate a bounded inference-owned reranker head",
         .imports = reranker_train_imports,
         .native_link = .default,
     },
@@ -257,7 +257,7 @@ pub const specs = [_]common.CommandSpec{
     .{
         .name = "train-eval-reranker-head-cached",
         .root_source_file = "src/finetune/train/train_eval_reranker_head_cached.zig",
-        .description = "Train and evaluate a termite-owned reranker head from persisted pooled caches",
+        .description = "Train and evaluate a inference-owned reranker head from persisted pooled caches",
         .imports = reranker_train_imports,
         .native_link = .default,
     },
@@ -271,7 +271,7 @@ pub const specs = [_]common.CommandSpec{
     .{
         .name = "materialize-reranker-head",
         .root_source_file = "src/finetune/tools/materialize_reranker_head.zig",
-        .description = "Materialize a trained termite-owned reranker head into native checkpoint tensors",
+        .description = "Materialize a trained inference-owned reranker head into native checkpoint tensors",
         .assets = .reranker_head,
     },
     .{

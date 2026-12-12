@@ -87,10 +87,10 @@ MAX_MTP_MATERIALIZATION_MS="${ANTFLY_INFERENCE_GEMMA4_MAX_MTP_MATERIALIZATION_MS
 OUT_DIR="${OUT_DIR:-/tmp/antfly-inference-gemma4-e2b-metal-$(date -u +%Y%m%d-%H%M%S)}"
 
 if (( MIN_GENERATED_Q4_SMALL_BATCH > 0 )); then
-  export TERMITE_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH="${TERMITE_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH:-1}"
+  export ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH="${ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH:-1}"
 fi
 if (( MIN_GENERATED_Q6_SMALL_BATCH > 0 )); then
-  export TERMITE_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH="${TERMITE_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH:-1}"
+  export ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH="${ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH:-1}"
 fi
 
 if [[ "${1:-}" == "--self-test" ]]; then
@@ -266,7 +266,7 @@ mkdir -p "$OUT_DIR"
 run_server_warm_bench() {
   local server_out="$OUT_DIR/server-warm.txt"
   local server_pid=""
-  export TERMITE_SERVER_GENERATE_TIMING="${TERMITE_SERVER_GENERATE_TIMING:-1}"
+  export ANTFLY_SERVER_GENERATE_TIMING="${ANTFLY_SERVER_GENERATE_TIMING:-1}"
   cleanup_server() {
     if [[ -n "$server_pid" ]] && kill -0 "$server_pid" >/dev/null 2>&1; then
       kill "$server_pid" >/dev/null 2>&1 || true
@@ -344,18 +344,18 @@ import sys
 from pathlib import Path
 
 TOGGLE_NAMES = [
-    "TERMITE_METAL_DISABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ",
-    "TERMITE_METAL_ENABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ",
-    "TERMITE_METAL_Q4_0_LINEAR_RMS_ADD_SUMSQ_EXPERIMENT",
-    "TERMITE_METAL_DISABLE_Q4_0_SPLIT_GATE_UP_REDUCE",
+    "ANTFLY_METAL_DISABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ",
+    "ANTFLY_METAL_ENABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ",
+    "ANTFLY_METAL_Q4_0_LINEAR_RMS_ADD_SUMSQ_EXPERIMENT",
+    "ANTFLY_METAL_DISABLE_Q4_0_SPLIT_GATE_UP_REDUCE",
     "ANTFLY_INFERENCE_METAL_DISABLE_GEMMA_FUSED_QKV",
     "ANTFLY_INFERENCE_METAL_ENABLE_GEMMA_FUSED_QKV",
-    "TERMITE_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT",
-    "TERMITE_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT_EXPERIMENT",
-    "TERMITE_METAL_DISABLE_PLANNED_COMPUTE_BARRIERS",
-    "TERMITE_METAL_ENABLE_ATTENTION_1X_GENERATED",
-    "TERMITE_METAL_ENABLE_FLASH_PREFILL_GENERATED",
-    "TERMITE_METAL_ENABLE_RMS_NORM_GENERATED",
+    "ANTFLY_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT",
+    "ANTFLY_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT_EXPERIMENT",
+    "ANTFLY_METAL_DISABLE_PLANNED_COMPUTE_BARRIERS",
+    "ANTFLY_METAL_ENABLE_ATTENTION_1X_GENERATED",
+    "ANTFLY_METAL_ENABLE_FLASH_PREFILL_GENERATED",
+    "ANTFLY_METAL_ENABLE_RMS_NORM_GENERATED",
     "ANTFLY_GEMMA4_MTP_ENABLE_METAL_AUTO",
     "ANTFLY_INFERENCE_GEMMA4_DRAFT_MODEL",
     "ANTFLY_INFERENCE_GEMMA4_RAW_PROMPT",
@@ -496,7 +496,7 @@ run_case() {
   (
     cd "$ANTFLY_INFERENCE_ZIG_ROOT"
     if [[ "$REUSE_PROBE" != "0" ]]; then
-      TERMITE_METAL_EXECUTOR_REUSE_PROBE=1 run_antfly_inference "${args[@]}"
+      ANTFLY_METAL_EXECUTOR_REUSE_PROBE=1 run_antfly_inference "${args[@]}"
     else
       run_antfly_inference "${args[@]}"
     fi
@@ -524,15 +524,15 @@ import sys
 from pathlib import Path
 
 TOGGLE_NAMES = [
-    "TERMITE_METAL_DISABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ",
-    "TERMITE_METAL_ENABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ",
-    "TERMITE_METAL_Q4_0_LINEAR_RMS_ADD_SUMSQ_EXPERIMENT",
-    "TERMITE_METAL_DISABLE_Q4_0_SPLIT_GATE_UP_REDUCE",
+    "ANTFLY_METAL_DISABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ",
+    "ANTFLY_METAL_ENABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ",
+    "ANTFLY_METAL_Q4_0_LINEAR_RMS_ADD_SUMSQ_EXPERIMENT",
+    "ANTFLY_METAL_DISABLE_Q4_0_SPLIT_GATE_UP_REDUCE",
     "ANTFLY_INFERENCE_METAL_DISABLE_GEMMA_FUSED_QKV",
     "ANTFLY_INFERENCE_METAL_ENABLE_GEMMA_FUSED_QKV",
-    "TERMITE_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT",
-    "TERMITE_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT_EXPERIMENT",
-    "TERMITE_METAL_DISABLE_PLANNED_COMPUTE_BARRIERS",
+    "ANTFLY_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT",
+    "ANTFLY_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT_EXPERIMENT",
+    "ANTFLY_METAL_DISABLE_PLANNED_COMPUTE_BARRIERS",
     "ANTFLY_GEMMA4_MTP_ENABLE_METAL_AUTO",
     "ANTFLY_INFERENCE_GEMMA4_DRAFT_MODEL",
     "ANTFLY_INFERENCE_GEMMA4_RAW_PROMPT",
@@ -1233,11 +1233,11 @@ if excess_rms_norm_add_sumsq:
     raise SystemExit(f"RMS/add sumsq dispatch above gate in measured runs: {[(r['label'], r['rms_norm_add_sumsq']) for r in excess_rms_norm_add_sumsq]}")
 if min_paged_attention_1x and missing_paged_attention_1x:
     raise SystemExit(f"paged attention 1x dispatch below gate in measured runs: {[r['label'] for r in missing_paged_attention_1x]}")
-if env_enabled("TERMITE_METAL_ENABLE_ATTENTION_1X_GENERATED") and missing_generated_attention_decode_1x:
+if env_enabled("ANTFLY_METAL_ENABLE_ATTENTION_1X_GENERATED") and missing_generated_attention_decode_1x:
     raise SystemExit(f"generated decode attention was requested but not dispatched: {[r['label'] for r in missing_generated_attention_decode_1x]}")
-if env_enabled("TERMITE_METAL_ENABLE_FLASH_PREFILL_GENERATED") and missing_generated_attention_flash_prefill:
+if env_enabled("ANTFLY_METAL_ENABLE_FLASH_PREFILL_GENERATED") and missing_generated_attention_flash_prefill:
     raise SystemExit(f"generated flash prefill was requested but not dispatched: {[r['label'] for r in missing_generated_attention_flash_prefill]}")
-if env_enabled("TERMITE_METAL_ENABLE_RMS_NORM_GENERATED") and missing_generated_rms_norm:
+if env_enabled("ANTFLY_METAL_ENABLE_RMS_NORM_GENERATED") and missing_generated_rms_norm:
     raise SystemExit(f"generated RMSNorm was requested but not dispatched: {[r['label'] for r in missing_generated_rms_norm]}")
 if min_q4_pair_act_f16 and missing_q4_f16:
     raise SystemExit(f"Q4_K pair activation f16-output dispatch below gate in measured runs: {[r['label'] for r in missing_q4_f16]}")

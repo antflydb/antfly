@@ -72,7 +72,7 @@ void antfly_second(
     def test_checker_rejects_internal_exports_even_with_antfly_prefix(self):
         for name in [
             "antfly_private",
-            "termite_metal_buffer_alloc",
+            "antfly_metal_buffer_alloc",
             "__dso_handle",
             "memcpy",
         ]:
@@ -567,7 +567,7 @@ static __attribute__((noinline)) uint32_t private_api_root(void) { return releas
 uint32_t antfly_abi_version(void) { return private_api_root(); }
 int antfly_open_options_init(antfly_open_options *options) { options->size = sizeof(*options); return 0; }
 int antfly_private(void) { return 7; }
-int termite_metal_buffer_alloc(void) { return 8; }
+int antfly_metal_buffer_alloc(void) { return 8; }
 """)
         object_file = self.root / "api.o"
         cc = shutil.which("clang") or shutil.which("cc")

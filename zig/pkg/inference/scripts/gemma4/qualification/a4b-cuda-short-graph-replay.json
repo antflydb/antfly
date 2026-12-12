@@ -1,0 +1,2723 @@
+{
+  "goal-current-short-graph-screen": {
+    "package_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+    "runs": [
+      {
+        "arm": "fixture-0",
+        "code": 0,
+        "fresh_s": 2.44265489699319,
+        "prefill_ms": 117,
+        "decode_ms": 0,
+        "load_ms": 1937,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 0
+      },
+      {
+        "arm": "default-512",
+        "code": 0,
+        "fresh_s": 10.309578150045127,
+        "prefill_ms": 116,
+        "decode_ms": 7871,
+        "load_ms": 1912,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 0
+      },
+      {
+        "arm": "graph-544-512",
+        "code": 0,
+        "fresh_s": 9.386769340839237,
+        "prefill_ms": 116,
+        "decode_ms": 6961,
+        "load_ms": 1912,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 508
+      },
+      {
+        "arm": "graph-1024-512",
+        "code": 0,
+        "fresh_s": 9.400309029966593,
+        "prefill_ms": 116,
+        "decode_ms": 6972,
+        "load_ms": 1915,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 508
+      }
+    ]
+  },
+  "goal-current-short-graph-pairs": {
+    "package_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+    "runs": [
+      {
+        "arm": "graph-control-128",
+        "code": 0,
+        "fresh_s": 4.134414072148502,
+        "prefill_ms": 118,
+        "decode_ms": 1634,
+        "load_ms": 1933,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 124
+      },
+      {
+        "arm": "split32-128",
+        "code": 0,
+        "fresh_s": 4.021838147193193,
+        "prefill_ms": 118,
+        "decode_ms": 1633,
+        "load_ms": 1876,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 124
+      },
+      {
+        "arm": "split128-128",
+        "code": 0,
+        "fresh_s": 3.9912421898916364,
+        "prefill_ms": 117,
+        "decode_ms": 1632,
+        "load_ms": 1820,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 124
+      },
+      {
+        "arm": "q6-tile8-128",
+        "code": 0,
+        "fresh_s": 3.9772028527222574,
+        "prefill_ms": 117,
+        "decode_ms": 1637,
+        "load_ms": 1827,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 124
+      },
+      {
+        "arm": "control-512-0",
+        "code": 0,
+        "fresh_s": 9.377311481162906,
+        "prefill_ms": 118,
+        "decode_ms": 6969,
+        "load_ms": 1898,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 508
+      },
+      {
+        "arm": "pinned-0",
+        "code": 0,
+        "fresh_s": 9.262487072963268,
+        "prefill_ms": 203.02,
+        "decode_ms": 6419.18,
+        "exact_prompt": true,
+        "exact_output": true,
+        "graph_replays": null
+      },
+      {
+        "arm": "pinned-1",
+        "code": 0,
+        "fresh_s": 9.602756504900753,
+        "prefill_ms": 205.33,
+        "decode_ms": 6428.18,
+        "exact_prompt": true,
+        "exact_output": true,
+        "graph_replays": null
+      },
+      {
+        "arm": "control-512-1",
+        "code": 0,
+        "fresh_s": 9.297988499049097,
+        "prefill_ms": 118,
+        "decode_ms": 6969,
+        "load_ms": 1811,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 508
+      },
+      {
+        "arm": "control-512-2",
+        "code": 0,
+        "fresh_s": 9.29267538478598,
+        "prefill_ms": 117,
+        "decode_ms": 6968,
+        "load_ms": 1808,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 508
+      },
+      {
+        "arm": "pinned-2",
+        "code": 0,
+        "fresh_s": 9.30988832283765,
+        "prefill_ms": 203.22,
+        "decode_ms": 6440.57,
+        "exact_prompt": true,
+        "exact_output": true,
+        "graph_replays": null
+      }
+    ],
+    "native_median": {
+      "prefill_ms": 118,
+      "decode_ms": 6969,
+      "fresh_s": 9.297988499049097
+    },
+    "pinned_median": {
+      "prefill_ms": 203.22,
+      "decode_ms": 6428.18,
+      "fresh_s": 9.30988832283765
+    },
+    "scope": "Same native package, warm Q4_0 files, F16 KV, and 512 frozen native output IDs. Three alternating fresh pairs at 29 input tokens. Antfly used required graph replay at capacity 544. Pinned replay received the same prompt and output.",
+    "pinned_binary_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+  },
+  "sustained_attention_screen": {
+    "package_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+    "runs": [
+      {
+        "arm": "control-512",
+        "code": 0,
+        "fresh_s": 9.430674084927887,
+        "prefill_ms": 116,
+        "decode_ms": 6970,
+        "load_ms": 1949,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 508
+      },
+      {
+        "arm": "prework-tiled64-512",
+        "code": 0,
+        "fresh_s": 9.311456989962608,
+        "prefill_ms": 122,
+        "decode_ms": 6965,
+        "load_ms": 1817,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 508
+      },
+      {
+        "arm": "split-warp64-512",
+        "code": 0,
+        "fresh_s": 8.953924891073257,
+        "prefill_ms": 118,
+        "decode_ms": 6539,
+        "load_ms": 1902,
+        "exact_prompt": true,
+        "exact_output": false,
+        "first_diff": 14,
+        "graph_replays": 508
+      }
+    ],
+    "scope": "One new exact-history control and two 29/512 candidates. Tiled64 fell back to serial on both head widths. Forced fused split was active and diverged at zero-based output index 14. Neither advanced."
+  },
+  "warp_prefix_launch_screen": {
+    "scope": "Glowworm GB10, retained package, 29 input and 512 output tokens, 544-token graph KV allocation. The CUDA driver launch observer changes only the selected warp-program launch parameters. Counts are captured launches, with each run replaying a complete graph 508 times.",
+    "controls": {
+      "warp_output_tiles": "Widen or narrow the number of value columns per block. Both wavefront width and chronological arithmetic in the shader remain unchanged.",
+      "score_capacity": "Set a common compact stride for score and value kernels using the allocated logical page coverage, with the corresponding reduced score launch grid. Compare two opposite launch orders."
+    },
+    "remote_reproduction": [
+      "goal-current-warp-output-tiles/run.py",
+      "goal-current-warp-score-grid/run-grid.py"
+    ],
+    "warp_output_tiles": {
+      "package_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+      "runs": [
+        {
+          "arm": "tile-0-128-128",
+          "code": 0,
+          "fresh_s": 9.507979054003954,
+          "prefill_ms": 118,
+          "decode_ms": 6974,
+          "load_ms": 2016,
+          "exact_prompt": true,
+          "exact_output": true,
+          "first_diff": null,
+          "graph_replays": 508,
+          "kernel_substitutions": {
+            "256": 100,
+            "512": 20
+          }
+        },
+        {
+          "arm": "tile-1-64-128",
+          "code": 0,
+          "fresh_s": 9.384037691168487,
+          "prefill_ms": 118,
+          "decode_ms": 6967,
+          "load_ms": 1897,
+          "exact_prompt": true,
+          "exact_output": true,
+          "first_diff": null,
+          "graph_replays": 508,
+          "kernel_substitutions": {
+            "256": 100,
+            "512": 20
+          }
+        },
+        {
+          "arm": "tile-2-256-128",
+          "code": 0,
+          "fresh_s": 9.345873885788023,
+          "prefill_ms": 117,
+          "decode_ms": 6970,
+          "load_ms": 1859,
+          "exact_prompt": true,
+          "exact_output": true,
+          "first_diff": null,
+          "graph_replays": 508,
+          "kernel_substitutions": {
+            "256": 100,
+            "512": 20
+          }
+        },
+        {
+          "arm": "tile-3-128-64",
+          "code": 0,
+          "fresh_s": 9.297263495158404,
+          "prefill_ms": 117,
+          "decode_ms": 6972,
+          "load_ms": 1807,
+          "exact_prompt": true,
+          "exact_output": true,
+          "first_diff": null,
+          "graph_replays": 508,
+          "kernel_substitutions": {
+            "256": 100,
+            "512": 20
+          }
+        },
+        {
+          "arm": "tile-4-128-256",
+          "code": 0,
+          "fresh_s": 9.38484029378742,
+          "prefill_ms": 117,
+          "decode_ms": 6964,
+          "load_ms": 1904,
+          "exact_prompt": true,
+          "exact_output": true,
+          "first_diff": null,
+          "graph_replays": 508,
+          "kernel_substitutions": {
+            "256": 100,
+            "512": 20
+          }
+        },
+        {
+          "arm": "tile-5-32-32",
+          "code": 0,
+          "fresh_s": 9.28482555784285,
+          "prefill_ms": 117,
+          "decode_ms": 6958,
+          "load_ms": 1803,
+          "exact_prompt": true,
+          "exact_output": true,
+          "first_diff": null,
+          "graph_replays": 508,
+          "kernel_substitutions": {
+            "256": 100,
+            "512": 20
+          }
+        },
+        {
+          "arm": "tile-6-128-128",
+          "code": 0,
+          "fresh_s": 9.376833632122725,
+          "prefill_ms": 117,
+          "decode_ms": 6964,
+          "load_ms": 1900,
+          "exact_prompt": true,
+          "exact_output": true,
+          "first_diff": null,
+          "graph_replays": 508,
+          "kernel_substitutions": {
+            "256": 100,
+            "512": 20
+          }
+        }
+      ]
+    },
+    "score_capacity": {
+      "package_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+      "runs": [
+        {
+          "arm": "grid-0-control",
+          "code": 0,
+          "fresh_s": 9.475012297742069,
+          "prefill_ms": 117,
+          "decode_ms": 6980,
+          "load_ms": 1970,
+          "exact_prompt": true,
+          "exact_output": true,
+          "first_diff": null,
+          "graph_replays": 508,
+          "kernel_substitutions": {
+            "256": 200,
+            "512": 40
+          },
+          "score_capacity_control": "capacity256=1024..1024 capacity512=4096..4096"
+        },
+        {
+          "arm": "grid-1-compact",
+          "code": 0,
+          "fresh_s": 9.261570569127798,
+          "prefill_ms": 117,
+          "decode_ms": 6935,
+          "load_ms": 1816,
+          "exact_prompt": true,
+          "exact_output": true,
+          "first_diff": null,
+          "graph_replays": 508,
+          "kernel_substitutions": {
+            "256": 200,
+            "512": 40
+          },
+          "score_capacity_control": "capacity256=544..544 capacity512=544..544"
+        },
+        {
+          "arm": "grid-2-compact",
+          "code": 0,
+          "fresh_s": 9.311427471227944,
+          "prefill_ms": 116,
+          "decode_ms": 6934,
+          "load_ms": 1853,
+          "exact_prompt": true,
+          "exact_output": true,
+          "first_diff": null,
+          "graph_replays": 508,
+          "kernel_substitutions": {
+            "256": 200,
+            "512": 40
+          },
+          "score_capacity_control": "capacity256=544..544 capacity512=544..544"
+        },
+        {
+          "arm": "grid-3-control",
+          "code": 0,
+          "fresh_s": 9.301673732232302,
+          "prefill_ms": 117,
+          "decode_ms": 6966,
+          "load_ms": 1813,
+          "exact_prompt": true,
+          "exact_output": true,
+          "first_diff": null,
+          "graph_replays": 508,
+          "kernel_substitutions": {
+            "256": 200,
+            "512": 40
+          },
+          "score_capacity_control": "capacity256=1024..1024 capacity512=4096..4096"
+        }
+      ]
+    }
+  },
+  "paired_query_value_screen": {
+    "scope": "Pair adjacent Q heads from the same KV group, read each F16 value once, and retain two separate chronological F32 recurrences. Inject the replacement only into the packaged warp value kernel and keep the 29/512 fixture and 544-slot graph.",
+    "fast_math_flags": "-cubin -O3 --use_fast_math -arch=sm_121",
+    "default_math_flags": "-cubin -O3 -arch=sm_120",
+    "registers_per_thread": 40,
+    "spill_bytes": 0,
+    "remote_reproduction": [
+      "goal-current-cuda-paired-values/run-paired.py",
+      "goal-current-cuda-paired-values-accurate/run-paired.py"
+    ],
+    "fast_math": {
+      "package_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+      "runs": [
+        {
+          "arm": "paired-0-00",
+          "code": 0,
+          "fresh_s": 9.334988159593195,
+          "prefill_ms": 117,
+          "decode_ms": 6964,
+          "load_ms": 1856,
+          "exact_prompt": true,
+          "exact_output": true,
+          "first_diff": null,
+          "graph_replays": 508,
+          "kernel_substitutions": {
+            "256": 100,
+            "512": 20
+          }
+        },
+        {
+          "arm": "paired-1-10",
+          "code": 0,
+          "fresh_s": 9.353210158646107,
+          "prefill_ms": 118,
+          "decode_ms": 7018,
+          "load_ms": 1811,
+          "exact_prompt": true,
+          "exact_output": false,
+          "first_diff": 3,
+          "graph_replays": 508,
+          "kernel_substitutions": {
+            "256": 100,
+            "512": 20
+          }
+        },
+        {
+          "arm": "paired-2-01",
+          "code": 0,
+          "fresh_s": 9.33833455434069,
+          "prefill_ms": 116,
+          "decode_ms": 6987,
+          "load_ms": 1840,
+          "exact_prompt": true,
+          "exact_output": false,
+          "first_diff": 34,
+          "graph_replays": 508,
+          "kernel_substitutions": {
+            "256": 100,
+            "512": 20
+          }
+        },
+        {
+          "arm": "paired-3-11",
+          "code": 0,
+          "fresh_s": 9.459302637260407,
+          "prefill_ms": 116,
+          "decode_ms": 7029,
+          "load_ms": 1912,
+          "exact_prompt": true,
+          "exact_output": false,
+          "first_diff": 3,
+          "graph_replays": 508,
+          "kernel_substitutions": {
+            "256": 100,
+            "512": 20
+          }
+        },
+        {
+          "arm": "paired-4-11",
+          "code": 0,
+          "fresh_s": 9.461664269678295,
+          "prefill_ms": 117,
+          "decode_ms": 7022,
+          "load_ms": 1927,
+          "exact_prompt": true,
+          "exact_output": false,
+          "first_diff": 3,
+          "graph_replays": 508,
+          "kernel_substitutions": {
+            "256": 100,
+            "512": 20
+          }
+        },
+        {
+          "arm": "paired-5-00",
+          "code": 0,
+          "fresh_s": 9.423022408038378,
+          "prefill_ms": 118,
+          "decode_ms": 6972,
+          "load_ms": 1935,
+          "exact_prompt": true,
+          "exact_output": true,
+          "first_diff": null,
+          "graph_replays": 508,
+          "kernel_substitutions": {
+            "256": 100,
+            "512": 20
+          }
+        }
+      ]
+    },
+    "default_math": {
+      "package_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+      "runs": [
+        {
+          "arm": "paired-0-00",
+          "code": 0,
+          "fresh_s": 9.422015776857734,
+          "prefill_ms": 116,
+          "decode_ms": 6967,
+          "load_ms": 1933,
+          "exact_prompt": true,
+          "exact_output": true,
+          "first_diff": null,
+          "graph_replays": 508,
+          "kernel_substitutions": {
+            "256": 100,
+            "512": 20
+          }
+        },
+        {
+          "arm": "paired-1-11",
+          "code": 0,
+          "fresh_s": 9.352586606983095,
+          "prefill_ms": 116,
+          "decode_ms": 7022,
+          "load_ms": 1810,
+          "exact_prompt": true,
+          "exact_output": true,
+          "first_diff": null,
+          "graph_replays": 508,
+          "kernel_substitutions": {
+            "256": 100,
+            "512": 20
+          }
+        }
+      ]
+    }
+  },
+  "adjacent_value_columns_screen": {
+    "scope": "Load two adjacent F16 value columns per lane in half2 form. Reuse one set of ordered coefficients while maintaining two independent F32 output accumulators. Compare local, global, and combined substitution.",
+    "compile_flags": "-cubin -O3 -arch=sm_120",
+    "registers_per_thread": 40,
+    "spill_bytes": 0,
+    "remote_reproduction": "goal-current-cuda-two-value-columns/run-paired.py",
+    "package_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+    "runs": [
+      {
+        "arm": "paired-0-00",
+        "code": 0,
+        "fresh_s": 9.43192840879783,
+        "prefill_ms": 117,
+        "decode_ms": 6971,
+        "load_ms": 1941,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 508,
+        "kernel_substitutions": {
+          "256": 100,
+          "512": 20
+        }
+      },
+      {
+        "arm": "paired-1-10",
+        "code": 0,
+        "fresh_s": 9.321455250959843,
+        "prefill_ms": 117,
+        "decode_ms": 6996,
+        "load_ms": 1807,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 508,
+        "kernel_substitutions": {
+          "256": 100,
+          "512": 20
+        }
+      },
+      {
+        "arm": "paired-2-01",
+        "code": 0,
+        "fresh_s": 9.395015250891447,
+        "prefill_ms": 118,
+        "decode_ms": 6980,
+        "load_ms": 1902,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 508,
+        "kernel_substitutions": {
+          "256": 100,
+          "512": 20
+        }
+      },
+      {
+        "arm": "paired-3-11",
+        "code": 0,
+        "fresh_s": 9.435346642043442,
+        "prefill_ms": 118,
+        "decode_ms": 6991,
+        "load_ms": 1919,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 508,
+        "kernel_substitutions": {
+          "256": 100,
+          "512": 20
+        }
+      },
+      {
+        "arm": "paired-4-11",
+        "code": 0,
+        "fresh_s": 9.425610024947673,
+        "prefill_ms": 117,
+        "decode_ms": 6999,
+        "load_ms": 1914,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 508,
+        "kernel_substitutions": {
+          "256": 100,
+          "512": 20
+        }
+      },
+      {
+        "arm": "paired-5-00",
+        "code": 0,
+        "fresh_s": 9.400422467850149,
+        "prefill_ms": 117,
+        "decode_ms": 6975,
+        "load_ms": 1913,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 508,
+        "kernel_substitutions": {
+          "256": 100,
+          "512": 20
+        }
+      }
+    ]
+  },
+  "skip_unchanged_softmax_rescale_screen": {
+    "scope": "Retain the chronological FP32 value and denominator recurrences. A warp vote skips the maximum scan, alpha exchange and value multiplication by 1 when no key in the tile changes a finite running maximum.",
+    "compile_flags": "-O3 -arch=sm_120 with ordinary CUDA math",
+    "registers_per_thread": 40,
+    "spill_bytes": 0,
+    "replay_scope": "Two opposite launch orders at seven context lengths, two head widths and six deterministic score/page patterns. Every output was compared bit for bit. The synthetic controls cover random, increasing, decreasing, equal and negative-infinite scores and permuted or absent pages.",
+    "oracle_header": [
+      "head_dim",
+      "kv_tokens",
+      "case",
+      "local_window",
+      "comparison",
+      "control_us",
+      "candidate_us"
+    ],
+    "runs": [
+      {
+        "arm": "paired-0-00",
+        "code": 0,
+        "fresh_s": 9.361159246880561,
+        "prefill_ms": 118,
+        "decode_ms": 6970,
+        "load_ms": 1874,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 508,
+        "kernel_substitutions": {
+          "256": 100,
+          "512": 20
+        }
+      },
+      {
+        "arm": "paired-1-10",
+        "code": 0,
+        "fresh_s": 9.37144830590114,
+        "prefill_ms": 116,
+        "decode_ms": 6957,
+        "load_ms": 1902,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 508,
+        "kernel_substitutions": {
+          "256": 100,
+          "512": 20
+        }
+      },
+      {
+        "arm": "paired-2-01",
+        "code": 0,
+        "fresh_s": 9.296272489707917,
+        "prefill_ms": 116,
+        "decode_ms": 6971,
+        "load_ms": 1804,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 508,
+        "kernel_substitutions": {
+          "256": 100,
+          "512": 20
+        }
+      },
+      {
+        "arm": "paired-3-11",
+        "code": 0,
+        "fresh_s": 9.245302259922028,
+        "prefill_ms": 117,
+        "decode_ms": 6950,
+        "load_ms": 1783,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 508,
+        "kernel_substitutions": {
+          "256": 100,
+          "512": 20
+        }
+      },
+      {
+        "arm": "paired-4-11",
+        "code": 0,
+        "fresh_s": 9.44148052483797,
+        "prefill_ms": 118,
+        "decode_ms": 6948,
+        "load_ms": 1973,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 508,
+        "kernel_substitutions": {
+          "256": 100,
+          "512": 20
+        }
+      },
+      {
+        "arm": "paired-5-00",
+        "code": 0,
+        "fresh_s": 9.316266193054616,
+        "prefill_ms": 118,
+        "decode_ms": 6984,
+        "load_ms": 1816,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 508,
+        "kernel_substitutions": {
+          "256": 100,
+          "512": 20
+        }
+      }
+    ],
+    "package_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+    "replay_rows": [
+      [
+        256,
+        29,
+        0,
+        0,
+        0,
+        5.0144,
+        4.25792
+      ],
+      [
+        256,
+        29,
+        0,
+        0,
+        1,
+        4.99008,
+        4.27072
+      ],
+      [
+        256,
+        29,
+        1,
+        1024,
+        0,
+        5.03168,
+        4.27136
+      ],
+      [
+        256,
+        29,
+        1,
+        1024,
+        1,
+        5.06944,
+        4.2688
+      ],
+      [
+        256,
+        29,
+        2,
+        0,
+        0,
+        4.99104,
+        4.25216
+      ],
+      [
+        256,
+        29,
+        2,
+        0,
+        1,
+        4.9888,
+        4.22784
+      ],
+      [
+        256,
+        29,
+        3,
+        1024,
+        0,
+        5.04384,
+        4.27232
+      ],
+      [
+        256,
+        29,
+        3,
+        1024,
+        1,
+        5.00928,
+        4.33408
+      ],
+      [
+        256,
+        29,
+        4,
+        0,
+        0,
+        5.04352,
+        4.35552
+      ],
+      [
+        256,
+        29,
+        4,
+        0,
+        1,
+        5.02144,
+        4.30272
+      ],
+      [
+        256,
+        29,
+        5,
+        1024,
+        0,
+        4.98176,
+        4.29248
+      ],
+      [
+        256,
+        29,
+        5,
+        1024,
+        1,
+        5.1104,
+        4.27904
+      ],
+      [
+        256,
+        32,
+        0,
+        0,
+        0,
+        5.1712,
+        4.39776
+      ],
+      [
+        256,
+        32,
+        0,
+        0,
+        1,
+        5.1056,
+        4.3808
+      ],
+      [
+        256,
+        32,
+        1,
+        1024,
+        0,
+        6.12736,
+        8.69824
+      ],
+      [
+        256,
+        32,
+        1,
+        1024,
+        1,
+        6.70112,
+        4.77504
+      ],
+      [
+        256,
+        32,
+        2,
+        0,
+        0,
+        6.83584,
+        5.35232
+      ],
+      [
+        256,
+        32,
+        2,
+        0,
+        1,
+        5.16384,
+        4.35136
+      ],
+      [
+        256,
+        32,
+        3,
+        1024,
+        0,
+        5.37088,
+        4.34528
+      ],
+      [
+        256,
+        32,
+        3,
+        1024,
+        1,
+        5.38912,
+        4.36544
+      ],
+      [
+        256,
+        32,
+        4,
+        0,
+        0,
+        5.1456,
+        4.344
+      ],
+      [
+        256,
+        32,
+        4,
+        0,
+        1,
+        5.06208,
+        4.384
+      ],
+      [
+        256,
+        32,
+        5,
+        1024,
+        0,
+        5.3488,
+        4.34624
+      ],
+      [
+        256,
+        32,
+        5,
+        1024,
+        1,
+        5.45024,
+        4.33472
+      ],
+      [
+        256,
+        70,
+        0,
+        0,
+        0,
+        8.20032,
+        8.19584
+      ],
+      [
+        256,
+        70,
+        0,
+        0,
+        1,
+        8.19584,
+        8.20096
+      ],
+      [
+        256,
+        70,
+        1,
+        1024,
+        0,
+        8.20096,
+        8.19456
+      ],
+      [
+        256,
+        70,
+        1,
+        1024,
+        1,
+        8.19552,
+        8.1824
+      ],
+      [
+        256,
+        70,
+        2,
+        0,
+        0,
+        8.208321,
+        8.2048
+      ],
+      [
+        256,
+        70,
+        2,
+        0,
+        1,
+        8.424,
+        8.20288
+      ],
+      [
+        256,
+        70,
+        3,
+        1024,
+        0,
+        11.31424,
+        8.2256
+      ],
+      [
+        256,
+        70,
+        3,
+        1024,
+        1,
+        8.661119,
+        10.458879
+      ],
+      [
+        256,
+        70,
+        4,
+        0,
+        0,
+        8.2512,
+        8.19584
+      ],
+      [
+        256,
+        70,
+        4,
+        0,
+        1,
+        8.20192,
+        8.18016
+      ],
+      [
+        256,
+        70,
+        5,
+        1024,
+        0,
+        8.2,
+        8.19552
+      ],
+      [
+        256,
+        70,
+        5,
+        1024,
+        1,
+        8.19456,
+        8.1824
+      ],
+      [
+        256,
+        267,
+        0,
+        0,
+        0,
+        21.528959,
+        19.397758
+      ],
+      [
+        256,
+        267,
+        0,
+        0,
+        1,
+        21.465281,
+        19.29952
+      ],
+      [
+        256,
+        267,
+        1,
+        1024,
+        0,
+        20.48192,
+        18.435839
+      ],
+      [
+        256,
+        267,
+        1,
+        1024,
+        1,
+        20.49184,
+        18.439041
+      ],
+      [
+        256,
+        267,
+        2,
+        0,
+        0,
+        21.418879,
+        20.4832
+      ],
+      [
+        256,
+        267,
+        2,
+        0,
+        1,
+        21.465919,
+        20.48864
+      ],
+      [
+        256,
+        267,
+        3,
+        1024,
+        0,
+        20.483521,
+        18.44544
+      ],
+      [
+        256,
+        267,
+        3,
+        1024,
+        1,
+        22.656,
+        21.061119
+      ],
+      [
+        256,
+        267,
+        4,
+        0,
+        0,
+        21.530239,
+        18.44352
+      ],
+      [
+        256,
+        267,
+        4,
+        0,
+        1,
+        21.427841,
+        18.43936
+      ],
+      [
+        256,
+        267,
+        5,
+        1024,
+        0,
+        20.490879,
+        18.43552
+      ],
+      [
+        256,
+        267,
+        5,
+        1024,
+        1,
+        20.4848,
+        18.440001
+      ],
+      [
+        256,
+        507,
+        0,
+        0,
+        0,
+        36.869438,
+        32.771523
+      ],
+      [
+        256,
+        507,
+        0,
+        0,
+        1,
+        36.866562,
+        32.776638
+      ],
+      [
+        256,
+        507,
+        1,
+        1024,
+        0,
+        36.768639,
+        32.770561
+      ],
+      [
+        256,
+        507,
+        1,
+        1024,
+        1,
+        36.84864,
+        32.776321
+      ],
+      [
+        256,
+        507,
+        2,
+        0,
+        0,
+        36.86784,
+        34.82016
+      ],
+      [
+        256,
+        507,
+        2,
+        0,
+        1,
+        40.62368,
+        34.82336
+      ],
+      [
+        256,
+        507,
+        3,
+        1024,
+        0,
+        37.090881,
+        32.461441
+      ],
+      [
+        256,
+        507,
+        3,
+        1024,
+        1,
+        36.785599,
+        32.530243
+      ],
+      [
+        256,
+        507,
+        4,
+        0,
+        0,
+        36.87072,
+        32.771523
+      ],
+      [
+        256,
+        507,
+        4,
+        0,
+        1,
+        36.867519,
+        32.81728
+      ],
+      [
+        256,
+        507,
+        5,
+        1024,
+        0,
+        36.76128,
+        32.64896
+      ],
+      [
+        256,
+        507,
+        5,
+        1024,
+        1,
+        36.78656,
+        32.652802
+      ],
+      [
+        256,
+        544,
+        0,
+        0,
+        0,
+        38.914558,
+        34.819839
+      ],
+      [
+        256,
+        544,
+        0,
+        0,
+        1,
+        38.915199,
+        34.824642
+      ],
+      [
+        256,
+        544,
+        1,
+        1024,
+        0,
+        38.917439,
+        34.819519
+      ],
+      [
+        256,
+        544,
+        1,
+        1024,
+        1,
+        38.89344,
+        34.823997
+      ],
+      [
+        256,
+        544,
+        2,
+        0,
+        0,
+        38.916161,
+        40.839684
+      ],
+      [
+        256,
+        544,
+        2,
+        0,
+        1,
+        38.91552,
+        37.290558
+      ],
+      [
+        256,
+        544,
+        3,
+        1024,
+        0,
+        38.913921,
+        34.69664
+      ],
+      [
+        256,
+        544,
+        3,
+        1024,
+        1,
+        38.9776,
+        34.66016
+      ],
+      [
+        256,
+        544,
+        4,
+        0,
+        0,
+        38.931519,
+        34.82048
+      ],
+      [
+        256,
+        544,
+        4,
+        0,
+        1,
+        38.914879,
+        34.824318
+      ],
+      [
+        256,
+        544,
+        5,
+        1024,
+        0,
+        38.91296,
+        34.77792
+      ],
+      [
+        256,
+        544,
+        5,
+        1024,
+        1,
+        38.916801,
+        34.74176
+      ],
+      [
+        256,
+        1056,
+        0,
+        0,
+        0,
+        73.752319,
+        65.519043
+      ],
+      [
+        256,
+        1056,
+        0,
+        0,
+        1,
+        73.751678,
+        65.523842
+      ],
+      [
+        256,
+        1056,
+        1,
+        1024,
+        0,
+        69.615677,
+        61.433601
+      ],
+      [
+        256,
+        1056,
+        1,
+        1024,
+        1,
+        69.615036,
+        61.437119
+      ],
+      [
+        256,
+        1056,
+        2,
+        0,
+        0,
+        73.774399,
+        71.068802
+      ],
+      [
+        256,
+        1056,
+        2,
+        0,
+        1,
+        73.751999,
+        67.940475
+      ],
+      [
+        256,
+        1056,
+        3,
+        1024,
+        0,
+        69.618881,
+        61.41312
+      ],
+      [
+        256,
+        1056,
+        3,
+        1024,
+        1,
+        69.614403,
+        61.418236
+      ],
+      [
+        256,
+        1056,
+        4,
+        0,
+        0,
+        73.775681,
+        68.816315
+      ],
+      [
+        256,
+        1056,
+        4,
+        0,
+        1,
+        75.94944,
+        75.479042
+      ],
+      [
+        256,
+        1056,
+        5,
+        1024,
+        0,
+        72.916161,
+        68.878082
+      ],
+      [
+        256,
+        1056,
+        5,
+        1024,
+        1,
+        69.615997,
+        61.433922
+      ],
+      [
+        512,
+        29,
+        0,
+        0,
+        0,
+        5.91392,
+        4.96
+      ],
+      [
+        512,
+        29,
+        0,
+        0,
+        1,
+        5.94144,
+        4.92768
+      ],
+      [
+        512,
+        29,
+        1,
+        0,
+        0,
+        5.94016,
+        4.94176
+      ],
+      [
+        512,
+        29,
+        1,
+        0,
+        1,
+        5.94272,
+        4.9456
+      ],
+      [
+        512,
+        29,
+        2,
+        0,
+        0,
+        5.89984,
+        4.96224
+      ],
+      [
+        512,
+        29,
+        2,
+        0,
+        1,
+        5.94368,
+        4.98752
+      ],
+      [
+        512,
+        29,
+        3,
+        0,
+        0,
+        5.98208,
+        4.94144
+      ],
+      [
+        512,
+        29,
+        3,
+        0,
+        1,
+        5.94368,
+        4.98688
+      ],
+      [
+        512,
+        29,
+        4,
+        0,
+        0,
+        5.9408,
+        4.9808
+      ],
+      [
+        512,
+        29,
+        4,
+        0,
+        1,
+        5.90112,
+        4.92928
+      ],
+      [
+        512,
+        29,
+        5,
+        0,
+        0,
+        5.9424,
+        5.0016
+      ],
+      [
+        512,
+        29,
+        5,
+        0,
+        1,
+        5.9232,
+        4.98752
+      ],
+      [
+        512,
+        32,
+        0,
+        0,
+        0,
+        5.96032,
+        5.00256
+      ],
+      [
+        512,
+        32,
+        0,
+        0,
+        1,
+        5.944,
+        4.9664
+      ],
+      [
+        512,
+        32,
+        1,
+        0,
+        0,
+        5.9824,
+        4.98048
+      ],
+      [
+        512,
+        32,
+        1,
+        0,
+        1,
+        5.96192,
+        4.92832
+      ],
+      [
+        512,
+        32,
+        2,
+        0,
+        0,
+        5.96128,
+        4.94208
+      ],
+      [
+        512,
+        32,
+        2,
+        0,
+        1,
+        5.9632,
+        4.98496
+      ],
+      [
+        512,
+        32,
+        3,
+        0,
+        0,
+        5.92192,
+        4.94208
+      ],
+      [
+        512,
+        32,
+        3,
+        0,
+        1,
+        5.98464,
+        4.94624
+      ],
+      [
+        512,
+        32,
+        4,
+        0,
+        0,
+        5.96288,
+        4.92096
+      ],
+      [
+        512,
+        32,
+        4,
+        0,
+        1,
+        5.98272,
+        4.94656
+      ],
+      [
+        512,
+        32,
+        5,
+        0,
+        0,
+        5.96256,
+        4.92064
+      ],
+      [
+        512,
+        32,
+        5,
+        0,
+        1,
+        6.00416,
+        4.9456
+      ],
+      [
+        512,
+        70,
+        0,
+        0,
+        0,
+        8.278399,
+        8.19648
+      ],
+      [
+        512,
+        70,
+        0,
+        0,
+        1,
+        8.19488,
+        8.18176
+      ],
+      [
+        512,
+        70,
+        1,
+        0,
+        0,
+        8.19744,
+        8.19616
+      ],
+      [
+        512,
+        70,
+        1,
+        0,
+        1,
+        8.20608,
+        8.20032
+      ],
+      [
+        512,
+        70,
+        2,
+        0,
+        0,
+        8.19616,
+        8.20512
+      ],
+      [
+        512,
+        70,
+        2,
+        0,
+        1,
+        8.20384,
+        8.208961
+      ],
+      [
+        512,
+        70,
+        3,
+        0,
+        0,
+        8.20608,
+        9.38048
+      ],
+      [
+        512,
+        70,
+        3,
+        0,
+        1,
+        9.98784,
+        10.17664
+      ],
+      [
+        512,
+        70,
+        4,
+        0,
+        0,
+        9.00544,
+        8.1968
+      ],
+      [
+        512,
+        70,
+        4,
+        0,
+        1,
+        8.19488,
+        8.243839
+      ],
+      [
+        512,
+        70,
+        5,
+        0,
+        0,
+        8.19744,
+        8.19616
+      ],
+      [
+        512,
+        70,
+        5,
+        0,
+        1,
+        8.19584,
+        8.2016
+      ],
+      [
+        512,
+        267,
+        0,
+        0,
+        0,
+        22.525761,
+        20.38624
+      ],
+      [
+        512,
+        267,
+        0,
+        0,
+        1,
+        22.53216,
+        20.385921
+      ],
+      [
+        512,
+        267,
+        1,
+        0,
+        0,
+        20.485439,
+        18.43552
+      ],
+      [
+        512,
+        267,
+        1,
+        0,
+        1,
+        20.484159,
+        18.440639
+      ],
+      [
+        512,
+        267,
+        2,
+        0,
+        0,
+        22.530241,
+        20.483521
+      ],
+      [
+        512,
+        267,
+        2,
+        0,
+        1,
+        22.53216,
+        20.487362
+      ],
+      [
+        512,
+        267,
+        3,
+        0,
+        0,
+        20.48864,
+        18.448318
+      ],
+      [
+        512,
+        267,
+        3,
+        0,
+        1,
+        23.869761,
+        19.388481
+      ],
+      [
+        512,
+        267,
+        4,
+        0,
+        0,
+        22.68832,
+        19.993599
+      ],
+      [
+        512,
+        267,
+        4,
+        0,
+        1,
+        22.53056,
+        19.99168
+      ],
+      [
+        512,
+        267,
+        5,
+        0,
+        0,
+        20.48864,
+        18.43552
+      ],
+      [
+        512,
+        267,
+        5,
+        0,
+        1,
+        20.483839,
+        18.441921
+      ],
+      [
+        512,
+        507,
+        0,
+        0,
+        0,
+        37.894081,
+        32.791039
+      ],
+      [
+        512,
+        507,
+        0,
+        0,
+        1,
+        38.05344,
+        32.777283
+      ],
+      [
+        512,
+        507,
+        1,
+        0,
+        0,
+        36.866562,
+        34.72192
+      ],
+      [
+        512,
+        507,
+        1,
+        0,
+        1,
+        36.867519,
+        34.6464
+      ],
+      [
+        512,
+        507,
+        2,
+        0,
+        0,
+        38.018879,
+        34.818562
+      ],
+      [
+        512,
+        507,
+        2,
+        0,
+        1,
+        37.954559,
+        34.835518
+      ],
+      [
+        512,
+        507,
+        3,
+        0,
+        0,
+        36.869122,
+        32.77248
+      ],
+      [
+        512,
+        507,
+        3,
+        0,
+        1,
+        36.875198,
+        32.776321
+      ],
+      [
+        512,
+        507,
+        4,
+        0,
+        0,
+        37.953278,
+        32.770241
+      ],
+      [
+        512,
+        507,
+        4,
+        0,
+        1,
+        37.955521,
+        32.807041
+      ],
+      [
+        512,
+        507,
+        5,
+        0,
+        0,
+        36.86496,
+        32.7728
+      ],
+      [
+        512,
+        507,
+        5,
+        0,
+        1,
+        36.86816,
+        32.76704
+      ],
+      [
+        512,
+        544,
+        0,
+        0,
+        0,
+        40.89856,
+        35.08736
+      ],
+      [
+        512,
+        544,
+        0,
+        0,
+        1,
+        40.902081,
+        35.060799
+      ],
+      [
+        512,
+        544,
+        1,
+        0,
+        0,
+        39.01408,
+        34.82048
+      ],
+      [
+        512,
+        544,
+        1,
+        0,
+        1,
+        38.91552,
+        34.824642
+      ],
+      [
+        512,
+        544,
+        2,
+        0,
+        0,
+        40.924484,
+        36.867199
+      ],
+      [
+        512,
+        544,
+        2,
+        0,
+        1,
+        40.922562,
+        36.894081
+      ],
+      [
+        512,
+        544,
+        3,
+        0,
+        0,
+        38.916161,
+        34.82016
+      ],
+      [
+        512,
+        544,
+        3,
+        0,
+        1,
+        38.93536,
+        34.81472
+      ],
+      [
+        512,
+        544,
+        4,
+        0,
+        0,
+        40.921921,
+        34.819199
+      ],
+      [
+        512,
+        544,
+        4,
+        0,
+        1,
+        40.923199,
+        34.823997
+      ],
+      [
+        512,
+        544,
+        5,
+        0,
+        0,
+        38.937599,
+        34.82016
+      ],
+      [
+        512,
+        544,
+        5,
+        0,
+        1,
+        38.916481,
+        34.815681
+      ],
+      [
+        512,
+        1056,
+        0,
+        0,
+        0,
+        75.756477,
+        65.560005
+      ],
+      [
+        512,
+        1056,
+        0,
+        0,
+        1,
+        78.962242,
+        65.562881
+      ],
+      [
+        512,
+        1056,
+        1,
+        0,
+        0,
+        73.6912,
+        63.511681
+      ],
+      [
+        512,
+        1056,
+        1,
+        0,
+        1,
+        73.712318,
+        63.51712
+      ],
+      [
+        512,
+        1056,
+        2,
+        0,
+        0,
+        75.759674,
+        69.615677
+      ],
+      [
+        512,
+        1056,
+        2,
+        0,
+        1,
+        75.759041,
+        69.619843
+      ],
+      [
+        512,
+        1056,
+        3,
+        0,
+        0,
+        73.795197,
+        63.512642
+      ],
+      [
+        512,
+        1056,
+        3,
+        0,
+        1,
+        74.223358,
+        63.528
+      ],
+      [
+        512,
+        1056,
+        4,
+        0,
+        0,
+        75.75808,
+        68.661758
+      ],
+      [
+        512,
+        1056,
+        4,
+        0,
+        1,
+        75.75872,
+        65.678085
+      ],
+      [
+        512,
+        1056,
+        5,
+        0,
+        0,
+        73.706879,
+        63.512959
+      ],
+      [
+        512,
+        1056,
+        5,
+        0,
+        1,
+        73.710396,
+        63.514881
+      ]
+    ],
+    "remote_reproduction": "goal-current-cuda-skip-value-rescale"
+  },
+  "shared_coefficient_prefix_screen": {
+    "scope": "Glowworm GB10. One warp per tile evaluates score prefixes and shares the physical KV row and two FP32 coefficients with every column in the CTA. The all-tiles schedule precomputes the coefficients and preserves chronological value and denominator accumulation. CUDA 13.2, sm_120, -O3. Each synthetic arm matched all FP32 outputs across 84 shape and score-pattern combinations. The interposed packaged test replaced both head widths at 29/512. The 43 ms gain fell below the 45 ms same-package screen.",
+    "replay": {
+      "cta-coefficients.csv": [
+        {
+          "head_dim": 256,
+          "keys": 29,
+          "control_median_us": 4.21344,
+          "trial_median_us": 4.107200000000001
+        },
+        {
+          "head_dim": 256,
+          "keys": 32,
+          "control_median_us": 4.3864,
+          "trial_median_us": 4.11808
+        },
+        {
+          "head_dim": 256,
+          "keys": 70,
+          "control_median_us": 8.20128,
+          "trial_median_us": 8.19552
+        },
+        {
+          "head_dim": 256,
+          "keys": 267,
+          "control_median_us": 20.4763205,
+          "trial_median_us": 19.471681
+        },
+        {
+          "head_dim": 256,
+          "keys": 507,
+          "control_median_us": 34.339199,
+          "trial_median_us": 33.8449595
+        },
+        {
+          "head_dim": 256,
+          "keys": 544,
+          "control_median_us": 36.8164805,
+          "trial_median_us": 35.872799
+        },
+        {
+          "head_dim": 256,
+          "keys": 1056,
+          "control_median_us": 67.546402,
+          "trial_median_us": 65.7564775
+        },
+        {
+          "head_dim": 512,
+          "keys": 29,
+          "control_median_us": 4.85824,
+          "trial_median_us": 4.10352
+        },
+        {
+          "head_dim": 512,
+          "keys": 32,
+          "control_median_us": 4.919359999999999,
+          "trial_median_us": 4.4608
+        },
+        {
+          "head_dim": 512,
+          "keys": 70,
+          "control_median_us": 8.1996805,
+          "trial_median_us": 8.19952
+        },
+        {
+          "head_dim": 512,
+          "keys": 267,
+          "control_median_us": 20.483840999999998,
+          "trial_median_us": 20.483041
+        },
+        {
+          "head_dim": 512,
+          "keys": 507,
+          "control_median_us": 34.8182415,
+          "trial_median_us": 34.81872
+        },
+        {
+          "head_dim": 512,
+          "keys": 544,
+          "control_median_us": 36.867519,
+          "trial_median_us": 36.554719500000004
+        },
+        {
+          "head_dim": 512,
+          "keys": 1056,
+          "control_median_us": 68.61120199999999,
+          "trial_median_us": 69.537598
+        }
+      ],
+      "cta-prefix.csv": [
+        {
+          "head_dim": 256,
+          "keys": 29,
+          "control_median_us": 4.10816,
+          "trial_median_us": 4.78336
+        },
+        {
+          "head_dim": 256,
+          "keys": 32,
+          "control_median_us": 4.1416,
+          "trial_median_us": 4.92896
+        },
+        {
+          "head_dim": 256,
+          "keys": 70,
+          "control_median_us": 8.19776,
+          "trial_median_us": 6.14912
+        },
+        {
+          "head_dim": 256,
+          "keys": 267,
+          "control_median_us": 20.4758395,
+          "trial_median_us": 17.417439
+        },
+        {
+          "head_dim": 256,
+          "keys": 507,
+          "control_median_us": 34.33552,
+          "trial_median_us": 28.6759995
+        },
+        {
+          "head_dim": 256,
+          "keys": 544,
+          "control_median_us": 36.8673595,
+          "trial_median_us": 30.72608
+        },
+        {
+          "head_dim": 256,
+          "keys": 1056,
+          "control_median_us": 68.98831899999999,
+          "trial_median_us": 57.34704
+        },
+        {
+          "head_dim": 512,
+          "keys": 29,
+          "control_median_us": 4.68688,
+          "trial_median_us": 5.4987200000000005
+        },
+        {
+          "head_dim": 512,
+          "keys": 32,
+          "control_median_us": 4.76928,
+          "trial_median_us": 5.60128
+        },
+        {
+          "head_dim": 512,
+          "keys": 70,
+          "control_median_us": 8.1952,
+          "trial_median_us": 6.90352
+        },
+        {
+          "head_dim": 512,
+          "keys": 267,
+          "control_median_us": 20.4832015,
+          "trial_median_us": 18.34544
+        },
+        {
+          "head_dim": 512,
+          "keys": 507,
+          "control_median_us": 34.820800500000004,
+          "trial_median_us": 28.6779205
+        },
+        {
+          "head_dim": 512,
+          "keys": 544,
+          "control_median_us": 36.8675195,
+          "trial_median_us": 30.7278405
+        },
+        {
+          "head_dim": 512,
+          "keys": 1056,
+          "control_median_us": 69.6134415,
+          "trial_median_us": 56.3423995
+        }
+      ],
+      "rescale-results.csv": [
+        {
+          "head_dim": 256,
+          "keys": 29,
+          "control_median_us": 4.33536,
+          "trial_median_us": 5.01632
+        },
+        {
+          "head_dim": 256,
+          "keys": 32,
+          "control_median_us": 4.51024,
+          "trial_median_us": 5.476319999999999
+        },
+        {
+          "head_dim": 256,
+          "keys": 70,
+          "control_median_us": 8.196000000000002,
+          "trial_median_us": 6.7544
+        },
+        {
+          "head_dim": 256,
+          "keys": 267,
+          "control_median_us": 20.4828795,
+          "trial_median_us": 17.8375985
+        },
+        {
+          "head_dim": 256,
+          "keys": 507,
+          "control_median_us": 34.5417595,
+          "trial_median_us": 28.6774395
+        },
+        {
+          "head_dim": 256,
+          "keys": 544,
+          "control_median_us": 36.8276805,
+          "trial_median_us": 30.7304
+        },
+        {
+          "head_dim": 256,
+          "keys": 1056,
+          "control_median_us": 69.5412825,
+          "trial_median_us": 57.327200000000005
+        },
+        {
+          "head_dim": 512,
+          "keys": 29,
+          "control_median_us": 4.93904,
+          "trial_median_us": 5.72624
+        },
+        {
+          "head_dim": 512,
+          "keys": 32,
+          "control_median_us": 4.9328,
+          "trial_median_us": 5.7387204999999994
+        },
+        {
+          "head_dim": 512,
+          "keys": 70,
+          "control_median_us": 8.20752,
+          "trial_median_us": 7.2918400000000005
+        },
+        {
+          "head_dim": 512,
+          "keys": 267,
+          "control_median_us": 20.48544,
+          "trial_median_us": 18.374401
+        },
+        {
+          "head_dim": 512,
+          "keys": 507,
+          "control_median_us": 34.8294395,
+          "trial_median_us": 28.6806415
+        },
+        {
+          "head_dim": 512,
+          "keys": 544,
+          "control_median_us": 36.867519,
+          "trial_median_us": 30.7289605
+        },
+        {
+          "head_dim": 512,
+          "keys": 1056,
+          "control_median_us": 68.6009635,
+          "trial_median_us": 56.35664
+        }
+      ]
+    },
+    "packaged": {
+      "package_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+      "runs": [
+        {
+          "arm": "baseline-0",
+          "code": 0,
+          "fresh_s": 9.366288501769304,
+          "prefill_ms": 117,
+          "decode_ms": 6983,
+          "load_ms": 1866,
+          "exact_prompt": true,
+          "exact_output": true,
+          "first_diff": null,
+          "graph_replays": 508,
+          "substitutions": [
+            0,
+            0
+          ]
+        },
+        {
+          "arm": "cta-prefix-0",
+          "code": 0,
+          "fresh_s": 9.32388586178422,
+          "prefill_ms": 116,
+          "decode_ms": 6940,
+          "load_ms": 1866,
+          "exact_prompt": true,
+          "exact_output": true,
+          "first_diff": null,
+          "graph_replays": 508,
+          "substitutions": [
+            100,
+            20
+          ]
+        }
+      ]
+    }
+  },
+  "singleton_q4_tile_switch_screen": {
+    "package_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+    "runs": [
+      {
+        "arm": "control-a",
+        "code": 0,
+        "fresh_s": 4.015297031961381,
+        "prefill_ms": 117,
+        "decode_ms": 1633,
+        "load_ms": 1866,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 124,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "544"
+        }
+      },
+      {
+        "arm": "linear-tile8",
+        "code": 0,
+        "fresh_s": 3.9551177960820496,
+        "prefill_ms": 117,
+        "decode_ms": 1636,
+        "load_ms": 1798,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 124,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "544",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_TILE8": "1"
+        }
+      },
+      {
+        "arm": "qkv-tile8",
+        "code": 0,
+        "fresh_s": 4.072328564710915,
+        "prefill_ms": 117,
+        "decode_ms": 1639,
+        "load_ms": 1918,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 124,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "544",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_QKV_TILE8": "1"
+        }
+      },
+      {
+        "arm": "all-tile8",
+        "code": 0,
+        "fresh_s": 4.1080713220871985,
+        "prefill_ms": 117,
+        "decode_ms": 1635,
+        "load_ms": 1951,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 124,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "544",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_DECODE_TILE8": "1"
+        }
+      },
+      {
+        "arm": "control-b",
+        "code": 0,
+        "fresh_s": 4.065320283174515,
+        "prefill_ms": 117,
+        "decode_ms": 1637,
+        "load_ms": 1906,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 124,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "544"
+        }
+      }
+    ],
+    "scope": "Warm-file short screen on Glowworm at 29/128, forcing F16 graph allocation to 544 slots. Linear, QKV, and combined singleton tile switches were bracketed by controls. Kernel launch instrumentation was disabled. No variant cleared the 35 ms absolute decode screen."
+  }
+}

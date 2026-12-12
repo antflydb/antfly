@@ -462,7 +462,7 @@ test "GLiNER2 inference: fixed text produces deterministic token logits" {
         try std.testing.expectEqual(@as(usize, 4), argmax(row));
     }
 
-    const out_dir = try std.fmt.allocPrint(allocator, "/tmp/termite_gliner2_e2e_task_head_export_{d}", .{std.posix.system.getpid()});
+    const out_dir = try std.fmt.allocPrint(allocator, "/tmp/antfly_gliner2_e2e_task_head_export_{d}", .{std.posix.system.getpid()});
     defer allocator.free(out_dir);
     std.Io.Dir.cwd().deleteTree(compat.testingIo(), out_dir) catch {};
     try std.Io.Dir.cwd().createDirPath(compat.testingIo(), out_dir);

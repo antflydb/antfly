@@ -124,6 +124,11 @@ pub const RawNode = struct {
         return try self.raft.proposeWithReceipt(data, accepted_index);
     }
 
+    pub fn proposeIdentifiedWithReceipt(self: *RawNode, request_id: u128, data: []const u8, accepted_index: *?types.Index) !void {
+        self.clearReadyMessages();
+        return self.raft.proposeIdentifiedWithReceipt(request_id, data, accepted_index);
+    }
+
     pub fn proposeBatchWithReceipt(
         self: *RawNode,
         payloads: []const []const u8,

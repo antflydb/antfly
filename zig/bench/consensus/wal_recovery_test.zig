@@ -1,0 +1,510 @@
+// SPDX-License-Identifier: Apache-2.0
+
+const std = @import("std");
+const WAL = @import("wal").WAL;
+const qp = @import("quepaxa");
+
+test "QuePaxa recorder and fast proposal survive Antfly WAL reopen" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/quepaxa", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    const Q = qp.Slot(u256, 5);
+    const Store = qp.WalStore(u256, 5, WAL);
+    const id: qp.SlotId = .{ .group = 2, .configuration = 7, .index = 3 };
+    const next: qp.SlotId = .{ .group = 2, .configuration = 7, .index = 4 };
+    const value: u256 = (@as(u256, 1) << 230) + 15;
+    var rng = std.Random.DefaultPrng.init(42);
+    {
+        var wal = try WAL.open(path.ptr, .{ .backend = .lsm, .no_sync = false });
+        defer wal.abandonAfterCrash(); // Drop the owner without a clean-close flush.
+        var store = try Store.open(a, &wal, 1001);
+        defer store.deinit();
+        var p = try Q.Proposer.init(id, 0, value, &store);
+        const req = try p.request(1, rng.random());
+        _ = try Q.Recorder.record(id, req, &store);
+        var later = req;
+        later.step += 1;
+        _ = try Q.Recorder.record(id, later, &store);
+        _ = try store.bind(next, 0);
+    }
+    var wal = try WAL.open(path.ptr, .{ .backend = .lsm, .no_sync = false });
+    defer wal.close();
+    try std.testing.expectError(error.WrongReplica, Store.open(a, &wal, 1002));
+    var store = try Store.open(a, &wal, 1001);
+    defer store.deinit();
+    var recovered = try Q.Proposer.init(id, 0, 99, &store);
+    const req = try recovered.request(1, rng.random());
+    try std.testing.expectEqual(value, req.proposal.value);
+    const reply = try Q.Recorder.record(id, req, &store);
+    try std.testing.expectEqual(@as(u64, 5), reply.step);
+    try std.testing.expectEqual(value, reply.previous.value);
+    try std.testing.expectEqual(@as(u256, 0), try store.bind(next, value));
+    try std.testing.expectEqual(@as(u64, 4), wal.lastLsn());
+}
+
+test "QuePaxa acknowledged votes survive loss of all unsynced device state" {
+    const sim = @import("wal").storage_sim;
+    const Q = qp.Slot(u64, 3);
+    const Store = qp.WalStore(u64, 3, WAL);
+    const id: qp.SlotId = .{ .group = 4, .configuration = 1, .index = 1 };
+    var rng = std.Random.DefaultPrng.init(42);
+    const a = std.testing.allocator;
+
+    for ([_]bool{ false, true }) |no_sync| {
+        var device = sim.ModeledDevice.init(a);
+        defer device.deinit();
+        const path = "/quepaxa/replicas/node-1001/votes";
+        const opts: @import("wal").WalOptions = .{
+            .backend = .lsm,
+            .storage = device.storage(),
+            .no_sync = no_sync,
+            .lsm_options = .{ .wal_segment_bytes = 32 },
+        };
+        var vote: Q.Request = undefined;
+        {
+            var wal = try WAL.open(path, opts);
+            defer wal.abandonAfterCrash();
+            var store = try Store.open(a, &wal, 1001);
+            defer store.deinit();
+
+            var proposer = try Q.Proposer.init(id, 0, 42, &store);
+            vote = try proposer.request(1, rng.random());
+            _ = try Q.Recorder.record(id, vote, &store);
+            try device.device().crash();
+        }
+        var later = vote;
+        later.step += 1;
+        {
+            var wal = try WAL.open(path, opts);
+            defer wal.abandonAfterCrash();
+            try std.testing.expectEqual(@as(u64, 2), wal.lastLsn());
+            var store = try Store.open(a, &wal, 1001);
+            defer store.deinit();
+            try std.testing.expectEqual(@as(u64, 42), try store.bind(id, 99));
+            try std.testing.expectEqualDeep(vote.proposal, (try store.load(id)).first);
+
+            // A failed barrier must suppress both the new reply and a stale
+            // reply based on the previous in-memory recorder.
+            device.injectSyncFailure();
+            try std.testing.expectError(error.InjectedSyncFault, Q.Recorder.record(id, later, &store));
+            try std.testing.expectError(error.RecoveryRequired, Q.Recorder.record(id, vote, &store));
+            try device.device().crash();
+        }
+        var wal = try WAL.open(path, opts);
+        defer wal.close();
+        var store = try Store.open(a, &wal, 1001);
+        defer store.deinit();
+        try std.testing.expectEqual(@as(u64, 42), try store.bind(id, 99));
+        const recovered = try store.load(id);
+        try std.testing.expect(recovered.step == vote.step or recovered.step == later.step);
+        try std.testing.expectEqualDeep(vote.proposal, recovered.first);
+        const reply = try Q.Recorder.record(id, later, &store);
+        try std.testing.expectEqual(later.step, reply.step);
+        try std.testing.expectEqualDeep(vote.proposal, reply.previous);
+    }
+}
+
+test "QuePaxa persists payload and initial consensus transition together" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, WAL);
+    const config: Log.Config = .{ .node = 1, .group = 4, .epoch = 1, .members = .{ 1, 2, 3 } };
+    const path = "/quepaxa/replicas/node-1/content";
+    const proposed = Log.digest(1, "insert");
+    const voted = Log.digest(2, "update");
+    const later = Log.digest(3, "another update");
+    var rng = std.Random.DefaultPrng.init(42);
+    for ([_]bool{ false, true }) |no_sync| {
+        var device = @import("wal").storage_sim.ModeledDevice.init(a);
+        defer device.deinit();
+        const options: @import("wal").WalOptions = .{
+            .backend = .lsm,
+            .storage = device.storage(),
+            .no_sync = no_sync,
+            .lsm_options = .{ .wal_segment_bytes = 32 },
+        };
+        const vote: Log.Request = .{ .slot = .{ .group = 4, .configuration = 1, .index = 2 }, .step = 4, .proposal = .{ .priority = 1, .author = 1, .value = voted } };
+        const later_vote: Log.Request = .{ .slot = .{ .group = 4, .configuration = 1, .index = 3 }, .step = 4, .proposal = .{ .priority = 1, .author = 1, .value = later } };
+        {
+            var wal = try WAL.open(path, options);
+            defer wal.abandonAfterCrash();
+            var log = try Log.create(a, &wal, config);
+            defer log.deinit();
+            _ = try log.proposeWithPayload(1, proposed, 1, "insert");
+            const reply = try log.recordWithContent(vote, .{ .value = voted, .request = 2, .bytes = "update" });
+            try std.testing.expectEqualDeep(reply, try log.record(vote));
+            try std.testing.expectEqual(@as(u64, 5), wal.lastLsn());
+            try std.testing.expectEqual(@as(u64, 2), wal.statsSnapshot().append_batch_calls);
+            device.injectSyncFailure();
+            try std.testing.expectError(error.InjectedSyncFault, log.recordWithContent(later_vote, .{ .value = later, .request = 3, .bytes = "another update" }));
+            try std.testing.expectError(error.RecoveryRequired, log.record(vote));
+            try device.device().crash();
+        }
+        var wal = try WAL.open(path, options);
+        defer wal.close();
+        try std.testing.expect(wal.lastLsn() == 5 or wal.lastLsn() == 7);
+        var log = try Log.recover(a, &wal, config);
+        defer log.deinit();
+        const payload = try log.fetch(a, voted);
+        defer payload.deinit(a);
+        try std.testing.expectEqualStrings("update", payload.bytes());
+        try std.testing.expectEqualDeep(vote.proposal, (try log.record(vote)).first);
+        var recovered = try log.proposeWithPayload(1, Log.digest(4, "retry"), 4, "retry");
+        try std.testing.expectEqual(proposed, (try recovered.request(0, rng.random())).proposal.value);
+        const reply = try log.recordWithContent(later_vote, .{ .value = later, .request = 3, .bytes = "another update" });
+        try std.testing.expectEqualDeep(later_vote.proposal, reply.first);
+    }
+}
+
+test "QuePaxa commits the predecessor decision and next vote in one transaction" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, WAL);
+    const config: Log.Config = .{ .node = 2, .group = 5, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true };
+    const path = "/quepaxa/replicas/node-2/votes";
+    const cmd = struct {
+        fn request(index: u64, value: u256) Log.Request {
+            return .{ .slot = .{ .group = 5, .configuration = 1, .index = index }, .step = 4, .proposal = .{ .priority = 1, .author = 0, .value = value } };
+        }
+        fn content(id: u128, bytes: []const u8) Log.PeerProtocol.Content {
+            return .{ .value = Log.digest(id, bytes), .request = id, .bytes = bytes };
+        }
+    };
+    const first = cmd.content(11, "insert");
+    const second = cmd.content(12, "update");
+    const third = cmd.content(13, "another update");
+
+    for ([_]bool{ false, true }) |no_sync| {
+        var device = @import("wal").storage_sim.ModeledDevice.init(a);
+        defer device.deinit();
+        const options: @import("wal").WalOptions = .{ .backend = .lsm, .storage = device.storage(), .no_sync = no_sync, .lsm_options = .{ .wal_segment_bytes = 32 } };
+        {
+            var wal = try WAL.open(path, options);
+            defer wal.abandonAfterCrash();
+            var log = try Log.create(a, &wal, config);
+            defer log.deinit();
+            const vote = cmd.request(2, second.value);
+            try std.testing.expectError(error.MissingPredecessorPayload, log.recordWithPredecessor(1, vote, second, first.value));
+            _ = try log.recordWithContent(cmd.request(1, first.value), first);
+            try std.testing.expectError(error.UnknownVoter, log.recordWithPredecessor(99, vote, second, first.value));
+            var corrupted = second;
+            corrupted.bytes = "different";
+            try std.testing.expectError(error.PayloadDigestMismatch, log.recordWithPredecessor(1, vote, corrupted, first.value));
+            try std.testing.expectEqual(@as(u64, 0), log.committed);
+            try std.testing.expectEqual(@as(u64, 3), wal.lastLsn());
+            const commits = wal.statsSnapshot().physical_commits;
+            const reply = try log.recordWithPredecessor(1, vote, second, first.value);
+            try std.testing.expectEqualDeep(reply, try log.recordWithPredecessor(1, vote, second, first.value));
+            try std.testing.expectEqual(@as(u64, 6), wal.lastLsn());
+            try std.testing.expectEqual(commits + 1, wal.statsSnapshot().physical_commits);
+            try std.testing.expectEqual(@as(u64, 1), log.committed);
+            const later = cmd.request(3, third.value);
+            device.injectSyncFailure();
+            try std.testing.expectError(error.InjectedSyncFault, log.recordWithPredecessor(1, later, third, second.value));
+            try std.testing.expectEqual(@as(u64, 1), log.committed);
+            try std.testing.expectError(error.RecoveryRequired, log.record(vote));
+            try device.device().crash();
+        }
+        var wal = try WAL.open(path, options);
+        defer wal.close();
+        try std.testing.expect(wal.lastLsn() == 6 or wal.lastLsn() == 9);
+        var log = try Log.recover(a, &wal, config);
+        defer log.deinit();
+        try std.testing.expectEqual(first.value, (try log.decision(try log.slot(1))).?);
+        try std.testing.expectEqual(second.value, (try log.recordedValue(try log.slot(2))).?);
+        const retained = try log.fetch(a, second.value);
+        defer retained.deinit(a);
+        try std.testing.expectEqualStrings(second.bytes, retained.bytes());
+        _ = try log.recordWithPredecessor(1, cmd.request(3, third.value), third, second.value);
+        try std.testing.expectEqual(@as(u64, 2), log.committed);
+        try std.testing.expectEqual(third.value, (try log.recordedValue(try log.slot(3))).?);
+    }
+}
+
+test "QuePaxa WAL retries a failed directory barrier on an asynchronous handle" {
+    const a = std.testing.allocator;
+    var device = @import("wal").storage_sim.ModeledDevice.init(a);
+    defer device.deinit();
+    const path = "regions/west/shard-7/replica";
+    const opts: @import("wal").WalOptions = .{ .backend = .lsm, .no_sync = true, .storage = device.storage() };
+    {
+        var wal = try WAL.open(path, opts);
+        defer wal.abandonAfterCrash();
+        const lsn = try wal.append("payload");
+        device.injectSyncFailure();
+        try std.testing.expectError(error.InjectedSyncFault, wal.sync(true));
+        try wal.sync(true);
+        try std.testing.expectEqual(@as(u64, 1), lsn);
+        try device.device().crash();
+    }
+    var reopened = try WAL.open(path, opts);
+    defer reopened.close();
+    const entry = (try reopened.readAt(a, 1)) orelse return error.MissingAcknowledgedEntry;
+    defer a.free(entry.data);
+    try std.testing.expectEqualStrings("payload", entry.data);
+}
+
+fn ReplicaFiles(comptime n: usize) type {
+    return struct {
+        const Self = @This();
+        const Log = qp.ReplicaLog(n, WAL);
+        const a = std.testing.allocator;
+        tmp: std.testing.TmpDir,
+        members: [n]u64 = undefined,
+        wals: [n]WAL = undefined,
+        devices: [n]?*@import("wal").storage_sim.ModeledDevice = @splat(null),
+        logs: [n]?Log = @splat(null),
+
+        fn init() Self {
+            var self = Self{ .tmp = std.testing.tmpDir(.{}) };
+            for (&self.members, 0..) |*m, i| m.* = 1001 + i;
+            return self;
+        }
+        fn open(self: *Self, i: usize, fresh: bool) !void {
+            const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/replica-{d}", .{ self.tmp.sub_path, i }, 0);
+            defer a.free(path);
+            self.wals[i] = try WAL.open(path.ptr, .{
+                .backend = .lsm,
+                .no_sync = false,
+                .storage = if (self.devices[i]) |device| device.storage() else null,
+            });
+            errdefer self.wals[i].abandonAfterCrash();
+            const cfg: Log.Config = .{ .node = self.members[i], .group = 10, .epoch = 1, .members = self.members };
+            self.logs[i] = if (fresh) try Log.create(a, &self.wals[i], cfg) else try Log.recover(a, &self.wals[i], cfg);
+        }
+        fn crash(self: *Self, i: usize) void {
+            if (self.logs[i]) |*log| {
+                log.deinit();
+                self.logs[i] = null;
+                self.wals[i].abandonAfterCrash();
+            }
+        }
+        fn deinit(self: *Self) void {
+            for (0..n) |i| self.crash(i);
+            self.tmp.cleanup();
+        }
+
+        fn copyPayload(self: *Self, to: usize, value: u256) !void {
+            for (&self.logs) |*maybe| {
+                const log = if (maybe.*) |*l| l else continue;
+                const payload = log.fetch(a, value) catch |err| switch (err) {
+                    error.MissingPayload => continue,
+                    else => return err,
+                };
+                defer payload.deinit(a);
+                return self.logs[to].?.retain(value, payload.request, payload.bytes());
+            }
+            return error.NoSurvivingPayload;
+        }
+
+        // Deliver a record to each live peer. A receiver that lacks the
+        // proposal's content must fetch from an actual surviving replica
+        // before contributing a quorum reply.
+        fn decide(self: *Self, proposer: usize, index: u64, value: u256, rng: std.Random) !u256 {
+            const log = &self.logs[proposer].?;
+            var p = try log.propose(index, value);
+            for (0..32) |_| {
+                for (&self.logs, 0..) |*maybe, i| {
+                    const peer = if (maybe.*) |*l| l else continue;
+                    const req = try p.request(i, rng);
+                    const reply = peer.record(req) catch |err| switch (err) {
+                        error.MissingPayload => blk: {
+                            try self.copyPayload(i, req.proposal.value);
+                            break :blk try peer.record(req);
+                        },
+                        else => return err,
+                    };
+                    const action = log.receive(&p, self.members[i], reply) catch |err| switch (err) {
+                        error.MissingPayload => blk: {
+                            try self.copyPayload(proposer, p.decided.?);
+                            break :blk try log.receive(&p, self.members[i], reply);
+                        },
+                        else => return err,
+                    };
+                    switch (action) {
+                        .wait => {},
+                        .broadcast => break,
+                        .decide => |outcome| return outcome,
+                    }
+                }
+            }
+            return error.NoQuorumDecision;
+        }
+    };
+}
+
+test "QuePaxa ordered command bytes survive lost announcements and minority loss on real WALs" {
+    inline for (.{ 3, 5 }) |n| {
+        const Cluster = ReplicaFiles(n);
+        const Log = Cluster.Log;
+        var cluster = Cluster.init();
+        defer cluster.deinit();
+        for (0..n) |i| try cluster.open(i, true);
+        var rng = std.Random.DefaultPrng.init(18);
+        const commands = [_][]const u8{ "increment", "append\x00bytes", "increment", "delete", "", "increment", "restore", "restore" };
+        const ids = [_]u128{ 100, 200, 100, 100, 201, 202, 203, 203 };
+        for (commands, ids, 1..) |cmd, id, index| {
+            const value = Log.digest(id, cmd);
+            try cluster.logs[0].?.retain(value, id, cmd);
+            try std.testing.expectEqual(value, try cluster.decide(0, index, value, rng.random()));
+        }
+        // Only the proposer learned decisions. The other quorum members
+        // retained recorder state and content. Drop all process memory.
+        for (0..n) |i| cluster.crash(i);
+        for (n / 2..n) |i| try cluster.open(i, false);
+        const backup = n - 1;
+        const candidate = Log.digest(42, "different");
+        try cluster.logs[backup].?.retain(candidate, 42, "different");
+        for (0..commands.len) |offset| {
+            const index = commands.len - offset;
+            const chosen = try cluster.decide(backup, index, candidate, rng.random());
+            try std.testing.expectEqual(Log.digest(ids[index - 1], commands[index - 1]), chosen);
+            if (index > 1) try std.testing.expectEqual(@as(u64, 0), cluster.logs[backup].?.committed);
+        }
+        // Rejoin all previously unavailable nodes and repair their missing
+        // decisions using only the recovered backup's contiguous prefix.
+        for (0..n / 2) |i| try cluster.open(i, false);
+        for (&cluster.logs) |*maybe| {
+            const dest = &maybe.*.?;
+            var after: u64 = 0;
+            while (try cluster.logs[backup].?.next(std.testing.allocator, after)) |entry| {
+                defer entry.content.deinit(std.testing.allocator);
+                try dest.catchUp(cluster.members[backup], entry.slot, entry.value, entry.content.request, entry.content.bytes());
+                after = entry.slot.index;
+            }
+        }
+        for (0..n) |i| {
+            cluster.crash(i);
+            try cluster.open(i, false);
+            const log = &cluster.logs[i].?;
+            try std.testing.expectEqual(@as(u64, commands.len), log.committed);
+            for (commands, 0..) |cmd, cursor| {
+                const entry = (try log.next(std.testing.allocator, cursor)).?;
+                defer entry.content.deinit(std.testing.allocator);
+                try std.testing.expectEqualStrings(cmd, entry.content.bytes());
+                try std.testing.expectEqual(ids[cursor], entry.content.request);
+                switch (cursor) {
+                    0, 1, 4, 5, 6 => try std.testing.expect(entry.disposition == .execute),
+                    2, 7 => try std.testing.expect(entry.disposition == .duplicate),
+                    3 => try std.testing.expect(entry.disposition == .request_conflict),
+                    else => unreachable,
+                }
+            }
+        }
+    }
+}
+
+const AppendFailure = enum {
+    disk_full,
+    torn_record,
+    complete_record,
+
+    fn arm(failure: AppendFailure, device: *@import("wal").storage_sim.ModeledDevice) anyerror {
+        if (failure == .disk_full) {
+            device.setCapacityBytes(device.usedBytes());
+            return error.InjectedDeviceFull;
+        }
+        // The physical WAL syncs the chosen number of bytes and simulates a
+        // process crash before it can repair the tail or return success.
+        @import("wal").physical_wal_test.test_append_fault = .{
+            .bytes = if (failure == .torn_record) 7 else std.math.maxInt(usize),
+            .crash = true,
+        };
+        return error.TestCrashAfterPartialAppend;
+    }
+};
+
+test "QuePaxa recovers an exhausted proposer at payload vote and decision writes" {
+    try checkAppendFailure(.disk_full);
+}
+
+test "QuePaxa recovers a torn physical WAL record at payload vote and decision writes" {
+    try checkAppendFailure(.torn_record);
+}
+
+test "QuePaxa recovers a complete unacknowledged WAL record at payload vote and decision writes" {
+    try checkAppendFailure(.complete_record);
+}
+
+fn checkAppendFailure(failure: AppendFailure) !void {
+    defer @import("wal").physical_wal_test.test_append_fault = null;
+    const Cluster = ReplicaFiles(3);
+    const Log = Cluster.Log;
+    const Stage = enum { payload, vote, decision };
+    const a = std.testing.allocator;
+    for ([_]Stage{ .payload, .vote, .decision }) |stage| {
+        var device = @import("wal").storage_sim.ModeledDevice.init(a);
+        defer device.deinit();
+        var cluster = Cluster.init();
+        defer cluster.deinit();
+        cluster.devices[0] = &device;
+        for (0..3) |i| try cluster.open(i, true);
+        var rng = std.Random.DefaultPrng.init(57);
+        const leader = &cluster.logs[0].?;
+        const first = Log.digest(1, "acknowledged");
+        try leader.retain(first, 1, "acknowledged");
+        try std.testing.expectEqual(first, try cluster.decide(0, 1, first, rng.random()));
+        for (1..3) |i| try cluster.logs[i].?.catchUp(cluster.members[0], try leader.slot(1), first, 1, "acknowledged");
+
+        const command = "uncertain";
+        const value = Log.digest(2, command);
+        const second = try leader.slot(2);
+        if (stage == .payload) {
+            const expected = failure.arm(&device);
+            try std.testing.expectError(expected, leader.retain(value, 2, command));
+        } else {
+            try leader.retain(value, 2, command);
+            var p = try leader.propose(2, value);
+            const vote = try p.request(0, rng.random());
+            if (stage == .vote) {
+                const expected = failure.arm(&device);
+                try std.testing.expectError(expected, leader.record(vote));
+            } else {
+                const local = try leader.record(vote);
+                try std.testing.expectEqual(.wait, try leader.receive(&p, cluster.members[0], local));
+                const other = &cluster.logs[1].?;
+                try other.retain(value, 2, command);
+                const remote = try other.record(try p.request(1, rng.random()));
+                const expected = failure.arm(&device);
+                // A majority has recorded the value before the proposer can
+                // acknowledge or announce its decision.
+                try std.testing.expectError(expected, leader.receive(&p, cluster.members[1], remote));
+            }
+        }
+        if (failure == .disk_full) try std.testing.expect(device.deviceFullFaultsConsumed() > 0);
+        try std.testing.expectError(error.RecoveryRequired, leader.decision(second));
+        try device.device().crash();
+        for (0..3) |i| cluster.crash(i);
+        for (1..3) |i| try cluster.open(i, false);
+        const backup = &cluster.logs[1].?;
+        try std.testing.expectEqual(@as(?u64, 1), try backup.receipt(1, first));
+        const alternate = Log.digest(3, "competing");
+        const candidate = if (stage == .decision) alternate else value;
+        if (stage == .decision) try backup.retain(alternate, 3, "competing") else try backup.retain(value, 2, command);
+        try std.testing.expectEqual(value, try cluster.decide(1, 2, candidate, rng.random()));
+        try cluster.logs[2].?.catchUp(cluster.members[1], second, value, 2, command);
+
+        device.setCapacityBytes(null);
+        try cluster.open(0, false);
+        const persisted_decision: ?u256 = if (stage == .decision and failure == .complete_record) value else null;
+        try std.testing.expectEqual(persisted_decision, try leader.decision(second));
+        const persisted_vote: ?u256 = if (stage == .decision or
+            (stage == .vote and failure == .complete_record)) value else null;
+        try std.testing.expectEqual(persisted_vote, try leader.recordedValue(second));
+        if (stage != .payload or failure == .complete_record) {
+            const recovered = try leader.fetch(a, value);
+            defer recovered.deinit(a);
+            try std.testing.expectEqual(@as(u128, 2), recovered.request);
+            try std.testing.expectEqualStrings(command, recovered.bytes());
+        } else try std.testing.expectError(error.MissingPayload, leader.fetch(a, value));
+        try leader.catchUp(cluster.members[1], second, value, 2, command);
+        cluster.crash(0);
+        try cluster.open(0, false);
+        for (&cluster.logs) |*replica| {
+            try std.testing.expectEqual(@as(?u64, 1), try replica.*.?.receipt(1, first));
+            try std.testing.expectEqual(@as(?u64, 2), try replica.*.?.receipt(2, value));
+            try std.testing.expectEqual(null, try replica.*.?.receipt(3, alternate));
+            try std.testing.expectEqual(try backup.prefixHash(2), try replica.*.?.prefixHash(2));
+        }
+    }
+}

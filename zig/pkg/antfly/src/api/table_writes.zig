@@ -18,7 +18,7 @@ const server_document_child_range = @import("../storage/server_document_child_ra
 const server_query_visibility = @import("../storage/server_query_visibility.zig");
 const server_coordinated_ttl = @import("../storage/server_coordinated_ttl.zig");
 const hot_standby_publisher_adapter = @import("../storage/hot_standby/db_commit.zig");
-const hot_standby_write_gate_adapter = @import("../storage/hot_standby/write_gate.zig");
+const hot_standby_write_gate_adapter = @import("../replication/hot_standby/write_gate.zig");
 const local_write_contract = @import("antfly_local_sources").api_local_write_contract;
 const physical_local_write = @import("antfly_local_sources").api_local_table_writes.physical_local_write;
 
@@ -65,7 +65,7 @@ const hbc_mod = @import("antfly_local_sources").storage_hbc_adapter;
 const lsm_backend = @import("antfly_local_sources").storage_lsm_backend_mod;
 const portable_backup = @import("antfly_local_sources").storage_portable_backup;
 const resource_manager_mod = @import("antfly_local_sources").storage_resource_manager;
-const hot_standby_primary_mod = @import("../storage/hot_standby/primary.zig");
+const hot_standby_primary_mod = @import("../replication/hot_standby/primary.zig");
 const replication_mutation_barrier_mod = @import("antfly_runtime_abi").mutation_barrier;
 const hot_standby_public_gate_state_mod = @import("../storage/hot_standby/public_gate_state.zig");
 const storage_schema = @import("antfly_local_sources").storage_schema;
@@ -6181,6 +6181,15 @@ pub const RaftBatcher = struct {
             txn_id: db_mod.types.TxnId,
             deadline_ns: u64,
         ) anyerror!db_mod.types.TxnStatus = null,
+        batch_group_identified: ?*const fn (
+            *anyopaque,
+            std.mem.Allocator,
+            metadata_api.CatalogRouteFence,
+            []const u8,
+            db_mod.types.BatchRequest,
+            db_mod.types.CancellationToken,
+            u128,
+        ) anyerror!void = null,
     };
 
     pub fn batchGroup(
@@ -6218,6 +6227,22 @@ pub const RaftBatcher = struct {
             return error.CatalogRouteFenceUnsupported;
         try fence.validate();
         return BoundaryAbi.call("batch_group_routed_with_cancellation", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, fence, table_name, req, cancellation });
+    }
+
+    pub fn batchGroupIdentified(
+        self: RaftBatcher,
+        alloc: std.mem.Allocator,
+        fence: metadata_api.CatalogRouteFence,
+        table_name: []const u8,
+        req: db_mod.types.BatchRequest,
+        cancellation: db_mod.types.CancellationToken,
+        id: u128,
+    ) !void {
+        const fn_ptr = self.vtable.batch_group_identified orelse return error.IdentifiedBatchUnsupported;
+        try fence.validate();
+        return BoundaryAbi.call("batch_group_identified", self.boundary_dispatch, fn_ptr, .{
+            self.ptr, alloc, fence, table_name, req, cancellation, id,
+        });
     }
 
     pub fn batchGroupLocal(
@@ -7013,6 +7038,8 @@ pub const ProvisionedTableWriteSource = struct {
     write_cache: ?*ProvisionedTableWriteCache = null,
     startup_write_cache: ?*ProvisionedTableWriteCache = null,
     backend_runtime: ?*db_mod.background_runtime.BackendRuntime = null,
+    routed_backup_source: ?TableWriteSource = null,
+    hosted_transaction_worker: ?distributed_txn.HostedParticipantWorker = null,
     // Hosted storage shares a process-wide cache whose mutex must fence both
     // foreground opens and persistent dropped-table recovery jobs.
     dropped_table_cleanup_outer_mutex: ?*Io.Mutex = null,
@@ -7208,6 +7235,10 @@ pub const ProvisionedTableWriteSource = struct {
         // so continuous polling cannot extend the drain.
         structural_waiters: usize = 0,
         operation_active: bool = false,
+        operation_name: []const u8 = "",
+        operation_start_ms: u64 = 0,
+        operation_id: u64 = 0,
+
         merge_finalize_handoff: ?db_mod.types.MergeSourceTransitionMutation = null,
         // Ordinary startup catch-up observed this exact shard while another
         // lifecycle owner held admission. Keep the entry alive until catch-up
@@ -7228,6 +7259,10 @@ pub const ProvisionedTableWriteSource = struct {
         // share the resident DB while that operation is active. Ordinary
         // writes, restores, and generation changes remain read-exclusive.
         operation_allows_reads: bool = false,
+        // A shared batch cohort retains a single lifecycle fence. Its members
+        // commit under the owner DB's apply guard, which can be dropped while
+        // a writer stages immutable vectors outside its primary transaction.
+        document_batch_users: usize = 0,
         structural_active: bool = false,
         // Set only by the synchronous create/drop path while structural
         // admission is held for one named index. Status may retain sibling
@@ -7263,6 +7298,16 @@ pub const ProvisionedTableWriteSource = struct {
         publication_handoffs: std.ArrayListUnmanaged(PublicationHandoff) = .empty,
         restore_preparations: usize = 0,
         generation_preparation_active: bool = false,
+
+        fn startOperation(entry: *TableActivity, name: []const u8, batch_id: ?u64) void {
+            entry.operation_active = true;
+            if (db_mod.types.write_stall_trace.enabled()) {
+                entry.operation_name = name;
+                entry.operation_start_ms = startupCatchUpMonotonicMs();
+                entry.operation_id = batch_id orelse db_mod.types.write_stall_trace.nextId();
+                std.log.info("antfly_stall_group_acquired group={d} holder={s} operation={d} at_ms={d}", .{ entry.group_id.?, name, entry.operation_id, entry.operation_start_ms });
+            }
+        }
 
         fn structuralReconcileReserved(self: TableActivity) bool {
             return self.structural_reconcile_active or
@@ -8062,138 +8107,176 @@ pub const ProvisionedTableWriteSource = struct {
     fn serverTransactionRecoveryConfig(self: *ProvisionedTableWriteSource) @import("../storage/server_transaction_recovery.zig").Config {
         const backend_runtime = self.backend_runtime orelse return .{};
         if (backend_runtime.io() == null or !self.isOpen()) return .{};
-        const replicated = self.raft_batcher != null;
-        return .{
-            .enabled = true,
-            .lease_owned = !replicated,
-            .owner_id = "provisioned-2pc",
-            .clock = backend_runtime.clock(),
-            .interval_ms = 5_000,
-            .cutoff_ns = 5 * std.time.ns_per_min,
-            .resolver_ctx = self,
-            .resolve_participant_fn = resolveRecoveryParticipant,
-            .resolve_external_participant_fn = resolveExternalRecoveryParticipant,
-            .replicated_metadata = replicated,
-            .owns_recovery_fn = if (replicated) ownsRecovery else null,
-            .acknowledge_participant_fn = if (replicated) acknowledgeRecoveryParticipant else null,
-            .acknowledge_participants_fn = if (replicated) acknowledgeRecoveryParticipants else null,
-            .cleanup_transaction_fn = if (replicated) cleanupRecoveryTransaction else null,
-        };
+        var config = ScheduledRecovery.config(self, self.raft_batcher != null);
+        config.clock = backend_runtime.clock();
+        return config;
     }
 
-    fn ownsRecovery(ptr: *anyopaque, owner_participant: []const u8) bool {
-        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const ref = distributed_txn.parseParticipantRef(owner_participant) orelse return false;
-        const leadership = self.promotion_leadership_source orelse return true;
-        return leadership.isLocalLeader(ref.group_id);
-    }
+    const RecoveryRoute = struct {
+        source: *ProvisionedTableWriteSource,
+        batcher: ?RaftBatcher,
+        ownership: ?PromotionLeadershipSource,
+    };
 
-    fn resolveRecoveryParticipant(
-        ptr: *anyopaque,
-        txn_id: db_mod.types.TxnId,
-        participant: []const u8,
-        status: db_mod.types.TxnStatus,
-        commit_version: u64,
-    ) !void {
-        return resolveRecoveryParticipantWithOwner(ptr, txn_id, participant, status, commit_version, null);
-    }
-
-    fn resolveExternalRecoveryParticipant(ptr: *anyopaque, txn_id: db_mod.types.TxnId, participant: []const u8, status: db_mod.types.TxnStatus, commit_version: u64, owner: @import("antfly_local_sources").storage_transactions.ExternalDecisionOwner) !void {
-        return resolveRecoveryParticipantWithOwner(ptr, txn_id, participant, status, commit_version, owner);
-    }
-
-    fn resolveRecoveryParticipantWithOwner(ptr: *anyopaque, txn_id: db_mod.types.TxnId, participant: []const u8, status: db_mod.types.TxnStatus, commit_version: u64, owner: ?@import("antfly_local_sources").storage_transactions.ExternalDecisionOwner) !void {
-        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const ref = distributed_txn.parseParticipantRef(participant) orelse return error.InvalidParticipant;
+    /// A consensus host drives this bounded page with a batcher and ownership
+    /// check scoped to its observed prefix. The shared source retains its normal
+    /// lifecycle, caches and callbacks during dispatch.
+    pub fn recoverReplicatedTransactionPage(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, db: anytype, group: u64, batcher: RaftBatcher, ownership: PromotionLeadershipSource, now_ns: u64, after: ?transactions_mod.TxnId, limit: usize) !@import("../storage/server_transaction_recovery.zig").RunSummary {
         if (!self.isOpen()) return error.Canceled;
-        const alloc = std.heap.page_allocator;
-        if (self.raft_batcher) |batcher| {
-            try batcher.batchGroup(alloc, ref.group_id, ref.table_name, .{
-                .restore_staging_scope = ref.restore_staging_scope,
-                .restore_staging_plan_id = ref.restore_staging_plan_id,
-                // Recovery acknowledges immediately after this returns. Wait
-                // for Raft apply so a leader change cannot discard a merely
-                // proposed resolution after the coordinator forgets it.
-                .sync_level = .write,
-                .transaction = .{ .resolve = .{
+        if (!ownership.isLocalLeader(group)) return error.NotLeader;
+        var route = RecoveryRoute{ .source = self, .batcher = batcher, .ownership = ownership };
+        return @import("../storage/server_transaction_recovery.zig").recoverReplicatedPage(alloc, db, RecoveryCallbacks(RecoveryRoute).config(&route, true), now_ns, after, limit);
+    }
+
+    const ScheduledRecovery = RecoveryCallbacks(ProvisionedTableWriteSource);
+    const ownsRecovery = ScheduledRecovery.owns;
+    const resolveRecoveryParticipant = ScheduledRecovery.resolve;
+    const resolveExternalRecoveryParticipant = ScheduledRecovery.resolveExternal;
+    const acknowledgeRecoveryParticipant = ScheduledRecovery.ack;
+    const acknowledgeRecoveryParticipants = ScheduledRecovery.ackMany;
+    const cleanupRecoveryTransaction = ScheduledRecovery.cleanup;
+
+    fn RecoveryCallbacks(comptime Context: type) type {
+        return struct {
+            fn context(ptr: *anyopaque) RecoveryRoute {
+                const ctx: *Context = @ptrCast(@alignCast(ptr));
+                if (Context == RecoveryRoute) return ctx.*;
+                return .{ .source = ctx, .batcher = ctx.raft_batcher, .ownership = ctx.promotion_leadership_source };
+            }
+
+            fn config(ptr: *Context, replicated: bool) @import("../storage/server_transaction_recovery.zig").Config {
+                return .{
+                    .enabled = true,
+                    .lease_owned = !replicated,
+                    .owner_id = "provisioned-2pc",
+                    .interval_ms = 5_000,
+                    .cutoff_ns = 5 * std.time.ns_per_min,
+                    .resolver_ctx = ptr,
+                    .resolve_participant_fn = resolve,
+                    .resolve_external_participant_fn = resolveExternal,
+                    .replicated_metadata = replicated,
+                    .owns_recovery_fn = if (replicated) owns else null,
+                    .acknowledge_participant_fn = if (replicated) ack else null,
+                    .acknowledge_participants_fn = if (replicated) ackMany else null,
+                    .cleanup_transaction_fn = if (replicated) cleanup else null,
+                };
+            }
+
+            fn owns(ptr: *anyopaque, owner_participant: []const u8) bool {
+                const route = context(ptr);
+                const ref = distributed_txn.parseParticipantRef(owner_participant) orelse return false;
+                const leadership = route.ownership orelse return true;
+                return leadership.isLocalLeader(ref.group_id);
+            }
+
+            fn resolve(
+                ptr: *anyopaque,
+                txn_id: db_mod.types.TxnId,
+                participant: []const u8,
+                status: db_mod.types.TxnStatus,
+                commit_version: u64,
+            ) !void {
+                return resolveWithOwner(ptr, txn_id, participant, status, commit_version, null);
+            }
+
+            fn resolveExternal(ptr: *anyopaque, txn_id: db_mod.types.TxnId, participant: []const u8, status: db_mod.types.TxnStatus, commit_version: u64, owner: @import("antfly_local_sources").storage_transactions.ExternalDecisionOwner) !void {
+                return resolveWithOwner(ptr, txn_id, participant, status, commit_version, owner);
+            }
+
+            fn resolveWithOwner(ptr: *anyopaque, txn_id: db_mod.types.TxnId, participant: []const u8, status: db_mod.types.TxnStatus, commit_version: u64, owner: ?@import("antfly_local_sources").storage_transactions.ExternalDecisionOwner) !void {
+                const route = context(ptr);
+                const ref = distributed_txn.parseParticipantRef(participant) orelse return error.InvalidParticipant;
+                if (!route.source.isOpen()) return error.Canceled;
+                const alloc = std.heap.page_allocator;
+                if (route.batcher) |batcher| {
+                    try batcher.batchGroup(alloc, ref.group_id, ref.table_name, .{
+                        .restore_staging_scope = ref.restore_staging_scope,
+                        .restore_staging_plan_id = ref.restore_staging_plan_id,
+                        // Recovery acknowledges immediately after this returns. Wait
+                        // for Raft apply so a leader change cannot discard a merely
+                        // proposed resolution after the coordinator forgets it.
+                        .sync_level = .write,
+                        .transaction = .{ .resolve = .{
+                            .txn_id = txn_id,
+                            .status = status,
+                            .commit_version = commit_version,
+                            .external_decision_owner = owner,
+                        } },
+                    });
+                    return;
+                }
+                const local_source = if (comptime control_only_storage_sources)
+                    route.source.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable
+                else
+                    route.source.source();
+                _ = (try distributed_txn.resolveGroupLocalWithRequest(local_source, alloc, ref.group_id, ref.table_name, .{
                     .txn_id = txn_id,
                     .status = status,
                     .commit_version = commit_version,
                     .external_decision_owner = owner,
-                } },
-            });
-            return;
-        }
-        const local_source = if (comptime control_only_storage_sources)
-            self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable
-        else
-            self.source();
-        _ = (try distributed_txn.resolveGroupLocalWithRequest(local_source, alloc, ref.group_id, ref.table_name, .{
-            .txn_id = txn_id,
-            .status = status,
-            .commit_version = commit_version,
-            .external_decision_owner = owner,
-            .sync_level = .write,
-            .restore_staging_scope = ref.restore_staging_scope,
-            .restore_staging_plan_id = ref.restore_staging_plan_id,
-        }, .none)) orelse return error.UnknownGroup;
-    }
+                    .sync_level = .write,
+                    .restore_staging_scope = ref.restore_staging_scope,
+                    .restore_staging_plan_id = ref.restore_staging_plan_id,
+                }, .none)) orelse return error.UnknownGroup;
+            }
 
-    fn acknowledgeRecoveryParticipant(
-        ptr: *anyopaque,
-        txn_id: db_mod.types.TxnId,
-        owner_participant: []const u8,
-        participant: []const u8,
-    ) !void {
-        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const owner = distributed_txn.parseParticipantRef(owner_participant) orelse return error.InvalidParticipant;
-        const batcher = self.raft_batcher orelse return error.UnsupportedOperation;
-        try batcher.batchGroup(std.heap.page_allocator, owner.group_id, owner.table_name, .{
-            .restore_staging_scope = owner.restore_staging_scope,
-            .restore_staging_plan_id = owner.restore_staging_plan_id,
-            .sync_level = .write,
-            .transaction = .{ .acknowledge = .{
-                .txn_id = txn_id,
-                .participant = participant,
-            } },
-        });
-    }
+            fn ack(
+                ptr: *anyopaque,
+                txn_id: db_mod.types.TxnId,
+                owner_participant: []const u8,
+                participant: []const u8,
+            ) !void {
+                const route = context(ptr);
+                const owner = distributed_txn.parseParticipantRef(owner_participant) orelse return error.InvalidParticipant;
+                const batcher = route.batcher orelse return error.UnsupportedOperation;
+                try batcher.batchGroup(std.heap.page_allocator, owner.group_id, owner.table_name, .{
+                    .restore_staging_scope = owner.restore_staging_scope,
+                    .restore_staging_plan_id = owner.restore_staging_plan_id,
+                    .sync_level = .write,
+                    .transaction = .{ .acknowledge = .{
+                        .txn_id = txn_id,
+                        .participant = participant,
+                    } },
+                });
+            }
 
-    fn acknowledgeRecoveryParticipants(ptr: *anyopaque, txn_id: db_mod.types.TxnId, owner_participant: []const u8, participants: []const []const u8) !void {
-        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        if (participants.len == 0 or participants.len > 64) return error.InvalidParticipant;
-        const owner = distributed_txn.parseParticipantRef(owner_participant) orelse return error.InvalidParticipant;
-        const batcher = self.raft_batcher orelse return error.UnsupportedOperation;
-        // The Raft batcher rejects protocol-13 unavailability before ACK
-        // admission. Recovery alone decides whether singles are safe to use.
-        try batcher.batchGroup(std.heap.page_allocator, owner.group_id, owner.table_name, .{
-            .restore_staging_scope = owner.restore_staging_scope,
-            .restore_staging_plan_id = owner.restore_staging_plan_id,
-            .sync_level = .write,
-            .transaction = .{ .acknowledge_many = .{ .txn_id = txn_id, .participants = participants } },
-        });
-    }
+            fn ackMany(ptr: *anyopaque, txn_id: db_mod.types.TxnId, owner_participant: []const u8, participants: []const []const u8) !void {
+                const route = context(ptr);
+                if (participants.len == 0 or participants.len > 64) return error.InvalidParticipant;
+                const owner = distributed_txn.parseParticipantRef(owner_participant) orelse return error.InvalidParticipant;
+                const batcher = route.batcher orelse return error.UnsupportedOperation;
+                // The Raft batcher rejects protocol-13 unavailability before ACK
+                // admission. Recovery alone decides whether singles are safe to use.
+                try batcher.batchGroup(std.heap.page_allocator, owner.group_id, owner.table_name, .{
+                    .restore_staging_scope = owner.restore_staging_scope,
+                    .restore_staging_plan_id = owner.restore_staging_plan_id,
+                    .sync_level = .write,
+                    .transaction = .{ .acknowledge_many = .{ .txn_id = txn_id, .participants = participants } },
+                });
+            }
 
-    fn cleanupRecoveryTransaction(
-        ptr: *anyopaque,
-        txn_id: db_mod.types.TxnId,
-        owner_participant: []const u8,
-        cutoff_timestamp: u64,
-        retained_cutoff_timestamp: u64,
-    ) !void {
-        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const owner = distributed_txn.parseParticipantRef(owner_participant) orelse return error.InvalidParticipant;
-        const batcher = self.raft_batcher orelse return error.UnsupportedOperation;
-        try batcher.batchGroup(std.heap.page_allocator, owner.group_id, owner.table_name, .{
-            .restore_staging_scope = owner.restore_staging_scope,
-            .restore_staging_plan_id = owner.restore_staging_plan_id,
-            .sync_level = .write,
-            .transaction = .{ .cleanup = .{
-                .txn_id = txn_id,
-                .cutoff_timestamp = cutoff_timestamp,
-                .retained_cutoff_timestamp = retained_cutoff_timestamp,
-            } },
-        });
+            fn cleanup(
+                ptr: *anyopaque,
+                txn_id: db_mod.types.TxnId,
+                owner_participant: []const u8,
+                cutoff_timestamp: u64,
+                retained_cutoff_timestamp: u64,
+            ) !void {
+                const route = context(ptr);
+                const owner = distributed_txn.parseParticipantRef(owner_participant) orelse return error.InvalidParticipant;
+                const batcher = route.batcher orelse return error.UnsupportedOperation;
+                try batcher.batchGroup(std.heap.page_allocator, owner.group_id, owner.table_name, .{
+                    .restore_staging_scope = owner.restore_staging_scope,
+                    .restore_staging_plan_id = owner.restore_staging_plan_id,
+                    .sync_level = .write,
+                    .transaction = .{ .cleanup = .{
+                        .txn_id = txn_id,
+                        .cutoff_timestamp = cutoff_timestamp,
+                        .retained_cutoff_timestamp = retained_cutoff_timestamp,
+                    } },
+                });
+            }
+        };
     }
 
     pub fn withLocalWriteOwner(self: *ProvisionedTableWriteSource, owner: ?*ProvisionedTableWriteSource) *ProvisionedTableWriteSource {
@@ -10711,7 +10794,7 @@ pub const ProvisionedTableWriteSource = struct {
         try cancellation.check();
     }
 
-    const GroupReadAdmission = enum { exclusive, shared_owner };
+    const GroupReadAdmission = enum { exclusive, shared_owner, document_batch };
 
     const GroupAdmissionBlocker = enum { retiring, structural, restore, reader, status, group_operation, transition, generation };
 
@@ -10722,13 +10805,16 @@ pub const ProvisionedTableWriteSource = struct {
         std.log.info("antfly_stall_admission batch={d} group={d} blocker={s}", .{ batch_id, group_id, @tagName(blocker) });
     }
 
-    fn beginGroupOperationLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, cancellation: db_mod.types.CancellationToken, admission: GroupReadAdmission, trace_id: ?u64) !void {
+    fn beginGroupOperationLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, cancellation: db_mod.types.CancellationToken, admission: GroupReadAdmission, trace_id: ?u64, operation_name: []const u8) !void {
         const io = self.tableActivityIo();
         var last_blocker: ?GroupAdmissionBlocker = null;
+        var last_holder: ?u64 = null;
+        if (trace_id) |id| std.log.info("antfly_stall_group_queue batch={d} group={d} operation={s} at_ms={d}", .{ id, group_id, operation_name, startupCatchUpMonotonicMs() });
         while (self.retiring_replica_groups.contains(group_id)) {
             reportGroupBlocker(trace_id, group_id, &last_blocker, .retiring);
             try self.waitForGroupOperation(io, cancellation);
         }
+        if (admission == .document_batch and self.tryJoinDocumentBatchLocked(table_name, group_id)) return;
         self.activityEntryLocked(table_name, group_id).operation_waiters += 1;
         errdefer self.cancelGroupOperationWaiterLocked(table_name, group_id);
         while (true) {
@@ -10748,6 +10834,12 @@ pub const ProvisionedTableWriteSource = struct {
             if (self.findTableActivityLocked(table_name, group_id)) |index| {
                 const entry = self.active_table_activities.items[index];
                 if (entry.operation_active or entry.transition_waiters > 0 or entry.generation_preparation_active) {
+                    if (entry.operation_active and trace_id != null and last_holder != entry.operation_id) {
+                        last_holder = entry.operation_id;
+                        std.log.info("antfly_stall_group_holder batch={d} group={d} holder={s} operation={d} age_ms={d}", .{
+                            trace_id.?, group_id, entry.operation_name, entry.operation_id, startupCatchUpMonotonicMs() -| entry.operation_start_ms,
+                        });
+                    }
                     reportGroupBlocker(trace_id, group_id, &last_blocker, if (entry.operation_active) .group_operation else if (entry.transition_waiters > 0) .transition else .generation);
                     try self.waitForGroupOperation(io, cancellation);
                     continue;
@@ -10756,10 +10848,26 @@ pub const ProvisionedTableWriteSource = struct {
             const entry = self.activityEntryLocked(table_name, group_id);
             std.debug.assert(entry.operation_waiters > 0);
             entry.operation_waiters -= 1;
-            entry.operation_active = true;
-            entry.operation_allows_reads = admission == .shared_owner;
+            entry.startOperation(operation_name, trace_id);
+            entry.operation_allows_reads = admission != .exclusive;
+            entry.document_batch_users = @intFromBool(admission == .document_batch);
             return;
         }
+    }
+
+    fn tryJoinDocumentBatchLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) bool {
+        if (self.retiring_replica_groups.contains(group_id)) return false;
+        if (self.findTableActivityLocked(table_name, null)) |index| {
+            const activity = self.active_table_activities.items[index];
+            if (activity.structural_active or activity.structural_waiters != 0 or activity.restore_preparations != 0 or activity.structuralReconcileReserved()) return false;
+        }
+        const index = self.findTableActivityLocked(table_name, group_id) orelse return false;
+        const activity = &self.active_table_activities.items[index];
+        if (activity.document_batch_users == 0 or activity.document_batch_users >= 8 or
+            activity.operation_waiters != 0 or activity.transition_waiters != 0 or activity.generation_preparation_active) return false;
+        std.debug.assert(activity.operation_active and activity.operation_allows_reads);
+        activity.document_batch_users += 1;
+        return true;
     }
 
     fn cancelGroupOperationWaiterLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) void {
@@ -10771,7 +10879,7 @@ pub const ProvisionedTableWriteSource = struct {
         self.table_activity_ready.broadcast(io);
     }
 
-    fn tryBeginGroupOperationLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) bool {
+    fn tryBeginGroupOperationLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, operation_name: []const u8) bool {
         const io = self.tableActivityIo();
         if (self.retiring_replica_groups.contains(group_id)) return false;
         if (self.findTableActivityLocked(table_name, null)) |index| {
@@ -10803,13 +10911,13 @@ pub const ProvisionedTableWriteSource = struct {
             }
             std.debug.assert(entry.operation_waiters == 1);
             entry.operation_waiters = 0;
-            entry.operation_active = true;
+            entry.startOperation(operation_name, null);
             entry.operation_allows_reads = false;
             return true;
         }
     }
 
-    fn tryBeginReadCompatibleGroupOperationLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, respect_waiters: bool) bool {
+    fn tryBeginReadCompatibleGroupOperationLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, respect_waiters: bool, operation_name: []const u8) bool {
         if (self.retiring_replica_groups.contains(group_id)) return false;
         if (self.findTableActivityLocked(table_name, null)) |index| {
             const entry = self.active_table_activities.items[index];
@@ -10823,14 +10931,14 @@ pub const ProvisionedTableWriteSource = struct {
                 (respect_waiters and (entry.operation_waiters > 0 or entry.transition_waiters > 0))) return false;
         }
         const entry = self.activityEntryLocked(table_name, group_id);
-        entry.operation_active = true;
+        entry.startOperation(operation_name, null);
         entry.operation_allows_reads = true;
         return true;
     }
 
     fn beginReplicatedApplyOperationLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) void {
         const io = self.tableActivityIo();
-        while (!self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, false)) {
+        while (!self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, false, @src().fn_name)) {
             self.table_activity_ready.waitUncancelable(io, &self.table_activity_mutex);
         }
     }
@@ -10863,7 +10971,7 @@ pub const ProvisionedTableWriteSource = struct {
             const entry = self.activityEntryLocked(table_name, group_id);
             std.debug.assert(entry.transition_waiters > 0);
             entry.transition_waiters -= 1;
-            entry.operation_active = true;
+            entry.startOperation(@src().fn_name, null);
             entry.operation_allows_reads = false;
             return;
         }
@@ -10873,6 +10981,17 @@ pub const ProvisionedTableWriteSource = struct {
         const io = self.tableActivityIo();
         const index = self.findTableActivityLocked(table_name, group_id) orelse unreachable;
         std.debug.assert(self.active_table_activities.items[index].operation_active);
+        const finished = &self.active_table_activities.items[index];
+        if (finished.document_batch_users != 0) {
+            finished.document_batch_users -= 1;
+            if (finished.document_batch_users != 0) return false;
+        }
+        if (finished.operation_id != 0) {
+            std.log.info("antfly_stall_group_release group={d} holder={s} operation={d} held_ms={d}", .{
+                group_id, finished.operation_name, finished.operation_id, startupCatchUpMonotonicMs() -| finished.operation_start_ms,
+            });
+            finished.operation_id = 0;
+        }
         self.active_table_activities.items[index].operation_active = false;
         self.active_table_activities.items[index].operation_allows_reads = false;
         const wake_startup_catch_up = self.active_table_activities.items[index].startup_catch_up_deferred and
@@ -11142,11 +11261,11 @@ pub const ProvisionedTableWriteSource = struct {
         self.endReadRequestLocked(table_name);
     }
 
-    fn beginGroupOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) void {
+    fn beginGroupOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, operation_name: []const u8) void {
         const io = self.tableActivityIo();
         self.table_activity_mutex.lockUncancelable(io);
         defer self.table_activity_mutex.unlock(io);
-        self.beginGroupOperationLocked(table_name, group_id, .none, .exclusive, null) catch unreachable;
+        self.beginGroupOperationLocked(table_name, group_id, .none, .exclusive, null, operation_name) catch unreachable;
     }
 
     fn beginDecisionOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, cancellation: db_mod.types.CancellationToken) !void {
@@ -11158,7 +11277,7 @@ pub const ProvisionedTableWriteSource = struct {
         const io = self.tableActivityIo();
         try self.table_activity_mutex.lock(io);
         defer self.table_activity_mutex.unlock(io);
-        try self.beginGroupOperationLocked(table_name, group_id, cancellation, admission, trace_id);
+        try self.beginGroupOperationLocked(table_name, group_id, cancellation, admission, trace_id, @src().fn_name);
     }
 
     pub fn testingMarkTableRequestActive(self: *ProvisionedTableWriteSource, table_name: []const u8) void {
@@ -11198,18 +11317,28 @@ pub const ProvisionedTableWriteSource = struct {
         return self.active_table_activities.items[index].operation_waiters;
     }
 
-    fn tryBeginGroupOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) bool {
+    fn tryBeginGroupOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, operation_name: []const u8) bool {
         const io = self.tableActivityIo();
         self.table_activity_mutex.lockUncancelable(io);
         defer self.table_activity_mutex.unlock(io);
-        return self.tryBeginGroupOperationLocked(table_name, group_id);
+        return self.tryBeginGroupOperationLocked(table_name, group_id, operation_name);
     }
 
-    fn tryBeginReadCompatibleGroupOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) bool {
+    fn tryBeginReadCompatibleGroupOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, operation_name: []const u8) bool {
         const io = self.tableActivityIo();
         self.table_activity_mutex.lockUncancelable(io);
         defer self.table_activity_mutex.unlock(io);
-        return self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, true);
+        return self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, true, operation_name);
+    }
+
+    fn tryBeginDocumentBatch(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) bool {
+        const io = self.tableActivityIo();
+        self.table_activity_mutex.lockUncancelable(io);
+        defer self.table_activity_mutex.unlock(io);
+        if (self.tryJoinDocumentBatchLocked(table_name, group_id)) return true;
+        if (!self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, true, @src().fn_name)) return false;
+        self.activityEntryLocked(table_name, group_id).document_batch_users = 1;
+        return true;
     }
 
     fn tryBeginStartupCatchUpGroupOperation(
@@ -11227,9 +11356,9 @@ pub const ProvisionedTableWriteSource = struct {
         self.table_activity_mutex.lockUncancelable(io);
         defer self.table_activity_mutex.unlock(io);
         const admitted = if (advance_index_repairs)
-            self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, true)
+            self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, true, @src().fn_name)
         else
-            self.tryBeginGroupOperationLocked(table_name, group_id);
+            self.tryBeginGroupOperationLocked(table_name, group_id, @src().fn_name);
         if (!advance_index_repairs) {
             // Registration and admission share one lock, so the conflicting
             // owner's release cannot race between a failed try and the keyed
@@ -11329,7 +11458,7 @@ pub const ProvisionedTableWriteSource = struct {
                 }
             }
         }
-        return self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, false);
+        return self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, false, @src().fn_name);
     }
 
     fn beginGroupTransitionOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) void {
@@ -11435,7 +11564,7 @@ pub const ProvisionedTableWriteSource = struct {
         if (self.findTableActivityLocked(table_name, null)) |index| {
             if (self.active_table_activities.items[index].structuralReconcileReserved()) return null;
         }
-        if (!self.tryBeginGroupOperationLocked(table_name, group_id)) return null;
+        if (!self.tryBeginGroupOperationLocked(table_name, group_id, @src().fn_name)) return null;
         return .{
             .source = self,
             .table_name = table_name,
@@ -11625,7 +11754,7 @@ pub const ProvisionedTableWriteSource = struct {
             deadline_ns;
         while (true) {
             if (self.tryBeginTableRequest(table_name)) {
-                if (!decision or self.tryBeginReadCompatibleGroupOperation(table_name, fence.route.group_id)) break;
+                if (!decision or self.tryBeginReadCompatibleGroupOperation(table_name, fence.route.group_id, @src().fn_name)) break;
                 self.endTableRequest(table_name);
             }
             try cancellation.check();
@@ -14025,7 +14154,7 @@ pub const ProvisionedTableWriteSource = struct {
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
 
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         if (self.write_cache) |cache| {
@@ -14344,7 +14473,7 @@ pub const ProvisionedTableWriteSource = struct {
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
 
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         // Startup catch-up and Raft apply intentionally use separate caches,
@@ -14422,6 +14551,134 @@ pub const ProvisionedTableWriteSource = struct {
         });
     }
 
+    const StartupCatchUpYield = struct {
+        source: *ProvisionedTableWriteSource,
+        table_name: []const u8,
+        group_id: u64,
+        upstream: ?db_mod.types.RepairYieldCheck,
+
+        fn requested(ptr: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.upstream) |prior| if (prior.requested()) return true;
+            if (!self.source.table_activity_mutex.tryLock()) return true;
+            defer self.source.table_activity_mutex.unlock(self.source.tableActivityIo());
+            const index = self.source.findTableActivityLocked(self.table_name, self.group_id) orelse return false;
+            const entry = self.source.active_table_activities.items[index];
+            return entry.operation_waiters != 0 or entry.transition_waiters != 0;
+        }
+    };
+
+    const StartupPublication = struct {
+        source: *ProvisionedTableWriteSource,
+        table: []const u8,
+        group: u64,
+        repair: bool,
+        held: bool = false,
+
+        // A cold open shares the document-batch admission domain. Storage
+        // owns the single physical writer. Restore, retirement and transitions
+        // remain excluded while the open pins the current database.
+        fn tryBeginColdOpen(ptr: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.source.tryBeginDocumentBatch(self.table, self.group);
+        }
+
+        fn endColdOpen(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.source.endGroupOperation(self.table, self.group);
+        }
+
+        fn abandon(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (!self.held) return;
+            self.source.endGroupOperation(self.table, self.group);
+            self.held = false;
+        }
+
+        fn tryBegin(ptr: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            std.debug.assert(!self.held);
+            self.held = self.source.tryBeginStartupCatchUpGroupOperation(self.table, self.group, self.repair);
+            return self.held;
+        }
+    };
+
+    fn catchUpKernelOwnerGroup(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        metadata: StartupCatchUpMetadata,
+    ) !StartupCatchUpResult {
+        const local_source = self.groupLocalWriteSource() orelse
+            return error.StorageKernelOwnerUnavailable;
+        const busy_result = StartupCatchUpResult{
+            .had_debt = true,
+            .busy = true,
+            .index_repair_pending = metadata.advance_index_repairs,
+        };
+        self.invalidateRepairHandoffOwnerAuditBestEffort(table_name, group_id);
+        var publication = StartupPublication{ .source = self, .table = table_name, .group = group_id, .repair = metadata.advance_index_repairs };
+        if (!local_source.stages_startup_reconciliation and !StartupPublication.tryBegin(&publication))
+            return self.deferredStartupCatchUpResult(table_name, group_id, metadata.advance_index_repairs, busy_result);
+        defer if (publication.held) self.endGroupOperation(table_name, group_id);
+        const publication_token = if (self.runtime_status_cache) |snapshot_cache|
+            try snapshot_cache.capturePublicationToken(table_name)
+        else
+            null;
+        // The kernel downgrades its owner lease before scanning a repair
+        // candidate, but this outer group slot still excludes writers.
+        // Honor both scheduling fences at durable repair page boundaries.
+        var options = metadata.index_repair_options;
+        if (local_source.stages_startup_reconciliation) options.startup_publication = .{ .ptr = &publication, .try_begin = StartupPublication.tryBegin, .abandon = StartupPublication.abandon, .cold_open = .{ .try_begin = StartupPublication.tryBeginColdOpen, .end = StartupPublication.endColdOpen } };
+        var repair_yield = StartupCatchUpYield{ .source = self, .table_name = table_name, .group_id = group_id, .upstream = options.yield_check };
+        // Ordinary startup inspection also checks this fence before loading
+        // the descriptor and before opening the owner. A batch can arrive
+        // after group admission but before either expensive operation.
+        options.yield_check = .{ .ptr = &repair_yield, .is_requested = StartupCatchUpYield.requested };
+        var observation = (try local_source.reconcileTableGroupLocalObserved(
+            alloc,
+            group_id,
+            table_name,
+            metadata.target_index_name,
+            metadata.advance_index_repairs,
+            options,
+            false,
+        )) orelse return error.StorageKernelOwnerUnavailable;
+        defer observation.deinit(alloc);
+        if (observation.result.state == .busy) {
+            // The compiled owner has a separate admission fence. Keep the
+            // exact retry key when it yields, just as for group contention.
+            // Admission above clears the prior key so a stale scheduler
+            // snapshot cannot retire a newly deferred attempt.
+            return self.deferredStartupCatchUpResult(table_name, group_id, metadata.advance_index_repairs, busy_result);
+        }
+        if (!publication.held) return error.StorageKernelOwnerUnavailable;
+        if (publication_token) |token| {
+            if (observation.runtime_status) |status| {
+                _ = publishRuntimeStatusGroupAfterObservation(
+                    self.runtime_status_cache.?,
+                    token,
+                    table_name,
+                    null,
+                    null,
+                    status,
+                ) catch |err| switch (err) {
+                    error.RuntimeStatusPublicationFenced, error.RuntimeStatusPublicationContended => {
+                        // Durable reconciliation can finish while its own
+                        // lifecycle edge invalidates the sampled epoch.
+                        // Keep progress debt until a fresh observation is
+                        // published; otherwise the scheduler retires the
+                        // only owner that can make readiness visible.
+                        return self.deferredStartupCatchUpResult(table_name, group_id, metadata.advance_index_repairs, busy_result);
+                    },
+                    else => return err,
+                };
+            }
+        }
+        return startupCatchUpFromReconcile(observation.result);
+    }
+
     pub fn catchUpTableGroupBestEffortWithMetadata(
         self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
@@ -14429,64 +14686,7 @@ pub const ProvisionedTableWriteSource = struct {
         table_name: []const u8,
         metadata: StartupCatchUpMetadata,
     ) !StartupCatchUpResult {
-        if (comptime control_only_storage_sources) {
-            const local_source = self.groupLocalWriteSource() orelse
-                return error.StorageKernelOwnerUnavailable;
-            const busy_result = StartupCatchUpResult{
-                .had_debt = true,
-                .busy = true,
-                .index_repair_pending = metadata.advance_index_repairs,
-            };
-            self.invalidateRepairHandoffOwnerAuditBestEffort(table_name, group_id);
-            if (!self.tryBeginStartupCatchUpGroupOperation(table_name, group_id, metadata.advance_index_repairs)) {
-                return self.deferredStartupCatchUpResult(table_name, group_id, metadata.advance_index_repairs, busy_result);
-            }
-            defer self.endGroupOperation(table_name, group_id);
-            const publication_token = if (self.runtime_status_cache) |snapshot_cache|
-                try snapshot_cache.capturePublicationToken(table_name)
-            else
-                null;
-            var observation = (try local_source.reconcileTableGroupLocalObserved(
-                alloc,
-                group_id,
-                table_name,
-                metadata.target_index_name,
-                metadata.advance_index_repairs,
-                metadata.index_repair_options,
-                false,
-            )) orelse return error.StorageKernelOwnerUnavailable;
-            defer observation.deinit(alloc);
-            if (observation.result.state == .busy) {
-                // The compiled owner has a separate admission fence. Keep the
-                // exact retry key when it yields, just as for group contention.
-                // Admission above clears the prior key so a stale scheduler
-                // snapshot cannot retire a newly deferred attempt.
-                return self.deferredStartupCatchUpResult(table_name, group_id, metadata.advance_index_repairs, busy_result);
-            }
-            if (publication_token) |token| {
-                if (observation.runtime_status) |status| {
-                    _ = publishRuntimeStatusGroupAfterObservation(
-                        self.runtime_status_cache.?,
-                        token,
-                        table_name,
-                        null,
-                        null,
-                        status,
-                    ) catch |err| switch (err) {
-                        error.RuntimeStatusPublicationFenced, error.RuntimeStatusPublicationContended => {
-                            // Durable reconciliation can finish while its own
-                            // lifecycle edge invalidates the sampled epoch.
-                            // Keep progress debt until a fresh observation is
-                            // published; otherwise the scheduler retires the
-                            // only owner that can make readiness visible.
-                            return self.deferredStartupCatchUpResult(table_name, group_id, metadata.advance_index_repairs, busy_result);
-                        },
-                        else => return err,
-                    };
-                }
-            }
-            return startupCatchUpFromReconcile(observation.result);
-        }
+        if (comptime control_only_storage_sources) return self.catchUpKernelOwnerGroup(alloc, group_id, table_name, metadata);
         if (self.local_write_owner) |owner| {
             return try owner.catchUpTableGroupBestEffortWithMetadata(alloc, group_id, table_name, metadata);
         }
@@ -14548,7 +14748,7 @@ pub const ProvisionedTableWriteSource = struct {
             // pass is safe and avoids another fairness-sensitive transition.
             self.local_db_mutex.unlock();
             self.endGroupOperation(table_name, group_id);
-            if (!self.tryBeginGroupOperation(table_name, group_id)) {
+            if (!self.tryBeginGroupOperation(table_name, group_id, @src().fn_name)) {
                 std.log.debug("managed catch-up admission deferred table={s} group_id={} phase=cold_group_operation", .{ table_name, group_id });
                 return self.deferredStartupCatchUpResult(table_name, group_id, metadata.advance_index_repairs, busy_result);
             }
@@ -14859,7 +15059,11 @@ pub const ProvisionedTableWriteSource = struct {
             cold_open_uses_writer_cache = true;
             db = cached_db.?.db;
         }
-        _ = try db.runDueLsmObsoleteReclaimUntilIdle(startup_obsolete_reclaim_max_steps);
+        // A live writer already participates in scheduled LSM maintenance.
+        // Its catch-up holds group admission here. Draining physical work in
+        // that slot queues even writes that do not use the affected index.
+        // A transient startup owner can retire before the scheduler sees it.
+        if (!use_live_owner) _ = try db.runDueLsmObsoleteReclaimUntilIdle(startup_obsolete_reclaim_max_steps);
         var startup_status_active = true;
         defer if (startup_status_active) {
             // Every post-acquisition exit retires the transient startup marker
@@ -14905,7 +15109,7 @@ pub const ProvisionedTableWriteSource = struct {
                 // the DB lease so its root cannot be retired in the handoff.
                 self.endGroupOperation(table_name, group_id);
                 group_operation_active = false;
-                if (!self.tryBeginGroupOperation(table_name, group_id)) return self.deferredStartupCatchUpResult(table_name, group_id, metadata.advance_index_repairs, busy_result);
+                if (!self.tryBeginGroupOperation(table_name, group_id, @src().fn_name)) return self.deferredStartupCatchUpResult(table_name, group_id, metadata.advance_index_repairs, busy_result);
                 group_operation_active = true;
             } else {
                 // The repair lease keeps the authoritative DB/root alive,
@@ -15011,7 +15215,7 @@ pub const ProvisionedTableWriteSource = struct {
         // arrival, since a concurrent operator repair cannot enter this
         // boundary.
         if (!group_operation_active) {
-            if (!self.tryBeginReadCompatibleGroupOperation(table_name, group_id)) {
+            if (!self.tryBeginReadCompatibleGroupOperation(table_name, group_id, @src().fn_name)) {
                 result.had_debt = true;
                 result.busy = true;
                 result.index_repair_pending = true;
@@ -19500,7 +19704,7 @@ pub const ProvisionedTableWriteSource = struct {
         // The target generation is unpublished until catch-up and sync finish.
         // Queries are routed to the retained read generation, so do not turn a
         // corpus-sized backfill into a table-wide read outage.
-        if (!self.tryBeginReadCompatibleGroupOperation(table_name, group_id)) return .busy;
+        if (!self.tryBeginReadCompatibleGroupOperation(table_name, group_id, @src().fn_name)) return .busy;
         defer self.endGroupOperation(table_name, group_id);
 
         if (comptime control_only_storage_sources) {
@@ -20539,7 +20743,7 @@ pub const ProvisionedTableWriteSource = struct {
         fn acquire(self: *@This()) !Lease {
             try self.qualify();
             const owner = self.storage_owner;
-            owner.beginGroupOperation(self.table_name, self.group_id);
+            owner.beginGroupOperation(self.table_name, self.group_id, @src().fn_name);
             errdefer owner.endGroupOperation(self.table_name, self.group_id);
             try self.validateCatalog();
             const path = try metadata_mod.groupDbPathFromReplicaRoot(self.alloc, owner.replica_root_dir, self.group_id);
@@ -20626,12 +20830,14 @@ pub const ProvisionedTableWriteSource = struct {
                 .commit_transaction_with_cancellation = commitTransactionWithCancellation,
                 .commit_batch = commitBatch,
                 .commit_batch_with_cancellation = commitBatchWithCancellation,
+                .commit_identified_batch = commitIdentifiedBatch,
                 .commit_transaction_with_id = commitTransactionWithId,
                 .commit_transaction_with_id_with_cancellation = commitTransactionWithIdAndCancellation,
                 .commit_transaction_with_fresh_id = commitTransactionWithFreshId,
                 .acknowledge_transaction_commit = acknowledgeTransactionCommit,
                 .backup_table = backupTable,
                 .backup_pin_control = backupPinControl,
+                .backup_table_to_location = backupSealedTableToLocation,
                 .restore_table = restoreTable,
                 .begin_restore_lifecycle = beginRestoreLifecycle,
                 .finish_restore_lifecycle = finishRestoreLifecycle,
@@ -20713,7 +20919,7 @@ pub const ProvisionedTableWriteSource = struct {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         if (comptime control_only_storage_sources) {
@@ -20745,7 +20951,7 @@ pub const ProvisionedTableWriteSource = struct {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         if (comptime control_only_storage_sources) {
@@ -20777,7 +20983,7 @@ pub const ProvisionedTableWriteSource = struct {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         if (comptime control_only_storage_sources) {
@@ -20832,7 +21038,7 @@ pub const ProvisionedTableWriteSource = struct {
             if (cancellation.isCancelled()) return error.Canceled;
             const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
             defer alloc.free(path);
-            self.beginGroupOperation(table_name, group_id);
+            self.beginGroupOperation(table_name, group_id, @src().fn_name);
             defer self.endGroupOperation(table_name, group_id);
             var shard_status = if (comptime control_only_storage_sources) blk: {
                 const local_source = self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable;
@@ -21817,7 +22023,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) void {
         const io = self.tableActivityIo();
         self.table_activity_mutex.lockUncancelable(io);
-        self.beginGroupOperationLocked(table_name, group_id, .none, self.batchReadAdmission(owner_entry.group), null) catch unreachable;
+        self.beginGroupOperationLocked(table_name, group_id, .none, self.batchReadAdmission(owner_entry.group), null, @src().fn_name) catch unreachable;
         self.table_activity_mutex.unlock(io);
         defer self.endGroupOperation(table_name, group_id);
 
@@ -22302,14 +22508,42 @@ pub const ProvisionedTableWriteSource = struct {
         return if (owner != null and owner.?.shares_group_owner_with_reads) .shared_owner else .exclusive;
     }
 
+    fn documentBatchAdmission(self: *ProvisionedTableWriteSource, group: GroupBatch, req: db_mod.types.BatchRequest) bool {
+        const local_route = group.route_fence != null and group.route_fence.?.route.execution == .native_local;
+        if ((!local_route and self.raft_batcher != null) or self.hot_standby_async_mirror != null or self.replication_write_gate != null or
+            req.writes.len == 0 or req.sync_level != .write) return false;
+        // Only the ordinary public write shape can overlap. New private
+        // controls automatically fall back to serialized operation admission.
+        inline for (comptime std.meta.fieldNames(db_mod.types.BatchRequest)) |name| {
+            if (comptime !std.mem.eql(u8, name, "writes") and !std.mem.eql(u8, name, "timestamp_ns") and
+                !std.mem.eql(u8, name, "sync_level") and !std.mem.eql(u8, name, "row_policy_database") and
+                !std.mem.eql(u8, name, "row_policy_principal_proof") and !std.mem.eql(u8, name, "row_policy_admitted_at_seconds"))
+            {
+                const value = @field(req, name);
+                switch (@typeInfo(@TypeOf(value))) {
+                    .optional => if (value != null) return false,
+                    .pointer => if (value.len != 0) return false,
+                    else => if (value != @field(db_mod.types.BatchRequest{}, name)) return false,
+                }
+            }
+        }
+        const owner = (if (local_route) self.groupLocalWriteSource() else self.local_write_source) orelse return false;
+        if (!owner.shares_group_owner_with_reads) return false;
+        return if (owner.vtable.concurrent_document_batches) |check| check(owner.ptr) else false;
+    }
+
     fn applyProvisionedGroupBatch(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, table_name: []const u8, group: GroupBatch, req: db_mod.types.BatchRequest, cancellation: db_mod.types.CancellationToken) !void {
         const trace_id = db_mod.types.write_stall_trace.batch(group.writes.items);
         db_mod.types.write_stall_trace.phase(trace_id, "group_admission");
-        const admission = self.batchReadAdmission(group);
+        const admission: GroupReadAdmission = if (self.documentBatchAdmission(group, req)) .document_batch else self.batchReadAdmission(group);
         if (cancellation.ptr == null and self.canCoalesceProvisionedGroupBatch(group, req)) {
             if (self.writeCoalescerActive(table_name, group.group_id)) {
                 try self.enqueueProvisionedGroupBatchCoalesced(alloc, table_name, group, req);
-            } else if (if (admission == .shared_owner) self.tryBeginReadCompatibleGroupOperation(table_name, group.group_id) else self.tryBeginGroupOperation(table_name, group.group_id)) {
+            } else if (switch (admission) {
+                .document_batch => self.tryBeginDocumentBatch(table_name, group.group_id),
+                .shared_owner => self.tryBeginReadCompatibleGroupOperation(table_name, group.group_id, @src().fn_name),
+                .exclusive => self.tryBeginGroupOperation(table_name, group.group_id, @src().fn_name),
+            }) {
                 defer self.endGroupOperation(table_name, group.group_id);
                 try self.applyProvisionedGroupBatchLocked(alloc, table_name, group, req, cancellation);
             } else {
@@ -22347,7 +22581,7 @@ pub const ProvisionedTableWriteSource = struct {
         }
         if (self.localWriteOwnerSource()) |owner| return owner.backupPinControl(alloc, table_name, group_id, request, control);
         if (request != .seal) return try reclaimBackupPinAtGroup(alloc, self.backend_runtime, self.replica_root_dir, group_id, request, control);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
@@ -22361,6 +22595,24 @@ pub const ProvisionedTableWriteSource = struct {
         var db = try openManagedDbForTableGroupWithRuntimeAndHotStandbyWriteGate(alloc, path, self.catalog, table_name, group_id, self.backend_runtime, self.replication_write_gate, self.hot_standby_async_mirror, self.online_source_authority);
         defer db.close();
         return try executeBackupPinControl(alloc, &db, group_id, request, control);
+    }
+
+    fn backupSealedTableToLocation(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        backup_id: []const u8,
+        format: backups_api.BackupFormat,
+        fence: backups_api.TableBackupFence,
+        location_uri: []const u8,
+        connection: []const u8,
+        location: *anyopaque,
+        control: backups_api.BackupOperationControl,
+    ) !?[]backups_api.ShardSnapshot {
+        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        if (control.sealed_handles.len == 0) return null;
+        const routed = self.routed_backup_source orelse return null;
+        return try routed.backupTableToLocation(alloc, table_name, backup_id, format, fence, location_uri, connection, location, control);
     }
 
     pub fn backupTable(
@@ -22377,7 +22629,7 @@ pub const ProvisionedTableWriteSource = struct {
             plan.fence,
             plan.target_group_id,
         )) orelse return null;
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer {
             self.endGroupOperation(table_name, group_id);
         }
@@ -22913,12 +23165,19 @@ pub const ProvisionedTableWriteSource = struct {
         cancellation: db_mod.types.CancellationToken,
     ) !?distributed_txn.CommitOutcome {
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
-        var worker_impl = distributed_txn.LocalTableWriteParticipantWorker.init(self.source());
+        var local_worker = distributed_txn.LocalTableWriteParticipantWorker.init(self.source());
+        // Restore validation stages groups in its private catalog. Use the
+        // local write owner for those groups until the live catalog publishes them.
+        var hosted_worker = if (catalog.ptr == self.catalog.ptr and catalog.vtable == self.catalog.vtable)
+            self.hosted_transaction_worker
+        else
+            null;
+        const worker = if (hosted_worker) |*hosted| hosted.worker() else local_worker.worker();
         const commit_version = try distributed_txn.commitVersion(begin_timestamp);
         return try distributed_txn.executeMultiTableCommitWithOptions(
             alloc,
             catalog,
-            worker_impl.worker(),
+            worker,
             txn_id,
             begin_timestamp,
             commit_version,
@@ -23120,6 +23379,34 @@ pub const ProvisionedTableWriteSource = struct {
         sync_level: db_mod.types.SyncLevel,
         cancellation: db_mod.types.CancellationToken,
     ) !?distributed_txn.CommitOutcome {
+        return self.commitRoutedSingleGroupBatch(alloc, tables, sync_level, cancellation, null);
+    }
+
+    fn commitIdentifiedBatch(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        cancellation: db_mod.types.CancellationToken,
+        identity: @import("antfly_local_sources").api_operation.ShardWriteIdentity,
+    ) !distributed_txn.CommitOutcome {
+        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        if (sync_level != .write or tables.len != 1 or
+            (tables[0].writes.len == 0 and tables[0].deletes.len == 0 and tables[0].transforms.len == 0))
+            return error.IdentifiedBatchUnsupported;
+        try enforceReplicationWriteGateOptional(self.replication_write_gate);
+        return (try self.commitRoutedSingleGroupBatch(alloc, tables, sync_level, cancellation, identity)) orelse
+            error.IdentifiedBatchUnsupported;
+    }
+
+    fn commitRoutedSingleGroupBatch(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        cancellation: db_mod.types.CancellationToken,
+        identity: ?@import("antfly_local_sources").api_operation.ShardWriteIdentity,
+    ) !?distributed_txn.CommitOutcome {
         if (tables.len == 0) return .{ .committed = .{ .participant_count = 0 } };
         if (tables.len != 1) return null;
         const table_req = tables[0];
@@ -23177,7 +23464,12 @@ pub const ProvisionedTableWriteSource = struct {
             .transforms = table_req.transforms,
             .sync_level = sync_level,
         };
-        batcher.batchGroupRoutedWithCancellation(alloc, routing.fenceForRoute(route), table_req.table_name, req, cancellation) catch |err| switch (err) {
+        const fence = routing.fenceForRoute(route);
+        const result = if (identity) |identified| blk: {
+            if (identified.group != route.group_id) return error.TopologyChanged;
+            break :blk batcher.batchGroupIdentified(alloc, fence, table_req.table_name, req, cancellation, identified.id);
+        } else batcher.batchGroupRoutedWithCancellation(alloc, fence, table_req.table_name, req, cancellation);
+        result catch |err| switch (err) {
             error.IntentConflict, error.VersionConflict => return .{ .conflict = boundConflict(table_req, err) },
             else => return err,
         };
@@ -23277,7 +23569,7 @@ pub const ProvisionedTableWriteSource = struct {
             const cache = self.write_cache orelse return error.RowPolicyUnsupported;
             const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
             defer alloc.free(path);
-            self.beginGroupOperation(table_name, group_id);
+            self.beginGroupOperation(table_name, group_id, @src().fn_name);
             defer self.endGroupOperation(table_name, group_id);
             var cached = try self.getOrOpenCachedDbMode(alloc, cache, path, group_id, table_name, .default_async, null, null);
             defer cached.deinit(alloc);
@@ -23300,6 +23592,7 @@ pub const ProvisionedTableWriteSource = struct {
             req,
             .catalog,
             null,
+            null,
         );
     }
 
@@ -23320,6 +23613,7 @@ pub const ProvisionedTableWriteSource = struct {
             req,
             .local_persisted,
             null,
+            null,
         );
     }
 
@@ -23334,6 +23628,21 @@ pub const ProvisionedTableWriteSource = struct {
         req: db_mod.types.BatchRequest,
         entry: db_mod.OrderedApplyReceipt,
     ) !?void {
+        return self.applyPreparedReplicatedBatchGroupLocalWithEvidence(alloc, group_id, table_name, req, entry, null);
+    }
+
+    /// An ordered primary mutation and its receipt commit together. Collect
+    /// evidence on errors only while holding the same physical writer lease.
+    pub fn applyPreparedReplicatedBatchGroupLocalWithEvidence(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        req: db_mod.types.BatchRequest,
+        entry: db_mod.OrderedApplyReceipt,
+        primary_effect_absent: ?*bool,
+    ) !?void {
+        if (primary_effect_absent) |proof| proof.* = false;
         return self.applyReplicatedBatchGroupLocalWithMetadata(
             alloc,
             group_id,
@@ -23341,6 +23650,7 @@ pub const ProvisionedTableWriteSource = struct {
             req,
             .local_persisted,
             entry,
+            primary_effect_absent,
         ) catch |err| return @import("../storage/server_db_adapter.zig").normalizeOrderedApplyError(err);
     }
 
@@ -23369,6 +23679,13 @@ pub const ProvisionedTableWriteSource = struct {
         return err;
     }
 
+    fn certifyAbsentPrimaryEffect(db: *db_mod.DB, req: db_mod.types.BatchRequest, entry: db_mod.OrderedApplyReceipt, evidence: *bool) void {
+        // Only the ordinary row path ties all primary effects to this marker.
+        if (!req.hasOnlyOrdinaryDocumentEffects()) return;
+        const applied = db.orderedMutationAlreadyApplied(entry) catch return;
+        evidence.* = !applied;
+    }
+
     fn applyReplicatedBatchGroupLocalWithMetadata(
         self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
@@ -23377,6 +23694,7 @@ pub const ProvisionedTableWriteSource = struct {
         req: db_mod.types.BatchRequest,
         metadata_source: ReplicatedApplyMetadataSource,
         raft_entry: ?db_mod.OrderedApplyReceipt,
+        primary_effect_absent: ?*bool,
     ) !?void {
         const apply_req = req;
         try @import("antfly_local_sources").storage_db_relational_index_raft_contract.validateBatchRequest(apply_req);
@@ -23471,6 +23789,10 @@ pub const ProvisionedTableWriteSource = struct {
                     },
                 ) catch |err| return mapReplicatedApplyWriterAcquireError(metadata_source, err);
             defer cached.deinit(alloc);
+            errdefer if (primary_effect_absent) |proof| if (raft_entry) |entry| {
+                certifyAbsentPrimaryEffect(cached.db, apply_req, entry, proof);
+            };
+
             const already_applied = if (raft_entry) |entry|
                 cached.db.orderedMutationAlreadyApplied(entry) catch |err| {
                     return normalizeCachedApplyError(err, raft_entry != null, &preserve_writer_on_error);
@@ -23534,6 +23856,10 @@ pub const ProvisionedTableWriteSource = struct {
                     split_identity_namespace,
                 );
             defer db.close();
+            errdefer if (primary_effect_absent) |proof| if (raft_entry) |entry| {
+                certifyAbsentPrimaryEffect(&db, apply_req, entry, proof);
+            };
+
             if (!local_prepared)
                 try validateProvisionedDbIdentityNamespace(alloc, self.catalog, table_name, group_id, &db);
             const already_applied = if (raft_entry) |entry|
@@ -23579,7 +23905,7 @@ pub const ProvisionedTableWriteSource = struct {
         encoded: []const u8,
     ) !void {
         if (comptime control_only_storage_sources) {
-            return try self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, null, 0);
+            return try self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, null, 0, null);
         }
         return try self.installRaftSnapshotGroupLocalLegacy(alloc, group_id, encoded);
     }
@@ -23594,7 +23920,21 @@ pub const ProvisionedTableWriteSource = struct {
     ) !void {
         if (expected_applied_index == 0) return error.InvalidGroupStateSnapshot;
         if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
-        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index);
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index, null);
+    }
+
+    pub fn installNativeRaftImportGroupLocal(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        projection_store: *anyopaque,
+        group_id: u64,
+        cut: u64,
+        origin: [32]u8,
+        encoded: []const u8,
+    ) !void {
+        if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
+        if (cut == 0 or std.mem.allEqual(u8, &origin, 0)) return error.InvalidGroupStateSnapshot;
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, cut, origin);
     }
 
     fn installRaftSnapshotGroupLocalLegacy(
@@ -23750,6 +24090,7 @@ pub const ProvisionedTableWriteSource = struct {
         encoded: []const u8,
         projection_store: ?*anyopaque,
         expected_applied_index: u64,
+        import_origin: ?[32]u8,
     ) !void {
         const snapshot_source = self.storage_snapshot_source orelse return error.StorageKernelSnapshotUnavailable;
         const state = try shard_state_store.GroupStateSnapshotStream.init(encoded);
@@ -23802,6 +24143,7 @@ pub const ProvisionedTableWriteSource = struct {
         var prepared = try snapshot_source.prepare(.{
             .projection_store = projection_store,
             .expected_applied_index = expected_applied_index,
+            .import_origin = import_origin,
             .path = path,
             .table_name = table_name,
             .group_id = group_id,
@@ -23866,7 +24208,7 @@ pub const ProvisionedTableWriteSource = struct {
         table_name: []const u8,
         record: db_mod.ReplicationRecordView,
     ) !void {
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
@@ -23968,7 +24310,7 @@ pub const ProvisionedTableWriteSource = struct {
 
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         if (self.write_cache) |cache| {
@@ -24054,7 +24396,7 @@ pub const ProvisionedTableWriteSource = struct {
         // admission window. Otherwise a split can publish after validation
         // but before this transaction becomes visible to the pending-txn
         // transition fence.
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
         try ensurePreDecisionContextActive(context);
         if (context.restore_staging_scope) |scope| {
@@ -24202,7 +24544,7 @@ pub const ProvisionedTableWriteSource = struct {
                 guarded_admission = try self.acquireRoutedWriteAdmission(alloc, table_name, fence, deadline, context.cancellation);
         }
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
         try ensurePreDecisionContextActive(context);
         if (req.restore_staging_scope != null) {
@@ -24442,7 +24784,7 @@ pub const ProvisionedTableWriteSource = struct {
         txn_id: db_mod.types.TxnId,
     ) !?db_mod.types.TxnStatus {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
         if (comptime control_only_storage_sources) {
             const owner = self.groupLocalWriteSource() orelse
@@ -24544,7 +24886,7 @@ pub const ProvisionedTableWriteSource = struct {
             });
             return {};
         }
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
         if (comptime control_only_storage_sources) {
             const owner = self.groupLocalWriteSource() orelse
@@ -24867,7 +25209,7 @@ pub const ProvisionedTableWriteSource = struct {
         if (group_ids.len == 0) return null;
 
         for (group_ids) |group_id| {
-            self.beginGroupOperation(table_name, group_id);
+            self.beginGroupOperation(table_name, group_id, @src().fn_name);
             {
                 defer self.endGroupOperation(table_name, group_id);
                 const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
@@ -24915,7 +25257,7 @@ pub const ProvisionedTableWriteSource = struct {
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         self.beginTableRequest(table_name);
         defer self.endTableRequest(table_name);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         if (comptime control_only_storage_sources) {
@@ -25279,7 +25621,7 @@ pub const ProvisionedTableWriteSource = struct {
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         self.beginTableRequest(table_name);
         defer self.endTableRequest(table_name);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         lockAtomic(&self.local_db_mutex);
@@ -25358,7 +25700,7 @@ pub const ProvisionedTableWriteSource = struct {
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         self.beginTableRequest(table_name);
         defer self.endTableRequest(table_name);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         lockAtomic(&self.local_db_mutex);
@@ -25438,7 +25780,7 @@ pub const ProvisionedTableWriteSource = struct {
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         self.beginTableRequest(table_name);
         defer self.endTableRequest(table_name);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         lockAtomic(&self.local_db_mutex);
@@ -25517,7 +25859,7 @@ pub const ProvisionedTableWriteSource = struct {
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         self.beginTableRequest(table_name);
         defer self.endTableRequest(table_name);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         lockAtomic(&self.local_db_mutex);
@@ -25588,7 +25930,7 @@ pub const ProvisionedTableWriteSource = struct {
         }
         self.beginTableRequest(table_name);
         defer self.endTableRequest(table_name);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
         const owner_source = self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable;
         return try owner_source.vectorMigrationGroupLocal(alloc, group_id, table_name, request_json);
@@ -25607,7 +25949,7 @@ pub const ProvisionedTableWriteSource = struct {
         }
         self.beginTableRequest(table_name);
         defer self.endTableRequest(table_name);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         return if (comptime control_only_storage_sources) owner_blk: {
@@ -25709,7 +26051,7 @@ pub const ProvisionedTableWriteSource = struct {
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         self.beginTableRequest(table_name);
         defer self.endTableRequest(table_name);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         var result = if (comptime control_only_storage_sources) owner_blk: {
@@ -34315,6 +34657,192 @@ else
 
 const implementation_tests_only = @hasDecl(@import("antfly_source_root"), "implementation_tests_only") and @import("antfly_source_root").implementation_tests_only;
 
+test "cold serving repair yields only to its queued group or upstream scheduling fence" {
+    var source = ProvisionedTableWriteSource.init("/unused", table_catalog.emptyCatalogSource());
+    defer source.deinit();
+    var fence = ProvisionedTableWriteSource.StartupCatchUpYield{ .source = &source, .table_name = "docs", .group_id = 2, .upstream = null };
+    const requested = ProvisionedTableWriteSource.StartupCatchUpYield.requested;
+    _ = source.activityEntryLocked("docs", 1);
+    source.activityEntryLocked("docs", 2).operation_waiters = 1;
+    try std.testing.expect(requested(&fence));
+    fence.group_id = 1;
+    try std.testing.expect(!requested(&fence));
+    var upstream = true;
+    fence.upstream = .{ .ptr = &upstream, .is_requested = struct {
+        fn read(ptr: *anyopaque) bool {
+            const flag: *bool = @ptrCast(@alignCast(ptr));
+            return flag.*;
+        }
+    }.read };
+    try std.testing.expect(requested(&fence));
+    upstream = false;
+    try std.testing.expect(!requested(&fence));
+    source.activityEntryLocked("docs", 1).transition_waiters = 1;
+    try std.testing.expect(requested(&fence));
+}
+
+test "cold serving startup inspection hands the group slot to a queued batch" {
+    const Fixture = struct {
+        source: *ProvisionedTableWriteSource,
+        io: std.Io,
+        workers: std.Io.Group = .init,
+        writer_finished: bool = false,
+
+        fn write(self: *@This()) void {
+            self.source.beginBatchGroupOperation("passages", 7, .none, .shared_owner, null) catch return;
+            defer self.source.endGroupOperation("passages", 7);
+            self.writer_finished = true;
+        }
+        fn batch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.BatchRequest) anyerror!?void {
+            return error.UnexpectedBatch;
+        }
+        fn observe(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: ?[]const u8, _: bool, options: db_mod.types.ArtifactRepairRunOptions, _: bool) anyerror!?table_write_source.LocalStructuralReconcileObservation {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            // Pause before the owner open, after the real group slot is held.
+            try self.workers.concurrent(self.io, write, .{self});
+            for (0..2000) |_| {
+                if (self.source.testingGroupOperationWaiterCount("passages", 7) != 0) break;
+                try self.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            try std.testing.expect(self.source.testingGroupOperationWaiterCount("passages", 7) != 0);
+            const check = options.yield_check orelse return error.MissingWriterYield;
+            try std.testing.expect(check.requested());
+            return .{ .result = .{ .state = .busy } };
+        }
+    };
+    var source = ProvisionedTableWriteSource.init("/unused", table_catalog.emptyCatalogSource());
+    defer source.deinit();
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var fixture = Fixture{ .source = &source, .io = threaded.io() };
+    defer fixture.workers.cancel(fixture.io);
+    source.local_write_source = .{ .ptr = &fixture, .vtable = &.{
+        .batch = Fixture.batch,
+        .reconcile_table_group_local_observed = Fixture.observe,
+    } };
+    const result = try source.catchUpKernelOwnerGroup(std.testing.allocator, 7, "passages", .{});
+    try std.testing.expect(result.busy and result.had_debt);
+    try fixture.workers.await(fixture.io);
+    try std.testing.expect(fixture.writer_finished);
+    const retry = try source.snapshotDeferredStartupCatchUpGroups(std.testing.allocator);
+    defer std.testing.allocator.free(retry);
+    try std.testing.expectEqual(@as(usize, 1), retry.len);
+    try std.testing.expectEqual(@as(u64, 7), retry[0].group_id);
+}
+
+test "cold serving document batch acknowledges during startup preparation" {
+    const Fixture = struct {
+        source: *ProvisionedTableWriteSource,
+        acknowledged: bool = false,
+
+        fn batch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.BatchRequest) !?void {
+            return error.UnexpectedTopLevelBatch;
+        }
+        fn supports(_: *anyopaque) bool {
+            return true;
+        }
+        fn local(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, request: db_mod.types.BatchRequest) !?void {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(u64, 7), group);
+            try std.testing.expectEqualStrings("passages", table);
+            try std.testing.expectEqual(.write, request.sync_level);
+            f.acknowledged = true;
+            return {};
+        }
+        fn detectBlocked(ptr: *const anyopaque) !void {
+            const calls: *usize = @ptrCast(@alignCast(@constCast(ptr)));
+            calls.* += 1;
+            if (calls.* > 1) return error.DocumentWriteBlockedByStartupPreparation;
+        }
+        fn observe(ptr: *anyopaque, a: std.mem.Allocator, group: u64, table: []const u8, _: ?[]const u8, _: bool, options: db_mod.types.ArtifactRepairRunOptions, _: bool) anyerror!?table_write_source.LocalStructuralReconcileObservation {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            // Keep preparation on the stack until the foreground batch returns.
+            // The cancellation probe makes an admission regression fail immediately.
+            var foreground: GroupBatch = .{ .group_id = group };
+            defer foreground.deinit(a);
+            try foreground.writes.append(a, .{ .key = "last-ack", .value = "{}" });
+            const publication = options.startup_publication orelse return error.MissingGroupPublicationFence;
+            const cold_open = publication.cold_open orelse return error.MissingColdOpenFence;
+            {
+                try std.testing.expect(cold_open.try_begin(publication.ptr));
+                defer cold_open.end(publication.ptr);
+                try std.testing.expect(!f.source.tryBeginGroupOperation(table, group, @src().fn_name));
+                var open_checks: usize = 0;
+                try f.source.applyProvisionedGroupBatch(a, table, foreground, .{ .writes = foreground.writes.items, .sync_level = .write }, .{ .ptr = &open_checks, .check_fn = detectBlocked });
+                try std.testing.expect(f.acknowledged);
+            }
+            f.acknowledged = false;
+            var checks: usize = 0;
+            try f.source.applyProvisionedGroupBatch(a, table, foreground, .{ .writes = foreground.writes.items, .sync_level = .write }, .{ .ptr = &checks, .check_fn = detectBlocked });
+            try std.testing.expect(f.acknowledged);
+            try std.testing.expect(publication.try_begin(publication.ptr));
+            try std.testing.expect(!f.source.tryBeginDocumentBatch(table, group));
+            return .{ .result = .{ .state = .complete } };
+        }
+    };
+    var source = ProvisionedTableWriteSource.init("/unused", table_catalog.emptyCatalogSource());
+    defer source.deinit();
+    var f = Fixture{ .source = &source };
+    source.local_write_source = .{ .ptr = &f, .shares_group_owner_with_reads = true, .stages_startup_reconciliation = true, .vtable = &.{
+        .batch = Fixture.batch,
+        .batch_group_local = Fixture.local,
+        .concurrent_document_batches = Fixture.supports,
+        .reconcile_table_group_local_observed = Fixture.observe,
+    } };
+    _ = try source.catchUpKernelOwnerGroup(std.testing.allocator, 7, "passages", .{});
+    try std.testing.expect(f.acknowledged);
+}
+
+test "cold serving same group document batch proceeds during another batch's source wait" {
+    const Fixture = struct {
+        source: *ProvisionedTableWriteSource,
+        completed: usize = 0,
+
+        fn supports(_: *anyopaque) bool {
+            return true;
+        }
+        fn batch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.BatchRequest) !?void {
+            return error.UnexpectedTopLevelBatch;
+        }
+        fn local(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table: []const u8, req: db_mod.types.BatchRequest) !?void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (std.mem.eql(u8, req.writes[0].key, "vector")) {
+                // Keep this invocation on the stack as a deferred prepare does.
+                var inner: GroupBatch = .{ .group_id = group_id };
+                defer inner.deinit(alloc);
+                try inner.writes.append(alloc, .{ .key = "document", .value = "{}" });
+                var checks: usize = 0;
+                try self.source.applyProvisionedGroupBatch(alloc, table, inner, .{ .writes = inner.writes.items }, .{ .ptr = &checks, .check_fn = cancelIfBlocked });
+                try std.testing.expectEqual(@as(usize, 1), self.completed);
+                try std.testing.expect(!self.source.tryBeginGroupOperation(table, group_id, @src().fn_name));
+            }
+            self.completed += 1;
+            return {};
+        }
+        fn cancelIfBlocked(ptr: *const anyopaque) !void {
+            const checks: *usize = @ptrCast(@alignCast(@constCast(ptr)));
+            checks.* += 1;
+            if (checks.* > 1) return error.SecondDocumentBlocked;
+        }
+    };
+    const a = std.testing.allocator;
+    var source = ProvisionedTableWriteSource.init("/unused", table_catalog.emptyCatalogSource());
+    defer source.deinit();
+    var fixture = Fixture{ .source = &source };
+    source.local_write_source = .{ .ptr = &fixture, .shares_group_owner_with_reads = true, .vtable = &.{
+        .batch = Fixture.batch,
+        .batch_group_local = Fixture.local,
+        .concurrent_document_batches = Fixture.supports,
+    } };
+    var outer: GroupBatch = .{ .group_id = 7 };
+    defer outer.deinit(a);
+    try outer.writes.append(a, .{ .key = "vector", .value = "{}" });
+    try source.applyProvisionedGroupBatch(a, "docs", outer, .{ .writes = outer.writes.items }, .none);
+    try std.testing.expectEqual(@as(usize, 2), fixture.completed);
+    try std.testing.expect(source.tryBeginGroupOperation("docs", 7, @src().fn_name));
+    source.endGroupOperation("docs", 7);
+}
+
 test "cold serving write admission with a pinned reader and queued transition" {
     const Probe = struct {
         calls: usize = 0,
@@ -34331,7 +34859,7 @@ test "cold serving write admission with a pinned reader and queued transition" {
     var probe: Probe = .{};
     const token: db_mod.types.CancellationToken = .{ .ptr = &probe, .check_fn = Probe.check };
     try source.beginBatchGroupOperation("docs", 7001, token, .shared_owner, null);
-    try std.testing.expect(!source.tryBeginReadCompatibleGroupOperation("docs", 7001));
+    try std.testing.expect(!source.tryBeginReadCompatibleGroupOperation("docs", 7001, @src().fn_name));
     source.endGroupOperation("docs", 7001);
     probe.calls = 0;
     try std.testing.expectError(error.Canceled, source.beginBatchGroupOperation("docs", 7001, token, .exclusive, null));
@@ -34955,10 +35483,11 @@ fn consumerTests() type {
                     .{},
                     .local_persisted,
                     null,
+                    null,
                 ));
                 // Failed dispatch must release admission so a structural
                 // operation can retry once the owner becomes available.
-                try std.testing.expect(source.tryBeginGroupOperation("docs", 7001));
+                try std.testing.expect(source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
                 source.endGroupOperation("docs", 7001);
             }
         }
@@ -36458,7 +36987,7 @@ fn consumerTests() type {
             var source = ProvisionedTableWriteSource.init("/tmp/unused-antfly-runtime-snapshot-active", NoCatalog.iface());
             source.runtime_status_cache = &snapshot_cache;
 
-            source.beginGroupOperation("docs", 7001);
+            source.beginGroupOperation("docs", 7001, @src().fn_name);
             defer source.endGroupOperation("docs", 7001);
 
             var statuses = (try source.source().localRuntimeStatuses(alloc, "docs")).?;
@@ -36597,7 +37126,7 @@ fn consumerTests() type {
             var source = ProvisionedTableWriteSource.init("/tmp/unused-antfly-runtime-snapshot-active-sibling", NoCatalog.iface());
             source.runtime_status_cache = &snapshot_cache;
 
-            source.beginGroupOperation("docs", 7001);
+            source.beginGroupOperation("docs", 7001, @src().fn_name);
             defer source.endGroupOperation("docs", 7001);
 
             var statuses = (try source.source().localRuntimeStatuses(alloc, "docs")).?;
@@ -37018,10 +37547,10 @@ fn consumerTests() type {
             };
 
             var source = ProvisionedTableWriteSource.init("/tmp/unused-antfly-table-activity", NoCatalog.iface());
-            source.beginGroupOperation("docs", 7001);
+            source.beginGroupOperation("docs", 7001, @src().fn_name);
             defer source.endGroupOperation("docs", 7001);
 
-            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
         }
 
         test "provisioned table transition activity excludes writers but preserves reads" {
@@ -37041,7 +37570,7 @@ fn consumerTests() type {
             var transition = source.beginGroupTransitionActivity("docs", 7001);
             defer transition.deinit();
 
-            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             try std.testing.expect(source.hasReadBlockingActivityBestEffort("docs", 7001));
             transition.allowReads();
             try std.testing.expect(!source.hasReadBlockingActivityBestEffort("docs", 7001));
@@ -37157,11 +37686,11 @@ fn consumerTests() type {
             var source = ProvisionedTableWriteSource.init("/tmp/unused-antfly-restore-lifecycle-activity", NoCatalog.iface());
             source.beginRestoreLifecycleActivity("docs");
 
-            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             try std.testing.expect(!source.tryBeginStructuralTableActivity("docs"));
 
             source.endRestoreLifecycleActivity("docs");
-            try std.testing.expect(source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             source.endGroupOperation("docs", 7001);
         }
 
@@ -37348,14 +37877,14 @@ fn consumerTests() type {
             const claimed = try caller.source().beginRestoreLifecycle("docs");
             try std.testing.expect(claimed);
 
-            try std.testing.expect(!caller.tryBeginGroupOperation("docs", 7001));
-            try std.testing.expect(!owner.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(!caller.tryBeginGroupOperation("docs", 7001, @src().fn_name));
+            try std.testing.expect(!owner.tryBeginGroupOperation("docs", 7001, @src().fn_name));
 
             caller.source().finishRestoreLifecycle("docs");
 
-            try std.testing.expect(caller.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(caller.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             caller.endGroupOperation("docs", 7001);
-            try std.testing.expect(owner.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(owner.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             owner.endGroupOperation("docs", 7001);
         }
 
@@ -37415,7 +37944,7 @@ fn consumerTests() type {
             var activity = source.readPreparation().beginRead("docs", .general).?;
             defer activity.deinit();
 
-            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             try std.testing.expect(source.hasReadBlockingActivityBestEffort("docs", 7001));
         }
 
@@ -37461,7 +37990,7 @@ fn consumerTests() type {
             // A queued transition waits for this read; the read can itself
             // be waiting for a committed entry. Preserve ordinary queue
             // priority without fencing that entry behind its own reader.
-            try std.testing.expect(!source.tryBeginReadCompatibleGroupOperation("docs", 7001));
+            try std.testing.expect(!source.tryBeginReadCompatibleGroupOperation("docs", 7001, @src().fn_name));
             try std.testing.expect(source.tryBeginReplicatedApplyOperation("docs", 7001, null));
             defer source.endGroupOperation("docs", 7001);
             try std.testing.expect(!source.tryBeginReplicatedApplyOperation("docs", 7001, null));
@@ -37510,7 +38039,7 @@ fn consumerTests() type {
             };
 
             var source = ProvisionedTableWriteSource.init("/tmp/unused-antfly-structural-reconcile-maintenance", NoCatalog.iface());
-            try std.testing.expect(source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             source.reserveStructuralReconcileActivity("docs");
             // Work admitted before the reservation must be able to drain; the
             // reconcile worker waits for that request at its table-level handoff.
@@ -37521,11 +38050,11 @@ fn consumerTests() type {
             try std.testing.expect(source.tryBeginGroupRefreshActivity("docs", 7001) == null);
             // The reconcile owner uses the explicitly read-compatible path to advance
             // one bounded shard quantum while its table reservation remains active.
-            try std.testing.expect(source.tryBeginReadCompatibleGroupOperation("docs", 7001));
+            try std.testing.expect(source.tryBeginReadCompatibleGroupOperation("docs", 7001, @src().fn_name));
             source.endGroupOperation("docs", 7001);
             source.endStructuralReconcileActivity("docs");
 
-            try std.testing.expect(source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             source.endGroupOperation("docs", 7001);
             var refresh = source.tryBeginGroupRefreshActivity("docs", 7001) orelse return error.TestUnexpectedResult;
             refresh.deinit();
@@ -38936,7 +39465,7 @@ fn consumerTests() type {
             );
             defer source.deinit();
 
-            try std.testing.expect(source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             defer source.endGroupOperation("docs", 7001);
             var request = ProvisionedTableWriteSource.StructuralReconcileRequest{
                 .table_name = try alloc.dupe(u8, "docs"),
@@ -39191,7 +39720,7 @@ fn consumerTests() type {
             };
 
             var source = ProvisionedTableWriteSource.init("/tmp/unused-antfly-group-blocks-read-request", NoCatalog.iface());
-            source.beginGroupOperation("docs", 7001);
+            source.beginGroupOperation("docs", 7001, @src().fn_name);
             var group_active = true;
             errdefer if (group_active) source.endGroupOperation("docs", 7001);
 
@@ -39223,7 +39752,7 @@ fn consumerTests() type {
             try std.testing.expect(!source.tryBeginStructuralTableActivity("docs"));
             try std.testing.expect(source.tryBeginStructuralTableActivity("unrelated"));
             source.endStructuralTableActivity("unrelated");
-            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
         }
 
         test "provisioned runtime status inspection remains available during structural transition" {
@@ -39282,10 +39811,10 @@ fn consumerTests() type {
             _ = forwarding.withLocalWriteOwner(&owner);
 
             var activity = forwarding.readPreparation().beginRead("docs", .general).?;
-            try std.testing.expect(!owner.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(!owner.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             activity.deinit();
 
-            try std.testing.expect(owner.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(owner.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             owner.endGroupOperation("docs", 7001);
         }
 
@@ -39348,10 +39877,10 @@ fn consumerTests() type {
             };
 
             var source = ProvisionedTableWriteSource.init("/tmp/unused-antfly-table-activity-different-groups", NoCatalog.iface());
-            source.beginGroupOperation("docs", 7001);
+            source.beginGroupOperation("docs", 7001, @src().fn_name);
             defer source.endGroupOperation("docs", 7001);
 
-            try std.testing.expect(source.tryBeginGroupOperation("docs", 7002));
+            try std.testing.expect(source.tryBeginGroupOperation("docs", 7002, @src().fn_name));
             source.endGroupOperation("docs", 7002);
         }
 
@@ -39378,7 +39907,7 @@ fn consumerTests() type {
             };
 
             var source = ProvisionedTableWriteSource.init("/tmp/unused-antfly-group-activity", NoCatalog.iface());
-            source.beginGroupOperation("docs", 7001);
+            source.beginGroupOperation("docs", 7001, @src().fn_name);
             defer source.endGroupOperation("docs", 7001);
 
             try std.testing.expect(source.hasGroupActivityBestEffort("docs", 7001));
@@ -40348,7 +40877,7 @@ fn consumerTests() type {
 
             // Model a repair slice that already owns the group. Drop must publish its
             // cancellation fence before it waits for this activity to drain.
-            source.beginGroupOperation("docs", 7001);
+            source.beginGroupOperation("docs", 7001, @src().fn_name);
             var group_operation_active = true;
 
             var worker = DropWorker{ .source = &source };
@@ -43660,7 +44189,7 @@ fn implementationTests() type {
             source.beginStructuralReconcileActivity("docs");
             defer source.endStructuralReconcileActivity("docs");
 
-            try std.testing.expect(source.tryBeginReadCompatibleGroupOperation("docs", 7001));
+            try std.testing.expect(source.tryBeginReadCompatibleGroupOperation("docs", 7001, @src().fn_name));
             defer source.endGroupOperation("docs", 7001);
             try std.testing.expect(!source.hasReadBlockingActivityBestEffort("docs", 7001));
 
@@ -54904,7 +55433,7 @@ fn implementationTests() type {
                 release: std.atomic.Value(bool) = .init(false),
 
                 fn run(self: *@This()) void {
-                    self.source.beginGroupOperation("docs", 7001);
+                    self.source.beginGroupOperation("docs", 7001, @src().fn_name);
                     defer self.source.endGroupOperation("docs", 7001);
                     self.entered.store(true, .release);
                     while (!self.release.load(.acquire)) std.atomic.spinLoopHint();
@@ -54912,7 +55441,7 @@ fn implementationTests() type {
             };
 
             var source = ProvisionedTableWriteSource.init("/tmp/unused-antfly-resident-write-read-liveness", NoCatalog.iface());
-            source.beginGroupOperation("docs", 7001);
+            source.beginGroupOperation("docs", 7001, @src().fn_name);
             var operation_active = true;
             defer if (operation_active) source.endGroupOperation("docs", 7001);
 
@@ -54944,7 +55473,7 @@ fn implementationTests() type {
             // until the queued writer acquires the group.
             source.allowGroupOperationReads("docs", 7001);
             while (!worker.entered.load(.acquire)) std.atomic.spinLoopHint();
-            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
 
             worker.release.store(true, .release);
             source.endGroupOperation("docs", 7001);
@@ -54978,7 +55507,7 @@ fn implementationTests() type {
             };
 
             var source = ProvisionedTableWriteSource.init("/tmp/unused-antfly-group-transition-fairness", NoCatalog.iface());
-            source.beginGroupOperation("docs", 7001);
+            source.beginGroupOperation("docs", 7001, @src().fn_name);
             var operation_active = true;
             defer if (operation_active) source.endGroupOperation("docs", 7001);
 
@@ -54992,7 +55521,7 @@ fn implementationTests() type {
 
             source.endGroupOperation("docs", 7001);
             operation_active = false;
-            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             while (!worker.entered.load(.acquire)) std.atomic.spinLoopHint();
         }
 
@@ -55276,7 +55805,7 @@ fn implementationTests() type {
             // work ends. Exercise the exact production predicate synchronously: a
             // thread-based reproduction of the old cycle cannot be canceled because
             // admission waits are deliberately uninterruptible.
-            source.beginGroupOperation("docs", 7001);
+            source.beginGroupOperation("docs", 7001, @src().fn_name);
             var synthetic_waiter_active = false;
             defer {
                 const activity_io = source.tableActivityIo();
@@ -55427,7 +55956,7 @@ fn implementationTests() type {
                 release: std.atomic.Value(bool) = .init(false),
 
                 fn run(self: *@This()) void {
-                    self.source.beginGroupOperation("docs", 7001);
+                    self.source.beginGroupOperation("docs", 7001, @src().fn_name);
                     defer self.source.endGroupOperation("docs", 7001);
                     self.entered.store(true, .release);
                     while (!self.release.load(.acquire)) std.atomic.spinLoopHint();
@@ -55777,7 +56306,7 @@ fn implementationTests() type {
                     if (!clear_observed) return;
 
                     self.final_publications += 1;
-                    if (self.source.tryBeginGroupOperation("docs", 7001)) {
+                    if (self.source.tryBeginGroupOperation("docs", 7001, @src().fn_name)) {
                         self.competing_admissions += 1;
                         self.source.endGroupOperation("docs", 7001);
                     }
@@ -65589,7 +66118,7 @@ fn implementationTests() type {
 
             var read_activity = source.readPreparation().beginRead("docs", .general).?;
             defer read_activity.deinit();
-            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
 
             startup_cache.lockOpenMutex();
             defer startup_cache.unlockOpenMutex();

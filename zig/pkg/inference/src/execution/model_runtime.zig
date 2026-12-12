@@ -759,6 +759,9 @@ pub const PrefillRequest = struct {
     /// prefill write.
     max_inflight_tokens: usize = 0,
     allow_swa_ring: bool = false,
+    /// Optional admitted token capacity for a fresh prefill's device backing.
+    /// Does not publish future pages or change the logical KV length.
+    kv_backing_capacity_hint: usize = 0,
     /// The caller discards this intermediate prefill output. A backend may
     /// omit logits and a suffix proven to have no independent KV effects.
     /// Unsupported backends can retain the ordinary complete computation.

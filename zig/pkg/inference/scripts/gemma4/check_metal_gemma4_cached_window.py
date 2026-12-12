@@ -42,9 +42,9 @@ def logits(
     # The ordinary raw prompt contributes one BOS. Each following " sky" is
     # one token in the E-series vocabulary. Verify this with the actual model.
     count = 2 if forced is not None else 1
-    env = {"TERMITE_METAL_DUMP_GENERATE_LOGITS_F32": str(out)}
+    env = {"ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32": str(out)}
     if forced is not None:
-        env["TERMITE_METAL_TEACHER_FORCE_TOKEN_IDS"] = f"{forced},{forced}"
+        env["ANTFLY_METAL_TEACHER_FORCE_TOKEN_IDS"] = f"{forced},{forced}"
     output, _ = run_logged(
         [
             str(binary),

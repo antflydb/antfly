@@ -59,7 +59,7 @@ def main():
                 actual = buffer(rows * dim, half=True)
                 torch.cuda.synchronize()
                 gpu.launch(
-                    "termite_layer_norm_f32",
+                    "antfly_layer_norm_f32",
                     (rows, 1),
                     256,
                     *map(pointer, (norm, x, gamma, beta)),
@@ -68,7 +68,7 @@ def main():
                     1e-6,
                 )
                 gpu.launch(
-                    "termite_f32_to_bf16",
+                    "antfly_f32_to_bf16",
                     ((rows * dim + 255) // 256, 1),
                     256,
                     pointer(expected),
@@ -104,7 +104,7 @@ def main():
                 saved = [t.clone() for t in (projected, bias)]
                 torch.cuda.synchronize()
                 gpu.launch(
-                    "termite_add_bias_rows_f32",
+                    "antfly_add_bias_rows_f32",
                     ((rows * wide + 255) // 256, 1),
                     256,
                     pointer(biased),
@@ -113,7 +113,7 @@ def main():
                     wide,
                 )
                 gpu.launch(
-                    "termite_elementwise_f32",
+                    "antfly_elementwise_f32",
                     ((rows * wide + 255) // 256, 1),
                     256,
                     pointer(activated),
@@ -123,7 +123,7 @@ def main():
                     3,
                 )
                 gpu.launch(
-                    "termite_f32_to_bf16",
+                    "antfly_f32_to_bf16",
                     ((rows * wide + 255) // 256, 1),
                     256,
                     pointer(gold),
@@ -157,7 +157,7 @@ def main():
                 destination = projection.clone()
                 torch.cuda.synchronize()
                 gpu.launch(
-                    "termite_add_bias_rows_f32",
+                    "antfly_add_bias_rows_f32",
                     ((rows * dim + 255) // 256, 1),
                     256,
                     pointer(biased_out),
@@ -166,7 +166,7 @@ def main():
                     dim,
                 )
                 gpu.launch(
-                    "termite_elementwise_f32",
+                    "antfly_elementwise_f32",
                     ((rows * dim + 255) // 256, 1),
                     256,
                     *map(pointer, (wanted, residual, biased_out)),

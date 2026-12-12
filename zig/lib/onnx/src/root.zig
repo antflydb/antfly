@@ -15,8 +15,8 @@
 
 // ONNX model parser and graph converter for inference.
 //
-// Parses ONNX protobuf models and converts them into termite's native
-// Graph IR, enabling execution on any termite backend (BLAS, MLX,
+// Parses ONNX protobuf models and converts them into the ml
+// Graph IR, enabling execution on any Antfly Inference backend (BLAS, MLX,
 // PJRT) without ONNX Runtime.
 //
 // Usage:
@@ -25,7 +25,7 @@
 //   defer model.deinit();
 //   var result = try model.convertToGraph(allocator);
 //   defer result.deinit(allocator);
-//   // result.graph is a termite Graph ready for execution
+//   // result.graph is an ml Graph ready for execution
 
 pub const proto = @import("onnx_data").proto;
 pub const attrs = @import("attrs.zig");

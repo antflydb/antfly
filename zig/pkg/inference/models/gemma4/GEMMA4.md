@@ -174,23 +174,23 @@ current model-level token-parity and runtime evidence is checked in:
   correction/bonus materialization and target-activation reuse.
 - `ANTFLY_GEMMA4_MTP_ACCEPT_BONUS=1` enables Metal bonus-token acceptance;
   CUDA and native retain their inherited default.
-- `TERMITE_METAL_ENABLE_GEMMA4_MTP_VERIFY_TAIL_FRAME=1` enables the prepared
+- `ANTFLY_METAL_ENABLE_GEMMA4_MTP_VERIFY_TAIL_FRAME=1` enables the prepared
   verify-tail LM-head/argmax frame.
-- `TERMITE_METAL_ENABLE_DONATED_SLOT_ATTENTION_ON_FRAME=1` enables direct
+- `ANTFLY_METAL_ENABLE_DONATED_SLOT_ATTENTION_ON_FRAME=1` enables direct
   donated-KV slot attention on the draft frame. The inherited
-  `TERMITE_METAL_DISABLE_DONATED_SLOT_ATTENTION=1` remains the master rollback.
-- `TERMITE_METAL_ENABLE_Q6_K_R2_REDUCE=1` and
-  `TERMITE_METAL_ENABLE_SMALL_ROWS_NORM_REDUCE=1` enable the small-row MTP
+  `ANTFLY_METAL_DISABLE_DONATED_SLOT_ATTENTION=1` remains the master rollback.
+- `ANTFLY_METAL_ENABLE_Q6_K_R2_REDUCE=1` and
+  `ANTFLY_METAL_ENABLE_SMALL_ROWS_NORM_REDUCE=1` enable the small-row MTP
   verify kernels. Their corresponding `DISABLE_` variables override opt-ins.
-- `TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_SMALL_BATCH=1` enables the
+- `ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_SMALL_BATCH=1` enables the
   rows-2-to-8 shared-read gate/up kernel; its `DISABLE_` variable overrides it.
 - `ANTFLY_GEMMA4_MTP_ENABLE_METAL_PREFILL_HIDDEN_CAPTURE=1` enables the
   prepared-tail prefill/hidden-state handoff; its `DISABLE_` variable overrides
   it.
 
 The hand-written Metal chunked flash-prefill path is enabled with
-`TERMITE_METAL_ENABLE_PREFILL_SG_ATTENTION=1`; its contiguous direct K/V load
-requires `TERMITE_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD=1`. Both passed the E4B
+`ANTFLY_METAL_ENABLE_PREFILL_SG_ATTENTION=1`; its contiguous direct K/V load
+requires `ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD=1`. Both passed the E4B
 long-prompt token gate, but remain opt-in because the Metal runtime switch is
 process-wide rather than scoped to the loaded model. Their matching `DISABLE_`
 variables remain rollback overrides.
@@ -198,29 +198,29 @@ variables remain rollback overrides.
 The baseline M4 Metal path also has three independently reversible policies:
 
 - Sliding-window attention clamps the generated flash kernel's K/V scan to the
-  live window by default. `TERMITE_METAL_DISABLE_SWA_SCAN_CLAMP=1` restores the
+  live window by default. `ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP=1` restores the
   full logical-history scan. The choice is captured once when each Metal
   runtime is created, so concurrent model runtimes cannot race on policy state.
 - Prepared single-token decode frames use retained-reference command buffers
-  on qualified Apple M4 devices. `TERMITE_METAL_DISABLE_FAST_PREPARED_FRAME=1`
+  on qualified Apple M4 devices. `ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME=1`
   restores the diagnostic-safe command-buffer path, and
-  `TERMITE_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS=1` forces that path whenever
+  `ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS=1` forces that path whenever
   profiling or debugging requires it.
 - Q4_0 row-one matvec dispatch selects a device/shape-qualified threadgroup
-  portfolio. `TERMITE_METAL_Q4_0_MMV_VARIANT=auto|legacy|nr4-nsg2|nr8-nsg2|nr4-nsg4|nr8-nsg4`
+  portfolio. `ANTFLY_METAL_Q4_0_MMV_VARIANT=auto|legacy|nr4-nsg2|nr8-nsg2|nr4-nsg4|nr8-nsg4`
   provides deterministic qualification overrides, while
-  `TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO=1` is the master rollback to the
+  `ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO=1` is the master rollback to the
   legacy selector.
 
 Singleton intermediate Gemma 4 prefill chunks use the planned Metal frame by
-default. `TERMITE_METAL_DISABLE_SINGLETON_SCHEDULED_PREFILL_FRAME=1` restores
+default. `ANTFLY_METAL_DISABLE_SINGLETON_SCHEDULED_PREFILL_FRAME=1` restores
 the scheduled mixed-context path for diagnosis. Final logits and MTP hidden
 capture never use the planned intermediate-chunk frame.
 
 The typed KV policy stores Gemma 4 sliding-attention layers in a fixed Metal
 ring while global-attention layers retain full KV history. The ring is disabled
 for prompt-cache requests, cache compaction, and non-paged attention;
-`TERMITE_METAL_DISABLE_SPLIT_SWA_KV_RING=1` is the master rollback while the
+`ANTFLY_METAL_DISABLE_SPLIT_SWA_KV_RING=1` is the master rollback while the
 long-context rollout gate remains experimental.
 
 The drafter must use the same tokenizer vocabulary and special token ids as the
@@ -228,24 +228,24 @@ target. Speculative decoding is currently native text-only generation; it is not
 enabled for multimodal prompts or the ONNX direct path.
 
 The Metal pipelined decode frame and the Q4_0 pair-activation gate/up fusion
-are both default-on for M4-qualified devices (`TERMITE_METAL_DISABLE_PIPELINED_DECODE_FRAME=1`
-and `TERMITE_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION=1` are their rollbacks).
+are both default-on for M4-qualified devices (`ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME=1`
+and `ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION=1` are their rollbacks).
 The Metal decode split-GQA attention floor (below which every layer falls back
 to the serial `paged_1x` kernel) is a per-model, topology-qualified default
-read once at decode-runtime creation from `TERMITE_METAL_DECODE_GQA_SPLIT_MIN_KV`
+read once at decode-runtime creation from `ANTFLY_METAL_DECODE_GQA_SPLIT_MIN_KV`
 (an invalid or zero override falls back to the model default; the full
-rollback is `TERMITE_METAL_DISABLE_DECODE_GQA_SPLIT`): Gemma4 E2B (8 query
+rollback is `ANTFLY_METAL_DISABLE_DECODE_GQA_SPLIT`): Gemma4 E2B (8 query
 heads / 1 KV head) defaults to 192 tokens because lower floors change the
 generated stream; Gemma4 E4B (8 query heads / 2 KV heads) defaults to 32
 tokens; qualified A4B geometries default to 32 tokens with the model-specific
-`TERMITE_METAL_DISABLE_A4B_DECODE_GQA_SPLIT` rollback.
+`ANTFLY_METAL_DISABLE_A4B_DECODE_GQA_SPLIT` rollback.
 
 On Apple M4-family devices, E2B local flash prefill, aligned Q4_0
 projections, fused Q4_0 gate/up, and resident nucleus sampling are also
 default-on; their eligibility rules and rollbacks are in
 [METAL.md, M4 Serving Defaults](../../METAL.md#m4-serving-defaults).
 
-`TERMITE_METAL_ENABLE_LM_HEAD_Q4_REPACK=q4_k` remains an explicit diagnostic
+`ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK=q4_k` remains an explicit diagnostic
 opt-in, not a default: a pinned live-logit quality campaign keeps failing the
 99% top-1-agreement gate despite a real ~3-5% decode win, so it is not
 promoted. Repacking the LM head to Q4_0 specifically is refuted outright — a
@@ -692,7 +692,7 @@ path.
   the same campaign, and the watchdog protocol
   (`scripts/perf_watchdog_experiment.sh`, one experiment per boot, ≥300 s soak)
   for barrier/concurrency changes.
-- Never use `TERMITE_METAL_TRACE_FRAME_LIFECYCLE` for absolute short-frame
+- Never use `ANTFLY_METAL_TRACE_FRAME_LIFECYCLE` for absolute short-frame
   numbers, only for span structure: per-frame stderr lands on the critical
   path and distorted short-context runs badly (48.5 vs 84.6 tok/s median)
   ([history](../../../../../docs/design/inference/history/gemma4/metal-perf-plan.md)).
@@ -738,14 +738,14 @@ Ranked; each item needs the gates above and a rollback env.
 1. **Boundary-cost calibration and byte census** (next bounded experiment):
    sweep `metal_q4_0_linear` over ops-per-frame for serial and concurrent
    encoders, capture one production E2B frame in Instruments
-   (`TERMITE_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS=1`), and settle
+   (`ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS=1`), and settle
    streamed bytes/token from the GGUF tensor table. The result chooses between
    items 2 and 3.
 2. **A3 Q4_0 scales-plane/interleave relayout**: bit-exact replay spike first
    (promotion floor ≥1.15× kernel-level), then production MMV/pair kernels on
    a per-slot layout tag with staging-time repack.
 3. **Concurrent planned dispatch with hazard-aware reorder**
-   (`TERMITE_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH`): conservative
+   (`ANTFLY_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH`): conservative
    range-tracked barriers first, then consume the DAG `wave_index` to merge
    independent spans; watchdog-class.
 4. **Dispatch-count fusion** (re-priced after item 3): Q4_0 fused-QKV epilogue
@@ -755,7 +755,7 @@ Ranked; each item needs the gates above and a rollback env.
    fallback.
 6. Longer-horizon levers from the original plan that remain open (already
    shipped: Q8_0 staging of `per_layer_model_proj` with
-   `TERMITE_METAL_DISABLE_PLE_MODEL_PROJ_Q8` rollback, render/tokenize once per
+   `ANTFLY_METAL_DISABLE_PLE_MODEL_PROJ_Q8` rollback, render/tokenize once per
    request, single JSON body parse, one-write SSE frames, and split-GQA
    below-floor telemetry):
    - Make layer-spec cache misses loud: `fillLayerSpecsCached`

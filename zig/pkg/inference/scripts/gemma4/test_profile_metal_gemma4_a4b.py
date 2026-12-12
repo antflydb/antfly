@@ -67,9 +67,9 @@ class A4BProfileParserTest(unittest.TestCase):
             f"metal_stage_detail_ns: regime=decode layer=15 frame_gpu={frame_gpu} "
             f"{components}\n"
             "metal_dispatch_profile_pipeline: rank=0 dispatches=30 threadgroups=1 "
-            "threads=0 grid_items=1 label=termite_q4_0_linear_id_a4b_gate_up\n"
+            "threads=0 grid_items=1 label=antfly_q4_0_linear_id_a4b_gate_up\n"
             "metal_dispatch_profile_pipeline: rank=1 dispatches=30 threadgroups=1 "
-            "threads=0 grid_items=1 label=termite_q4_0_linear_id_a4b_down\n"
+            "threads=0 grid_items=1 label=antfly_q4_0_linear_id_a4b_down\n"
         )
 
     @staticmethod
@@ -78,12 +78,12 @@ class A4BProfileParserTest(unittest.TestCase):
             "metal_roofline_op: schema=antfly.metal_roofline_op.v1 regime=decode "
             "frame=8 layer=0 layer_kind=local kv_position=29 op=attention_q "
             "shape=1x2816x4096 gpu_ns=600 logical_bytes=6000 dispatches=1 "
-            "pipeline=termite_q4_0_linear_1x_reduce barrier_before=0 "
+            "pipeline=antfly_q4_0_linear_1x_reduce barrier_before=0 "
             "barrier_after=1 barrier_scope=encoder barrier_reason=dependency\n"
             "metal_roofline_op: schema=antfly.metal_roofline_op.v1 regime=decode "
             "frame=8 layer=5 layer_kind=global kv_position=29 op=attention_q_global "
             "shape=1x2816x8192 gpu_ns=300 logical_bytes=6000 dispatches=1 "
-            "pipeline=termite_q4_0_linear_1x_reduce barrier_before=0 "
+            "pipeline=antfly_q4_0_linear_1x_reduce barrier_before=0 "
             "barrier_after=0 barrier_scope=none barrier_reason=none source=capture\n"
             "metal_roofline_frame: schema=antfly.metal_roofline_frame.v1 regime=decode "
             f"frame=8 frame_gpu_ns={frame_gpu} unattributed_gpu_ns={unattributed} "
@@ -128,16 +128,17 @@ class A4BProfileParserTest(unittest.TestCase):
         metal_source = (
             SCRIPT_DIR.parents[1] / "src" / "backends" / "metal_kernels.m"
         ).read_text()
-        zig_source = (
-            SCRIPT_DIR.parents[1] / "src" / "ops" / "metal_compute.zig"
+        ops = SCRIPT_DIR.parents[1] / "src" / "ops"
+        zig_source = (ops / "metal_compute.zig").read_text() + (
+            ops / "metal" / "families" / "gemma4.zig"
         ).read_text()
-        self.assertIn('"TERMITE_METAL_STAGE_TIMING_ROOFLINE": "1"', script_source)
-        self.assertIn('"TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE": "1"', script_source)
+        self.assertIn('"ANTFLY_METAL_STAGE_TIMING_ROOFLINE": "1"', script_source)
+        self.assertIn('"ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE": "1"', script_source)
         self.assertIn('"--mode",\n        "compiled"', script_source)
         self.assertIn('"--compiled-target",\n        "whole-model"', script_source)
-        self.assertIn('getenv("TERMITE_METAL_STAGE_TIMING_ROOFLINE")', metal_source)
+        self.assertIn('getenv("ANTFLY_METAL_STAGE_TIMING_ROOFLINE")', metal_source)
         self.assertIn(
-            "allow_roofline && regime == TERMITE_METAL_FRAME_REGIME_DECODE",
+            "allow_roofline && regime == ANTFLY_METAL_FRAME_REGIME_DECODE",
             metal_source,
         )
         self.assertIn(
@@ -156,6 +157,7 @@ class A4BProfileParserTest(unittest.TestCase):
             self.assertIn(reason, metal_source)
         for op in (
             ".token_embedding",
+            ".attention_qkv_linear",
             ".kv_write",
             ".paged_attention",
             ".attention_output_linear",
@@ -164,13 +166,13 @@ class A4BProfileParserTest(unittest.TestCase):
         ):
             self.assertIn(op, zig_source)
         for op in (
-            "TERMITE_METAL_ROOFLINE_OP_MOE_GATE_UP",
-            "TERMITE_METAL_ROOFLINE_OP_MOE_ACTIVATION",
-            "TERMITE_METAL_ROOFLINE_OP_MOE_DOWN",
-            "TERMITE_METAL_ROOFLINE_OP_MOE_REDUCE",
-            "TERMITE_METAL_ROOFLINE_OP_TAIL_FINAL_NORM",
-            "TERMITE_METAL_ROOFLINE_OP_TAIL_LM_HEAD",
-            "TERMITE_METAL_ROOFLINE_OP_TAIL_ARGMAX",
+            "ANTFLY_METAL_ROOFLINE_OP_MOE_GATE_UP",
+            "ANTFLY_METAL_ROOFLINE_OP_MOE_ACTIVATION",
+            "ANTFLY_METAL_ROOFLINE_OP_MOE_DOWN",
+            "ANTFLY_METAL_ROOFLINE_OP_MOE_REDUCE",
+            "ANTFLY_METAL_ROOFLINE_OP_TAIL_FINAL_NORM",
+            "ANTFLY_METAL_ROOFLINE_OP_TAIL_LM_HEAD",
+            "ANTFLY_METAL_ROOFLINE_OP_TAIL_ARGMAX",
         ):
             self.assertIn(op, metal_source)
 
@@ -337,7 +339,7 @@ class A4BProfileParserTest(unittest.TestCase):
             "attention=10 ffn_unclassified=20 ple=0 tail=10 embedding=0 other=0 "
             "moe_gate_up=25 moe_activation=5 moe_down=25 moe_reduce=5\n"
             "metal_dispatch_profile_pipeline: rank=0 dispatches=60 threadgroups=1 "
-            "threads=0 grid_items=1 label=termite_q4_0_linear_id\n"
+            "threads=0 grid_items=1 label=antfly_q4_0_linear_id\n"
         )
         with self.assertRaises(profile.ProfileError):
             profile.parse_log(path, 0, False)
@@ -384,7 +386,7 @@ class A4BProfileParserTest(unittest.TestCase):
 
             def fake_run(command, *, env, stdout, **_kwargs):
                 captured_environments.append(env)
-                prepared = "TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE" in env
+                prepared = "ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE" in env
                 json_path = Path(command[command.index("--json-timing") + 1])
                 payload = {
                     "backend": "metal",
@@ -430,17 +432,17 @@ class A4BProfileParserTest(unittest.TestCase):
                     "metal_a4b_lm_head_nbodd: enabled=1\n"
                     "metal_a4b_argmax_tg: enabled=1\n"
                     "metal_a4b_decode_gqa_split_frame_scratch: enabled=1 slots=2 "
-                    "rollback=TERMITE_METAL_DISABLE_A4B_DECODE_GQA_SPLIT_FRAME_SCRATCH\n"
+                    "rollback=ANTFLY_METAL_DISABLE_A4B_DECODE_GQA_SPLIT_FRAME_SCRATCH\n"
                     "metal_a4b_route_select_register: enabled=1 barriers=3 class=A "
-                    "rollback=TERMITE_METAL_DISABLE_A4B_ROUTE_SELECT_REGISTER\n"
+                    "rollback=ANTFLY_METAL_DISABLE_A4B_ROUTE_SELECT_REGISTER\n"
                     "metal_a4b_lm_head_nr4_nsg1: enabled=1 rows_per_tg=4 class=B "
-                    "rollback=TERMITE_METAL_DISABLE_A4B_LM_HEAD_NR4_NSG1\n"
+                    "rollback=ANTFLY_METAL_DISABLE_A4B_LM_HEAD_NR4_NSG1\n"
                     + (
                         "metal_pipelined_decode_frame: enabled=1 owner=executor "
-                        "rollback=TERMITE_METAL_DISABLE_PIPELINED_DECODE_FRAME\n"
+                        "rollback=ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME\n"
                         "metal_a4b_concurrent_hazard: enabled=1 dispatch=concurrent "
                         "barrier_mode=range_tracked "
-                        "rollback=TERMITE_METAL_DISABLE_A4B_CONCURRENT_HAZARD\n"
+                        "rollback=ANTFLY_METAL_DISABLE_A4B_CONCURRENT_HAZARD\n"
                         "generate-setup: live whole-model executor handled request\n"
                         if prepared
                         else "generate-setup: live whole-model executor skipped\n"
@@ -471,11 +473,11 @@ class A4BProfileParserTest(unittest.TestCase):
             self.assertFalse(baseline["prepared_a4b"])
             self.assertTrue(prepared["prepared_a4b"])
             self.assertNotIn(
-                "TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE",
+                "ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE",
                 captured_environments[0],
             )
             self.assertEqual(
-                captured_environments[1]["TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE"],
+                captured_environments[1]["ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE"],
                 "1",
             )
 

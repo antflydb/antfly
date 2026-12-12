@@ -26,7 +26,9 @@ from http.client import HTTPException
 from pathlib import Path
 import random
 import re
+import resource
 import socket
+import sys
 import subprocess
 import threading
 import time
@@ -50,7 +52,90 @@ def summary(values):
     )
 
 
-def prepare(root, name, rows, dims, batch, seed):
+# Each metric has its own budget so a fast warm path cannot mask a slow restart.
+LATENCY_METRICS = ("write_max", "dense_p95", "document_ready", "dense_ready")
+
+
+def check_budgets(receipt, budgets):
+    probes = receipt.get("restart_probes", {})
+    measured = {
+        "write_max": receipt["write_ms"].get("max"),
+        "dense_p95": receipt["read_ms"].get("p95"),
+        "document_ready": probes.get("document", {}).get("first_success_ms"),
+        "dense_ready": probes.get("dense", {}).get("first_success_ms"),
+    }
+    failures = {}
+    for metric, limit in budgets.items():
+        value = measured[metric]
+        if value is None or value > limit:
+            failures[metric] = {"measured_ms": value, "budget_ms": limit}
+    return failures
+
+
+def write_trace(path, batch):
+    """Join holder releases using exclusive group ownership and log order."""
+    pending_holders = {}
+    active_apply = {}
+    waiting_apply = set()
+    waiting_capacity = set()
+    trace = []
+    batch = str(batch)
+    with path.open() as stream:
+        for line in stream:
+            if "antfly_stall_" not in line:
+                continue
+            fields = dict(re.findall(r"(\w+)=([^\s]+)", line))
+            line = line.rstrip()
+            ours = fields.get("batch") == batch
+            include = ours
+            if "antfly_stall_apply " in line:
+                lock, event = fields.get("lock"), fields.get("event")
+                if lock is None or event is None:
+                    continue
+                if ours and event == "queued":
+                    waiting_apply.add(lock)
+                    if lock in active_apply:
+                        trace.append(active_apply[lock])
+                include |= lock in waiting_apply and event in ("acquired", "released")
+                if event == "acquired":
+                    active_apply[lock] = line
+                    if ours:
+                        waiting_apply.discard(lock)
+                elif event == "released":
+                    active_apply.pop(lock, None)
+                elif ours and event == "abandoned":
+                    waiting_apply.discard(lock)
+            elif ours and "antfly_stall_group_holder " in line and "group" in fields:
+                pending_holders[fields["group"]] = fields.get(
+                    "operation", fields.get("holder")
+                )
+            elif "antfly_stall_group_release " in line:
+                group = fields.get("group")
+                holder = fields.get("operation", fields.get("holder"))
+                if holder is not None and pending_holders.get(group) == holder:
+                    include = True
+                    del pending_holders[group]
+                include |= fields.get("operation") == batch
+            elif "antfly_stall_group_acquired " in line:
+                include |= fields.get("operation") == batch
+            elif (
+                ours
+                and fields.get("event") == "waiting"
+                and "checkpoint" in fields
+                and "epoch" in fields
+            ):
+                waiting_capacity.add((fields["checkpoint"], fields["epoch"]))
+            elif "antfly_stall_capacity_wake " in line:
+                wake = fields.get("checkpoint"), fields.get("epoch")
+                if wake in waiting_capacity:
+                    include = True
+                    waiting_capacity.remove(wake)
+            if include:
+                trace.append(line)
+    return trace
+
+
+def prepare(root, name, rows, dims, batch, seed, filtered=False):
     directory = root / name
     directory.mkdir()
     rng = random.Random(f"{seed}/{name}")
@@ -62,6 +147,8 @@ def prepare(root, name, rows, dims, batch, seed):
             vector = [v - 128 for v in rng.randbytes(dims)]
             key = f"{name}-{i:09d}"
             inserts[key] = {"label": key, "_embeddings": {name: vector}}
+            if filtered:
+                inserts[key]["cohort"] = "even" if i % 2 == 0 else "odd"
         path = directory / f"{first:09d}.json"
         path.write_bytes(encoded({"inserts": inserts, "sync_level": "write"}))
         paths.append(path)
@@ -115,7 +202,7 @@ class Server:
     def logs(self, pipe, file):
         with pipe, file.open("a", buffering=1) as log:
             for line in pipe:
-                log.write(line)
+                log.write(f"{time.monotonic_ns()} {line}")
                 if "antfly_stall_phase " in line:
                     m = re.search(r"batch=(\d+) phase=(\w+)", line)
                     if m:
@@ -225,10 +312,95 @@ class Server:
         self.wait(check, f"{name} searchable at {rows} rows")
 
 
-def serving_query(server, body):
-    result = server.request("/serve_vec/query", body)
-    if not result.get("responses", [result])[0].get("hits", {}).get("hits"):
+def check_serving_response(result, body):
+    hits = result.get("responses", [result])[0].get("hits", {}).get("hits")
+    if not hits:
         raise RuntimeError("serving query returned zero hits")
+    query_filter = json.loads(body).get("filter_query") if body else None
+    if query_filter:
+        cohort = query_filter["term"]
+        if any(
+            int(hit["_id"].rsplit("-", 1)[1]) % 2 != (cohort == "odd") for hit in hits
+        ):
+            raise RuntimeError("filtered query returned a document from another cohort")
+    return True
+
+
+def serving_query(server, body):
+    check_serving_response(server.request("/serve_vec/query", body), body)
+
+
+def verify_replacement(server, seed, last, baseline, rows, receipt):
+    """Probe the replacement itself while a separate client reads its old rows."""
+    start = time.monotonic()
+    deadline = start + server.args.timeout
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("replacement did not converge under reads")
+        return left
+
+    def lookup(row, scoped):
+        body = {"embeddings": row["_embeddings"], "indexes": ["build_vec"], "limit": 1}
+        if scoped:
+            body["filter_query"] = {"ids": [row["label"]]}
+        elif "cohort" in row:
+            body["filter_query"] = {"field": "cohort", "term": row["cohort"]}
+        reply = server.request("/build_vec/query", encoded(body), timeout=remaining())
+        hits = reply.get("responses", [reply])[0]["hits"]["hits"]
+        if not hits or hits[0]["_id"] != row["label"]:
+            raise RuntimeError("replacement did not return the expected top hit")
+
+    stop = threading.Event()
+    first = threading.Event()
+    pid = server.process.pid
+    receipt.update(pid=pid, deadline_s=server.args.timeout, reads=0, samples=[])
+
+    def read():
+        try:
+            while not stop.is_set():
+                lookup(seed, True)
+                receipt["reads"] += 1
+                first.set()
+                stop.wait(0.5)
+        finally:
+            first.set()
+
+    with ThreadPoolExecutor(1) as pool:
+        reader = pool.submit(read)
+        try:
+            if not first.wait(server.args.timeout):
+                raise TimeoutError("first replacement reader timed out")
+            while time.monotonic() - start < server.args.timeout:
+                if reader.done():
+                    reader.result()
+                    raise RuntimeError("replacement reader stopped")
+                status = server.request(
+                    "/build_vec/indexes/build_vec", timeout=remaining()
+                )["status"]
+                applied = status["dense_replay_applied_sequence"]
+                target = status["dense_replay_target_sequence"]
+                receipt["samples"].append(
+                    dict(
+                        seconds=time.monotonic() - start,
+                        applied=applied,
+                        target=target,
+                        rows=status["total_indexed"],
+                    )
+                )
+                if applied >= target > baseline and status["total_indexed"] == rows:
+                    lookup(last, False)
+                    if server.process.pid != pid or server.process.poll() is not None:
+                        raise RuntimeError("replacement process changed")
+                    remaining()
+                    receipt["last_ack_rank"] = 1
+                    return
+                time.sleep(0.5)
+            raise TimeoutError("replacement did not converge under reads")
+        finally:
+            stop.set()
+            reader.result()
 
 
 def probe_restart(server, key, query, receipts):
@@ -242,7 +414,7 @@ def probe_restart(server, key, query, receipts):
         ),
         (
             "document",
-            f"/serve_vec/documents/{key}?fields=label",
+            f"/build_vec/documents/{key}?fields=label",
             None,
             lambda result: result.get("label") == key,
         ),
@@ -250,9 +422,7 @@ def probe_restart(server, key, query, receipts):
             "dense",
             "/serve_vec/query",
             query,
-            lambda result: bool(
-                result.get("responses", [result])[0].get("hits", {}).get("hits")
-            ),
+            lambda result: check_serving_response(result, query),
         ),
     )
     deadline = server.started_at + server.args.timeout
@@ -303,7 +473,7 @@ def await_ack(future, outstanding, interval=5):
             outstanding()
 
 
-def schedule_reads(server, queries, start, stop, records):
+def schedule_reads(server, queries, start, stop, records, read_start, arrivals=None):
     def read(due, body):
         sent = time.monotonic()
         try:
@@ -321,8 +491,8 @@ def schedule_reads(server, queries, start, stop, records):
     pending = []
     with ThreadPoolExecutor(8) as pool:
         i = 0
-        while True:
-            due = start + i / 2
+        while arrivals is None or i < arrivals:
+            due = read_start + i / 2
             if stop.wait(max(0, due - time.monotonic())):
                 break
             active = []
@@ -347,17 +517,29 @@ def run(args):
     root.mkdir(parents=True, exist_ok=False)
     if args.preload % args.batch or args.rows % args.batch:
         raise ValueError("preload and rows must be divisible by batch size")
-    serve = prepare(root, "serve_vec", args.preload, args.dims, args.batch, args.seed)
+    serve = prepare(
+        root, "serve_vec", args.preload, args.dims, args.batch, args.seed, args.filtered
+    )
     build = prepare(
-        root, "build_vec", args.preload + args.rows, args.dims, args.batch, args.seed
+        root,
+        "build_vec",
+        args.preload + args.rows,
+        args.dims,
+        args.batch,
+        args.seed,
+        args.filtered,
     )
     first = json.loads(serve[0].read_bytes())["inserts"]
-    queries = [
-        encoded(
-            {"embeddings": row["_embeddings"], "indexes": ["serve_vec"], "limit": 10}
-        )
-        for row in list(first.values())[:32]
-    ]
+    queries = []
+    for row in list(first.values())[:32]:
+        query = {
+            "embeddings": row["_embeddings"],
+            "indexes": ["serve_vec"],
+            "limit": 10,
+        }
+        if args.filtered:
+            query["filter_query"] = {"term": row["cohort"], "field": "cohort"}
+        queries.append(encoded(query))
     server = Server(args)
     receipt = {
         "seed": args.seed,
@@ -365,7 +547,10 @@ def run(args):
         "batch": args.batch,
         "rows": args.rows,
         "preload_per_table": args.preload,
+        "filtered": args.filtered,
+        "dense_embeddings": args.dense_embeddings,
         "read_rate_hz": 2,
+        "read_start_after_batches": args.read_start_after_batches,
         "binary": str(args.binary),
         "binary_sha256": None,
         "verified_rows": 0,
@@ -373,11 +558,32 @@ def run(args):
     }
     with args.binary.open("rb") as stream:
         receipt["binary_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
-    reads, latencies = [], []
+    control_reads, reads, latencies = [], [], []
     try:
         server.start()
         for name, paths in (("serve_vec", serve), ("build_vec", build[: len(serve)])):
-            server.request("/" + name, encoded({"num_shards": 1}))
+            table = {"num_shards": 1}
+            if args.dense_embeddings:
+                table["storage"] = {"dense_embeddings": args.dense_embeddings}
+            if args.filtered:
+                table["schema"] = {
+                    "default_type": "row",
+                    "document_schemas": {
+                        "row": {
+                            "schema": {
+                                "type": "object",
+                                "additionalProperties": True,
+                                "properties": {
+                                    "cohort": {
+                                        "type": "string",
+                                        "x-antfly-types": ["keyword"],
+                                    }
+                                },
+                            }
+                        }
+                    },
+                }
+            server.request("/" + name, encoded(table))
             server.request(
                 f"/{name}/indexes/{name}",
                 encoded(
@@ -395,20 +601,44 @@ def run(args):
             server.ready(name, args.preload)
         serving_query(server, queries[0])
         stop = threading.Event()
+        control_start = time.monotonic()
+        schedule_reads(
+            server,
+            queries,
+            control_start,
+            stop,
+            control_reads,
+            control_start,
+            len(queries),
+        )
+        if any(r["error"] for r in control_reads):
+            raise RuntimeError(
+                "serving-only control failed or missed a scheduled arrival"
+            )
         initial = server.request("/build_vec/indexes/build_vec")["status"]
         with server.lock:
             server.sequence_floor = initial["dense_replay_applied_sequence"]
         start = time.monotonic()
         with ThreadPoolExecutor(1) as scheduler:
-            reader = scheduler.submit(
-                schedule_reads, server, queries, start, stop, reads
-            )
+            reader = None
             try:
                 with (
                     ThreadPoolExecutor(1) as pool,
                     (root / "writes.jsonl").open("w", buffering=1) as events,
                 ):
-                    for path in build[len(serve) :]:
+                    for i, path in enumerate(build[len(serve) :]):
+                        if i == args.read_start_after_batches:
+                            read_start = time.monotonic()
+                            receipt["read_start_elapsed_s"] = read_start - start
+                            reader = scheduler.submit(
+                                schedule_reads,
+                                server,
+                                queries,
+                                start,
+                                stop,
+                                reads,
+                                read_start,
+                            )
                         body = path.read_bytes()
                         key = "build_vec-" + path.stem
                         token = int.from_bytes(
@@ -448,16 +678,57 @@ def run(args):
 
                             await_ack(future, outstanding)
                         except Exception as exc:
+                            with server.lock:
+                                receipt["failed_write"] = {
+                                    "batch": token,
+                                    "first_key": key,
+                                    "elapsed_ms": (time.monotonic() - sent) * 1000,
+                                    "last_phase": server.phases.get(token),
+                                    "last_admission_blocker": server.admission_blockers.get(
+                                        token
+                                    ),
+                                    "error": str(exc),
+                                }
                             record("error", error=str(exc))
                             raise
                         latencies.append((time.monotonic() - sent) * 1000)
                         record("ack")
+                        if latencies[-1] >= receipt.get("worst_write", {}).get(
+                            "latency_ms", -1
+                        ):
+                            with server.lock:
+                                receipt["worst_write"] = {
+                                    "batch": token,
+                                    "first_key": key,
+                                    "latency_ms": latencies[-1],
+                                    "last_phase": server.phases.get(token),
+                                    "last_admission_blocker": server.admission_blockers.get(
+                                        token
+                                    ),
+                                }
                 last_ack = time.monotonic()
+                if getattr(args, "verify_replacement", False):
+                    seed = next(
+                        iter(json.loads(build[0].read_bytes())["inserts"].values())
+                    )
+                    last = next(
+                        reversed(json.loads(build[-1].read_bytes())["inserts"].values())
+                    )
+                    receipt["continued_read_replacement"] = {}
+                    verify_replacement(
+                        server,
+                        seed,
+                        last,
+                        initial["dense_replay_applied_sequence"],
+                        args.preload + args.rows,
+                        receipt["continued_read_replacement"],
+                    )
                 server.ready("build_vec", args.preload + args.rows)
                 ready = time.monotonic()
             finally:
                 stop.set()
-                reader.result()
+                if reader is not None:
+                    reader.result()
         with server.lock:
             receipt.update(
                 nonroot_splits=server.splits if server.seen_counter else None,
@@ -481,7 +752,10 @@ def run(args):
         server.stop()
         server.start(wait_for_catalog=False)
         receipt["restart_probes"] = {}
-        probe_restart(server, next(iter(first)), queries[0], receipt["restart_probes"])
+        last_batch = json.loads(build[-1].read_bytes())["inserts"]
+        probe_restart(
+            server, next(reversed(last_batch)), queries[0], receipt["restart_probes"]
+        )
         for name, paths, count in (
             ("build_vec", build, args.rows + args.preload),
             ("serve_vec", serve, args.preload),
@@ -521,6 +795,10 @@ def run(args):
         try:
             server.stop()
         finally:
+            peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+            receipt["peak_server_rss_bytes"] = (
+                peak if sys.platform == "darwin" else peak * 1024
+            )
             receipt["acknowledged_batches"] = len(latencies)
             receipt["write_ms"] = summary(latencies)
             (root / "reads.jsonl").write_text(
@@ -532,7 +810,46 @@ def run(args):
             receipt["read_ms"] = summary(
                 [r["latency_ms"] for r in reads if not r["error"]]
             )
+            for name, samples in (
+                ("serving_only", control_reads),
+                ("during_build", reads),
+            ):
+                receipt[name] = {
+                    "arrivals": len(samples),
+                    "errors": sum(
+                        bool(r["error"]) and "latency_ms" in r for r in samples
+                    ),
+                    "skipped": sum("latency_ms" not in r for r in samples),
+                    "success_ms": summary(
+                        [r["latency_ms"] for r in samples if not r["error"]]
+                    ),
+                }
+            (root / "serving-only-reads.jsonl").write_text(
+                "".join(
+                    json.dumps(r) + "\n"
+                    for r in sorted(control_reads, key=lambda x: x["arrival_s"])
+                )
+            )
+            for key in ("worst_write", "failed_write"):
+                if write := receipt.get(key):
+                    write["trace"] = write_trace(root / "server.log", write["batch"])
+            budgets = {
+                metric: limit
+                for metric in LATENCY_METRICS
+                if (limit := getattr(args, metric + "_ms")) is not None
+            }
+            receipt["latency_budgets_ms"] = budgets
+            failures = check_budgets(receipt, budgets)
+            receipt["latency_budget_failures"] = failures
+            otherwise_complete = receipt["complete"]
+            if failures:
+                receipt["complete"] = False
+                receipt.setdefault(
+                    "error", "latency budget exceeded or measurement missing"
+                )
             (root / "summary.json").write_text(json.dumps(receipt, indent=2) + "\n")
+            if otherwise_complete and failures:
+                raise RuntimeError(f"latency budget failure: {failures}")
 
 
 if __name__ == "__main__":
@@ -546,9 +863,29 @@ if __name__ == "__main__":
     parser.add_argument("--rows", type=int, default=16384)
     parser.add_argument("--batch", type=int, default=128)
     parser.add_argument("--dims", type=int, default=768)
+    parser.add_argument(
+        "--filtered",
+        action="store_true",
+        help="Filter dense queries to alternating indexed cohorts",
+    )
+    parser.add_argument("--dense-embeddings", choices=("primary_lsm", "vector_store"))
+    parser.add_argument(
+        "--verify-replacement",
+        action="store_true",
+        help="Verify same-process catch-up and last-write rank while the replacement serves reads",
+    )
     parser.add_argument("--seed", type=int, default=721)
     parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--read-start-after-batches", type=int, default=0)
+    for metric in LATENCY_METRICS:
+        parser.add_argument("--" + metric.replace("_", "-") + "-ms", type=float)
     args = parser.parse_args()
+    for metric in LATENCY_METRICS:
+        limit = getattr(args, metric + "_ms")
+        if limit is not None and not (math.isfinite(limit) and limit > 0):
+            parser.error("latency budgets must be finite positive milliseconds")
     if min(args.rows, args.preload, args.batch, args.dims, args.timeout) < 1:
         parser.error("counts, dimension, and timeout must be positive")
+    if not 0 <= args.read_start_after_batches < args.rows // args.batch:
+        parser.error("read start must precede the final measured batch")
     run(args)

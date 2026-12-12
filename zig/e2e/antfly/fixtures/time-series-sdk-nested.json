@@ -93,21 +93,6 @@
   "query": {
     "table": "fixture",
     "timeout_ms": 30000,
-    "filter_query": {
-      "conjuncts": [
-        {
-          "field": "attrs.observed_at",
-          "start": "2026-11-06T12:00:00Z",
-          "end": "2026-11-06T12:20:00Z",
-          "inclusive_start": true,
-          "inclusive_end": false
-        },
-        {
-          "field": "attrs.region",
-          "equals": "west"
-        }
-      ]
-    },
     "limit": 0,
     "aggregations": {
       "series": {
@@ -144,6 +129,23 @@
             }
           }
         }
+      }
+    },
+    "query": {
+      "bool": {
+        "filter": [
+          {
+            "field": "attrs.observed_at",
+            "start": "2026-11-06T12:00:00Z",
+            "end": "2026-11-06T12:20:00Z",
+            "inclusive_start": true,
+            "inclusive_end": false
+          },
+          {
+            "field": "attrs.region",
+            "equals": "west"
+          }
+        ]
       }
     }
   },

@@ -13,21 +13,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// native-program:entry termite_cumulative_sum_i8
-           TERMITE_MSL_ABI_CUMULATIVE_BYTE_SUM(termite_cumulative_sum_i8) "\n"
+// native-program:entry antfly_cumulative_sum_i8
+           ANTFLY_MSL_ABI_CUMULATIVE_BYTE_SUM(antfly_cumulative_sum_i8) "\n"
            "    threadgroup uchar totals[256];\n"
-           "    termite_cumulative_sum_impl<uchar>(input, output, p, tid, row, totals);\n"
+           "    antfly_cumulative_sum_impl<uchar>(input, output, p, tid, row, totals);\n"
            "}\n"
-// native-program:entry termite_cumulative_sum_u8
-           TERMITE_MSL_ABI_CUMULATIVE_BYTE_SUM(termite_cumulative_sum_u8) "\n"
+// native-program:entry antfly_cumulative_sum_u8
+           ANTFLY_MSL_ABI_CUMULATIVE_BYTE_SUM(antfly_cumulative_sum_u8) "\n"
            "    threadgroup uchar totals[256];\n"
-           "    termite_cumulative_sum_impl<uchar>(input, output, p, tid, row, totals);\n"
+           "    antfly_cumulative_sum_impl<uchar>(input, output, p, tid, row, totals);\n"
            "}\n"
-// native-program:entry termite_florence_window_pack_f32
-           TERMITE_MSL_ABI_FLORENCE_WINDOW(termite_florence_window_pack_f32) "\n"
+// native-program:entry antfly_florence_window_pack_f32
+           ANTFLY_MSL_ABI_FLORENCE_WINDOW(antfly_florence_window_pack_f32) "\n"
 {{window_pack}}
            "}\n"
-// native-program:entry termite_florence_window_unpack_f32
-           TERMITE_MSL_ABI_FLORENCE_WINDOW(termite_florence_window_unpack_f32) "\n"
+// native-program:entry antfly_florence_window_unpack_f32
+           ANTFLY_MSL_ABI_FLORENCE_WINDOW(antfly_florence_window_unpack_f32) "\n"
 {{window_unpack}}
            "}\n"

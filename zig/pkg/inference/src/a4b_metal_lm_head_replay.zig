@@ -30,7 +30,7 @@ const ReplayResult = extern struct {
     reserved: u32 = 0,
 };
 
-extern fn termite_metal_a4b_lm_head_replay(
+extern fn antfly_metal_a4b_lm_head_replay(
     warmup_iterations: usize,
     measure_iterations: usize,
     result: *ReplayResult,
@@ -67,7 +67,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var result = ReplayResult{};
-    const rc = termite_metal_a4b_lm_head_replay(warmups, iterations, &result);
+    const rc = antfly_metal_a4b_lm_head_replay(warmups, iterations, &result);
     if (rc != 0) {
         std.debug.print("A4B Metal Q6_K LM-head replay failed rc={d}\n", .{rc});
         return error.MetalReplayFailed;

@@ -128,10 +128,10 @@ export function Gemma4LateChapters({ spec, routes, kernelCensus }: ChaptersProps
           <p>
             <strong>An opt-in greedy optimization:</strong> keep the original Q6_K head and create a{" "}
             <QuantChip format="q4_k" /> copy in a streaming load-time pass. The tuned{" "}
-            <KernelChip name="termite_q4_k_linear_1x_reduce_v2" /> MMV nominates candidates;{" "}
-            <KernelChip name="termite_lm_head_q6_k_rescore_top8" /> rescores them with original
+            <KernelChip name="antfly_q4_k_linear_1x_reduce_v2" /> MMV nominates candidates;{" "}
+            <KernelChip name="antfly_lm_head_q6_k_rescore_top8" /> rescores them with original
             weights. Full-logit and sampling callers retain Q6_K. The extra copy uses more resident
-            memory, so <code>TERMITE_METAL_ENABLE_LM_HEAD_Q4_REPACK=q4_k</code> remains opt-in.
+            memory, so <code>ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK=q4_k</code> remains opt-in.
             Historical Air probes improved about 4–5% with matching greedy tokens; candidate
             truncation is not a proof of equivalence for every prompt.
           </p>
@@ -162,7 +162,7 @@ export function Gemma4LateChapters({ spec, routes, kernelCensus }: ChaptersProps
         <Scene id="onchip" graphic={<GpuSamplingFigure />}>
           <p>
             Greedy selection reduces logits to an argmax. Temperature sampling can use{" "}
-            <KernelChip name="termite_sample_gumbel_partials" /> followed by a reduction that writes
+            <KernelChip name="antfly_sample_gumbel_partials" /> followed by a reduction that writes
             a token id to a device buffer. Bounded top-k/top-p routes have their own eligibility
             checks. The Q4_K head's top-8 Q6_K rescore is a separate greedy optimization, not a
             universal stage before Gumbel sampling.

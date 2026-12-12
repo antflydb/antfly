@@ -214,7 +214,7 @@ export function Gemma4Chapters({ spec, routes, frames, kernelCensus }: ChaptersP
           </p>
           <p>
             <CodeLink link={L("executor-pipelined-decode")} />{" "}
-            <EnvFlagChip name="TERMITE_METAL_ENABLE_PIPELINED_DECODE_FRAME" defaultOn />
+            <EnvFlagChip name="ANTFLY_METAL_ENABLE_PIPELINED_DECODE_FRAME" defaultOn />
           </p>
           <p className="text-xs text-muted-foreground">
             Default-on is device-qualified; disable flags and route eligibility still apply.

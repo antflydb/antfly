@@ -890,7 +890,7 @@ test "compiled CHECK preparation and validation clean up every allocation failur
             try compiled.validateValue(alloc, &parsed.value);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 test "compiled CHECK declarations reject malformed and unsupported constraints" {

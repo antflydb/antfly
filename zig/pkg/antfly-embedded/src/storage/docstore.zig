@@ -1830,6 +1830,10 @@ pub const DocStore = struct {
         /// `commit` is this plus an immediate `wait`, for callers with no
         /// locks of their own to drop in between.
         pub fn commitStaged(self: *Batch) !StagedBatch {
+            return self.commitStagedWithSourceAdmission(null);
+        }
+
+        fn commitStagedWithSourceAdmission(self: *Batch, deferred_source: ?*?*artifact_payload.Session) !StagedBatch {
             if (self.columnar_owner) |owner| _ = owner.query_generation_revision.fetchAdd(1, .release);
             errdefer self.retained.poisoned = true;
             errdefer if (self.columnar_owner) |owner| owner.committed_replay_next_cached.store(0, .release);
@@ -1861,7 +1865,7 @@ pub const DocStore = struct {
             if (source_owner) |owner| owner.source_certificates.begin(&self.document_revisions.documents);
             errdefer self.releaseSourceCertificateOnce(source_owner);
             if (payload_session) |session| try session.stageReferenceEpoch(self);
-            if (payload_session) |session| try session.prepareCommit();
+            if (payload_session) |session| try session.prepareCommitWithAdmission(deferred_source);
             if (payload_session) |session| session.primary_commit_attempted = true;
             @import("db/write_stall_trace.zig").sourcePhase("primary_backend_submit");
             const ticket = if (self.runtime) |*runtime| try runtime.commitStaged() else backend_erased.Ticket.alreadyDurable();
@@ -3639,12 +3643,13 @@ pub const DocStore = struct {
         options: backend_types.BatchOptions,
         participant: ?@import("commit_participant.zig").Participant,
         history_commit_time_ns: i64,
+        deferred_source: ?*?*artifact_payload.Session,
     ) !StagedDocBatch {
         const batch_box = try self.alloc.create(Batch);
         errdefer self.alloc.destroy(batch_box);
         batch_box.* = try self.prepareBatchWithReplayAndParticipant(writes, deletes, replay, options, participant, history_commit_time_ns);
         errdefer batch_box.abort();
-        const staged = try batch_box.commitStaged();
+        const staged = try batch_box.commitStagedWithSourceAdmission(deferred_source);
         return .{
             .inner = staged,
             .heap_batch = batch_box,
@@ -3667,7 +3672,7 @@ pub const DocStore = struct {
         options: backend_types.BatchOptions,
         participant: ?@import("commit_participant.zig").Participant,
     ) !StagedDocBatch {
-        return self.putBatchWithHistoryTimeStaged(io, writes, deletes, replay, options, participant, 0);
+        return self.putBatchWithHistoryTimeStaged(io, writes, deletes, replay, options, participant, 0, null);
     }
 
     pub fn putBatchWithHistoryTimeStaged(
@@ -3679,10 +3684,11 @@ pub const DocStore = struct {
         options: backend_types.BatchOptions,
         participant: ?@import("commit_participant.zig").Participant,
         history_commit_time_ns: i64,
+        deferred_source: ?*?*artifact_payload.Session,
     ) !StagedDocBatch {
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
-            return self.putBatchWithReplayStagedOnceAndParticipant(writes, deletes, replay, options, participant, history_commit_time_ns) catch |err| switch (err) {
+            return self.putBatchWithReplayStagedOnceAndParticipant(writes, deletes, replay, options, participant, history_commit_time_ns, deferred_source) catch |err| switch (err) {
                 error.WriterLocked => {
                     if (attempt >= writer_locked_retry_count) return err;
                     backoffWriterLockRetry(io);

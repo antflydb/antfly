@@ -60,8 +60,11 @@ type CollaborationConfig struct {
 // tenant credentials; the standalone runner supplies environment-backed clients.
 // API base overrides are trusted application/test settings, never source config.
 type CollaborationConnector struct {
-	microsoftDelta    *microsoftDeltaRuntime
-	microsoftCoverage *CoverageReport
+	// MicrosoftDirectHydration classifies files during discovery and checkpoints
+	// their normalized sizes without retaining document contents.
+	MicrosoftDirectHydration bool
+	microsoftDelta           *microsoftDeltaRuntime
+	microsoftCoverage        *CoverageReport
 	// OnQuarantine is a trusted operator sink; returning an error aborts acquisition.
 	OnQuarantine func(context.Context, CoverageEntry) error
 	// OnAcquired receives bounded normalized Microsoft chunks before hydration
@@ -113,8 +116,9 @@ type CollaborationConnector struct {
 func (c *CollaborationConnector) newAcquisition() *CollaborationConnector {
 	return &CollaborationConnector{
 		OnQuarantine: c.OnQuarantine, OnAcquired: c.OnAcquired, MicrosoftExtractionReuse: c.MicrosoftExtractionReuse,
-		OnMicrosoftResync: c.OnMicrosoftResync,
-		MicrosoftResolver: c.MicrosoftResolver, MicrosoftTenantID: c.MicrosoftTenantID, MicrosoftObjectID: c.MicrosoftObjectID, AccessTokenSnapshot: c.AccessTokenSnapshot,
+		MicrosoftDirectHydration: c.MicrosoftDirectHydration,
+		OnMicrosoftResync:        c.OnMicrosoftResync,
+		MicrosoftResolver:        c.MicrosoftResolver, MicrosoftTenantID: c.MicrosoftTenantID, MicrosoftObjectID: c.MicrosoftObjectID, AccessTokenSnapshot: c.AccessTokenSnapshot,
 		ProviderName: c.ProviderName, HTTPClient: c.HTTPClient, AccessToken: c.AccessToken,
 		Services: c.Services, APIBase: c.APIBase, GmailBase: c.GmailBase, CalendarBase: c.CalendarBase,
 		DriveBase: c.DriveBase, Extractor: c.Extractor, DownloadTransport: c.DownloadTransport,
@@ -217,7 +221,7 @@ func (c *CollaborationConnector) Validate(_ context.Context, r Request) error {
 	}
 	switch c.ProviderName {
 	case ProviderMicrosoft365:
-		if c.ContentStore != nil && !r.Preview && c.Extractor != nil && c.ExtractorVersion == "" {
+		if (c.ContentStore != nil || c.MicrosoftDirectHydration) && !r.Preview && c.Extractor != nil && c.ExtractorVersion == "" {
 			return fmt.Errorf("%w: cached custom extractors require a version", ErrInvalidInput)
 		}
 		if c.NativeAttachments {
@@ -410,6 +414,24 @@ func (c *CollaborationConnector) Enumerate(ctx context.Context, r Request) (Inve
 		}
 		return inv, err
 	}
+	inv := Inventory{Authoritative: !r.Preview && len(r.RetrySourceKeys) == 0, BatchObjects: 1, BatchBytes: maxImportSourceObjectBytes}
+	seen := map[string]bool{}
+	var total int64
+	addInputs := func(items []Input) error {
+		for _, input := range items {
+			if seen[input.ID] {
+				continue
+			}
+			seen[input.ID] = true
+			total += input.Size
+			if total > 10<<30 || len(inv.Objects) >= maxCollaborationSourceObjects {
+				return ErrInventoryIncomplete
+			}
+			inv.Objects = append(inv.Objects, input.Item)
+		}
+		return nil
+	}
+
 	var refs []collaborationRef
 	var err error
 	var removed map[string]bool
@@ -417,24 +439,14 @@ func (c *CollaborationConnector) Enumerate(ctx context.Context, r Request) (Inve
 	incremental := false
 	switch c.ProviderName {
 	case ProviderSlack:
-		var capturedBytes int64
-		var capturedObjects int
-		refs, err = c.slackRefs(ctx, config, func(ref collaborationRef, message *slackMessage) error {
-			if c.ContentStore == nil && !r.Preview {
-				return nil
+		// Consume live history bodies while the page is in memory. A cached
+		// identity-only page can still resume each message through hydrate.
+		_, err = c.slackRefs(ctx, config, func(ref collaborationRef, message *slackMessage) error {
+			inputs, err := c.hydrate(ctx, r, config, ref, message)
+			if err != nil {
+				return err
 			}
-			inputs, captureErr := c.hydrate(ctx, r, config, ref, message)
-			if captureErr != nil {
-				return captureErr
-			}
-			for _, input := range inputs {
-				capturedBytes += input.Size
-				capturedObjects++
-			}
-			if capturedBytes > 10<<30 || capturedObjects > maxCollaborationSourceObjects {
-				return ErrInventoryIncomplete
-			}
-			return nil
+			return addInputs(inputs)
 		})
 	case ProviderDiscord:
 		refs, err = c.discordRefs(ctx, config)
@@ -444,10 +456,7 @@ func (c *CollaborationConnector) Enumerate(ctx context.Context, r Request) (Inve
 	if err != nil {
 		return Inventory{}, err
 	}
-	inv := Inventory{Authoritative: !r.Preview && len(r.RetrySourceKeys) == 0, BatchObjects: 1, BatchBytes: maxImportSourceObjectBytes}
 	inv.ProviderState = providerState
-	seen := map[string]bool{}
-	var total int64
 	if incremental {
 		changed := map[string]bool{}
 		for _, ref := range refs {
@@ -472,16 +481,8 @@ func (c *CollaborationConnector) Enumerate(ctx context.Context, r Request) (Inve
 			return Inventory{}, err
 		}
 
-		for _, input := range items {
-			if seen[input.ID] {
-				continue
-			}
-			seen[input.ID] = true
-			total += input.Size
-			if total > 10<<30 || len(inv.Objects) >= maxCollaborationSourceObjects {
-				return Inventory{}, ErrInventoryIncomplete
-			}
-			inv.Objects = append(inv.Objects, input.Item)
+		if err := addInputs(items); err != nil {
+			return Inventory{}, err
 		}
 	}
 	sort.Slice(inv.Objects, func(i, j int) bool { return inv.Objects[i].ID < inv.Objects[j].ID })
@@ -502,9 +503,18 @@ func (c *CollaborationConnector) Enumerate(ctx context.Context, r Request) (Inve
 		}
 		inv.Objects = selected
 	}
-	b, _ := json.Marshal(inv.Objects)
-	digest := sha256.Sum256(b)
-	inv.SourceRevision = hex.EncodeToString(digest[:])
+	// The per-item revision already pins the content and canonical metadata.
+	// Hash the ordered manifest fields incrementally. Nested provider structs
+	// can decode as maps on resume and serialize with a different key order.
+	digest := sha256.New()
+	encoder := json.NewEncoder(digest)
+	for _, item := range inv.Objects {
+		item.Metadata = nil
+		if err := encoder.Encode(item); err != nil {
+			return Inventory{}, err
+		}
+	}
+	inv.SourceRevision = hex.EncodeToString(digest.Sum(nil))
 	return inv, nil
 }
 

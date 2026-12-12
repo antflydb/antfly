@@ -42,14 +42,14 @@ def main():
     args = parser.parse_args()
     reference = args.reference.read_text()
     headers = [
-        "__device__ __forceinline__ unsigned short termite_f32_to_bf16(",
-        'extern "C" __global__ void termite_f32_to_bf16(',
-        "template<bool Add>\n__device__ __forceinline__ void termite_layer_norm_impl(",
-        'extern "C" __global__ void termite_layer_norm_f32(',
-        'extern "C" __global__ void termite_add_bias_rows_f32(',
-        'extern "C" __global__ void termite_elementwise_f32(',
-        "static __device__ __forceinline__ float termite_qwen3vl_rotate(",
-        'extern "C" __global__ void termite_qwen3vl_vision_rope_f32(',
+        "__device__ __forceinline__ unsigned short antfly_f32_to_bf16(",
+        'extern "C" __global__ void antfly_f32_to_bf16(',
+        "template<bool Add>\n__device__ __forceinline__ void antfly_layer_norm_impl(",
+        'extern "C" __global__ void antfly_layer_norm_f32(',
+        'extern "C" __global__ void antfly_add_bias_rows_f32(',
+        'extern "C" __global__ void antfly_elementwise_f32(',
+        "static __device__ __forceinline__ float antfly_qwen3vl_rotate(",
+        'extern "C" __global__ void antfly_qwen3vl_vision_rope_f32(',
     ]
     functions = "\n\n".join(extract(reference, header) for header in headers)
     # Keep relocation into the owned qualification directory independent of

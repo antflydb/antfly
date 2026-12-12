@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// native-program:entry termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32
-extern "C" __global__ void termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_GATE_UP_ROWS_Q8_1_F32_PARAMS) {
+// native-program:entry antfly_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32
+extern "C" __global__ void antfly_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_GATE_UP_ROWS_Q8_1_F32_PARAMS) {
     if (blockDim.y == 4u) {
         const size_t expert = route_ids[blockIdx.x];
         antfly_routed_q4_q8_warp_columns<88, 4, true>(dst,
@@ -67,8 +67,8 @@ extern "C" __global__ void termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32(ANTFLY_
         }
     }
 }
-// native-program:entry termite_gemma4_a4b_q4_0_down_rows_q8_1_f32
-extern "C" __global__ void termite_gemma4_a4b_q4_0_down_rows_q8_1_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32_PARAMS) {
+// native-program:entry antfly_gemma4_a4b_q4_0_down_rows_q8_1_f32
+extern "C" __global__ void antfly_gemma4_a4b_q4_0_down_rows_q8_1_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32_PARAMS) {
     if (blockDim.y == 4u) {
         const size_t expert = route_ids[blockIdx.x];
         antfly_routed_q4_q8_warp_columns<22, 16, false>(expert_output,
@@ -99,14 +99,14 @@ extern "C" __global__ void termite_gemma4_a4b_q4_0_down_rows_q8_1_f32(ANTFLY_CUD
             const unsigned int col = col_tile + c;
             if (col < out_dim) {
                 const unsigned char* bp = weight + ((size_t)col * row_blocks + block) * 18u;
-                acc[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+                acc[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
             }
         }
     }
-    termite_store_q4_0_cols_warp_sum_warps<8u, 4u>(expert_output, route, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
+    antfly_store_q4_0_cols_warp_sum_warps<8u, 4u>(expert_output, route, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
-// native-program:entry termite_gemma4_a4b_q4_0_down_rows_q8_1_f32_compact
-extern "C" __global__ void termite_gemma4_a4b_q4_0_down_rows_q8_1_f32_compact(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32_PARAMS) {
+// native-program:entry antfly_gemma4_a4b_q4_0_down_rows_q8_1_f32_compact
+extern "C" __global__ void antfly_gemma4_a4b_q4_0_down_rows_q8_1_f32_compact(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32_PARAMS) {
     if (rows != 1u || top_k != 8u || in_dim != 704u || out_dim != 2816u || blockDim.x != 64u) return;
     const unsigned int cols = 8u;
     const unsigned int col_tile = blockIdx.x * cols;
@@ -127,10 +127,10 @@ extern "C" __global__ void termite_gemma4_a4b_q4_0_down_rows_q8_1_f32_compact(AN
 #pragma unroll
         for (unsigned int c = 0u; c < cols; ++c) {
             const unsigned char* bp = weight + ((size_t)(col_tile + c) * 22u + block) * 18u;
-            acc[c] = termite_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+            acc[c] = antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
         }
     }
-    termite_store_q4_0_cols_warp_sum_warps<8u, 2u>(
+    antfly_store_q4_0_cols_warp_sum_warps<8u, 2u>(
         expert_output,
         route,
         2816u,
@@ -142,8 +142,8 @@ extern "C" __global__ void termite_gemma4_a4b_q4_0_down_rows_q8_1_f32_compact(AN
         warp
     );
 }
-// native-program:entry termite_gemma4_a4b_combine_rows_f32
-extern "C" __global__ void termite_gemma4_a4b_combine_rows_f32(
+// native-program:entry antfly_gemma4_a4b_combine_rows_f32
+extern "C" __global__ void antfly_gemma4_a4b_combine_rows_f32(
     float* dst,
     const float* expert_output,
     const float* route_weights,
@@ -245,11 +245,11 @@ extern "C" __global__ void antfly_routed_down_q4_0_q8_1_f32_tile2_w2(ANTFLY_CUDA
                 dot = __dp4a((int)((a >> 4) & mask), q8_high0, dot);
                 dot = __dp4a((int)(b & mask), q8_low1, dot);
                 dot = __dp4a((int)((b >> 4) & mask), q8_high1, dot);
-                partial[c] = termite_half_to_float(*(const unsigned short*)bp) * q8_d * (float)dot;
+                partial[c] = antfly_half_to_float(*(const unsigned short*)bp) * q8_d * (float)dot;
             }
         }
 #pragma unroll
-        for (unsigned int c = 0; c < 2u; ++c) sums[c] += termite_warp_reduce_sum(partial[c]);
+        for (unsigned int c = 0; c < 2u; ++c) sums[c] += antfly_device_warp_reduce_sum(partial[c]);
     }
     if (lane == 0u) {
         expert_output[(size_t)route * out_dim + column] = sums[0];

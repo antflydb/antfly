@@ -82,6 +82,24 @@ pub const State = struct {
     }
 };
 
+/// The donor is reachable only for release after the receiver owns its range.
+pub fn retainedDonor(catalog_view: anytype, record: anytype) bool {
+    const state = record.online orelse return false;
+    if (state.phase != .release or record.rollback_reason != null) return false;
+    state.validateRecord(record) catch return false;
+    const manager = @import("table_manager.zig");
+    var receiver = false;
+    for (catalog_view.ranges) |range| {
+        if (range.group_id == record.donor_group_id) return false;
+        if (range.group_id == record.receiver_group_id) {
+            receiver = range.table_id == record.table_contract.table_id and
+                manager.rangeDocIdentityShardId(range) == state.scope.receiver_namespace.shard_id and
+                manager.rangeDocIdentityRangeId(range) == state.scope.receiver_namespace.range_id;
+        }
+    }
+    return receiver;
+}
+
 /// Exact CAS, not last-writer-wins. Old controllers cannot replace an attempt,
 /// regress a receipt, change a published certificate, or undo cutover.
 pub fn updateAllowed(previous: State, next: State) bool {

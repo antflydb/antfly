@@ -39,7 +39,7 @@ const ReplayResult = extern struct {
     down_nq8_within_tolerance: u32 = 0,
 };
 
-extern fn termite_metal_a4b_q4_0_id_replay(
+extern fn antfly_metal_a4b_q4_0_id_replay(
     warmup_iterations: usize,
     measure_iterations: usize,
     result: *ReplayResult,
@@ -79,7 +79,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var result = ReplayResult{};
-    const rc = termite_metal_a4b_q4_0_id_replay(warmups, iterations, &result);
+    const rc = antfly_metal_a4b_q4_0_id_replay(warmups, iterations, &result);
     if (rc != 0) {
         std.debug.print("A4B exact-shape Metal MUL_MV_ID replay failed rc={d}\n", .{rc});
         return error.MetalReplayFailed;

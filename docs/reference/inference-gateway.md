@@ -190,9 +190,14 @@ Local Gemma 4 generators with a projector accept one video per request, alongsid
 text but not image or audio parts anywhere in that request. Earlier turns can contain
 text. `context_management` rejects video, because it only plans text. Generators
 target one frame per second and uniformly cap the selection at 32 across the clip.
-Admission estimates video tokens from the clip’s presentation timestamps. Generation
-checks the text, timestamp labels and projected frame tokens together against the
-context limit before prefill. Both decoding routes accept up to 256 MiB of
+Compatible E2B, E4B, and 12B projectors can also consume audio embedded in that video.
+MP4 accepts supported AAC and ALAC tracks. For WebM with Opus or Vorbis,
+the first audio track must carry its codec initialization data. A silent video
+and a model with a vision-only projector use the selected frames alone.
+Admission estimates video tokens from the clip’s presentation timestamps and
+reserves audio tokens for a selected soundtrack. Before prefill, generation
+checks the text, timestamp labels, projected frames and audio tokens together
+against the context limit. Both decoding routes accept up to 256 MiB of
 compressed input. Portable generation can use timestamps beyond one minute when
 the codec and request budgets allow. NVDEC accepts compatible progressive H.264,
 HEVC and AV1 MP4 with up to 60 seconds of elapsed video, 18,000 samples and 4096
@@ -723,7 +728,7 @@ The TypeScript `AntflyClient.inference` API shares database authentication.
 `models()` lists canonical targets; `invoke(operation, body, signal)` returns the
 live response, including SSE or audio, and issues each mutation once. The
 existing typed `InferenceClient` and generated API client remain available.
-Antfarm's **Models → Gateway** playground lists the same IDs and supports
+Antfarm's **Inference gateway** page (`/gateway`, under Models in the sidebar) lists the same IDs and supports
 cancellation, streamed output and synthesized audio. Chat samples enable streaming
 only when the selected model explicitly advertises gateway streaming support.
 Delayed discovery and catalog refreshes preserve edited JSON and explicit operation

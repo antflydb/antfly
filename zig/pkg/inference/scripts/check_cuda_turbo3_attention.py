@@ -113,7 +113,7 @@ def compare(
     args = inputs + list(map(u32, shape)) + [ptr(0)]
 
     def kernel(suffix):
-        return cuda.function(module, "termite_gqa_attention_" + suffix)
+        return cuda.function(module, "antfly_gqa_attention_" + suffix)
 
     oracle = kernel("decode_turboquant_f32")
 

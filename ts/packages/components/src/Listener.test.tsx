@@ -8,6 +8,14 @@ import Facet, { facetFilterMatches } from "./Facet";
 import Listener from "./Listener";
 import QueryBox from "./QueryBox";
 import Results from "./Results";
+import { stageQuery } from "./utils";
+
+// Stage-shaped request accessors.
+const keywordQuery = (query: unknown) =>
+  (query as { retrievers?: { keywords?: { text?: { query?: unknown } } } }).retrievers?.keywords
+    ?.text?.query as Record<string, unknown>;
+const membership = (query: unknown) =>
+  (query as { query?: { bool?: { filter?: unknown[]; must_not?: unknown[] } } }).query?.bool;
 
 // Wrapper component to provide required context
 const TestWrapper = ({ children }: { children: React.ReactNode }) => {
@@ -19,6 +27,20 @@ const TestWrapper = ({ children }: { children: React.ReactNode }) => {
 };
 
 describe("Listener", () => {
+  it("keeps dotted index names distinct from escaped retriever labels", () => {
+    const indexes = ["body.v2", "body%2Ev2"];
+    const request = stageQuery({ semantic: { query: "needle", indexes } });
+    expect(request?.retrievers).toEqual({
+      "body%2Ev2": { semantic: { index: "body.v2", text: "needle" } },
+      "body%252Ev2": { semantic: { index: "body%2Ev2", text: "needle" } },
+    });
+  });
+
+  it("retains semantic index names that are also JavaScript object properties", () => {
+    const request = stageQuery({ semantic: { query: "needle", indexes: ["__proto__"] } });
+    expect(Object.keys(request.retrievers as object)).toEqual(["__proto__"]);
+  });
+
   it("applies a facet filter value modifier as a case-insensitive pattern", () => {
     expect(facetFilterMatches("Anderson", "And", (value) => `^${value}.*`)).toBe(true);
     expect(facetFilterMatches("Sandy", "And", (value) => `^${value}.*`)).toBe(false);
@@ -29,7 +51,13 @@ describe("Listener", () => {
       .spyOn(await import("./utils"), "multiquery")
       .mockImplementation(async (_url, batch) => ({
         responses: batch.map(({ query }) => {
-          const index = query.indexes?.[0];
+          const retrievers = (query.retrievers ?? {}) as Record<
+            string,
+            { semantic?: { index?: string } }
+          >;
+          const index = Object.values(retrievers)
+            .map((retriever) => retriever.semantic?.index)
+            .find(Boolean);
           return {
             status: 200,
             took: 1,
@@ -64,11 +92,18 @@ describe("Listener", () => {
         expect(
           multiquery.mock.calls.map(([, batch]) => batch.map(({ query }) => query))
         ).toContainEqual([
-          expect.objectContaining({ semantic_search: "pulsar", indexes: ["body"], limit: 4 }),
-          expect.objectContaining({ semantic_search: "pulsar", indexes: ["thumbnail"], limit: 8 }),
           expect.objectContaining({
-            semantic_search: "pulsar",
-            indexes: ["thumbnail"],
+            retrievers: { body: { semantic: { index: "body", text: "pulsar" } } },
+            limit: 4,
+          }),
+          expect.objectContaining({
+            retrievers: { thumbnail: { semantic: { index: "thumbnail", text: "pulsar" } } },
+            limit: 8,
+          }),
+          expect.objectContaining({
+            retrievers: expect.objectContaining({
+              thumbnail: { semantic: { index: "thumbnail", text: "pulsar" } },
+            }),
             aggregations: { category: expect.anything() },
           }),
         ]);
@@ -434,7 +469,11 @@ describe("Listener", () => {
           const queries = msearchSpy.mock.calls.flatMap((call) => call[1] || []);
           expect(queries).toContainEqual(
             expect.objectContaining({
-              query: expect.objectContaining({ semantic_search: "what" }),
+              query: expect.objectContaining({
+                retrievers: expect.objectContaining({
+                  main_semantic_index: { semantic: { index: "main_semantic_index", text: "what" } },
+                }),
+              }),
             })
           );
         });
@@ -443,12 +482,15 @@ describe("Listener", () => {
         await waitFor(() => {
           const queries = msearchSpy.mock.calls.flatMap((call) => call[1] || []);
           const semanticQuery = queries.find(
-            (request: { query?: { semantic_search?: string; indexes?: string[] } }) =>
-              request.query?.semantic_search === "what's"
+            (request: {
+              query?: { retrievers?: Record<string, { semantic?: { text?: string } }> };
+            }) => request.query?.retrievers?.main_semantic_index?.semantic?.text === "what's"
           );
 
-          expect(semanticQuery?.query?.indexes).toEqual(["main_semantic_index"]);
-          expect(semanticQuery?.query).not.toHaveProperty("full_text_search");
+          // Semantic-only results rank with the semantic retriever alone.
+          expect(Object.keys(semanticQuery?.query?.retrievers ?? {})).toEqual([
+            "main_semantic_index",
+          ]);
         });
       } finally {
         msearchSpy.mockRestore();
@@ -656,8 +698,14 @@ describe("Listener", () => {
         const hasSemanticQuery = calls.some((call) => {
           const queries = call[1];
           return queries?.some(
-            (q: { query?: { semantic_search?: string; indexes?: string[] } }) =>
-              q.query?.semantic_search && Array.isArray(q.query?.indexes)
+            (q: {
+              query?: {
+                retrievers?: Record<string, { semantic?: { index?: string; text?: string } }>;
+              };
+            }) =>
+              Object.values(q.query?.retrievers ?? {}).some(
+                (retriever) => retriever.semantic?.text && retriever.semantic.index
+              )
           );
         });
         expect(hasSemanticQuery).toBeTruthy();
@@ -886,7 +934,7 @@ describe("Listener", () => {
         expect(msearchSpy).toHaveBeenCalled();
         const lastCall = msearchSpy.mock.calls[msearchSpy.mock.calls.length - 1];
         const queries = lastCall[1];
-        expect(queries[0].query.filter_query).toEqual(filterQuery);
+        expect(membership(queries[0].query)?.filter?.[0]).toEqual(filterQuery);
       });
 
       msearchSpy.mockRestore();
@@ -967,7 +1015,7 @@ describe("Listener", () => {
         expect(msearchSpy).toHaveBeenCalled();
         const lastCall = msearchSpy.mock.calls[msearchSpy.mock.calls.length - 1];
         const queries = lastCall[1];
-        expect(queries[0].query.filter_query).toEqual(filterQuery);
+        expect(membership(queries[0].query)?.filter?.[0]).toEqual(filterQuery);
       });
 
       msearchSpy.mockRestore();
@@ -1008,7 +1056,7 @@ describe("Listener", () => {
         const calls = msearchSpy.mock.calls;
         const hasSearchQuery = calls.some((call) => {
           const queries = call[1] as Array<{ query: Record<string, unknown> }>;
-          const fts = queries?.[0]?.query?.full_text_search as Record<string, unknown>;
+          const fts = keywordQuery(queries?.[0]?.query);
           return fts && !("match_all" in fts);
         });
         expect(hasSearchQuery).toBe(true);
@@ -1017,11 +1065,11 @@ describe("Listener", () => {
       // Find the query with actual search terms (not match_all)
       const callWithSearch = msearchSpy.mock.calls.find((call) => {
         const queries = call[1] as Array<{ query: Record<string, unknown> }>;
-        const fts = queries?.[0]?.query?.full_text_search as Record<string, unknown>;
+        const fts = keywordQuery(queries?.[0]?.query);
         return fts && !("match_all" in fts);
       });
       const queries = callWithSearch?.[1] as Array<{ query: Record<string, unknown> }>;
-      const fullTextSearch = queries[0].query.full_text_search as Record<string, unknown>;
+      const fullTextSearch = keywordQuery(queries[0].query);
 
       // Should have disjuncts with only match queries (no match_phrase)
       if (fullTextSearch.disjuncts) {
@@ -1066,7 +1114,7 @@ describe("Listener", () => {
         const calls = msearchSpy.mock.calls;
         const hasFinalMatchPhraseQuery = calls.some((call) => {
           const queries = call[1] as Array<{ query: Record<string, unknown> }>;
-          const fts = queries?.[0]?.query?.full_text_search as Record<string, unknown>;
+          const fts = keywordQuery(queries?.[0]?.query);
           if (fts?.disjuncts) {
             const disjuncts = fts.disjuncts as Array<Record<string, unknown>>;
             return disjuncts.some((q) => q.match_phrase === "hello world");
@@ -1080,7 +1128,7 @@ describe("Listener", () => {
       // may have been dispatched while userEvent was still typing.
       const callWithMatchPhrase = msearchSpy.mock.calls.find((call) => {
         const queries = call[1] as Array<{ query: Record<string, unknown> }>;
-        const fts = queries?.[0]?.query?.full_text_search as Record<string, unknown>;
+        const fts = keywordQuery(queries?.[0]?.query);
         if (fts?.disjuncts) {
           const disjuncts = fts.disjuncts as Array<Record<string, unknown>>;
           return disjuncts.some((q) => q.match_phrase === "hello world");
@@ -1088,7 +1136,7 @@ describe("Listener", () => {
         return false;
       });
       const queries = callWithMatchPhrase?.[1] as Array<{ query: Record<string, unknown> }>;
-      const fullTextSearch = queries[0].query.full_text_search as Record<string, unknown>;
+      const fullTextSearch = keywordQuery(queries[0].query);
 
       // Should have disjuncts with both match and match_phrase queries
       expect(fullTextSearch.disjuncts).toBeDefined();
@@ -1147,7 +1195,7 @@ describe("Listener", () => {
         const calls = msearchSpy.mock.calls;
         const hasMatchPhraseQuery = calls.some((call) => {
           const queries = call[1] as Array<{ query: Record<string, unknown> }>;
-          const fts = queries?.[0]?.query?.full_text_search as Record<string, unknown>;
+          const fts = keywordQuery(queries?.[0]?.query);
           if (fts?.disjuncts) {
             const disjuncts = fts.disjuncts as Array<Record<string, unknown>>;
             return disjuncts.some((q) => "match_phrase" in q);
@@ -1160,7 +1208,7 @@ describe("Listener", () => {
       // Find the query with match_phrase
       const callWithMatchPhrase = msearchSpy.mock.calls.find((call) => {
         const queries = call[1] as Array<{ query: Record<string, unknown> }>;
-        const fts = queries?.[0]?.query?.full_text_search as Record<string, unknown>;
+        const fts = keywordQuery(queries?.[0]?.query);
         if (fts?.disjuncts) {
           const disjuncts = fts.disjuncts as Array<Record<string, unknown>>;
           return disjuncts.some((q) => "match_phrase" in q);
@@ -1168,7 +1216,7 @@ describe("Listener", () => {
         return false;
       });
       const queries = callWithMatchPhrase?.[1] as Array<{ query: Record<string, unknown> }>;
-      const fullTextSearch = queries[0].query.full_text_search as Record<string, unknown>;
+      const fullTextSearch = keywordQuery(queries[0].query);
 
       // Should have disjuncts with match_phrase
       expect(fullTextSearch.disjuncts).toBeDefined();

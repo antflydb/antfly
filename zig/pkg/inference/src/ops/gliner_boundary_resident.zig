@@ -478,15 +478,15 @@ const MetalDevice = struct {
     const Ref = @typeInfo(@TypeOf(@as(metal_tensor.DeviceStorage, undefined).ref)).pointer.child;
     const metadata_bytes = @sizeOf(Ref);
 
-    extern fn termite_metal_decode_runtime_has_active_frame(runtime_identity: *anyopaque) c_int;
-    extern fn termite_metal_decode_runtime_has_submitted_frame(runtime_identity: *anyopaque) c_int;
-    extern fn termite_metal_decode_runtime_gliner_boundary_ready(runtime_identity: *anyopaque) c_int;
+    extern fn antfly_metal_decode_runtime_has_active_frame(runtime_identity: *anyopaque) c_int;
+    extern fn antfly_metal_decode_runtime_has_submitted_frame(runtime_identity: *anyopaque) c_int;
+    extern fn antfly_metal_decode_runtime_gliner_boundary_ready(runtime_identity: *anyopaque) c_int;
 
     fn checkIdle(runtime_identity: *anyopaque) !void {
         if (comptime !build_options.enable_metal) return error.MetalUnavailable;
-        if (termite_metal_decode_runtime_gliner_boundary_ready(runtime_identity) == 0)
+        if (antfly_metal_decode_runtime_gliner_boundary_ready(runtime_identity) == 0)
             return error.UnsupportedGlinerBoundaryDevice;
-        if (termite_metal_decode_runtime_has_active_frame(runtime_identity) != 0 or termite_metal_decode_runtime_has_submitted_frame(runtime_identity) != 0)
+        if (antfly_metal_decode_runtime_has_active_frame(runtime_identity) != 0 or antfly_metal_decode_runtime_has_submitted_frame(runtime_identity) != 0)
             return error.GlinerBoundaryExternalFrame;
     }
 

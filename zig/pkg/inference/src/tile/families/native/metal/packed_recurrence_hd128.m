@@ -14,8 +14,8 @@
 // limitations under the License.
 
 // Historical ABI exports remain consumed by the Metal runtime pipelines.
-// native-program:entry termite_glide_core_conv
-           "kernel void termite_glide_core_conv(device const float *mixed [[buffer(0)]], device const float *weight [[buffer(1)]], device const uint *pos [[buffer(2)]], device float *conv [[buffer(3)]], constant termite_glide_core_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {\n"
+// native-program:entry antfly_glide_core_conv
+           "kernel void antfly_glide_core_conv(device const float *mixed [[buffer(0)]], device const float *weight [[buffer(1)]], device const uint *pos [[buffer(2)]], device float *conv [[buffer(3)]], constant antfly_glide_core_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint channels=(2u*p.key_heads+p.value_heads)*128u,quads=channels/4u;\n"
            "    if(gid>=p.tokens*quads)return;\n"
            "    uint t=gid/quads,c=(gid%quads)*4u,position=pos[t];\n"
@@ -25,8 +25,8 @@
            "    for(uint k=0;k<4u;k++){float4 x=0;if(position+k>=3u)x=*((device const float4*)(mixed+(t+k-3u)*channels+c));sum+=x*float4(w0[k],w1[k],w2[k],w3[k]);}\n"
            "    *((device float4*)(conv+t*channels+c))=sum/(1.0f+exp(-sum));\n"
            "}\n"
-// native-program:entry termite_glide_core_prepare
-           "kernel void termite_glide_core_prepare(device const float *beta [[buffer(0)]], device const float *a [[buffer(1)]], device const float *alog [[buffer(2)]], device const float *dt [[buffer(3)]], device float *conv [[buffer(4)]], device float *gates [[buffer(5)]], constant termite_glide_core_params &p [[buffer(6)]], uint gid [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {\n"
+// native-program:entry antfly_glide_core_prepare
+           "kernel void antfly_glide_core_prepare(device const float *beta [[buffer(0)]], device const float *a [[buffer(1)]], device const float *alog [[buffer(2)]], device const float *dt [[buffer(3)]], device float *conv [[buffer(4)]], device float *gates [[buffer(5)]], constant antfly_glide_core_params &p [[buffer(6)]], uint gid [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {\n"
            "    uint item=gid/32u;\n"
            "    if(item>=p.tokens*p.value_heads)return;\n"
            "    uint t=item/p.value_heads,h=item%p.value_heads,channels=(2u*p.key_heads+p.value_heads)*128u;\n"
@@ -44,8 +44,8 @@
            "        gates[item*2u+1u]=1.0f/(1.0f+exp(-beta[item]));\n"
            "    }\n"
            "}\n"
-// native-program:entry termite_glide_core_recurrent
-           "kernel void termite_glide_core_recurrent(device const float *conv [[buffer(0)]], device const float *gates [[buffer(1)]], device float *core [[buffer(2)]], device const uint *spans [[buffer(3)]], constant termite_glide_core_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {\n"
+// native-program:entry antfly_glide_core_recurrent
+           "kernel void antfly_glide_core_recurrent(device const float *conv [[buffer(0)]], device const float *gates [[buffer(1)]], device float *core [[buffer(2)]], device const uint *spans [[buffer(3)]], constant antfly_glide_core_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {\n"
            "    uint column=gid/32u,per_row=p.value_heads*128u,r=column/per_row;\n"
            "    if(r>=p.rows)return;\n"
            "    uint hc=column%per_row,h=hc/128u,col=hc%128u,kh=h/(p.value_heads/p.key_heads);\n"
@@ -65,8 +65,8 @@
            "        if(lane==0)core[(t*p.value_heads+h)*128u+col]=out;\n"
            "    }\n"
            "}\n"
-// native-program:entry termite_glide_core_norm
-           "kernel void termite_glide_core_norm(device const float *core [[buffer(0)]], device const float *z [[buffer(1)]], device const float *weight [[buffer(2)]], device float *output [[buffer(3)]], constant termite_glide_core_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {\n"
+// native-program:entry antfly_glide_core_norm
+           "kernel void antfly_glide_core_norm(device const float *core [[buffer(0)]], device const float *z [[buffer(1)]], device const float *weight [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_glide_core_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {\n"
            "    uint item=gid/32u;\n"
            "    if(item>=p.tokens*p.value_heads)return;\n"
            "    uint base=item*128u;\n"

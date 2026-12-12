@@ -73,8 +73,8 @@ def server(args, label, evidence):
     )
     environment.update(overrides)
     if getattr(args, "generation_timing", False):
-        overrides["TERMITE_SERVER_GENERATE_TIMING"] = "1"
-        environment["TERMITE_SERVER_GENERATE_TIMING"] = "1"
+        overrides["ANTFLY_SERVER_GENERATE_TIMING"] = "1"
+        environment["ANTFLY_SERVER_GENERATE_TIMING"] = "1"
     command = [
         "bash",
         str(SCRIPTS / "with_gemma4_qat_cuda_tuning.sh"),

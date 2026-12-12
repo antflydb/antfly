@@ -278,11 +278,11 @@ fn parseArgs(args: []const [:0]const u8) !Config {
 
 fn isQualifiedAppleM4() !bool {
     var device: metal_runtime.MetalDeviceInfo = .{};
-    if (metal_runtime.termite_metal_device_info_get(&device) != 0) return error.MetalDeviceInfoUnavailable;
+    if (metal_runtime.antfly_metal_device_info_get(&device) != 0) return error.MetalDeviceInfoUnavailable;
     var device_name_buffer: [256]u8 = undefined;
-    const device_name_len = metal_runtime.termite_metal_copy_device_name(null, 0);
+    const device_name_len = metal_runtime.antfly_metal_copy_device_name(null, 0);
     if (device_name_len == 0 or device_name_len > device_name_buffer.len or
-        metal_runtime.termite_metal_copy_device_name(device_name_buffer[0..].ptr, device_name_buffer.len) != device_name_len)
+        metal_runtime.antfly_metal_copy_device_name(device_name_buffer[0..].ptr, device_name_buffer.len) != device_name_len)
     {
         return error.MetalDeviceInfoUnavailable;
     }
@@ -869,9 +869,9 @@ fn encodeFfnOutput(
         ?*anyopaque,
         usize,
     ) callconv(.c) c_int = if (cfg.q4_k)
-        metal_runtime.termite_metal_decode_runtime_apply_gated_ffn_residual_q4_k_slots_device
+        metal_runtime.antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_k_slots_device
     else
-        metal_runtime.termite_metal_decode_runtime_apply_gated_ffn_residual_q4_0_slots_device;
+        metal_runtime.antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_0_slots_device;
     const rc = apply_ffn(
         runtime,
         input.deviceHandle(),
@@ -941,12 +941,12 @@ fn applyFfnOutput(
 fn setQ4E2bCandidateEnabled(mode: Mode, enabled: bool) !void {
     const enable_env, const disable_env = switch (mode) {
         .linear => .{
-            "TERMITE_METAL_ENABLE_E2B_Q4_0_MM_SG_ALIGNED",
-            "TERMITE_METAL_DISABLE_E2B_Q4_0_MM_SG_ALIGNED",
+            "ANTFLY_METAL_ENABLE_E2B_Q4_0_MM_SG_ALIGNED",
+            "ANTFLY_METAL_DISABLE_E2B_Q4_0_MM_SG_ALIGNED",
         },
         .ffn => .{
-            "TERMITE_METAL_ENABLE_E2B_Q4_0_PAIR_ACTIVATION_MM",
-            "TERMITE_METAL_DISABLE_E2B_Q4_0_PAIR_ACTIVATION_MM",
+            "ANTFLY_METAL_ENABLE_E2B_Q4_0_PAIR_ACTIVATION_MM",
+            "ANTFLY_METAL_DISABLE_E2B_Q4_0_PAIR_ACTIVATION_MM",
         },
         else => return error.InvalidArgument,
     };
@@ -1148,8 +1148,8 @@ pub fn main(init: std.process.Init) !void {
     var input = try deviceTensorFromSlice(runtime, input_data, &[_]i32{ @intCast(cfg.rows), @intCast(cfg.in_dim) });
     defer input.deinit();
     if (cfg.compare_q6_high_row) {
-        const enable_env = "TERMITE_METAL_ENABLE_Q6_K_HIGH_ROW_MM";
-        const disable_env = "TERMITE_METAL_DISABLE_Q6_K_HIGH_ROW_MM";
+        const enable_env = "ANTFLY_METAL_ENABLE_Q6_K_HIGH_ROW_MM";
+        const disable_env = "ANTFLY_METAL_DISABLE_Q6_K_HIGH_ROW_MM";
         if (unsetenv(enable_env) != 0 or setenv(disable_env, "1", 1) != 0) return error.EnvironmentUpdateFailed;
         var baseline = try captureLinearOutput(&provider, runtime, input, cfg.in_dim, cfg.out_dim);
         defer baseline.deinit();
@@ -1223,7 +1223,7 @@ pub fn main(init: std.process.Init) !void {
             .ffn => try applyFfnOnce(runtime, input, cfg, frame_outputs),
             .ple => try applyPleOnce(&provider, runtime, input, ple_input.?, cfg, frame_outputs),
         };
-        gpu_sample.* = metal_runtime.termite_metal_decode_runtime_last_frame_gpu_nanos(runtime);
+        gpu_sample.* = metal_runtime.antfly_metal_decode_runtime_last_frame_gpu_nanos(runtime);
     }
     const after = metal_runtime.runtimeMemorySnapshot(runtime);
     std.mem.sort(u64, samples, {}, std.sort.asc(u64));
@@ -1420,7 +1420,7 @@ pub fn main(init: std.process.Init) !void {
             q6_high_row_mm,
             rms_norm_add_sumsq,
             @as(f64, @floatFromInt(median_gpu_ns)) / 1_000_000.0,
-            @as(f64, @floatFromInt(metal_runtime.termite_metal_decode_runtime_last_frame_gpu_nanos(runtime))) / 1_000_000.0,
+            @as(f64, @floatFromInt(metal_runtime.antfly_metal_decode_runtime_last_frame_gpu_nanos(runtime))) / 1_000_000.0,
             after.last_frame_compute_encoder_count,
             after.last_frame_blit_encoder_count,
             after.last_frame_planned_command_op_count,

@@ -344,7 +344,7 @@ pub fn prepareExpandedPromptEmbeddings(
 }
 
 fn debugQwenVlStage(comptime fmt: []const u8, args: anytype) void {
-    if (!platform.env.getenvBoolDefault("TERMITE_QWEN_VL_STAGE_DEBUG", false)) return;
+    if (!platform.env.getenvBoolDefault("ANTFLY_QWEN_VL_STAGE_DEBUG", false)) return;
     std.debug.print("qwen_vl_debug: " ++ fmt ++ "\n", args);
 }
 

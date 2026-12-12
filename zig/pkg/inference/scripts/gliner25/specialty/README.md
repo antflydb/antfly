@@ -183,7 +183,7 @@ python3 zig/pkg/inference/scripts/gliner25/specialty/qualify_cuda_sanitizers.py 
   --tool memcheck --tool initcheck --output .specialty-artifacts/sanitizers-memory.json
 python3 zig/pkg/inference/scripts/gliner25/specialty/qualify_cuda_sanitizers.py \
   --test-binary "$SPECIALTY_TESTS" --candidate-server "$SPECIALTY_CLI" \
-  --tool racecheck --tool synccheck --kernel-regex '^termite_.*' \
+  --tool racecheck --tool synccheck --kernel-regex '^antfly_.*' \
   --output .specialty-artifacts/sanitizers-sync.json
 for batch in 1 8; do
   for profile in pii gliguard; do

@@ -66,7 +66,7 @@ int main(int argc, char **argv) {
         if (!device || !source) return 2;
         auto lib = [device newLibraryWithSource:source options:nil error:&error];
         if (!lib) { std::fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 3; }
-        auto control = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"termite_q4_0_linear_mm_sg_aligned"] error:&error];
+        auto control = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"antfly_q4_0_linear_mm_sg_aligned"] error:&error];
         auto wide = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"q4_0_f32_dense_projection_64x64"] error:&error];
         auto queue = [device newCommandQueue];
         if (!control || !wide || !queue || wide.maxTotalThreadsPerThreadgroup < 256) return 4;

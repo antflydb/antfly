@@ -21,7 +21,7 @@ const online = @import("antfly_tile").native_attention.Online;
 
 pub const metal = struct {
     pub const source_0 = program.render(
-        \\#define TERMITE_MSL_SEGMENT_SCALAR_WEIGHTS \
+        \\#define ANTFLY_MSL_SEGMENT_SCALAR_WEIGHTS \
         \\    "            float new_max = max(run_max, chunk_best); float rescale = run_max <= neg ? 0.0f : {{online_0}}; float local_sum = 0.0f;\n" \
         \\    "            for (uint j = lid; j < n; j += width) { float score = scores[j]; float w = score <= neg ? 0.0f : {{online_1}}; scores[j] = w; local_sum += w; }\n"
         \\
@@ -31,9 +31,9 @@ pub const metal = struct {
     });
 
     pub const source_1 = program.render(
-        \\#define TERMITE_MSL_SEGMENT_FLASH32_BODY(Query, OutputInit, KeyPosition, Visible, Probability, ScoreComment) \
+        \\#define ANTFLY_MSL_SEGMENT_FLASH32_BODY(Query, OutputInit, KeyPosition, Visible, Probability, ScoreComment) \
         \\    "    simdgroup_float8x8 qm[8];\n" \
-        \\    "    TERMITE_FOR_UNROLL(uint dt = 0u; dt < 8u; ++dt) if (dt < nd) {\n" \
+        \\    "    ANTFLY_FOR_UNROLL(uint dt = 0u; dt < 8u; ++dt) if (dt < nd) {\n" \
         \\    "        for (uint i = L; i < 64u; i += 32u) { uint r = s8 + i / 8u, d = dt * 8u + i % 8u; stage[s8 * BK + i] = r < nq ? " Query "[(q0 + r) * hidden + h * D + d] * scale : 0.0f; }\n" \
         \\    "        simdgroup_barrier(mem_flags::mem_threadgroup);\n" \
         \\    "        simdgroup_load(qm[dt], stage + s8 * BK, 8u);\n" \
@@ -47,7 +47,7 @@ pub const metal = struct {
         \\    "        const bool near = L < nk && (p.window == 0xffffffffu || (key_pos >= pmin - int(p.window) && key_pos <= pmax + int(p.window)));\n" \
         \\    "        if (!simd_any(near)) continue;\n" \
         \\    "        if (t < BK) kp[t] = t < nk ? " KeyPosition "[kb + t] : 0;\n" \
-        \\    TERMITE_MSL_SEGMENT_MMA_QK \
+        \\    ANTFLY_MSL_SEGMENT_MMA_QK \
         \\    "        {\n" \
         \\    ScoreComment \
         \\    "            const uint r = s8 + L / 4u, c0 = (L % 4u) * 4u;\n" \
@@ -62,7 +62,7 @@ pub const metal = struct {
         \\    "            if (L % 4u == 0u) { lrow[r] = {{online_1}}; mrow[r] = mnew; diag[uint(sg) * 64u + (L / 4u) * 9u] = alpha; }\n" \
         \\    "            for (uint i = L; i < 64u; i += 32u) if (i / 8u != i % 8u) diag[uint(sg) * 64u + i] = 0.0f;\n" \
         \\    "        }\n" \
-        \\    TERMITE_MSL_SEGMENT_MMA_PV \
+        \\    ANTFLY_MSL_SEGMENT_MMA_PV \
         \\    "    }\n"
         \\
     , .{
@@ -92,7 +92,7 @@ pub const metal = struct {
     });
 
     pub const source_5 = program.render(
-        \\#define TERMITE_MSL_PAGED_GQA_SPLIT_STAGE_TILE \
+        \\#define ANTFLY_MSL_PAGED_GQA_SPLIT_STAGE_TILE \
         \\    "    const uint kv_heads = FixedKvHeads ? FixedKvHeads : p.num_kv_heads; const uint query_heads = FixedKvHeads ? 8u : p.num_heads; const uint value_stride = FixedKvHeads ? FixedKvHeads * hd : p.v_row_stride;\n" \
         \\    "    const uint heads_per_group = query_heads / kv_heads; const uint q_stride = query_heads * hd; const uint kv_head_base = kv_h * hd; const uint k_row_halfs = (FixedKvHeads ? FixedKvHeads * hd : p.key_row_bytes / 2u); const uint query_pos = p.query_position_offset + qi; const float scale = rsqrt(float(hd));\n" \
         \\    "    threadgroup half *sq = (threadgroup half *)shmem; threadgroup char *fb = shmem + 8u * hd * 2u;\n" \
@@ -105,8 +105,8 @@ pub const metal = struct {
         \\    "    if constexpr (RegisterPartials) threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
         \\    "    for (uint kc = split * schedule.key_chunk; kc < p.kv_tokens; kc += split_count * schedule.key_chunk) {\n" \
         \\    "        uint bases[4];\n" \
-        \\    "        if constexpr (RegisterPartials) { for (uint tile = 0u; tile < 4u; ++tile) { uint first = kc + tile * 8u; bases[tile] = first < p.kv_tokens ? termite_attention_page_token(block_table, p, first) : 0xffffffffu; } }\n" \
-        \\    "        else { threadgroup_barrier(mem_flags::mem_threadgroup); if (tid < 32u) { uint ki = kc + uint(tid); sphys[tid] = ki < p.kv_tokens ? termite_attention_page_token(block_table, p, ki) : 0xffffffffu; } threadgroup_barrier(mem_flags::mem_threadgroup); }\n" \
+        \\    "        if constexpr (RegisterPartials) { for (uint tile = 0u; tile < 4u; ++tile) { uint first = kc + tile * 8u; bases[tile] = first < p.kv_tokens ? antfly_attention_page_token(block_table, p, first) : 0xffffffffu; } }\n" \
+        \\    "        else { threadgroup_barrier(mem_flags::mem_threadgroup); if (tid < 32u) { uint ki = kc + uint(tid); sphys[tid] = ki < p.kv_tokens ? antfly_attention_page_token(block_table, p, ki) : 0xffffffffu; } threadgroup_barrier(mem_flags::mem_threadgroup); }\n" \
         \\    "        if (sgitg < 4u) { uint ktile = uint(sgitg); uint phys = RegisterPartials ? bases[ktile] : sphys[ktile * 8u]; const device half *kbase = k_half + (phys != 0xffffffffu ? phys : 0u) * k_row_halfs + kv_head_base; simdgroup_float8x8 ms = make_filled_simdgroup_matrix<float, 8>(0.0f); for (uint d = 0u; d < hd; d += 8u) { simdgroup_half8x8 mq; simdgroup_half8x8 mk; simdgroup_load(mq, sq + d, hd); simdgroup_load(mk, kbase + d, k_row_halfs, 0, true); simdgroup_multiply_accumulate(ms, mq, mk, ms); } simdgroup_store(ms, ss + ktile * 8u, 32u, 0, false); }\n" \
         \\    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
         \\    "        if (sgitg < 4u) { for (uint jj = 0u; jj < 2u; ++jj) { uint j = uint(sgitg) + jj * 4u; uint kk = uint(lane); uint ki = kc + kk; bool allowed = j < heads_per_group && ki < p.kv_tokens && (RegisterPartials ? bases[kk / 8u] : sphys[kk]) != 0xffffffffu; if (allowed) { uint key_pos = p.kv_position_offset + ki; allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; } float sc = allowed ? ss[j * 32u + kk] : -3.402823466e+38f; if (!isfinite(sc)) sc = -3.402823466e+38f; float row_max = simd_max(sc); float m_old = sM[j]; float m_new = max(m_old, row_max); float e = 0.0f; float corr = 1.0f; if (m_new > -3.0e+38f) { corr = m_old > -3.0e+38f ? {{online_0}} : 0.0f; e = sc > -3.0e+38f ? {{online_1}} : 0.0f; } sp[j * 32u + kk] = half(e); float row_sum = simd_sum(e); if (lane == 0u) { sS[j] = {{online_2}}; sM[j] = m_new; sdiag[j * 8u + j] = corr; } } }\n" \
@@ -140,7 +140,7 @@ pub const metal = struct {
     });
 
     pub const source_6 = program.render(
-        \\#define TERMITE_MSL_PAGED_GQA_SPLIT_REDUCE_TILE \
+        \\#define ANTFLY_MSL_PAGED_GQA_SPLIT_REDUCE_TILE \
         \\    "    const uint qh = qi * p.num_heads + h; const uint hd4 = hd / 4u; const device float *partial_stats = reinterpret_cast<const device float *>(partial_o + p.q_len * p.num_heads * hd4 * split_count);\n" \
         \\    "    float S = lane < split_count ? partial_stats[qh * (2u * split_count) + uint(lane)] : 0.0f; float M = lane < split_count ? partial_stats[qh * (2u * split_count) + split_count + uint(lane)] : -3.402823466e+38f; float merged_m = simd_max(M); float weight = lane < split_count && S > 0.0f ? {{online_0}} : 0.0f; float denom = simd_sum(S * weight); float inv_denom = denom > 0.0f ? 1.0f / denom : 0.0f;\n" \
         \\    "    for (uint d4 = uint(sgitg); d4 < hd4; d4 += schedule.reduce_simdgroups) { float4 value = lane < split_count ? partial_o[(qh * hd4 + d4) * split_count + uint(lane)] : float4(0.0f); float4 merged = simd_sum(value * weight); if (lane == 0u) output[qh * hd4 + d4] = merged * inv_denom; }\n" \
@@ -285,7 +285,7 @@ pub const cuda = struct {
         \\            unsigned int k_base = (b * kv_seq_len + ki) * kv_hidden + kv_head * head_dim;
         \\            partial = q[q_base + lane] * k[k_base + lane];
         \\        }
-        \\        float dot = termite_block_reduce_sum_f32(partial, warp_sums);
+        \\        float dot = antfly_block_reduce_sum_f32(partial, warp_sums);
         \\        if (lane == 0u) {
         \\            float score = dot * scale;
         \\            float next_max = fmaxf(shared_max_score, score);

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import sys
 import tempfile
@@ -105,9 +106,19 @@ class CudaServerBenchmarkTests(unittest.TestCase):
                     cuda_server_benchmark, "measure_mode", return_value=result
                 ) as measure,
                 mock.patch("builtins.print"),
+                mock.patch.dict(
+                    os.environ, {"ANTFLY_CAPTURE_FORCE_KV_CAPACITY": "128"}
+                ),
             ):
                 cuda_server_benchmark.main()
+                self.assertEqual(os.environ["ANTFLY_CAPTURE_FORCE_KV_CAPACITY"], "128")
 
+            server_type.assert_called_once_with(
+                args,
+                "off",
+                args.output_dir,
+                env_overrides={"ANTFLY_CAPTURE_FORCE_KV_CAPACITY": "544"},
+            )
             measure.assert_called_once_with(
                 server_type.return_value.__enter__.return_value,
                 [("default", mock.ANY)],

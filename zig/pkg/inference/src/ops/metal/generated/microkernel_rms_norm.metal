@@ -15,10 +15,10 @@
 // Generated Metal microkernel artifact from graph/quant_kernel_compiler.zig.
 // plan_id=metal/microkernel/rms_norm
 // kernel_id=antfly_rms_norm_generated_msl_v1
-// production_baseline=termite_apply_rms_norm_rows
+// production_baseline=antfly_apply_rms_norm_rows
 // production_enabled=false
 // Descriptor-driven RMSNorm microkernel (first non-matmul route).
-// Production RMSNorm stays on the hand-written termite_apply_rms_norm_rows
+// Production RMSNorm stays on the hand-written antfly_apply_rms_norm_rows
 // until this candidate clears its on-device conformance gate.
 
 #include <metal_stdlib>

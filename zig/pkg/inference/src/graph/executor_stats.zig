@@ -205,7 +205,7 @@ pub fn reset() void {
 
 pub fn enabled() bool {
     if (!build_options.link_libc) return false;
-    const value = std.c.getenv("TERMITE_GRAPH_EXECUTOR_STATS") orelse return false;
+    const value = std.c.getenv("ANTFLY_GRAPH_EXECUTOR_STATS") orelse return false;
     const slice = std.mem.span(value);
     return slice.len > 0 and !std.mem.eql(u8, slice, "0");
 }

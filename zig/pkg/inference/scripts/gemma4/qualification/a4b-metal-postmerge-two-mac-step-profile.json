@@ -1,0 +1,3885 @@
+{
+  "scope": "One fresh-worker screen per placement. Both postmerge worker packages are identical. SSH over Tailscale; each placement delegates the coordinator to worker zero. 870 raw prompt IDs and 32 natural output IDs matched the frozen history in both runs. The split puts one streamed layer on Spiderbeetle and 29 resident layers on Stinkbug. Input wait on one stage can overlap the other stage. Subtraction of compute/readback from the round trip combines serial transport, protocol and scheduling.",
+  "native_sha256": "44896218e607f72cb817fab333b415a8b02f7328d9a552189c24db02f2bb3c56",
+  "frozen_output_32_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+  "runs": {
+    "single-postmerge": {
+      "workers": [
+        [
+          "100.67.114.40",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-medium-encoder-attribution/metal-package",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/multimodal/model/decoder.gguf",
+          "30"
+        ]
+      ],
+      "prompt_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "startup_seconds": 4.52529866702389,
+      "prefill_seconds": 2.848238040925935,
+      "decode_seconds": 0.6765198340872303,
+      "stage_residency": [
+        {
+          "mode": "resident",
+          "budget_mb": 14500
+        }
+      ],
+      "shard_decode_wall_breakdown": {
+        "wall_ns": 676519834,
+        "worker_compute_readback_ns": 674750000,
+        "outside_worker_compute_readback_ns": null
+      },
+      "shard_decode_round_trip_summary": [
+        {
+          "frames": 0,
+          "round_trip_ns": 0,
+          "compute_readback_ns": 0,
+          "outside_compute_readback_ns": 0,
+          "percentiles": {}
+        }
+      ],
+      "shard_boundary_traffic": [
+        {
+          "prefill": {
+            "frames": 1,
+            "worker_to_coordinator_bytes": 12,
+            "coordinator_to_next_bytes": 0,
+            "coordinator_header_wait_ns": 2848135041,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 0,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 31,
+            "worker_to_coordinator_bytes": 372,
+            "coordinator_to_next_bytes": 0,
+            "coordinator_header_wait_ns": 676446870,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 0,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        }
+      ],
+      "shard_decode_frames": [
+        [
+          {
+            "position": 871,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 28195000,
+            "write_ns": 7000,
+            "input_setup_ns": 323000,
+            "forward_call_ns": 25741000,
+            "output_prepare_ns": 2131000
+          },
+          {
+            "position": 872,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21071000,
+            "write_ns": 3000,
+            "input_setup_ns": 291000,
+            "forward_call_ns": 18728000,
+            "output_prepare_ns": 2052000
+          },
+          {
+            "position": 873,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21548000,
+            "write_ns": 4000,
+            "input_setup_ns": 309000,
+            "forward_call_ns": 19051000,
+            "output_prepare_ns": 2188000
+          },
+          {
+            "position": 874,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21263000,
+            "write_ns": 4000,
+            "input_setup_ns": 305000,
+            "forward_call_ns": 18889000,
+            "output_prepare_ns": 2069000
+          },
+          {
+            "position": 875,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21299000,
+            "write_ns": 4000,
+            "input_setup_ns": 316000,
+            "forward_call_ns": 18803000,
+            "output_prepare_ns": 2180000
+          },
+          {
+            "position": 876,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 20998000,
+            "write_ns": 4000,
+            "input_setup_ns": 314000,
+            "forward_call_ns": 18563000,
+            "output_prepare_ns": 2121000
+          },
+          {
+            "position": 877,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21470000,
+            "write_ns": 4000,
+            "input_setup_ns": 315000,
+            "forward_call_ns": 19034000,
+            "output_prepare_ns": 2121000
+          },
+          {
+            "position": 878,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21115000,
+            "write_ns": 4000,
+            "input_setup_ns": 311000,
+            "forward_call_ns": 18683000,
+            "output_prepare_ns": 2121000
+          },
+          {
+            "position": 879,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 20899000,
+            "write_ns": 3000,
+            "input_setup_ns": 280000,
+            "forward_call_ns": 18456000,
+            "output_prepare_ns": 2163000
+          },
+          {
+            "position": 880,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 20931000,
+            "write_ns": 3000,
+            "input_setup_ns": 299000,
+            "forward_call_ns": 18524000,
+            "output_prepare_ns": 2108000
+          },
+          {
+            "position": 881,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 27882000,
+            "write_ns": 4000,
+            "input_setup_ns": 308000,
+            "forward_call_ns": 25458000,
+            "output_prepare_ns": 2116000
+          },
+          {
+            "position": 882,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 23203000,
+            "write_ns": 3000,
+            "input_setup_ns": 276000,
+            "forward_call_ns": 20775000,
+            "output_prepare_ns": 2152000
+          },
+          {
+            "position": 883,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 20792000,
+            "write_ns": 3000,
+            "input_setup_ns": 285000,
+            "forward_call_ns": 18364000,
+            "output_prepare_ns": 2143000
+          },
+          {
+            "position": 884,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21408000,
+            "write_ns": 3000,
+            "input_setup_ns": 280000,
+            "forward_call_ns": 18957000,
+            "output_prepare_ns": 2171000
+          },
+          {
+            "position": 885,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21496000,
+            "write_ns": 3000,
+            "input_setup_ns": 293000,
+            "forward_call_ns": 19075000,
+            "output_prepare_ns": 2128000
+          },
+          {
+            "position": 886,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21390000,
+            "write_ns": 3000,
+            "input_setup_ns": 299000,
+            "forward_call_ns": 18911000,
+            "output_prepare_ns": 2180000
+          },
+          {
+            "position": 887,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21374000,
+            "write_ns": 4000,
+            "input_setup_ns": 318000,
+            "forward_call_ns": 18931000,
+            "output_prepare_ns": 2125000
+          },
+          {
+            "position": 888,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21092000,
+            "write_ns": 3000,
+            "input_setup_ns": 310000,
+            "forward_call_ns": 18618000,
+            "output_prepare_ns": 2164000
+          },
+          {
+            "position": 889,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21471000,
+            "write_ns": 4000,
+            "input_setup_ns": 306000,
+            "forward_call_ns": 18979000,
+            "output_prepare_ns": 2186000
+          },
+          {
+            "position": 890,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21173000,
+            "write_ns": 3000,
+            "input_setup_ns": 308000,
+            "forward_call_ns": 18747000,
+            "output_prepare_ns": 2118000
+          },
+          {
+            "position": 891,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21233000,
+            "write_ns": 3000,
+            "input_setup_ns": 316000,
+            "forward_call_ns": 18776000,
+            "output_prepare_ns": 2141000
+          },
+          {
+            "position": 892,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21298000,
+            "write_ns": 4000,
+            "input_setup_ns": 422000,
+            "forward_call_ns": 18668000,
+            "output_prepare_ns": 2208000
+          },
+          {
+            "position": 893,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21321000,
+            "write_ns": 3000,
+            "input_setup_ns": 312000,
+            "forward_call_ns": 18812000,
+            "output_prepare_ns": 2197000
+          },
+          {
+            "position": 894,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 23062000,
+            "write_ns": 3000,
+            "input_setup_ns": 302000,
+            "forward_call_ns": 20643000,
+            "output_prepare_ns": 2117000
+          },
+          {
+            "position": 895,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21075000,
+            "write_ns": 3000,
+            "input_setup_ns": 307000,
+            "forward_call_ns": 18646000,
+            "output_prepare_ns": 2122000
+          },
+          {
+            "position": 896,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21461000,
+            "write_ns": 3000,
+            "input_setup_ns": 311000,
+            "forward_call_ns": 18968000,
+            "output_prepare_ns": 2182000
+          },
+          {
+            "position": 897,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21409000,
+            "write_ns": 3000,
+            "input_setup_ns": 317000,
+            "forward_call_ns": 19044000,
+            "output_prepare_ns": 2048000
+          },
+          {
+            "position": 898,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21307000,
+            "write_ns": 3000,
+            "input_setup_ns": 288000,
+            "forward_call_ns": 18923000,
+            "output_prepare_ns": 2096000
+          },
+          {
+            "position": 899,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 20153000,
+            "write_ns": 3000,
+            "input_setup_ns": 265000,
+            "forward_call_ns": 17877000,
+            "output_prepare_ns": 2011000
+          },
+          {
+            "position": 900,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21089000,
+            "write_ns": 3000,
+            "input_setup_ns": 248000,
+            "forward_call_ns": 18720000,
+            "output_prepare_ns": 2121000
+          },
+          {
+            "position": 901,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 21272000,
+            "write_ns": 4000,
+            "input_setup_ns": 307000,
+            "forward_call_ns": 18790000,
+            "output_prepare_ns": 2175000
+          }
+        ]
+      ],
+      "per_stage_ms_per_step": [
+        {
+          "compute_readback_ns": {
+            "mean": 21.766,
+            "median": 21.299
+          },
+          "forward_call_ns": {
+            "mean": 19.328,
+            "median": 18.812
+          },
+          "input_setup_ns": {
+            "mean": 0.305,
+            "median": 0.307
+          },
+          "input_wait_ns": {
+            "mean": 0.0,
+            "median": 0.0
+          },
+          "output_prepare_ns": {
+            "mean": 2.134,
+            "median": 2.128
+          },
+          "write_ns": {
+            "mean": 0.003,
+            "median": 0.003
+          }
+        }
+      ],
+      "first_output": {
+        "time_to_first_token_seconds": 7.373536707949825,
+        "verify_seconds": 5.444682625005953,
+        "startup_seconds": 4.52529866702389,
+        "prefill_seconds": 2.848238040925935,
+        "prefill_frames_by_stage": [
+          [
+            {
+              "position": 870,
+              "rows": 870,
+              "header_seconds": 2.848234915989451
+            }
+          ]
+        ],
+        "scope": "Launch from worker verification completion; verification_seconds separately. Prefill produces output ID 1; the 31 following decode frames produce output IDs 2–32."
+      },
+      "per_frame_ms": [
+        {
+          "first_decode": {
+            "count": 1,
+            "median_ms": {
+              "compute_readback": 28.195,
+              "forward_call": 25.741,
+              "input_setup": 0.323,
+              "input_wait": 0.0,
+              "output_prepare": 2.131,
+              "write": 0.007
+            }
+          },
+          "steady_decode": {
+            "count": 30,
+            "median_ms": {
+              "compute_readback": 21.299,
+              "forward_call": 18.808,
+              "input_setup": 0.307,
+              "input_wait": 0.0,
+              "output_prepare": 2.127,
+              "write": 0.003
+            }
+          }
+        }
+      ]
+    },
+    "split-postmerge": {
+      "workers": [
+        [
+          "100.68.110.121",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-spider-ordered-slot-2048-pilot/antfly-inference-postmerge",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b/matched-visual/model/decoder.gguf",
+          "1"
+        ],
+        [
+          "100.67.114.40",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-medium-encoder-attribution/metal-package",
+          "/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/multimodal/model/decoder.gguf",
+          "30"
+        ]
+      ],
+      "prompt_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "startup_seconds": 11.754630958,
+      "prefill_seconds": 5.7795893330000006,
+      "decode_seconds": 2.3382056670000004,
+      "stage_residency": [
+        {
+          "mode": "streamed",
+          "budget_mb": 6144
+        },
+        {
+          "mode": "resident",
+          "budget_mb": 14500
+        }
+      ],
+      "shard_decode_wall_breakdown": {
+        "wall_ns": 2338205667,
+        "worker_compute_readback_ns": 1649402000,
+        "outside_worker_compute_readback_ns": 688803667
+      },
+      "shard_decode_round_trip_summary": [
+        {
+          "frames": 31,
+          "round_trip_ns": 535452707,
+          "compute_readback_ns": 524334000,
+          "outside_compute_readback_ns": 11118707,
+          "percentiles": {
+            "round_trip_ns": {
+              "p50": 15792250,
+              "p95": 19522167,
+              "max": 52123417
+            },
+            "compute_readback_ns": {
+              "p50": 15471000,
+              "p95": 19135000,
+              "max": 51911000
+            },
+            "outside_compute_readback_ns": {
+              "p50": 353875,
+              "p95": 428000,
+              "max": 441750
+            }
+          }
+        },
+        {
+          "frames": 31,
+          "round_trip_ns": 1802306541,
+          "compute_readback_ns": 1125068000,
+          "outside_compute_readback_ns": 677238541,
+          "percentiles": {
+            "round_trip_ns": {
+              "p50": 47697041,
+              "p95": 150801875,
+              "max": 207952875
+            },
+            "compute_readback_ns": {
+              "p50": 36697000,
+              "p95": 47051000,
+              "max": 55242000
+            },
+            "outside_compute_readback_ns": {
+              "p50": 9882083,
+              "p95": 109834042,
+              "max": 176282875
+            }
+          }
+        }
+      ],
+      "shard_boundary_traffic": [
+        {
+          "prefill": {
+            "frames": 1,
+            "worker_to_coordinator_bytes": 9799688,
+            "coordinator_to_next_bytes": 9799688,
+            "coordinator_header_wait_ns": 1119139208,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 1487115125,
+            "coordinator_send_ns": 1480173038,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 31,
+            "worker_to_coordinator_bytes": 349432,
+            "coordinator_to_next_bytes": 349432,
+            "coordinator_header_wait_ns": 5457215290,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 5456707,
+            "coordinator_send_ns": 3668373,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        },
+        {
+          "prefill": {
+            "frames": 1,
+            "worker_to_coordinator_bytes": 12,
+            "coordinator_to_next_bytes": 4,
+            "coordinator_header_wait_ns": 5779438083,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 42208,
+            "token_feedback_messages": 1,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 31,
+            "worker_to_coordinator_bytes": 372,
+            "coordinator_to_next_bytes": 120,
+            "coordinator_header_wait_ns": 2336389708,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 828916,
+            "token_feedback_messages": 30,
+            "stop_messages": 0
+          }
+        }
+      ],
+      "shard_decode_frames": [
+        [
+          {
+            "position": 871,
+            "input_wait_ns": 3232187000,
+            "compute_readback_ns": 51911000,
+            "write_ns": 10000,
+            "input_setup_ns": 38033000,
+            "forward_call_ns": 13442000,
+            "output_prepare_ns": 436000,
+            "round_trip_ns": 52123417,
+            "outside_compute_readback_ns": 212417
+          },
+          {
+            "position": 872,
+            "input_wait_ns": 47063000,
+            "compute_readback_ns": 16428000,
+            "write_ns": 18000,
+            "input_setup_ns": 1598000,
+            "forward_call_ns": 14312000,
+            "output_prepare_ns": 518000,
+            "round_trip_ns": 16805500,
+            "outside_compute_readback_ns": 377500
+          },
+          {
+            "position": 873,
+            "input_wait_ns": 29835000,
+            "compute_readback_ns": 16208000,
+            "write_ns": 25000,
+            "input_setup_ns": 1665000,
+            "forward_call_ns": 13737000,
+            "output_prepare_ns": 806000,
+            "round_trip_ns": 16636000,
+            "outside_compute_readback_ns": 428000
+          },
+          {
+            "position": 874,
+            "input_wait_ns": 29086000,
+            "compute_readback_ns": 16373000,
+            "write_ns": 23000,
+            "input_setup_ns": 1746000,
+            "forward_call_ns": 14169000,
+            "output_prepare_ns": 458000,
+            "round_trip_ns": 16745458,
+            "outside_compute_readback_ns": 372458
+          },
+          {
+            "position": 875,
+            "input_wait_ns": 33976000,
+            "compute_readback_ns": 16228000,
+            "write_ns": 20000,
+            "input_setup_ns": 1648000,
+            "forward_call_ns": 13756000,
+            "output_prepare_ns": 824000,
+            "round_trip_ns": 16582916,
+            "outside_compute_readback_ns": 354916
+          },
+          {
+            "position": 876,
+            "input_wait_ns": 35727000,
+            "compute_readback_ns": 15463000,
+            "write_ns": 20000,
+            "input_setup_ns": 1580000,
+            "forward_call_ns": 13093000,
+            "output_prepare_ns": 790000,
+            "round_trip_ns": 15770084,
+            "outside_compute_readback_ns": 307084
+          },
+          {
+            "position": 877,
+            "input_wait_ns": 36287000,
+            "compute_readback_ns": 14928000,
+            "write_ns": 20000,
+            "input_setup_ns": 1651000,
+            "forward_call_ns": 12570000,
+            "output_prepare_ns": 707000,
+            "round_trip_ns": 15244458,
+            "outside_compute_readback_ns": 316458
+          },
+          {
+            "position": 878,
+            "input_wait_ns": 142660000,
+            "compute_readback_ns": 16574000,
+            "write_ns": 25000,
+            "input_setup_ns": 1691000,
+            "forward_call_ns": 14014000,
+            "output_prepare_ns": 869000,
+            "round_trip_ns": 16982625,
+            "outside_compute_readback_ns": 408625
+          },
+          {
+            "position": 879,
+            "input_wait_ns": 56896000,
+            "compute_readback_ns": 15725000,
+            "write_ns": 20000,
+            "input_setup_ns": 1801000,
+            "forward_call_ns": 13158000,
+            "output_prepare_ns": 766000,
+            "round_trip_ns": 16054125,
+            "outside_compute_readback_ns": 329125
+          },
+          {
+            "position": 880,
+            "input_wait_ns": 46651000,
+            "compute_readback_ns": 15500000,
+            "write_ns": 20000,
+            "input_setup_ns": 1750000,
+            "forward_call_ns": 12926000,
+            "output_prepare_ns": 824000,
+            "round_trip_ns": 15886708,
+            "outside_compute_readback_ns": 386708
+          },
+          {
+            "position": 881,
+            "input_wait_ns": 49497000,
+            "compute_readback_ns": 15456000,
+            "write_ns": 22000,
+            "input_setup_ns": 1989000,
+            "forward_call_ns": 12598000,
+            "output_prepare_ns": 869000,
+            "round_trip_ns": 15791541,
+            "outside_compute_readback_ns": 335541
+          },
+          {
+            "position": 882,
+            "input_wait_ns": 65831000,
+            "compute_readback_ns": 18015000,
+            "write_ns": 20000,
+            "input_setup_ns": 1674000,
+            "forward_call_ns": 15453000,
+            "output_prepare_ns": 888000,
+            "round_trip_ns": 18406750,
+            "outside_compute_readback_ns": 391750
+          },
+          {
+            "position": 883,
+            "input_wait_ns": 62410000,
+            "compute_readback_ns": 15196000,
+            "write_ns": 20000,
+            "input_setup_ns": 1977000,
+            "forward_call_ns": 12425000,
+            "output_prepare_ns": 794000,
+            "round_trip_ns": 15605833,
+            "outside_compute_readback_ns": 409833
+          },
+          {
+            "position": 884,
+            "input_wait_ns": 59474000,
+            "compute_readback_ns": 14703000,
+            "write_ns": 18000,
+            "input_setup_ns": 1748000,
+            "forward_call_ns": 12173000,
+            "output_prepare_ns": 782000,
+            "round_trip_ns": 14998792,
+            "outside_compute_readback_ns": 295792
+          },
+          {
+            "position": 885,
+            "input_wait_ns": 49233000,
+            "compute_readback_ns": 14866000,
+            "write_ns": 19000,
+            "input_setup_ns": 1709000,
+            "forward_call_ns": 12370000,
+            "output_prepare_ns": 787000,
+            "round_trip_ns": 15198791,
+            "outside_compute_readback_ns": 332791
+          },
+          {
+            "position": 886,
+            "input_wait_ns": 150976000,
+            "compute_readback_ns": 15187000,
+            "write_ns": 19000,
+            "input_setup_ns": 1850000,
+            "forward_call_ns": 12402000,
+            "output_prepare_ns": 935000,
+            "round_trip_ns": 15535042,
+            "outside_compute_readback_ns": 348042
+          },
+          {
+            "position": 887,
+            "input_wait_ns": 48161000,
+            "compute_readback_ns": 14571000,
+            "write_ns": 22000,
+            "input_setup_ns": 1706000,
+            "forward_call_ns": 12050000,
+            "output_prepare_ns": 815000,
+            "round_trip_ns": 14905583,
+            "outside_compute_readback_ns": 334583
+          },
+          {
+            "position": 888,
+            "input_wait_ns": 49685000,
+            "compute_readback_ns": 15596000,
+            "write_ns": 20000,
+            "input_setup_ns": 1740000,
+            "forward_call_ns": 13076000,
+            "output_prepare_ns": 780000,
+            "round_trip_ns": 15901375,
+            "outside_compute_readback_ns": 305375
+          },
+          {
+            "position": 889,
+            "input_wait_ns": 45884000,
+            "compute_readback_ns": 14783000,
+            "write_ns": 20000,
+            "input_setup_ns": 1671000,
+            "forward_call_ns": 12306000,
+            "output_prepare_ns": 806000,
+            "round_trip_ns": 15141625,
+            "outside_compute_readback_ns": 358625
+          },
+          {
+            "position": 890,
+            "input_wait_ns": 51993000,
+            "compute_readback_ns": 18349000,
+            "write_ns": 23000,
+            "input_setup_ns": 1687000,
+            "forward_call_ns": 15784000,
+            "output_prepare_ns": 878000,
+            "round_trip_ns": 18743750,
+            "outside_compute_readback_ns": 394750
+          },
+          {
+            "position": 891,
+            "input_wait_ns": 44143000,
+            "compute_readback_ns": 18348000,
+            "write_ns": 26000,
+            "input_setup_ns": 1785000,
+            "forward_call_ns": 15715000,
+            "output_prepare_ns": 848000,
+            "round_trip_ns": 18789750,
+            "outside_compute_readback_ns": 441750
+          },
+          {
+            "position": 892,
+            "input_wait_ns": 38999000,
+            "compute_readback_ns": 19135000,
+            "write_ns": 21000,
+            "input_setup_ns": 1734000,
+            "forward_call_ns": 16579000,
+            "output_prepare_ns": 822000,
+            "round_trip_ns": 19522167,
+            "outside_compute_readback_ns": 387167
+          },
+          {
+            "position": 893,
+            "input_wait_ns": 39984000,
+            "compute_readback_ns": 15474000,
+            "write_ns": 20000,
+            "input_setup_ns": 1732000,
+            "forward_call_ns": 12947000,
+            "output_prepare_ns": 795000,
+            "round_trip_ns": 15802292,
+            "outside_compute_readback_ns": 328292
+          },
+          {
+            "position": 894,
+            "input_wait_ns": 208115000,
+            "compute_readback_ns": 13311000,
+            "write_ns": 17000,
+            "input_setup_ns": 1552000,
+            "forward_call_ns": 11264000,
+            "output_prepare_ns": 495000,
+            "round_trip_ns": 13662750,
+            "outside_compute_readback_ns": 351750
+          },
+          {
+            "position": 895,
+            "input_wait_ns": 53077000,
+            "compute_readback_ns": 14487000,
+            "write_ns": 23000,
+            "input_setup_ns": 1620000,
+            "forward_call_ns": 12075000,
+            "output_prepare_ns": 792000,
+            "round_trip_ns": 14891917,
+            "outside_compute_readback_ns": 404917
+          },
+          {
+            "position": 896,
+            "input_wait_ns": 45576000,
+            "compute_readback_ns": 15471000,
+            "write_ns": 20000,
+            "input_setup_ns": 1764000,
+            "forward_call_ns": 12949000,
+            "output_prepare_ns": 758000,
+            "round_trip_ns": 15792250,
+            "outside_compute_readback_ns": 321250
+          },
+          {
+            "position": 897,
+            "input_wait_ns": 47047000,
+            "compute_readback_ns": 15155000,
+            "write_ns": 23000,
+            "input_setup_ns": 2015000,
+            "forward_call_ns": 12341000,
+            "output_prepare_ns": 799000,
+            "round_trip_ns": 15508875,
+            "outside_compute_readback_ns": 353875
+          },
+          {
+            "position": 898,
+            "input_wait_ns": 47876000,
+            "compute_readback_ns": 15083000,
+            "write_ns": 23000,
+            "input_setup_ns": 1745000,
+            "forward_call_ns": 12390000,
+            "output_prepare_ns": 948000,
+            "round_trip_ns": 15505208,
+            "outside_compute_readback_ns": 422208
+          },
+          {
+            "position": 899,
+            "input_wait_ns": 44656000,
+            "compute_readback_ns": 15270000,
+            "write_ns": 22000,
+            "input_setup_ns": 1671000,
+            "forward_call_ns": 12748000,
+            "output_prepare_ns": 851000,
+            "round_trip_ns": 15684167,
+            "outside_compute_readback_ns": 414167
+          },
+          {
+            "position": 900,
+            "input_wait_ns": 45027000,
+            "compute_readback_ns": 15672000,
+            "write_ns": 21000,
+            "input_setup_ns": 1695000,
+            "forward_call_ns": 13192000,
+            "output_prepare_ns": 785000,
+            "round_trip_ns": 16020583,
+            "outside_compute_readback_ns": 348583
+          },
+          {
+            "position": 901,
+            "input_wait_ns": 46972000,
+            "compute_readback_ns": 14868000,
+            "write_ns": 23000,
+            "input_setup_ns": 1759000,
+            "forward_call_ns": 12119000,
+            "output_prepare_ns": 990000,
+            "round_trip_ns": 15212375,
+            "outside_compute_readback_ns": 344375
+          }
+        ],
+        [
+          {
+            "position": 871,
+            "input_wait_ns": 63622000,
+            "compute_readback_ns": 38511000,
+            "write_ns": 7000,
+            "input_setup_ns": 7000,
+            "forward_call_ns": 35716000,
+            "output_prepare_ns": 2788000,
+            "round_trip_ns": 46963917,
+            "outside_compute_readback_ns": 8452917
+          },
+          {
+            "position": 872,
+            "input_wait_ns": 24093000,
+            "compute_readback_ns": 22379000,
+            "write_ns": 5000,
+            "input_setup_ns": 3000,
+            "forward_call_ns": 20193000,
+            "output_prepare_ns": 2183000,
+            "round_trip_ns": 29652041,
+            "outside_compute_readback_ns": 7273041
+          },
+          {
+            "position": 873,
+            "input_wait_ns": 24300000,
+            "compute_readback_ns": 21512000,
+            "write_ns": 6000,
+            "input_setup_ns": 1000,
+            "forward_call_ns": 19324000,
+            "output_prepare_ns": 2187000,
+            "round_trip_ns": 28906542,
+            "outside_compute_readback_ns": 7394542
+          },
+          {
+            "position": 874,
+            "input_wait_ns": 24541000,
+            "compute_readback_ns": 26058000,
+            "write_ns": 7000,
+            "input_setup_ns": 1000,
+            "forward_call_ns": 23941000,
+            "output_prepare_ns": 2116000,
+            "round_trip_ns": 33833875,
+            "outside_compute_readback_ns": 7775875
+          },
+          {
+            "position": 875,
+            "input_wait_ns": 24644000,
+            "compute_readback_ns": 27333000,
+            "write_ns": 8000,
+            "input_setup_ns": 3000,
+            "forward_call_ns": 25112000,
+            "output_prepare_ns": 2218000,
+            "round_trip_ns": 35570167,
+            "outside_compute_readback_ns": 8237167
+          },
+          {
+            "position": 876,
+            "input_wait_ns": 23692000,
+            "compute_readback_ns": 27922000,
+            "write_ns": 8000,
+            "input_setup_ns": 1000,
+            "forward_call_ns": 25598000,
+            "output_prepare_ns": 2323000,
+            "round_trip_ns": 36172292,
+            "outside_compute_readback_ns": 8250292
+          },
+          {
+            "position": 877,
+            "input_wait_ns": 24062000,
+            "compute_readback_ns": 32694000,
+            "write_ns": 9000,
+            "input_setup_ns": 10000,
+            "forward_call_ns": 30404000,
+            "output_prepare_ns": 2280000,
+            "round_trip_ns": 142528042,
+            "outside_compute_readback_ns": 109834042
+          },
+          {
+            "position": 878,
+            "input_wait_ns": 125883000,
+            "compute_readback_ns": 44426000,
+            "write_ns": 16000,
+            "input_setup_ns": 7000,
+            "forward_call_ns": 41939000,
+            "output_prepare_ns": 2480000,
+            "round_trip_ns": 56734792,
+            "outside_compute_readback_ns": 12308792
+          },
+          {
+            "position": 879,
+            "input_wait_ns": 29294000,
+            "compute_readback_ns": 36448000,
+            "write_ns": 17000,
+            "input_setup_ns": 6000,
+            "forward_call_ns": 34070000,
+            "output_prepare_ns": 2372000,
+            "round_trip_ns": 46512250,
+            "outside_compute_readback_ns": 10064250
+          },
+          {
+            "position": 880,
+            "input_wait_ns": 25176000,
+            "compute_readback_ns": 37233000,
+            "write_ns": 18000,
+            "input_setup_ns": 6000,
+            "forward_call_ns": 34830000,
+            "output_prepare_ns": 2397000,
+            "round_trip_ns": 51521833,
+            "outside_compute_readback_ns": 14288833
+          },
+          {
+            "position": 881,
+            "input_wait_ns": 30396000,
+            "compute_readback_ns": 55242000,
+            "write_ns": 14000,
+            "input_setup_ns": 5000,
+            "forward_call_ns": 52577000,
+            "output_prepare_ns": 2660000,
+            "round_trip_ns": 65710708,
+            "outside_compute_readback_ns": 10468708
+          },
+          {
+            "position": 882,
+            "input_wait_ns": 38257000,
+            "compute_readback_ns": 42784000,
+            "write_ns": 16000,
+            "input_setup_ns": 6000,
+            "forward_call_ns": 40412000,
+            "output_prepare_ns": 2366000,
+            "round_trip_ns": 62230500,
+            "outside_compute_readback_ns": 19446500
+          },
+          {
+            "position": 883,
+            "input_wait_ns": 29863000,
+            "compute_readback_ns": 43696000,
+            "write_ns": 15000,
+            "input_setup_ns": 6000,
+            "forward_call_ns": 41300000,
+            "output_prepare_ns": 2390000,
+            "round_trip_ns": 59259458,
+            "outside_compute_readback_ns": 15563458
+          },
+          {
+            "position": 884,
+            "input_wait_ns": 26204000,
+            "compute_readback_ns": 40534000,
+            "write_ns": 17000,
+            "input_setup_ns": 6000,
+            "forward_call_ns": 38219000,
+            "output_prepare_ns": 2309000,
+            "round_trip_ns": 49113500,
+            "outside_compute_readback_ns": 8579500
+          },
+          {
+            "position": 885,
+            "input_wait_ns": 113940000,
+            "compute_readback_ns": 47051000,
+            "write_ns": 20000,
+            "input_setup_ns": 8000,
+            "forward_call_ns": 44484000,
+            "output_prepare_ns": 2559000,
+            "round_trip_ns": 150801875,
+            "outside_compute_readback_ns": 103750875
+          },
+          {
+            "position": 886,
+            "input_wait_ns": 31240000,
+            "compute_readback_ns": 37258000,
+            "write_ns": 18000,
+            "input_setup_ns": 5000,
+            "forward_call_ns": 34857000,
+            "output_prepare_ns": 2396000,
+            "round_trip_ns": 48019584,
+            "outside_compute_readback_ns": 10761584
+          },
+          {
+            "position": 887,
+            "input_wait_ns": 23748000,
+            "compute_readback_ns": 39611000,
+            "write_ns": 13000,
+            "input_setup_ns": 5000,
+            "forward_call_ns": 37315000,
+            "output_prepare_ns": 2291000,
+            "round_trip_ns": 49560125,
+            "outside_compute_readback_ns": 9949125
+          },
+          {
+            "position": 888,
+            "input_wait_ns": 25705000,
+            "compute_readback_ns": 37110000,
+            "write_ns": 14000,
+            "input_setup_ns": 5000,
+            "forward_call_ns": 34714000,
+            "output_prepare_ns": 2391000,
+            "round_trip_ns": 45753291,
+            "outside_compute_readback_ns": 8643291
+          },
+          {
+            "position": 889,
+            "input_wait_ns": 30309000,
+            "compute_readback_ns": 36221000,
+            "write_ns": 18000,
+            "input_setup_ns": 5000,
+            "forward_call_ns": 33542000,
+            "output_prepare_ns": 2674000,
+            "round_trip_ns": 51798125,
+            "outside_compute_readback_ns": 15577125
+          },
+          {
+            "position": 890,
+            "input_wait_ns": 27405000,
+            "compute_readback_ns": 34072000,
+            "write_ns": 11000,
+            "input_setup_ns": 8000,
+            "forward_call_ns": 31785000,
+            "output_prepare_ns": 2279000,
+            "round_trip_ns": 43954083,
+            "outside_compute_readback_ns": 9882083
+          },
+          {
+            "position": 891,
+            "input_wait_ns": 28143000,
+            "compute_readback_ns": 31062000,
+            "write_ns": 7000,
+            "input_setup_ns": 4000,
+            "forward_call_ns": 28732000,
+            "output_prepare_ns": 2326000,
+            "round_trip_ns": 38734042,
+            "outside_compute_readback_ns": 7672042
+          },
+          {
+            "position": 892,
+            "input_wait_ns": 28228000,
+            "compute_readback_ns": 31203000,
+            "write_ns": 8000,
+            "input_setup_ns": 3000,
+            "forward_call_ns": 28877000,
+            "output_prepare_ns": 2323000,
+            "round_trip_ns": 39792500,
+            "outside_compute_readback_ns": 8589500
+          },
+          {
+            "position": 893,
+            "input_wait_ns": 23035000,
+            "compute_readback_ns": 31670000,
+            "write_ns": 12000,
+            "input_setup_ns": 9000,
+            "forward_call_ns": 29520000,
+            "output_prepare_ns": 2141000,
+            "round_trip_ns": 207952875,
+            "outside_compute_readback_ns": 176282875
+          },
+          {
+            "position": 894,
+            "input_wait_ns": 190701000,
+            "compute_readback_ns": 42980000,
+            "write_ns": 18000,
+            "input_setup_ns": 6000,
+            "forward_call_ns": 40562000,
+            "output_prepare_ns": 2412000,
+            "round_trip_ns": 52887708,
+            "outside_compute_readback_ns": 9907708
+          },
+          {
+            "position": 895,
+            "input_wait_ns": 25117000,
+            "compute_readback_ns": 36697000,
+            "write_ns": 16000,
+            "input_setup_ns": 5000,
+            "forward_call_ns": 34421000,
+            "output_prepare_ns": 2271000,
+            "round_trip_ns": 45371084,
+            "outside_compute_readback_ns": 8674084
+          },
+          {
+            "position": 896,
+            "input_wait_ns": 29800000,
+            "compute_readback_ns": 36205000,
+            "write_ns": 14000,
+            "input_setup_ns": 5000,
+            "forward_call_ns": 34005000,
+            "output_prepare_ns": 2195000,
+            "round_trip_ns": 50431208,
+            "outside_compute_readback_ns": 14226208
+          },
+          {
+            "position": 897,
+            "input_wait_ns": 23320000,
+            "compute_readback_ns": 39207000,
+            "write_ns": 14000,
+            "input_setup_ns": 11000,
+            "forward_call_ns": 36975000,
+            "output_prepare_ns": 2221000,
+            "round_trip_ns": 47697041,
+            "outside_compute_readback_ns": 8490041
+          },
+          {
+            "position": 898,
+            "input_wait_ns": 23261000,
+            "compute_readback_ns": 36691000,
+            "write_ns": 18000,
+            "input_setup_ns": 12000,
+            "forward_call_ns": 34417000,
+            "output_prepare_ns": 2262000,
+            "round_trip_ns": 44438750,
+            "outside_compute_readback_ns": 7747750
+          },
+          {
+            "position": 899,
+            "input_wait_ns": 23651000,
+            "compute_readback_ns": 36874000,
+            "write_ns": 12000,
+            "input_setup_ns": 16000,
+            "forward_call_ns": 34639000,
+            "output_prepare_ns": 2219000,
+            "round_trip_ns": 44810750,
+            "outside_compute_readback_ns": 7936750
+          },
+          {
+            "position": 900,
+            "input_wait_ns": 23683000,
+            "compute_readback_ns": 37791000,
+            "write_ns": 11000,
+            "input_setup_ns": 4000,
+            "forward_call_ns": 35497000,
+            "output_prepare_ns": 2290000,
+            "round_trip_ns": 46812583,
+            "outside_compute_readback_ns": 9021583
+          },
+          {
+            "position": 901,
+            "input_wait_ns": 28892000,
+            "compute_readback_ns": 36593000,
+            "write_ns": 15000,
+            "input_setup_ns": 5000,
+            "forward_call_ns": 34357000,
+            "output_prepare_ns": 2231000,
+            "round_trip_ns": 48781000,
+            "outside_compute_readback_ns": 12188000
+          }
+        ]
+      ],
+      "per_stage_ms_per_step": [
+        {
+          "compute_readback_ns": {
+            "mean": 16.914,
+            "median": 15.471
+          },
+          "forward_call_ns": {
+            "mean": 13.23,
+            "median": 12.947
+          },
+          "input_setup_ns": {
+            "mean": 2.903,
+            "median": 1.732
+          },
+          "input_wait_ns": {
+            "mean": 160.806,
+            "median": 47.063
+          },
+          "output_prepare_ns": {
+            "mean": 0.781,
+            "median": 0.799
+          },
+          "outside_compute_readback_ns": {
+            "mean": 0.359,
+            "median": 0.354
+          },
+          "round_trip_ns": {
+            "mean": 17.273,
+            "median": 15.792
+          },
+          "write_ns": {
+            "mean": 0.021,
+            "median": 0.02
+          }
+        },
+        {
+          "compute_readback_ns": {
+            "mean": 36.293,
+            "median": 36.697
+          },
+          "forward_call_ns": {
+            "mean": 33.946,
+            "median": 34.421
+          },
+          "input_setup_ns": {
+            "mean": 0.006,
+            "median": 0.005
+          },
+          "input_wait_ns": {
+            "mean": 39.168,
+            "median": 26.204
+          },
+          "output_prepare_ns": {
+            "mean": 2.34,
+            "median": 2.309
+          },
+          "outside_compute_readback_ns": {
+            "mean": 21.846,
+            "median": 9.882
+          },
+          "round_trip_ns": {
+            "mean": 58.139,
+            "median": 47.697
+          },
+          "write_ns": {
+            "mean": 0.013,
+            "median": 0.014
+          }
+        }
+      ],
+      "first_output": {
+        "time_to_first_token_seconds": 17.534220291,
+        "verify_seconds": 6.6507436669999995,
+        "startup_seconds": 11.754630958,
+        "prefill_seconds": 5.7795893330000006,
+        "prefill_frames_by_stage": [
+          [
+            {
+              "position": 870,
+              "rows": 870,
+              "header_seconds": 1.119274707999999,
+              "raw_payload_bytes": 9799680,
+              "wire_payload_bytes": 9799680,
+              "relay_finished_seconds": 2.606390375
+            }
+          ],
+          [
+            {
+              "position": 870,
+              "rows": 870,
+              "header_seconds": 5.779577374999999
+            }
+          ]
+        ],
+        "scope": "Launch from worker verification completion; verification_seconds separately. Prefill produces output ID 1; the 31 following decode frames produce output IDs 2–32."
+      },
+      "per_frame_ms": [
+        {
+          "first_decode": {
+            "count": 1,
+            "median_ms": {
+              "compute_readback": 51.911,
+              "forward_call": 13.442,
+              "input_setup": 38.033,
+              "input_wait": 3232.187,
+              "output_prepare": 0.436,
+              "outside_compute_readback": 0.212,
+              "round_trip": 52.123,
+              "write": 0.01
+            }
+          },
+          "steady_decode": {
+            "count": 30,
+            "median_ms": {
+              "compute_readback": 15.467,
+              "forward_call": 12.937,
+              "input_setup": 1.72,
+              "input_wait": 47.055,
+              "output_prepare": 0.802,
+              "outside_compute_readback": 0.354,
+              "round_trip": 15.792,
+              "write": 0.02
+            }
+          }
+        },
+        {
+          "first_decode": {
+            "count": 1,
+            "median_ms": {
+              "compute_readback": 38.511,
+              "forward_call": 35.716,
+              "input_setup": 0.007,
+              "input_wait": 63.622,
+              "output_prepare": 2.788,
+              "outside_compute_readback": 8.453,
+              "round_trip": 46.964,
+              "write": 0.007
+            }
+          },
+          "steady_decode": {
+            "count": 30,
+            "median_ms": {
+              "compute_readback": 36.694,
+              "forward_call": 34.419,
+              "input_setup": 0.005,
+              "input_wait": 25.954,
+              "output_prepare": 2.3,
+              "outside_compute_readback": 9.895,
+              "round_trip": 47.858,
+              "write": 0.014
+            }
+          }
+        }
+      ]
+    }
+  },
+  "hosts": {
+    "Spiderbeetle": {
+      "unified_memory_bytes": 17179869184,
+      "package_sha256": "44896218e607f72cb817fab333b415a8b02f7328d9a552189c24db02f2bb3c56"
+    },
+    "Stinkbug": {
+      "unified_memory_bytes": 38654705664,
+      "package_sha256": "44896218e607f72cb817fab333b415a8b02f7328d9a552189c24db02f2bb3c56"
+    }
+  },
+  "checkpoint": {
+    "format": "Gemma 4 26B A4B Q4_0 GGUF",
+    "file_bytes": 14439363584
+  },
+  "diffusiongemma_residency_inventory": {
+    "scope": "Live sysctl hw.memsize and machdep.cpu.brand_string on the four named Metal qualification hosts. A Tailscale snapshot found all four online. This inventory does not cover other peers.",
+    "decoder_bytes": 50540836096,
+    "vision_projector_bytes": 1194827616,
+    "weights_total_bytes": 51735663712,
+    "hosts": {
+      "local": {
+        "processor": "Apple M4 Max",
+        "unified_memory_bytes": 38654705664,
+        "weights_exceed_physical_memory_bytes": 13080958048
+      },
+      "Stinkbug": {
+        "processor": "Apple M4 Max",
+        "unified_memory_bytes": 38654705664,
+        "weights_exceed_physical_memory_bytes": 13080958048
+      },
+      "Wolfspider": {
+        "processor": "Apple M4 Max",
+        "unified_memory_bytes": 38654705664,
+        "weights_exceed_physical_memory_bytes": 13080958048
+      },
+      "Spiderbeetle": {
+        "processor": "Apple M4",
+        "unified_memory_bytes": 17179869184,
+        "weights_exceed_physical_memory_bytes": 34555794528
+      }
+    },
+    "interpretation": "On every named Mac the weights alone exceed physical memory. No single-Mac fully resident BF16 raw-video control with scratch is possible on this inventory."
+  },
+  "local_m4max_prefix_placement": {
+    "scope": "One fresh run for each arm, with unchanged worker package and model. Local M4 Max front stage coordinated directly as worker zero. The comparison to the earlier Spiderbeetle pilot also changes the link and front-stage streamed budget. Its latency difference cannot be attributed to processor selection alone. Timings are not repeated medians.",
+    "excluded_attempts": [
+      {
+        "host": "local",
+        "stage_layers": 1,
+        "mode": "resident",
+        "budget_mib": 14500,
+        "error": "ResourceTemporarilyUnavailable",
+        "available_live_bytes": 12756052869,
+        "capacity_after_reserve_bytes": 3092376453
+      },
+      {
+        "host": "local",
+        "stage_layers": 1,
+        "mode": "resident",
+        "budget_mib": 2048,
+        "error": "A4bResidentBudgetTooSmall"
+      }
+    ],
+    "runs": {
+      "single-two-max-control": {
+        "workers": [
+          [
+            "100.67.114.40",
+            "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-medium-encoder-attribution/metal-package",
+            "/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/multimodal/model/decoder.gguf",
+            "30"
+          ]
+        ],
+        "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+        "prompt_tokens": 870,
+        "prompt_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "stage_residency": [
+          {
+            "mode": "resident",
+            "budget_mb": 14500
+          }
+        ],
+        "startup_seconds": 0.17646733298897743,
+        "prefill_seconds": 2.8391228339169174,
+        "decode_seconds": 0.6476064160233364,
+        "verify_seconds": 5.436120833037421,
+        "verify_through_worker_exit_seconds": 9.20257058297284,
+        "ready_to_last_token_seconds": 3.486729249940254,
+        "shard_decode_wall_breakdown": {
+          "wall_ns": 647606416,
+          "worker_compute_readback_ns": 646043000,
+          "outside_worker_compute_readback_ns": null
+        },
+        "shard_decode_round_trip_summary": [
+          {
+            "frames": 0,
+            "round_trip_ns": 0,
+            "compute_readback_ns": 0,
+            "outside_compute_readback_ns": 0,
+            "percentiles": {}
+          }
+        ],
+        "shard_decode_frames": [
+          [
+            {
+              "position": 871,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 22872000,
+              "write_ns": 5000,
+              "input_setup_ns": 323000,
+              "forward_call_ns": 20469000,
+              "output_prepare_ns": 2080000
+            },
+            {
+              "position": 872,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 23225000,
+              "write_ns": 4000,
+              "input_setup_ns": 242000,
+              "forward_call_ns": 20726000,
+              "output_prepare_ns": 2257000
+            },
+            {
+              "position": 873,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20345000,
+              "write_ns": 3000,
+              "input_setup_ns": 267000,
+              "forward_call_ns": 18000000,
+              "output_prepare_ns": 2078000
+            },
+            {
+              "position": 874,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 19919000,
+              "write_ns": 3000,
+              "input_setup_ns": 268000,
+              "forward_call_ns": 17588000,
+              "output_prepare_ns": 2063000
+            },
+            {
+              "position": 875,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20363000,
+              "write_ns": 3000,
+              "input_setup_ns": 273000,
+              "forward_call_ns": 17923000,
+              "output_prepare_ns": 2167000
+            },
+            {
+              "position": 876,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20142000,
+              "write_ns": 3000,
+              "input_setup_ns": 277000,
+              "forward_call_ns": 17802000,
+              "output_prepare_ns": 2063000
+            },
+            {
+              "position": 877,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20274000,
+              "write_ns": 3000,
+              "input_setup_ns": 265000,
+              "forward_call_ns": 17938000,
+              "output_prepare_ns": 2071000
+            },
+            {
+              "position": 878,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20192000,
+              "write_ns": 3000,
+              "input_setup_ns": 277000,
+              "forward_call_ns": 17859000,
+              "output_prepare_ns": 2056000
+            },
+            {
+              "position": 879,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20233000,
+              "write_ns": 3000,
+              "input_setup_ns": 265000,
+              "forward_call_ns": 17865000,
+              "output_prepare_ns": 2103000
+            },
+            {
+              "position": 880,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20584000,
+              "write_ns": 3000,
+              "input_setup_ns": 260000,
+              "forward_call_ns": 18245000,
+              "output_prepare_ns": 2079000
+            },
+            {
+              "position": 881,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 26569000,
+              "write_ns": 3000,
+              "input_setup_ns": 271000,
+              "forward_call_ns": 24254000,
+              "output_prepare_ns": 2044000
+            },
+            {
+              "position": 882,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 19700000,
+              "write_ns": 2000,
+              "input_setup_ns": 246000,
+              "forward_call_ns": 17388000,
+              "output_prepare_ns": 2066000
+            },
+            {
+              "position": 883,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20233000,
+              "write_ns": 4000,
+              "input_setup_ns": 248000,
+              "forward_call_ns": 17917000,
+              "output_prepare_ns": 2068000
+            },
+            {
+              "position": 884,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 24946000,
+              "write_ns": 3000,
+              "input_setup_ns": 248000,
+              "forward_call_ns": 22631000,
+              "output_prepare_ns": 2067000
+            },
+            {
+              "position": 885,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20273000,
+              "write_ns": 4000,
+              "input_setup_ns": 254000,
+              "forward_call_ns": 17897000,
+              "output_prepare_ns": 2122000
+            },
+            {
+              "position": 886,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20186000,
+              "write_ns": 3000,
+              "input_setup_ns": 271000,
+              "forward_call_ns": 17824000,
+              "output_prepare_ns": 2091000
+            },
+            {
+              "position": 887,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20144000,
+              "write_ns": 3000,
+              "input_setup_ns": 244000,
+              "forward_call_ns": 17882000,
+              "output_prepare_ns": 2018000
+            },
+            {
+              "position": 888,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20375000,
+              "write_ns": 3000,
+              "input_setup_ns": 269000,
+              "forward_call_ns": 17992000,
+              "output_prepare_ns": 2114000
+            },
+            {
+              "position": 889,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20174000,
+              "write_ns": 3000,
+              "input_setup_ns": 246000,
+              "forward_call_ns": 17855000,
+              "output_prepare_ns": 2073000
+            },
+            {
+              "position": 890,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20160000,
+              "write_ns": 3000,
+              "input_setup_ns": 270000,
+              "forward_call_ns": 17898000,
+              "output_prepare_ns": 1992000
+            },
+            {
+              "position": 891,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20321000,
+              "write_ns": 3000,
+              "input_setup_ns": 263000,
+              "forward_call_ns": 17975000,
+              "output_prepare_ns": 2083000
+            },
+            {
+              "position": 892,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20144000,
+              "write_ns": 3000,
+              "input_setup_ns": 279000,
+              "forward_call_ns": 17774000,
+              "output_prepare_ns": 2091000
+            },
+            {
+              "position": 893,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 19910000,
+              "write_ns": 3000,
+              "input_setup_ns": 252000,
+              "forward_call_ns": 17659000,
+              "output_prepare_ns": 1999000
+            },
+            {
+              "position": 894,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20107000,
+              "write_ns": 4000,
+              "input_setup_ns": 250000,
+              "forward_call_ns": 17795000,
+              "output_prepare_ns": 2062000
+            },
+            {
+              "position": 895,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20306000,
+              "write_ns": 2000,
+              "input_setup_ns": 349000,
+              "forward_call_ns": 17906000,
+              "output_prepare_ns": 2051000
+            },
+            {
+              "position": 896,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 23008000,
+              "write_ns": 3000,
+              "input_setup_ns": 247000,
+              "forward_call_ns": 20634000,
+              "output_prepare_ns": 2127000
+            },
+            {
+              "position": 897,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20546000,
+              "write_ns": 4000,
+              "input_setup_ns": 278000,
+              "forward_call_ns": 18129000,
+              "output_prepare_ns": 2139000
+            },
+            {
+              "position": 898,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20290000,
+              "write_ns": 3000,
+              "input_setup_ns": 258000,
+              "forward_call_ns": 17949000,
+              "output_prepare_ns": 2083000
+            },
+            {
+              "position": 899,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20335000,
+              "write_ns": 3000,
+              "input_setup_ns": 281000,
+              "forward_call_ns": 17974000,
+              "output_prepare_ns": 2080000
+            },
+            {
+              "position": 900,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20091000,
+              "write_ns": 3000,
+              "input_setup_ns": 277000,
+              "forward_call_ns": 17808000,
+              "output_prepare_ns": 2006000
+            },
+            {
+              "position": 901,
+              "input_wait_ns": 0,
+              "compute_readback_ns": 20076000,
+              "write_ns": 3000,
+              "input_setup_ns": 249000,
+              "forward_call_ns": 17766000,
+              "output_prepare_ns": 2061000
+            }
+          ]
+        ],
+        "identical_frozen_ids": 32,
+        "output_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+        "steady_step_median_ms": [
+          {
+            "input_wait_ms": 0.0,
+            "compute_readback_ms": 20.253,
+            "write_ms": 0.003,
+            "input_setup_ms": 0.265,
+            "forward_call_ms": 17.902,
+            "output_prepare_ms": 2.072
+          }
+        ]
+      },
+      "split-two-max-streamed": {
+        "workers": [
+          [
+            "local",
+            "/Users/ajroetker/go/src/github.com/antflydb/antfly/.worktrees/perf-spiderbeetle-streamed-qualification/.zig-cache/postmerge-replay/metal-package",
+            "/Users/ajroetker/go/src/github.com/antflydb/antfly/.worktrees/perf-a4b-comparison/.benchmark-results/a4b/goal-metal-local-gemma4-current/gemma-4-26B_q4_0-it.gguf",
+            "1"
+          ],
+          [
+            "100.67.114.40",
+            "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-medium-encoder-attribution/metal-package",
+            "/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/multimodal/model/decoder.gguf",
+            "30"
+          ]
+        ],
+        "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+        "prompt_tokens": 870,
+        "prompt_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "stage_residency": [
+          {
+            "mode": "streamed",
+            "budget_mb": 2048
+          },
+          {
+            "mode": "resident",
+            "budget_mb": 14500
+          }
+        ],
+        "startup_seconds": 0.49966841700370423,
+        "prefill_seconds": 4.371069083019393,
+        "decode_seconds": 2.244318082986865,
+        "verify_seconds": 9.013216874998761,
+        "verify_through_worker_exit_seconds": 16.275212250009645,
+        "ready_to_last_token_seconds": 6.615387166006258,
+        "shard_decode_wall_breakdown": {
+          "wall_ns": 2244318083,
+          "worker_compute_readback_ns": 1605103000,
+          "outside_worker_compute_readback_ns": 639215083
+        },
+        "shard_decode_round_trip_summary": [
+          {
+            "frames": 31,
+            "round_trip_ns": 458282832,
+            "compute_readback_ns": 451572000,
+            "outside_compute_readback_ns": 6710832,
+            "percentiles": {
+              "round_trip_ns": {
+                "p50": 14041667,
+                "p95": 19277958,
+                "max": 48189250
+              },
+              "compute_readback_ns": {
+                "p50": 13847000,
+                "p95": 19016000,
+                "max": 48051000
+              },
+              "outside_compute_readback_ns": {
+                "p50": 134166,
+                "p95": 470083,
+                "max": 1210625
+              }
+            }
+          },
+          {
+            "frames": 31,
+            "round_trip_ns": 1785854246,
+            "compute_readback_ns": 1153531000,
+            "outside_compute_readback_ns": 632323246,
+            "percentiles": {
+              "round_trip_ns": {
+                "p50": 49070916,
+                "p95": 111514542,
+                "max": 136435750
+              },
+              "compute_readback_ns": {
+                "p50": 37457000,
+                "p95": 47736000,
+                "max": 47760000
+              },
+              "outside_compute_readback_ns": {
+                "p50": 10595916,
+                "p95": 83161042,
+                "max": 88699750
+              }
+            }
+          }
+        ],
+        "shard_decode_frames": [
+          [
+            {
+              "position": 871,
+              "input_wait_ns": 3027407000,
+              "compute_readback_ns": 48051000,
+              "write_ns": 6000,
+              "input_setup_ns": 24536000,
+              "forward_call_ns": 22877000,
+              "output_prepare_ns": 638000,
+              "round_trip_ns": 48189250,
+              "outside_compute_readback_ns": 138250
+            },
+            {
+              "position": 872,
+              "input_wait_ns": 44147000,
+              "compute_readback_ns": 8607000,
+              "write_ns": 7000,
+              "input_setup_ns": 690000,
+              "forward_call_ns": 7448000,
+              "output_prepare_ns": 469000,
+              "round_trip_ns": 8719667,
+              "outside_compute_readback_ns": 112667
+            },
+            {
+              "position": 873,
+              "input_wait_ns": 31145000,
+              "compute_readback_ns": 8856000,
+              "write_ns": 6000,
+              "input_setup_ns": 780000,
+              "forward_call_ns": 7878000,
+              "output_prepare_ns": 198000,
+              "round_trip_ns": 8975458,
+              "outside_compute_readback_ns": 119458
+            },
+            {
+              "position": 874,
+              "input_wait_ns": 29924000,
+              "compute_readback_ns": 12380000,
+              "write_ns": 7000,
+              "input_setup_ns": 1252000,
+              "forward_call_ns": 10925000,
+              "output_prepare_ns": 203000,
+              "round_trip_ns": 12512166,
+              "outside_compute_readback_ns": 132166
+            },
+            {
+              "position": 875,
+              "input_wait_ns": 107696000,
+              "compute_readback_ns": 15605000,
+              "write_ns": 7000,
+              "input_setup_ns": 504000,
+              "forward_call_ns": 14907000,
+              "output_prepare_ns": 194000,
+              "round_trip_ns": 15734375,
+              "outside_compute_readback_ns": 129375
+            },
+            {
+              "position": 876,
+              "input_wait_ns": 54726000,
+              "compute_readback_ns": 8956000,
+              "write_ns": 7000,
+              "input_setup_ns": 780000,
+              "forward_call_ns": 8004000,
+              "output_prepare_ns": 172000,
+              "round_trip_ns": 9057666,
+              "outside_compute_readback_ns": 101666
+            },
+            {
+              "position": 877,
+              "input_wait_ns": 48659000,
+              "compute_readback_ns": 12481000,
+              "write_ns": 8000,
+              "input_setup_ns": 945000,
+              "forward_call_ns": 11362000,
+              "output_prepare_ns": 174000,
+              "round_trip_ns": 12709250,
+              "outside_compute_readback_ns": 228250
+            },
+            {
+              "position": 878,
+              "input_wait_ns": 48391000,
+              "compute_readback_ns": 15060000,
+              "write_ns": 7000,
+              "input_setup_ns": 695000,
+              "forward_call_ns": 14196000,
+              "output_prepare_ns": 169000,
+              "round_trip_ns": 15160666,
+              "outside_compute_readback_ns": 100666
+            },
+            {
+              "position": 879,
+              "input_wait_ns": 49108000,
+              "compute_readback_ns": 13702000,
+              "write_ns": 7000,
+              "input_setup_ns": 673000,
+              "forward_call_ns": 12824000,
+              "output_prepare_ns": 205000,
+              "round_trip_ns": 13815958,
+              "outside_compute_readback_ns": 113958
+            },
+            {
+              "position": 880,
+              "input_wait_ns": 46821000,
+              "compute_readback_ns": 17352000,
+              "write_ns": 6000,
+              "input_setup_ns": 738000,
+              "forward_call_ns": 16431000,
+              "output_prepare_ns": 183000,
+              "round_trip_ns": 17461750,
+              "outside_compute_readback_ns": 109750
+            },
+            {
+              "position": 881,
+              "input_wait_ns": 37952000,
+              "compute_readback_ns": 12258000,
+              "write_ns": 6000,
+              "input_setup_ns": 794000,
+              "forward_call_ns": 11286000,
+              "output_prepare_ns": 178000,
+              "round_trip_ns": 12371625,
+              "outside_compute_readback_ns": 113625
+            },
+            {
+              "position": 882,
+              "input_wait_ns": 136488000,
+              "compute_readback_ns": 15725000,
+              "write_ns": 5000,
+              "input_setup_ns": 482000,
+              "forward_call_ns": 14991000,
+              "output_prepare_ns": 252000,
+              "round_trip_ns": 15857708,
+              "outside_compute_readback_ns": 132708
+            },
+            {
+              "position": 883,
+              "input_wait_ns": 52572000,
+              "compute_readback_ns": 8268000,
+              "write_ns": 6000,
+              "input_setup_ns": 1113000,
+              "forward_call_ns": 6985000,
+              "output_prepare_ns": 170000,
+              "round_trip_ns": 8381542,
+              "outside_compute_readback_ns": 113542
+            },
+            {
+              "position": 884,
+              "input_wait_ns": 60146000,
+              "compute_readback_ns": 17260000,
+              "write_ns": 5000,
+              "input_setup_ns": 794000,
+              "forward_call_ns": 16280000,
+              "output_prepare_ns": 186000,
+              "round_trip_ns": 17374000,
+              "outside_compute_readback_ns": 114000
+            },
+            {
+              "position": 885,
+              "input_wait_ns": 81235000,
+              "compute_readback_ns": 9061000,
+              "write_ns": 6000,
+              "input_setup_ns": 717000,
+              "forward_call_ns": 8152000,
+              "output_prepare_ns": 192000,
+              "round_trip_ns": 9195166,
+              "outside_compute_readback_ns": 134166
+            },
+            {
+              "position": 886,
+              "input_wait_ns": 41596000,
+              "compute_readback_ns": 10398000,
+              "write_ns": 9000,
+              "input_setup_ns": 778000,
+              "forward_call_ns": 9113000,
+              "output_prepare_ns": 507000,
+              "round_trip_ns": 10665834,
+              "outside_compute_readback_ns": 267834
+            },
+            {
+              "position": 887,
+              "input_wait_ns": 45209000,
+              "compute_readback_ns": 16202000,
+              "write_ns": 6000,
+              "input_setup_ns": 2315000,
+              "forward_call_ns": 13676000,
+              "output_prepare_ns": 211000,
+              "round_trip_ns": 16416459,
+              "outside_compute_readback_ns": 214459
+            },
+            {
+              "position": 888,
+              "input_wait_ns": 47255000,
+              "compute_readback_ns": 14675000,
+              "write_ns": 6000,
+              "input_setup_ns": 1219000,
+              "forward_call_ns": 12980000,
+              "output_prepare_ns": 476000,
+              "round_trip_ns": 14880083,
+              "outside_compute_readback_ns": 205083
+            },
+            {
+              "position": 889,
+              "input_wait_ns": 111326000,
+              "compute_readback_ns": 15664000,
+              "write_ns": 5000,
+              "input_setup_ns": 585000,
+              "forward_call_ns": 14868000,
+              "output_prepare_ns": 211000,
+              "round_trip_ns": 16134083,
+              "outside_compute_readback_ns": 470083
+            },
+            {
+              "position": 890,
+              "input_wait_ns": 54549000,
+              "compute_readback_ns": 16653000,
+              "write_ns": 6000,
+              "input_setup_ns": 1105000,
+              "forward_call_ns": 15362000,
+              "output_prepare_ns": 186000,
+              "round_trip_ns": 16773542,
+              "outside_compute_readback_ns": 120542
+            },
+            {
+              "position": 891,
+              "input_wait_ns": 46253000,
+              "compute_readback_ns": 12285000,
+              "write_ns": 6000,
+              "input_setup_ns": 861000,
+              "forward_call_ns": 10853000,
+              "output_prepare_ns": 571000,
+              "round_trip_ns": 12492750,
+              "outside_compute_readback_ns": 207750
+            },
+            {
+              "position": 892,
+              "input_wait_ns": 49235000,
+              "compute_readback_ns": 19016000,
+              "write_ns": 10000,
+              "input_setup_ns": 1098000,
+              "forward_call_ns": 17145000,
+              "output_prepare_ns": 773000,
+              "round_trip_ns": 19277958,
+              "outside_compute_readback_ns": 261958
+            },
+            {
+              "position": 893,
+              "input_wait_ns": 46647000,
+              "compute_readback_ns": 17145000,
+              "write_ns": 6000,
+              "input_setup_ns": 685000,
+              "forward_call_ns": 15726000,
+              "output_prepare_ns": 734000,
+              "round_trip_ns": 17551417,
+              "outside_compute_readback_ns": 406417
+            },
+            {
+              "position": 894,
+              "input_wait_ns": 50702000,
+              "compute_readback_ns": 15000000,
+              "write_ns": 7000,
+              "input_setup_ns": 866000,
+              "forward_call_ns": 11765000,
+              "output_prepare_ns": 2369000,
+              "round_trip_ns": 16210625,
+              "outside_compute_readback_ns": 1210625
+            },
+            {
+              "position": 895,
+              "input_wait_ns": 51646000,
+              "compute_readback_ns": 13847000,
+              "write_ns": 5000,
+              "input_setup_ns": 1138000,
+              "forward_call_ns": 12539000,
+              "output_prepare_ns": 170000,
+              "round_trip_ns": 13958042,
+              "outside_compute_readback_ns": 111042
+            },
+            {
+              "position": 896,
+              "input_wait_ns": 111603000,
+              "compute_readback_ns": 17792000,
+              "write_ns": 6000,
+              "input_setup_ns": 1240000,
+              "forward_call_ns": 16353000,
+              "output_prepare_ns": 199000,
+              "round_trip_ns": 17924041,
+              "outside_compute_readback_ns": 132041
+            },
+            {
+              "position": 897,
+              "input_wait_ns": 58071000,
+              "compute_readback_ns": 8698000,
+              "write_ns": 6000,
+              "input_setup_ns": 769000,
+              "forward_call_ns": 7347000,
+              "output_prepare_ns": 582000,
+              "round_trip_ns": 8848542,
+              "outside_compute_readback_ns": 150542
+            },
+            {
+              "position": 898,
+              "input_wait_ns": 46708000,
+              "compute_readback_ns": 10644000,
+              "write_ns": 6000,
+              "input_setup_ns": 1340000,
+              "forward_call_ns": 8793000,
+              "output_prepare_ns": 511000,
+              "round_trip_ns": 10915125,
+              "outside_compute_readback_ns": 271125
+            },
+            {
+              "position": 899,
+              "input_wait_ns": 48899000,
+              "compute_readback_ns": 13793000,
+              "write_ns": 8000,
+              "input_setup_ns": 795000,
+              "forward_call_ns": 12329000,
+              "output_prepare_ns": 669000,
+              "round_trip_ns": 14041667,
+              "outside_compute_readback_ns": 248667
+            },
+            {
+              "position": 900,
+              "input_wait_ns": 45831000,
+              "compute_readback_ns": 16752000,
+              "write_ns": 10000,
+              "input_setup_ns": 746000,
+              "forward_call_ns": 15745000,
+              "output_prepare_ns": 261000,
+              "round_trip_ns": 17007083,
+              "outside_compute_readback_ns": 255083
+            },
+            {
+              "position": 901,
+              "input_wait_ns": 50585000,
+              "compute_readback_ns": 9386000,
+              "write_ns": 9000,
+              "input_setup_ns": 786000,
+              "forward_call_ns": 8333000,
+              "output_prepare_ns": 267000,
+              "round_trip_ns": 9669334,
+              "outside_compute_readback_ns": 283334
+            }
+          ],
+          [
+            {
+              "position": 871,
+              "input_wait_ns": 58399000,
+              "compute_readback_ns": 34896000,
+              "write_ns": 6000,
+              "input_setup_ns": 4000,
+              "forward_call_ns": 32724000,
+              "output_prepare_ns": 2168000,
+              "round_trip_ns": 44063208,
+              "outside_compute_readback_ns": 9167208
+            },
+            {
+              "position": 872,
+              "input_wait_ns": 16592000,
+              "compute_readback_ns": 21689000,
+              "write_ns": 6000,
+              "input_setup_ns": 3000,
+              "forward_call_ns": 19557000,
+              "output_prepare_ns": 2129000,
+              "round_trip_ns": 31128375,
+              "outside_compute_readback_ns": 9439375
+            },
+            {
+              "position": 873,
+              "input_wait_ns": 19450000,
+              "compute_readback_ns": 21253000,
+              "write_ns": 7000,
+              "input_setup_ns": 2000,
+              "forward_call_ns": 19093000,
+              "output_prepare_ns": 2158000,
+              "round_trip_ns": 29862333,
+              "outside_compute_readback_ns": 8609333
+            },
+            {
+              "position": 874,
+              "input_wait_ns": 23607000,
+              "compute_readback_ns": 24565000,
+              "write_ns": 8000,
+              "input_setup_ns": 2000,
+              "forward_call_ns": 22352000,
+              "output_prepare_ns": 2211000,
+              "round_trip_ns": 107726042,
+              "outside_compute_readback_ns": 83161042
+            },
+            {
+              "position": 875,
+              "input_wait_ns": 96377000,
+              "compute_readback_ns": 44556000,
+              "write_ns": 17000,
+              "input_setup_ns": 8000,
+              "forward_call_ns": 42141000,
+              "output_prepare_ns": 2407000,
+              "round_trip_ns": 54646958,
+              "outside_compute_readback_ns": 10090958
+            },
+            {
+              "position": 876,
+              "input_wait_ns": 18455000,
+              "compute_readback_ns": 37487000,
+              "write_ns": 20000,
+              "input_setup_ns": 9000,
+              "forward_call_ns": 35121000,
+              "output_prepare_ns": 2357000,
+              "round_trip_ns": 48609667,
+              "outside_compute_readback_ns": 11122667
+            },
+            {
+              "position": 877,
+              "input_wait_ns": 26171000,
+              "compute_readback_ns": 37289000,
+              "write_ns": 16000,
+              "input_setup_ns": 5000,
+              "forward_call_ns": 34626000,
+              "output_prepare_ns": 2658000,
+              "round_trip_ns": 48252667,
+              "outside_compute_readback_ns": 10963667
+            },
+            {
+              "position": 878,
+              "input_wait_ns": 24230000,
+              "compute_readback_ns": 38475000,
+              "write_ns": 12000,
+              "input_setup_ns": 15000,
+              "forward_call_ns": 35387000,
+              "output_prepare_ns": 3073000,
+              "round_trip_ns": 49070916,
+              "outside_compute_readback_ns": 10595916
+            },
+            {
+              "position": 879,
+              "input_wait_ns": 24766000,
+              "compute_readback_ns": 36470000,
+              "write_ns": 15000,
+              "input_setup_ns": 6000,
+              "forward_call_ns": 34037000,
+              "output_prepare_ns": 2427000,
+              "round_trip_ns": 46798125,
+              "outside_compute_readback_ns": 10328125
+            },
+            {
+              "position": 880,
+              "input_wait_ns": 27065000,
+              "compute_readback_ns": 29919000,
+              "write_ns": 13000,
+              "input_setup_ns": 8000,
+              "forward_call_ns": 27637000,
+              "output_prepare_ns": 2274000,
+              "round_trip_ns": 38579667,
+              "outside_compute_readback_ns": 8660667
+            },
+            {
+              "position": 881,
+              "input_wait_ns": 20011000,
+              "compute_readback_ns": 47736000,
+              "write_ns": 15000,
+              "input_setup_ns": 4000,
+              "forward_call_ns": 45090000,
+              "output_prepare_ns": 2642000,
+              "round_trip_ns": 136435750,
+              "outside_compute_readback_ns": 88699750
+            },
+            {
+              "position": 882,
+              "input_wait_ns": 105492000,
+              "compute_readback_ns": 42869000,
+              "write_ns": 14000,
+              "input_setup_ns": 10000,
+              "forward_call_ns": 40483000,
+              "output_prepare_ns": 2376000,
+              "round_trip_ns": 52500042,
+              "outside_compute_readback_ns": 9631042
+            },
+            {
+              "position": 883,
+              "input_wait_ns": 18089000,
+              "compute_readback_ns": 46182000,
+              "write_ns": 806000,
+              "input_setup_ns": 6000,
+              "forward_call_ns": 39034000,
+              "output_prepare_ns": 7142000,
+              "round_trip_ns": 60103166,
+              "outside_compute_readback_ns": 13921166
+            },
+            {
+              "position": 884,
+              "input_wait_ns": 52956000,
+              "compute_readback_ns": 47760000,
+              "write_ns": 15000,
+              "input_setup_ns": 10000,
+              "forward_call_ns": 44176000,
+              "output_prepare_ns": 3574000,
+              "round_trip_ns": 81151541,
+              "outside_compute_readback_ns": 33391541
+            },
+            {
+              "position": 885,
+              "input_wait_ns": 20625000,
+              "compute_readback_ns": 31189000,
+              "write_ns": 16000,
+              "input_setup_ns": 11000,
+              "forward_call_ns": 28813000,
+              "output_prepare_ns": 2365000,
+              "round_trip_ns": 41495416,
+              "outside_compute_readback_ns": 10306416
+            },
+            {
+              "position": 886,
+              "input_wait_ns": 20097000,
+              "compute_readback_ns": 35160000,
+              "write_ns": 17000,
+              "input_setup_ns": 5000,
+              "forward_call_ns": 32719000,
+              "output_prepare_ns": 2436000,
+              "round_trip_ns": 44947916,
+              "outside_compute_readback_ns": 9787916
+            },
+            {
+              "position": 887,
+              "input_wait_ns": 26061000,
+              "compute_readback_ns": 37747000,
+              "write_ns": 20000,
+              "input_setup_ns": 8000,
+              "forward_call_ns": 35098000,
+              "output_prepare_ns": 2641000,
+              "round_trip_ns": 47196541,
+              "outside_compute_readback_ns": 9449541
+            },
+            {
+              "position": 888,
+              "input_wait_ns": 24459000,
+              "compute_readback_ns": 37962000,
+              "write_ns": 13000,
+              "input_setup_ns": 6000,
+              "forward_call_ns": 35579000,
+              "output_prepare_ns": 2377000,
+              "round_trip_ns": 110844250,
+              "outside_compute_readback_ns": 72882250
+            },
+            {
+              "position": 889,
+              "input_wait_ns": 90350000,
+              "compute_readback_ns": 43140000,
+              "write_ns": 15000,
+              "input_setup_ns": 8000,
+              "forward_call_ns": 40780000,
+              "output_prepare_ns": 2352000,
+              "round_trip_ns": 54427083,
+              "outside_compute_readback_ns": 11287083
+            },
+            {
+              "position": 890,
+              "input_wait_ns": 26229000,
+              "compute_readback_ns": 37471000,
+              "write_ns": 18000,
+              "input_setup_ns": 6000,
+              "forward_call_ns": 35073000,
+              "output_prepare_ns": 2392000,
+              "round_trip_ns": 46834375,
+              "outside_compute_readback_ns": 9363375
+            },
+            {
+              "position": 891,
+              "input_wait_ns": 26727000,
+              "compute_readback_ns": 35739000,
+              "write_ns": 13000,
+              "input_setup_ns": 8000,
+              "forward_call_ns": 33438000,
+              "output_prepare_ns": 2293000,
+              "round_trip_ns": 49155333,
+              "outside_compute_readback_ns": 13416333
+            },
+            {
+              "position": 892,
+              "input_wait_ns": 28757000,
+              "compute_readback_ns": 37185000,
+              "write_ns": 16000,
+              "input_setup_ns": 7000,
+              "forward_call_ns": 34696000,
+              "output_prepare_ns": 2482000,
+              "round_trip_ns": 46499042,
+              "outside_compute_readback_ns": 9314042
+            },
+            {
+              "position": 893,
+              "input_wait_ns": 27181000,
+              "compute_readback_ns": 37140000,
+              "write_ns": 15000,
+              "input_setup_ns": 8000,
+              "forward_call_ns": 34849000,
+              "output_prepare_ns": 2283000,
+              "round_trip_ns": 49918291,
+              "outside_compute_readback_ns": 12778291
+            },
+            {
+              "position": 894,
+              "input_wait_ns": 31342000,
+              "compute_readback_ns": 37457000,
+              "write_ns": 12000,
+              "input_setup_ns": 7000,
+              "forward_call_ns": 35123000,
+              "output_prepare_ns": 2327000,
+              "round_trip_ns": 51131250,
+              "outside_compute_readback_ns": 13674250
+            },
+            {
+              "position": 895,
+              "input_wait_ns": 25023000,
+              "compute_readback_ns": 38618000,
+              "write_ns": 15000,
+              "input_setup_ns": 8000,
+              "forward_call_ns": 35935000,
+              "output_prepare_ns": 2675000,
+              "round_trip_ns": 111514542,
+              "outside_compute_readback_ns": 72896542
+            },
+            {
+              "position": 896,
+              "input_wait_ns": 95159000,
+              "compute_readback_ns": 43345000,
+              "write_ns": 16000,
+              "input_setup_ns": 8000,
+              "forward_call_ns": 40982000,
+              "output_prepare_ns": 2355000,
+              "round_trip_ns": 58915750,
+              "outside_compute_readback_ns": 15570750
+            },
+            {
+              "position": 897,
+              "input_wait_ns": 18109000,
+              "compute_readback_ns": 36957000,
+              "write_ns": 16000,
+              "input_setup_ns": 5000,
+              "forward_call_ns": 34617000,
+              "output_prepare_ns": 2335000,
+              "round_trip_ns": 46561958,
+              "outside_compute_readback_ns": 9604958
+            },
+            {
+              "position": 898,
+              "input_wait_ns": 21359000,
+              "compute_readback_ns": 37103000,
+              "write_ns": 16000,
+              "input_setup_ns": 6000,
+              "forward_call_ns": 34751000,
+              "output_prepare_ns": 2346000,
+              "round_trip_ns": 48704250,
+              "outside_compute_readback_ns": 11601250
+            },
+            {
+              "position": 899,
+              "input_wait_ns": 24947000,
+              "compute_readback_ns": 36993000,
+              "write_ns": 14000,
+              "input_setup_ns": 8000,
+              "forward_call_ns": 34621000,
+              "output_prepare_ns": 2364000,
+              "round_trip_ns": 45710250,
+              "outside_compute_readback_ns": 8717250
+            },
+            {
+              "position": 900,
+              "input_wait_ns": 25640000,
+              "compute_readback_ns": 41670000,
+              "write_ns": 19000,
+              "input_setup_ns": 7000,
+              "forward_call_ns": 39167000,
+              "output_prepare_ns": 2496000,
+              "round_trip_ns": 50457708,
+              "outside_compute_readback_ns": 8787708
+            },
+            {
+              "position": 901,
+              "input_wait_ns": 18965000,
+              "compute_readback_ns": 37509000,
+              "write_ns": 17000,
+              "input_setup_ns": 28000,
+              "forward_call_ns": 34904000,
+              "output_prepare_ns": 2577000,
+              "round_trip_ns": 52611834,
+              "outside_compute_readback_ns": 15102834
+            }
+          ]
+        ],
+        "identical_frozen_ids": 32,
+        "output_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+        "steady_step_median_ms": [
+          {
+            "input_wait_ms": 49.0035,
+            "compute_readback_ms": 13.82,
+            "write_ms": 0.006,
+            "input_setup_ms": 0.79,
+            "forward_call_ms": 12.434,
+            "output_prepare_ms": 0.208,
+            "round_trip_ms": 13.9999,
+            "outside_compute_readback_ms": 0.1334
+          },
+          {
+            "input_wait_ms": 24.985,
+            "compute_readback_ms": 37.464,
+            "write_ms": 0.015,
+            "input_setup_ms": 0.0075,
+            "forward_call_ms": 34.9885,
+            "output_prepare_ms": 2.3765,
+            "round_trip_ms": 49.1131,
+            "outside_compute_readback_ms": 10.7798
+          }
+        ],
+        "text_device_kv_stages": [
+          1
+        ],
+        "decode_frame_stages": [
+          1
+        ]
+      },
+      "split-two-max-frame-rollback": {
+        "workers": [
+          [
+            "local",
+            "/Users/ajroetker/go/src/github.com/antflydb/antfly/.worktrees/perf-spiderbeetle-streamed-qualification/.zig-cache/postmerge-replay/metal-package",
+            "/Users/ajroetker/go/src/github.com/antflydb/antfly/.worktrees/perf-a4b-comparison/.benchmark-results/a4b/goal-metal-local-gemma4-current/gemma-4-26B_q4_0-it.gguf",
+            "1"
+          ],
+          [
+            "100.67.114.40",
+            "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-medium-encoder-attribution/metal-package",
+            "/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/multimodal/model/decoder.gguf",
+            "30"
+          ]
+        ],
+        "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+        "prompt_tokens": 870,
+        "prompt_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "stage_residency": [
+          {
+            "mode": "streamed",
+            "budget_mb": 2048
+          },
+          {
+            "mode": "resident",
+            "budget_mb": 14500
+          }
+        ],
+        "startup_seconds": 0.44332891699741594,
+        "prefill_seconds": 6.920936374983285,
+        "decode_seconds": 3.395438458013814,
+        "verify_seconds": 8.173692708020099,
+        "verify_through_worker_exit_seconds": 19.09643654100364,
+        "ready_to_last_token_seconds": 10.316374832997099,
+        "shard_decode_wall_breakdown": {
+          "wall_ns": 3395438458,
+          "worker_compute_readback_ns": 2683835000,
+          "outside_worker_compute_readback_ns": 711603458
+        },
+        "shard_decode_round_trip_summary": [
+          {
+            "frames": 31,
+            "round_trip_ns": 509256330,
+            "compute_readback_ns": 505409000,
+            "outside_compute_readback_ns": 3847330,
+            "percentiles": {
+              "round_trip_ns": {
+                "p50": 15138458,
+                "p95": 28963916,
+                "max": 66653083
+              },
+              "compute_readback_ns": {
+                "p50": 15010000,
+                "p95": 28831000,
+                "max": 66526000
+              },
+              "outside_compute_readback_ns": {
+                "p50": 122625,
+                "p95": 149375,
+                "max": 153041
+              }
+            }
+          },
+          {
+            "frames": 31,
+            "round_trip_ns": 2886042961,
+            "compute_readback_ns": 2178426000,
+            "outside_compute_readback_ns": 707616961,
+            "percentiles": {
+              "round_trip_ns": {
+                "p50": 77702375,
+                "p95": 154581292,
+                "max": 172082375
+              },
+              "compute_readback_ns": {
+                "p50": 64676000,
+                "p95": 91408000,
+                "max": 158965000
+              },
+              "outside_compute_readback_ns": {
+                "p50": 10397542,
+                "p95": 88481292,
+                "max": 91419750
+              }
+            }
+          }
+        ],
+        "shard_decode_frames": [
+          [
+            {
+              "position": 871,
+              "input_wait_ns": 5535546000,
+              "compute_readback_ns": 66526000,
+              "write_ns": 6000,
+              "input_setup_ns": 44233000,
+              "forward_call_ns": 21297000,
+              "output_prepare_ns": 996000,
+              "round_trip_ns": 66653083,
+              "outside_compute_readback_ns": 127083
+            },
+            {
+              "position": 872,
+              "input_wait_ns": 172168000,
+              "compute_readback_ns": 13124000,
+              "write_ns": 6000,
+              "input_setup_ns": 774000,
+              "forward_call_ns": 11868000,
+              "output_prepare_ns": 482000,
+              "round_trip_ns": 13238375,
+              "outside_compute_readback_ns": 114375
+            },
+            {
+              "position": 873,
+              "input_wait_ns": 154645000,
+              "compute_readback_ns": 15010000,
+              "write_ns": 6000,
+              "input_setup_ns": 604000,
+              "forward_call_ns": 14214000,
+              "output_prepare_ns": 192000,
+              "round_trip_ns": 15138458,
+              "outside_compute_readback_ns": 128458
+            },
+            {
+              "position": 874,
+              "input_wait_ns": 100443000,
+              "compute_readback_ns": 12191000,
+              "write_ns": 6000,
+              "input_setup_ns": 415000,
+              "forward_call_ns": 11603000,
+              "output_prepare_ns": 173000,
+              "round_trip_ns": 12313625,
+              "outside_compute_readback_ns": 122625
+            },
+            {
+              "position": 875,
+              "input_wait_ns": 72913000,
+              "compute_readback_ns": 15236000,
+              "write_ns": 7000,
+              "input_setup_ns": 614000,
+              "forward_call_ns": 14438000,
+              "output_prepare_ns": 184000,
+              "round_trip_ns": 15358625,
+              "outside_compute_readback_ns": 122625
+            },
+            {
+              "position": 876,
+              "input_wait_ns": 71922000,
+              "compute_readback_ns": 9235000,
+              "write_ns": 7000,
+              "input_setup_ns": 742000,
+              "forward_call_ns": 8306000,
+              "output_prepare_ns": 187000,
+              "round_trip_ns": 9349833,
+              "outside_compute_readback_ns": 114833
+            },
+            {
+              "position": 877,
+              "input_wait_ns": 75343000,
+              "compute_readback_ns": 16433000,
+              "write_ns": 6000,
+              "input_setup_ns": 657000,
+              "forward_call_ns": 15578000,
+              "output_prepare_ns": 198000,
+              "round_trip_ns": 16567667,
+              "outside_compute_readback_ns": 134667
+            },
+            {
+              "position": 878,
+              "input_wait_ns": 141366000,
+              "compute_readback_ns": 10527000,
+              "write_ns": 6000,
+              "input_setup_ns": 1142000,
+              "forward_call_ns": 9212000,
+              "output_prepare_ns": 173000,
+              "round_trip_ns": 10625459,
+              "outside_compute_readback_ns": 98459
+            },
+            {
+              "position": 879,
+              "input_wait_ns": 82129000,
+              "compute_readback_ns": 14628000,
+              "write_ns": 7000,
+              "input_setup_ns": 742000,
+              "forward_call_ns": 13431000,
+              "output_prepare_ns": 455000,
+              "round_trip_ns": 14751792,
+              "outside_compute_readback_ns": 123792
+            },
+            {
+              "position": 880,
+              "input_wait_ns": 73880000,
+              "compute_readback_ns": 13583000,
+              "write_ns": 7000,
+              "input_setup_ns": 679000,
+              "forward_call_ns": 12428000,
+              "output_prepare_ns": 476000,
+              "round_trip_ns": 13722291,
+              "outside_compute_readback_ns": 139291
+            },
+            {
+              "position": 881,
+              "input_wait_ns": 71080000,
+              "compute_readback_ns": 10420000,
+              "write_ns": 6000,
+              "input_setup_ns": 764000,
+              "forward_call_ns": 9158000,
+              "output_prepare_ns": 498000,
+              "round_trip_ns": 10525208,
+              "outside_compute_readback_ns": 105208
+            },
+            {
+              "position": 882,
+              "input_wait_ns": 73390000,
+              "compute_readback_ns": 28831000,
+              "write_ns": 6000,
+              "input_setup_ns": 641000,
+              "forward_call_ns": 27995000,
+              "output_prepare_ns": 195000,
+              "round_trip_ns": 28963916,
+              "outside_compute_readback_ns": 132916
+            },
+            {
+              "position": 883,
+              "input_wait_ns": 146660000,
+              "compute_readback_ns": 15920000,
+              "write_ns": 16000,
+              "input_setup_ns": 734000,
+              "forward_call_ns": 14758000,
+              "output_prepare_ns": 428000,
+              "round_trip_ns": 16069375,
+              "outside_compute_readback_ns": 149375
+            },
+            {
+              "position": 884,
+              "input_wait_ns": 79082000,
+              "compute_readback_ns": 9201000,
+              "write_ns": 8000,
+              "input_setup_ns": 717000,
+              "forward_call_ns": 8294000,
+              "output_prepare_ns": 190000,
+              "round_trip_ns": 9320208,
+              "outside_compute_readback_ns": 119208
+            },
+            {
+              "position": 885,
+              "input_wait_ns": 75567000,
+              "compute_readback_ns": 15376000,
+              "write_ns": 6000,
+              "input_setup_ns": 923000,
+              "forward_call_ns": 14270000,
+              "output_prepare_ns": 183000,
+              "round_trip_ns": 15492542,
+              "outside_compute_readback_ns": 116542
+            },
+            {
+              "position": 886,
+              "input_wait_ns": 72297000,
+              "compute_readback_ns": 15041000,
+              "write_ns": 5000,
+              "input_setup_ns": 649000,
+              "forward_call_ns": 14211000,
+              "output_prepare_ns": 181000,
+              "round_trip_ns": 15153459,
+              "outside_compute_readback_ns": 112459
+            },
+            {
+              "position": 887,
+              "input_wait_ns": 72405000,
+              "compute_readback_ns": 10137000,
+              "write_ns": 6000,
+              "input_setup_ns": 496000,
+              "forward_call_ns": 9340000,
+              "output_prepare_ns": 301000,
+              "round_trip_ns": 10258167,
+              "outside_compute_readback_ns": 121167
+            },
+            {
+              "position": 888,
+              "input_wait_ns": 154568000,
+              "compute_readback_ns": 16407000,
+              "write_ns": 6000,
+              "input_setup_ns": 682000,
+              "forward_call_ns": 15495000,
+              "output_prepare_ns": 230000,
+              "round_trip_ns": 16537833,
+              "outside_compute_readback_ns": 130833
+            },
+            {
+              "position": 889,
+              "input_wait_ns": 95238000,
+              "compute_readback_ns": 10428000,
+              "write_ns": 6000,
+              "input_setup_ns": 682000,
+              "forward_call_ns": 9289000,
+              "output_prepare_ns": 457000,
+              "round_trip_ns": 10558500,
+              "outside_compute_readback_ns": 130500
+            },
+            {
+              "position": 890,
+              "input_wait_ns": 77720000,
+              "compute_readback_ns": 19859000,
+              "write_ns": 7000,
+              "input_setup_ns": 739000,
+              "forward_call_ns": 18712000,
+              "output_prepare_ns": 408000,
+              "round_trip_ns": 19972000,
+              "outside_compute_readback_ns": 113000
+            },
+            {
+              "position": 891,
+              "input_wait_ns": 97152000,
+              "compute_readback_ns": 24189000,
+              "write_ns": 6000,
+              "input_setup_ns": 770000,
+              "forward_call_ns": 23219000,
+              "output_prepare_ns": 200000,
+              "round_trip_ns": 24336875,
+              "outside_compute_readback_ns": 147875
+            },
+            {
+              "position": 892,
+              "input_wait_ns": 71598000,
+              "compute_readback_ns": 15792000,
+              "write_ns": 7000,
+              "input_setup_ns": 735000,
+              "forward_call_ns": 14873000,
+              "output_prepare_ns": 184000,
+              "round_trip_ns": 15901916,
+              "outside_compute_readback_ns": 109916
+            },
+            {
+              "position": 893,
+              "input_wait_ns": 100543000,
+              "compute_readback_ns": 12484000,
+              "write_ns": 7000,
+              "input_setup_ns": 354000,
+              "forward_call_ns": 11684000,
+              "output_prepare_ns": 446000,
+              "round_trip_ns": 12623458,
+              "outside_compute_readback_ns": 139458
+            },
+            {
+              "position": 894,
+              "input_wait_ns": 79056000,
+              "compute_readback_ns": 14035000,
+              "write_ns": 6000,
+              "input_setup_ns": 863000,
+              "forward_call_ns": 12663000,
+              "output_prepare_ns": 509000,
+              "round_trip_ns": 14150709,
+              "outside_compute_readback_ns": 115709
+            },
+            {
+              "position": 895,
+              "input_wait_ns": 74215000,
+              "compute_readback_ns": 9769000,
+              "write_ns": 6000,
+              "input_setup_ns": 720000,
+              "forward_call_ns": 8874000,
+              "output_prepare_ns": 175000,
+              "round_trip_ns": 9882291,
+              "outside_compute_readback_ns": 113291
+            },
+            {
+              "position": 896,
+              "input_wait_ns": 77311000,
+              "compute_readback_ns": 21243000,
+              "write_ns": 8000,
+              "input_setup_ns": 797000,
+              "forward_call_ns": 20240000,
+              "output_prepare_ns": 206000,
+              "round_trip_ns": 21396041,
+              "outside_compute_readback_ns": 153041
+            },
+            {
+              "position": 897,
+              "input_wait_ns": 77221000,
+              "compute_readback_ns": 15732000,
+              "write_ns": 6000,
+              "input_setup_ns": 876000,
+              "forward_call_ns": 14684000,
+              "output_prepare_ns": 172000,
+              "round_trip_ns": 15837208,
+              "outside_compute_readback_ns": 105208
+            },
+            {
+              "position": 898,
+              "input_wait_ns": 137429000,
+              "compute_readback_ns": 11764000,
+              "write_ns": 8000,
+              "input_setup_ns": 682000,
+              "forward_call_ns": 10896000,
+              "output_prepare_ns": 186000,
+              "round_trip_ns": 11898000,
+              "outside_compute_readback_ns": 134000
+            },
+            {
+              "position": 899,
+              "input_wait_ns": 83384000,
+              "compute_readback_ns": 16956000,
+              "write_ns": 6000,
+              "input_setup_ns": 909000,
+              "forward_call_ns": 15878000,
+              "output_prepare_ns": 169000,
+              "round_trip_ns": 17076875,
+              "outside_compute_readback_ns": 120875
+            },
+            {
+              "position": 900,
+              "input_wait_ns": 76214000,
+              "compute_readback_ns": 10137000,
+              "write_ns": 7000,
+              "input_setup_ns": 1021000,
+              "forward_call_ns": 8959000,
+              "output_prepare_ns": 157000,
+              "round_trip_ns": 10257375,
+              "outside_compute_readback_ns": 120375
+            },
+            {
+              "position": 901,
+              "input_wait_ns": 73562000,
+              "compute_readback_ns": 15195000,
+              "write_ns": 7000,
+              "input_setup_ns": 354000,
+              "forward_call_ns": 14625000,
+              "output_prepare_ns": 216000,
+              "round_trip_ns": 15325166,
+              "outside_compute_readback_ns": 130166
+            }
+          ],
+          [
+            {
+              "position": 871,
+              "input_wait_ns": 79916000,
+              "compute_readback_ns": 158965000,
+              "write_ns": 11000,
+              "input_setup_ns": 4000,
+              "forward_call_ns": 156813000,
+              "output_prepare_ns": 2148000,
+              "round_trip_ns": 172082375,
+              "outside_compute_readback_ns": 13117375
+            },
+            {
+              "position": 872,
+              "input_wait_ns": 23666000,
+              "compute_readback_ns": 66100000,
+              "write_ns": 7000,
+              "input_setup_ns": 9000,
+              "forward_call_ns": 64012000,
+              "output_prepare_ns": 2079000,
+              "round_trip_ns": 154581292,
+              "outside_compute_readback_ns": 88481292
+            },
+            {
+              "position": 873,
+              "input_wait_ns": 104108000,
+              "compute_readback_ns": 91408000,
+              "write_ns": 8000,
+              "input_setup_ns": 8000,
+              "forward_call_ns": 89184000,
+              "output_prepare_ns": 2216000,
+              "round_trip_ns": 100366542,
+              "outside_compute_readback_ns": 8958542
+            },
+            {
+              "position": 874,
+              "input_wait_ns": 21141000,
+              "compute_readback_ns": 63590000,
+              "write_ns": 5000,
+              "input_setup_ns": 3000,
+              "forward_call_ns": 61582000,
+              "output_prepare_ns": 2005000,
+              "round_trip_ns": 72846333,
+              "outside_compute_readback_ns": 9256333
+            },
+            {
+              "position": 875,
+              "input_wait_ns": 24593000,
+              "compute_readback_ns": 63218000,
+              "write_ns": 5000,
+              "input_setup_ns": 2000,
+              "forward_call_ns": 61092000,
+              "output_prepare_ns": 2124000,
+              "round_trip_ns": 71858125,
+              "outside_compute_readback_ns": 8640125
+            },
+            {
+              "position": 876,
+              "input_wait_ns": 21687000,
+              "compute_readback_ns": 62897000,
+              "write_ns": 6000,
+              "input_setup_ns": 1000,
+              "forward_call_ns": 60659000,
+              "output_prepare_ns": 2237000,
+              "round_trip_ns": 75280583,
+              "outside_compute_readback_ns": 12383583
+            },
+            {
+              "position": 877,
+              "input_wait_ns": 29017000,
+              "compute_readback_ns": 62822000,
+              "write_ns": 5000,
+              "input_setup_ns": 1000,
+              "forward_call_ns": 60625000,
+              "output_prepare_ns": 2196000,
+              "round_trip_ns": 141285000,
+              "outside_compute_readback_ns": 78463000
+            },
+            {
+              "position": 878,
+              "input_wait_ns": 85213000,
+              "compute_readback_ns": 73370000,
+              "write_ns": 5000,
+              "input_setup_ns": 1000,
+              "forward_call_ns": 71284000,
+              "output_prepare_ns": 2085000,
+              "round_trip_ns": 82069667,
+              "outside_compute_readback_ns": 8699667
+            },
+            {
+              "position": 879,
+              "input_wait_ns": 23636000,
+              "compute_readback_ns": 65404000,
+              "write_ns": 4000,
+              "input_setup_ns": 2000,
+              "forward_call_ns": 63335000,
+              "output_prepare_ns": 2067000,
+              "round_trip_ns": 74330417,
+              "outside_compute_readback_ns": 8926417
+            },
+            {
+              "position": 880,
+              "input_wait_ns": 22048000,
+              "compute_readback_ns": 63561000,
+              "write_ns": 4000,
+              "input_setup_ns": 2000,
+              "forward_call_ns": 61374000,
+              "output_prepare_ns": 2185000,
+              "round_trip_ns": 71852292,
+              "outside_compute_readback_ns": 8291292
+            },
+            {
+              "position": 881,
+              "input_wait_ns": 19396000,
+              "compute_readback_ns": 62911000,
+              "write_ns": 4000,
+              "input_setup_ns": 1000,
+              "forward_call_ns": 60833000,
+              "output_prepare_ns": 2077000,
+              "round_trip_ns": 73347000,
+              "outside_compute_readback_ns": 10436000
+            },
+            {
+              "position": 882,
+              "input_wait_ns": 42171000,
+              "compute_readback_ns": 73910000,
+              "write_ns": 5000,
+              "input_setup_ns": 1000,
+              "forward_call_ns": 71848000,
+              "output_prepare_ns": 2061000,
+              "round_trip_ns": 146572833,
+              "outside_compute_readback_ns": 72662833
+            },
+            {
+              "position": 883,
+              "input_wait_ns": 84937000,
+              "compute_readback_ns": 71180000,
+              "write_ns": 5000,
+              "input_setup_ns": 2000,
+              "forward_call_ns": 69047000,
+              "output_prepare_ns": 2131000,
+              "round_trip_ns": 79000333,
+              "outside_compute_readback_ns": 7820333
+            },
+            {
+              "position": 884,
+              "input_wait_ns": 17839000,
+              "compute_readback_ns": 63948000,
+              "write_ns": 5000,
+              "input_setup_ns": 1000,
+              "forward_call_ns": 61878000,
+              "output_prepare_ns": 2069000,
+              "round_trip_ns": 75496166,
+              "outside_compute_readback_ns": 11548166
+            },
+            {
+              "position": 885,
+              "input_wait_ns": 27200000,
+              "compute_readback_ns": 63391000,
+              "write_ns": 4000,
+              "input_setup_ns": 2000,
+              "forward_call_ns": 61301000,
+              "output_prepare_ns": 2088000,
+              "round_trip_ns": 72221167,
+              "outside_compute_readback_ns": 8830167
+            },
+            {
+              "position": 886,
+              "input_wait_ns": 23886000,
+              "compute_readback_ns": 63437000,
+              "write_ns": 4000,
+              "input_setup_ns": 1000,
+              "forward_call_ns": 61415000,
+              "output_prepare_ns": 2021000,
+              "round_trip_ns": 72332250,
+              "outside_compute_readback_ns": 8895250
+            },
+            {
+              "position": 887,
+              "input_wait_ns": 19485000,
+              "compute_readback_ns": 63122000,
+              "write_ns": 4000,
+              "input_setup_ns": 1000,
+              "forward_call_ns": 61050000,
+              "output_prepare_ns": 2071000,
+              "round_trip_ns": 154541750,
+              "outside_compute_readback_ns": 91419750
+            },
+            {
+              "position": 888,
+              "input_wait_ns": 111846000,
+              "compute_readback_ns": 80528000,
+              "write_ns": 8000,
+              "input_setup_ns": 9000,
+              "forward_call_ns": 78392000,
+              "output_prepare_ns": 2127000,
+              "round_trip_ns": 95240959,
+              "outside_compute_readback_ns": 14712959
+            },
+            {
+              "position": 889,
+              "input_wait_ns": 24904000,
+              "compute_readback_ns": 65024000,
+              "write_ns": 7000,
+              "input_setup_ns": 2000,
+              "forward_call_ns": 62816000,
+              "output_prepare_ns": 2206000,
+              "round_trip_ns": 77702375,
+              "outside_compute_readback_ns": 12678375
+            },
+            {
+              "position": 890,
+              "input_wait_ns": 42494000,
+              "compute_readback_ns": 74721000,
+              "write_ns": 6000,
+              "input_setup_ns": 2000,
+              "forward_call_ns": 72637000,
+              "output_prepare_ns": 2082000,
+              "round_trip_ns": 97079000,
+              "outside_compute_readback_ns": 22358000
+            },
+            {
+              "position": 891,
+              "input_wait_ns": 31890000,
+              "compute_readback_ns": 63518000,
+              "write_ns": 4000,
+              "input_setup_ns": 1000,
+              "forward_call_ns": 61441000,
+              "output_prepare_ns": 2076000,
+              "round_trip_ns": 71538500,
+              "outside_compute_readback_ns": 8020500
+            },
+            {
+              "position": 892,
+              "input_wait_ns": 24929000,
+              "compute_readback_ns": 63437000,
+              "write_ns": 4000,
+              "input_setup_ns": 1000,
+              "forward_call_ns": 61353000,
+              "output_prepare_ns": 2083000,
+              "round_trip_ns": 100481917,
+              "outside_compute_readback_ns": 37044917
+            },
+            {
+              "position": 893,
+              "input_wait_ns": 49891000,
+              "compute_readback_ns": 70005000,
+              "write_ns": 5000,
+              "input_setup_ns": 1000,
+              "forward_call_ns": 67945000,
+              "output_prepare_ns": 2059000,
+              "round_trip_ns": 78964042,
+              "outside_compute_readback_ns": 8959042
+            },
+            {
+              "position": 894,
+              "input_wait_ns": 22414000,
+              "compute_readback_ns": 63890000,
+              "write_ns": 5000,
+              "input_setup_ns": 2000,
+              "forward_call_ns": 61807000,
+              "output_prepare_ns": 2081000,
+              "round_trip_ns": 74155500,
+              "outside_compute_readback_ns": 10265500
+            },
+            {
+              "position": 895,
+              "input_wait_ns": 23758000,
+              "compute_readback_ns": 63581000,
+              "write_ns": 4000,
+              "input_setup_ns": 1000,
+              "forward_call_ns": 61507000,
+              "output_prepare_ns": 2073000,
+              "round_trip_ns": 77233084,
+              "outside_compute_readback_ns": 13652084
+            },
+            {
+              "position": 896,
+              "input_wait_ns": 36507000,
+              "compute_readback_ns": 65921000,
+              "write_ns": 4000,
+              "input_setup_ns": 1000,
+              "forward_call_ns": 63888000,
+              "output_prepare_ns": 2032000,
+              "round_trip_ns": 79126333,
+              "outside_compute_readback_ns": 13205333
+            },
+            {
+              "position": 897,
+              "input_wait_ns": 28215000,
+              "compute_readback_ns": 64735000,
+              "write_ns": 5000,
+              "input_setup_ns": 1000,
+              "forward_call_ns": 62608000,
+              "output_prepare_ns": 2126000,
+              "round_trip_ns": 137364292,
+              "outside_compute_readback_ns": 72629292
+            },
+            {
+              "position": 898,
+              "input_wait_ns": 80352000,
+              "compute_readback_ns": 74320000,
+              "write_ns": 5000,
+              "input_setup_ns": 1000,
+              "forward_call_ns": 72232000,
+              "output_prepare_ns": 2087000,
+              "round_trip_ns": 83295875,
+              "outside_compute_readback_ns": 8975875
+            },
+            {
+              "position": 899,
+              "input_wait_ns": 26237000,
+              "compute_readback_ns": 67090000,
+              "write_ns": 5000,
+              "input_setup_ns": 1000,
+              "forward_call_ns": 65052000,
+              "output_prepare_ns": 2037000,
+              "round_trip_ns": 76145584,
+              "outside_compute_readback_ns": 9055584
+            },
+            {
+              "position": 900,
+              "input_wait_ns": 18999000,
+              "compute_readback_ns": 64676000,
+              "write_ns": 4000,
+              "input_setup_ns": 1000,
+              "forward_call_ns": 62650000,
+              "output_prepare_ns": 2025000,
+              "round_trip_ns": 73507833,
+              "outside_compute_readback_ns": 8831833
+            },
+            {
+              "position": 901,
+              "input_wait_ns": 24130000,
+              "compute_readback_ns": 63746000,
+              "write_ns": 4000,
+              "input_setup_ns": 1000,
+              "forward_call_ns": 61722000,
+              "output_prepare_ns": 2023000,
+              "round_trip_ns": 74143542,
+              "outside_compute_readback_ns": 10397542
+            }
+          ]
+        ],
+        "output_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+        "identical_frozen_ids": 32,
+        "steady_step_median_ms": [
+          {
+            "input_wait_ms": 77.5155,
+            "compute_readback_ms": 14.819,
+            "write_ms": 0.006,
+            "input_setup_ms": 0.727,
+            "forward_call_ms": 13.821,
+            "output_prepare_ms": 0.1965,
+            "round_trip_ms": 14.9451,
+            "outside_compute_readback_ms": 0.1219
+          },
+          {
+            "input_wait_ms": 24.9165,
+            "compute_readback_ms": 64.312,
+            "write_ms": 0.005,
+            "input_setup_ms": 0.001,
+            "forward_call_ms": 62.243,
+            "output_prepare_ms": 2.08,
+            "round_trip_ms": 77.4677,
+            "outside_compute_readback_ms": 10.3315
+          }
+        ],
+        "text_device_kv_stages": [],
+        "decode_frame_stages": []
+      }
+    },
+    "interpretation": "Single-pilot placement substitution saved 94 ms versus the earlier two-worker decode. Worker compute and readback alone remained 1.605 s (single-worker decode 0.648 s). Same-placement rollback of both suffix settings increased decode from 2.244 s to 3.395 s and prefill from 4.371 s to 6.921 s with identical output. The suffix forward call on Stinkbug still took a median 34.99 ms per steady step versus 17.90 ms for all 30 layers in the single worker. Different KV and frame policies are part of this stage contract.",
+    "shared_input_screen": {
+      "decision": "Rejected for automatic dispatch. The first differing output changes the remaining decode history, so the wall times do not qualify a speedup.",
+      "package_sha256": "b819ee1afef13e177d95831ba405a572a4f25d239d309f4a775d2eaff3a51958",
+      "placement": "Local M4 Max streamed 2048 MiB, layers [0,1); Stinkbug M4 Max resident 14500 MiB, layers [1,30). Device KV and grouped decode frame on suffix. Direct decode readback on prefix.",
+      "order": [
+        "control",
+        "shared_input"
+      ],
+      "runs": {
+        "control": {
+          "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+          "prompt_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "prompt_tokens": 870,
+          "prefill_seconds": 5.477908917000001,
+          "decode_seconds": 1.8825419159999974,
+          "end_to_end_seconds": 17.554002709000002,
+          "startup_seconds": 10.074241667,
+          "shard_worker_timings": [
+            {
+              "prefill": {
+                "frames": 1,
+                "input_wait_ns": 1000,
+                "compute_readback_ns": 1140576000,
+                "write_ns": 1107632000,
+                "input_setup_ns": 482588000,
+                "forward_call_ns": 654814000,
+                "output_prepare_ns": 3174000
+              },
+              "decode": {
+                "frames": 31,
+                "input_wait_ns": 4491440000,
+                "compute_readback_ns": 450996000,
+                "write_ns": 279000,
+                "input_setup_ns": 62477000,
+                "forward_call_ns": 379226000,
+                "output_prepare_ns": 9293000
+              }
+            },
+            {
+              "prefill": {
+                "frames": 1,
+                "input_wait_ns": 2443326000,
+                "compute_readback_ns": 2842738000,
+                "write_ns": 8000,
+                "input_setup_ns": 2333000,
+                "forward_call_ns": 2835334000,
+                "output_prepare_ns": 5071000
+              },
+              "decode": {
+                "frames": 31,
+                "input_wait_ns": 807329000,
+                "compute_readback_ns": 1074914000,
+                "write_ns": 386000,
+                "input_setup_ns": 181000,
+                "forward_call_ns": 1000747000,
+                "output_prepare_ns": 73986000
+              }
+            }
+          ],
+          "shard_decode_wall_breakdown": {
+            "wall_ns": 1882541916,
+            "worker_compute_readback_ns": 1525910000,
+            "outside_worker_compute_readback_ns": 356631916
+          },
+          "shared_rows": 0,
+          "output_ids": [
+            236798,
+            13215,
+            7146,
+            659,
+            7436,
+            573,
+            4903,
+            236772,
+            53767,
+            112168,
+            1547,
+            901,
+            4959,
+            4940,
+            19874,
+            1131,
+            8143,
+            236764,
+            48835,
+            564,
+            236786,
+            236806,
+            684,
+            173739,
+            12496,
+            528,
+            6571,
+            236761,
+            1174,
+            4313,
+            86050,
+            13403
+          ],
+          "matching_prefix_ids": 32,
+          "matched_frozen_history": true
+        },
+        "shared_input": {
+          "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+          "prompt_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "prompt_tokens": 870,
+          "prefill_seconds": 5.047344209,
+          "decode_seconds": 1.7164712909999995,
+          "end_to_end_seconds": 7.700835750000001,
+          "startup_seconds": 0.8255573750000007,
+          "shard_worker_timings": [
+            {
+              "prefill": {
+                "frames": 1,
+                "input_wait_ns": 0,
+                "compute_readback_ns": 1305076000,
+                "write_ns": 502625000,
+                "input_setup_ns": 711947000,
+                "forward_call_ns": 589952000,
+                "output_prepare_ns": 3177000
+              },
+              "decode": {
+                "frames": 31,
+                "input_wait_ns": 4342676000,
+                "compute_readback_ns": 480109000,
+                "write_ns": 311000,
+                "input_setup_ns": 71627000,
+                "forward_call_ns": 394682000,
+                "output_prepare_ns": 13800000
+              }
+            },
+            {
+              "prefill": {
+                "frames": 1,
+                "input_wait_ns": 2121375000,
+                "compute_readback_ns": 2841182000,
+                "write_ns": 7000,
+                "input_setup_ns": 2650000,
+                "forward_call_ns": 2833406000,
+                "output_prepare_ns": 5126000
+              },
+              "decode": {
+                "frames": 31,
+                "input_wait_ns": 843410000,
+                "compute_readback_ns": 866699000,
+                "write_ns": 485000,
+                "input_setup_ns": 2584000,
+                "forward_call_ns": 781106000,
+                "output_prepare_ns": 83009000
+              }
+            }
+          ],
+          "shard_decode_wall_breakdown": {
+            "wall_ns": 1716471291,
+            "worker_compute_readback_ns": 1346808000,
+            "outside_worker_compute_readback_ns": 369663291
+          },
+          "shared_rows": 31,
+          "output_ids": [
+            236798,
+            13215,
+            7146,
+            659,
+            7436,
+            573,
+            4903,
+            236772,
+            53767,
+            112168,
+            1547,
+            901,
+            4959,
+            4940,
+            19874,
+            1131,
+            48835,
+            564,
+            236786,
+            236806,
+            684,
+            173739,
+            12496,
+            528,
+            6571,
+            532,
+            92550,
+            1091,
+            618,
+            19372,
+            5734,
+            236761
+          ],
+          "matching_prefix_ids": 16,
+          "matched_frozen_history": false
+        }
+      },
+      "first_decode_probe": {
+        "scope": "870 input tokens, two natural output tokens. Compared complete prefill and first decode wire payloads byte-for-byte. Layer 1 is the first suffix layer.",
+        "hashes": {
+          "control": {
+            "wire_prefill_sha256": "249058a4b6fcada8cde54f4109cffa01ecdaa497911a9f348c2a4468e0dde8c1",
+            "wire_decode_sha256": "d12f705bafe77ec0e8dabefcca3f01786d50056da599b45fd3714a56a06fbb97",
+            "layer_1_first_decode": {
+              "attn_norm": "0x15f6c46d2170bd14",
+              "q": "0x2b41e7c022180e0f",
+              "k": "0xfc7cf8aeda88c3ee",
+              "v": "0x8ed77be2b5d9cde"
+            }
+          },
+          "candidate": {
+            "wire_prefill_sha256": "249058a4b6fcada8cde54f4109cffa01ecdaa497911a9f348c2a4468e0dde8c1",
+            "wire_decode_sha256": "d12f705bafe77ec0e8dabefcca3f01786d50056da599b45fd3714a56a06fbb97",
+            "layer_1_first_decode": {
+              "attn_norm": "0x15f6c46d2170bd14",
+              "q": "0x2b41e7c022180e0f",
+              "k": "0xc79c1900a9551f81",
+              "v": "0xb0b5ca279fedef92"
+            }
+          }
+        },
+        "finding": "Both first-layer attention norm and raw Q match. Raw K differs before rotary embedding. With the same normalization output values, linearNoBiasPair tests input residency to choose paired device slots or separate projections. The v trace is post V normalization."
+      }
+    },
+    "corrected_direct_input_screen": {
+      "scope": "Same local and Stinkbug placement, incoming FP32 row initialized directly into the storage class used by ordinary Metal input assembly. 870 input and 32 natural output tokens; same frozen continuation in all four processes. One control-first pair, one candidate-first pair. Traced boundary attribution.",
+      "decision": "Retain as a qualification patch. Measured suffix input setup saved 0.057 and 0.160 ms over all 31 decode rows. End-to-end decode improved in both orders, with larger variable changes in forwarding, worker computation and transport. This screen does not establish a material production benefit caused by the direct input change.",
+      "patch": "a4b-metal-direct-decode-input-screen.patch",
+      "pairs": [
+        {
+          "order": [
+            "control",
+            "candidate"
+          ],
+          "runs": {
+            "control": {
+              "startup_seconds": 1.2955944590000001,
+              "prefill_seconds": 4.870528666,
+              "decode_seconds": 1.8880026250000004,
+              "end_to_end_seconds": 8.167120624999999,
+              "shard_worker_timings": [
+                {
+                  "prefill": {
+                    "frames": 1,
+                    "input_wait_ns": 0,
+                    "compute_readback_ns": 683695000,
+                    "write_ns": 1101617000,
+                    "input_setup_ns": 282100000,
+                    "forward_call_ns": 397653000,
+                    "output_prepare_ns": 3942000
+                  },
+                  "decode": {
+                    "frames": 31,
+                    "input_wait_ns": 4378263000,
+                    "compute_readback_ns": 450079000,
+                    "write_ns": 216000,
+                    "input_setup_ns": 87554000,
+                    "forward_call_ns": 352325000,
+                    "output_prepare_ns": 10200000
+                  }
+                },
+                {
+                  "prefill": {
+                    "frames": 1,
+                    "input_wait_ns": 1943464000,
+                    "compute_readback_ns": 2841435000,
+                    "write_ns": 8000,
+                    "input_setup_ns": 2251000,
+                    "forward_call_ns": 2834058000,
+                    "output_prepare_ns": 5126000
+                  },
+                  "decode": {
+                    "frames": 31,
+                    "input_wait_ns": 815203000,
+                    "compute_readback_ns": 1074893000,
+                    "write_ns": 371000,
+                    "input_setup_ns": 248000,
+                    "forward_call_ns": 1002119000,
+                    "output_prepare_ns": 72526000
+                  }
+                }
+              ],
+              "shard_decode_wall_breakdown": {
+                "wall_ns": 1888002625,
+                "worker_compute_readback_ns": 1524972000,
+                "outside_worker_compute_readback_ns": 363030625
+              },
+              "matched_ids": 32,
+              "direct_host_rows": 0,
+              "prompt_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+              "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+              "direct_shared_rows": 0
+            },
+            "candidate": {
+              "startup_seconds": 0.9422268750000011,
+              "prefill_seconds": 4.716492792,
+              "decode_seconds": 1.877085124999999,
+              "end_to_end_seconds": 7.642842542,
+              "shard_worker_timings": [
+                {
+                  "prefill": {
+                    "frames": 1,
+                    "input_wait_ns": 0,
+                    "compute_readback_ns": 1298001000,
+                    "write_ns": 398136000,
+                    "input_setup_ns": 810087000,
+                    "forward_call_ns": 484658000,
+                    "output_prepare_ns": 3256000
+                  },
+                  "decode": {
+                    "frames": 31,
+                    "input_wait_ns": 4234243000,
+                    "compute_readback_ns": 478653000,
+                    "write_ns": 228000,
+                    "input_setup_ns": 65628000,
+                    "forward_call_ns": 399042000,
+                    "output_prepare_ns": 13983000
+                  }
+                },
+                {
+                  "prefill": {
+                    "frames": 1,
+                    "input_wait_ns": 1744330000,
+                    "compute_readback_ns": 2807942000,
+                    "write_ns": 7000,
+                    "input_setup_ns": 730000,
+                    "forward_call_ns": 2802167000,
+                    "output_prepare_ns": 5045000
+                  },
+                  "decode": {
+                    "frames": 31,
+                    "input_wait_ns": 790353000,
+                    "compute_readback_ns": 1083282000,
+                    "write_ns": 349000,
+                    "input_setup_ns": 191000,
+                    "forward_call_ns": 1009666000,
+                    "output_prepare_ns": 73425000
+                  }
+                }
+              ],
+              "shard_decode_wall_breakdown": {
+                "wall_ns": 1877085125,
+                "worker_compute_readback_ns": 1561935000,
+                "outside_worker_compute_readback_ns": 315150125
+              },
+              "matched_ids": 32,
+              "direct_host_rows": 31,
+              "prompt_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+              "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+              "direct_shared_rows": 0
+            }
+          }
+        },
+        {
+          "order": [
+            "candidate",
+            "control"
+          ],
+          "runs": {
+            "candidate": {
+              "startup_seconds": 1.2772447079999996,
+              "prefill_seconds": 5.0690500830000005,
+              "decode_seconds": 1.857035333999999,
+              "end_to_end_seconds": 8.324431333000001,
+              "shard_worker_timings": [
+                {
+                  "prefill": {
+                    "frames": 1,
+                    "input_wait_ns": 0,
+                    "compute_readback_ns": 1674050000,
+                    "write_ns": 392095000,
+                    "input_setup_ns": 721309000,
+                    "forward_call_ns": 949197000,
+                    "output_prepare_ns": 3544000
+                  },
+                  "decode": {
+                    "frames": 31,
+                    "input_wait_ns": 4226925000,
+                    "compute_readback_ns": 447767000,
+                    "write_ns": 260000,
+                    "input_setup_ns": 48191000,
+                    "forward_call_ns": 389748000,
+                    "output_prepare_ns": 9828000
+                  }
+                },
+                {
+                  "prefill": {
+                    "frames": 1,
+                    "input_wait_ns": 2101246000,
+                    "compute_readback_ns": 2809755000,
+                    "write_ns": 8000,
+                    "input_setup_ns": 860000,
+                    "forward_call_ns": 2803866000,
+                    "output_prepare_ns": 5029000
+                  },
+                  "decode": {
+                    "frames": 31,
+                    "input_wait_ns": 789833000,
+                    "compute_readback_ns": 1067097000,
+                    "write_ns": 362000,
+                    "input_setup_ns": 205000,
+                    "forward_call_ns": 990501000,
+                    "output_prepare_ns": 76391000
+                  }
+                }
+              ],
+              "shard_decode_wall_breakdown": {
+                "wall_ns": 1857035334,
+                "worker_compute_readback_ns": 1514864000,
+                "outside_worker_compute_readback_ns": 342171334
+              },
+              "matched_ids": 32,
+              "direct_host_rows": 31,
+              "prompt_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+              "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+              "direct_shared_rows": 0
+            },
+            "control": {
+              "startup_seconds": 0.8338022919999997,
+              "prefill_seconds": 6.052004040999998,
+              "decode_seconds": 1.9658407920000016,
+              "end_to_end_seconds": 8.963339292,
+              "shard_worker_timings": [
+                {
+                  "prefill": {
+                    "frames": 1,
+                    "input_wait_ns": 0,
+                    "compute_readback_ns": 1343661000,
+                    "write_ns": 1442539000,
+                    "input_setup_ns": 832674000,
+                    "forward_call_ns": 507238000,
+                    "output_prepare_ns": 3749000
+                  },
+                  "decode": {
+                    "frames": 31,
+                    "input_wait_ns": 4528403000,
+                    "compute_readback_ns": 518922000,
+                    "write_ns": 299000,
+                    "input_setup_ns": 85440000,
+                    "forward_call_ns": 418189000,
+                    "output_prepare_ns": 15293000
+                  }
+                },
+                {
+                  "prefill": {
+                    "frames": 1,
+                    "input_wait_ns": 3092418000,
+                    "compute_readback_ns": 2840613000,
+                    "write_ns": 9000,
+                    "input_setup_ns": 2700000,
+                    "forward_call_ns": 2832831000,
+                    "output_prepare_ns": 5082000
+                  },
+                  "decode": {
+                    "frames": 31,
+                    "input_wait_ns": 850380000,
+                    "compute_readback_ns": 1113378000,
+                    "write_ns": 366000,
+                    "input_setup_ns": 365000,
+                    "forward_call_ns": 1039661000,
+                    "output_prepare_ns": 73352000
+                  }
+                }
+              ],
+              "shard_decode_wall_breakdown": {
+                "wall_ns": 1965840792,
+                "worker_compute_readback_ns": 1632300000,
+                "outside_worker_compute_readback_ns": 333540792
+              },
+              "matched_ids": 32,
+              "direct_host_rows": 0,
+              "prompt_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+              "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+              "direct_shared_rows": 0
+            }
+          }
+        }
+      ],
+      "package_sha256": "f66d909376de962f7d759cf7e6ab77a395c5bf60bfb596c8a8d09bfa322faaef"
+    }
+  }
+}

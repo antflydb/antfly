@@ -150,7 +150,7 @@ export function EncoderContractFigure() {
         fontSize={8}
         className="fill-muted-foreground font-mono"
       >
-        termite_disentangled_relative
+        antfly_disentangled_relative
       </text>
       <text
         x={110}
@@ -175,7 +175,7 @@ export function EncoderContractFigure() {
         strokeWidth={1.5}
       />
       <text x={330} y={58} textAnchor="middle" fontSize={8} className="fill-foreground font-mono">
-        termite_gliner_boundary_f32
+        antfly_gliner_boundary_f32
       </text>
       <text x={330} y={70} textAnchor="middle" fontSize={8} className="fill-primary font-mono">
         Kind.deberta_attention
@@ -1237,7 +1237,7 @@ export function MegaKernelFigure() {
     <Figure
       viewBox="0 0 440 240"
       title="one kernel void, 42 dispatch kinds"
-      caption="Schematic: termite_gliner_boundary_f32 switches on a Kind descriptor (12 of 42 shown) with Params{kind, dims[8], scalars[4]} — a private Zig↔Metal ABI. GEMMs ride MPS outside the kernel."
+      caption="Schematic: antfly_gliner_boundary_f32 switches on a Kind descriptor (12 of 42 shown) with Params{kind, dims[8], scalars[4]} — a private Zig↔Metal ABI. GEMMs ride MPS outside the kernel."
     >
       <rect
         x={130}
@@ -1251,7 +1251,7 @@ export function MegaKernelFigure() {
         strokeDasharray="6 2 2 2"
       />
       <text x={220} y={41} textAnchor="middle" fontSize={9} className="fill-foreground font-mono">
-        termite_gliner_boundary_f32
+        antfly_gliner_boundary_f32
       </text>
       <text x={220} y={54} textAnchor="middle" fontSize={7.5} className="fill-primary font-mono">
         Params{"{"}kind, dims[8], scalars[4]{"}"}

@@ -1,0 +1,301 @@
+{
+  "scope": "Historical one-pair diagnostics per workload on Wolfspider. The pread observer routed the same expert bytes from eight of 30 layers to an internal SSD file. Staging cost is recorded separately; these are not exact estimates of savings for the current package or an automatic storage policy.",
+  "mirrored_bytes": 12180258816,
+  "banks": [
+    {
+      "name": "blk.0.ffn_down_exps.weight",
+      "source_offset": 1492222336,
+      "size": 507510784,
+      "mirror_offset": 0
+    },
+    {
+      "name": "blk.0.ffn_gate_up_exps.weight",
+      "source_offset": 1999733120,
+      "size": 1015021568,
+      "mirror_offset": 507510784
+    },
+    {
+      "name": "blk.4.ffn_down_exps.weight",
+      "source_offset": 8008051200,
+      "size": 507510784,
+      "mirror_offset": 1522532352
+    },
+    {
+      "name": "blk.4.ffn_gate_up_exps.weight",
+      "source_offset": 8515561984,
+      "size": 1015021568,
+      "mirror_offset": 2030043136
+    },
+    {
+      "name": "blk.8.ffn_down_exps.weight",
+      "source_offset": 16181675168,
+      "size": 507510784,
+      "mirror_offset": 3045064704
+    },
+    {
+      "name": "blk.8.ffn_gate_up_exps.weight",
+      "source_offset": 16689185952,
+      "size": 1015021568,
+      "mirror_offset": 3552575488
+    },
+    {
+      "name": "blk.12.ffn_down_exps.weight",
+      "source_offset": 21097384704,
+      "size": 507510784,
+      "mirror_offset": 4567597056
+    },
+    {
+      "name": "blk.12.ffn_gate_up_exps.weight",
+      "source_offset": 21604895488,
+      "size": 1015021568,
+      "mirror_offset": 5075107840
+    },
+    {
+      "name": "blk.16.ffn_down_exps.weight",
+      "source_offset": 27613213568,
+      "size": 507510784,
+      "mirror_offset": 6090129408
+    },
+    {
+      "name": "blk.16.ffn_gate_up_exps.weight",
+      "source_offset": 28120724352,
+      "size": 1015021568,
+      "mirror_offset": 6597640192
+    },
+    {
+      "name": "blk.20.ffn_down_exps.weight",
+      "source_offset": 34157880320,
+      "size": 507510784,
+      "mirror_offset": 7612661760
+    },
+    {
+      "name": "blk.20.ffn_gate_up_exps.weight",
+      "source_offset": 34665391104,
+      "size": 1015021568,
+      "mirror_offset": 8120172544
+    },
+    {
+      "name": "blk.24.ffn_down_exps.weight",
+      "source_offset": 40702547072,
+      "size": 507510784,
+      "mirror_offset": 9135194112
+    },
+    {
+      "name": "blk.24.ffn_gate_up_exps.weight",
+      "source_offset": 41210057856,
+      "size": 1015021568,
+      "mirror_offset": 9642704896
+    },
+    {
+      "name": "blk.28.ffn_down_exps.weight",
+      "source_offset": 47218375936,
+      "size": 507510784,
+      "mirror_offset": 10657726464
+    },
+    {
+      "name": "blk.28.ffn_gate_up_exps.weight",
+      "source_offset": 47725886720,
+      "size": 1015021568,
+      "mirror_offset": 11165237248
+    }
+  ],
+  "text": {
+    "package": {
+      "sha256": "7823cdc91bd4c2da3b65886e6b0968ff37edd543ff93dddafc1467020ca06f5e",
+      "compiler": "0.17.0",
+      "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+      "patch_sha256": [
+        "03819cdaf319ad2c1003e3dab06d4863aacdb1575b813b8d852a6cc44bbef0e7"
+      ]
+    },
+    "stage_s": 27.995904667070135,
+    "runs": [
+      {
+        "arm": "mirror",
+        "wall_s": 98.29055645898916,
+        "code": 0,
+        "exact": true,
+        "output_ids": [
+          100,
+          45518,
+          107,
+          101,
+          50429
+        ],
+        "first_pass_sha256": "9480a2349bba10e96b4f527484752d86fa4b24ac06b3c3af45a0ceb2662ea971",
+        "mirror_reads": 2290,
+        "mirror_bytes_read": 13619527680,
+        "timing": {
+          "peak_cuda_owned_device_buffer_bytes": null,
+          "peak_metal_owned_tensor_bytes": 10213191920,
+          "peak_process_rss_bytes": 7516389376,
+          "model_dir": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma",
+          "architecture": "diffusion-gemma",
+          "prompt_tokens": 22,
+          "output_tokens": 5,
+          "committed_blocks": 1,
+          "decoder_passes": 2,
+          "finish_reason": "length",
+          "load_and_prompt_ns": 16393089000,
+          "media_projection_ns": 0,
+          "prompt_prefill_ns": 27256783000,
+          "refinement_ns": 54122910000,
+          "committed_block_encode_ns": 0,
+          "request_ns": 81381313000,
+          "total_ns": 97774402000,
+          "first_commit_ns": 97772809000,
+          "first_commit_monotonic_ns": 1765926755684000,
+          "first_visible_ns": 97774080000
+        }
+      },
+      {
+        "arm": "external",
+        "wall_s": 127.07461541704834,
+        "code": 0,
+        "exact": true,
+        "output_ids": [
+          100,
+          45518,
+          107,
+          101,
+          50429
+        ],
+        "first_pass_sha256": "9480a2349bba10e96b4f527484752d86fa4b24ac06b3c3af45a0ceb2662ea971",
+        "mirror_reads": 0,
+        "mirror_bytes_read": 0,
+        "timing": {
+          "peak_cuda_owned_device_buffer_bytes": null,
+          "peak_metal_owned_tensor_bytes": 10213191920,
+          "peak_process_rss_bytes": 7498072064,
+          "model_dir": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma",
+          "architecture": "diffusion-gemma",
+          "prompt_tokens": 22,
+          "output_tokens": 5,
+          "committed_blocks": 1,
+          "decoder_passes": 2,
+          "finish_reason": "length",
+          "load_and_prompt_ns": 17699300000,
+          "media_projection_ns": 0,
+          "prompt_prefill_ns": 32542302000,
+          "refinement_ns": 76548241000,
+          "committed_block_encode_ns": 0,
+          "request_ns": 109091385000,
+          "total_ns": 126790685000,
+          "first_commit_ns": 126789852000,
+          "first_commit_monotonic_ns": 1766053853735000,
+          "first_visible_ns": 126789909000
+        }
+      }
+    ]
+  },
+  "invoice": {
+    "package": {
+      "sha256": "dab92a928b70afb57c69ad30231161733c19a57a3d61a896d5f404c2a75b78b4",
+      "compiler": "0.17.0",
+      "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+      "patch_sha256": [
+        "c4174d989b8740caf5655bb1c685ee18907aa268b8a037510abdeb2eac84c931"
+      ]
+    },
+    "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+    "stage_s": 21.18164650001563,
+    "runs": [
+      {
+        "arm": "external",
+        "wall_s": 187.48988858400844,
+        "code": 0,
+        "exact": true,
+        "output_ids": [
+          100,
+          45518,
+          107,
+          101,
+          818,
+          43189,
+          1548,
+          563,
+          236743,
+          236770,
+          236778,
+          236800,
+          236812,
+          236810,
+          236761
+        ],
+        "first_pass_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+        "mirror_reads": 0,
+        "mirror_bytes_read": 0,
+        "timing": {
+          "peak_cuda_owned_device_buffer_bytes": null,
+          "peak_metal_owned_tensor_bytes": 10332590320,
+          "peak_process_rss_bytes": 9299034112,
+          "model_dir": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma",
+          "architecture": "diffusion-gemma",
+          "prompt_tokens": 287,
+          "output_tokens": 15,
+          "committed_blocks": 1,
+          "decoder_passes": 2,
+          "finish_reason": "eos",
+          "load_and_prompt_ns": 36021236000,
+          "media_projection_ns": 19428202000,
+          "prompt_prefill_ns": 59942459000,
+          "refinement_ns": 90903710000,
+          "committed_block_encode_ns": 0,
+          "request_ns": 150849752000,
+          "total_ns": 186870988000,
+          "first_commit_ns": 186867435000,
+          "first_commit_monotonic_ns": 1766306331514000,
+          "first_visible_ns": 186870479000
+        }
+      },
+      {
+        "arm": "mirror",
+        "wall_s": 140.30053537501954,
+        "code": 0,
+        "exact": true,
+        "output_ids": [
+          100,
+          45518,
+          107,
+          101,
+          818,
+          43189,
+          1548,
+          563,
+          236743,
+          236770,
+          236778,
+          236800,
+          236812,
+          236810,
+          236761
+        ],
+        "first_pass_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+        "mirror_reads": 3426,
+        "mirror_bytes_read": 20375764992,
+        "timing": {
+          "peak_cuda_owned_device_buffer_bytes": null,
+          "peak_metal_owned_tensor_bytes": 10332590320,
+          "peak_process_rss_bytes": 8625750016,
+          "model_dir": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma",
+          "architecture": "diffusion-gemma",
+          "prompt_tokens": 287,
+          "output_tokens": 15,
+          "committed_blocks": 1,
+          "decoder_passes": 2,
+          "finish_reason": "eos",
+          "load_and_prompt_ns": 19428157000,
+          "media_projection_ns": 3109932000,
+          "prompt_prefill_ns": 47520347000,
+          "refinement_ns": 72984054000,
+          "committed_block_encode_ns": 0,
+          "request_ns": 120505278000,
+          "total_ns": 139933435000,
+          "first_commit_ns": 139932573000,
+          "first_commit_monotonic_ns": 1766446781301000,
+          "first_visible_ns": 139932619000
+        }
+      }
+    ]
+  }
+}

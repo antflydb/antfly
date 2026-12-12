@@ -480,7 +480,7 @@ const fastino_gliner25_base_v1_long_document_lengths = LengthContract{
 //    (confirmed by code audit: both backends' F16 matmul upcasts each weight
 //    element to f32 before multiply-accumulate --
 //    zig/lib/linalg/src/mod.zig's `sgemmTransBF16Weights*` and
-//    `metal_kernels.m`'s `termite_apply_linear_f16_multi_row_reduce` --  and
+//    `metal_kernels.m`'s `antfly_apply_linear_f16_multi_row_reduce` --  and
 //    every boundary activation/attention/softmax/layernorm op runs through a
 //    strictly-FP32 pipeline on both backends regardless of weight precision).
 //    Next-largest deltas are 3.1e-4, 2.3e-4, 2.2e-4, comfortably inside
@@ -1365,6 +1365,7 @@ test "boundary qualification Transformers wrapper preserves original fp32 profil
     var original_count: usize = 0;
     var wrapper_count: usize = 0;
     var base_only_count: usize = 0;
+    var pjrt_base_only_count: usize = 0;
     for (publishedProfiles()) |entry| {
         const original = equalIdentity(entry.identity, fastino_gliner25_base_v1);
         const wrapper = equalIdentity(entry.identity, identity);
@@ -1378,6 +1379,14 @@ test "boundary qualification Transformers wrapper preserves original fp32 profil
             try require(entry.identity, entry.backend, entry.features, entry.lengths);
             try std.testing.expectError(error.UnsupportedGlinerBoundaryRuntime, require(identity, entry.backend, entry.features, entry.lengths));
             base_only_count += 1;
+            continue;
+        }
+        if (original and std.mem.startsWith(u8, @tagName(entry.backend), "pjrt_")) {
+            // The PJRT cohort was measured against the original base capture
+            // only; the wrapper gains no PJRT grant from it.
+            try require(entry.identity, entry.backend, entry.features, entry.lengths);
+            try std.testing.expectError(error.UnsupportedGlinerBoundaryRuntime, require(identity, entry.backend, entry.features, entry.lengths));
+            pjrt_base_only_count += 1;
             continue;
         }
         if (original) original_count += 1 else wrapper_count += 1;
@@ -1397,6 +1406,7 @@ test "boundary qualification Transformers wrapper preserves original fp32 profil
     try std.testing.expect(original_count > 0);
     try std.testing.expectEqual(original_count, wrapper_count);
     try std.testing.expectEqual(base_overlap_allow_entries.len, base_only_count);
+    try std.testing.expectEqual(pjrt_base_entries.len, pjrt_base_only_count);
     for (0..4) |index| {
         var changed = identity;
         changed.sidecars[index].sha256[0] = 'f';

@@ -15,7 +15,7 @@
 // Dev-only generated kernel candidate from graph/quant_kernel_compiler.zig.
 // plan_id=cuda/q4_0/rows_1/pair_activation/mmv
 // kernel_id=antfly_q4_0_pair_activation_ggml_q8_1_e2b_6144_mmv_v1
-// production_baseline=termite_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn
+// production_baseline=antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn
 // production_enabled=false
 // SM89-only diagnostic candidates using llama.cpp CUDA's
 // block_q8_1 half2(d,raw_sum) activation contract.

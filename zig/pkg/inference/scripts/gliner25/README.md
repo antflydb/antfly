@@ -167,7 +167,7 @@ noncontiguous and longer requests retain the general tiled path. The score
 matrix is bounded to 156,816 bytes. The two-layer Metal cancellation cadence,
 resident-weight ownership and admission limits are unchanged.
 
-`TERMITE_METAL_DISABLE_PACKED_GEGLU=1` and
+`ANTFLY_METAL_DISABLE_PACKED_GEGLU=1` and
 `ANTFLY_INFERENCE_DISABLE_SHORT_SEGMENT_ATTENTION=1` support diagnostic controls.
 The campaign clears experimental inference flags; runs with injected profiling
 or alternate dispatch must be marked `diagnostic_only` and cannot qualify.
@@ -184,8 +184,8 @@ existing operations. Neither hook changes the two-layer cancellation cadence.
 For same-binary controls, pass `--diagnostic-disable qkv-rope` and/or
 `--diagnostic-disable add-norm` to `benchmark_decide_service.py`. The runner
 records these controls and marks their receipts ineligible for performance
-acceptance. They map to `TERMITE_METAL_DISABLE_GLINER_QKV_ROPE=1` and
-`TERMITE_METAL_DISABLE_GLINER_ADD_NORM=1`; normal paired campaigns clear them.
+acceptance. They map to `ANTFLY_METAL_DISABLE_GLINER_QKV_ROPE=1` and
+`ANTFLY_METAL_DISABLE_GLINER_ADD_NORM=1`; normal paired campaigns clear them.
 
 
 ## Decide-1B extraction diagnostics

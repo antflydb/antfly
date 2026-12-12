@@ -154,8 +154,8 @@ test("schedule extraction fails instead of silently dropping unsupported rows", 
 test("kernel inventory includes native ABI declarations and Tile-owned regions", () => {
   const inventory = extractKernelInventory();
   assert.equal(
-    inventory.find((entry) => entry.name === "termite_q4_0_linear_1x_reduce")?.name,
-    "termite_q4_0_linear_1x_reduce"
+    inventory.find((entry) => entry.name === "antfly_q4_0_linear_1x_reduce")?.name,
+    "antfly_q4_0_linear_1x_reduce"
   );
   assert.equal(
     inventory.find((entry) => entry.name === "antfly_tile_whisper_logits_partials")?.generated,

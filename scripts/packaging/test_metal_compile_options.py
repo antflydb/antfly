@@ -62,7 +62,7 @@ int main(void) {
 #pragma clang diagnostic pop
                 MTLCompileOptions *modern = [MTLCompileOptions new];
                 modern.languageVersion = versions[i];
-                termite_metal_set_precise_math(modern);
+                antfly_metal_set_precise_math(modern);
                 if (legacy.mathMode != modern.mathMode ||
                     legacy.mathFloatingPointFunctions != modern.mathFloatingPointFunctions) {
                     fprintf(stderr, "precision mismatch: legacy=(%ld,%ld), modern=(%ld,%ld)\n",

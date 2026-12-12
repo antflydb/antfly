@@ -35,7 +35,12 @@ pub fn captureFailure(comptime phase: CapturePhase, err: anyerror) anyerror {
     if (comptime @import("builtin").mode == .debug) {
         if (err == error.CatalogGenerationChanged)
             execution.diagnoseCatalogConflictTrace(err, @errorReturnTrace());
-        if (err == error.InvalidSqlBackendResponse or err == error.InvalidSqlTriggerManifest or err == error.Forbidden or err == error.CatalogGenerationChanged) {
+        if (err == error.InvalidSqlBackendResponse or err == error.InvalidSqlTriggerManifest or err == error.Forbidden or
+            err == error.CatalogGenerationChanged or err == error.StorageReadTemporarilyUnavailable or
+            err == error.GroupLeaderUnavailable or err == error.LeaderUnavailable or
+            err == error.IndexNotFound or err == error.GenerationTransitionActive or err == error.StorageBusy or
+            err == error.CommitRequirementUnavailable)
+        {
             const bit = @as(u32, 1) << @backingInt(phase);
             if (capture_failure_phases.fetchOr(bit, .monotonic) & bit == 0)
                 std.debug.print("raw preparation capture failed phase={s} class={s}\n", .{ @tagName(phase), @errorName(err) });
@@ -116,6 +121,9 @@ pub const Owner = struct {
     /// separately attests actual activation174 and its complete incoming cut.
     pub fn create(server: *http.ApiHttpServer, backing: A, request: operation.RequestContext, input: []const contract.TableCommitRequest, enabled: bool) !?*Owner {
         if (!enabled or request.table_triggers != null or request.relational_recovery != .none) return null;
+        // SQL triggers and their bindings live in the system catalog; a
+        // metadata source without one has none to run or capture.
+        if (server.source.vtable.system_catalog == null) return null;
         for (input) |table| if (table.trigger_receipts.len != 0) return null;
         if (input.len == 0) return null;
         if (input.len > 256) return error.SqlProgramLimitExceeded;

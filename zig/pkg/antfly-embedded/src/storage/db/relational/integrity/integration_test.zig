@@ -996,10 +996,22 @@ test "parent FK generation owner stages default-deny, activates atomically, and 
     var fourth = third;
     fourth.transition_id = 14;
     fourth.admission_epoch = 4;
-    try db.applyRelationalTopologyControl(.{ .action = .begin, .fence = fourth }, null);
-    next_transition.next_generation = null; // DROP CONSTRAINT
-    try db.applyRelationalTopologyControl(.{ .action = .stage_child_generation, .fence = fourth, .child_generations = &.{next_transition} }, null);
-    try db.applyRelationalTopologyControl(.{ .action = .activate_child_generation, .fence = fourth, .child_generations = &.{next_transition} }, null);
+    next_transition.next_generation = null;
+    try server_test_adapter.applyOrdered(&db, .{ .relational_topology = .{
+        .action = .begin,
+        .fence = fourth,
+        .sql_drop_control = true,
+    } }, .{ .term = 2, .index = 1 });
+    var drop: @import("../../types.zig").BatchRequest = .{ .relational_topology = .{
+        .action = .stage_child_generation,
+        .fence = fourth,
+        .child_generations = &.{next_transition},
+        .sql_drop_control = true,
+    } };
+    try server_test_adapter.applyOrdered(&db, drop, .{ .term = 2, .index = 2 });
+    drop.relational_topology.?.action = .activate_child_generation;
+    drop.relational_topology.?.child_generation_reference_coverage_required = true;
+    try server_test_adapter.applyOrdered(&db, drop, .{ .term = 2, .index = 3 });
     {
         var read = try db.core.store.beginReadTxn();
         defer read.abort();
@@ -1009,8 +1021,21 @@ test "parent FK generation owner stages default-deny, activates atomically, and 
         _ = try retirement.Active.decode(active, @splat(5));
         const progress = try read.get(retirement.gc_progress_key);
         try std.testing.expect(!(try retirement.GcProgress.decode(progress)).complete);
+        const receipt = try admission.AppliedReceipt.decode(try read.get(admission.activation_receipt_key));
+        try std.testing.expectEqual(@as(u64, 2), receipt.term);
+        try std.testing.expectEqual(@as(u64, 3), receipt.index);
     }
-    try db.applyRelationalTopologyControl(.{ .action = .acknowledge_child_generation, .fence = fourth, .child_generations = &.{next_transition} }, null);
+    drop.relational_topology.?.action = .acknowledge_child_generation;
+    drop.relational_topology.?.child_generation_reference_coverage_required = false;
+    try server_test_adapter.applyOrdered(&db, drop, .{ .term = 2, .index = 4 });
+    {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectError(error.ConstraintActivationInProgress, admission.requireReferenceCoverageAcknowledged(&read));
+    }
+    drop.relational_topology.?.child_reference_coverage_ready = true;
+    try server_test_adapter.applyOrdered(&db, drop, .{ .term = 2, .index = 5 });
+    try server_test_adapter.applyOrdered(&db, drop, .{ .term = 2, .index = 5 });
     const scope_key = try admission.scopeKey("children", "fk");
     try std.testing.expectError(error.InvalidIntegrityOperation, db.batch(.{ .writes = &.{.{ .key = &scope_key, .value = "forged" }} }));
     try std.testing.expectError(error.InvalidIntegrityOperation, db.batch(.{ .deletes = &.{admission.source_install_receipt_key} }));

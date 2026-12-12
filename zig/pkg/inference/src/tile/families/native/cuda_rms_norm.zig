@@ -18,23 +18,23 @@
 const program = @import("../../native_program.zig");
 const norm = @import("antfly_tile").native_normalization;
 fn rms(comptime e: norm.RmsExport) []const u8 {
-    return norm.cudaRms(e, "termite_rms_norm_impl") ++ "\n";
+    return norm.cudaRms(e, "antfly_rms_norm_impl") ++ "\n";
 }
 pub const source_0 = program.join(&.{
-    rms(.{ .name = "termite_rms_norm_f32", .params_macro = "ANTFLY_CUDA_RMS_NORM_PARAMS", .register_row = .{ .width = 2560 } }),
-    rms(.{ .name = "termite_rms_norm_f32_bf16", .params_macro = "ANTFLY_CUDA_RMS_NORM_F32_BF16_PARAMS", .bf16 = true }),
-    rms(.{ .name = "termite_rms_norm_add_f32", .params_macro = "ANTFLY_CUDA_RMS_NORM_ADD_PARAMS", .residual = true, .register_row = .{ .width = 2560 } }),
-    rms(.{ .name = "termite_rms_norm_add_f32_bf16", .params_macro = "ANTFLY_CUDA_RMS_NORM_ADD_F32_BF16_PARAMS", .residual = true, .bf16 = true }),
-    rms(.{ .name = "termite_rms_norm_add_mul_scalar_f32", .params_macro = "ANTFLY_CUDA_RMS_NORM_ADD_MUL_SCALAR_PARAMS", .residual = true, .scale = .before_residual }),
-    rms(.{ .name = "termite_rms_norm_add_output_scale_f32", .params_macro = "ANTFLY_CUDA_RMS_NORM_ADD_MUL_SCALAR_PARAMS", .residual = true, .scale = .output, .register_row = .{ .width = 2560 } }),
-    rms(.{ .name = "termite_rms_norm_bare_f32", .params_macro = "ANTFLY_CUDA_RMS_NORM_BARE_PARAMS", .weighted = false }),
+    rms(.{ .name = "antfly_rms_norm_f32", .params_macro = "ANTFLY_CUDA_RMS_NORM_PARAMS", .register_row = .{ .width = 2560 } }),
+    rms(.{ .name = "antfly_rms_norm_f32_bf16", .params_macro = "ANTFLY_CUDA_RMS_NORM_F32_BF16_PARAMS", .bf16 = true }),
+    rms(.{ .name = "antfly_rms_norm_add_f32", .params_macro = "ANTFLY_CUDA_RMS_NORM_ADD_PARAMS", .residual = true, .register_row = .{ .width = 2560 } }),
+    rms(.{ .name = "antfly_rms_norm_add_f32_bf16", .params_macro = "ANTFLY_CUDA_RMS_NORM_ADD_F32_BF16_PARAMS", .residual = true, .bf16 = true }),
+    rms(.{ .name = "antfly_rms_norm_add_mul_scalar_f32", .params_macro = "ANTFLY_CUDA_RMS_NORM_ADD_MUL_SCALAR_PARAMS", .residual = true, .scale = .before_residual }),
+    rms(.{ .name = "antfly_rms_norm_add_output_scale_f32", .params_macro = "ANTFLY_CUDA_RMS_NORM_ADD_MUL_SCALAR_PARAMS", .residual = true, .scale = .output, .register_row = .{ .width = 2560 } }),
+    rms(.{ .name = "antfly_rms_norm_bare_f32", .params_macro = "ANTFLY_CUDA_RMS_NORM_BARE_PARAMS", .weighted = false }),
     \\
     \\#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     \\extern "C" __global__ void antfly_rms_norm_f32_register_2816(ANTFLY_CUDA_RMS_NORM_PARAMS) {
-    \\    termite_rms_register_2816_f32<0>(dst, input, weight, nullptr, nullptr, eps);
+    \\    antfly_rms_register_2816_f32<0>(dst, input, weight, nullptr, nullptr, eps);
     \\}
     \\extern "C" __global__ void antfly_rms_norm_add_f32_register_2816(ANTFLY_CUDA_RMS_NORM_ADD_PARAMS) {
-    \\    termite_rms_register_2816_f32<1>(dst, input, weight, residual, nullptr, eps);
+    \\    antfly_rms_register_2816_f32<1>(dst, input, weight, residual, nullptr, eps);
     \\}
     \\#endif
     \\
@@ -42,7 +42,7 @@ pub const source_0 = program.join(&.{
 });
 
 pub const source_1 =
-    \\extern "C" __global__ void termite_gemma4_a4b_rms_norm_triple_f32(ANTFLY_CUDA_GEMMA4_A4B_RMS_NORM_TRIPLE_PARAMS) {
+    \\extern "C" __global__ void antfly_gemma4_a4b_rms_norm_triple_f32(ANTFLY_CUDA_GEMMA4_A4B_RMS_NORM_TRIPLE_PARAMS) {
     \\    const unsigned int row = blockIdx.x;
     \\    if (row >= rows) return;
     \\    const unsigned int tid = threadIdx.x;
@@ -63,7 +63,7 @@ pub const source_1 =
     \\#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     \\__device__ __forceinline__ float antfly_register_row_rms_inverse_2816(
     \\    float partial_sum, float* partial, float eps) {
-    \\    const float sum = termite_rms_sum_tree_256_f32(partial_sum, partial);
+    \\    const float sum = antfly_rms_sum_tree_256_f32(partial_sum, partial);
     \\    float mean;
     \\    asm volatile("div.rn.f32 %0, %1, %2;" : "=f"(mean) : "f"(sum), "f"(2816.0f));
     \\    return rsqrtf(mean + eps);

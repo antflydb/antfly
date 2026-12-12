@@ -84,11 +84,15 @@ pub fn Tables(comptime count: usize) type {
             const scratch = arena.allocator();
             if (input.resolve_many.storage_names.len != 0) {
                 const names = try scratch.alloc(?[]const u8, input.resolve_many.storage_names.len);
-                for (input.resolve_many.storage_names, names) |name, *logical| {
-                    _ = try self.record(name);
+                // Current metadata answers a reverse physical lookup with the
+                // bindings themselves when the caller asks for them.
+                const bindings = try scratch.alloc(?catalog.ResolvedTable, if (input.resolve_many.include_storage_bindings) names.len else 0);
+                for (input.resolve_many.storage_names, names, 0..) |name, *logical, index| {
+                    const value = try self.record(name);
                     logical.* = try (catalog.Target{ .table = name }).resourceNameAlloc(scratch);
+                    if (bindings.len != 0) bindings[index] = .{ .table_id = value.table_id, .name = value.name, .query_definition = if (input.resolve_many.include_query_definitions) .{ .table_id = value.table_id, .schema_json = value.schema_json, .read_schema_json = value.read_schema_json, .indexes_json = value.indexes_json } else null };
                 }
-                return std.json.Stringify.valueAlloc(a, catalog.ResolvedMany{ .revision = self.catalog_revision, .tables = &.{}, .logical_names = names, .source_epoch = self.catalog_epoch }, .{});
+                return std.json.Stringify.valueAlloc(a, catalog.ResolvedMany{ .revision = self.catalog_revision, .tables = &.{}, .logical_names = names, .storage_tables = bindings, .source_epoch = self.catalog_epoch }, .{});
             }
             const tables = try scratch.alloc(?catalog.ResolvedTable, input.resolve_many.targets.len);
             for (input.resolve_many.targets, tables) |target, *table| {

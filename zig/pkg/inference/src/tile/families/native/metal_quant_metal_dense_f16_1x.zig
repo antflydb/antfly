@@ -19,7 +19,8 @@ const program = @import("../../native_program.zig");
 const metal_phases = @import("metal_phases.zig");
 
 pub const source_0 = program.metal(program.render(metal_phases.dense_row, .{
-    .scalar_name = "termite_apply_linear_f16_1x",
-    .reduce_name = "termite_apply_linear_f16_1x_reduce",
+    .scalar_name = "antfly_apply_linear_f16_1x",
+    .reduce_name = "antfly_apply_linear_f16_1x_reduce",
+    .specialization = "",
     .weight_type = "half",
 }));

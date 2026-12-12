@@ -67,9 +67,9 @@ if variant not in ("baseline", "candidate"):
 if variant == "baseline" and os.environ.get("CANDIDATE_ONLY") is not None:
     raise SystemExit("candidate environment leaked into baseline")
 for inherited_policy in (
-    "TERMITE_METAL_QUANT_MODE",
-    "TERMITE_METAL_DISABLE_GEMMA4_E4B_FAST_RESIDENCY",
-    "TERMITE_GPU_EAGER_DENSE_MAX_MB",
+    "ANTFLY_METAL_QUANT_MODE",
+    "ANTFLY_METAL_DISABLE_GEMMA4_E4B_FAST_RESIDENCY",
+    "ANTFLY_GPU_EAGER_DENSE_MAX_MB",
     "ANTFLY_INFERENCE_METAL_DISABLE_GEMMA_FUSED_QKV",
 ):
     if inherited_policy in os.environ:
@@ -79,21 +79,21 @@ if order_log:
     with Path(order_log).open("a") as stream:
         stream.write(label + "\n")
 
-stage_enabled = os.environ.get("TERMITE_METAL_STAGE_TIMING") == "1"
-pair_decode = os.environ.get("TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION") == "1"
-pair_prefill = os.environ.get("TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM") == "1"
-lm_head_repack = os.environ.get("TERMITE_METAL_ENABLE_LM_HEAD_Q4_REPACK") == "q4_k"
-concurrent = os.environ.get("TERMITE_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH") == "1"
-if concurrent and os.environ.get("TERMITE_METAL_DISABLE_CONCURRENT_PLANNED_DISPATCH") == "1":
+stage_enabled = os.environ.get("ANTFLY_METAL_STAGE_TIMING") == "1"
+pair_decode = os.environ.get("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION") == "1"
+pair_prefill = os.environ.get("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM") == "1"
+lm_head_repack = os.environ.get("ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK") == "q4_k"
+concurrent = os.environ.get("ANTFLY_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH") == "1"
+if concurrent and os.environ.get("ANTFLY_METAL_DISABLE_CONCURRENT_PLANNED_DISPATCH") == "1":
     raise SystemExit("concurrent dispatch simultaneously enabled and disabled")
 
 model_topology = os.environ.get("FAKE_GEMMA4_TOPOLOGY", "e4b")
 decode_frames = tokens
 prompt_tokens = int(os.environ.get("FAKE_PROMPT_TOKENS", "20"))
-split_disabled = os.environ.get("TERMITE_METAL_DISABLE_DECODE_GQA_SPLIT") == "1"
+split_disabled = os.environ.get("ANTFLY_METAL_DISABLE_DECODE_GQA_SPLIT") == "1"
 default_split_min_kv = 192 if model_topology == "e2b" else 32
 split_min_kv = int(
-    os.environ.get("TERMITE_METAL_DECODE_GQA_SPLIT_MIN_KV", str(default_split_min_kv))
+    os.environ.get("ANTFLY_METAL_DECODE_GQA_SPLIT_MIN_KV", str(default_split_min_kv))
 )
 below_floor_frames = min(decode_frames, max(split_min_kv - (prompt_tokens + 1), 0))
 split_frames = decode_frames - below_floor_frames
@@ -124,7 +124,7 @@ elif model_topology == "e4b":
     logical_prefill_q4 = 342
 else:
     raise SystemExit(f"invalid fake model topology: {model_topology}")
-gqa_split_schedule = os.environ.get("TERMITE_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE") == "1"
+gqa_split_schedule = os.environ.get("ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE") == "1"
 gqa_swa_calls = 35 * split_frames
 gqa_global_calls = 7 * split_frames
 
@@ -132,8 +132,8 @@ def gqa_variant(name):
     value = os.environ.get(name, "auto")
     return "s32" if value == "auto" else value
 
-gqa_swa_variant = gqa_variant("TERMITE_METAL_DECODE_GQA_SPLIT_SWA_VARIANT")
-gqa_global_variant = gqa_variant("TERMITE_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT")
+gqa_swa_variant = gqa_variant("ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT")
+gqa_global_variant = gqa_variant("ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT")
 if gqa_swa_variant not in ("s8", "s16", "s24", "s32"):
     raise SystemExit(f"invalid SWA GQA split variant: {gqa_swa_variant}")
 if gqa_global_variant not in ("s8", "s16", "s24", "s32"):
@@ -149,9 +149,9 @@ q4_rows = [q4_row_one + q4_prefill_rows[0], *q4_prefill_rows[1:]]
 
 q4_variant_names = ("nr4-nsg2", "nr8-nsg2", "nr4-nsg4", "nr8-nsg4")
 q4_workload_env = {
-    "attention": "TERMITE_METAL_Q4_0_MMV_ATTENTION_VARIANT",
-    "ffn_gate_up": "TERMITE_METAL_Q4_0_MMV_FFN_GATE_UP_VARIANT",
-    "ffn_down": "TERMITE_METAL_Q4_0_MMV_FFN_DOWN_VARIANT",
+    "attention": "ANTFLY_METAL_Q4_0_MMV_ATTENTION_VARIANT",
+    "ffn_gate_up": "ANTFLY_METAL_Q4_0_MMV_FFN_GATE_UP_VARIANT",
+    "ffn_down": "ANTFLY_METAL_Q4_0_MMV_FFN_DOWN_VARIANT",
 }
 q4_workload_calls = {
     "generic": 18 * decode_frames,
@@ -159,7 +159,7 @@ q4_workload_calls = {
     "ffn_gate_up": 0 if pair_decode else 84 * decode_frames,
     "ffn_down": 42 * decode_frames,
 }
-q4_global = os.environ.get("TERMITE_METAL_Q4_0_MMV_VARIANT", "auto")
+q4_global = os.environ.get("ANTFLY_METAL_Q4_0_MMV_VARIANT", "auto")
 q4_workload_policy = {}
 q4_variant_counts = {name: 0 for name in q4_variant_names}
 for workload in ("generic", "attention", "ffn_gate_up", "ffn_down"):
@@ -195,9 +195,9 @@ else:
 total_ms = prefill_ms + decode_ms
 
 if stage_enabled:
-    decode_start = int(os.environ["TERMITE_METAL_STAGE_TIMING_DECODE_START"])
-    decode_stride = int(os.environ["TERMITE_METAL_STAGE_TIMING_DECODE_STRIDE"])
-    decode_max = int(os.environ["TERMITE_METAL_STAGE_TIMING_DECODE_MAX"])
+    decode_start = int(os.environ["ANTFLY_METAL_STAGE_TIMING_DECODE_START"])
+    decode_stride = int(os.environ["ANTFLY_METAL_STAGE_TIMING_DECODE_STRIDE"])
+    decode_max = int(os.environ["ANTFLY_METAL_STAGE_TIMING_DECODE_MAX"])
     decode_sampled = 0
     if decode_frames > decode_start:
         decode_sampled = min(decode_max, ((decode_frames - 1 - decode_start) // decode_stride) + 1)
@@ -330,7 +330,7 @@ print(
     f"min_kv={split_min_kv} "
     f"below_min_kv={below_floor_calls}"
 )
-if os.environ.get("TERMITE_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE") == "1":
+if os.environ.get("ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE") == "1":
     # A partial snapshot proves the parser intentionally consumes the final
     # stable snapshot, just like the existing cumulative route counters.
     print(
@@ -369,7 +369,7 @@ print(
     f"mmv_nr8_nsg4={q4_variant_counts['nr8-nsg4']} mmv_variant_fallbacks=0 "
     "mm_sg_aligned=342 mm_sg_aligned_tail=265 mm_sg_unrolled=0"
 )
-if os.environ.get("TERMITE_METAL_TRACE_Q4_0_MMV_VARIANT") == "1":
+if os.environ.get("ANTFLY_METAL_TRACE_Q4_0_MMV_VARIANT") == "1":
     q4_shapes = {
         "generic": (2560, 2048),
         "attention": (2560, 2048),
@@ -569,13 +569,13 @@ class HarnessTests(unittest.TestCase):
         environment = os.environ.copy()
         environment["STAGE_TIMING_RUNS"] = "1"
         environment["CANDIDATE_ONLY"] = "inherited-value"
-        environment["TERMITE_METAL_DISABLE_SWA_SCAN_CLAMP"] = "1"
-        environment["TERMITE_METAL_ENABLE_PIPELINED_DECODE_FRAME"] = "1"
-        environment["TERMITE_METAL_ENABLE_A4B_DAG_SCHEDULER"] = "1"
-        environment["TERMITE_METAL_STAGE_TIMING_ROOFLINE"] = "1"
-        environment["TERMITE_METAL_QUANT_MODE"] = "eager"
-        environment["TERMITE_METAL_DISABLE_GEMMA4_E4B_FAST_RESIDENCY"] = "1"
-        environment["TERMITE_GPU_EAGER_DENSE_MAX_MB"] = "4096"
+        environment["ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP"] = "1"
+        environment["ANTFLY_METAL_ENABLE_PIPELINED_DECODE_FRAME"] = "1"
+        environment["ANTFLY_METAL_ENABLE_A4B_DAG_SCHEDULER"] = "1"
+        environment["ANTFLY_METAL_STAGE_TIMING_ROOFLINE"] = "1"
+        environment["ANTFLY_METAL_QUANT_MODE"] = "eager"
+        environment["ANTFLY_METAL_DISABLE_GEMMA4_E4B_FAST_RESIDENCY"] = "1"
+        environment["ANTFLY_GPU_EAGER_DENSE_MAX_MB"] = "4096"
         environment["ANTFLY_INFERENCE_METAL_DISABLE_GEMMA_FUSED_QKV"] = "1"
         completed = subprocess.run(
             self.paired_command(out),
@@ -632,26 +632,26 @@ class HarnessTests(unittest.TestCase):
             summary["metadata"]["environment_isolation_contract"],
             {
                 "clear_inherited_prefixes": [
-                    "TERMITE_",
+                    "ANTFLY_",
                     "ANTFLY_GEMMA4_",
                     "ANTFLY_INFERENCE_",
                 ],
                 "reapply_only_explicit_maps": True,
                 "runner_owned": [
-                    "TERMITE_GEN_STAGE_DEBUG",
-                    "TERMITE_METAL_STAGE_TIMING",
-                    "TERMITE_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE",
-                    "TERMITE_METAL_TRACE_Q4_0_MMV_VARIANT",
+                    "ANTFLY_GEN_STAGE_DEBUG",
+                    "ANTFLY_METAL_STAGE_TIMING",
+                    "ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE",
+                    "ANTFLY_METAL_TRACE_Q4_0_MMV_VARIANT",
                 ],
                 "runner_owned_values": {
-                    "TERMITE_GEN_STAGE_DEBUG": "1",
-                    "TERMITE_METAL_STAGE_TIMING": (
+                    "ANTFLY_GEN_STAGE_DEBUG": "1",
+                    "ANTFLY_METAL_STAGE_TIMING": (
                         "1 when invocation.stage_timing is true, otherwise 0"
                     ),
-                    "TERMITE_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE": (
+                    "ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE": (
                         "1 only for gqa_split_schedule route profile, otherwise 0"
                     ),
-                    "TERMITE_METAL_TRACE_Q4_0_MMV_VARIANT": (
+                    "ANTFLY_METAL_TRACE_Q4_0_MMV_VARIANT": (
                         "1 only for q4_mmv_workload route profile, otherwise 0"
                     ),
                 },
@@ -662,22 +662,22 @@ class HarnessTests(unittest.TestCase):
         )
         self.assertIsNone(
             summary["metadata"]["effective_baseline_env"][
-                "TERMITE_METAL_DISABLE_SWA_SCAN_CLAMP"
+                "ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP"
             ]
         )
         self.assertIsNone(
             summary["metadata"]["effective_candidate_env"][
-                "TERMITE_METAL_ENABLE_PIPELINED_DECODE_FRAME"
+                "ANTFLY_METAL_ENABLE_PIPELINED_DECODE_FRAME"
             ]
         )
         self.assertIsNone(
             summary["metadata"]["effective_candidate_env"][
-                "TERMITE_METAL_ENABLE_A4B_DAG_SCHEDULER"
+                "ANTFLY_METAL_ENABLE_A4B_DAG_SCHEDULER"
             ]
         )
         self.assertIsNone(
             summary["metadata"]["effective_candidate_env"][
-                "TERMITE_METAL_STAGE_TIMING_ROOFLINE"
+                "ANTFLY_METAL_STAGE_TIMING_ROOFLINE"
             ]
         )
         self.assertEqual(
@@ -685,7 +685,7 @@ class HarnessTests(unittest.TestCase):
         )
         self.assertEqual(
             summary["metadata"]["effective_candidate_env"][
-                "TERMITE_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE"
+                "ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE"
             ],
             "0",
         )
@@ -713,13 +713,13 @@ class HarnessTests(unittest.TestCase):
                 "--candidate-route-profile",
                 "gqa_split_schedule",
                 "--baseline-env",
-                "TERMITE_METAL_DECODE_GQA_SPLIT_SWA_VARIANT=auto",
+                "ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT=auto",
                 "--baseline-env",
-                "TERMITE_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT=auto",
+                "ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT=auto",
                 "--candidate-env",
-                "TERMITE_METAL_DECODE_GQA_SPLIT_SWA_VARIANT=s8",
+                "ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT=s8",
                 "--candidate-env",
-                "TERMITE_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT=s24",
+                "ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT=s24",
             )
         )
         environment = os.environ.copy()
@@ -751,13 +751,13 @@ class HarnessTests(unittest.TestCase):
         metadata = summary["metadata"]
         self.assertEqual(
             metadata["effective_baseline_env"][
-                "TERMITE_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE"
+                "ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE"
             ],
             "1",
         )
         self.assertEqual(
             metadata["effective_candidate_env"][
-                "TERMITE_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT"
+                "ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT"
             ],
             "s24",
         )
@@ -789,7 +789,7 @@ class HarnessTests(unittest.TestCase):
                 "--candidate-route-profile",
                 "gqa_split_rollback",
                 "--candidate-env",
-                "TERMITE_METAL_DISABLE_DECODE_GQA_SPLIT=1",
+                "ANTFLY_METAL_DISABLE_DECODE_GQA_SPLIT=1",
             )
         )
         environment = os.environ.copy()
@@ -830,11 +830,11 @@ class HarnessTests(unittest.TestCase):
                 "--common-env",
                 "FAKE_GEMMA4_TOPOLOGY=e2b",
                 "--baseline-env",
-                "TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION=1",
+                "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION=1",
                 "--candidate-env",
-                "TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION=1",
+                "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION=1",
                 "--candidate-env",
-                "TERMITE_METAL_DISABLE_DECODE_GQA_SPLIT=1",
+                "ANTFLY_METAL_DISABLE_DECODE_GQA_SPLIT=1",
             )
         )
         completed = subprocess.run(
@@ -952,9 +952,9 @@ class HarnessTests(unittest.TestCase):
                 "--candidate-route-profile",
                 "pair_decode_prefill",
                 "--candidate-env",
-                "TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION=1",
+                "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION=1",
                 "--candidate-env",
-                "TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM=1",
+                "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM=1",
             )
         )
         environment = os.environ.copy()
@@ -991,11 +991,11 @@ class HarnessTests(unittest.TestCase):
                 "--candidate-route-profile",
                 "lm_head_repack",
                 "--baseline-env",
-                "TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION=1",
+                "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION=1",
                 "--candidate-env",
-                "TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION=1",
+                "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION=1",
                 "--candidate-env",
-                "TERMITE_METAL_ENABLE_LM_HEAD_Q4_REPACK=q4_k",
+                "ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK=q4_k",
             )
         )
         completed = subprocess.run(command, text=True, capture_output=True, check=True)
@@ -1044,11 +1044,11 @@ class HarnessTests(unittest.TestCase):
                 "--common-env",
                 "FAKE_GEMMA4_TOPOLOGY=e2b",
                 "--baseline-env",
-                "TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION=1",
+                "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION=1",
                 "--candidate-env",
-                "TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION=1",
+                "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION=1",
                 "--candidate-env",
-                "TERMITE_METAL_ENABLE_LM_HEAD_Q4_REPACK=q4_k",
+                "ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK=q4_k",
             )
         )
         completed = subprocess.run(command, text=True, capture_output=True, check=True)
@@ -1079,7 +1079,7 @@ class HarnessTests(unittest.TestCase):
                 "--candidate-route-profile",
                 "q4_mmv_workload",
                 "--candidate-env",
-                "TERMITE_METAL_Q4_0_MMV_FFN_DOWN_VARIANT=nr8-nsg4",
+                "ANTFLY_METAL_Q4_0_MMV_FFN_DOWN_VARIANT=nr8-nsg4",
             )
         )
         environment = os.environ.copy()
@@ -1116,9 +1116,9 @@ class HarnessTests(unittest.TestCase):
                 "--candidate-route-profile",
                 "q4_mmv_workload",
                 "--candidate-env",
-                "TERMITE_METAL_Q4_0_MMV_ATTENTION_VARIANT=nr8-nsg4",
+                "ANTFLY_METAL_Q4_0_MMV_ATTENTION_VARIANT=nr8-nsg4",
                 "--candidate-env",
-                "TERMITE_METAL_Q4_0_MMV_FFN_GATE_UP_VARIANT=nr8-nsg4",
+                "ANTFLY_METAL_Q4_0_MMV_FFN_GATE_UP_VARIANT=nr8-nsg4",
             )
         )
         environment = os.environ.copy()
@@ -1161,7 +1161,7 @@ class HarnessTests(unittest.TestCase):
         command.extend(
             (
                 "--candidate-env",
-                "TERMITE_METAL_Q4_0_MMV_ATTENTION_VARIANT=nr8-nsg2",
+                "ANTFLY_METAL_Q4_0_MMV_ATTENTION_VARIANT=nr8-nsg2",
             )
         )
         completed = subprocess.run(command, text=True, capture_output=True, check=False)
@@ -1176,7 +1176,7 @@ class HarnessTests(unittest.TestCase):
                 "--candidate-route-profile",
                 "q4_mmv_workload",
                 "--candidate-env",
-                "TERMITE_METAL_Q4_0_MMV_PLE_VARIANT=nr8-nsg4",
+                "ANTFLY_METAL_Q4_0_MMV_PLE_VARIANT=nr8-nsg4",
             )
         )
         completed = subprocess.run(command, text=True, capture_output=True, check=False)
@@ -1194,7 +1194,7 @@ class HarnessTests(unittest.TestCase):
                 "--candidate-route-profile",
                 "pair_prefill",
                 "--candidate-env",
-                "TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM=1",
+                "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM=1",
                 "--max-prefill-latency-ratio",
                 "1.0",
                 "--max-decode-latency-ratio",
@@ -1281,7 +1281,7 @@ class HarnessTests(unittest.TestCase):
             "--candidate-env",
             "BENCH_VARIANT=candidate",
             "--candidate-env",
-            "TERMITE_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH=1",
+            "ANTFLY_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH=1",
         ]
         completed = subprocess.run(command, text=True, capture_output=True, check=True)
         self.assertIn("digests=1 passed=True", completed.stdout)
@@ -1333,11 +1333,11 @@ class HarnessTests(unittest.TestCase):
             "--candidate-env",
             "BENCH_VARIANT=candidate",
             "--candidate-env",
-            "TERMITE_METAL_DECODE_GQA_SPLIT_SWA_VARIANT=s16",
+            "ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT=s16",
             "--candidate-env",
-            "TERMITE_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT=s8",
+            "ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT=s8",
             "--candidate-env",
-            "TERMITE_METAL_DECODE_GQA_SPLIT_MIN_KV=1",
+            "ANTFLY_METAL_DECODE_GQA_SPLIT_MIN_KV=1",
         ]
         completed = subprocess.run(command, text=True, capture_output=True, check=True)
         self.assertIn("digests=1 passed=True", completed.stdout)

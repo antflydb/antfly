@@ -85,29 +85,29 @@ fn uniqueRelativePositionProjectionEnabled() bool {
     // wasm-freestanding has no libc/getenv. The toggle is a server-side
     // debug knob, so the browser path simply takes the default.
     if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    if (platform.env.getenvBool("TERMITE_METAL_DISABLE_DEBERTA_COMPACT_REL_POS")) return false;
+    if (platform.env.getenvBool("ANTFLY_METAL_DISABLE_DEBERTA_COMPACT_REL_POS")) return false;
     return true;
 }
 
 fn metalEncoderFrameEnabled() bool {
     if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    if (platform.env.getenvBool("TERMITE_METAL_DISABLE_GLINER_ENCODER_FRAME")) return false;
+    if (platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_ENCODER_FRAME")) return false;
     return true;
 }
 
 fn metalEncoderLayerExecutionEnabled() bool {
     if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    if (platform.env.getenvBool("TERMITE_METAL_DISABLE_GLINER_DEBERTA_LAYER_EXECUTION")) return false;
+    if (platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_DEBERTA_LAYER_EXECUTION")) return false;
     return true;
 }
 
 fn metalSlotOpsEnabled() bool {
     if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    if (platform.env.getenvBool("TERMITE_METAL_DISABLE_DEBERTA_SLOT_OPS")) return false;
+    if (platform.env.getenvBool("ANTFLY_METAL_DISABLE_DEBERTA_SLOT_OPS")) return false;
     return true;
 }
 fn metalDebertaWeightMirrorMaxBytes() usize {
-    const mb = platform.env.getenvUsize("TERMITE_METAL_DEBERTA_WEIGHT_MIRROR_MAX_MB") orelse 768;
+    const mb = platform.env.getenvUsize("ANTFLY_METAL_DEBERTA_WEIGHT_MIRROR_MAX_MB") orelse 768;
     return std.math.mul(usize, mb, 1024 * 1024) catch std.math.maxInt(usize);
 }
 
@@ -116,8 +116,8 @@ fn metalDebertaWeightMirrorMaxBytes() usize {
 /// to the allocator's doubled first-use capacities before selecting the path.
 pub fn metalDebertaMpsAttentionScratchMaxBytes() usize {
     if (@import("builtin").target.cpu.arch.isWasm()) return 0;
-    if (platform.env.getenvBool("TERMITE_METAL_DISABLE_DEBERTA_MPS_ATTENTION")) return 0;
-    const mb = platform.env.getenvUsize("TERMITE_METAL_DEBERTA_MPS_ATTENTION_MAX_MB") orelse 64;
+    if (platform.env.getenvBool("ANTFLY_METAL_DISABLE_DEBERTA_MPS_ATTENTION")) return 0;
+    const mb = platform.env.getenvUsize("ANTFLY_METAL_DEBERTA_MPS_ATTENTION_MAX_MB") orelse 64;
     return std.math.mul(usize, mb, 1024 * 1024) catch std.math.maxInt(usize);
 }
 
@@ -149,13 +149,13 @@ fn debertaMirrorPreference(config: Config, prefer_weight_mirrors: bool) DebertaM
     // neither inherit a process-wide precision experiment nor silently lose
     // its reviewed arithmetic to the ordinary mirror byte cap.
     const requested = require_f32 or
-        (prefer_weight_mirrors and !platform.env.getenvBool("TERMITE_METAL_DISABLE_DEBERTA_WEIGHT_MIRRORS"));
-    const prefer_q8 = requested and !require_f32 and platform.env.getenvBool("TERMITE_METAL_DEBERTA_USE_Q8_MIRRORS");
+        (prefer_weight_mirrors and !platform.env.getenvBool("ANTFLY_METAL_DISABLE_DEBERTA_WEIGHT_MIRRORS"));
+    const prefer_q8 = requested and !require_f32 and platform.env.getenvBool("ANTFLY_METAL_DEBERTA_USE_Q8_MIRRORS");
     const prefer_bf16_requested = requested and !prefer_q8 and
         !require_f32 and
-        platform.env.getenvBool("TERMITE_METAL_DEBERTA_USE_BF16_MIRRORS");
+        platform.env.getenvBool("ANTFLY_METAL_DEBERTA_USE_BF16_MIRRORS");
     const prefer_f32_requested = requested and !prefer_q8 and !prefer_bf16_requested and
-        (require_f32 or platform.env.getenvBool("TERMITE_METAL_DEBERTA_USE_F32_MIRRORS"));
+        (require_f32 or platform.env.getenvBool("ANTFLY_METAL_DEBERTA_USE_F32_MIRRORS"));
     const mirror_bytes = debertaDenseMirrorBytes(config, if (prefer_f32_requested) @sizeOf(f32) else @sizeOf(u16)) orelse
         std.math.maxInt(usize);
     const enabled = requested and (require_f32 or mirror_bytes <= metalDebertaWeightMirrorMaxBytes());

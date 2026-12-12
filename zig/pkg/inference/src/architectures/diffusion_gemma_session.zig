@@ -43,7 +43,7 @@ const MediaRequest = struct {
         self.rows.deinit(a);
     }
 
-    fn prepare(self: *@This(), a: std.mem.Allocator, messages: []const generation.Message, projector: ?*projector_mod.ProjectorStore, kind: backends.BackendType, control: Control) !void {
+    fn prepare(self: *@This(), a: std.mem.Allocator, messages: []const generation.Message, projector: ?*projector_mod.ProjectorStore, backend: media.ProjectionBackend, control: Control) !void {
         for (messages) |msg| {
             if (msg.hasAudio()) return error.UnsupportedDiffusionOption;
             const images = msg.image_bytes orelse &.{};
@@ -53,10 +53,10 @@ const MediaRequest = struct {
                 const source = projector orelse return error.MissingProjector;
                 self.video = bytes;
                 self.allowance = try video_pipeline.promptAllowance(a, bytes, control, null);
-                const plan = try media.videoPlan(source, kind == .cuda);
+                const plan = try media.videoPlan(source, backend);
                 self.workspace = plan.workspace;
                 self.host = bytes.len +| plan.host;
-                if (kind != .cuda) {
+                if (backend != .cuda) {
                     const reserved = try video_pipeline.reservationControlled(bytes, control);
                     self.host +|= reserved.host_bytes;
                     self.workspace +|= reserved.surface_bytes;
@@ -65,7 +65,7 @@ const MediaRequest = struct {
             for (images) |bytes| {
                 try control.check();
                 if (self.video != null) return error.UnsupportedMixedVideoInput;
-                const plan = try media.imagePlan(projector orelse return error.MissingProjector, bytes, kind == .cuda);
+                const plan = try media.imagePlan(projector orelse return error.MissingProjector, bytes, backend);
                 try self.images.append(a, bytes);
                 try self.rows.append(a, plan.tokens);
                 self.host +|= plan.host;
@@ -80,7 +80,7 @@ test "DiffusionGemma resident video checks image attachments before projector ad
     var request = MediaRequest{};
     defer request.deinit(a);
     const video: generation.Message = .{ .role = "user", .content = "Name the colors.", .video_bytes = "clip" };
-    for ([_]backends.BackendType{ .metal, .cuda }) |kind| {
+    for ([_]media.ProjectionBackend{ .metal, .metal_mps, .cuda }) |kind| {
         // A video reaches projector lookup even though its frames are visual.
         try std.testing.expectError(error.MissingProjector, request.prepare(a, &.{video}, null, kind, .{}));
         var mixed = video;
@@ -103,7 +103,12 @@ test "DiffusionGemma resident video checks the real projector and MP4 before inf
     source.gguf.tensorStore().preserveFileCacheOnDeinit();
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, clip_path, a, .limited(16 * 1024 * 1024));
     defer a.free(bytes);
-    for ([_]backends.BackendType{ .metal, .cuda }) |kind| {
+    const ordinary = try media.videoPlan(source, .metal);
+    const mps_plan = try media.videoPlan(source, .metal_mps);
+    const staging = try projector_mod.diffusionMpsAttentionStaging(source, null);
+    try std.testing.expectEqual(ordinary.workspace + staging.device, mps_plan.workspace);
+    try std.testing.expectEqual(ordinary.host + staging.host, mps_plan.host);
+    for ([_]media.ProjectionBackend{ .metal, .metal_mps, .cuda }) |kind| {
         var prepared = MediaRequest{};
         defer prepared.deinit(a);
         try prepared.prepare(a, &.{.{ .role = "user", .content = "Name the colors.", .video_bytes = bytes }}, source, kind, .{});
@@ -201,8 +206,10 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
                 self.projector.?.gguf.tensorStore().preserveFileCacheOnDeinit();
             }
             errdefer if (self.projector) |source| source.close();
-            if (backend_kind == .metal) self.source_provider = try mps.Provider.openConfigured(a);
+            if (backend_kind == .metal) self.source_provider = try mps.Provider.openConfigured(a, mps.select(self.store));
             errdefer if (self.source_provider) |*provider| provider.close();
+            if (self.source_provider) |*provider| try provider.activate();
+            defer if (self.source_provider) |*provider| provider.deactivate();
             self.weights = try diffusion.model.TextModel.loadGguf(&self.device.computeBackend(), a, self.store);
             return self.asSession();
         }
@@ -374,7 +381,7 @@ pub fn ServingPipeline(comptime kind: backends.BackendType) type {
             if (config.temperature != 0 or (config.top_p != 0 and config.top_p != 1) or config.min_p != 0 or config.top_k != 0 or config.repetition_penalty != 1 or config.frequency_penalty != 0 or config.presence_penalty != 0 or config.grammar != null or config.speculation_requested or config.cache_dtype != null or config.prompt_cache_enabled or config.kv_cache_mode != .exact_hybrid or config.cache_compaction_ratio != null or config.token_observer != null) return error.UnsupportedDiffusionOption;
             var prepared = MediaRequest{ .explicit_scratch_limit = self.explicit_scratch_limit };
             defer prepared.deinit(a);
-            try prepared.prepare(a, messages, self.resident.projector, kind, control);
+            try prepared.prepare(a, messages, self.resident.projector, if (kind == .cuda) .cuda else if (self.resident.source_provider != null) .metal_mps else .metal, control);
             const prompt = try self.template.applyWithOptions(a, messages, .{ .enable_thinking = config.enable_thinking, .video_text_separator = "" });
             defer a.free(prompt);
             const limit: usize = @intCast(@max(0, config.max_tokens));

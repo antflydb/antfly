@@ -28,14 +28,14 @@ const CT = ops.CT;
 const ComputeBackend = ops.ComputeBackend;
 
 fn traceMetalEncoderPrepare(comptime format: []const u8, args: anytype) void {
-    if (platform.env.getenvBool("TERMITE_METAL_TRACE_NOMIC_BERT_PREPARE")) {
+    if (platform.env.getenvBool("ANTFLY_METAL_TRACE_NOMIC_BERT_PREPARE")) {
         std.debug.print("nomic_bert_prepare: " ++ format ++ "\n", args);
     }
 }
 
 fn traceMetalEncoderTimingEnabled() bool {
     if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return platform.env.getenvBool("TERMITE_METAL_TRACE_NOMIC_BERT_TIMING");
+    return platform.env.getenvBool("ANTFLY_METAL_TRACE_NOMIC_BERT_TIMING");
 }
 
 fn monotonicNowNs() u128 {
@@ -57,7 +57,7 @@ fn traceMetalEncoderPhase(phase: []const u8, started_at: u128) u128 {
 
 fn metalEncoderFrameEnabled() bool {
     if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return !platform.env.getenvBool("TERMITE_METAL_DISABLE_NOMIC_BERT_ENCODER_FRAME");
+    return !platform.env.getenvBool("ANTFLY_METAL_DISABLE_NOMIC_BERT_ENCODER_FRAME");
 }
 
 // MPSMatrix is faster than the scalar reduction kernels for NomicBERT's F32
@@ -65,7 +65,7 @@ fn metalEncoderFrameEnabled() bool {
 // hatch for platforms where the crossover differs.
 fn preferF32MpsLinear() bool {
     if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return !platform.env.getenvBool("TERMITE_METAL_DISABLE_NOMIC_BERT_F32_MPS");
+    return !platform.env.getenvBool("ANTFLY_METAL_DISABLE_NOMIC_BERT_F32_MPS");
 }
 
 // The backend-owned layer executor is an orchestration optimization only: it
@@ -74,12 +74,12 @@ fn preferF32MpsLinear() bool {
 // the portable composition on a new Metal driver.
 fn metalEncoderLayerExecutorEnabled() bool {
     if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return !platform.env.getenvBool("TERMITE_METAL_DISABLE_NOMIC_BERT_LAYER_EXECUTOR");
+    return !platform.env.getenvBool("ANTFLY_METAL_DISABLE_NOMIC_BERT_LAYER_EXECUTOR");
 }
 
 fn metalPoolNormalizeEnabled() bool {
     if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return !platform.env.getenvBool("TERMITE_METAL_DISABLE_NOMIC_BERT_POOL_NORMALIZE");
+    return !platform.env.getenvBool("ANTFLY_METAL_DISABLE_NOMIC_BERT_POOL_NORMALIZE");
 }
 
 fn isOptimizedV15Geometry(config: Config) bool {

@@ -167,8 +167,8 @@ fn validateVariant(variant: Variant) !void {
     try variant.pair_plan.validate();
     try variant.down_plan.validate();
     if (variant.pair_plan.production_enabled or variant.down_plan.production_enabled) return error.InvalidPromotionState;
-    if (!std.mem.eql(u8, variant.pair_plan.production_baseline, "termite_linear_q4_0_pair_activation_f32_tile4_w4")) return error.InvalidPairBaseline;
-    if (!std.mem.eql(u8, variant.down_plan.production_baseline, "termite_linear_q4_0_f32_tile4")) return error.InvalidDownBaseline;
+    if (!std.mem.eql(u8, variant.pair_plan.production_baseline, "antfly_linear_q4_0_pair_activation_f32_tile4_w4")) return error.InvalidPairBaseline;
+    if (!std.mem.eql(u8, variant.down_plan.production_baseline, "antfly_linear_q4_0_f32_tile4")) return error.InvalidDownBaseline;
     if (variant.pair_plan.launch.threads_per_block != @as(u16, pair_threads) or variant.down_plan.launch.threads_per_block != @as(u16, down_threads)) return error.InvalidLaunchTopology;
     if (variant.pair_plan.launch.input_dim.fixed != @as(u32, hidden_dim) or variant.pair_plan.launch.output_dim.fixed != @as(u32, @intCast(variant.inner_dim))) return error.InvalidPairShape;
     if (variant.down_plan.launch.input_dim.fixed != @as(u32, @intCast(variant.inner_dim)) or variant.down_plan.launch.output_dim.fixed != @as(u32, hidden_dim)) return error.InvalidDownShape;

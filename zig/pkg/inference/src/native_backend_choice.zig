@@ -41,7 +41,7 @@ pub fn parse(value: []const u8) ?Choice {
 pub fn preferredChoiceFromEnv() Choice {
     if (build_options.enable_wasm or !build_options.link_libc) return .auto;
     const value = platform.env.getenv("ANTFLY_INFERENCE_PREFERRED_BACKEND") orelse
-        platform.env.getenv("TERMITE_PREFERRED_BACKEND") orelse
+        platform.env.getenv("ANTFLY_PREFERRED_BACKEND") orelse
         return .auto;
     return parse(value) orelse .auto;
 }
@@ -156,8 +156,8 @@ pub fn pjrtPluginPathFromEnv(allocator: std.mem.Allocator) !?[:0]u8 {
     if (!build_options.enable_pjrt) return null;
     const raw = platform.env.getenv("ANTFLY_INFERENCE_XLA_PLUGIN") orelse
         platform.env.getenv("ANTFLY_INFERENCE_PJRT_PLUGIN") orelse
-        platform.env.getenv("TERMITE_XLA_PLUGIN") orelse
-        platform.env.getenv("TERMITE_PJRT_PLUGIN") orelse
+        platform.env.getenv("ANTFLY_XLA_PLUGIN") orelse
+        platform.env.getenv("ANTFLY_PJRT_PLUGIN") orelse
         platform.env.getenv("PJRT_PLUGIN_PATH") orelse
         platform.env.getenv("PJRT_PLUGIN") orelse
         return null;

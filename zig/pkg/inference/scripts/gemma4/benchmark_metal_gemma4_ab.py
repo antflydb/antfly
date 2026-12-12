@@ -81,19 +81,19 @@ E2B_ROUTE_PROFILES = (
 )
 GQA_SPLIT_VARIANTS = ("s8", "s16", "s24", "s32")
 GQA_SPLIT_VARIANT_ENV = {
-    "swa": "TERMITE_METAL_DECODE_GQA_SPLIT_SWA_VARIANT",
-    "global": "TERMITE_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT",
+    "swa": "ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT",
+    "global": "ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT",
 }
-GQA_SPLIT_TRACE_ENV = "TERMITE_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE"
-GQA_SPLIT_MIN_KV_ENV = "TERMITE_METAL_DECODE_GQA_SPLIT_MIN_KV"
+GQA_SPLIT_TRACE_ENV = "ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE"
+GQA_SPLIT_MIN_KV_ENV = "ANTFLY_METAL_DECODE_GQA_SPLIT_MIN_KV"
 Q4_MMV_VARIANTS = ("nr4-nsg2", "nr8-nsg2", "nr4-nsg4", "nr8-nsg4")
-Q4_MMV_TRACE_ENV = "TERMITE_METAL_TRACE_Q4_0_MMV_VARIANT"
+Q4_MMV_TRACE_ENV = "ANTFLY_METAL_TRACE_Q4_0_MMV_VARIANT"
 Q4_MMV_WORKLOAD_ENV = {
-    "attention": "TERMITE_METAL_Q4_0_MMV_ATTENTION_VARIANT",
-    "ffn_gate_up": "TERMITE_METAL_Q4_0_MMV_FFN_GATE_UP_VARIANT",
-    "ffn_down": "TERMITE_METAL_Q4_0_MMV_FFN_DOWN_VARIANT",
-    "ple": "TERMITE_METAL_Q4_0_MMV_PLE_VARIANT",
-    "tail": "TERMITE_METAL_Q4_0_MMV_TAIL_VARIANT",
+    "attention": "ANTFLY_METAL_Q4_0_MMV_ATTENTION_VARIANT",
+    "ffn_gate_up": "ANTFLY_METAL_Q4_0_MMV_FFN_GATE_UP_VARIANT",
+    "ffn_down": "ANTFLY_METAL_Q4_0_MMV_FFN_DOWN_VARIANT",
+    "ple": "ANTFLY_METAL_Q4_0_MMV_PLE_VARIANT",
+    "tail": "ANTFLY_METAL_Q4_0_MMV_TAIL_VARIANT",
 }
 # Exact Gemma4 E4B Q4 row-one dispatch topology for one decode frame.  Keep
 # this independent of tensor shape: the generic provider boundary and tagged
@@ -142,104 +142,104 @@ STAGE_TIMING_KEYS = (
 )
 CONTROLLED_ENV_NAMES = frozenset(
     {
-        "TERMITE_METAL_STAGE_TIMING",
-        "TERMITE_METAL_STAGE_TIMING_PREFILL_MAX",
-        "TERMITE_METAL_STAGE_TIMING_DECODE_START",
-        "TERMITE_METAL_STAGE_TIMING_DECODE_STRIDE",
-        "TERMITE_METAL_STAGE_TIMING_DECODE_MAX",
-        "TERMITE_METAL_ENABLE_DECODE_GQA_SPLIT",
-        "TERMITE_METAL_DISABLE_DECODE_GQA_SPLIT",
-        "TERMITE_METAL_ENABLE_A4B_DECODE_GQA_SPLIT_FRAME_SCRATCH",
-        "TERMITE_METAL_DISABLE_A4B_DECODE_GQA_SPLIT_FRAME_SCRATCH",
-        "TERMITE_METAL_DECODE_GQA_SPLIT_SWA_VARIANT",
-        "TERMITE_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT",
+        "ANTFLY_METAL_STAGE_TIMING",
+        "ANTFLY_METAL_STAGE_TIMING_PREFILL_MAX",
+        "ANTFLY_METAL_STAGE_TIMING_DECODE_START",
+        "ANTFLY_METAL_STAGE_TIMING_DECODE_STRIDE",
+        "ANTFLY_METAL_STAGE_TIMING_DECODE_MAX",
+        "ANTFLY_METAL_ENABLE_DECODE_GQA_SPLIT",
+        "ANTFLY_METAL_DISABLE_DECODE_GQA_SPLIT",
+        "ANTFLY_METAL_ENABLE_A4B_DECODE_GQA_SPLIT_FRAME_SCRATCH",
+        "ANTFLY_METAL_DISABLE_A4B_DECODE_GQA_SPLIT_FRAME_SCRATCH",
+        "ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT",
+        "ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT",
         GQA_SPLIT_MIN_KV_ENV,
-        "TERMITE_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE",
-        "TERMITE_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD",
-        "TERMITE_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD",
-        "TERMITE_METAL_ENABLE_PREFILL_SG_ATTENTION",
-        "TERMITE_METAL_DISABLE_PREFILL_SG_ATTENTION",
-        "TERMITE_METAL_ENABLE_FLASH_PREFILL_GENERATED",
-        "TERMITE_METAL_DISABLE_FLASH_PREFILL_GENERATED",
-        "TERMITE_METAL_ENABLE_A4B_FLASH_PREFILL_HD256",
-        "TERMITE_METAL_DISABLE_A4B_FLASH_PREFILL_HD256",
-        "TERMITE_METAL_DISABLE_PREFILL_FLASH_HD512",
-        "TERMITE_METAL_DISABLE_SWA_SCAN_CLAMP",
-        "TERMITE_METAL_DISABLE_FAST_PREPARED_FRAME",
-        "TERMITE_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS",
-        "TERMITE_METAL_ENABLE_PIPELINED_DECODE_FRAME",
-        "TERMITE_METAL_DISABLE_PIPELINED_DECODE_FRAME",
-        "TERMITE_METAL_ENABLE_A4B_UNRETAINED_COMMAND_BUFFER",
-        "TERMITE_METAL_DISABLE_A4B_UNRETAINED_COMMAND_BUFFER",
-        "TERMITE_METAL_DISABLE_PLANNED_COMPUTE_BARRIERS",
-        "TERMITE_METAL_DISABLE_PLANNED_ENCODER_COALESCING",
-        "TERMITE_METAL_Q4_0_MMV_VARIANT",
+        "ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE",
+        "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD",
+        "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD",
+        "ANTFLY_METAL_ENABLE_PREFILL_SG_ATTENTION",
+        "ANTFLY_METAL_DISABLE_PREFILL_SG_ATTENTION",
+        "ANTFLY_METAL_ENABLE_FLASH_PREFILL_GENERATED",
+        "ANTFLY_METAL_DISABLE_FLASH_PREFILL_GENERATED",
+        "ANTFLY_METAL_ENABLE_A4B_FLASH_PREFILL_HD256",
+        "ANTFLY_METAL_DISABLE_A4B_FLASH_PREFILL_HD256",
+        "ANTFLY_METAL_DISABLE_PREFILL_FLASH_HD512",
+        "ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP",
+        "ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME",
+        "ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS",
+        "ANTFLY_METAL_ENABLE_PIPELINED_DECODE_FRAME",
+        "ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME",
+        "ANTFLY_METAL_ENABLE_A4B_UNRETAINED_COMMAND_BUFFER",
+        "ANTFLY_METAL_DISABLE_A4B_UNRETAINED_COMMAND_BUFFER",
+        "ANTFLY_METAL_DISABLE_PLANNED_COMPUTE_BARRIERS",
+        "ANTFLY_METAL_DISABLE_PLANNED_ENCODER_COALESCING",
+        "ANTFLY_METAL_Q4_0_MMV_VARIANT",
         *Q4_MMV_WORKLOAD_ENV.values(),
-        "TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO",
+        "ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO",
         Q4_MMV_TRACE_ENV,
-        "TERMITE_METAL_ENABLE_Q4_0_MM_SG_ALIGNED",
-        "TERMITE_METAL_DISABLE_Q4_0_MM_SG_ALIGNED",
-        "TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION",
-        "TERMITE_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION",
-        "TERMITE_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT",
-        "TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM",
-        "TERMITE_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_MM",
-        "TERMITE_METAL_Q4_0_PAIR_ACTIVATION_MM_VARIANT",
-        "TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_SMALL_BATCH",
-        "TERMITE_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_SMALL_BATCH",
-        "TERMITE_METAL_DISABLE_Q4_0_SMALL_REDUCE",
-        "TERMITE_METAL_ENABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ",
-        "TERMITE_METAL_DISABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ",
-        "TERMITE_METAL_ENABLE_LM_HEAD_Q4_REPACK",
-        "TERMITE_METAL_ENABLE_RMS_NORM_GENERATED",
-        "TERMITE_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH",
-        "TERMITE_METAL_DISABLE_CONCURRENT_PLANNED_DISPATCH",
-        "TERMITE_METAL_ENABLE_A4B_CONCURRENT_HAZARD",
-        "TERMITE_METAL_DISABLE_A4B_CONCURRENT_HAZARD",
-        "TERMITE_METAL_ENABLE_A4B_DAG_SCHEDULER",
-        "TERMITE_METAL_DISABLE_A4B_DAG_SCHEDULER",
-        "TERMITE_METAL_ENABLE_A4B_FFN_INTERLEAVE",
-        "TERMITE_METAL_DISABLE_A4B_FFN_INTERLEAVE",
-        "TERMITE_METAL_ENABLE_A4B_PACKED_QKV",
-        "TERMITE_METAL_DISABLE_A4B_PACKED_QKV",
-        "TERMITE_METAL_ENABLE_A4B_KV_DIRECT_WRITE",
-        "TERMITE_METAL_DISABLE_A4B_KV_DIRECT_WRITE",
-        "TERMITE_METAL_ENABLE_A4B_EMBED_SCALE_FUSE",
-        "TERMITE_METAL_DISABLE_A4B_EMBED_SCALE_FUSE",
-        "TERMITE_METAL_ENABLE_A4B_FFN_NQ8",
-        "TERMITE_METAL_DISABLE_A4B_FFN_NQ8",
-        "TERMITE_METAL_ENABLE_A4B_ATTENTION_NQ8",
-        "TERMITE_METAL_DISABLE_A4B_ATTENTION_NQ8",
-        "TERMITE_METAL_ENABLE_A4B_ROUTE_SELECT_TG",
-        "TERMITE_METAL_DISABLE_A4B_ROUTE_SELECT_TG",
-        "TERMITE_METAL_ENABLE_A4B_ROUTE_SELECT_REGISTER",
-        "TERMITE_METAL_DISABLE_A4B_ROUTE_SELECT_REGISTER",
-        "TERMITE_METAL_ENABLE_A4B_ROUTE_SELECT_REGISTER_V2",
-        "TERMITE_METAL_DISABLE_A4B_ROUTE_SELECT_REGISTER_V2",
-        "TERMITE_METAL_ENABLE_A4B_ROUTE_SELECT_MAP_FOLD",
-        "TERMITE_METAL_DISABLE_A4B_ROUTE_SELECT_MAP_FOLD",
-        "TERMITE_METAL_ENABLE_A4B_LM_HEAD_NBODD",
-        "TERMITE_METAL_DISABLE_A4B_LM_HEAD_NBODD",
-        "TERMITE_METAL_ENABLE_A4B_LM_HEAD_NR1",
-        "TERMITE_METAL_DISABLE_A4B_LM_HEAD_NR1",
-        "TERMITE_METAL_ENABLE_A4B_LM_HEAD_NR4_NSG1",
-        "TERMITE_METAL_DISABLE_A4B_LM_HEAD_NR4_NSG1",
-        "TERMITE_METAL_ENABLE_A4B_LM_HEAD_NR4_NSG2",
-        "TERMITE_METAL_DISABLE_A4B_LM_HEAD_NR4_NSG2",
-        "TERMITE_METAL_ENABLE_A4B_LM_HEAD_NR6_NSG1",
-        "TERMITE_METAL_DISABLE_A4B_LM_HEAD_NR6_NSG1",
-        "TERMITE_METAL_ENABLE_A4B_LM_HEAD_NR8_NSG1",
-        "TERMITE_METAL_DISABLE_A4B_LM_HEAD_NR8_NSG1",
-        "TERMITE_METAL_ENABLE_A4B_ARGMAX_TG",
-        "TERMITE_METAL_DISABLE_A4B_ARGMAX_TG",
-        "TERMITE_METAL_STAGE_TIMING_ROOFLINE",
+        "ANTFLY_METAL_ENABLE_Q4_0_MM_SG_ALIGNED",
+        "ANTFLY_METAL_DISABLE_Q4_0_MM_SG_ALIGNED",
+        "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION",
+        "ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION",
+        "ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT",
+        "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM",
+        "ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_MM",
+        "ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MM_VARIANT",
+        "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_SMALL_BATCH",
+        "ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_SMALL_BATCH",
+        "ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE",
+        "ANTFLY_METAL_ENABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ",
+        "ANTFLY_METAL_DISABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ",
+        "ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK",
+        "ANTFLY_METAL_ENABLE_RMS_NORM_GENERATED",
+        "ANTFLY_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH",
+        "ANTFLY_METAL_DISABLE_CONCURRENT_PLANNED_DISPATCH",
+        "ANTFLY_METAL_ENABLE_A4B_CONCURRENT_HAZARD",
+        "ANTFLY_METAL_DISABLE_A4B_CONCURRENT_HAZARD",
+        "ANTFLY_METAL_ENABLE_A4B_DAG_SCHEDULER",
+        "ANTFLY_METAL_DISABLE_A4B_DAG_SCHEDULER",
+        "ANTFLY_METAL_ENABLE_A4B_FFN_INTERLEAVE",
+        "ANTFLY_METAL_DISABLE_A4B_FFN_INTERLEAVE",
+        "ANTFLY_METAL_ENABLE_A4B_PACKED_QKV",
+        "ANTFLY_METAL_DISABLE_A4B_PACKED_QKV",
+        "ANTFLY_METAL_ENABLE_A4B_KV_DIRECT_WRITE",
+        "ANTFLY_METAL_DISABLE_A4B_KV_DIRECT_WRITE",
+        "ANTFLY_METAL_ENABLE_A4B_EMBED_SCALE_FUSE",
+        "ANTFLY_METAL_DISABLE_A4B_EMBED_SCALE_FUSE",
+        "ANTFLY_METAL_ENABLE_A4B_FFN_NQ8",
+        "ANTFLY_METAL_DISABLE_A4B_FFN_NQ8",
+        "ANTFLY_METAL_ENABLE_A4B_ATTENTION_NQ8",
+        "ANTFLY_METAL_DISABLE_A4B_ATTENTION_NQ8",
+        "ANTFLY_METAL_ENABLE_A4B_ROUTE_SELECT_TG",
+        "ANTFLY_METAL_DISABLE_A4B_ROUTE_SELECT_TG",
+        "ANTFLY_METAL_ENABLE_A4B_ROUTE_SELECT_REGISTER",
+        "ANTFLY_METAL_DISABLE_A4B_ROUTE_SELECT_REGISTER",
+        "ANTFLY_METAL_ENABLE_A4B_ROUTE_SELECT_REGISTER_V2",
+        "ANTFLY_METAL_DISABLE_A4B_ROUTE_SELECT_REGISTER_V2",
+        "ANTFLY_METAL_ENABLE_A4B_ROUTE_SELECT_MAP_FOLD",
+        "ANTFLY_METAL_DISABLE_A4B_ROUTE_SELECT_MAP_FOLD",
+        "ANTFLY_METAL_ENABLE_A4B_LM_HEAD_NBODD",
+        "ANTFLY_METAL_DISABLE_A4B_LM_HEAD_NBODD",
+        "ANTFLY_METAL_ENABLE_A4B_LM_HEAD_NR1",
+        "ANTFLY_METAL_DISABLE_A4B_LM_HEAD_NR1",
+        "ANTFLY_METAL_ENABLE_A4B_LM_HEAD_NR4_NSG1",
+        "ANTFLY_METAL_DISABLE_A4B_LM_HEAD_NR4_NSG1",
+        "ANTFLY_METAL_ENABLE_A4B_LM_HEAD_NR4_NSG2",
+        "ANTFLY_METAL_DISABLE_A4B_LM_HEAD_NR4_NSG2",
+        "ANTFLY_METAL_ENABLE_A4B_LM_HEAD_NR6_NSG1",
+        "ANTFLY_METAL_DISABLE_A4B_LM_HEAD_NR6_NSG1",
+        "ANTFLY_METAL_ENABLE_A4B_LM_HEAD_NR8_NSG1",
+        "ANTFLY_METAL_DISABLE_A4B_LM_HEAD_NR8_NSG1",
+        "ANTFLY_METAL_ENABLE_A4B_ARGMAX_TG",
+        "ANTFLY_METAL_DISABLE_A4B_ARGMAX_TG",
+        "ANTFLY_METAL_STAGE_TIMING_ROOFLINE",
     }
 )
-POLICY_ENV_PREFIXES = ("TERMITE_", "ANTFLY_GEMMA4_", "ANTFLY_INFERENCE_")
+POLICY_ENV_PREFIXES = ("ANTFLY_", "ANTFLY_GEMMA4_", "ANTFLY_INFERENCE_")
 RUNNER_OWNED_ENV_NAMES = frozenset(
     {
-        "TERMITE_GEN_STAGE_DEBUG",
-        "TERMITE_METAL_STAGE_TIMING",
+        "ANTFLY_GEN_STAGE_DEBUG",
+        "ANTFLY_METAL_STAGE_TIMING",
         GQA_SPLIT_TRACE_ENV,
         Q4_MMV_TRACE_ENV,
     }
@@ -374,7 +374,7 @@ def _validate_variant_environments(
         ("candidate", candidate, candidate_profile),
     ):
         effective = {**common, **env}
-        q4_global_variant = effective.get("TERMITE_METAL_Q4_0_MMV_VARIANT")
+        q4_global_variant = effective.get("ANTFLY_METAL_Q4_0_MMV_VARIANT")
         if q4_global_variant is not None and q4_global_variant not in (
             "auto",
             "legacy",
@@ -403,13 +403,13 @@ def _validate_variant_environments(
                     f"got {min_kv!r}"
                 )
         split_rollback_required = profile in GQA_SPLIT_ROLLBACK_PROFILES
-        split_disabled = effective.get("TERMITE_METAL_DISABLE_DECODE_GQA_SPLIT") == "1"
+        split_disabled = effective.get("ANTFLY_METAL_DISABLE_DECODE_GQA_SPLIT") == "1"
         if split_disabled != split_rollback_required:
             raise BenchmarkContractError(
                 f"{label} route profile {profile} and decode GQA split rollback disagree"
             )
         if split_rollback_required and effective.get(
-            "TERMITE_METAL_ENABLE_DECODE_GQA_SPLIT"
+            "ANTFLY_METAL_ENABLE_DECODE_GQA_SPLIT"
         ) not in (None, "0"):
             raise BenchmarkContractError(
                 f"{label} decode GQA split is simultaneously enabled and disabled"
@@ -435,14 +435,14 @@ def _validate_variant_environments(
                     f"{workload} dispatches in the q4_mmv_workload contract"
                 )
         if profile == "q4_mmv_workload":
-            if effective.get("TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO") not in (
+            if effective.get("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO") not in (
                 None,
                 "0",
             ):
                 raise BenchmarkContractError(
                     f"{label} q4_mmv_workload profile cannot disable the Q4 MMV portfolio"
                 )
-            if effective.get("TERMITE_METAL_DISABLE_Q4_0_SMALL_REDUCE") not in (
+            if effective.get("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE") not in (
                 None,
                 "0",
             ):
@@ -450,12 +450,12 @@ def _validate_variant_environments(
                     f"{label} q4_mmv_workload profile cannot disable the small Q4 MMV kernels"
                 )
         if profile == "concurrent_split":
-            if env.get("TERMITE_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH") != "1":
+            if env.get("ANTFLY_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH") != "1":
                 raise BenchmarkContractError(
                     f"{label} concurrent_split profile requires "
-                    "TERMITE_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH=1"
+                    "ANTFLY_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH=1"
                 )
-            if env.get("TERMITE_METAL_DISABLE_CONCURRENT_PLANNED_DISPATCH") not in (
+            if env.get("ANTFLY_METAL_DISABLE_CONCURRENT_PLANNED_DISPATCH") not in (
                 None,
                 "0",
             ):
@@ -470,32 +470,32 @@ def _validate_variant_environments(
         )
         prefill_pair_required = profile in ("pair_prefill", "pair_decode_prefill")
         if (
-            env.get("TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION") == "1"
+            env.get("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION") == "1"
         ) != decode_pair_required:
             raise BenchmarkContractError(
                 f"{label} route profile {profile} and decode pair-activation enable disagree"
             )
         if decode_pair_required and env.get(
-            "TERMITE_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION"
+            "ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION"
         ) not in (None, "0"):
             raise BenchmarkContractError(
                 f"{label} decode pair activation is also disabled"
             )
         if (
-            env.get("TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM") == "1"
+            env.get("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM") == "1"
         ) != prefill_pair_required:
             raise BenchmarkContractError(
                 f"{label} route profile {profile} and prefill pair-activation enable disagree"
             )
         if prefill_pair_required and env.get(
-            "TERMITE_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_MM"
+            "ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_MM"
         ) not in (None, "0"):
             raise BenchmarkContractError(
                 f"{label} prefill pair activation is also disabled"
             )
         repack_required = profile == "lm_head_repack"
         if (
-            env.get("TERMITE_METAL_ENABLE_LM_HEAD_Q4_REPACK") == "q4_k"
+            env.get("ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK") == "q4_k"
         ) != repack_required:
             raise BenchmarkContractError(
                 f"{label} route profile {profile} and lm-head Q4_K repack enable disagree"
@@ -520,23 +520,23 @@ def _effective_environment(
         for name, value in values.items():
             if value is not None:
                 result[name] = value
-    result["TERMITE_METAL_STAGE_TIMING"] = "1" if stage_timing else "0"
+    result["ANTFLY_METAL_STAGE_TIMING"] = "1" if stage_timing else "0"
     result[GQA_SPLIT_TRACE_ENV] = "1" if route_profile == "gqa_split_schedule" else "0"
     result[Q4_MMV_TRACE_ENV] = "1" if route_profile == "q4_mmv_workload" else "0"
     if stage_timing:
-        result["TERMITE_METAL_STAGE_TIMING_PREFILL_MAX"] = str(
+        result["ANTFLY_METAL_STAGE_TIMING_PREFILL_MAX"] = str(
             STAGE_TIMING_SAMPLING["prefill_max"]
         )
-        result["TERMITE_METAL_STAGE_TIMING_DECODE_START"] = str(
+        result["ANTFLY_METAL_STAGE_TIMING_DECODE_START"] = str(
             STAGE_TIMING_SAMPLING["decode_start"]
         )
-        result["TERMITE_METAL_STAGE_TIMING_DECODE_STRIDE"] = str(
+        result["ANTFLY_METAL_STAGE_TIMING_DECODE_STRIDE"] = str(
             STAGE_TIMING_SAMPLING["decode_stride"]
         )
-        result["TERMITE_METAL_STAGE_TIMING_DECODE_MAX"] = str(
+        result["ANTFLY_METAL_STAGE_TIMING_DECODE_MAX"] = str(
             STAGE_TIMING_SAMPLING["decode_max"]
         )
-    result["TERMITE_GEN_STAGE_DEBUG"] = "1"
+    result["ANTFLY_GEN_STAGE_DEBUG"] = "1"
     return result
 
 
@@ -572,7 +572,7 @@ def _expected_q4_mmv_workload_variants(
     common: dict[str, str | None], variant: dict[str, str | None]
 ) -> dict[str, dict[str, str]]:
     effective = {**common, **variant}
-    global_override = effective.get("TERMITE_METAL_Q4_0_MMV_VARIANT") or "auto"
+    global_override = effective.get("ANTFLY_METAL_Q4_0_MMV_VARIANT") or "auto"
     result: dict[str, dict[str, str]] = {}
     for workload in ("generic", "attention", "ffn_gate_up", "ffn_down"):
         workload_override = (
@@ -1751,8 +1751,8 @@ def _load_metadata(root: Path) -> dict[str, Any]:
         "reapply_only_explicit_maps": True,
         "runner_owned": sorted(RUNNER_OWNED_ENV_NAMES),
         "runner_owned_values": {
-            "TERMITE_GEN_STAGE_DEBUG": "1",
-            "TERMITE_METAL_STAGE_TIMING": "1 when invocation.stage_timing is true, otherwise 0",
+            "ANTFLY_GEN_STAGE_DEBUG": "1",
+            "ANTFLY_METAL_STAGE_TIMING": "1 when invocation.stage_timing is true, otherwise 0",
             GQA_SPLIT_TRACE_ENV: "1 only for gqa_split_schedule route profile, otherwise 0",
             Q4_MMV_TRACE_ENV: "1 only for q4_mmv_workload route profile, otherwise 0",
         },
@@ -2375,7 +2375,7 @@ def run_experiment(args: argparse.Namespace) -> dict[str, Any]:
             "max_cv": args.max_cv,
         },
         "stage_timing_contract": {
-            "env": "TERMITE_METAL_STAGE_TIMING=1",
+            "env": "ANTFLY_METAL_STAGE_TIMING=1",
             "log_prefix": "metal_stage_timing_ns:",
             "scope": STAGE_TIMING_SCOPE,
             "excluded_from_performance_statistics": True,
@@ -2406,8 +2406,8 @@ def run_experiment(args: argparse.Namespace) -> dict[str, Any]:
             "reapply_only_explicit_maps": True,
             "runner_owned": sorted(RUNNER_OWNED_ENV_NAMES),
             "runner_owned_values": {
-                "TERMITE_GEN_STAGE_DEBUG": "1",
-                "TERMITE_METAL_STAGE_TIMING": "1 when invocation.stage_timing is true, otherwise 0",
+                "ANTFLY_GEN_STAGE_DEBUG": "1",
+                "ANTFLY_METAL_STAGE_TIMING": "1 when invocation.stage_timing is true, otherwise 0",
                 GQA_SPLIT_TRACE_ENV: "1 only for gqa_split_schedule route profile, otherwise 0",
                 Q4_MMV_TRACE_ENV: "1 only for q4_mmv_workload route profile, otherwise 0",
             },

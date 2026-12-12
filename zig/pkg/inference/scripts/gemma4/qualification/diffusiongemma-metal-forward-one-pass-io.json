@@ -1,0 +1,83 @@
+{
+  "host": "local M4 Max, 36 GiB, internal SSD",
+  "binary_sha256": "44896218e607f72cb817fab333b415a8b02f7328d9a552189c24db02f2bb3c56",
+  "media_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+  "weights_verified": "e7f31d2c3be95fab113bbf7ee6b42241e21e457403de19b84f4efb11f835a066,9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+  "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+  "pass_fingerprint": "diffusion_pass block=0 pass=0 canvas=a45512e364f1940a argmax=c5fe2d21a7ccb4df sampled=3b8403fa0ebbe3d2 entropy=6d3c6e2df2dac4c1 noise=c9a25cd9bbbb6ad7",
+  "sample_period_s": 0.5,
+  "wall_s": 126.74801729101455,
+  "stop": "observed first completed pass",
+  "returncode": -15,
+  "scope": "Postmerge Nix Zig Metal package built on Wolfspider. Local internal SSD BF16 decoder and projector. Raw four-frame forward MP4, automatic native backend profile, 307 verified prompt IDs. Diagnostic launched without an explicit file warm-up and terminated after observing the first completed pass. The sampled end can include the start of the second pass. This run measures no completed block or comparison against the fork.",
+  "markers_s_from_cli_begin": {
+    "gguf_ready": 0.347025,
+    "weights_begin": 28.342606,
+    "tied_embedding_ready": 40.686856,
+    "weights_ready": 55.520869,
+    "refine_logits_begin": 100.552797,
+    "refine_logits_end": 125.867197,
+    "sampler_end": 126.010886
+  },
+  "counters": [
+    {
+      "phase": "process launched",
+      "launch_elapsed_s": 0.003,
+      "physical_disk_read_bytes": 0,
+      "process_pageins": 0,
+      "resident_bytes": 32768,
+      "physical_footprint_bytes": 81992
+    },
+    {
+      "phase": "last sample before weights begin",
+      "launch_elapsed_s": 28.712,
+      "physical_disk_read_bytes": 1132216320,
+      "process_pageins": 70656,
+      "resident_bytes": 2542698496,
+      "physical_footprint_bytes": 4714173552
+    },
+    {
+      "phase": "first sample after weights end",
+      "launch_elapsed_s": 56.437,
+      "physical_disk_read_bytes": 6033178624,
+      "process_pageins": 367065,
+      "resident_bytes": 2524545024,
+      "physical_footprint_bytes": 10476987032
+    },
+    {
+      "phase": "first sample with refinement active",
+      "launch_elapsed_s": 101.381,
+      "physical_disk_read_bytes": 40683409408,
+      "process_pageins": 370619,
+      "resident_bytes": 71892992,
+      "physical_footprint_bytes": 10636108464
+    },
+    {
+      "phase": "sample when completed pass fingerprint observed",
+      "launch_elapsed_s": 126.619,
+      "physical_disk_read_bytes": 63373336576,
+      "process_pageins": 373085,
+      "resident_bytes": 1038417920,
+      "physical_footprint_bytes": 11905885520
+    }
+  ],
+  "observed_peak_footprint_bytes": 11905885520,
+  "observed_peak_rss_bytes": 3343712256,
+  "system_vm_page_size_bytes": 16384,
+  "host_vm_counter_changes": {
+    "Pageins": 3681367,
+    "Pageouts": 2386,
+    "Swapins": 2021298,
+    "Swapouts": 2644051,
+    "Pages occupied by compressor": -235406,
+    "Pages free": 234370
+  },
+  "method": "CLOCK_MONOTONIC native phase timestamps. proc_pid_rusage(RUSAGE_INFO_V2) physical disk byte counts and footprint, sampled every 0.5 seconds, include all files read by this process. vm_stat page counter deltas cover the entire host.",
+  "unified_memory_bytes": 38654705664,
+  "checkpoint": {
+    "format": "BF16 GGUF weights and GGUF vision projector",
+    "decoder_bytes": 50540836096,
+    "vision_projector_bytes": 1194827616
+  },
+  "interpretation": "The checkpoint files total 48.18 GiB on a 36 GiB machine. The process registered about 59.02 GiB of disk reads by the first completed pass. Those process counters and the system-wide swap traffic show substantial I/O and memory pressure. Process page-ins do not identify file or fault stall time, and the counters do not establish how much latency is due to storage, GPU execution, synchronization, or other processes. The timings are specific to this machine and storage."
+}

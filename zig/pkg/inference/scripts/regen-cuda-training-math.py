@@ -21,6 +21,7 @@ import ctypes as c
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
 
@@ -36,7 +37,7 @@ OPTIONS = (
 COMPILER = b"Cuda compilation tools, release 12.8, V12.8.93"
 
 
-def compile_ptx(library, source):
+def compile_ptx(library, source, include=None):
     nvrtc = c.CDLL(str(library))
 
     def check(code):
@@ -54,7 +55,12 @@ def compile_ptx(library, source):
         )
     )
     try:
-        options = (c.c_char_p * len(OPTIONS))(*OPTIONS)
+        # The include path locates the CUDA 12.8 headers (cuda_bf16.h). It is
+        # machine-specific, so it is not part of the recorded options.
+        flags = OPTIONS + (
+            (b"--include-path=" + str(include).encode(),) if include else ()
+        )
+        options = (c.c_char_p * len(flags))(*flags)
         code = nvrtc.nvrtcCompileProgram(program, len(options), options)
         size = c.c_size_t()
         check(nvrtc.nvrtcGetProgramLogSize(program, c.byref(size)))
@@ -110,6 +116,40 @@ def artifacts(
     }
 
 
+def loader_entries():
+    # The loader resolves every entry when the module initializes, so a
+    # regenerated image must export exactly the names training_math.zig maps.
+    loader = (ARTIFACTS.parent / "training_math.zig").read_text()
+    constants = dict(
+        re.findall(r'const (\w+) = @embedFile\("artifacts/(\w+)\.ptx"\);', loader)
+    )
+    entries = {}
+    for image, names in re.findall(
+        r"EmbeddedModule\(struct \{\s*pub const image = (.*?);\s*\}, \.\{(.*?)\}\);",
+        loader,
+        re.S,
+    ):
+        embedded = re.fullmatch(r'@embedFile\("artifacts/(\w+)\.ptx"\)', image)
+        stem = embedded.group(1) if embedded else constants.get(image)
+        entries[stem] = re.findall(r'"(\w+)"', names)
+    if set(entries) != {
+        "gliner25_training_math",
+        "reduce_contiguous_rows_f32",
+    } or not all(entries.values()):
+        raise RuntimeError("cannot read the training math loader entry map")
+    return entries
+
+
+def validate_entries(stem, ptx, entries):
+    missing = [
+        name for name in entries[stem] if f".visible .entry {name}(".encode() not in ptx
+    ]
+    if missing:
+        raise RuntimeError(
+            f"{stem}.ptx is missing loader entries: {', '.join(missing)}"
+        )
+
+
 def publish(directory, outputs, write):
     # Compile and validate everything before touching any artifact. Each file
     # is replaced atomically; --check detects a partial/interrupted pair.
@@ -141,13 +181,22 @@ def main():
     parser.add_argument(
         "--nvrtc", default=os.environ.get("ANTFLY_CUDA128_NVRTC", "libnvrtc.so.12")
     )
+    parser.add_argument(
+        "--include",
+        default=os.environ.get("ANTFLY_CUDA128_INCLUDE"),
+        help="CUDA 12.8 include directory containing cuda_bf16.h",
+    )
     args = parser.parse_args()
+    entries = loader_entries()
     source = source_bytes()
-    outputs = artifacts(source, compile_ptx(args.nvrtc, source))
+    ptx = compile_ptx(args.nvrtc, source, args.include)
+    validate_entries("gliner25_training_math", ptx, entries)
+    outputs = artifacts(source, ptx)
     # The original image is part of durable GLiNER checkpoint identity.
     # Compile the new schedule separately and load it only when selected.
     row_source = b"#define ANTFLY_DESCENDING_ROW_ONLY\n" + source
-    row_ptx = compile_ptx(args.nvrtc, row_source)
+    row_ptx = compile_ptx(args.nvrtc, row_source, args.include)
+    validate_entries("reduce_contiguous_rows_f32", row_ptx, entries)
     outputs.update(
         artifacts(
             row_source,

@@ -15,7 +15,7 @@ static __device__ __forceinline__ float antfly_routed_q4_q8_dot_half_block(
     sum = __dp4a(static_cast<int>((a >> 4) & mask), high0, sum);
     sum = __dp4a(static_cast<int>(b & mask), low1, sum);
     sum = __dp4a(static_cast<int>((b >> 4) & mask), high1, sum);
-    const float weight_scale = termite_half_to_float(*reinterpret_cast<const unsigned short*>(weight));
+    const float weight_scale = antfly_half_to_float(*reinterpret_cast<const unsigned short*>(weight));
     return weight_scale * input_scale * static_cast<float>(sum);
 }
 
@@ -54,15 +54,15 @@ static __device__ __forceinline__ void antfly_routed_q4_q8_warp_columns(
         }
 #pragma unroll
         for (unsigned int c = 0; c < Columns; ++c) {
-            sums[c] += termite_warp_reduce_sum(partial[c]);
-            if constexpr (Paired) second_sums[c] += termite_warp_reduce_sum(second_partial[c]);
+            sums[c] += antfly_device_warp_reduce_sum(partial[c]);
+            if constexpr (Paired) second_sums[c] += antfly_device_warp_reduce_sum(second_partial[c]);
         }
     }
     if (lane == 0u) {
 #pragma unroll
         for (unsigned int c = 0; c < Columns; ++c) {
             float result = sums[c];
-            if constexpr (Paired) result = termite_decoder_activation_f32(result, activation) * second_sums[c];
+            if constexpr (Paired) result = antfly_decoder_activation_precise_f32(result, activation) * second_sums[c];
             output[(size_t)blockIdx.x * out_dim + column + c] = result;
         }
     }
@@ -112,11 +112,11 @@ routed_q4_q8_half_block_tree(unsigned group, unsigned blocks, const unsigned cha
         int full[4], first[4];
         routed_q4_q8_mma_s8(full, a0, a1, a2, a3, weight);
         routed_q4_q8_mma_s8(first, a0 & mask, a1 & mask, a2 & mask, a3 & mask, weight);
-        const float d = termite_half_to_float(*(const unsigned short *)weight);
+        const float d = antfly_half_to_float(*(const unsigned short *)weight);
         const float weight_scale_even = __shfl_sync(0xffffffff, d, lane_in_quad * 8),
                     weight_scale_odd = __shfl_sync(0xffffffff, d, lane_in_quad * 8 + 4);
-        const float input_scale_low = termite_half_to_float(*(const unsigned short *)input_low);
-        const float input_scale_high = termite_half_to_float(*(const unsigned short *)input_high);
+        const float input_scale_low = antfly_half_to_float(*(const unsigned short *)input_low);
+        const float input_scale_high = antfly_half_to_float(*(const unsigned short *)input_high);
 #pragma unroll
         for (int j = 0; j < 4; j++) {
             const float scale = __fmul_rn((j & 1) ? weight_scale_odd : weight_scale_even,
@@ -181,7 +181,7 @@ routed_q4_q8_mma_projection(float *out, const unsigned char *x, const unsigned c
         unsigned route = i < 2 ? route_low : route_high;
         if (route != ~0u)
             out[(size_t)route * columns + first_column + 2 * lane_in_quad + i % 2] =
-                Paired ? termite_decoder_activation_f32(acc[i], activation) * up[i] : acc[i];
+                Paired ? antfly_decoder_activation_precise_f32(acc[i], activation) * up[i] : acc[i];
     }
 }
 
@@ -210,8 +210,8 @@ static __device__ __forceinline__ void routed_q4_q8_plane_projection(
         const unsigned char* xh = inputs[1] + k * 36;
         const uint32_t* al = reinterpret_cast<const uint32_t*>(xl + 4);
         const uint32_t* ah = reinterpret_cast<const uint32_t*>(xh + 4);
-        const float dl = termite_half_to_float(*reinterpret_cast<const unsigned short*>(xl));
-        const float dh = termite_half_to_float(*reinterpret_cast<const unsigned short*>(xh));
+        const float dl = antfly_half_to_float(*reinterpret_cast<const unsigned short*>(xl));
+        const float dh = antfly_half_to_float(*reinterpret_cast<const unsigned short*>(xh));
 #pragma unroll
         for (unsigned tile = 0; tile < 2; ++tile) {
             const size_t tile_k = (size_t)(col / 8 + tile) * blocks + k;
@@ -220,7 +220,7 @@ static __device__ __forceinline__ void routed_q4_q8_plane_projection(
                 const unsigned char* plane = (part ? up_bank : bank) + expert * expert_stride;
                 const uint32_t packed = reinterpret_cast<const uint32_t*>(plane)[tile_k * 32 + lane];
                 const unsigned short* scales = reinterpret_cast<const unsigned short*>(plane + (size_t)columns * blocks * 16);
-                const float d = termite_half_to_float(scales[tile_k * 8 + row]);
+                const float d = antfly_half_to_float(scales[tile_k * 8 + row]);
                 const float even = __shfl_sync(~0u, d, sub * 8), odd = __shfl_sync(~0u, d, sub * 8 + 4);
                 int dot[4];
                 routed_q4_q8_mma_word(dot, al[sub], ah[sub], al[sub + 4], ah[sub + 4], packed);
@@ -238,7 +238,7 @@ static __device__ __forceinline__ void routed_q4_q8_plane_projection(
             const unsigned tag = tags2[j / 2];
             if (tag == ~0u) continue;
             float v = sums[0][tile][j];
-            if constexpr (Paired) v = termite_decoder_activation_f32(v, activation) * sums[1][tile][j];
+            if constexpr (Paired) v = antfly_decoder_activation_precise_f32(v, activation) * sums[1][tile][j];
             out[(size_t)(tag >> 8) * columns + col + tile * 8 + 2 * sub + j % 2] = v;
         }
     }

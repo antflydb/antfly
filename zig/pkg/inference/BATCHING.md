@@ -417,7 +417,7 @@ their existing boundaries. Do not infer residency merely from model family.
 | Qwen2 VL / ColQwen | Backend patch-weight reshape and spatial/temporal vision RoPE in merge order | CPU decode/resize/patch packing and metadata; unsupported attention/RoPE retains typed fallback |
 
 Gemma's audio frontend retains the 480,000-sample bound. Transient DFT/mel
-matrices are not cached as model weights. `TERMITE_GEMMA4_AUDIO_HOST_OPS=features`
+matrices are not cached as model weights. `ANTFLY_GEMMA4_AUDIO_HOST_OPS=features`
 (or `all`) restores CPU operations for diagnosis. Account for live frame/spectrum/
 mel scratch before raising concurrency. CLAP's window/head bias scratch scales
 with batch, heads and window area; small maps/masks remain host metadata.
@@ -639,11 +639,11 @@ retrying current work; future pressure retries once after the current wave.
 Codec/control/runtime failures do not retry. CPU/single-threaded execution stays
 sequential. Profiling adds synchronization and is separate from throughput.
 
-Controls: `TERMITE_METAL_DISABLE_GEMMA4_VISION_FLASH=1`,
-`TERMITE_METAL_DISABLE_GEMMA4_VISION_FRAMES=1`,
+Controls: `ANTFLY_METAL_DISABLE_GEMMA4_VISION_FLASH=1`,
+`ANTFLY_METAL_DISABLE_GEMMA4_VISION_FRAMES=1`,
 `ANTFLY_GEMMA4_DISABLE_IMAGE_BROKER=1`, `prepare_ahead=false` (or benchmark
 `--prepare-ahead off`). `ANTFLY_GEMMA4_IMAGE_BROKER_TRACE=1` reports cohort grids;
-`ANTFLY_GEMMA4_VISION_PROFILE=1` and `TERMITE_METAL_TRACE_DISPATCH_PROFILE=1`
+`ANTFLY_GEMMA4_VISION_PROFILE=1` and `ANTFLY_METAL_TRACE_DISPATCH_PROFILE=1`
 are diagnostic. [Measurements](../../../docs/design/inference/media-throughput-results.json)
 and [history](../../../docs/design/inference/history/gemma4/media-optimization-2026-10.md#image-and-audio-embeddings)
 retain qualification limits.

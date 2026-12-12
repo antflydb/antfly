@@ -24,7 +24,7 @@ template <uint Rows> struct antfly_sdpa_hd72_workspace {
 template <uint Rows>
 inline void antfly_sdpa_hd72_rows(device const float *q, device const float *k,
                                  device const float *v, device float *out,
-                                 constant termite_metal_sdpa_f32_params &p,
+                                 constant antfly_metal_sdpa_f32_params &p,
                                  uint tid, ushort sg, ushort lane, uint3 group,
                                  threadgroup antfly_sdpa_hd72_workspace<Rows> &work) {
     constexpr uint D = 72;
@@ -113,7 +113,7 @@ inline void antfly_sdpa_hd72_rows(device const float *q, device const float *k,
 
 kernel void antfly_sdpa_f32_hd72_q8(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
                                     device const float *v [[buffer(2)]], device float *out [[buffer(5)]],
-                                    constant termite_metal_sdpa_f32_params &p [[buffer(6)]],
+                                    constant antfly_metal_sdpa_f32_params &p [[buffer(6)]],
                                     uint tid [[thread_index_in_threadgroup]],
                                     ushort sg [[simdgroup_index_in_threadgroup]],
                                     ushort lane [[thread_index_in_simdgroup]],
@@ -125,7 +125,7 @@ kernel void antfly_sdpa_f32_hd72_q8(device const float *q [[buffer(0)]], device 
 // native-program:entry antfly_sdpa_f32_hd72_q16
 kernel void antfly_sdpa_f32_hd72_q16(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
                                     device const float *v [[buffer(2)]], device float *out [[buffer(5)]],
-                                    constant termite_metal_sdpa_f32_params &p [[buffer(6)]],
+                                    constant antfly_metal_sdpa_f32_params &p [[buffer(6)]],
                                     uint tid [[thread_index_in_threadgroup]],
                                     ushort sg [[simdgroup_index_in_threadgroup]],
                                     ushort lane [[thread_index_in_simdgroup]],
@@ -137,7 +137,7 @@ kernel void antfly_sdpa_f32_hd72_q16(device const float *q [[buffer(0)]], device
 // native-program:entry antfly_sdpa_f32_hd72_q24
 kernel void antfly_sdpa_f32_hd72_q24(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
                                     device const float *v [[buffer(2)]], device float *out [[buffer(5)]],
-                                    constant termite_metal_sdpa_f32_params &p [[buffer(6)]],
+                                    constant antfly_metal_sdpa_f32_params &p [[buffer(6)]],
                                     uint tid [[thread_index_in_threadgroup]],
                                     ushort sg [[simdgroup_index_in_threadgroup]],
                                     ushort lane [[thread_index_in_simdgroup]],

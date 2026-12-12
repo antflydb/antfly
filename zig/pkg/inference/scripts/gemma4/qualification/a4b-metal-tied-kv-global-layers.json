@@ -1,0 +1,395 @@
+{
+  "global_decode_us": {
+    "native_early": [
+      [72,15.33,50.54,61.29],
+      [79.58,17.12,54.12,62.46],
+      [76,17.46,54.58,61.29],
+      [79.5,17.08,54.08,62.79],
+      [78.58,16.75,54.75,62]
+    ],
+    "native_late": [
+      [72.5,15.33,74.88,61.88],
+      [78.83,16.96,82.08,62.12],
+      [78.46,17.71,81.88,61.96],
+      [79.38,16.29,80.96,61.79],
+      [78.92,17.25,78.46,62.21]
+    ],
+    "pinned_early": [
+      [46.29,15.88,33.62,42.62],
+      [48.12,16.33,36.38,39.79],
+      [46.17,15.96,36.46,40.29],
+      [46.71,16.42,36.96,39.62],
+      [47.75,20,34.88,40.33]
+    ],
+    "pinned_late": [
+      [50.25,12.54,48,39.71],
+      [47.04,16.21,51.54,39.58],
+      [46.67,16.08,51.12,39.79],
+      [46.38,16.29,51.88,39.38],
+      [47.71,19.67,49.71,40]
+    ]
+  },
+  "global_columns": ["input RMS plus projections","head norms, RoPE and KV write","attention stage plus reduce","output projection"],
+  "global_layers": [5,11,17,23,29],
+  "global_sampling": "Five early and five late steps on the frozen Stinkbug 870/512 trajectory. Medians per layer. The pinned last layer also gathers the selected row before attention.",
+  "screen_columns": ["receipt","outputs","prefill_ms","decode_ms","fresh_s","frozen_native_ids_match","first_difference_1_based"],
+  "wolf_prefill": [
+    ["original.base2_both.verified.json",32,3156,401,8.765316542005166,true,null],
+    ["original.base_both.verified.json",32,3151,399,8.419210541062057,true,null],
+    ["original.dense-stripe2_both.verified.json",32,3151,400,8.583356291987002,true,null],
+    ["original.dense-stripe4_both.verified.json",32,3142,400,8.63284045807086,true,null],
+    ["original.expert-stripe2_both.verified.json",32,3189,400,8.507348458049819,true,null],
+    ["original.expert-stripe4_both.verified.json",32,3201,394,8.466556875035167,true,null]
+  ],
+  "stink_tiles": [
+    ["medium.mx-control-a-f32kv.verified.json",32,842,397,6.702829957939684,true,null],
+    ["medium.mx-control-b-f32kv.verified.json",32,839,376,3.9908142499625683,true,null],
+    ["medium.mx-localflash-paired-f32kv.verified.json",32,1006,376,4.221365249948576,false,17],
+    ["medium.mx-paired-f32kv.verified.json",32,818,376,4.1052157919621095,true,null],
+    ["original.device-direct-input_both.verified.json",32,3119,374,8.496937582967803,true,null],
+    ["original.device-pingpong_both.verified.json",32,3107,374,8.535440834006295,true,null],
+    ["original.double-ctrl-a_both.verified.json",32,3105,374,8.441810708958656,true,null],
+    ["original.double-ctrl-b_both.verified.json",32,3093,374,8.321458791964687,true,null],
+    ["original.reg-ctrl-both.verified.json",32,3082,376,6.1436038330430165,true,null],
+    ["original.regtiles-both.verified.json",32,3535,373,8.792179958079942,true,null]
+  ],
+  "stink_decode": [
+    ["medium.combined-layout-a.verified.json",128,902,1340,7.610739500029013,true,null],
+    ["medium.combined-layout-b.verified.json",128,907,1333,2.601229541003704,true,null],
+    ["medium.combined-layout512-a.verified.json",512,907,5329,11.081424167030491,true,null],
+    ["medium.combined-layout512-b.verified.json",512,909,5444,6.651308874948882,true,null],
+    ["medium.combined-standard-a.verified.json",128,954,1354,7.4977221669396386,true,null],
+    ["medium.combined-standard-b.verified.json",128,907,1370,7.4296897910535336,true,null],
+    ["medium.combined-standard512-a.verified.json",512,912,5295,11.093487792066298,true,null],
+    ["medium.combined-standard512-b.verified.json",512,917,5289,11.197766249999404,true,null],
+    ["medium.layout-ctrl-a.verified.json",128,902,1363,7.563472458044998,true,null],
+    ["medium.layout-ctrl-b.verified.json",128,934,1396,7.220795833040029,true,null],
+    ["medium.layout512-control-a.verified.json",512,911,5449,11.281554625020362,true,null],
+    ["medium.layout512-control-b.verified.json",512,904,5479,11.227349665947258,true,null]
+  ],
+  "medium": {
+    "native_trace_selected_families": {
+      "antfly_paged_prefill_f16_hd256_ordered_query_pair": 54.48,
+      "antfly_q4_0_linear_mm_sg": 5.65,
+      "antfly_rms_norm_rows_f32_packed4_ordered": 30.89,
+      "q4_0_f32_routed_projection_32x64": 177.33,
+      "q4_0_routed_short_pair": 10.34,
+      "q4_0_f32_grouped_projection_32x64": 88.13,
+      "q4_0_routed_short_projection": 7.76,
+      "antfly_moe_scatter_add": 6.6,
+      "antfly_q4_0_linear_mm_sg_aligned_tail": 270.02,
+      "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1": 22.96
+    },
+    "native_dense_q4_ms_by_shape": {
+      "[870, 4096, 2816]": 49.11,
+      "[870, 2816, 2112]": 60.98,
+      "[870, 2112, 2816]": 30.47,
+      "[870, 2816, 4096]": 46.13,
+      "[870, 2816, 2048]": 47.76,
+      "[870, 2816, 8192]": 19.08,
+      "[870, 2816, 1024]": 2.51,
+      "[870, 8192, 2816]": 19.61
+    },
+    "pinned_reference": {
+      "RMS_NORM": 16.07,
+      "MUL_MAT": 278.88,
+      "ROPE": 3.01,
+      "FLASH_ATTN_EXT": 29.52,
+      "MUL_MAT_ID": 270.74,
+      "GLU": 6.51
+    }
+  },
+  "medium_note": "Separate encoder diagnostic; pinned is the archived same-model/prompt labeled ggml graph, not an end-to-end timing pair. Native categories include all measured encoders from the run; the selected prefill kernels only run on prompt rows.",
+  "medium_full": [
+    ["medium.mx512-base-f32kv.verified.json",512,839,5472,6.729309167014435,true,null],
+    ["medium.mx512-base2-f32kv.verified.json",512,842,5464,9.12473083299119,true,null],
+    ["medium.mx512-paired-f32kv.verified.json",512,825,5455,9.0484593330184,true,null],
+    ["medium.mx512-paired2-f32kv.verified.json",512,829,5461,6.613977332948707,true,null]
+  ],
+  "residency_trace": {
+    "matched-resident": {
+      "first_chunk_ms": 753.38,
+      "gap_before_transformer_ms": [0.44,0.62,0.24,0.31,0.21,0.41,114.53,0.25,39.63]
+    },
+    "matched-defer": {
+      "first_chunk_ms": 727.43,
+      "gap_before_transformer_ms": [0.44,0.54,0.2,0.27,0.21,0.44,96.6,0.43,15.81]
+    }
+  },
+  "residency_screens": [
+    ["alternate.defer-a-both.verified.json",32,3095,374,3.917719874996692,true,null],
+    ["alternate.defer-b-both.verified.json",32,3099,375,3.794868375058286,true,null],
+    ["alternate.ref-a-both.verified.json",32,3093,375,3.9103660840773955,true,null],
+    ["alternate.ref-b-both.verified.json",32,3100,375,3.7686344999819994,true,null],
+    ["medium.defer-a-paired-f32kv.verified.json",32,852,378,1.540566875017248,true,null],
+    ["medium.defer-b-paired-f32kv.verified.json",32,842,377,1.5128045419696718,true,null],
+    ["medium.ref-a-paired-f32kv.verified.json",32,843,377,6.241311457939446,true,null],
+    ["medium.ref-b-paired-f32kv.verified.json",32,839,377,1.6544799159746617,true,null],
+    ["original.defer-a-both.verified.json",32,3105,374,4.171973749995232,true,null],
+    ["original.defer-b-both.verified.json",32,3098,374,3.9326148750260472,true,null],
+    ["original.ref-a-both.verified.json",32,3301,378,8.747223375015892,true,null],
+    ["original.ref-b-both.verified.json",32,3122,374,3.7957034580176696,true,null]
+  ],
+  "residency_note": "The first Wolfspider label-based hook did not match the unnamed residency set. Those attempted arms are excluded. The corrected Stinkbug driver intercepted the first requestResidency for the observed 15,074,541,568-byte set, left it attached to the queue, and logged the skip.",
+  "long_ms": {
+    "native": {
+      "antfly_q4_0_linear_mm_sg_aligned": 873.24,
+      "q4_0_f32_routed_projection_32x64": 722.81,
+      "q4_0_f32_grouped_projection_32x64": 358,
+      "q4_0_f32_dense_pair_32x64": 204.73,
+      "antfly_paged_attention_prefill_flash_generated_msl_v1_paired_heads": 193.66,
+      "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1_paired_heads": 159.05,
+      "antfly_rms_norm_rows_f32_packed4_ordered": 80.42,
+      "antfly_q4_0_linear_mm_sg_aligned_tail": 56.23,
+      "antfly_apply_head_rms_rope": 44.66,
+      "q4_0_routed_short_pair": 39.17,
+      "antfly_apply_multiply_1x": 35.42,
+      "antfly_apply_activation_1x": 34.01,
+      "antfly_apply_rms_norm_rows": 29.61,
+      "q4_0_routed_short_projection": 29.33,
+      "antfly_moe_scatter_add": 27.73,
+      "antfly_apply_linear_multi_row_tiled32_m16_f32": 22.68,
+      "antfly_apply_add_1x": 14.58
+    },
+    "native_dense_q4_by_shape": {
+      "[896, 2816, 4096]": 192.71,
+      "[896, 4096, 2816]": 193.73,
+      "[896, 2816, 2112]": 232.85,
+      "[896, 2112, 2816]": 116.21,
+      "[896, 2816, 8192]": 75.55,
+      "[896, 2816, 1024]": 9.96,
+      "[896, 8192, 2816]": 62.19,
+      "[166, 2816, 4096]": 11.57,
+      "[166, 4096, 2816]": 11.85,
+      "[166, 2816, 2112]": 15.62,
+      "[166, 2112, 2816]": 7.4,
+      "[166, 2816, 8192]": 4.27,
+      "[166, 2816, 1024]": 0.8,
+      "[166, 8192, 2816]": 4.72
+    },
+    "pinned": {
+      "MUL_MAT": 1168.51,
+      "MUL_MAT_ID": 1143.68,
+      "FLASH_ATTN_EXT": 318.12,
+      "MUL": 81.55,
+      "RMS_NORM": 68.89,
+      "GLU": 26.9,
+      "REPEAT": 21.87,
+      "ROPE": 12.95,
+      "SET_ROWS": 10.22,
+      "ADD": 7.94,
+      "GET_ROWS": 2.32,
+      "SOFT_MAX": 1.27,
+      "SCALE": 0.06,
+      "UNARY": 0.03
+    }
+  },
+  "reference_model": "Gemma 4 26B-A4B Q4_0, F16 KV, resident Metal on M4 Max. Same prompt ID hashes and frozen native histories as the linked staging report.",
+  "reference_receipt": "a4b-metal-staged-kv-and-layer-timings.json",
+  "clock_convention": "Times inside native activities come from prefill_inner and decode_inner. Fresh is launch to exit. Pinned decode replays the same token IDs. GPU encoder categories are diagnostic timings from different runs and scheduling boundaries.",
+  "kernel_hypotheses": {
+    "stripe": "Group two or four adjacent prompt-row tiles before advancing the output columns. The routed variant swizzles only within each expert’s actual run.",
+    "regtiles": "Load dequantized Q4 weights and input fragments directly into SIMD-group registers for the full dense tiles.",
+    "pingpong": "Alternate weight and activation scratch banks across K blocks to remove a threadgroup barrier.",
+    "direct_input": "Stage weights but read activation fragments directly from the prompt.",
+    "layout": "Specialize HD512 decode stage for two KV heads, 16 query heads and contiguous rows on top of the combined first-stripe and fixed Q4 matvec prototype. Other layouts fall back to the generic helper.",
+    "paired": "Enable paired HD512 prefill with direct fragment loads, retaining the qualified ordered local-attention path at 870 rows.",
+    "ordered_ffn": "ANTFLY_INFERENCE_METAL_ROUTED_FUSED_ACTIVATION=1 uses the precise ordered activation and multiplies by up in the same dispatch. Tested with both long-prompt fragment loads, or the staged FP32 K/V and paired global attention on the medium prompt."
+  },
+  "old_package_sha256": "101e3e78c06b4b580f624132e81d131791f172b28dd89d1a15e5d82450dd46b1",
+  "stink_ffn": [
+    ["alternate.actpack-a-both.verified.json",32,3102,374,3.756670792005025,true,null],
+    ["alternate.ffnbase-a-both.verified.json",32,3085,373,3.856289832969196,true,null],
+    ["alternate.ffnbase-b-both.verified.json",32,3080,374,3.7315691669937223,true,null],
+    ["alternate.ffnbase512-both.verified.json",512,3083,5601,9.004880500026047,true,null],
+    ["alternate.gelu-a-both.verified.json",32,3043,374,3.839559082989581,true,null],
+    ["alternate.gelu512-both.verified.json",512,3048,5600,9.077377249952406,true,null],
+    ["alternate.product-a-both.verified.json",32,3046,373,3.7706884579965845,true,null],
+    ["medium.actpack-a-paired-f32kv.verified.json",32,824,373,1.605830708052963,true,null],
+    ["medium.ffnbase-a-paired-f32kv.verified.json",32,831,374,6.135803790995851,true,null],
+    ["medium.ffnbase-b-paired-f32kv.verified.json",32,828,373,1.5281479168916121,true,null],
+    ["medium.ffnbase512-paired-f32kv.verified.json",512,834,5455,11.179201541934162,true,null],
+    ["medium.gelu-a-paired-f32kv.verified.json",32,823,375,1.5501401249784976,true,null],
+    ["medium.gelu512-paired-f32kv.verified.json",512,823,5452,6.736600541044027,true,null],
+    ["medium.product-a-paired-f32kv.verified.json",32,821,375,1.459374374942854,true,null],
+    ["original.ffnbase512-both.verified.json",512,3097,5600,13.510128875030205,true,null],
+    ["original.gelu512-both.verified.json",512,3053,5601,9.107661208021455,true,null]
+  ],
+  "host_gaps": {
+    "wolfspider": {
+      "original": {
+        "gpu_idle_ms": 85.21,
+        "previous_gpu_end_to_next_cpu_commit_ms": 84.58
+      },
+      "alternate": {
+        "gpu_idle_ms": 85.13,
+        "previous_gpu_end_to_next_cpu_commit_ms": 84.47
+      },
+      "medium": {
+        "gpu_idle_ms": 84.96,
+        "previous_gpu_end_to_next_cpu_commit_ms": 84.36
+      }
+    },
+    "stinkbug": {
+      "model_residency_request_ms": 78.62,
+      "allocated_bytes": 15074541568
+    }
+  },
+  "stink_pinned": {
+    "alternate.512.ffnv2-pinned.receipt.json": {
+      "key": "alternate",
+      "fresh_s": 9.254360125,
+      "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "history_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+      "replayed_ids": 512,
+      "decode_reported_ms": 5475.24,
+      "prefill_ms": 2852.85
+    },
+    "original.512.ffnv2-pinned.receipt.json": {
+      "key": "original",
+      "fresh_s": 9.352356708,
+      "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+      "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "history_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "replayed_ids": 512,
+      "decode_reported_ms": 5485.73,
+      "prefill_ms": 2863.2
+    },
+    "medium.512.ffnv2-pinned.receipt.json": {
+      "key": "medium",
+      "fresh_s": 6.747401375,
+      "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+      "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "history_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+      "replayed_ids": 512,
+      "decode_reported_ms": 5076.97,
+      "prefill_ms": 637.15
+    },
+    "medium.512.layout-pinned.receipt.json": {
+      "key": "medium",
+      "fresh_s": 6.743222541,
+      "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+      "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "history_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+      "replayed_ids": 512,
+      "decode_reported_ms": 5092.51,
+      "prefill_ms": 641.24
+    }
+  },
+  "wolf_tied": [
+    ["alternate.current-base-both.verified.json",32,3152,376,3.8376234997995198,true,null],
+    ["alternate.current-reuse-both.verified.json",32,3145,379,3.9809266668744385,true,null],
+    ["medium.combo-reuse128-a-paired-f32kv.verified.json",128,868,1375,2.728160875150934,true,null],
+    ["medium.combo-reuse128-b-paired-f32kv.verified.json",128,860,1365,2.6276363329961896,true,null],
+    ["medium.combo-reuse512-paired-f32kv.verified.json",512,859,5513,6.838862208183855,true,null],
+    ["medium.combo128-a-paired-f32kv.verified.json",128,946,1368,8.508448167005554,true,null],
+    ["medium.combo128-b-paired-f32kv.verified.json",128,867,1369,2.7200130838900805,true,null],
+    ["medium.combo512-paired-f32kv.verified.json",512,864,5459,11.545659207971767,true,null],
+    ["medium.reuse128-a-paired-f32kv.verified.json",128,869,1397,2.6585741247981787,true,null],
+    ["medium.reuse128-b-paired-f32kv.verified.json",128,868,1392,7.511353666894138,true,null],
+    ["medium.reuse512-paired-f32kv.verified.json",512,856,5555,6.767943250015378,true,null],
+    ["medium.samebase128-a-paired-f32kv.verified.json",128,869,1398,7.866235957946628,true,null],
+    ["medium.samebase128-b-paired-f32kv.verified.json",128,861,1400,2.707864916883409,true,null],
+    ["medium.samebase512-paired-f32kv.verified.json",512,860,5573,6.723101207986474,true,null],
+    ["medium.trace-base-paired-f32kv.verified.json",4,872,67,6.260636040940881,true,null],
+    ["medium.trace-reuse-paired-f32kv.verified.json",4,861,68,1.349188833963126,true,null],
+    ["original.current-base-both.verified.json",32,3230,378,4.867846749955788,true,null],
+    ["original.current-reuse-both.verified.json",32,3156,378,3.9986683330498636,true,null]
+  ],
+  "package_sha256": "5fb5ec721e323e74d022218ea25a25feba02294dd7a46a2aeae3a988c027d988",
+  "wolf_pinned": {
+    "key": "medium",
+    "fresh_s": 6.983335334,
+    "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+    "history_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+    "replayed_ids": 512,
+    "decode_reported_ms": 5174.01,
+    "prefill_ms": 669.04
+  },
+  "dispatch_receipt": "At cap 4, all three one-token decode frames changed from 646 dispatches (65 small Q4 matvecs) to 641 (60 small Q4 matvecs).",
+  "wolf_timing_note": "An unrelated Zig job was active during part of the Wolfspider hardware qualification. Treat these as short screens and correctness checks.",
+  "raw_and_normalized_kv_hashes": {
+    "5": {
+      "k-projected": "0x7068f174f14a5671",
+      "v-projected": "0x7068f174f14a5671",
+      "k-rope": "0x307c2bfd5c3237ae",
+      "v": "0x7b95e68673453253"
+    },
+    "11": {
+      "k-projected": "0xacf4f553da0e658e",
+      "v-projected": "0xacf4f553da0e658e",
+      "k-rope": "0x39de8457127cbc93",
+      "v": "0x9f71b6a62f85f85"
+    },
+    "17": {
+      "k-projected": "0x330174d032a5a88d",
+      "v-projected": "0x330174d032a5a88d",
+      "k-rope": "0x80e1e974046d8a47",
+      "v": "0x5943e7c5535c7bd9"
+    },
+    "23": {
+      "k-projected": "0x87da0cc610ac719e",
+      "v-projected": "0x87da0cc610ac719e",
+      "k-rope": "0xfc88fff9f387d5bd",
+      "v": "0x6e2a5236b61e683c"
+    },
+    "29": {
+      "k-projected": "0x9c6943559dca24b3",
+      "v-projected": "0x9c6943559dca24b3",
+      "k-rope": "0x608a14569fc783ca",
+      "v": "0x6a3b07d99ca7abb3"
+    }
+  },
+  "stink_packaged": [
+    ["alternate.gelu-reuse512-both.verified.json",512,3047,5598,8.919526542071253,true,null],
+    ["medium.gelu-combo-reuse512-paired-f32kv.verified.json",512,858,5279,6.637936084065586,true,null],
+    ["medium.gelu-combo-reuse512b-paired-f32kv.verified.json",512,832,5282,6.443196958047338,true,null],
+    ["medium.gelu-combo512-paired-f32kv.verified.json",512,856,5341,11.758234750013798,true,null],
+    ["medium.gelu-combo512b-paired-f32kv.verified.json",512,839,5325,6.590906208031811,true,null],
+    ["medium.gelu-core512-paired-f32kv.verified.json",512,1577,5485,8.34355750004761,true,null],
+    ["medium.gelu-reuse512-paired-f32kv.verified.json",512,839,5619,6.9565977500751615,true,null],
+    ["original.gelu-reuse512-both.verified.json",512,3061,5598,13.775623416993767,true,null]
+  ],
+  "stink_final_pinned": {
+    "key": "medium",
+    "fresh_s": 6.758418667,
+    "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+    "history_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+    "replayed_ids": 512,
+    "decode_reported_ms": 5074.91,
+    "prefill_ms": 639.71
+  },
+  "wolf_long512": [
+    ["alternate.fullbase512-reuse-both.verified.json",512,3152,5721,9.190435166005045,true,null],
+    ["alternate.fullgelu512-reuse-both.verified.json",512,3125,5723,9.178530208067968,true,null],
+    ["original.fullbase512-reuse-both.verified.json",512,3243,5701,14.217524208826944,true,null],
+    ["original.fullgelu512-reuse-both.verified.json",512,3165,5714,9.296044833026826,true,null]
+  ],
+  "wolf_long_pinned": {
+    "original.512.final-gelu-pinned.receipt.json": {
+      "key": "original",
+      "fresh_s": 9.53820125,
+      "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+      "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "history_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "replayed_ids": 512,
+      "decode_reported_ms": 5379.13,
+      "prefill_ms": 3022.94
+    },
+    "alternate.512.final-gelu-pinned.receipt.json": {
+      "key": "alternate",
+      "fresh_s": 9.661627209,
+      "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "history_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+      "replayed_ids": 512,
+      "decode_reported_ms": 5422.55,
+      "prefill_ms": 3021.03
+    }
+  },
+  "reproduction": "Use the resident profile and reference prompt files described in a4b-metal-staged-kv-and-layer-timings.json. Add ANTFLY_INFERENCE_METAL_REUSE_TIED_KV=1 to select the tied raw projection path. At 870/512 use ANTFLY_INFERENCE_METAL_PREFILL_F32_KV=1, ANTFLY_INFERENCE_METAL_HD512_PAIRED_HEADS=1, ANTFLY_INFERENCE_METAL_HD512_FRAGMENT_LOAD=1, and leave local attention on its ordered default. At 3750 enable both fragment-load switches and use 896-row chunks. Enable ANTFLY_INFERENCE_METAL_ROUTED_FUSED_ACTIVATION=1 for the ordered fused routed activation. For the five-global-layer observer run the stock decode schedule with A4B_GLOBAL_WINDOWS=1, adding A4B_LAYER_PINNED=1 for the pinned driver.",
+  "coverage": "Natural greedy native generation compared with each prompt’s 512 frozen native IDs; comparator replays that history. No five-pair speed claim. The newer package added only tied K/V to the timed runtime; a cache-key regression guard was added afterwards."
+}

@@ -977,7 +977,7 @@ pub fn isRemovedOnnxBackendName(value: []const u8) bool {
 
 const backend_environment_variables = [_][:0]const u8{
     "ANTFLY_INFERENCE_PREFERRED_BACKEND",
-    "TERMITE_PREFERRED_BACKEND",
+    "ANTFLY_PREFERRED_BACKEND",
     "ANTFLY_INFERENCE_REQUIRED_BACKEND",
 };
 
@@ -1003,7 +1003,7 @@ test "backend environment rejects the removed onnx backend" {
     );
     try std.testing.expectError(
         error.OnnxBackendRemoved,
-        validateBackendEnvironmentValue("TERMITE_PREFERRED_BACKEND", "ONNX"),
+        validateBackendEnvironmentValue("ANTFLY_PREFERRED_BACKEND", "ONNX"),
     );
     try validateBackendEnvironmentValue("ANTFLY_INFERENCE_PREFERRED_BACKEND", "native");
     try std.testing.expectEqual(@as(?BackendType, null), parseBackendName("onnx", true));
@@ -1013,7 +1013,7 @@ test "backend environment rejects the removed onnx backend" {
 fn preferredBackendOverride() ?BackendType {
     if (build_options.enable_wasm or !build_options.link_libc) return null;
     const value = std.c.getenv("ANTFLY_INFERENCE_PREFERRED_BACKEND") orelse
-        std.c.getenv("TERMITE_PREFERRED_BACKEND") orelse
+        std.c.getenv("ANTFLY_PREFERRED_BACKEND") orelse
         return null;
     const backend = parseBackendName(std.mem.span(value), true) orelse return null;
     return if (backend == .wasm) null else backend;
@@ -1166,7 +1166,7 @@ test "failing required backend preserves its load error" {
 
 fn gpuEagerDenseMaxBytes() u64 {
     if (build_options.enable_wasm or !build_options.link_libc) return 1024 * 1024 * 1024;
-    const value = std.c.getenv("TERMITE_GPU_EAGER_DENSE_MAX_MB") orelse return 1024 * 1024 * 1024;
+    const value = std.c.getenv("ANTFLY_GPU_EAGER_DENSE_MAX_MB") orelse return 1024 * 1024 * 1024;
     const slice = std.mem.span(value);
     const mb = std.fmt.parseInt(u64, slice, 10) catch return 1024 * 1024 * 1024;
     return mb * 1024 * 1024;

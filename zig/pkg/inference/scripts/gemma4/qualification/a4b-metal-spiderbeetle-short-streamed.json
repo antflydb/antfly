@@ -14,14 +14,52 @@
   "pinned_output_ids_sha256_le_i32": "929c8ac06cba738b6245aad9bf71f4627dc539c3e0f44eb3892b733900e29433",
   "scope": "One warm-file rotation at greedy settings with F16 KV. Antfly used compiled whole-model execution and streamed Metal expert residency. Pinned llama.cpp used automatic fitting and reported CPU tensor overrides. Its separate token trace reproduced the timed process stdout. Both Antfly runs matched all 16 frozen native IDs.",
   "runs": [
-    {"arm": "antfly", "budget_mib": 6144, "expert_slots": 45, "prefill_ms": 2773, "decode_ms": 2688, "fresh_s": 14.576840},
-    {"arm": "antfly", "budget_mib": 4096, "expert_slots": 24, "prefill_ms": 861, "decode_ms": 2310, "fresh_s": 3.705715},
-    {"arm": "pinned", "prefill_ms": 5810.69, "decode_ms": 2600.40, "fresh_s": 44.273226}
+    {
+      "arm": "antfly",
+      "budget_mib": 6144,
+      "expert_slots": 45,
+      "prefill_ms": 2773,
+      "decode_ms": 2688,
+      "fresh_s": 14.57684
+    },
+    {
+      "arm": "antfly",
+      "budget_mib": 4096,
+      "expert_slots": 24,
+      "prefill_ms": 861,
+      "decode_ms": 2310,
+      "fresh_s": 3.705715
+    },
+    {
+      "arm": "pinned",
+      "prefill_ms": 5810.69,
+      "decode_ms": 2600.4,
+      "fresh_s": 44.273226
+    }
   ],
   "reverse_order_runs": [
-    {"arm": "pinned", "prefill_ms": 5967.84, "decode_ms": 1498.67, "fresh_s": 30.932563},
-    {"arm": "antfly", "budget_mib": 4096, "expert_slots": 24, "prefill_ms": 1813, "decode_ms": 2507, "fresh_s": 5.680545},
-    {"arm": "antfly", "budget_mib": 6144, "expert_slots": 45, "prefill_ms": 941, "decode_ms": 2309, "fresh_s": 4.036908}
+    {
+      "arm": "pinned",
+      "prefill_ms": 5967.84,
+      "decode_ms": 1498.67,
+      "fresh_s": 30.932563
+    },
+    {
+      "arm": "antfly",
+      "budget_mib": 4096,
+      "expert_slots": 24,
+      "prefill_ms": 1813,
+      "decode_ms": 2507,
+      "fresh_s": 5.680545
+    },
+    {
+      "arm": "antfly",
+      "budget_mib": 6144,
+      "expert_slots": 45,
+      "prefill_ms": 941,
+      "decode_ms": 2309,
+      "fresh_s": 4.036908
+    }
   ],
   "reverse_order_correctness": "Both Antfly runs reproduced all 16 frozen output IDs and the same prompt ID digest. The timed pinned run reproduced the instrumented comparator stdout.",
   "medium_prompt_pilot": {
@@ -31,15 +69,2367 @@
     "native_output_ids_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
     "scope": "One warm-file rotation with the same streamed and automatic fitting profiles. Both Antfly runs matched every frozen output ID. Pinned token instrumentation confirmed the same prompt IDs and reproduced the timed stdout.",
     "runs": [
-      {"arm": "antfly", "budget_mib": 4096, "prefill_ms": 9962, "decode_ms": 5044, "fresh_s": 15.721593},
-      {"arm": "antfly", "budget_mib": 6144, "prefill_ms": 10028, "decode_ms": 4900, "fresh_s": 15.654896},
-      {"arm": "pinned", "prefill_ms": 22833.08, "decode_ms": 5676.58, "fresh_s": 58.019094}
+      {
+        "arm": "antfly",
+        "budget_mib": 4096,
+        "prefill_ms": 9962,
+        "decode_ms": 5044,
+        "fresh_s": 15.721593
+      },
+      {
+        "arm": "antfly",
+        "budget_mib": 6144,
+        "prefill_ms": 10028,
+        "decode_ms": 4900,
+        "fresh_s": 15.654896
+      },
+      {
+        "arm": "pinned",
+        "prefill_ms": 22833.08,
+        "decode_ms": 5676.58,
+        "fresh_s": 58.019094
+      }
+    ],
+    "reverse_order_runs": [
+      {
+        "arm": "pinned",
+        "prefill_ms": 15651.24,
+        "decode_ms": 3130.33,
+        "fresh_s": 48.036688
+      },
+      {
+        "arm": "antfly",
+        "budget_mib": 6144,
+        "prefill_ms": 11292,
+        "decode_ms": 5285,
+        "fresh_s": 17.552379
+      },
+      {
+        "arm": "antfly",
+        "budget_mib": 4096,
+        "prefill_ms": 10791,
+        "decode_ms": 4901,
+        "fresh_s": 16.488439
+      }
+    ]
+  },
+  "pinned_fixed_history": {
+    "binary_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "scope": "One separate automatic-fit pinned replay per workload. Prompt IDs matched the natural pairs. Pinned consumed and emitted the complete frozen native continuation in both cases.",
+    "runs": [
+      {
+        "prompt_tokens": 29,
+        "output_tokens": 16,
+        "prefill_ms": 6771.31,
+        "decode_ms": 1580.04,
+        "fresh_s": 43.781357,
+        "matching_ids": 16
+      },
+      {
+        "prompt_tokens": 870,
+        "output_tokens": 32,
+        "prefill_ms": 24058.63,
+        "decode_ms": 6114.82,
+        "fresh_s": 51.774493,
+        "matching_ids": 32
+      }
     ]
   },
   "earlier_package": {
     "sha256": "98e142cebbb3793544b14ce4b232299a18496e72c4f8c02e813f2701ccce01e0",
     "exit_code": 86,
-    "budgets_mib": [6144, 4096],
+    "budgets_mib": [
+      6144,
+      4096
+    ],
     "failure": "The Metal compiler rejected mixed SIMD input attribute types in both routed expert entry points before generation. The succeeding package includes the existing matching-type fix at 00f415f199f."
+  },
+  "slot_arena_2gib_pilot": {
+    "host": "Spiderbeetle",
+    "scope": "One chronological pair on the same retained Metal package. Both arms matched the prior 870 prompt IDs and all 32 frozen output IDs. The 2 GiB expert budget and stage timing were the same.",
+    "package_sha256": "dd718949d5802c1a2133531d964442b7fcfad2af5472675e0f96148377b79c91",
+    "revision": "28a9eefd86bb750d1a0167d6e2d56e763d04abc6",
+    "input_tokens": 870,
+    "output_tokens": 32,
+    "memory_budget_mib": 2048,
+    "runs": [
+      {
+        "arm": "control",
+        "prefill_ms": 20565,
+        "decode_ms": 7495,
+        "fresh_s": 28.5,
+        "frozen_ids_matched": 32,
+        "sampled_decode_frames": 8,
+        "sampled_decode_gpu_ns": 26220204
+      },
+      {
+        "arm": "batched-slot",
+        "prefill_ms": 15077,
+        "decode_ms": 18685,
+        "fresh_s": 34.364,
+        "frozen_ids_matched": 32,
+        "sampled_decode_frames": 8,
+        "sampled_decode_gpu_ns": 21162622,
+        "expert_selections": 7440,
+        "slot_upload_batches": 929,
+        "slot_uploads": 4596,
+        "slot_upload_bytes": 15436677120
+      }
+    ]
+  },
+  "direct_slot_staging_2gib_pilot": {
+    "host": "Spiderbeetle",
+    "memory_budget_mib": 2048,
+    "package_sha256": "41a44d5fe213f81b025e50cb08439918ded20db483636121aab0f8d9f9963041",
+    "runs": [
+      {
+        "arm": "ordinary",
+        "trace": true,
+        "fresh_s": 35.311670583,
+        "prefill_ms": 16572,
+        "decode_ms": 12538,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 127815625,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 53200496,
+            "embedding": 74615129,
+            "other": 0
+          },
+          "decode": {
+            "frames": 8,
+            "gpu": 50724204,
+            "attention": 24981888,
+            "ffn": 25693096,
+            "ple": 0,
+            "tail": 49220,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "slots",
+        "trace": true,
+        "fresh_s": 38.553128959000006,
+        "prefill_ms": 16053,
+        "decode_ms": 22010,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 930,
+        "mapped_batches": 0,
+        "hits": 2844,
+        "misses": 4596,
+        "upload_bytes": 15436677120,
+        "pack_ns": 12506804000,
+        "directory_ns": 2192000,
+        "upload_ns": 1609635000,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 120540375,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 52951337,
+            "embedding": 67589038,
+            "other": 0
+          },
+          "decode": {
+            "frames": 8,
+            "gpu": 41539996,
+            "attention": 18945374,
+            "ffn": 22559624,
+            "ple": 0,
+            "tail": 34998,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "direct",
+        "trace": true,
+        "fresh_s": 36.621886249999996,
+        "prefill_ms": 15163,
+        "decode_ms": 20821,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 930,
+        "mapped_batches": 928,
+        "hits": 2844,
+        "misses": 4596,
+        "upload_bytes": 15436677120,
+        "pack_ns": 13028617000,
+        "directory_ns": 3182000,
+        "upload_ns": 24318000,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 121159083,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 53279901,
+            "embedding": 67879182,
+            "other": 0
+          },
+          "decode": {
+            "frames": 8,
+            "gpu": 20187288,
+            "attention": 9328777,
+            "ffn": 10842177,
+            "ple": 0,
+            "tail": 16334,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      }
+    ],
+    "scope": "One traced 870/32 rotation on a single Wolfspider-built Nix Zig package, with 512 MiB KV and 64 MiB scratch reserve on the 2 GiB streamed profile. All three arms matched the same 870 prompt IDs and all 32 frozen native output IDs. GPU time samples cover named frames only.",
+    "repeat_eligible": false
+  },
+  "selected_mapped_views_2gib_control": {
+    "package": {
+      "sha256": "17aba2ba58b0638f6b7f38653b7ad7ea2b90363c318dd850a4d875d8d48aca59",
+      "notes": "Earlier qualified diagnostic Nix Zig package"
+    },
+    "host": "Spiderbeetle",
+    "observer_sha256": "beff736387b4845a6dc245b7a31ef3f55a1922b3ab32c569653ea4b25815f1ae",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "history_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+    "scope": "Earlier diagnostic package containing batched selected views. Confirm dispatch first, then time short same-package controls.",
+    "gate": {
+      "medians_ms": {
+        "control": 6891.5,
+        "views": 5217.5
+      },
+      "passed": true
+    },
+    "runs": [
+      {
+        "arm": "views",
+        "cap": 9,
+        "trace": true,
+        "fresh_s": 19.507907582999998,
+        "prefill_ms": 16667,
+        "decode_ms": 1646,
+        "matched_ids": 9
+      },
+      {
+        "arm": "control",
+        "cap": 9,
+        "trace": true,
+        "fresh_s": 15.272119499999995,
+        "prefill_ms": 13093,
+        "decode_ms": 1419,
+        "matched_ids": 9
+      },
+      {
+        "arm": "control",
+        "cap": 32,
+        "trace": false,
+        "fresh_s": 19.153596625000006,
+        "prefill_ms": 13123,
+        "decode_ms": 5401,
+        "matched_ids": 32
+      },
+      {
+        "arm": "views",
+        "cap": 32,
+        "trace": false,
+        "fresh_s": 19.703846,
+        "prefill_ms": 13723,
+        "decode_ms": 5207,
+        "matched_ids": 32
+      },
+      {
+        "arm": "views",
+        "cap": 32,
+        "trace": false,
+        "fresh_s": 20.251206915999987,
+        "prefill_ms": 14318,
+        "decode_ms": 5228,
+        "matched_ids": 32
+      },
+      {
+        "arm": "control",
+        "cap": 32,
+        "trace": false,
+        "fresh_s": 24.17195791600001,
+        "prefill_ms": 15099,
+        "decode_ms": 8382,
+        "matched_ids": 32
+      },
+      {
+        "arm": "views",
+        "cap": 128,
+        "trace": false,
+        "fresh_s": 38.28421262500001,
+        "prefill_ms": 15519,
+        "decode_ms": 21970,
+        "matched_ids": 128
+      },
+      {
+        "arm": "control",
+        "cap": 128,
+        "trace": false,
+        "fresh_s": 36.75722266599999,
+        "prefill_ms": 14602,
+        "decode_ms": 21423,
+        "matched_ids": 128
+      }
+    ],
+    "streamed_budget_mib": [
+      2048
+    ]
+  },
+  "direct_ordered_slots_2gib_vs_4gib_screen": {
+    "host": "Spiderbeetle",
+    "cap": 9,
+    "package_sha256": "3c13a711810117d69cc24ffd19eb383bbcd25d68b85bbe8eb1c0bd9398f3d5a3",
+    "runs": [
+      {
+        "arm": "ordinary",
+        "budget_mib": 2048,
+        "trace": true,
+        "fresh_s": 23.155584124999997,
+        "prefill_ms": 18173,
+        "decode_ms": 4434,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "resource_usage": {
+          "maximum resident set size": 372473856,
+          "page reclaims": 84129,
+          "page faults": 24028,
+          "block input operations": 0
+        },
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 125767125,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 52936314,
+            "embedding": 72830811,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 30265166,
+            "attention": 14884197,
+            "ffn": 15355653,
+            "ple": 0,
+            "tail": 25316,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "ordered",
+        "budget_mib": 4096,
+        "trace": true,
+        "fresh_s": 34.679053249999996,
+        "prefill_ms": 17775,
+        "decode_ms": 16411,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 240,
+        "mapped_batches": 233,
+        "hits": 883,
+        "misses": 1037,
+        "upload_bytes": 3482992640,
+        "pack_ns": 9967249000,
+        "directory_ns": 2421000,
+        "upload_ns": 9375000,
+        "route_select_ns": 5950827000,
+        "slot_prepare_ns": 2255000,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 240,
+        "resource_usage": {
+          "maximum resident set size": 3502194688,
+          "page reclaims": 394160,
+          "page faults": 141131,
+          "block input operations": 0
+        },
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 121105958,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 53373212,
+            "embedding": 67732746,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 37016957,
+            "attention": 18052534,
+            "ffn": 18928492,
+            "ple": 0,
+            "tail": 35931,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "ordered",
+        "budget_mib": 2048,
+        "trace": true,
+        "fresh_s": 26.459799957999998,
+        "prefill_ms": 16530,
+        "decode_ms": 9396,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 240,
+        "mapped_batches": 240,
+        "hits": 585,
+        "misses": 1335,
+        "upload_bytes": 4483891200,
+        "pack_ns": 6688387000,
+        "directory_ns": 2742000,
+        "upload_ns": 8698000,
+        "route_select_ns": 2447881000,
+        "slot_prepare_ns": 1465000,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 240,
+        "resource_usage": {
+          "maximum resident set size": 3590406144,
+          "page reclaims": 502099,
+          "page faults": 95674,
+          "block input operations": 0
+        },
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 120595041,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 53127550,
+            "embedding": 67467491,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 5875707,
+            "attention": 2734951,
+            "ffn": 3135995,
+            "ple": 0,
+            "tail": 4761,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "ordinary",
+        "budget_mib": 4096,
+        "trace": true,
+        "fresh_s": 22.077766249999996,
+        "prefill_ms": 17129,
+        "decode_ms": 4328,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "resource_usage": {
+          "maximum resident set size": 447250432,
+          "page reclaims": 86207,
+          "page faults": 23322,
+          "block input operations": 0
+        },
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 121797000,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 53121002,
+            "embedding": 68675998,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 40456874,
+            "attention": 21296612,
+            "ffn": 19130643,
+            "ple": 0,
+            "tail": 29619,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      }
+    ],
+    "scope": "One traced 870-input, 9-output screen of ordinary streaming and direct, ordered expert-slot staging at 2 and 4 GiB. All four runs matched every prompt ID and the first 9 frozen output IDs. The slot scope covers 8 decode steps across 30 layers. The OS process counters cover prefill, decode and teardown. This is a short diagnostic rotation."
+  },
+  "file_staging_host_replay": {
+    "scope": "Spiderbeetle host buffer only. Real Q4_0 GGUF byte ranges, four tokens across all 30 layers, five deterministic expert misses per layer, chosen by Python Random(128). Both 120-batch rotations verify the digest over every staging buffer. GPU allocations, upload and execution are outside the timed interval.",
+    "reused_mapping": {
+      "checkpoint": "gemma-4-26B_q4_0-it.gguf",
+      "runs": [
+        {
+          "arm": "ordered_mmap",
+          "batches": 120,
+          "byte_count": 2007244800,
+          "total_ms": 1837.877493,
+          "median_batch_ms": 17.1748125,
+          "minflt": 62040,
+          "majflt": 54133,
+          "digest": "bcd701eb82416559658b3c319b5c9b664244f0dd9645b36355bf9857928f231c"
+        },
+        {
+          "arm": "ordered_pread",
+          "batches": 120,
+          "byte_count": 2007244800,
+          "total_ms": 127.873043,
+          "median_batch_ms": 1.060146,
+          "minflt": 0,
+          "majflt": 0,
+          "digest": "bcd701eb82416559658b3c319b5c9b664244f0dd9645b36355bf9857928f231c"
+        },
+        {
+          "arm": "parallel_pread_banks",
+          "batches": 120,
+          "byte_count": 2007244800,
+          "total_ms": 103.431001,
+          "median_batch_ms": 0.8611875,
+          "minflt": 3,
+          "majflt": 0,
+          "digest": "bcd701eb82416559658b3c319b5c9b664244f0dd9645b36355bf9857928f231c"
+        },
+        {
+          "arm": "parallel_pread_banks",
+          "batches": 120,
+          "byte_count": 2007244800,
+          "total_ms": 103.446417,
+          "median_batch_ms": 0.8600415,
+          "minflt": 0,
+          "majflt": 0,
+          "digest": "bcd701eb82416559658b3c319b5c9b664244f0dd9645b36355bf9857928f231c"
+        },
+        {
+          "arm": "ordered_pread",
+          "batches": 120,
+          "byte_count": 2007244800,
+          "total_ms": 126.456045,
+          "median_batch_ms": 1.0507085,
+          "minflt": 0,
+          "majflt": 0,
+          "digest": "bcd701eb82416559658b3c319b5c9b664244f0dd9645b36355bf9857928f231c"
+        },
+        {
+          "arm": "ordered_mmap",
+          "batches": 120,
+          "byte_count": 2007244800,
+          "total_ms": 46.14488,
+          "median_batch_ms": 0.3823335,
+          "minflt": 0,
+          "majflt": 0,
+          "digest": "bcd701eb82416559658b3c319b5c9b664244f0dd9645b36355bf9857928f231c"
+        }
+      ]
+    },
+    "warmed_file_fresh_mapping_per_arm": {
+      "checkpoint": "gemma-4-26B_q4_0-it.gguf",
+      "mapping": "new for every arm, selected bytes warmed through pread",
+      "runs": [
+        {
+          "arm": "ordered_mmap",
+          "batches": 120,
+          "byte_count": 2007244800,
+          "total_ms": 121.178832,
+          "median_batch_ms": 1.0359165,
+          "minflt": 116171,
+          "majflt": 0,
+          "digest": "bcd701eb82416559658b3c319b5c9b664244f0dd9645b36355bf9857928f231c"
+        },
+        {
+          "arm": "ordered_pread",
+          "batches": 120,
+          "byte_count": 2007244800,
+          "total_ms": 126.717713,
+          "median_batch_ms": 1.0526045,
+          "minflt": 0,
+          "majflt": 0,
+          "digest": "bcd701eb82416559658b3c319b5c9b664244f0dd9645b36355bf9857928f231c"
+        },
+        {
+          "arm": "parallel_pread_banks",
+          "batches": 120,
+          "byte_count": 2007244800,
+          "total_ms": 103.501166,
+          "median_batch_ms": 0.860375,
+          "minflt": 4,
+          "majflt": 0,
+          "digest": "bcd701eb82416559658b3c319b5c9b664244f0dd9645b36355bf9857928f231c"
+        },
+        {
+          "arm": "parallel_pread_banks",
+          "batches": 120,
+          "byte_count": 2007244800,
+          "total_ms": 103.576621,
+          "median_batch_ms": 0.862958,
+          "minflt": 0,
+          "majflt": 0,
+          "digest": "bcd701eb82416559658b3c319b5c9b664244f0dd9645b36355bf9857928f231c"
+        },
+        {
+          "arm": "ordered_pread",
+          "batches": 120,
+          "byte_count": 2007244800,
+          "total_ms": 126.482373,
+          "median_batch_ms": 1.0521665,
+          "minflt": 0,
+          "majflt": 0,
+          "digest": "bcd701eb82416559658b3c319b5c9b664244f0dd9645b36355bf9857928f231c"
+        },
+        {
+          "arm": "ordered_mmap",
+          "batches": 120,
+          "byte_count": 2007244800,
+          "total_ms": 121.238172,
+          "median_batch_ms": 1.036583,
+          "minflt": 116171,
+          "majflt": 0,
+          "digest": "bcd701eb82416559658b3c319b5c9b664244f0dd9645b36355bf9857928f231c"
+        }
+      ]
+    },
+    "candidate": "ANTFLY_INFERENCE_METAL_FILE_SLOT_STAGING=1, opt-in within the existing streamed slot arena using direct file reads for verified contiguous expert spans."
+  },
+  "file_staging_package_pilot": {
+    "host": "Spiderbeetle",
+    "cap": 9,
+    "purpose": "same-package Spiderbeetle 2 GiB file-slot staging screen",
+    "package_sha256": "cd4bacd73faa6570e49c719d5d43546628fd5efc9f393e032e4344f7774928c8",
+    "runs": [
+      {
+        "arm": "ordinary",
+        "cap": 9,
+        "budget_mib": 2048,
+        "trace": true,
+        "fresh_s": 28.772131958,
+        "prefill_ms": 19017,
+        "decode_ms": 4041,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "resource_usage": {
+          "maximum resident set size": 474726400,
+          "page reclaims": 92395,
+          "page faults": 21833,
+          "block input operations": 0
+        },
+        "file_read_bytes": 0,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 128582041,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 53114895,
+            "embedding": 75467146,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 27555582,
+            "attention": 12849751,
+            "ffn": 14677714,
+            "ple": 0,
+            "tail": 28117,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "ordered",
+        "cap": 9,
+        "budget_mib": 2048,
+        "trace": true,
+        "fresh_s": 28.570187208,
+        "prefill_ms": 17001,
+        "decode_ms": 10964,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 240,
+        "mapped_batches": 240,
+        "hits": 585,
+        "misses": 1335,
+        "upload_bytes": 4483891200,
+        "pack_ns": 7680952000,
+        "directory_ns": 2573000,
+        "upload_ns": 14653000,
+        "route_select_ns": 2870679000,
+        "slot_prepare_ns": 1702000,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 240,
+        "resource_usage": {
+          "maximum resident set size": 3558588416,
+          "page reclaims": 495513,
+          "page faults": 104237,
+          "block input operations": 0
+        },
+        "file_read_bytes": 0,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 127145875,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 52953479,
+            "embedding": 74192396,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 27910082,
+            "attention": 12888804,
+            "ffn": 14992177,
+            "ple": 0,
+            "tail": 29101,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "file",
+        "cap": 9,
+        "budget_mib": 2048,
+        "trace": true,
+        "fresh_s": 23.175232292000004,
+        "prefill_ms": 17566,
+        "decode_ms": 5004,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 240,
+        "mapped_batches": 240,
+        "hits": 585,
+        "misses": 1335,
+        "upload_bytes": 4483891200,
+        "pack_ns": 2281826000,
+        "directory_ns": 5922000,
+        "upload_ns": 14618000,
+        "route_select_ns": 2406628000,
+        "slot_prepare_ns": 1559000,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 240,
+        "resource_usage": {
+          "maximum resident set size": 447660032,
+          "page reclaims": 361897,
+          "page faults": 21765,
+          "block input operations": 0
+        },
+        "file_read_bytes": 4466119680,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 120602000,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 52921068,
+            "embedding": 67680932,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 30219166,
+            "attention": 15478798,
+            "ffn": 14681522,
+            "ple": 0,
+            "tail": 58846,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      }
+    ],
+    "advance": false
+  },
+  "streamed_activation_dispatch_screen": {
+    "host": "Spiderbeetle",
+    "cap": 9,
+    "purpose": "Spiderbeetle 870/9 dispatch screen for fused routed activation packing with ordinary streaming at 2 GiB. This package contains the fused kernel.",
+    "package_sha256": "cd4bacd73faa6570e49c719d5d43546628fd5efc9f393e032e4344f7774928c8",
+    "runs": [
+      {
+        "arm": "ordinary",
+        "cap": 9,
+        "budget_mib": 2048,
+        "trace": true,
+        "fresh_s": 23.822444208,
+        "prefill_ms": 19682,
+        "decode_ms": 3733,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "resource_usage": {
+          "maximum resident set size": 528384000,
+          "page reclaims": 87219,
+          "page faults": 22760,
+          "block input operations": 0
+        },
+        "file_read_bytes": 0,
+        "activation_packing_dispatched": false,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 120681583,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 52997878,
+            "embedding": 67683705,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 35947374,
+            "attention": 17161448,
+            "ffn": 18757692,
+            "ple": 0,
+            "tail": 28234,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "activation",
+        "cap": 9,
+        "budget_mib": 2048,
+        "trace": true,
+        "fresh_s": 21.924868583,
+        "prefill_ms": 17329,
+        "decode_ms": 3917,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "resource_usage": {
+          "maximum resident set size": 405536768,
+          "page reclaims": 85731,
+          "page faults": 22884,
+          "block input operations": 0
+        },
+        "file_read_bytes": 0,
+        "activation_packing_dispatched": false,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 120562749,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 52888127,
+            "embedding": 67674622,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 28332957,
+            "attention": 13103983,
+            "ffn": 15184853,
+            "ple": 0,
+            "tail": 44121,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      }
+    ],
+    "advance": false
+  },
+  "parallel_file_staging_package_pilot": {
+    "host": "Spiderbeetle",
+    "cap": 9,
+    "purpose": "Wolfspider Nix Zig package on Spiderbeetle. Compare ordinary streaming, serial file-backed slots, and parallel file-backed slots at a 2 GiB expert budget. Screen nine outputs with host and Metal phase tracing, then compare 32 outputs without tracing.",
+    "package_sha256": "4505a8786507562b4aa024dd4e5063e7d0e5a22815155ac3b01f72e76cc55f41",
+    "runs": [
+      {
+        "arm": "ordinary",
+        "cap": 9,
+        "budget_mib": 2048,
+        "trace": true,
+        "fresh_s": 27.672464334,
+        "prefill_ms": 17630,
+        "decode_ms": 4049,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "resource_usage": {
+          "maximum resident set size": 328220672,
+          "page reclaims": 88980,
+          "page faults": 22348,
+          "block input operations": 0
+        },
+        "file_read_bytes": 0,
+        "parallel_batches": 0,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 132171249,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 52947059,
+            "embedding": 79224190,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 26792624,
+            "attention": 11970012,
+            "ffn": 14800809,
+            "ple": 0,
+            "tail": 21803,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "file",
+        "cap": 9,
+        "budget_mib": 2048,
+        "trace": true,
+        "fresh_s": 23.115439291999998,
+        "prefill_ms": 17174,
+        "decode_ms": 5211,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 240,
+        "mapped_batches": 240,
+        "hits": 585,
+        "misses": 1335,
+        "upload_bytes": 4483891200,
+        "pack_ns": 2435502000,
+        "directory_ns": 6529000,
+        "upload_ns": 16660000,
+        "route_select_ns": 2362773000,
+        "slot_prepare_ns": 1828000,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 240,
+        "resource_usage": {
+          "maximum resident set size": 405389312,
+          "page reclaims": 362804,
+          "page faults": 21092,
+          "block input operations": 0
+        },
+        "file_read_bytes": 4466119680,
+        "parallel_batches": 0,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 122142875,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 53333145,
+            "embedding": 68809730,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 28749957,
+            "attention": 14500818,
+            "ffn": 14223874,
+            "ple": 0,
+            "tail": 25265,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "parallel",
+        "cap": 9,
+        "budget_mib": 2048,
+        "trace": true,
+        "fresh_s": 20.714703458000002,
+        "prefill_ms": 17187,
+        "decode_ms": 2965,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 240,
+        "mapped_batches": 240,
+        "hits": 585,
+        "misses": 1335,
+        "upload_bytes": 4483891200,
+        "pack_ns": 1037768000,
+        "directory_ns": 3404000,
+        "upload_ns": 5333000,
+        "route_select_ns": 1740496000,
+        "slot_prepare_ns": 1033000,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 240,
+        "resource_usage": {
+          "maximum resident set size": 463765504,
+          "page reclaims": 362566,
+          "page faults": 21067,
+          "block input operations": 0
+        },
+        "file_read_bytes": 4466119680,
+        "parallel_batches": 236,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 121279874,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 53396901,
+            "embedding": 67882973,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 25634041,
+            "attention": 11797770,
+            "ffn": 13816733,
+            "ple": 0,
+            "tail": 19538,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "parallel",
+        "cap": 32,
+        "budget_mib": 2048,
+        "trace": false,
+        "fresh_s": 25.832881791000005,
+        "prefill_ms": 16680,
+        "decode_ms": 8541,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "resource_usage": {
+          "maximum resident set size": 447283200,
+          "page reclaims": 1032273,
+          "page faults": 20417,
+          "block input operations": 0
+        },
+        "file_read_bytes": 0,
+        "parallel_batches": 0,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 0,
+          "supported": 0,
+          "complete": 0,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 0,
+            "gpu": 0,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 0,
+            "embedding": 0,
+            "other": 0
+          },
+          "decode": {
+            "frames": 0,
+            "gpu": 0,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 0,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "file",
+        "cap": 32,
+        "budget_mib": 2048,
+        "trace": false,
+        "fresh_s": 27.848058625000007,
+        "prefill_ms": 15730,
+        "decode_ms": 11525,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "resource_usage": {
+          "maximum resident set size": 496730112,
+          "page reclaims": 1035050,
+          "page faults": 18627,
+          "block input operations": 0
+        },
+        "file_read_bytes": 0,
+        "parallel_batches": 0,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 0,
+          "supported": 0,
+          "complete": 0,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 0,
+            "gpu": 0,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 0,
+            "embedding": 0,
+            "other": 0
+          },
+          "decode": {
+            "frames": 0,
+            "gpu": 0,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 0,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "ordinary",
+        "cap": 32,
+        "budget_mib": 2048,
+        "trace": false,
+        "fresh_s": 28.383472542000007,
+        "prefill_ms": 15953,
+        "decode_ms": 11720,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "resource_usage": {
+          "maximum resident set size": 496746496,
+          "page reclaims": 86385,
+          "page faults": 22754,
+          "block input operations": 0
+        },
+        "file_read_bytes": 0,
+        "parallel_batches": 0,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 0,
+          "supported": 0,
+          "complete": 0,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 0,
+            "gpu": 0,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 0,
+            "embedding": 0,
+            "other": 0
+          },
+          "decode": {
+            "frames": 0,
+            "gpu": 0,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 0,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      }
+    ],
+    "advance": true,
+    "untraced_128": {
+      "host": "Spiderbeetle",
+      "cap": 9,
+      "purpose": "Two opposite-order untraced pairs at 870/128 on the same 2 GiB profile and checked frozen history. The 2% median decode gain fell below the 10% continued qualification screen.",
+      "package_sha256": "4505a8786507562b4aa024dd4e5063e7d0e5a22815155ac3b01f72e76cc55f41",
+      "runs": [
+        {
+          "arm": "ordinary",
+          "cap": 128,
+          "budget_mib": 2048,
+          "trace": false,
+          "fresh_s": 46.776286125,
+          "prefill_ms": 16378,
+          "decode_ms": 29867,
+          "exact_prompt": true,
+          "exact_output": true,
+          "layers": 0,
+          "mapped_batches": 0,
+          "hits": 0,
+          "misses": 0,
+          "upload_bytes": 0,
+          "pack_ns": 0,
+          "directory_ns": 0,
+          "upload_ns": 0,
+          "route_select_ns": 0,
+          "slot_prepare_ns": 0,
+          "standalone_projection_gpu_ns": 0,
+          "shared_frame_projections": 0,
+          "resource_usage": {
+            "maximum resident set size": 388857856,
+            "page reclaims": 84799,
+            "page faults": 26496,
+            "block input operations": 0
+          },
+          "file_read_bytes": 0,
+          "parallel_batches": 0,
+          "device_frame_metrics": {
+            "scope": "runtime_frame",
+            "enabled": 0,
+            "supported": 0,
+            "complete": 0,
+            "samples": 0,
+            "failures": 0,
+            "prefill": {
+              "frames": 0,
+              "gpu": 0,
+              "attention": 0,
+              "ffn": 0,
+              "ple": 0,
+              "tail": 0,
+              "embedding": 0,
+              "other": 0
+            },
+            "decode": {
+              "frames": 0,
+              "gpu": 0,
+              "attention": 0,
+              "ffn": 0,
+              "ple": 0,
+              "tail": 0,
+              "embedding": 0,
+              "other": 0
+            }
+          },
+          "slot_arena_attempts": 0,
+          "compiled_slot_uploads": 0,
+          "compiled_slot_upload_bytes": 0,
+          "peak_footprint_bytes": 1676070344
+        },
+        {
+          "arm": "parallel",
+          "cap": 128,
+          "budget_mib": 2048,
+          "trace": false,
+          "fresh_s": 43.998402666000004,
+          "prefill_ms": 14243,
+          "decode_ms": 29169,
+          "exact_prompt": true,
+          "exact_output": true,
+          "layers": 0,
+          "mapped_batches": 0,
+          "hits": 0,
+          "misses": 0,
+          "upload_bytes": 0,
+          "pack_ns": 0,
+          "directory_ns": 0,
+          "upload_ns": 0,
+          "route_select_ns": 0,
+          "slot_prepare_ns": 0,
+          "standalone_projection_gpu_ns": 0,
+          "shared_frame_projections": 0,
+          "resource_usage": {
+            "maximum resident set size": 447414272,
+            "page reclaims": 3805574,
+            "page faults": 16299,
+            "block input operations": 0
+          },
+          "file_read_bytes": 0,
+          "parallel_batches": 0,
+          "device_frame_metrics": {
+            "scope": "runtime_frame",
+            "enabled": 0,
+            "supported": 0,
+            "complete": 0,
+            "samples": 0,
+            "failures": 0,
+            "prefill": {
+              "frames": 0,
+              "gpu": 0,
+              "attention": 0,
+              "ffn": 0,
+              "ple": 0,
+              "tail": 0,
+              "embedding": 0,
+              "other": 0
+            },
+            "decode": {
+              "frames": 0,
+              "gpu": 0,
+              "attention": 0,
+              "ffn": 0,
+              "ple": 0,
+              "tail": 0,
+              "embedding": 0,
+              "other": 0
+            }
+          },
+          "slot_arena_attempts": 3810,
+          "compiled_slot_uploads": 18072,
+          "compiled_slot_upload_bytes": 60698787840,
+          "peak_footprint_bytes": 2351566304
+        },
+        {
+          "arm": "parallel",
+          "cap": 128,
+          "budget_mib": 2048,
+          "trace": false,
+          "fresh_s": 45.552818916999996,
+          "prefill_ms": 15801,
+          "decode_ms": 29197,
+          "exact_prompt": true,
+          "exact_output": true,
+          "layers": 0,
+          "mapped_batches": 0,
+          "hits": 0,
+          "misses": 0,
+          "upload_bytes": 0,
+          "pack_ns": 0,
+          "directory_ns": 0,
+          "upload_ns": 0,
+          "route_select_ns": 0,
+          "slot_prepare_ns": 0,
+          "standalone_projection_gpu_ns": 0,
+          "shared_frame_projections": 0,
+          "resource_usage": {
+            "maximum resident set size": 463667200,
+            "page reclaims": 3803034,
+            "page faults": 18137,
+            "block input operations": 0
+          },
+          "file_read_bytes": 0,
+          "parallel_batches": 0,
+          "device_frame_metrics": {
+            "scope": "runtime_frame",
+            "enabled": 0,
+            "supported": 0,
+            "complete": 0,
+            "samples": 0,
+            "failures": 0,
+            "prefill": {
+              "frames": 0,
+              "gpu": 0,
+              "attention": 0,
+              "ffn": 0,
+              "ple": 0,
+              "tail": 0,
+              "embedding": 0,
+              "other": 0
+            },
+            "decode": {
+              "frames": 0,
+              "gpu": 0,
+              "attention": 0,
+              "ffn": 0,
+              "ple": 0,
+              "tail": 0,
+              "embedding": 0,
+              "other": 0
+            }
+          },
+          "slot_arena_attempts": 3810,
+          "compiled_slot_uploads": 18072,
+          "compiled_slot_upload_bytes": 60698787840,
+          "peak_footprint_bytes": 2368572992
+        },
+        {
+          "arm": "ordinary",
+          "cap": 128,
+          "budget_mib": 2048,
+          "trace": false,
+          "fresh_s": 46.60770645900001,
+          "prefill_ms": 16324,
+          "decode_ms": 29686,
+          "exact_prompt": true,
+          "exact_output": true,
+          "layers": 0,
+          "mapped_batches": 0,
+          "hits": 0,
+          "misses": 0,
+          "upload_bytes": 0,
+          "pack_ns": 0,
+          "directory_ns": 0,
+          "upload_ns": 0,
+          "route_select_ns": 0,
+          "slot_prepare_ns": 0,
+          "standalone_projection_gpu_ns": 0,
+          "shared_frame_projections": 0,
+          "resource_usage": {
+            "maximum resident set size": 463749120,
+            "page reclaims": 82109,
+            "page faults": 27532,
+            "block input operations": 0
+          },
+          "file_read_bytes": 0,
+          "parallel_batches": 0,
+          "device_frame_metrics": {
+            "scope": "runtime_frame",
+            "enabled": 0,
+            "supported": 0,
+            "complete": 0,
+            "samples": 0,
+            "failures": 0,
+            "prefill": {
+              "frames": 0,
+              "gpu": 0,
+              "attention": 0,
+              "ffn": 0,
+              "ple": 0,
+              "tail": 0,
+              "embedding": 0,
+              "other": 0
+            },
+            "decode": {
+              "frames": 0,
+              "gpu": 0,
+              "attention": 0,
+              "ffn": 0,
+              "ple": 0,
+              "tail": 0,
+              "embedding": 0,
+              "other": 0
+            }
+          },
+          "slot_arena_attempts": 0,
+          "compiled_slot_uploads": 0,
+          "compiled_slot_upload_bytes": 0,
+          "peak_footprint_bytes": 1676168648
+        }
+      ]
+    },
+    "gpu_gap_trace": {
+      "host": "Spiderbeetle",
+      "cap": 9,
+      "purpose": "same-package Spiderbeetle 2 GiB file-slot staging screen",
+      "package_sha256": "4505a8786507562b4aa024dd4e5063e7d0e5a22815155ac3b01f72e76cc55f41",
+      "runs": [
+        {
+          "arm": "file",
+          "cap": 9,
+          "budget_mib": 2048,
+          "trace": true,
+          "fresh_s": 22.018509083,
+          "prefill_ms": 17093,
+          "decode_ms": 4373,
+          "exact_prompt": true,
+          "exact_output": true,
+          "layers": 240,
+          "mapped_batches": 240,
+          "hits": 585,
+          "misses": 1335,
+          "upload_bytes": 4483891200,
+          "pack_ns": 2155024000,
+          "directory_ns": 5839000,
+          "upload_ns": 13113000,
+          "route_select_ns": 1889193000,
+          "slot_prepare_ns": 1494000,
+          "standalone_projection_gpu_ns": 0,
+          "shared_frame_projections": 240,
+          "resource_usage": {},
+          "file_read_bytes": 4466119680,
+          "parallel_batches": 0,
+          "device_frame_metrics": {
+            "scope": "runtime_frame",
+            "enabled": 1,
+            "supported": 1,
+            "complete": 1,
+            "samples": 0,
+            "failures": 0,
+            "prefill": {
+              "frames": 1,
+              "gpu": 128621708,
+              "attention": 0,
+              "ffn": 0,
+              "ple": 0,
+              "tail": 52937970,
+              "embedding": 75683738,
+              "other": 0
+            },
+            "decode": {
+              "frames": 2,
+              "gpu": 28199415,
+              "attention": 14440058,
+              "ffn": 13721276,
+              "ple": 0,
+              "tail": 38081,
+              "embedding": 0,
+              "other": 0
+            }
+          },
+          "gpu_command_buffer_gap": {
+            "trace_sha256": "95117f14ec3e0552cd4362868968c816ae0e2db53070ac105156d148b9582ca2",
+            "observer_buffers": 1314,
+            "slot_buffers": 240,
+            "overlapping_buffers": 275,
+            "window_s": 4.301431875210255,
+            "tracked_gpu_active_s": 1.5753337889909744,
+            "between_tracked_gpu_buffers_s": 2.726098086219281
+          }
+        },
+        {
+          "arm": "parallel",
+          "cap": 9,
+          "budget_mib": 2048,
+          "trace": true,
+          "fresh_s": 20.395214375,
+          "prefill_ms": 17166,
+          "decode_ms": 2710,
+          "exact_prompt": true,
+          "exact_output": true,
+          "layers": 240,
+          "mapped_batches": 240,
+          "hits": 585,
+          "misses": 1335,
+          "upload_bytes": 4483891200,
+          "pack_ns": 1064357000,
+          "directory_ns": 3403000,
+          "upload_ns": 4732000,
+          "route_select_ns": 1462072000,
+          "slot_prepare_ns": 719000,
+          "standalone_projection_gpu_ns": 0,
+          "shared_frame_projections": 240,
+          "resource_usage": {},
+          "file_read_bytes": 4466119680,
+          "parallel_batches": 236,
+          "device_frame_metrics": {
+            "scope": "runtime_frame",
+            "enabled": 1,
+            "supported": 1,
+            "complete": 1,
+            "samples": 0,
+            "failures": 0,
+            "prefill": {
+              "frames": 1,
+              "gpu": 120632874,
+              "attention": 0,
+              "ffn": 0,
+              "ple": 0,
+              "tail": 52957669,
+              "embedding": 67675205,
+              "other": 0
+            },
+            "decode": {
+              "frames": 2,
+              "gpu": 28068498,
+              "attention": 13018487,
+              "ffn": 15026452,
+              "ple": 0,
+              "tail": 23559,
+              "embedding": 0,
+              "other": 0
+            }
+          },
+          "gpu_command_buffer_gap": {
+            "trace_sha256": "dcfc46415bd13c39055d728d86ccd422b451c0aefe5bb58ee297f2d3f3643844",
+            "observer_buffers": 1314,
+            "slot_buffers": 240,
+            "overlapping_buffers": 275,
+            "window_s": 2.643720583524555,
+            "tracked_gpu_active_s": 1.2591217090375721,
+            "between_tracked_gpu_buffers_s": 1.3845988744869828
+          }
+        }
+      ],
+      "gpu_gap_scope": "First slot gate/up command GPU start through last slot gate/up command GPU end. Active time is the union of observed valid command buffers in that window. Uncovered time can include host work, submission waits, and unobserved commands."
+    }
+  },
+  "slot_vectorized_activation_pack_m4_max": {
+    "scope": "Local M4 Max. Direct replay of the generated Metal gate/up, activation and down shaders. Same Q4_0 slots and FP32 input in both arms. Two warmups and ten alternating control/candidate layer pairs per shape. Each arm used the ordinary projection library and the safe activation library. The output counts are per invocation.",
+    "variants": {
+      "32x32x1": {
+        "down_input_fp32_words_equal": 64,
+        "down_output_fp32_words_equal": 64,
+        "median_gpu_ms": {
+          "scalar": 0.043624997488223016,
+          "packed": 0.04614583303919062
+        },
+        "pairs_gpu_ms": {
+          "scalar": [
+            0.043374995584599674,
+            0.04345833440311253,
+            0.0437916605733335,
+            0.04345833440311253,
+            0.043624997488223016,
+            0.043416672269813716,
+            0.043624997488223016,
+            0.04587500006891787,
+            0.04575001366902143,
+            0.04549999721348286
+          ],
+          "packed": [
+            0.04600000102072954,
+            0.04600000102072954,
+            0.044375003199093044,
+            0.0462916650576517,
+            0.04600000102072954,
+            0.04600000102072954,
+            0.04858332977164537,
+            0.04850000550504774,
+            0.04862499190494418,
+            0.048791669541969895
+          ]
+        }
+      },
+      "2816x704x1": {
+        "down_input_fp32_words_equal": 5632,
+        "down_output_fp32_words_equal": 22528,
+        "median_gpu_ms": {
+          "scalar": 0.2593750032247044,
+          "packed": 0.25960416678572074
+        },
+        "pairs_gpu_ms": {
+          "scalar": [
+            0.261875000433065,
+            0.2544999879319221,
+            0.25800000003073364,
+            0.2575833350419998,
+            0.25887500669341534,
+            0.26004166284110397,
+            0.26125001022592187,
+            0.2598749997559935,
+            0.26804168010130525,
+            0.258625004789792
+          ],
+          "packed": [
+            0.259708336670883,
+            0.2583333262009546,
+            0.25762499717529863,
+            0.25949999690055847,
+            0.2642083418322727,
+            0.478708345326595,
+            0.26050000451505184,
+            0.259000007645227,
+            0.2604999899631366,
+            0.2585833426564932
+          ]
+        }
+      },
+      "2816x704x4": {
+        "down_input_fp32_words_equal": 22528,
+        "down_output_fp32_words_equal": 90112,
+        "median_gpu_ms": {
+          "scalar": 0.8542291616322473,
+          "packed": 0.8566041651647538
+        },
+        "pairs_gpu_ms": {
+          "scalar": [
+            0.8512499916832894,
+            0.8541666611563414,
+            0.8545000018784776,
+            1.3268749898998067,
+            0.8555416716262698,
+            0.8541249990230426,
+            0.8551249920856208,
+            0.8499999967170879,
+            0.8542916621081531,
+            0.8524583245161921
+          ],
+          "packed": [
+            0.8566666656406596,
+            0.856166661833413,
+            0.8571249927626923,
+            0.8559166599297896,
+            0.8566250035073608,
+            0.8565833268221468,
+            0.8529583283234388,
+            0.8589999924879521,
+            0.8561249997001141,
+            0.8567500044591725
+          ]
+        }
+      }
+    },
+    "qualification": "The producer-fused variant changed FP32 words in the down input. Interleaving the activation columns preserved the inputs after unpacking but changed full-size down outputs. The contiguous four-value pack kept the existing down shader and matched every input and output word. It showed no gate-through-down timing gain, so it did not advance to a model timing run.",
+    "opt_in": "ANTFLY_INFERENCE_METAL_FUSED_SLOT_ACTIVATION=1",
+    "rejected_layout_controls_2816x704x1": {
+      "producer_fusion": {
+        "different_down_input_fp32_words": 767,
+        "different_down_output_fp32_words": 15232,
+        "max_abs_down_output_error": 2.384185791015625e-07
+      },
+      "interleaved_activation_rows": {
+        "different_down_input_fp32_words_after_inverse_permutation": 0,
+        "different_down_output_fp32_words": 13524,
+        "max_abs_down_output_error": 2.384185791015625e-07
+      }
+    }
+  },
+  "package_expert_range_staging_2gib": {
+    "host": "Spiderbeetle",
+    "cap": 9,
+    "purpose": "same-package Spiderbeetle 2 GiB streamed FP32 gate activation and file-slot staging screen",
+    "package_sha256": "56f3648b9cfc757f527696722c10d6f6e93d15b9ff6794805883e5ad49615542",
+    "runs": [
+      {
+        "arm": "ordinary",
+        "cap": 9,
+        "budget_mib": 2048,
+        "trace": true,
+        "fresh_s": 27.77787525,
+        "prefill_ms": 18039,
+        "decode_ms": 3881,
+        "exact_prompt": true,
+        "exact_output": true,
+        "matching_prefix": 9,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "resource_usage": {
+          "maximum resident set size": 380059648,
+          "page reclaims": 90337,
+          "page faults": 22319,
+          "block input operations": 0
+        },
+        "file_read_bytes": 0,
+        "parallel_batches": 0,
+        "expert_range_dispatches": 0,
+        "fused_activation_dispatches": 0,
+        "requested_dispatches_seen": true,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 120615874,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 52982998,
+            "embedding": 67632876,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 39782124,
+            "attention": 20308800,
+            "ffn": 19431988,
+            "ple": 0,
+            "tail": 41336,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "parallel",
+        "cap": 9,
+        "budget_mib": 2048,
+        "trace": true,
+        "fresh_s": 21.213862209,
+        "prefill_ms": 17314,
+        "decode_ms": 3321,
+        "exact_prompt": true,
+        "exact_output": true,
+        "matching_prefix": 9,
+        "layers": 240,
+        "mapped_batches": 240,
+        "hits": 585,
+        "misses": 1335,
+        "upload_bytes": 4483891200,
+        "pack_ns": 1254841000,
+        "directory_ns": 4438000,
+        "upload_ns": 7897000,
+        "route_select_ns": 1835099000,
+        "slot_prepare_ns": 1127000,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 240,
+        "resource_usage": {
+          "maximum resident set size": 389398528,
+          "page reclaims": 363188,
+          "page faults": 20933,
+          "block input operations": 0
+        },
+        "file_read_bytes": 4466119680,
+        "parallel_batches": 236,
+        "expert_range_dispatches": 0,
+        "fused_activation_dispatches": 0,
+        "requested_dispatches_seen": true,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 120553750,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 53132092,
+            "embedding": 67421658,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 25733541,
+            "attention": 11863344,
+            "ffn": 13848434,
+            "ple": 0,
+            "tail": 21763,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "expert-ranges",
+        "cap": 9,
+        "budget_mib": 2048,
+        "trace": true,
+        "fresh_s": 20.86374374999999,
+        "prefill_ms": 17205,
+        "decode_ms": 3054,
+        "exact_prompt": true,
+        "exact_output": true,
+        "matching_prefix": 9,
+        "layers": 240,
+        "mapped_batches": 240,
+        "hits": 585,
+        "misses": 1335,
+        "upload_bytes": 4483891200,
+        "pack_ns": 1030433000,
+        "directory_ns": 3636000,
+        "upload_ns": 5401000,
+        "route_select_ns": 1826548000,
+        "slot_prepare_ns": 1153000,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 240,
+        "resource_usage": {
+          "maximum resident set size": 447479808,
+          "page reclaims": 362565,
+          "page faults": 21240,
+          "block input operations": 0
+        },
+        "file_read_bytes": 4466119680,
+        "parallel_batches": 236,
+        "expert_range_dispatches": 236,
+        "fused_activation_dispatches": 0,
+        "requested_dispatches_seen": true,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 120869499,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 53128920,
+            "embedding": 67740579,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 27387416,
+            "attention": 12714565,
+            "ffn": 14649667,
+            "ple": 0,
+            "tail": 23184,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      }
+    ],
+    "best_candidate": "expert-ranges",
+    "screen_gain": 0.08039747064137308,
+    "advance_gain": 0.13
+  },
+  "package_parallel_rms_and_staging_2gib": {
+    "host": "Spiderbeetle",
+    "cap": 9,
+    "parallel_rms": true,
+    "advance_gain": 0.1,
+    "purpose": "same-package Spiderbeetle 2 GiB streamed parallel RMS and expert-range staging",
+    "package_sha256": "56f3648b9cfc757f527696722c10d6f6e93d15b9ff6794805883e5ad49615542",
+    "runs": [
+      {
+        "arm": "ordinary",
+        "cap": 9,
+        "budget_mib": 2048,
+        "trace": true,
+        "fresh_s": 21.364576708,
+        "prefill_ms": 18024,
+        "decode_ms": 2791,
+        "exact_prompt": true,
+        "exact_output": true,
+        "matching_prefix": 9,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "resource_usage": {
+          "maximum resident set size": 366493696,
+          "page reclaims": 86502,
+          "page faults": 22154,
+          "block input operations": 0
+        },
+        "file_read_bytes": 0,
+        "parallel_batches": 0,
+        "expert_range_dispatches": 0,
+        "fused_activation_dispatches": 0,
+        "requested_dispatches_seen": true,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 134616875,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 53481882,
+            "embedding": 81134993,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 28001457,
+            "attention": 15951105,
+            "ffn": 11989187,
+            "ple": 0,
+            "tail": 61165,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "parallel",
+        "cap": 9,
+        "budget_mib": 2048,
+        "trace": true,
+        "fresh_s": 20.175569208,
+        "prefill_ms": 17418,
+        "decode_ms": 2210,
+        "exact_prompt": true,
+        "exact_output": true,
+        "matching_prefix": 9,
+        "layers": 240,
+        "mapped_batches": 240,
+        "hits": 585,
+        "misses": 1335,
+        "upload_bytes": 4483891200,
+        "pack_ns": 1026232000,
+        "directory_ns": 3440000,
+        "upload_ns": 5275000,
+        "route_select_ns": 987429000,
+        "slot_prepare_ns": 1049000,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 240,
+        "resource_usage": {
+          "maximum resident set size": 405585920,
+          "page reclaims": 361259,
+          "page faults": 21277,
+          "block input operations": 0
+        },
+        "file_read_bytes": 4466119680,
+        "parallel_batches": 236,
+        "expert_range_dispatches": 0,
+        "fused_activation_dispatches": 0,
+        "requested_dispatches_seen": true,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 120247833,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 52840091,
+            "embedding": 67407742,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 39084750,
+            "attention": 23175945,
+            "ffn": 15836452,
+            "ple": 0,
+            "tail": 72353,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "expert-ranges",
+        "cap": 9,
+        "budget_mib": 2048,
+        "trace": true,
+        "fresh_s": 20.016783208,
+        "prefill_ms": 17180,
+        "decode_ms": 2235,
+        "exact_prompt": true,
+        "exact_output": true,
+        "matching_prefix": 9,
+        "layers": 240,
+        "mapped_batches": 240,
+        "hits": 585,
+        "misses": 1335,
+        "upload_bytes": 4483891200,
+        "pack_ns": 1021371000,
+        "directory_ns": 3591000,
+        "upload_ns": 5770000,
+        "route_select_ns": 1032258000,
+        "slot_prepare_ns": 1039000,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 240,
+        "resource_usage": {
+          "maximum resident set size": 447791104,
+          "page reclaims": 362546,
+          "page faults": 21049,
+          "block input operations": 0
+        },
+        "file_read_bytes": 4466119680,
+        "parallel_batches": 236,
+        "expert_range_dispatches": 236,
+        "fused_activation_dispatches": 0,
+        "requested_dispatches_seen": true,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 120909291,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 52957924,
+            "embedding": 67951367,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 26040832,
+            "attention": 13576553,
+            "ffn": 12393341,
+            "ple": 0,
+            "tail": 70938,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      }
+    ],
+    "fastest_control": "parallel",
+    "screen_gain": -0.011312217194570096
+  },
+  "wide_expert_range_host_replay": {
+    "host": "Spiderbeetle",
+    "control": "Two readers; one runs inline and the other runs in a persistent Python worker pool.",
+    "candidate": "Four readers; one runs inline and the other three run in a persistent Python worker pool.",
+    "fixture": "120 synthetic batches using actual Q4_0 checkpoint bytes across 30 layers. 4\u20138 distinct expert IDs per batch, sorted after sampling with Python random.Random(4117).",
+    "payload_bytes_per_run": 2408693760,
+    "method": "Warm all selected file ranges once. Use preadv directly into reusable host buffers, partitioning each batch over consecutive expert ranges. Exclude SHA-256 and input warming from timing.",
+    "sha256_packed_bytes": "27810bbaf6ded9aeb417f2838a70d98a5b66009f4e1e0d222c9b58a553b0405a",
+    "digest_equal_in_all_runs": true,
+    "runs": [
+      {
+        "readers": 2,
+        "total_ms": 113.351249,
+        "median_batch_ms": 0.918125
+      },
+      {
+        "readers": 4,
+        "total_ms": 96.777332,
+        "median_batch_ms": 0.8272705
+      },
+      {
+        "readers": 4,
+        "total_ms": 96.45513,
+        "median_batch_ms": 0.8289795
+      },
+      {
+        "readers": 2,
+        "total_ms": 113.018757,
+        "median_batch_ms": 0.9149585
+      },
+      {
+        "readers": 2,
+        "total_ms": 112.942583,
+        "median_batch_ms": 0.9095
+      },
+      {
+        "readers": 4,
+        "total_ms": 96.084746,
+        "median_batch_ms": 0.8249795
+      },
+      {
+        "readers": 4,
+        "total_ms": 96.200259,
+        "median_batch_ms": 0.827125
+      },
+      {
+        "readers": 2,
+        "total_ms": 112.910621,
+        "median_batch_ms": 0.9176455
+      }
+    ],
+    "median_total_ms": {
+      "2": 112.98067,
+      "4": 96.327695
+    },
+    "limits": "No Metal compute, command buffers, real route miss distribution or fresh process timing. The four-reader scope saves about 15% in the host read stage only; prior traced packing accounted for 1.021 s out of 2.235 s decode, so a 15% saving over all packing would recover about 0.15 s in that trace.",
+    "switch": "ANTFLY_INFERENCE_METAL_WIDE_EXPERT_RANGE_FILE_SLOT_STAGING=1",
+    "validation": "Two isolated Nix Zig scheduling tests exercised 2\u20138 misses, exact slot ordering, and joining outstanding readers on error. Packaged CLI test not run."
   }
 }

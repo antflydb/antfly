@@ -24,6 +24,7 @@ pub const test_sources = [_][]const u8{
     "enrichment_compute_test.zig",
     "kernel_owner_handoff_reopen_test.zig",
     "kernel_owner_legacy_terminal_test.zig",
+    "kernel_wal_owner.zig",
 };
 
 /// Exercise the same storage archive linked by serving and embedded consumers.
@@ -60,8 +61,12 @@ pub fn add(
         owner_imports.boundary_profile = if (index == 2) .enrichment else .owner;
         if (index == 2)
             owner_imports.configureEnrichment(b, module, true)
-        else
-            owner_imports.configureStorage(b, module, true);
+        else if (index == 1) {
+            // This suite drives the public API-key document route against a
+            // paused storage owner. Reuse the combined API/storage contracts.
+            owner_imports.configureStorageBenchmark(b, module);
+            module.addImport("antfly_lite_options", owner_imports.lite_options);
+        } else owner_imports.configureStorage(b, module, true);
         owner_imports.storage_boundary.configureProfile(module, true, true, owner_imports.boundary_profile);
         if (comptime index < 3) {
             const tests = @import("linked_tests.zig").add(b, .{
@@ -234,7 +239,7 @@ pub fn add(
     const handoff_tests = @import("linked_tests.zig").add(b, .{
         .name = "storage-owner-handoff-reopen-tests",
         .root_module = physical_module,
-        .filters = &.{ "storage owner handoff receipt survives shared-context hidden to public reopen", "storage owner Raft schema controls cross the checked archive", "storage owner native schema controls cross the checked archive", "storage owner durable catalog cold open", "storage owner legacy terminal resolution" },
+        .filters = &.{ "storage owner synced WAL append survives", "storage owner handoff receipt survives shared-context hidden to public reopen", "storage owner Raft schema controls cross the checked archive", "storage owner native schema controls cross the checked archive", "storage owner durable catalog cold open", "storage owner legacy terminal resolution" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     handoff_tests.executable.root_module.addObject(test_metadata.object);

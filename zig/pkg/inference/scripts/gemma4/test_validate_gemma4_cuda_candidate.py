@@ -669,7 +669,7 @@ class CandidateParityTest(unittest.TestCase):
         fixed_environment["runtime_environment"]["values"].update(
             {
                 "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "1",
-                "TERMITE_CUDA_DEQUANTIZE_QUANT_WEIGHTS": "0",
+                "ANTFLY_CUDA_DEQUANTIZE_QUANT_WEIGHTS": "0",
             }
         )
         runtime_identity = {
@@ -1032,7 +1032,7 @@ class CandidateParityTest(unittest.TestCase):
             "LD_LIBRARY_PATH": "/usr/local/cuda/lib64",
             "LD_PRELOAD": "/tmp/injected.so",
             "ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB": "1",
-            "TERMITE_GEN_STAGE_DEBUG": "1",
+            "ANTFLY_GEN_STAGE_DEBUG": "1",
             "CUDA_LAUNCH_BLOCKING": "1",
         }
         with mock.patch.dict(os.environ, ambient, clear=True):
@@ -1044,7 +1044,7 @@ class CandidateParityTest(unittest.TestCase):
         self.assertEqual("PCI_BUS_ID", environment["CUDA_DEVICE_ORDER"])
         self.assertNotIn("LD_PRELOAD", environment)
         self.assertNotIn("ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB", environment)
-        self.assertNotIn("TERMITE_GEN_STAGE_DEBUG", environment)
+        self.assertNotIn("ANTFLY_GEN_STAGE_DEBUG", environment)
         self.assertNotIn("CUDA_LAUNCH_BLOCKING", environment)
 
     def test_controlled_release_build_pins_binary_and_build_flags(self):

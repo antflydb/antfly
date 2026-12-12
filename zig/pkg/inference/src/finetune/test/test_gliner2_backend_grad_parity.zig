@@ -65,14 +65,14 @@
 //! Running
 //! ───────
 //!     zig build test-gliner2-backend-grad-parity
-//!     TERMITE_REQUIRE_CUDA_TESTS=1 zig build test-gliner2-backend-grad-parity \
+//!     ANTFLY_REQUIRE_CUDA_TESTS=1 zig build test-gliner2-backend-grad-parity \
 //!       -Dcuda=true -Dcuda-artifacts=sm89 -Doptimize=fast
 //!
 //! Skips (rather than fails) when Metal is not compiled in or no Metal device
 //! is present, matching the convention used by the `metal_compute.zig` audits.
-//! Set `TERMITE_REQUIRE_METAL_TESTS=1` in Metal CI to turn either condition into
+//! Set `ANTFLY_REQUIRE_METAL_TESTS=1` in Metal CI to turn either condition into
 //! a hard failure so a misconfigured runner cannot silently bypass this gate.
-//! `TERMITE_REQUIRE_CUDA_TESTS=1` provides the equivalent fail-closed CUDA gate.
+//! `ANTFLY_REQUIRE_CUDA_TESTS=1` provides the equivalent fail-closed CUDA gate.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -640,7 +640,7 @@ fn monotonicNowNs() u64 {
 }
 
 fn cudaParityTestSelected(name: []const u8) bool {
-    const filter = platform.env.getenv("TERMITE_CUDA_PARITY_TEST_FILTER") orelse return true;
+    const filter = platform.env.getenv("ANTFLY_CUDA_PARITY_TEST_FILTER") orelse return true;
     return filter.len == 0 or std.mem.indexOf(u8, name, filter) != null;
 }
 
@@ -822,7 +822,7 @@ fn runBackendGradParity(
     objective: gliner2_autodiff.GlinerObjective,
 ) !void {
     if (comptime !build_options.enable_metal) {
-        if (platform.env.getenvBoolDefault("TERMITE_REQUIRE_METAL_TESTS", false)) {
+        if (platform.env.getenvBoolDefault("ANTFLY_REQUIRE_METAL_TESTS", false)) {
             std.debug.print("FAIL [{s}]: Metal is required but this build has Metal disabled\n", .{label});
             return error.RequiredMetalBuildDisabled;
         }
@@ -830,7 +830,7 @@ fn runBackendGradParity(
         return error.SkipZigTest;
     }
     if (!metal_runtime.metalDeviceAvailable()) {
-        if (platform.env.getenvBoolDefault("TERMITE_REQUIRE_METAL_TESTS", false)) {
+        if (platform.env.getenvBoolDefault("ANTFLY_REQUIRE_METAL_TESTS", false)) {
             std.debug.print("FAIL [{s}]: Metal is required but no Metal device is available\n", .{label});
             return error.RequiredMetalDeviceUnavailable;
         }
@@ -1017,12 +1017,12 @@ fn runBackendGradParity(
 // it establishes the measured noise floor and proves the harness itself is not
 // manufacturing a difference.
 test "GLiNER2 backend grad parity: token objective backward matches native and Metal" {
-    if (platform.env.getenv("TERMITE_CUDA_PARITY_TEST_FILTER") != null) return error.SkipZigTest;
+    if (platform.env.getenv("ANTFLY_CUDA_PARITY_TEST_FILTER") != null) return error.SkipZigTest;
     try runBackendGradParity(std.testing.allocator, "token", .token);
 }
 
 test "GLiNER2 backend grad parity: span-start objective backward matches native and Metal" {
-    if (platform.env.getenv("TERMITE_CUDA_PARITY_TEST_FILTER") != null) return error.SkipZigTest;
+    if (platform.env.getenv("ANTFLY_CUDA_PARITY_TEST_FILTER") != null) return error.SkipZigTest;
     try runBackendGradParity(std.testing.allocator, "span-start", .span_start);
 }
 
@@ -1030,7 +1030,7 @@ test "GLiNER2 backend grad parity: span-start objective backward matches native 
 // exposed a large native-vs-Metal backward divergence; keep the strict
 // tolerance so this remains a regression gate for the fixed kernel path.
 test "GLiNER2 backend grad parity: gliner2-total-loss objective backward matches native and Metal" {
-    if (platform.env.getenv("TERMITE_CUDA_PARITY_TEST_FILTER") != null) return error.SkipZigTest;
+    if (platform.env.getenv("ANTFLY_CUDA_PARITY_TEST_FILTER") != null) return error.SkipZigTest;
     try runBackendGradParity(std.testing.allocator, "gliner2-total-loss", .gliner2_total_loss);
 }
 
@@ -1040,7 +1040,7 @@ fn runCudaGradParity(
     objective: gliner2_autodiff.GlinerObjective,
 ) !void {
     if (comptime !build_options.enable_cuda) {
-        if (platform.env.getenvBoolDefault("TERMITE_REQUIRE_CUDA_TESTS", false)) return error.RequiredCudaBuildDisabled;
+        if (platform.env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return error.RequiredCudaBuildDisabled;
         return error.SkipZigTest;
     }
     const config = gliner2_autodiff.GlinerAutodiffConfig{
@@ -1076,7 +1076,7 @@ fn runCudaGradParity(
         var store = try NativeStore.init(allocator, specs);
         defer store.deinit();
         var compute = cuda_compute.CudaCompute.init(allocator) catch |err| {
-            if (platform.env.getenvBoolDefault("TERMITE_REQUIRE_CUDA_TESTS", false)) return err;
+            if (platform.env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err;
             return error.SkipZigTest;
         };
         defer compute.deinit();
@@ -1174,7 +1174,7 @@ test "GLiNER2 CUDA gradient parity: full total-loss objective" {
 test "GLiNER2 CUDA packed DeBERTa attention forward and VJP match native" {
     if (!cudaParityTestSelected("attention")) return error.SkipZigTest;
     if (comptime !build_options.enable_cuda) {
-        if (platform.env.getenvBoolDefault("TERMITE_REQUIRE_CUDA_TESTS", false)) return error.RequiredCudaBuildDisabled;
+        if (platform.env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return error.RequiredCudaBuildDisabled;
         return error.SkipZigTest;
     }
 
@@ -1264,7 +1264,7 @@ test "GLiNER2 CUDA packed DeBERTa attention forward and VJP match native" {
     defer allocator.free(expected_backward);
 
     var cuda_compute_instance = cuda_compute.CudaCompute.init(allocator) catch |err| {
-        if (platform.env.getenvBoolDefault("TERMITE_REQUIRE_CUDA_TESTS", false)) return err;
+        if (platform.env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err;
         return error.SkipZigTest;
     };
     defer cuda_compute_instance.deinit();
@@ -1311,7 +1311,7 @@ test "GLiNER2 CUDA packed DeBERTa attention forward and VJP match native" {
 test "GLiNER2 CUDA compiled-device trainer updates resident LoRA weights" {
     if (!cudaParityTestSelected("compiled-update")) return error.SkipZigTest;
     if (comptime !build_options.enable_cuda) {
-        if (platform.env.getenvBoolDefault("TERMITE_REQUIRE_CUDA_TESTS", false)) return error.RequiredCudaBuildDisabled;
+        if (platform.env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return error.RequiredCudaBuildDisabled;
         return error.SkipZigTest;
     }
 
@@ -1330,7 +1330,7 @@ test "GLiNER2 CUDA compiled-device trainer updates resident LoRA weights" {
     var store = try NativeStore.init(allocator, specs);
     defer store.deinit();
     var compute = cuda_compute.CudaCompute.init(allocator) catch |err| {
-        if (platform.env.getenvBoolDefault("TERMITE_REQUIRE_CUDA_TESTS", false)) return err;
+        if (platform.env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err;
         return error.SkipZigTest;
     };
     defer compute.deinit();
@@ -1510,7 +1510,7 @@ test "GLiNER2 CUDA compiled-device trainer updates resident LoRA weights" {
 test "GLiNER2 CUDA checkpoint resume preserves resident AdamW trajectory" {
     if (!cudaParityTestSelected("checkpoint-resume")) return error.SkipZigTest;
     if (comptime !build_options.enable_cuda) {
-        if (platform.env.getenvBoolDefault("TERMITE_REQUIRE_CUDA_TESTS", false)) return error.RequiredCudaBuildDisabled;
+        if (platform.env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return error.RequiredCudaBuildDisabled;
         return error.SkipZigTest;
     }
 
@@ -1541,7 +1541,7 @@ test "GLiNER2 CUDA checkpoint resume preserves resident AdamW trajectory" {
         var store = try NativeStore.init(allocator, specs);
         defer store.deinit();
         var compute = cuda_compute.CudaCompute.init(allocator) catch |err| {
-            if (platform.env.getenvBoolDefault("TERMITE_REQUIRE_CUDA_TESTS", false)) return err;
+            if (platform.env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err;
             return error.SkipZigTest;
         };
         defer compute.deinit();
@@ -1651,13 +1651,13 @@ test "GLiNER2 CUDA checkpoint resume preserves resident AdamW trajectory" {
 test "GLiNER2 CUDA device training primitives: accumulation clipping norm and AdamW" {
     if (!cudaParityTestSelected("training-primitives")) return error.SkipZigTest;
     if (comptime !build_options.enable_cuda) {
-        if (platform.env.getenvBoolDefault("TERMITE_REQUIRE_CUDA_TESTS", false)) return error.RequiredCudaBuildDisabled;
+        if (platform.env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return error.RequiredCudaBuildDisabled;
         return error.SkipZigTest;
     }
 
     const allocator = std.testing.allocator;
     var compute = cuda_compute.CudaCompute.init(allocator) catch |err| {
-        if (platform.env.getenvBoolDefault("TERMITE_REQUIRE_CUDA_TESTS", false)) return err;
+        if (platform.env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err;
         return error.SkipZigTest;
     };
     defer compute.deinit();

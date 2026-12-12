@@ -190,8 +190,9 @@ break silently. The recurring traps:
   `graph_metric`, `traverse`), `fusion`, `rerank`, `graph`, and a `query` that only
   filters when retrievers are present. Write examples in that shape; the older
   top-level fields (`full_text_search`, `semantic_search`, `indexes`,
-  `merge_config`, `reranker`, `graph_queries`) still parse through v0.4 but no guide
-  should lead with them.
+  `filter_query`, `exclusion_query`, `merge_config`, `reranker`, `graph_queries`)
+  are deprecated v0.4 aliases and no guide should lead with them. Join
+  `right_filters` and context sources take `query` too.
 - Fusion is configured with `fusion: {method, weights, window_size, k}`. `method`
   is `rrf` (default) or `rsf`; `weights` are keyed by retriever name.
 - A `model` rerank stage takes `provider`, `field` (or `template`), `candidate_count` (the

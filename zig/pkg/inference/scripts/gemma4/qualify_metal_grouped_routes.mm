@@ -32,8 +32,11 @@ struct Plan {
       : runs(s.experts), forward(s.rows * s.top_k), inverse(forward.size()),
         tiles((forward.size() + s.tile_rows - 1) / s.tile_rows + s.experts) {}
 };
-static uint32_t matrixTiles(uint32_t count, Shape s) {
-  return count <= 8 ? 0 : (count + s.tile_rows - 1) / s.tile_rows;
+static bool tiledShortRuns() {
+  return getenv("ANTFLY_INFERENCE_METAL_TILED_SHORT_EXPERT_RUNS") != nullptr;
+}
+static uint32_t matrixTiles(uint32_t count, Shape s, uint32_t short_limit) {
+  return count <= short_limit ? 0 : (count + s.tile_rows - 1) / s.tile_rows;
 }
 static void cpuPlan(const uint32_t *ids, Shape s, Plan &out) {
   std::array<uint32_t, 128> counts{}, cursors{};
@@ -45,9 +48,10 @@ static void cpuPlan(const uint32_t *ids, Shape s, Plan &out) {
   }
   for (unsigned e = 0; e < s.experts; ++e)
     if (counts[e] == 0) order[active++] = e;
+  const uint32_t short_limit = tiledShortRuns() ? 0 : 8;
   uint32_t start = 0, tile = 0;
   for (auto e : order) {
-    auto n = counts[e], tiles = matrixTiles(n, s);
+    auto n = counts[e], tiles = matrixTiles(n, s, short_limit);
     out.runs[e] = {start, n, tile, tiles};
     for (unsigned t = 0; t < tiles; ++t)
       out.tiles[tile + t] = {e, t * s.tile_rows};
@@ -103,7 +107,9 @@ static void trial(id<MTLDevice> device, id<MTLCommandQueue> queue,
                   id<MTLComputePipelineState> compact,
                   id<MTLComputePipelineState> scatter,
                   id<MTLComputePipelineState> gather,
-                  id<MTLComputePipelineState> weightedScatter, const Words &ids,
+                  id<MTLComputePipelineState> weightedScatter,
+                  id<MTLComputePipelineState> scatterBaseline,
+                  id<MTLComputePipelineState> scatterFixed, const Words &ids,
                   Shape s, const char *name) {
   const auto bytes = ids.size() * sizeof(uint32_t);
   auto shared = [&](size_t n) {
@@ -298,6 +304,33 @@ static void trial(id<MTLDevice> device, id<MTLCommandQueue> queue,
         "scatter order");
   check(!memcmp(groupedWeights.contents, expectedWeights.data(), bytes),
         "grouped weights");
+  if (scatterFixed) {
+    constexpr uint32_t width = 64;
+    auto updates = shared(ids.size() * width * sizeof(float));
+    auto baseline = shared(s.rows * width * sizeof(float));
+    auto fixed = shared(baseline.length);
+    auto values = static_cast<float *>(updates.contents);
+    for (size_t i = 0; i < updates.length / sizeof(float); ++i)
+      values[i] = float(int(i % 53) - 26) / 23.f;
+    const uint32_t params[] = {s.rows, uint32_t(ids.size()), width, 1};
+    auto reduction = [queue commandBuffer];
+    auto encode = [&](id<MTLComputePipelineState> state, id<MTLBuffer> output) {
+      auto e = [reduction computeCommandEncoder];
+      [e setComputePipelineState:state];
+      id<MTLBuffer> buffers[] = {baseline, updates, scatterTable, groupedWeights, output};
+      for (unsigned i = 0; i < 5; ++i)
+        [e setBuffer:buffers[i] offset:0 atIndex:i];
+      [e setBytes:params length:sizeof(params) atIndex:5];
+      [e dispatchThreads:MTLSizeMake(s.rows * width, 1, 1) threadsPerThreadgroup:threads];
+      [e endEncoding];
+    };
+    encode(scatterBaseline, baseline);
+    encode(scatterFixed, fixed);
+    [reduction commit];
+    [reduction waitUntilCompleted];
+    check(!reduction.error && !memcmp(baseline.contents, fixed.contents, baseline.length),
+          "fixed-eight post-scatter output");
+  }
 }
 int main(int argc, const char **argv) {
   @autoreleasepool {
@@ -317,8 +350,23 @@ int main(int argc, const char **argv) {
       return 1;
     }
     source = [@"#include <metal_stdlib>\nusing namespace metal;\n" stringByAppendingString:source];
+    const char *scatter_path = getenv("ANTFLY_ROUTE_BENCH_SCATTER_SOURCE");
+    if (scatter_path) {
+      auto scatter_source = [NSString stringWithContentsOfFile:@(scatter_path)
+                                                       encoding:NSUTF8StringEncoding
+                                                          error:&error];
+      check(scatter_source != nil, "scatter source");
+      source = [source stringByAppendingString:scatter_source];
+      source = [source stringByAppendingString:@"\n#define ANTFLY_FIXED_EIGHT_ROUTE_SCATTER 1\n"];
+      source = [source stringByAppendingString:[scatter_source
+          stringByReplacingOccurrencesOfString:@"termite_moe_scatter_add"
+                                     withString:@"qualify_fixed_eight_route_scatter"]];
+    }
+    auto options = [MTLCompileOptions new];
+    if (tiledShortRuns())
+      options.preprocessorMacros = @{@"ANTFLY_TILED_SHORT_EXPERT_RUNS" : @1};
     auto library = [device newLibraryWithSource:source
-                                        options:nil
+                                        options:options
                                           error:&error];
     if (!library) {
       fprintf(stderr, "%s\n", error.localizedDescription.UTF8String);
@@ -329,6 +377,11 @@ int main(int argc, const char **argv) {
     auto scatter = pipeline(device, library, @"scatter_sorted_routes"),
          gather = pipeline(device, library, @"gather_expert_inputs"),
          weightedScatter = pipeline(device, library, @"prepare_eight_route_scatter");
+    id<MTLComputePipelineState> scatterBaseline = nil, scatterFixed = nil;
+    if (scatter_path) {
+      scatterBaseline = pipeline(device, library, @"termite_moe_scatter_add");
+      scatterFixed = pipeline(device, library, @"qualify_fixed_eight_route_scatter");
+    }
     if (const char *ready = getenv("ANTFLY_ROUTE_BENCH_READY")) {
       std::ofstream(ready).put('1');
       if (const char *go = getenv("ANTFLY_ROUTE_BENCH_GO")) {
@@ -357,14 +410,17 @@ int main(int argc, const char **argv) {
           seen[id] = true;
         }
       }
-      trial(device, queue, index, compact, scatter, gather, weightedScatter, ids,
+      trial(device, queue, index, compact, scatter, gather, weightedScatter, scatterBaseline, scatterFixed, ids,
             {uint32_t(ids.size() / 8), 128, 8, 32}, "recorded");
     } else {
-      for (uint32_t rows : {1u, 29u, 128u, 166u, 896u, 1875u})
+      const std::vector<uint32_t> shapes = getenv("ANTFLY_ROUTE_BENCH_PILOT")
+          ? std::vector<uint32_t>{1u, 166u, 896u}
+          : std::vector<uint32_t>{1u, 29u, 128u, 166u, 896u, 1875u};
+      for (uint32_t rows : shapes)
         for (bool skew : {false, true}) {
           Shape s{rows, 128, 8, 32};
           trial(device, queue, index, compact, scatter, gather, weightedScatter,
-                fixture(s, skew), s, skew ? "skew" : "uniform");
+                scatterBaseline, scatterFixed, fixture(s, skew), s, skew ? "skew" : "uniform");
         }
     }
   }

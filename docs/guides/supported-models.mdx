@@ -146,11 +146,23 @@ selection and the supported checkpoint format.
 | Family | Verified with |
 |---|---|
 | Gemma 3 | `unsloth/gemma-3-4b-it-GGUF` |
-| Gemma 4 | Dense `ggml-org/gemma-4-E4B-it-GGUF` Q4_0; `google/gemma-4-E4B-it-qat-q4_0-gguf`; exact 26B-A4B Q4_0 on Metal and CUDA SM89 |
+| Gemma 4 | Dense `ggml-org/gemma-4-E4B-it-GGUF` Q4_0; `google/gemma-4-E4B-it-qat-q4_0-gguf`; `google/gemma-4-12B-it-qat-q4_0-gguf` on CUDA GB10; exact 26B-A4B Q4_0 on Metal and CUDA SM89 |
 | Llama 3.x | `unsloth/Llama-3.2-1B-Instruct-GGUF` |
 | Qwen3 (dense) | `unsloth/Qwen3-1.7B-GGUF` |
 
 Text generation works with the decoder artifacts listed above. Multimodal generation is available when the bundle contains a compatible Antfly Gemma 3 projector or a supported Gemma 4 CLIP projector: Gemma 3 accepts images, while Gemma 4 projector metadata can enable images, audio, or both. The projector is opened only when a request contains media, so the same bundle keeps serving text-only requests without projector execution.
+
+For a transcript, `POST /ai/v1/read` accepts a video data URI in its `audio` field and reads the soundtrack. With the 12B CUDA model it had 7.5% word error rate on H.264/AAC and 6.9% on VP8/Opus across 16 clean English clips from one speaker.
+
+For 12B video transcription through `POST /ai/v1/generate`, send the original MP4 or WebM bytes in a `media` part with `mime_type` set to `audio/mp4` or `audio/webm` when only the dialogue matters. This reads the soundtrack directly. Send `video/mp4` or `video/webm` for questions that also depend on the frames. On the same clips, the generation soundtrack route had 6.1% word error rate for AAC and 5.8% for Opus with the following prompt.
+
+```text
+Transcribe the speech in its original language. Return only the words spoken. If there is no intelligible speech, return [NO_SPEECH].
+```
+
+Joint 12B frame-and-audio generation can report silence on spoken clips, including H.264/AAC. The 26B-A4B projector supports visual frames only. Choose an audio-capable checkpoint for dialogue.
+
+The GB10 results include supported codec checks, silent video behavior and the text benchmark settings. [12B qualification on GB10](https://github.com/antflydb/antfly/blob/main/zig/pkg/inference/scripts/gemma4/qualification/gemma4-12b-gb10-20261209.md)
 
 Gemma 4 26B-A4B accepts only the exact Q4_0 layout it was built for, on Metal or on a CUDA GPU with the required resident kernels and a 16 GiB inference envelope. Other geometries are rejected at load time. [Gemma 4 26B-A4B serving](https://github.com/antflydb/antfly/blob/main/docs/design/inference/gemma4-a4b.md) covers memory headroom, the CUDA load pipeline, and prepared expert packs.
 
@@ -171,7 +183,7 @@ Rejected with HTTP 400 before any load. Some of these do not merely fail; they w
 | Mistral / Mixtral | Loads with zero missing tensors, then argmaxes to token 0 on every step on both backends. The prompt tokenizes correctly, so the fault is in the forward pass. |
 | Phi | The mapping works for the separate-projection layout, but Phi-3 GGUFs fuse `attn_qkv` and `ffn_up` and report 257 missing tensors. |
 | BitNet | Loads and generates, then degenerates into repetition. |
-| Gemma 4 12B unified exports | The unified layout has unresolved required weights. Gemma 4 E4B uses a different dense layout and remains compatible. |
+| Gemma 4 artifacts declaring `gemma4_unified` or `gemma4_unified_text` | These layouts have unresolved required weights. Google’s 12B QAT GGUF decoder declares `gemma4` and uses a separate audio and vision projector. |
 | DeepSeek V4 (`deepseek4`) | Loads and resolves all 1328 tensors, then panics on a shape mismatch in the grouped output projection. llama.cpp runs the same file, so this is ours to fix. |
 | `qwen35`, `qwen3next`, `qwen35moe` | Hybrid linear attention; the GGUF `ssm_*` tensors have no mapping. |
 | `falcon`, `opt`, `bloom` | Recognized by name only: no tensor mapping and no runtime. |

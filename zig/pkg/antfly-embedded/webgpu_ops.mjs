@@ -15,11 +15,11 @@
 
 // WebGPU compute shader dispatch for unified antfly.wasm.
 //
-// Adapted from termite-zig/web/webgpu-ops.js for non-bundler usage.
+// Adapted from pkg/inference/web/webgpu-ops.js for non-bundler usage.
 // Shaders are loaded via fetch() relative to this module's URL.
 //
 // Provides implementations for the extern "webgpu" imports declared in
-// termite's src/ops/wasm_extern.zig. Heavy ops (matmul, attention) are
+// the inference runtime's src/ops/wasm_extern.zig. Heavy ops (matmul, attention) are
 // dispatched to GPU compute shaders; WASM SIMD handles everything else.
 
 const TILE = 16;

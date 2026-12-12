@@ -21,7 +21,7 @@ const program = @import("../../native_program.zig");
 
 pub const source_0 =
     program.join(&.{
-        \\           TERMITE_MSL_ABI_BF16_GATE_UP_MATRIX(termite_apply_bf16_gate_up_mm_m64_n32_vec4) "\n"
+        \\           ANTFLY_MSL_ABI_BF16_GATE_UP_MATRIX(antfly_apply_bf16_gate_up_mm_m64_n32_vec4) "\n"
         \\
         ,
         program.metal(program.render(
@@ -33,14 +33,14 @@ pub const source_0 =
             \\        // scalar staging. Float4 shared storage guarantees alignment.
             \\        bool full=(p.in_dim&3u)==0u&&row0+64u<=p.rows&&col0+32u<=p.out_dim&&k0+32u<=p.in_dim;
             \\        if(full){
-            \\            termite_bf16_matrix_stage_input_vec4(x, a, p, row0, k0, tid);
+            \\            antfly_bf16_matrix_stage_input_vec4(x, a, p, row0, k0, tid);
             \\            for(uint i=uint(tid);i<256u;i+=256u){
             \\                uint c=i/8u,k=(i%8u)*4u;
             \\                ushort4 gb=*reinterpret_cast<device const ushort4 *>(wg+(col0+c)*p.in_dim+k0+k);
             \\                ushort4 ub=*reinterpret_cast<device const ushort4 *>(wu+(col0+c)*p.in_dim+k0+k);
             \\                float4 gv=as_type<float4>(uint4(gb)<<16u),uv=as_type<float4>(uint4(ub)<<16u);
             \\                uint j=(k/8u*4u+c/8u)*64u+k%8u*8u+c%8u;
-            \\                TERMITE_FOR_UNROLL(uint q=0u;q<4u;q++){g[j+q*8u]=gv[q];u[j+q*8u]=uv[q];}
+            \\                ANTFLY_FOR_UNROLL(uint q=0u;q<4u;q++){g[j+q*8u]=gv[q];u[j+q*8u]=uv[q];}
             \\            }
             \\        }else{
             \\{{bf16_gate_up_scalar_stage}}
@@ -48,7 +48,7 @@ pub const source_0 =
             \\
         , metal_phases.phases)),
 
-        \\           TERMITE_MSL_BF16_GATE_UP_MMA
+        \\           ANTFLY_MSL_BF16_GATE_UP_MMA
         \\
         ,
         program.metal(
@@ -56,7 +56,7 @@ pub const source_0 =
             \\
         ),
 
-        \\           TERMITE_MSL_BF16_GATE_UP_PUBLISH
+        \\           ANTFLY_MSL_BF16_GATE_UP_PUBLISH
         \\
         ,
         program.metal(
@@ -64,7 +64,7 @@ pub const source_0 =
             \\
         ),
 
-        \\           TERMITE_MSL_ABI_BF16_GATE_UP_MATRIX(termite_apply_bf16_gate_up_mm_m64_n32) "\n"
+        \\           ANTFLY_MSL_ABI_BF16_GATE_UP_MATRIX(antfly_apply_bf16_gate_up_mm_m64_n32) "\n"
         \\
         ,
         program.metal(program.render(
@@ -78,7 +78,7 @@ pub const source_0 =
             \\
         , metal_phases.phases)),
 
-        \\           TERMITE_MSL_BF16_GATE_UP_MMA
+        \\           ANTFLY_MSL_BF16_GATE_UP_MMA
         \\
         ,
         program.metal(
@@ -86,7 +86,7 @@ pub const source_0 =
             \\
         ),
 
-        \\           TERMITE_MSL_BF16_GATE_UP_PUBLISH
+        \\           ANTFLY_MSL_BF16_GATE_UP_PUBLISH
         \\
         ,
         program.metal(

@@ -29,8 +29,8 @@ extern "C" __global__ void antfly_argmax_rows_f32_partials(
     const unsigned tid = threadIdx.x;
     __shared__ float best_values[256];
     __shared__ unsigned best_indices[256];
-#define TERMITE_ARGMAX_SCAN_START (begin + tid)
-#define TERMITE_ARGMAX_SUPPRESS
+#define ANTFLY_ARGMAX_SCAN_START (begin + tid)
+#define ANTFLY_ARGMAX_SUPPRESS
 #include "../kernels/scalar_argmax_fold.cuh"
     if (tid == 0) {
         const unsigned slot = blockIdx.y * gridDim.x + blockIdx.x;

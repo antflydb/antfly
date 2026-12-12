@@ -81,9 +81,9 @@ fn retrieval(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.An
             takeUniqueValue(args, &generator_json, arg);
         } else if (std.mem.eql(u8, arg, "--max-internal-iterations")) {
             takeUniqueValue(args, &iterations_arg, arg);
-        } else if (std.mem.eql(u8, arg, "--semantic-search")) {
+        } else if (std.mem.eql(u8, arg, "--semantic") or std.mem.eql(u8, arg, "--semantic-search")) {
             takeUniqueValue(args, &semantic_search, arg);
-        } else if (std.mem.eql(u8, arg, "--full-text-search")) {
+        } else if (std.mem.eql(u8, arg, "--text") or std.mem.eql(u8, arg, "--full-text-search")) {
             takeUniqueValue(args, &full_text_search, arg);
         } else if (std.mem.eql(u8, arg, "--indexes") or std.mem.eql(u8, arg, "-i")) {
             takeUniqueValue(args, &indexes_str, arg);
@@ -137,7 +137,7 @@ fn retrieval(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.An
     if (table_name == null and web_connection == null) cli.argumentError("--table or --web-search-connection is required", .{});
     if (table_name == null and (semantic_search != null or full_text_search != null or indexes_str != null or fields_str != null or reranker_json != null or pruner_json != null)) cli.argumentError("database search options require --table", .{});
     const intent_only = semantic_search == null and full_text_search == null;
-    if (intent_only and prompt == null) cli.argumentError("provide --intent, --semantic-search, or --full-text-search", .{});
+    if (intent_only and prompt == null) cli.argumentError("provide --intent, --semantic, or --text", .{});
     const iterations = try parseIterations(iterations_arg orelse if (intent_only or web_connection != null) "8" else "0");
     if ((intent_only or web_connection != null) and iterations == 0) cli.argumentError("--intent without a query requires positive --max-internal-iterations", .{});
     const query_text = prompt orelse semantic_search orelse full_text_search orelse "";
@@ -373,9 +373,9 @@ fn research(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.Ant
             takeUniqueValue(args, &context_json, arg);
         } else if (std.mem.eql(u8, arg, "--generator")) {
             takeUniqueValue(args, &generator_json, arg);
-        } else if (std.mem.eql(u8, arg, "--full-text-search")) {
+        } else if (std.mem.eql(u8, arg, "--text") or std.mem.eql(u8, arg, "--full-text-search")) {
             takeUniqueValue(args, &full_text_search, arg);
-        } else if (std.mem.eql(u8, arg, "--semantic-search")) {
+        } else if (std.mem.eql(u8, arg, "--semantic") or std.mem.eql(u8, arg, "--semantic-search")) {
             takeUniqueValue(args, &semantic_search, arg);
         } else if (std.mem.eql(u8, arg, "--indexes") or std.mem.eql(u8, arg, "-i")) {
             takeUniqueValue(args, &indexes_str, arg);

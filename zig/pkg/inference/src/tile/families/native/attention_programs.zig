@@ -18,7 +18,7 @@ pub const source_0 = @import("antfly_tile").native_attention.cudaOnlineRow64();
 const program = @import("../../native_program.zig");
 pub const page_body = (@import("antfly_tile").layout.PageTable{ .unit = .token_bases }).native(.{ .wide = false, .page_size = "p.page_size", .block_count = "p.block_count" });
 pub const metal_page = struct {
-    pub const source_0 = program.metal("inline uint termite_attention_page_token(device const uint *block_table, constant termite_metal_paged_attention_params &p, uint logical_token) {\n" ++ page_body ++ "}\n");
+    pub const source_0 = program.metal("inline uint antfly_attention_page_token(device const uint *block_table, constant antfly_metal_paged_attention_params &p, uint logical_token) {\n" ++ page_body ++ "}\n");
 };
 
 const tile = @import("antfly_tile");

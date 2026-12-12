@@ -79,7 +79,7 @@ pub fn plan(config: *const model.Config, prepared: *const processor.PreparedBatc
     const tokens = try mul(admitted.batch, prepared.sequence_length);
     const transient = try mul(tokens, @max(try mul(12, h), try mul(3, i)));
     const relative = try mul(4, try mul(e.max_position_embeddings, h));
-    const attention_workspace: usize = if (options.backend == .cuda) (if (options.experimental_bf16_encoder) @import("../../ops/cuda/gliner25_bf16_attention.zig").workspace_limit else @import("../../ops/cuda/gliner25_fp32_attention.zig").workspace_limit) else 0;
+    const attention_workspace: usize = if (options.backend == .cuda) (if (options.experimental_bf16_encoder) @import("../../ops/cuda/families/gliner/gliner25_bf16_attention.zig").workspace_limit else @import("../../ops/cuda/families/gliner/gliner25_fp32_attention.zig").workspace_limit) else 0;
     const reduced_staging = if (options.experimental_bf16_encoder) try mul(try mul(tokens, @max(h, i)), 2) else 0;
     const activation_bytes = try add(try add(try add(try mul(try add(transient, relative), 4), admitted.routed_bytes), attention_workspace), reduced_staging);
     // One metadata upload may overlap its staging buffer. Mask and relative

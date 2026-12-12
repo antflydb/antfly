@@ -72,12 +72,12 @@ def trace_summary(path, required, paired=False):
     for i, b in enumerate(buffers):
         for j, e in enumerate(b["encoders"]):
             for name, width, *_ in e["dispatches"]:
-                if name == "termite_q6_k_get_rows":
+                if name == "antfly_q6_k_get_rows":
                     chunks.append((i, width))
                 if "moe_route_select" in name:
                     selector_rows[width] += 1
                 if (
-                    name == "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1"
+                    name == "antfly_q6_k_linear_1x_reduce_nbodd_nr4_nsg1"
                     and width == 65536
                     and selector_rows[166] == 30
                 ):
@@ -136,7 +136,7 @@ def trace_summary(path, required, paired=False):
                 ),
                 "q4_0_routed_short_pair",
                 "q4_0_f32_grouped_projection_32x64",
-                "termite_moe_scatter_add",
+                "antfly_moe_scatter_add",
             )
             cursor = 0
             for stage in required_stages:
@@ -158,7 +158,7 @@ def trace_summary(path, required, paired=False):
                 for n in names
             ):
                 group = names[0] if len(set(names)) == 1 else "mixed_expert_projection"
-            elif set(names) == {"termite_moe_scatter_add"}:
+            elif set(names) == {"antfly_moe_scatter_add"}:
                 group = "expert_scatter"
             else:
                 continue

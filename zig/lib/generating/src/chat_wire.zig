@@ -25,7 +25,7 @@ const ToolCall = generating.ToolCall;
 
 pub const ChatWireFlavor = enum {
     openai_compatible,
-    termite_native,
+    antfly_native,
 };
 
 pub const ChatRequestOptions = struct {
@@ -196,7 +196,7 @@ fn appendContentPartJson(
             try out.appendSlice(alloc, "}}");
         },
         .media => |media| switch (flavor) {
-            .termite_native => {
+            .antfly_native => {
                 try appendMediaContentPartJson(alloc, out, media);
             },
             .openai_compatible => {
@@ -271,7 +271,7 @@ fn appendJsonString(
 
 test "shared chat wire normalizes nullable tools and rejects invalid tool shapes" {
     const a = std.testing.allocator;
-    for ([_]ChatWireFlavor{ .openai_compatible, .termite_native }) |flavor| {
+    for ([_]ChatWireFlavor{ .openai_compatible, .antfly_native }) |flavor| {
         const body = try chatRequestJsonWithOptionsAlloc(a, "m", &.{}, flavor, .{ .tools_json = "null" });
         defer a.free(body);
         const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
@@ -307,14 +307,14 @@ test "shared chat wire preserves image detail and native media content" {
         .{ .image_url = .{ .url = "https://example.com/image.png", .detail = "high" } },
         .{ .media = .{ .mime_type = "image/png", .data = "iVBORw0KGgo=" } },
     } } }};
-    for ([_]ChatWireFlavor{ .openai_compatible, .termite_native }) |flavor| {
+    for ([_]ChatWireFlavor{ .openai_compatible, .antfly_native }) |flavor| {
         const body = try chatRequestJsonAlloc(a, "vision", &messages, flavor);
         defer a.free(body);
         const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
         defer parsed.deinit();
         const parts = parsed.value.object.get("messages").?.array.items[0].object.get("content").?.array.items;
         try std.testing.expectEqualStrings("high", parts[0].object.get("image_url").?.object.get("detail").?.string);
-        if (flavor == .termite_native) {
+        if (flavor == .antfly_native) {
             try std.testing.expectEqualStrings("iVBORw0KGgo=", parts[1].object.get("data").?.string);
         } else {
             try std.testing.expectEqualStrings("data:image/png;base64,iVBORw0KGgo=", parts[1].object.get("image_url").?.object.get("url").?.string);

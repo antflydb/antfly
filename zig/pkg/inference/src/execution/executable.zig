@@ -531,6 +531,7 @@ test "prepared physical workspace is declared once reused and owned by its frame
     functions.assignedKernelWorkspace = ScratchKernel.requirement;
     functions.runAssignedKernel = ScratchKernel.run;
     functions.implementation_table = &vtable; // Explicit fixture physical-program opt-in.
+    functions.physicalTensorView = fixturePhysicalView;
     vtable.kernels = &functions;
     cb.vtable = &vtable;
     var graph = ml.graph.Graph.init(a);
@@ -643,6 +644,7 @@ test "prepared physical transfer protocol binds download and upload storage with
     var functions = table.kernels.?.*;
     functions.writePhysicalFloat32 = Probe.upload;
     functions.implementation_table = &table; // Explicit fixture physical-program opt-in.
+    functions.physicalTensorView = fixturePhysicalView;
     table.kernels = &functions;
     var cb = context.computeBackend();
     cb.vtable = &table;
@@ -813,6 +815,7 @@ test "prepared auxiliary planes reuse primary lifetimes and survive frame retire
     functions.assignedKernelAuxiliaries = SavedKernel.requirement;
     functions.runAssignedKernel = SavedKernel.run;
     functions.implementation_table = &vtable; // Explicit fixture physical-program opt-in.
+    functions.physicalTensorView = fixturePhysicalView;
     vtable.kernels = &functions;
     cb.vtable = &vtable;
     var graph = ml.graph.Graph.init(a);
@@ -2160,6 +2163,7 @@ test "prepared physical warm capacity excludes measured allocator padding" {
     kernels.physical_storage_policy = &physical_policy;
     var table = original_backend.vtable.*;
     kernels.implementation_table = &table; // Explicit fixture physical-program opt-in.
+    kernels.physicalTensorView = fixturePhysicalView;
     table.kernels = &kernels;
     const cb = ops.ComputeBackend{ .ptr = original_backend.ptr, .vtable = &table };
 
@@ -4546,7 +4550,7 @@ test "prepared Metal F32 MPS projection uses the assigned graph output" {
         extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
         extern "c" fn unsetenv([*:0]const u8) c_int;
     };
-    const enable_mps = "TERMITE_METAL_ENABLE_DENSE_MPS_LINEAR";
+    const enable_mps = "ANTFLY_METAL_ENABLE_DENSE_MPS_LINEAR";
     const previous = if (std.c.getenv(enable_mps)) |value| try a.dupeSentinel(u8, std.mem.span(value), 0) else null;
     defer if (previous) |value| {
         _ = Env.setenv(enable_mps, value.ptr, 1);
@@ -5202,4 +5206,14 @@ test "planned Metal shared transpose publishes two assigned dot outputs" {
     defer a.free(matrix);
     try std.testing.expectEqual(@as(usize, 91), matrix.len);
     for (matrix, 0..) |value, i| try std.testing.expectEqual(rows[2][(i % 13) * 7 + i / 13], value);
+}
+
+/// Fixture tables opt into Native physical programs by naming themselves as
+/// their kernels' implementation_table. Bind their tensor views to that table
+/// only; any other table remains a foreign execution scope.
+fn fixturePhysicalView(ctx: *anyopaque, request: ops.physical_storage.View) anyerror!?ops.CT {
+    const table = request.storage.backend.vtable;
+    const kernels = table.kernels orelse return error.ForeignPhysicalExecutionScope;
+    if (kernels.implementation_table != @as(?*const anyopaque, @ptrCast(table))) return error.ForeignPhysicalExecutionScope;
+    return @import("../ops/native_compute.zig").physicalTensorViewForTestTable(ctx, request, table);
 }

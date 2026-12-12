@@ -765,7 +765,7 @@ const Forward = struct {
             // GLiDE questions are independent, including their convolution
             // history and DeltaNet state. A previous row must never leak in.
             state.reset();
-            const out = (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.qwen35LinearCore(cb, state, .{
+            const out = (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.gatedDeltaLinearCore(cb, state, .{
                 .destination = @as(?CT, destination),
                 // This row's QKV projection has no readers after its prefix
                 // convolution; the chunk workspace may consume that storage.
@@ -862,7 +862,7 @@ const Forward = struct {
             defer cb.free(destination);
             // Every row starts from a zero history.
             state.reset();
-            const out = (try metal_compute_mod.MetalCompute.qwen35LinearCore(cb, state, .{
+            const out = (try metal_compute_mod.MetalCompute.gatedDeltaLinearCore(cb, state, .{
                 .destination = @as(?CT, destination),
                 .mixed = mixed_row,
                 .z = z_row,

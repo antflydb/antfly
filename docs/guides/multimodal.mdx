@@ -155,7 +155,7 @@ can retrieve matching images:
 
 ```bash
 antfly query --table product_catalog \
-  --semantic-search "brown leather jacket with zipper" \
+  --semantic "brown leather jacket with zipper" \
   --indexes visual_search \
   --fields "name,description,image_url" \
   --limit 10
@@ -208,7 +208,7 @@ A description of the sound finds it:
 
 ```bash
 antfly query --table sound_library \
-  --semantic-search "rain on a tin roof" \
+  --semantic "rain on a tin roof" \
   --indexes sound_search \
   --fields "title,clip_url" \
   --limit 10

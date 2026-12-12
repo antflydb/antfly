@@ -16,8 +16,8 @@
 // TensorProto data extraction and dtype mapping.
 //
 // Converts ONNX TensorProto data fields (raw_data, float_data, etc.)
-// into usable f32 slices for the termite constant pool, and maps
-// ONNX data types to termite DType.
+// into usable f32 slices for the graph constant pool, and maps
+// ONNX data types to graph DType.
 
 const std = @import("std");
 const data = @import("onnx_data").tensor;
@@ -41,8 +41,8 @@ pub const TensorData = struct {
     }
 };
 
-/// Map ONNX DataType to termite DType.
-pub fn onnxDTypeToTermite(dt: DataType) !DType {
+/// Map ONNX DataType to graph DType.
+pub fn onnxDTypeToGraphDType(dt: DataType) !DType {
     return switch (dt) {
         .float32 => .f32,
         .float16 => .f16,
@@ -58,9 +58,9 @@ pub fn onnxDTypeToTermite(dt: DataType) !DType {
     };
 }
 
-/// Build a termite Shape from ONNX tensor dims and data type.
+/// Build a graph Shape from ONNX tensor dims and data type.
 pub fn tensorShape(tensor: *const TensorProto) !Shape {
-    const dtype = try onnxDTypeToTermite(tensor.data_type);
+    const dtype = try onnxDTypeToGraphDType(tensor.data_type);
     if (tensor.dims.len > 8) return error.TooManyDimensions;
     var dims: [8]i64 = @splat(0);
     for (tensor.dims, 0..) |d, i| dims[i] = d;
@@ -84,15 +84,15 @@ pub const extractNativeBytesWithExternal = data.extractNativeBytesWithExternal;
 
 // ── Tests ────────────────────────────────────────────────────────────
 
-test "onnxDTypeToTermite" {
-    try std.testing.expectEqual(DType.f32, try onnxDTypeToTermite(.float32));
-    try std.testing.expectEqual(DType.f16, try onnxDTypeToTermite(.float16));
-    try std.testing.expectEqual(DType.bf16, try onnxDTypeToTermite(.bfloat16));
-    try std.testing.expectEqual(DType.f64, try onnxDTypeToTermite(.float64));
-    try std.testing.expectEqual(DType.i8, try onnxDTypeToTermite(.int8));
-    try std.testing.expectEqual(DType.i16, try onnxDTypeToTermite(.int16));
-    try std.testing.expectEqual(DType.i32, try onnxDTypeToTermite(.int32));
-    try std.testing.expectEqual(DType.i64, try onnxDTypeToTermite(.int64));
+test "onnxDTypeToGraphDType" {
+    try std.testing.expectEqual(DType.f32, try onnxDTypeToGraphDType(.float32));
+    try std.testing.expectEqual(DType.f16, try onnxDTypeToGraphDType(.float16));
+    try std.testing.expectEqual(DType.bf16, try onnxDTypeToGraphDType(.bfloat16));
+    try std.testing.expectEqual(DType.f64, try onnxDTypeToGraphDType(.float64));
+    try std.testing.expectEqual(DType.i8, try onnxDTypeToGraphDType(.int8));
+    try std.testing.expectEqual(DType.i16, try onnxDTypeToGraphDType(.int16));
+    try std.testing.expectEqual(DType.i32, try onnxDTypeToGraphDType(.int32));
+    try std.testing.expectEqual(DType.i64, try onnxDTypeToGraphDType(.int64));
 }
 
 test "extractFloat32 from raw_data int8" {
@@ -177,13 +177,13 @@ test "tensorShape with non-f32 dtype" {
     try std.testing.expectEqual(@as(u8, 2), shape.rank());
 }
 
-test "onnxDTypeToTermite rejects unsupported types" {
-    try std.testing.expectError(error.UnsupportedDType, onnxDTypeToTermite(.undefined));
+test "onnxDTypeToGraphDType rejects unsupported types" {
+    try std.testing.expectError(error.UnsupportedDType, onnxDTypeToGraphDType(.undefined));
 }
 
-test "onnxDTypeToTermite u8 and bool" {
-    try std.testing.expectEqual(DType.u8, try onnxDTypeToTermite(.uint8));
-    try std.testing.expectEqual(DType.bool_, try onnxDTypeToTermite(.bool_));
+test "onnxDTypeToGraphDType u8 and bool" {
+    try std.testing.expectEqual(DType.u8, try onnxDTypeToGraphDType(.uint8));
+    try std.testing.expectEqual(DType.bool_, try onnxDTypeToGraphDType(.bool_));
 }
 
 test "numElements with dynamic dim" {
@@ -372,8 +372,8 @@ test "extractFloat32WithExternal reads whole file" {
     const values = [_]f32{ 1.5, 2.5, 3.5, 4.5 };
     const raw = std.mem.sliceAsBytes(&values);
     const base_dir = "/tmp";
-    const file_name = "termite_onnx_ext_test.bin";
-    const full_path = "/tmp/termite_onnx_ext_test.bin";
+    const file_name = "antfly_onnx_ext_test.bin";
+    const full_path = "/tmp/antfly_onnx_ext_test.bin";
     try writeTestFile(full_path, raw);
     defer removeTestFile(full_path);
 
@@ -414,8 +414,8 @@ test "extractFloat32WithExternal honors offset and length" {
     @memcpy(composed[16 + payload.len ..], &trailer);
 
     const base_dir = "/tmp";
-    const file_name = "termite_onnx_ext_offset.bin";
-    const full_path = "/tmp/termite_onnx_ext_offset.bin";
+    const file_name = "antfly_onnx_ext_offset.bin";
+    const full_path = "/tmp/antfly_onnx_ext_offset.bin";
     try writeTestFile(full_path, &composed);
     defer removeTestFile(full_path);
 
@@ -518,7 +518,7 @@ test "extractFloat32WithExternal rejects absolute location" {
 test "extractFloat32WithExternal missing file errors" {
     const allocator = std.testing.allocator;
     var entries = [_]proto.ExternalDataEntry{
-        .{ .key = "location", .value = "does_not_exist_termite_onnx_test.bin" },
+        .{ .key = "location", .value = "does_not_exist_antfly_onnx_test.bin" },
     };
     var dims = [_]i64{1};
     const tensor = TensorProto{

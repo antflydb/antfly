@@ -16,7 +16,7 @@
 //! Qualified native program instances and specialization exports.
 
 pub const source_0 =
-    \\extern "C" __global__ void termite_attention_f32_block(ANTFLY_CUDA_DENSE_ATTENTION_PARAMS) {
+    \\extern "C" __global__ void antfly_attention_f32_block(ANTFLY_CUDA_DENSE_ATTENTION_PARAMS) {
     \\    constexpr bool Local = false;
     \\    const unsigned int radius = 0u;
     \\#include "../kernels/block_local_attention.cuh"
@@ -27,7 +27,7 @@ pub const source_0 =
 // Historical local-attention symbol; the numerical body belongs to the
 // same static full/local block program as the ordinary attention export.
 pub const source_1 =
-    \\extern "C" __global__ void termite_laya_local_attention_f32(
+    \\extern "C" __global__ void antfly_laya_local_attention_f32(
     \\    float* dst,
     \\    const float* q,
     \\    const float* k,

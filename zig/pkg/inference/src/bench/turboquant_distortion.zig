@@ -208,7 +208,7 @@ fn parseArgs(init: std.process.Init) !Config {
 
 fn printUsage() void {
     std.debug.print(
-        \\Usage: termite-turboquant-distortion-bench [options]
+        \\Usage: antfly-inference-turboquant-distortion-bench [options]
         \\  --samples N
         \\  --num-kv-heads N
         \\  --head-dim 64|128

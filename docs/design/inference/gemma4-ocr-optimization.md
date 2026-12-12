@@ -64,7 +64,7 @@ the last prompt consumer.
 
 ## Singleton-invariant Q4 cohort dispatch
 
-`TERMITE_METAL_Q4_0_BATCH_INVARIANT=1` uses the singleton MMV pipeline and
+`ANTFLY_METAL_Q4_0_BATCH_INVARIANT=1` uses the singleton MMV pipeline and
 reduction geometry for Q4_0 F32 projections with two through eight rows, while
 dispatching the actual rows. Row-dependent portfolio/JIT routes are bypassed.
 Fused gate/up keeps its singleton arithmetic. Attention and FFN tails must also
@@ -82,7 +82,7 @@ The following switches default off and are independently measurable:
 
 | Switch | Behavior and constraints |
 | --- | --- |
-| `TERMITE_METAL_Q4_0_BATCH_FUSED_TAILS` | With invariant dispatch, project all rows then use one singleton norm/residual threadgroup per row: two dispatches per cohort. Optional F16 projection keeps per-row fallback. |
+| `ANTFLY_METAL_Q4_0_BATCH_FUSED_TAILS` | With invariant dispatch, project all rows then use one singleton norm/residual threadgroup per row: two dispatches per cohort. Optional F16 projection keeps per-row fallback. |
 | `ANTFLY_GEMMA4_METAL_OCR_BATCH_QKV` | Reuse prepared Q + paired K/V scratch for eligible zero-bias Q4 slots, avoiding row-packing copies. Other formats keep the canonical route. |
 | `ANTFLY_GEMMA4_METAL_OCR_REUSE_CARRIERS` | Cache private buffers by semantic role at four-row capacity; grow by width, retaining old storage through live views. Frame dependency tracking orders overwrites. Differential diagnostics disable reuse. |
 | `ANTFLY_GEMMA4_METAL_OCR_HEAD_FRAME` | After the backbone, group eligible quantized heads in one additional frame using actual one-row norm/full-logit operations, GPU packing and suppressed argmax. Dense/final singleton heads retain the legacy route. No approximate head or shared-weight head kernel. |
@@ -152,11 +152,11 @@ Experimental controls and eligibility remain explicit:
 | Controls | Contract |
 | --- | --- |
 | `ANTFLY_GEMMA4_MTP_LONG_CONTEXT_FRAME` | Canonical one-token hidden/choice recovery beyond the sliding window; retain the existing fallback when unavailable. |
-| `TERMITE_METAL_ENABLE_GEMMA4_MTP_VERIFY_{INPUT,TAIL}_FRAME` | Extend eligible dense 2–4-token verification frames to embedding/PLE and readout. Corresponding `DISABLE` switches override enables; other shapes/families retain existing behavior. |
+| `ANTFLY_METAL_ENABLE_GEMMA4_MTP_VERIFY_{INPUT,TAIL}_FRAME` | Extend eligible dense 2–4-token verification frames to embedding/PLE and readout. Corresponding `DISABLE` switches override enables; other shapes/families retain existing behavior. |
 | `ANTFLY_GEMMA4_MTP_SEED_CACHED_TARGET` | Trusted recovery hidden/choice pair only; fixed K=2, resident greedy, final hidden, constant position, adaptive K and deferred recovery disabled. Original full-corpus lane failed paragraph parity; remains off. |
-| `ANTFLY_GEMMA4_MTP_ENABLE_MASKED_EMBEDDING` + `TERMITE_METAL_ENABLE_GEMMA4_MTP_CLUSTER_HEAD` | GPU centroid/cluster/candidate scoring for the assistant; target still verifies with its full vocabulary head. Unsupported layouts retain fallback. |
-| `TERMITE_METAL_ENABLE_GEMMA4_MTP_HEAD_REPLAY` | Replay only the clustered drafter-head commands; buffer/layout/dtype/weight changes invalidate the template. Released slots drop cached bindings. |
-| `TERMITE_METAL_ENABLE_GEMMA4_MTP_HEAD_FRAME` | Append clustered-head scoring to the assistant frame before its scalar boundary; preserve caller ownership of an empty frame afterward. |
+| `ANTFLY_GEMMA4_MTP_ENABLE_MASKED_EMBEDDING` + `ANTFLY_METAL_ENABLE_GEMMA4_MTP_CLUSTER_HEAD` | GPU centroid/cluster/candidate scoring for the assistant; target still verifies with its full vocabulary head. Unsupported layouts retain fallback. |
+| `ANTFLY_METAL_ENABLE_GEMMA4_MTP_HEAD_REPLAY` | Replay only the clustered drafter-head commands; buffer/layout/dtype/weight changes invalidate the template. Released slots drop cached bindings. |
+| `ANTFLY_METAL_ENABLE_GEMMA4_MTP_HEAD_FRAME` | Append clustered-head scoring to the assistant frame before its scalar boundary; preserve caller ownership of an empty frame afterward. |
 | `ANTFLY_GEMMA4_MTP_RECOVERY_CHOICE_ONLY` | Skip unused recovery snapshots; retain them when an activation is needed. |
 
 The target's vocabulary head is already Q8_0. The formerly attributed BF16
@@ -168,11 +168,11 @@ must use actual checkpoint/dispatch evidence.
 The separate matrix opt-in batches QKV/FFN/PLE/head projections while retaining
 per-page attention, RoPE and frame-local F32/F16 KV suffix publication.
 `ANTFLY_GEMMA4_METAL_BATCHED_Q4_FFN=1` exposes the FFN route independently;
-`TERMITE_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN=1` overrides either enable.
-`TERMITE_METAL_ENABLE_Q4_0_SHORT_ROWS_SPECIALIZED=1` selects exact-column
+`ANTFLY_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN=1` overrides either enable.
+`ANTFLY_METAL_ENABLE_Q4_0_SHORT_ROWS_SPECIALIZED=1` selects exact-column
 two-/three-row F32 kernels; existing small-batch/wide disables override it,
 and other row counts/formats retain fallback. Short matrix RMS uses parallel
-reduction at eligible widths; `TERMITE_METAL_DISABLE_SMALL_ROWS_NORM_REDUCE=1`
+reduction at eligible widths; `ANTFLY_METAL_DISABLE_SMALL_ROWS_NORM_REDUCE=1`
 restores prior selection. An isolated kernel gain does not qualify OCR output.
 
 `ANTFLY_GEMMA4_METAL_OCR_EAGER=1` selects the compatibility path for diagnosis.
@@ -196,10 +196,10 @@ restores each layer. These are mutually exclusive, add readbacks/work and cannot
 qualify throughput. Scoped `ANTFLY_GEMMA4_METAL_OCR_CANONICAL_{QKV,PLE,TAIL}`
 rollbacks are diagnostic alternatives, not a parity guarantee. Canonical tail
 rollback is incompatible with differential modes. Use
-`TERMITE_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN=1` to override matrix FFN enables;
+`ANTFLY_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN=1` to override matrix FFN enables;
 setting an enable to zero alone does not isolate that work.
 `ANTFLY_GEMMA4_METAL_OCR_CONFIRM_EOS=1` checks the same reserved KV position;
-it does not validate earlier history. `TERMITE_METAL_TRACE_GEMMA4_OCR_STOP=1`
+it does not validate earlier history. `ANTFLY_METAL_TRACE_GEMMA4_OCR_STOP=1`
 traces its choices. All diagnostics/rollbacks default off.
 
 Stage sampling and allocation probes run separately from throughput. Baseline

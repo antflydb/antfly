@@ -28,14 +28,14 @@ fi
 # device visibility, driver/library paths, and caller memory/admission limits.
 for antfly_a100_name in \
   "${!ANTFLY_INFERENCE_CUDA_@}" "${!ANTFLY_CUDA_@}" \
-  "${!TERMITE_CUDA_@}" "${!antfly_cuda_@}" "${!TERMITE_GEMMA4_@}"; do
+  "${!antfly_cuda_@}" "${!ANTFLY_GEMMA4_@}"; do
   case "$antfly_a100_name" in
     # Memory ceilings remain caller-owned even when they have a CUDA prefix.
     *_BUDGET_*|*_MAX_MB|*_CACHE_MB|*_MAX_BUFFERS|*_WORKSPACE_MB) continue ;;
   esac
   if [[ -n "$antfly_a100_name" ]]; then unset "$antfly_a100_name"; fi
 done
-unset TERMITE_DISABLE_PAGED_KV
+unset ANTFLY_DISABLE_PAGED_KV
 
 antfly_a100_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$antfly_a100_script_dir/gemma4_e4b_a100.env"

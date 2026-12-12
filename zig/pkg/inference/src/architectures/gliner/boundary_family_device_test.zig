@@ -40,7 +40,7 @@ const admission_memory = @import("../../runtime/tier/memory.zig");
 const Control = @import("../../execution_control.zig").InferenceExecutionControl;
 const HardCancellationWatchdog = @import("../../hard_cancellation_watchdog.zig").HardCancellationWatchdog;
 
-const disable_fused_ffn_env = "TERMITE_METAL_DISABLE_GLINER_BOUNDARY_FUSED_FFN";
+const disable_fused_ffn_env = "ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_FUSED_FFN";
 extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern fn unsetenv(name: [*:0]const u8) c_int;
 

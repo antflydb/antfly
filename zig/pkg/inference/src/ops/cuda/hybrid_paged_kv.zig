@@ -195,7 +195,7 @@ pub const Cache = struct {
             try owner.fit(@intCast(i), self.full.planes(i));
         }
         if (try owner.finish()) {
-            self.full.device.free(self.ctx);
+            _ = try self.full.device.freeChecked(self.ctx);
             if (owner.plan.mode != .snapkv) self.full.device = match.region(owner.workspace.ptr, owner.workspace.len);
             self.full.shared = true;
         }
@@ -257,19 +257,16 @@ pub const Cache = struct {
         const end = pending.append.next_tokens;
         const bytes = (end - start) * self.row_bytes;
         try buffer.validateRegions(3, .{ source.key, source.value, selected.device }, .{ bytes, bytes, selected.device.len }, .{ 2, 2, 2 }, 2);
-        if (visit.group == .full and selected.shared) {
-            const owner = &self.matching.?;
-            if (owner.plan.mode == .snapkv) {
-                const dest = owner.snapPlanes(visit.slot);
-                try buffer.validateRegions(4, .{ source.key, source.value, dest.key, dest.value }, .{ bytes, bytes, dest.key.len, dest.value.len }, .{ 2, 2, 2, 2 }, 2);
-                return .{ .pending = pending, .bank = selected, .start = start, .end = end };
-            }
-            pending.submitted = true;
-            errdefer pending.failed = true;
-            try owner.expand(visit.slot, @intCast(start), 0);
-            try owner.append(visit.slot, source, @intCast(start), @intCast(end - start), 0);
+        if (self.selectedHistory(visit)) |owner| {
+            const dest = owner.snapPlanes(visit.slot);
+            try buffer.validateRegions(4, .{ source.key, source.value, dest.key, dest.value }, .{ bytes, bytes, dest.key.len, dest.value.len }, .{ 2, 2, 2, 2 }, 2);
         }
         return .{ .pending = pending, .bank = selected, .start = start, .end = end };
+    }
+
+    fn fittedHistory(self: *Cache, visit: Visit) ?*match.Cache {
+        if (visit.group != .full or !self.full.shared or self.matching.?.plan.mode == .snapkv) return null;
+        return &self.matching.?;
     }
 
     /// Sources must stay live until the ordered batch is committed or aborted.
@@ -278,7 +275,9 @@ pub const Cache = struct {
         const write = try self.prepareWrite(visit, source);
         write.pending.submitted = true;
         errdefer write.pending.failed = true;
-        if (write.bank.shared) {
+        if (self.fittedHistory(visit)) |owner| {
+            try owner.append(visit.slot, source, @intCast(write.start), @intCast(write.end - write.start), 0);
+        } else if (write.bank.shared) {
             const dest = try self.writeView(visit, &write.pending.append);
             const offset = (write.start - dest.position_offset) * self.row_bytes;
             const n = (write.end - write.start) * self.row_bytes;
@@ -294,7 +293,12 @@ pub const Cache = struct {
         const destination = try self.writeView(visit, &write.pending.append);
         write.pending.submitted = true;
         errdefer write.pending.failed = true;
-        try program.appendStaged(self.ctx, destination, device_page_ids, source, write.start - destination.position_offset, self.row_bytes);
+        if (self.fittedHistory(visit)) |owner| {
+            // Publish the packed suffix first, then expand it with the prefix
+            // into the same dense view used by attention.
+            try owner.append(visit.slot, source, @intCast(write.start), @intCast(write.end - write.start), 0);
+            try owner.expand(visit.slot, @intCast(write.end), 0);
+        } else try program.appendStaged(self.ctx, destination, device_page_ids, source, write.start - destination.position_offset, self.row_bytes);
         write.finish(visit.slot);
         return destination;
     }
@@ -341,7 +345,10 @@ pub const Cache = struct {
         if (visit.slot >= selected.written.len) return error.InvalidKvRange;
         if (pending.failed) return error.KvAppendFailed;
         if (!selected.written[visit.slot]) return error.KvVisitNotWritten;
-        if (selected.shared and self.selectedHistory(visit) == null) try self.matching.?.expand(visit.slot, @intCast(pending.append.next_tokens), 0);
+        if (self.fittedHistory(visit)) |owner| {
+            errdefer pending.failed = true;
+            try owner.expand(visit.slot, @intCast(pending.append.next_tokens), 0);
+        }
         return self.writeView(visit, &pending.append);
     }
 

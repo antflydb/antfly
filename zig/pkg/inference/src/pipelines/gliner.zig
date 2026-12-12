@@ -2103,8 +2103,8 @@ fn dedupEntitiesByLabelText(alloc: std.mem.Allocator, entities: *std.ArrayListUn
 }
 
 fn glinerPipelineProfileEnabled() bool {
-    return platform.env.getenvBool("TERMITE_GLINER_PROFILE") or
-        platform.env.getenvBool("TERMITE_GLINER_PIPELINE_PROFILE");
+    return platform.env.getenvBool("ANTFLY_GLINER_PROFILE") or
+        platform.env.getenvBool("ANTFLY_GLINER_PIPELINE_PROFILE");
 }
 
 fn glinerProfileNowNs() u128 {

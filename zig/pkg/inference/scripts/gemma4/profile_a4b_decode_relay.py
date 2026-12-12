@@ -103,7 +103,7 @@ async def measure(hosts, local_index, known_hosts, steps, worker_code, coalesce_
             for link in links:
                 link.cancel()
             await asyncio.gather(*links, return_exceptions=True)
-        ids, first, _ = results[-1]
+        ids, first, _, _ = results[-1]
         if ids != list(range(1, steps + 2)):
             raise ValueError("incorrect final tokens")
         for proc in workers:

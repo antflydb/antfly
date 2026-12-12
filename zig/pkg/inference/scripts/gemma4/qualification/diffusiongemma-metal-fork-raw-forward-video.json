@@ -23,5 +23,17 @@
   "fresh_process_s": 841.97,
   "returncode": 0,
   "stdout_sha256": "cb9bebb1ed07dbe8f34e0e0221bbc5932ced9a7002e50fe22117f9bc2bee31f9",
-  "stderr_sha256": "082bee72910bbd3a5fbca57765f1964b468c126c79c9a9480cd576566f40ace0"
+  "stderr_sha256": "082bee72910bbd3a5fbca57765f1964b468c126c79c9a9480cd576566f40ace0",
+  "wolfspider_quiet_pair_attempt": {
+    "native_sha256": "56f3648b9cfc757f527696722c10d6f6e93d15b9ff6794805883e5ad49615542",
+    "fork_sha256": "3e6f295ad2e80d14fc44be1686eec606cdb26ba8bf288bbc1429124889541ed6",
+    "warm_model_read_s": 132.07998370798305,
+    "native_fresh_s_to_termination": 1500.227415625006,
+    "native_exit": -15,
+    "prompt_tokens": 307,
+    "first_commit_observed": false,
+    "fork_launched": false,
+    "peak_process_memory_bytes": null,
+    "interpretation": "The native forward-video process reached the 1500-second screen limit. No paired latency or output comparison was obtained."
+  }
 }

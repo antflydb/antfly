@@ -56,7 +56,7 @@ const boundary_intrinsics = [_]Spelling{
     .{ .metal = "sin", .cuda = "sinf" },
     .{ .metal = "pow", .cuda = "powf" },
     .{ .metal = "fabs", .cuda = "fabsf" },
-    .{ .metal = "termite_erf_approx", .cuda = "erff" },
+    .{ .metal = "antfly_erf_approx", .cuda = "erff" },
     .{ .metal = "device", .cuda = "" },
 };
 
@@ -154,7 +154,7 @@ test "shared boundary bodies retain backend admission and arithmetic policies" {
     try std.testing.expect(std.mem.indexOf(u8, metal, "case 55u:") != null);
     try std.testing.expect(std.mem.indexOf(u8, cuda, "case 42u:") == null);
     try std.testing.expect(std.mem.indexOf(u8, cuda, "erff(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, metal, "termite_erf_approx(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, metal, "antfly_erf_approx(") != null);
     inline for (owners) |Owner| {
         const source = try Owner.render(std.testing.allocator);
         defer std.testing.allocator.free(source);
@@ -257,7 +257,7 @@ const boundary_common_prefix =
     \\        uint qi=b*C+p.dims[4]+q, off=qi*2u*D;
     \\        out[gid]=a0[ci*D+d]*(1.0f+a1[off+d])+a1[off+D+d]; break;
     \\    }
-    \\    case 16u: { float x=a0[gid];out[gid]=0.5f*x*(1.0f+termite_erf_approx(x*0.7071067811865476f));break; }
+    \\    case 16u: { float x=a0[gid];out[gid]=0.5f*x*(1.0f+antfly_erf_approx(x*0.7071067811865476f));break; }
     \\    case 17u: {
     \\        uint cap=C, queries=D, dim=p.dims[4], count=p.dims[6];
     \\        uint c=gid%cap, local=(gid/cap)%count, b=gid/(cap*count), qi=b*queries+p.dims[5]+local, ci=b*cap+c;
@@ -364,7 +364,7 @@ const boundary_metal_extensions =
     \\        float angle=float(row%D)*pow(p.scalars[0],-2.0f*float(k)/float(hd));
     \\        out[gid]=x*cos(angle)+(j<half_dim?-a0[base+other]:a0[base+other])*sin(angle);break;
     \\    }
-    \\    case 43u: {uint row=gid/N,d=gid%N;float x=a0[row*2u*N+d];out[gid]=termite_gelu_exact(x)*a0[row*2u*N+N+d];break;}
+    \\    case 43u: {uint row=gid/N,d=gid%N;float x=a0[row*2u*N+d];out[gid]=antfly_gelu_exact(x)*a0[row*2u*N+N+d];break;}
     \\    case 44u: {uint q=(gid/N)%N,k=gid%N;out[gid]=(q>k?q-k:k-q)>C?-INFINITY:0.0f;break;}
     \\    case 45u: {uint b=gid/(N*C),d=gid%C;int kind=((device const int*)a2)[b];out[gid]=kind>=0&&kind<3?a0[gid]+a1[uint(kind)*C+d]:NAN;break;}
     \\    case 46u: {
@@ -388,10 +388,10 @@ const boundary_metal_extensions =
     \\        out[base+N+2u]=expected;out[base+N+3u]=truth;out[base+N+4u]=exp(a1[b*C]-abest)/asum;
     \\        out[base+N+5u]=ok&&valid>=2u&&isfinite(sum)&&sum>0.0f&&isfinite(asum)&&asum>0.0f?0.0f:1.0f;break;
     \\    }
-    \\    case 48u: {float x=a0[gid];out[gid]=termite_gelu_exact(x);break;}
-    \\    case 55u: {ulong seed=ulong(p.dims[1])|(ulong(p.dims[2])<<32);uint bits=uint(termite_dropout_mix(seed^termite_dropout_mix(ulong(gid)))>>32);out[gid]=bits<p.dims[3]?0.0f:p.scalars[0];break;}
+    \\    case 48u: {float x=a0[gid];out[gid]=antfly_gelu_exact(x);break;}
+    \\    case 55u: {ulong seed=ulong(p.dims[1])|(ulong(p.dims[2])<<32);uint bits=uint(antfly_dropout_mix(seed^antfly_dropout_mix(ulong(gid)))>>32);out[gid]=bits<p.dims[3]?0.0f:p.scalars[0];break;}
     \\    case 54u: {uint part,row,col;if(D!=0u){row=gid/(3u*N);uint c=gid%(3u*N);part=c/N;col=c%N;}else{part=gid/(B*N);uint r=gid%(B*N);row=r/N;col=r%N;}uint src=D!=0u?(part*B+row)*N:row*3u*N+part*N;if(part==2u){out[gid]=a0[src+col];break;}uint half_dim=C/2u,d=col%C,pair=d%half_dim,head=col-d;uint t=(row*(N/C)+head/C)*half_dim+pair;float lo=a0[src+head+pair],hi=a0[src+head+half_dim+pair],c=a1[t],s=a2[t];if(D!=0u)out[gid]=d<half_dim?lo*c+hi*s:hi*c-lo*s;else out[gid]=d<half_dim?lo*c-hi*s:lo*s+hi*c;break;}
-    \\    case 53u: {uint row=gid/(2u*N),c=gid%(2u*N),i=c<N?c:c-N;float x=a0[row*2u*N+i],g=a1[row*N+i];if(c<N){float dg=!isfinite(x)?0.0f:(x>10.0f?1.0f:(x<-10.0f?0.0f:0.5f*(1.0f+termite_erf_approx(x*0.7071067811865476f))+x*0.3989422804014327f*exp(-0.5f*x*x)));out[gid]=g*a0[row*2u*N+N+i]*dg;}else out[gid]=g*termite_gelu_exact(x);break;}
+    \\    case 53u: {uint row=gid/(2u*N),c=gid%(2u*N),i=c<N?c:c-N;float x=a0[row*2u*N+i],g=a1[row*N+i];if(c<N){float dg=!isfinite(x)?0.0f:(x>10.0f?1.0f:(x<-10.0f?0.0f:0.5f*(1.0f+antfly_erf_approx(x*0.7071067811865476f))+x*0.3989422804014327f*exp(-0.5f*x*x)));out[gid]=g*a0[row*2u*N+N+i]*dg;}else out[gid]=g*antfly_gelu_exact(x);break;}
     \\    case 52u: {uint row=gid/N,col=gid%N,half_dim=C/2u,d=col%C,pair=d%half_dim,head=col-d;uint t=(row*(N/C)+head/C)*half_dim+pair;float lo=a0[row*N+head+pair],hi=a0[row*N+head+half_dim+pair],c=a1[t],s=a2[t];if(D!=0u)out[gid]=d<half_dim?lo*c+hi*s:hi*c-lo*s;else out[gid]=d<half_dim?lo*c-hi*s:lo*s+hi*c;break;}
     \\    case 49u: {uint b=gid/(N+C),i=gid%(N+C);out[gid]=i<N?(((device const int*)a2)[b*N+i]>=0?a0[b*N+i]:-1e4f):a1[b*C+i-N];break;}
     \\    case 50u: {uint plane=B*N,part=gid/plane,idx=gid%plane,row=idx/N,col=idx%N,base=row*3u*N+part*N; if(part==2u){out[gid]=a0[base+col];break;} uint hd=C,half_dim=hd/2u,d=col%hd,pair=d%half_dim,head=col-d;float pos=float(((device const int*)a1)[row]);float frequency=1.0f/pow(p.scalars[0],float(2u*pair)/float(hd));float angle=pos*frequency;float cosine=cos(angle),sine=sin(angle);float left=a0[base+head+pair],right=a0[base+head+half_dim+pair];out[gid]=d<half_dim?left*cosine-right*sine:left*sine+right*cosine;break;}

@@ -212,7 +212,7 @@ def run(args):
                         env = os.environ.copy()
                         for key in (
                             "ANTFLY_EMBEDDINGGEMMA2_STAGES",
-                            "TERMITE_METAL_STAGE_TIMING",
+                            "ANTFLY_METAL_STAGE_TIMING",
                             "ANTFLY_EMBEDDINGGEMMA2_PROFILE_ENCODER",
                         ):
                             env.pop(key, None)

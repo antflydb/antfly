@@ -577,7 +577,6 @@ def main():
                 (
                     "ANTFLY_CUDA_",
                     "ANTFLY_INFERENCE_CUDA_",
-                    "TERMITE_CUDA_",
                     "CUBLAS_",
                     "NVIDIA_TF32_",
                     "OMP_",

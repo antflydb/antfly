@@ -16,20 +16,20 @@
 //! Qualified native program instances and specialization exports.
 
 pub const source_0 =
-    \\           TERMITE_MSL_ABI_DOT_SMALL_ROWS(termite_dot_general_2d_f32_small_m_tile) "\n"
+    \\           ANTFLY_MSL_ABI_DOT_SMALL_ROWS(antfly_dot_general_2d_f32_small_m_tile) "\n"
     \\           "    antfly_dot_rows_cols<1u, 8u>(lhs, rhs, output, p, partials, tid, tpg, tg);\n"
     \\           "}\n"
-    \\           TERMITE_MSL_ABI_DOT_SMALL_ROWS(termite_dot_general_2d_f32_small_m_rows4_cols4) "\n"
+    \\           ANTFLY_MSL_ABI_DOT_SMALL_ROWS(antfly_dot_general_2d_f32_small_m_rows4_cols4) "\n"
     \\           "    antfly_dot_rows_cols<4u, 4u>(lhs, rhs, output, p, partials, tid, tpg, tg);\n"
     \\           "}\n"
     \\
 ;
 
 pub const source_1 =
-    \\           TERMITE_MSL_ABI_DOT_SMALL_ROWS(termite_dot_general_2d_f32_small_m_rows4_cols8) "\n"
+    \\           ANTFLY_MSL_ABI_DOT_SMALL_ROWS(antfly_dot_general_2d_f32_small_m_rows4_cols8) "\n"
     \\           "    antfly_dot_rows_cols<4u, 8u>(lhs, rhs, output, p, partials, tid, tpg, tg);\n"
     \\           "}\n"
-    \\           TERMITE_MSL_ABI_DOT_SMALL_ROWS(termite_dot_general_2d_f32_small_m_rows4_cols16) "\n"
+    \\           ANTFLY_MSL_ABI_DOT_SMALL_ROWS(antfly_dot_general_2d_f32_small_m_rows4_cols16) "\n"
     \\           "    antfly_dot_rows_cols<4u, 16u>(lhs, rhs, output, p, partials, tid, tpg, tg);\n"
     \\           "}\n"
     \\

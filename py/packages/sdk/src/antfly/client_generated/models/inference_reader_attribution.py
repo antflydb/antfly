@@ -13,13 +13,12 @@ T = TypeVar("T", bound="InferenceReaderAttribution")
 
 @_attrs_define
 class InferenceReaderAttribution:
-    """Configured immutable identity of the reader that supplied the attributed text or evidence.
+    """Immutable identity of the reader that supplied the attributed text or evidence.
 
     Attributes:
         model (str): Concrete model identifier including its artifact variant when configured.
-        revision (str): Configured model revision.
-        revision_source (InferenceReaderAttributionRevisionSource): The coordinator resolved this revision from its
-            immutable binding.
+        revision (str): Model revision captured from the binding or verified installation.
+        revision_source (InferenceReaderAttributionRevisionSource): Evidence used to determine the executed revision.
     """
 
     model: str

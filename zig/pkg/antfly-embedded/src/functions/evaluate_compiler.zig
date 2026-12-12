@@ -33,7 +33,9 @@ pub const Dependency = union(enum) { field: []const u8, seed: []const u8, bindin
 pub const Binding = struct { name: []const u8, program: sql.Program, dependencies: []const Dependency };
 pub const Expr = struct { program: sql.Program, dependencies: []const Dependency };
 pub const OrderEntry = struct { expr: Expr, descending: bool };
-pub const AggEntry = struct { name: []const u8, kind: []const u8, expr: Expr };
+/// `page` aggregates the returned page (`$hits`) instead of every evaluated
+/// candidate (`$candidates`).
+pub const AggEntry = struct { name: []const u8, kind: []const u8, expr: Expr, page: bool = false };
 
 pub const Compiled = struct {
     bindings: []const Binding = &.{},
@@ -353,13 +355,22 @@ pub fn compile(a: A, root: std.json.ObjectMap, projection_names: []const []const
         var it = obj.iterator();
         while (it.next()) |entry| {
             const spec = try d.object(entry.value_ptr.*);
-            try allowedKeys(spec, &.{ "type", "expression" });
+            try allowedKeys(spec, &.{ "type", "expression", "scope" });
             const kind = try d.text(spec.get("type") orelse return error.InvalidFunctionExpression);
-            if (!std.mem.eql(u8, kind, "terms") and !std.mem.eql(u8, kind, "avg") and !std.mem.eql(u8, kind, "sum") and !std.mem.eql(u8, kind, "count")) return error.InvalidFunctionExpression;
+            const kinds = [_][]const u8{ "terms", "avg", "sum", "count", "min", "max" };
+            for (kinds) |known| {
+                if (std.mem.eql(u8, kind, known)) break;
+            } else return error.InvalidFunctionExpression;
+            const page = if (spec.get("scope")) |scope| blk: {
+                const name = try d.text(scope);
+                if (std.mem.eql(u8, name, "hits")) break :blk true;
+                if (std.mem.eql(u8, name, "candidates")) break :blk false;
+                return error.InvalidFunctionExpression;
+            } else false;
             var compiler: ExprCompiler = .{ .state = &state };
             const result = try compiler.expression(spec.get("expression") orelse return error.InvalidFunctionExpression, 0);
             const program = sql.bind(a, result.node, compiler.columns.items, state.hints.items, .{}) catch |err| return mapBindError(err);
-            try agg_list.append(a, .{ .name = entry.key_ptr.*, .kind = kind, .expr = .{ .program = program, .dependencies = compiler.dependencies.items } });
+            try agg_list.append(a, .{ .name = entry.key_ptr.*, .kind = kind, .expr = .{ .program = program, .dependencies = compiler.dependencies.items }, .page = page });
         }
     }
 

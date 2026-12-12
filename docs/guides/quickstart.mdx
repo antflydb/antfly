@@ -90,7 +90,7 @@ Find articles mentioning Korea:
 
 ```bash
 antfly query --table wikipedia \
-  --full-text-search 'body:"Korea"' \
+  --text 'body:"Korea"' \
   --fields "title,url" \
   --limit 5
 ```
@@ -153,7 +153,7 @@ antfly index create --table wikipedia \
   --coverage-policy partial \
   --template '{{#if (scrubHtml title)}}{{#if (scrubHtml body)}}{{title}} {{body}}{{/if}}{{/if}}' \
   --embedder '{"provider":"antfly","model":"google/embeddinggemma-2:bf16-safetensors-bundle-v1"}' \
-  --chunker '{"provider":"antfly","text":{"target_tokens":200,"overlap_tokens":25}}'
+  --chunker '{"provider":"antfly","store_chunks":true,"text":{"target_tokens":200,"overlap_tokens":25}}'
 ```
 
 Antfly backfills the existing articles. The text template emits content only
@@ -173,13 +173,13 @@ Coverage continues growing while you try the following searches.
 
 ### Semantic Search
 
-Find articles semantically similar to a natural language query:
+Search the stored passages. Each hit includes the source article ID in its hierarchy metadata.
 
 ```bash
 antfly query --table wikipedia \
-  --semantic-search "anatomy and physiology" \
+  --semantic "anatomy and physiology" \
   --indexes "title_body" \
-  --fields "title,url" \
+  --fields "body" \
   --limit 5
 ```
 
@@ -197,16 +197,16 @@ The first query loads the model, so it can take tens of seconds.
 
 ```bash
 antfly query --table wikipedia \
-  --full-text-search 'body:Einstein' \
-  --semantic-search "theory of relativity and physics" \
+  --text 'body:Einstein' \
+  --semantic "theory of relativity and physics" \
   --indexes "title_body" \
-  --fields "title,url" \
+  --fields "title,url,body" \
   --limit 10 \
-  --reranker '{
+  --rerank '[{"model": {
       "provider": "antfly",
       "model": "ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF:gguf:Q8_0",
       "field": "body"
-    }' \
+    }}]' \
   --pruner '{"min_score_ratio": 0.01}'
 ```
 
@@ -246,7 +246,7 @@ Describe what you want to see:
 
 ```bash
 antfly query --table wikipedia \
-  --semantic-search "map of a country" \
+  --semantic "map of a country" \
   --indexes "thumbnail" \
   --fields "title,url,thumbnail_url" \
   --limit 5
@@ -309,9 +309,9 @@ Requires a [Google AI API key](https://aistudio.google.com/apikey), exported in 
 export GEMINI_API_KEY="your-api-key-here"
 
 antfly agents retrieval --table wikipedia \
-  --semantic-search "How do scientists monitor volcanoes for signs of an eruption?" \
+  --semantic "How do scientists monitor volcanoes for signs of an eruption?" \
   --indexes "title_body" \
-  --fields "title,body" \
+  --fields "body" \
   --limit 5 \
   --generator '{"provider": "gemini", "model": "gemini-2.5-flash"}' \
   --max-context-tokens 2048 \
@@ -326,9 +326,9 @@ Requires an [OpenAI API key](https://platform.openai.com/api-keys), exported in 
 export OPENAI_API_KEY="your-api-key-here"
 
 antfly agents retrieval --table wikipedia \
-  --semantic-search "How do scientists monitor volcanoes for signs of an eruption?" \
+  --semantic "How do scientists monitor volcanoes for signs of an eruption?" \
   --indexes "title_body" \
-  --fields "title,body" \
+  --fields "body" \
   --limit 5 \
   --generator '{"provider": "openai", "model": "gpt-4.1-mini"}' \
   --max-context-tokens 2048 \
@@ -343,9 +343,9 @@ Requires [Ollama](https://ollama.com) running locally. Pull the model first:
 ollama pull gemma3:4b-it-qat
 
 antfly agents retrieval --table wikipedia \
-  --semantic-search "How do scientists monitor volcanoes for signs of an eruption?" \
+  --semantic "How do scientists monitor volcanoes for signs of an eruption?" \
   --indexes "title_body" \
-  --fields "title,body" \
+  --fields "body" \
   --limit 5 \
   --generator '{"provider": "ollama", "model": "gemma3:4b-it-qat"}' \
   --max-context-tokens 2048 \

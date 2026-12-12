@@ -54,7 +54,7 @@ pub const Stats = struct {
     result_download_calls: usize = 0,
     device_dispatches: usize = 0,
     /// Opt-in request profiling. These remain zero unless
-    /// TERMITE_METAL_TRACE_GLINER_STAGES is enabled for optimized Metal.
+    /// ANTFLY_METAL_TRACE_GLINER_STAGES is enabled for optimized Metal.
     embedding_host_nanos: u64 = 0,
     encoder_layers_host_nanos: u64 = 0,
     routing_host_nanos: u64 = 0,
@@ -177,15 +177,15 @@ pub const Context = struct {
         // Diagnostic-only same-binary baseline. Packed resident storage stays
         // admitted and allocated so toggling this cannot change ownership.
         self.packed_qkv_enabled = policy == .optimized_v2 and self.cb.kind() == .metal and
-            !platform.env.getenvBool("TERMITE_METAL_DISABLE_GLINER_BOUNDARY_PACKED_QKV");
+            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_PACKED_QKV");
         self.fused_ffn_enabled = policy == .optimized_v2 and self.cb.kind() == .metal and
-            !platform.env.getenvBool("TERMITE_METAL_DISABLE_GLINER_BOUNDARY_FUSED_FFN");
+            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_FUSED_FFN");
         if (policy == .optimized_v2 and self.cb.kind() == .metal and
-            (platform.env.getenvBool("TERMITE_METAL_TRACE_GLINER_STAGES") or
-                platform.env.getenvBool("TERMITE_METAL_TRACE_GLINER_LAYER_STAGES")))
+            (platform.env.getenvBool("ANTFLY_METAL_TRACE_GLINER_STAGES") or
+                platform.env.getenvBool("ANTFLY_METAL_TRACE_GLINER_LAYER_STAGES")))
         {
             self.trace.enabled = true;
-            self.trace.layer_stages = platform.env.getenvBool("TERMITE_METAL_TRACE_GLINER_LAYER_STAGES");
+            self.trace.layer_stages = platform.env.getenvBool("ANTFLY_METAL_TRACE_GLINER_LAYER_STAGES");
         }
     }
 
@@ -208,7 +208,7 @@ pub const Context = struct {
     }
 
     /// Diagnostic-only fence for attributing one encoder layer's GPU work.
-    /// Enabling TERMITE_METAL_TRACE_GLINER_LAYER_STAGES deliberately changes
+    /// Enabling ANTFLY_METAL_TRACE_GLINER_LAYER_STAGES deliberately changes
     /// command-buffer cadence; its output is localization evidence, never a
     /// production latency measurement.
     pub fn traceLayerStage(
@@ -505,7 +505,7 @@ pub const Context = struct {
     /// Optional strict FP32 Metal FFN. Its two GEMM products remain in the
     /// admitted encoder arena and only the normalized hidden state escapes.
     pub fn fusedFfn(self: *Context, input: CT, residual: CT, rows: usize, hidden: usize, intermediate: usize, layer: usize, eps: f32) !?CT {
-        const bf16_cuda = self.encoder_precision == .bf16 and self.cb.kind() == .cuda and @import("../../ops/cuda/gliner25_bf16_ffn.zig").plan(rows, hidden, intermediate) != null;
+        const bf16_cuda = self.encoder_precision == .bf16 and self.cb.kind() == .cuda and @import("../../ops/cuda/families/gliner/gliner25_bf16_ffn.zig").plan(rows, hidden, intermediate) != null;
         if ((!bf16_cuda and (!self.fused_ffn_enabled or !self.resident_weights or self.encoder_precision != .f32 or self.cb.kind() != .metal)) or
             !self.cb.glinerBoundaryFusedFfnAvailable()) return null;
         if (layer > std.math.maxInt(u32) or !std.math.isFinite(eps) or eps <= 0) return error.InvalidBoundaryDeviceShape;
@@ -525,7 +525,7 @@ pub const Context = struct {
             // Full-BF16 qualification may retain an F32 first dot when the
             // immutable bias cache is denied. Cover that wider fallback too;
             // both projections and activation staging share the same bank.
-            const worst = @import("../../ops/cuda/gliner25_bf16_ffn.zig").planWithFloatDot(rows, hidden, intermediate, true).?;
+            const worst = @import("../../ops/cuda/families/gliner/gliner25_bf16_ffn.zig").planWithFloatDot(rows, hidden, intermediate, true).?;
             break :blk worst.temporary_bytes;
         } else try bytes(try std.math.add(usize, intermediate_elements, hidden_elements));
         // Both arena products coexist until the epilogue, alongside one final
@@ -594,7 +594,7 @@ pub const Context = struct {
 
     pub fn addNormEps(self: *Context, input: CT, residual: CT, rows: usize, width: usize, prefix: []const u8, eps: f32) !CT {
         if ((self.resident_weights and self.encoder_precision == .f32 and self.cb.kind() == .metal and
-            !platform.env.getenvBool("TERMITE_METAL_DISABLE_GLINER_ADD_NORM")) or
+            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_ADD_NORM")) or
             (self.encoder_precision == .bf16 and self.cb.kind() == .cuda))
         {
             var name: [256]u8 = undefined;

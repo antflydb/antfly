@@ -1,0 +1,67 @@
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -42,6 +42,8 @@
+         bool use_concurrency,
+         bool use_capture,
+         int  debug_graph) {
++        trace_cb = cmd_buf;
++        trace_kind = std::getenv("ANTFLY_QUALIFICATION_METAL_OPS");
+         this->dev             = dev;
+         this->lib             = ggml_metal_device_get_library(dev);
+         this->enc             = ggml_metal_encoder_init(cmd_buf, use_concurrency);
+@@ -64,6 +66,15 @@
+                 idxs.push_back(i);
+             }
+         }
++    }
++
++    ggml_metal_cmd_buf_t trace_cb = nullptr;
++    const char * trace_kind = nullptr;
++
++    void next_trace_encoder() {
++        ggml_metal_encoder_end_encoding(enc);
++        ggml_metal_encoder_free(enc);
++        enc = ggml_metal_encoder_init(trace_cb, use_concurrency);
+     }
+ 
+     ~ggml_metal_op() {
+@@ -544,6 +555,27 @@
+ }
+ 
+ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
++    const ggml_tensor * node = ctx->node(idx);
++    char label[256] = {};
++    if (ctx->trace_kind) {
++        const ggml_tensor * w = node->src[0];
++        const char * role = nullptr;
++        if (strcmp(ctx->trace_kind, "attention") == 0 && node->op == GGML_OP_FLASH_ATTN_EXT) {
++            role = w->ne[0] == 256 ? "local-attention" : "global-attention";
++        } else if (strcmp(ctx->trace_kind, "expert") == 0 && node->op == GGML_OP_MUL_MAT_ID) {
++            role = w->ne[0] == 704 ? "expert-down" : "expert-gate-up";
++        } else if (strcmp(ctx->trace_kind, "dense") == 0 && node->op == GGML_OP_MUL_MAT) {
++            role = w->ne[1] == 262144 ? "vocab" : "dense";
++        } else if (strcmp(ctx->trace_kind, "graph") == 0) {
++            role = ggml_op_name(node->op);
++        }
++        if (role) {
++            snprintf(label, sizeof(label), "a4b-profile-%s|%s|%s", role, node->name, w ? w->name : "");
++            ctx->next_trace_encoder();
++            ggml_metal_encoder_debug_group_push(ctx->enc, label);
++        }
++    }
++
+     if (ctx->use_capture) {
+         ggml_metal_encoder_debug_group_push(ctx->enc, ggml_op_desc(ctx->node(idx)));
+     }
+@@ -556,6 +588,11 @@
+ 
+     if (ctx->use_capture) {
+         ggml_metal_encoder_debug_group_pop(ctx->enc);
++    }
++
++    if (label[0]) {
++        ggml_metal_encoder_debug_group_pop(ctx->enc);
++        ctx->next_trace_encoder();
+     }
+ 
+     return res;

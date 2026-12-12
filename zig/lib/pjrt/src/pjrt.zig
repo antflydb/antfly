@@ -834,8 +834,8 @@ pub const Client = struct {
     /// Initialize PJRT client by searching for the plugin in standard locations.
     /// Search order:
     ///   1. ANTFLY_INFERENCE_XLA_PLUGIN, ANTFLY_INFERENCE_PJRT_PLUGIN,
-    ///      TERMITE_XLA_PLUGIN, TERMITE_PJRT_PLUGIN, PJRT_PLUGIN_PATH, or PJRT_PLUGIN
-    ///   2. ~/.termite/pjrt/<os>-<arch>/pjrt_c_api_cpu_plugin.dylib (or .so)
+    ///      ANTFLY_XLA_PLUGIN, ANTFLY_PJRT_PLUGIN, PJRT_PLUGIN_PATH, or PJRT_PLUGIN
+    ///   2. ~/.antfly/inference/pjrt/<os>-<arch>/pjrt_c_api_cpu_plugin.dylib (or .so)
     ///   3. If neither resolves to an existing file, returns error.PjrtPluginNotFound
     pub fn initFromEnv(allocator: std.mem.Allocator) !Client {
         return initFromEnvWithMemoryPolicy(allocator, null);
@@ -907,8 +907,8 @@ fn resolvePjrtPluginPath(allocator: std.mem.Allocator) ![]u8 {
     // 1. Check environment variable
     if (try getEnvVarOwned(allocator, "ANTFLY_INFERENCE_XLA_PLUGIN")) |env_path| return env_path;
     if (try getEnvVarOwned(allocator, "ANTFLY_INFERENCE_PJRT_PLUGIN")) |env_path| return env_path;
-    if (try getEnvVarOwned(allocator, "TERMITE_XLA_PLUGIN")) |env_path| return env_path;
-    if (try getEnvVarOwned(allocator, "TERMITE_PJRT_PLUGIN")) |env_path| return env_path;
+    if (try getEnvVarOwned(allocator, "ANTFLY_XLA_PLUGIN")) |env_path| return env_path;
+    if (try getEnvVarOwned(allocator, "ANTFLY_PJRT_PLUGIN")) |env_path| return env_path;
     if (try getEnvVarOwned(allocator, "PJRT_PLUGIN_PATH")) |env_path| return env_path;
     if (try getEnvVarOwned(allocator, "PJRT_PLUGIN")) |env_path| return env_path;
 
@@ -948,13 +948,13 @@ fn resolvePjrtPluginPath(allocator: std.mem.Allocator) ![]u8 {
             }
         }
 
-        // 3. ~/.termite/pjrt/<os>-<arch>/pjrt_c_api_cpu_plugin.<ext>
-        const termite_path = try std.fs.path.join(allocator, &.{ home, ".termite", "pjrt", plat_dir, lib_name });
-        errdefer allocator.free(termite_path);
-        if (try pathExists(allocator, termite_path)) {
-            return termite_path;
+        // 3. ~/.antfly/inference/pjrt/<os>-<arch>/pjrt_c_api_cpu_plugin.<ext>
+        const antfly_path = try std.fs.path.join(allocator, &.{ home, ".antfly", "inference", "pjrt", plat_dir, lib_name });
+        errdefer allocator.free(antfly_path);
+        if (try pathExists(allocator, antfly_path)) {
+            return antfly_path;
         } else {
-            allocator.free(termite_path);
+            allocator.free(antfly_path);
         }
     }
 

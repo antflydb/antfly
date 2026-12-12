@@ -42,7 +42,7 @@ const backend_contracts = @import("../graph/backend_contracts.zig");
 const gemma4_runtime = @import("../architectures/gemma4_runtime.zig");
 
 pub fn directQuantEnabled() bool {
-    return !platform.env.getenvBool("TERMITE_NATIVE_DISABLE_DIRECT_QUANT");
+    return !platform.env.getenvBool("ANTFLY_NATIVE_DISABLE_DIRECT_QUANT");
 }
 
 pub fn glinerBaseWeightKey(full_name: []const u8) []const u8 {
@@ -267,6 +267,7 @@ fn layaQ8Weight(allocator: std.mem.Allocator, store: tensor_store_mod.TensorStor
 pub const HostPreparation = struct {
     intent: enum { execute, device_upload } = .execute,
     include_auxiliary_tensors: bool = false,
+    bind_native_packed_experts: bool = false,
 };
 
 /// Detect the model architecture from config.json.
@@ -623,27 +624,33 @@ pub fn collectMissingRequiredGptWeights(
         if (config.family == .phi or config.family == .gptj or config.family == .gpt_neox) {
             try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.input_layernorm.bias", .{layer});
         }
-        try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.q_proj.weight", .{layer});
-        if (config.family == .qwen3 or config.family == .qwen3_vl) {
-            try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.q_norm.weight", .{layer});
-            try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.k_norm.weight", .{layer});
-        }
-        if (config.family == .qwen2 or config.family == .phi) {
-            try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.q_proj.bias", .{layer});
-        }
-        if (!config.layerSharesKv(layer)) {
-            try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.k_proj.weight", .{layer});
-            if (config.family == .qwen2 or config.family == .phi) {
-                try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.k_proj.bias", .{layer});
+        if (config.isQwen35() and config.layerUsesQwen35LinearAttention(layer)) {
+            inline for (qwen35_recurrent_weights) |weight| {
+                try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.linear_attn." ++ weight[1], .{layer});
             }
-            if (!config.layerOmitsVProj(layer)) {
-                try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.v_proj.weight", .{layer});
+        } else {
+            try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.q_proj.weight", .{layer});
+            if (config.family == .qwen3 or config.family == .qwen3_vl or config.isQwen35()) {
+                try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.q_norm.weight", .{layer});
+                try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.k_norm.weight", .{layer});
+            }
+            if (config.family == .qwen2 or config.family == .phi) {
+                try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.q_proj.bias", .{layer});
+            }
+            if (!config.layerSharesKv(layer)) {
+                try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.k_proj.weight", .{layer});
                 if (config.family == .qwen2 or config.family == .phi) {
-                    try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.v_proj.bias", .{layer});
+                    try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.k_proj.bias", .{layer});
+                }
+                if (!config.layerOmitsVProj(layer)) {
+                    try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.v_proj.weight", .{layer});
+                    if (config.family == .qwen2 or config.family == .phi) {
+                        try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.v_proj.bias", .{layer});
+                    }
                 }
             }
+            try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.o_proj.weight", .{layer});
         }
-        try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.o_proj.weight", .{layer});
         try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.post_attention_layernorm.weight", .{layer});
         if (config.family == .phi or config.family == .gptj or config.family == .gpt_neox) {
             try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.post_attention_layernorm.bias", .{layer});
@@ -1028,6 +1035,18 @@ fn leadingTensorDim(
     return @intCast(loaded.tensor.shape[0]);
 }
 
+const qwen35_recurrent_weights = .{
+    .{ "attn_qkv.weight", "in_proj_qkv.weight" },
+    .{ "attn_gate.weight", "in_proj_z.weight" },
+    .{ "ssm_beta.weight", "in_proj_b.weight" },
+    .{ "ssm_alpha.weight", "in_proj_a.weight" },
+    .{ "ssm_out.weight", "out_proj.weight" },
+    .{ "ssm_norm.weight", "norm.weight" },
+    .{ "ssm_conv1d.weight", "conv1d.weight" },
+    .{ "ssm_dt.bias", "dt_bias" },
+    .{ "ssm_a", "A_log" },
+};
+
 pub fn normalizeGgufGptWeightKey(config: gpt_mod.Config, key: []const u8, buf: *[256]u8) ?[]const u8 {
     if (!gpt_mod.ggufWeightMappingSupported(config.family)) return null;
 
@@ -1063,6 +1082,11 @@ pub fn normalizeGgufGptWeightKey(config: gpt_mod.Config, key: []const u8, buf: *
         return deepseek_v4_arch.normalizeGgufWeightKey(layer, suffix, buf);
     }
 
+    if (config.family == .qwen3_5) {
+        inline for (qwen35_recurrent_weights) |weight| {
+            if (std.mem.eql(u8, suffix, weight[0])) return std.fmt.bufPrint(buf, "model.layers.{d}.linear_attn." ++ weight[1], .{layer}) catch null;
+        }
+    }
     if (std.mem.eql(u8, suffix, "attn_norm.weight")) {
         return std.fmt.bufPrint(buf, "model.layers.{d}.input_layernorm.weight", .{layer}) catch null;
     }
@@ -1205,6 +1229,18 @@ pub fn appendPackedMoeLazyWeights(
     full_name: []const u8,
     plan_context: runtime.tier.planner.PlanContext,
 ) !bool {
+    return appendPackedMoeWeights(allocator, lazy_weights, null, store, arch_config, full_name, plan_context);
+}
+
+fn appendPackedMoeWeights(
+    allocator: std.mem.Allocator,
+    lazy_weights: anytype,
+    resident_weights: ?*std.StringHashMapUnmanaged(LoadedWeight),
+    store: tensor_store_mod.TensorStore,
+    arch_config: ArchConfig,
+    full_name: []const u8,
+    plan_context: runtime.tier.planner.PlanContext,
+) !bool {
     if (store.kind() != .gguf) return false;
     const packed_tensor = parsePackedMoeTensor(full_name) orelse return false;
     const gpt_cfg = switch (arch_config) {
@@ -1232,19 +1268,42 @@ pub fn appendPackedMoeLazyWeights(
             .{ packed_tensor.layer, proj },
         );
         errdefer allocator.free(key);
-        try lazy_weights.put(allocator, key, .{
-            .tensor_ref = .{
-                .name = try allocator.dupe(u8, key),
-                .source_name = try allocator.dupe(u8, base_ref.name),
-                .byte_len = base_ref.byte_len,
-                .quantized = base_ref.quantized,
-                .packed_expert_count = gpt_cfg.num_local_experts,
-                .fused_gate_up = packed_tensor.fused_gate_up,
-                .fused_gate_up_index = @intCast(proj_idx),
-            },
-            .projection_mask = projectionMaskForWeightKey(key),
-            .placement = runtime.tier.planner.planForContext(plan_context, key, base_ref.byte_len),
-        });
+        var ref: tensor_store_mod.LazyTensorRef = .{
+            .name = key,
+            .source_name = base_ref.name,
+            .byte_len = base_ref.byte_len,
+            .quantized = base_ref.quantized,
+            .packed_expert_count = gpt_cfg.num_local_experts,
+            .fused_gate_up = packed_tensor.fused_gate_up,
+            .fused_gate_up_index = @intCast(proj_idx),
+        };
+        if (resident_weights) |resident| {
+            var storage = (try store.loadQuantizedStorageRef(&ref)) orelse return error.UnsupportedTensorType;
+            errdefer storage.deinit();
+            try resident.putNoClobber(allocator, key, .{
+                .tensor = .{
+                    .data = &.{},
+                    .dtype = .f32,
+                    .shape = &.{},
+                    .name = key,
+                    .allocator = allocator,
+                    .owns_data = false,
+                    .owns_shape = false,
+                },
+                .quantized = true,
+                .quantized_storage = storage,
+            });
+        } else {
+            ref.name = try allocator.dupe(u8, key);
+            errdefer allocator.free(ref.name);
+            ref.source_name = try allocator.dupe(u8, base_ref.name);
+            errdefer allocator.free(ref.source_name.?);
+            try lazy_weights.put(allocator, key, .{
+                .tensor_ref = ref,
+                .projection_mask = projectionMaskForWeightKey(key),
+                .placement = runtime.tier.planner.planForContext(plan_context, key, base_ref.byte_len),
+            });
+        }
     }
 
     return true;
@@ -1483,6 +1542,7 @@ pub fn shouldKeepResidentGptEmbeddingQuantizedOnly(
 ) bool {
     return switch (config.family) {
         .gemma => isCudaResidentEmbeddingQuantType(tensor_type),
+        .qwen3_5 => config.hasQwen35VisionArchitectureContract() and tensor_type.eql(.{ .known = .Q6_K }),
         .llama, .mistral, .qwen2, .qwen3, .bitnet => std.meta.eql(tensor_type, gguf_mod.tensor_types.TensorType{ .known = .Q8_0 }),
         else => false,
     };
@@ -1500,6 +1560,13 @@ pub fn shouldKeepResidentGptWeightQuantizedOnly(
     key: []const u8,
     tensor_type: ?gguf_mod.tensor_types.TensorType,
 ) bool {
+    if (config.hasQwen35VisionArchitectureContract()) {
+        const tt = tensor_type orelse return false;
+        // The admitted GGUF has packed decoder matrices and F32 recurrent
+        // coefficients. Linear kernels read the packed storage directly.
+        return (tt.eql(.{ .known = .Q4_K }) or tt.eql(.{ .known = .Q6_K })) and
+            std.mem.startsWith(u8, key, "model.layers.") and std.mem.endsWith(u8, key, ".weight");
+    }
     // Qwen3's resident CPU/GPU paths can consume these Q8 matrices directly.
     // Keep other formats and auxiliary tensors on their existing load policy
     // until their quantized-only execution paths have been qualified.
@@ -1992,8 +2059,13 @@ pub fn prepare(allocator: std.mem.Allocator, model_path: []const u8, loaded_mode
         lazy_weights.deinit(allocator);
     };
 
+    // Managed native requests cannot hydrate a cold expert bank. Bind the
+    // qualified packed projections as views of the session-owned GGUF before
+    // admitting requests. Gate and up can share the same mapped bytes.
+    const bind_packed_experts = preparation.bind_native_packed_experts and direct_quant_enabled and
+        if (store.ggufFile()) |file| qualifiedA4bPackedExpertLayout(arch_config, file) else false;
     for (all_names) |full_name| {
-        if (try appendPackedMoeLazyWeights(allocator, &lazy_weights, store, arch_config, full_name, cpu_plan_context)) {
+        if (try appendPackedMoeWeights(allocator, &lazy_weights, if (bind_packed_experts) &resident_weights else null, store, arch_config, full_name, cpu_plan_context)) {
             continue;
         }
 
@@ -2080,6 +2152,23 @@ pub fn prepare(allocator: std.mem.Allocator, model_path: []const u8, loaded_mode
             continue;
         };
         errdefer weight.deinit();
+        if (store.kind() == .gguf and arch_config == .gpt and arch_config.gpt.isQwen35() and std.mem.endsWith(u8, full_name, ".ssm_a")) {
+            // Canonical GGUF stores -exp(A_log). The recurrent kernel consumes A_log.
+            if (weight.tensor.dtype != .f32 or weight.tensor.shape.len != 1 or
+                weight.tensor.shape[0] != arch_config.gpt.qwen35_linear_num_value_heads) return error.InvalidTensorShape;
+            if (!weight.tensor.owns_data) {
+                const owned = try allocator.alignedAlloc(u8, .of(f32), weight.tensor.data.len);
+                @memcpy(owned, weight.tensor.data);
+                weight.tensor.data = owned;
+                weight.tensor.data_alignment = .of(f32);
+                weight.tensor.owns_data = true;
+                weight.tensor.mmap_source_bytes = null;
+            }
+            for (weight.tensor.asFloat32Mut()) |*value| {
+                if (!std.math.isFinite(value.*) or value.* >= 0) return error.InvalidTensorShape;
+                value.* = @log(-value.*);
+            }
+        }
         if (!direct_quant_enabled) {
             if (weight.quantized_storage) |*storage| {
                 storage.deinit();
@@ -2270,11 +2359,11 @@ pub fn destroyGlideHead(allocator: std.mem.Allocator, head: *glide_mod.Head) voi
 /// Admission and upload resolve identical architecture geometry before any
 /// device-weight discount. An unrelated table name is never enough to offload.
 pub fn cudaPleHostBytes(allocator: std.mem.Allocator, model_path: []const u8, manifest: manifest_mod.ModelManifest) !usize {
-    return cudaPleHostBytesForPolicy(allocator, model_path, manifest, @import("../ops/cuda/ple_host.zig").requested());
+    return cudaPleHostBytesForPolicy(allocator, model_path, manifest, @import("../ops/cuda/families/gemma4/ple_host.zig").requested());
 }
 
 pub fn cudaPleHostBytesForPolicy(allocator: std.mem.Allocator, model_path: []const u8, manifest: manifest_mod.ModelManifest, enabled: bool) !usize {
-    const ple = @import("../ops/cuda/ple_host.zig");
+    const ple = @import("../ops/cuda/families/gemma4/ple_host.zig");
     if (!enabled or !manifest.usesGgufWeights()) return 0;
     var mapped = try c_file.MmapRegion.init(allocator, manifest.gguf_path.?);
     mapped.preserveFileCacheOnDeinit();

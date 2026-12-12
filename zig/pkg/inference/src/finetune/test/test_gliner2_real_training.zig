@@ -29,8 +29,8 @@
 //   - At least one LoRA B weight is non-zero (optimizer actually updated).
 //
 // MODEL/DATA:
-//   Set TERMITE_GLINER2_REAL_MODEL_DIR to a local fastino/gliner2-base-v1
-//   directory and TERMITE_GLINER2_REAL_NER_JSONL to a JSONL file with
+//   Set ANTFLY_GLINER2_REAL_MODEL_DIR to a local fastino/gliner2-base-v1
+//   directory and ANTFLY_GLINER2_REAL_NER_JSONL to a JSONL file with
 //   {text, entities} rows. The test skips when either variable is absent.
 //
 // NOTE: This test requires the full build module graph (`ml`, BLAS linkage).
@@ -67,8 +67,8 @@ const LoadedWeight = weight_source_mod.LoadedWeight;
 const Tensor = inference.backends.Tensor;
 const compat = inference.io.compat;
 
-const model_dir_env = "TERMITE_GLINER2_REAL_MODEL_DIR";
-const ner_data_env = "TERMITE_GLINER2_REAL_NER_JSONL";
+const model_dir_env = "ANTFLY_GLINER2_REAL_MODEL_DIR";
+const ner_data_env = "ANTFLY_GLINER2_REAL_NER_JSONL";
 
 // ── DeBERTa config matching the encoder_config/config.json ──────────────
 
@@ -825,7 +825,7 @@ test "GLiNER2 real training: loss decreases on actual model weights" {
     // state. This exercises the saved artifacts, not only trainer-owned
     // buffers.
     {
-        const out_dir = try std.fmt.allocPrint(allocator, "/private/tmp/termite_gliner2_real_reload_{d}", .{std.posix.system.getpid()});
+        const out_dir = try std.fmt.allocPrint(allocator, "/private/tmp/antfly_gliner2_real_reload_{d}", .{std.posix.system.getpid()});
         defer allocator.free(out_dir);
         std.Io.Dir.cwd().deleteTree(compat.testingIo(), out_dir) catch {};
         try std.Io.Dir.cwd().createDirPath(compat.testingIo(), out_dir);

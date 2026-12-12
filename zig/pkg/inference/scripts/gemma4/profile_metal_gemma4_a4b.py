@@ -32,7 +32,7 @@ grows new operations::
     metal_roofline_op: schema=antfly.metal_roofline_op.v1 regime=decode \
       frame=8 layer=0 layer_kind=local kv_position=29 op=attention_q \
       shape=1x2816x4096 gpu_ns=600 logical_bytes=6000 dispatches=1 \
-      pipeline=termite_q4_0_linear_1x_reduce barrier_before=0 \
+      pipeline=antfly_q4_0_linear_1x_reduce barrier_before=0 \
       barrier_after=0 barrier_scope=none barrier_reason=none
     metal_roofline_frame: schema=antfly.metal_roofline_frame.v1 \
       regime=decode frame=8 frame_gpu_ns=1000 unattributed_gpu_ns=400 \
@@ -74,7 +74,7 @@ DISPATCH = re.compile(
     r"threadgroups=(\d+)\s+threads=(\d+)\s+grid_items=(\d+)\s+label=(.+)$",
     re.MULTILINE,
 )
-POLICY_PREFIXES = ("TERMITE_", "ANTFLY_GEMMA4_", "ANTFLY_INFERENCE_")
+POLICY_PREFIXES = ("ANTFLY_", "ANTFLY_GEMMA4_", "ANTFLY_INFERENCE_")
 PROFILE_SCHEMA_V1 = "antfly.gemma4_a4b_metal_profile.v1"
 PROFILE_SCHEMA_V2 = "antfly.gemma4_a4b_metal_profile.v2"
 ROOFLINE_OP_SCHEMA = "antfly.metal_roofline_op.v1"
@@ -540,8 +540,8 @@ def parse_log(
         dispatches[label] = max(dispatches.get(label, 0), int(match.group(2)))
     if not dispatches:
         raise ProfileError(f"dispatch profile missing in {path}")
-    gate_label = "termite_q4_0_linear_id_a4b_gate_up"
-    down_label = "termite_q4_0_linear_id_a4b_down"
+    gate_label = "antfly_q4_0_linear_id_a4b_gate_up"
+    down_label = "antfly_q4_0_linear_id_a4b_down"
     if specialized:
         if dispatches.get(gate_label, 0) < 30 or dispatches.get(down_label, 0) < 30:
             raise ProfileError(f"specialized A4B dispatches missing in {path}")
@@ -709,24 +709,24 @@ def run_sample(args: argparse.Namespace, layer: int, run: int) -> dict[str, Any]
     }
     environment.update(
         {
-            "TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH": "1",
-            "TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE": "1",
-            "TERMITE_METAL_STAGE_TIMING": "1",
-            "TERMITE_METAL_STAGE_TIMING_A4B_DETAIL": "1",
-            "TERMITE_METAL_STAGE_TIMING_ROOFLINE": "1",
-            "TERMITE_METAL_STAGE_TIMING_A4B_LAYER": str(layer),
-            "TERMITE_METAL_STAGE_TIMING_PREFILL_MAX": "0",
-            "TERMITE_METAL_STAGE_TIMING_DECODE_START": "8",
-            "TERMITE_METAL_STAGE_TIMING_DECODE_STRIDE": "16",
-            "TERMITE_METAL_STAGE_TIMING_DECODE_MAX": "3",
-            "TERMITE_METAL_TRACE_DISPATCH_PROFILE": "1",
-            "TERMITE_METAL_TRACE_DECODER_RUNTIME_DECODE": "1",
-            "TERMITE_GEN_STAGE_DEBUG": "1",
+            "ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH": "1",
+            "ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE": "1",
+            "ANTFLY_METAL_STAGE_TIMING": "1",
+            "ANTFLY_METAL_STAGE_TIMING_A4B_DETAIL": "1",
+            "ANTFLY_METAL_STAGE_TIMING_ROOFLINE": "1",
+            "ANTFLY_METAL_STAGE_TIMING_A4B_LAYER": str(layer),
+            "ANTFLY_METAL_STAGE_TIMING_PREFILL_MAX": "0",
+            "ANTFLY_METAL_STAGE_TIMING_DECODE_START": "8",
+            "ANTFLY_METAL_STAGE_TIMING_DECODE_STRIDE": "16",
+            "ANTFLY_METAL_STAGE_TIMING_DECODE_MAX": "3",
+            "ANTFLY_METAL_TRACE_DISPATCH_PROFILE": "1",
+            "ANTFLY_METAL_TRACE_DECODER_RUNTIME_DECODE": "1",
+            "ANTFLY_GEN_STAGE_DEBUG": "1",
             "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
         }
     )
     if not args.specialized:
-        environment["TERMITE_METAL_DISABLE_A4B_SPECIALIZED_ID"] = "1"
+        environment["ANTFLY_METAL_DISABLE_A4B_SPECIALIZED_ID"] = "1"
     command = [
         "/usr/bin/time",
         "-l",

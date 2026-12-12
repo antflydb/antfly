@@ -1199,6 +1199,13 @@ pub const MultiRaft = struct {
         try grp.proposeWithReceipt(data, accepted_index);
     }
 
+    pub fn proposeIdentifiedWithReceipt(self: *MultiRaft, group_id: core.types.GroupId, request_id: u128, data: []const u8, accepted_index: *?core.types.Index) !void {
+        accepted_index.* = null;
+        try self.resumeOnActivity(group_id);
+        const grp = self.group(group_id) orelse return error.UnknownGroup;
+        try grp.raw_node.proposeIdentifiedWithReceipt(request_id, data, accepted_index);
+    }
+
     pub fn proposeBatchWithReceipt(
         self: *MultiRaft,
         group_id: core.types.GroupId,

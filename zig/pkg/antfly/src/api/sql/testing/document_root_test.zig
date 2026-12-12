@@ -238,7 +238,10 @@ const Source = struct {
             if (input.storage_names.len != 1 or !std.mem.eql(u8, input.storage_names[0], "docs")) return error.UnexpectedCatalogCall;
             const name = try (domain.Target{ .table = "docs" }).resourceNameAlloc(a);
             defer a.free(name);
-            return std.json.Stringify.valueAlloc(a, domain.ResolvedMany{ .revision = 7, .tables = &.{}, .logical_names = &.{name} }, .{});
+            // Current metadata answers a reverse physical lookup with the
+            // bindings themselves when the caller asks for them.
+            const bindings = [_]?domain.ResolvedTable{.{ .table_id = 7, .name = "docs", .query_definition = if (input.include_query_definitions) .{ .table_id = 7, .schema_json = self.schema, .read_schema_json = "", .indexes_json = "{}" } else null }};
+            return std.json.Stringify.valueAlloc(a, domain.ResolvedMany{ .revision = 7, .tables = &.{}, .logical_names = &.{name}, .storage_tables = if (input.include_storage_bindings) &bindings else &.{} }, .{});
         }
         const tables = try a.alloc(?domain.ResolvedTable, input.targets.len);
         defer a.free(tables);

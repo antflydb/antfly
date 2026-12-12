@@ -197,10 +197,10 @@ class KernelScopeEvidenceTests(unittest.TestCase):
         self,
     ):
         command = gate.sanitizer_command(
-            Path("/sanitizer"), "racecheck", self.binary, FILTER, "^termite_.*"
+            Path("/sanitizer"), "racecheck", self.binary, FILTER, "^antfly_.*"
         )
         self.assertEqual(
-            "regex=^termite_.*", command[command.index("--kernel-name") + 1]
+            "regex=^antfly_.*", command[command.index("--kernel-name") + 1]
         )
         self.assertIn("--print-session-details", command)
         default = gate.sanitizer_command(
@@ -226,7 +226,7 @@ class KernelScopeEvidenceTests(unittest.TestCase):
         for pattern in [
             "never_matches_any_kernel",
             "^vendor_.*",
-            "^termite_gliner_gru_combine_f32$",
+            "^antfly_gliner_gru_combine_f32$",
         ]:
             with self.subTest(pattern=pattern):
                 with self.assertRaises(ValueError):
@@ -234,10 +234,10 @@ class KernelScopeEvidenceTests(unittest.TestCase):
                         pattern, gate.BASE_SUITES, self.symbols, self.binary
                     )
         scope = gate.kernel_scope(
-            "^termite_gliner_gru_combine_f32$", ["gru"], self.symbols, self.binary
+            "^antfly_gliner_gru_combine_f32$", ["gru"], self.symbols, self.binary
         )
         self.assertEqual(
-            ["termite_gliner_gru_combine_f32"],
+            ["antfly_gliner_gru_combine_f32"],
             scope["required_symbols_by_suite"]["gru"],
         )
 
@@ -250,19 +250,19 @@ class KernelScopeEvidenceTests(unittest.TestCase):
             ).read_text()
         )
         self.assertTrue(self.symbols.issubset(inventory))
-        scope = gate.kernel_scope("^termite_.*", gate.SUITES, inventory, self.binary)
+        scope = gate.kernel_scope("^antfly_.*", gate.SUITES, inventory, self.binary)
         self.assertFalse(scope["all_kernel_coverage_claimed"])
         self.assertIn(
             "vendor-library coverage is not claimed", scope["vendor_library_scope"]
         )
         self.binary.write_bytes(b"no CUDA entry names")
         with self.assertRaisesRegex(ValueError, "absent from test binary"):
-            gate.kernel_scope("^termite_.*", ["gru"], inventory, self.binary)
+            gate.kernel_scope("^antfly_.*", ["gru"], inventory, self.binary)
         with self.assertRaisesRegex(ValueError, "absent from PTX"):
-            gate.kernel_scope("^termite_.*", ["gru"], set(), self.binary)
+            gate.kernel_scope("^antfly_.*", ["gru"], set(), self.binary)
 
     def test_filtered_scope_never_claims_all_kernel_or_complete_campaign_coverage(self):
-        for pattern in ["^termite_.*", ".*"]:
+        for pattern in ["^antfly_.*", ".*"]:
             coverage = gate.coverage_flags(True, gate.TOOLS, gate.SUITES, None, pattern)
             self.assertTrue(coverage["full_tool_coverage"])
             self.assertTrue(coverage["full_head_case_coverage"])
@@ -282,17 +282,17 @@ class KernelScopeEvidenceTests(unittest.TestCase):
 
     def test_missing_runtime_kernel_listing_is_unavailable_not_zero_or_invented(self):
         receipt = gate.checked_kernel_log_receipt(
-            BANNER + TEST_OUTPUT + CLEAN_RACE, "^termite_.*"
+            BANNER + TEST_OUTPUT + CLEAN_RACE, "^antfly_.*"
         )
         self.assertFalse(receipt["available"])
         self.assertIsNone(receipt["kernel_names"])
         receipt = gate.checked_kernel_log_receipt(
-            "========= Checking kernel termite_gliner_gru_combine_f32\n", "^termite_.*"
+            "========= Checking kernel antfly_gliner_gru_combine_f32\n", "^antfly_.*"
         )
-        self.assertEqual(["termite_gliner_gru_combine_f32"], receipt["kernel_names"])
+        self.assertEqual(["antfly_gliner_gru_combine_f32"], receipt["kernel_names"])
         with self.assertRaises(ValueError):
             gate.checked_kernel_log_receipt(
-                "========= Instrumenting kernel vendor_matmul\n", "^termite_.*"
+                "========= Instrumenting kernel vendor_matmul\n", "^antfly_.*"
             )
 
     def test_invalid_ignored_filter_and_zero_checked_kernel_diagnostics_cannot_pass(

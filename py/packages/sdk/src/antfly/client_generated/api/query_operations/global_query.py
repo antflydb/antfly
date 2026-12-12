@@ -62,6 +62,7 @@ def _parse_response(
     | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
+    | QueryDependencyError
     | Error
     | TableStorageUnreadableError
     | ExactSortError
@@ -88,7 +89,23 @@ def _parse_response(
         return response_200
 
     if response.status_code == 400:
-        response_400 = Error.from_dict(response.json())
+
+        def _parse_response_400(data: object) -> Error | QueryDependencyError:
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                response_400_type_0 = QueryDependencyError.from_dict(data)
+
+                return response_400_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            if not isinstance(data, dict):
+                raise TypeError()
+            response_400_type_1 = Error.from_dict(data)
+
+            return response_400_type_1
+
+        response_400 = _parse_response_400(response.json())
 
         return response_400
 
@@ -327,6 +344,7 @@ def _build_response(
     | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
+    | QueryDependencyError
     | Error
     | TableStorageUnreadableError
     | ExactSortError
@@ -364,6 +382,7 @@ def sync_detailed(
     | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
+    | QueryDependencyError
     | Error
     | TableStorageUnreadableError
     | ExactSortError
@@ -389,11 +408,21 @@ def sync_detailed(
 
     ## Query Examples
 
-    **Full-text search:**
+    **Text search** across every text field:
     ```json
     {
       \"table\": \"wikipedia\",
-      \"full_text_search\": {\"query\": \"body:computer\"},
+      \"text\": \"computer\",
+      \"limit\": 10
+    }
+    ```
+
+    **Text search in one field:**
+    ```json
+    {
+      \"table\": \"wikipedia\",
+      \"retrievers\": {\"body\": {\"text\": {\"query\": {\"match\": {\"field\": \"body\", \"text\":
+    \"computer\"}}}}},
       \"limit\": 10
     }
     ```
@@ -402,8 +431,10 @@ def sync_detailed(
     ```json
     {
       \"table\": \"articles\",
-      \"semantic_search\": \"artificial intelligence applications\",
-      \"indexes\": [\"title_body_embedding\"],
+      \"retrievers\": {
+        \"meaning\": {\"semantic\": {\"index\": \"title_body_embedding\", \"text\": \"artificial
+    intelligence applications\"}}
+      },
       \"limit\": 20
     }
     ```
@@ -412,10 +443,20 @@ def sync_detailed(
     ```json
     {
       \"table\": \"products\",
-      \"full_text_search\": {\"query\": \"laptop gaming\"},
-      \"semantic_search\": \"high performance gaming computers\",
-      \"indexes\": [\"product_embedding\"],
-      \"filter_query\": {\"query\": \"+price:<2000 +in_stock:true\"},
+      \"query\": {
+        \"bool\": {
+          \"filter\": [
+            {\"range\": {\"price\": {\"lt\": 2000}}},
+            {\"term\": {\"field\": \"in_stock\", \"value\": true}}
+          ]
+        }
+      },
+      \"retrievers\": {
+        \"keywords\": {\"text\": {\"query\": {\"match\": {\"field\": \"name\", \"text\": \"laptop
+    gaming\"}}}},
+        \"meaning\": {\"semantic\": {\"index\": \"product_embedding\", \"text\": \"high performance
+    gaming computers\"}}
+      },
       \"fields\": [\"name\", \"price\", \"description\"],
       \"limit\": 15
     }
@@ -425,9 +466,15 @@ def sync_detailed(
     ```json
     {
       \"table\": \"users\",
-      \"filter_prefix\": \"tenant:acme:\",
-      \"full_text_search\": {\"query\": \"active:true\"},
-      \"exclusion_query\": {\"query\": \"status:deleted\"},
+      \"query\": {
+        \"bool\": {
+          \"filter\": [
+            {\"prefix\": {\"field\": \"_id\", \"value\": \"tenant:acme:\"}},
+            {\"term\": {\"field\": \"active\", \"value\": true}}
+          ],
+          \"must_not\": [{\"term\": {\"field\": \"status\", \"value\": \"deleted\"}}]
+        }
+      },
       \"limit\": 50
     }
     ```
@@ -436,8 +483,9 @@ def sync_detailed(
     For bulk queries, send multiple queries as NDJSON with `Content-Type: application/x-ndjson`.
     Each line must end with `\n`:
     ```
-    {\"table\":\"wiki\",\"semantic_search\":\"AI\",\"indexes\":[\"emb\"],\"limit\":5}
-    {\"table\":\"docs\",\"full_text_search\":{\"query\":\"tutorial\"},\"limit\":10}
+    {\"table\":\"wiki\",\"retrievers\":{\"meaning\":{\"semantic\":{\"index\":\"emb\",\"text\":\"AI\"}}},
+    \"limit\":5}
+    {\"table\":\"docs\",\"text\":\"tutorial\",\"limit\":10}
     ```
 
     Args:
@@ -450,7 +498,7 @@ def sync_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | RetainedQuerySnapshotUnavailableError | TopologyChangedError | Error | Error | TableStorageUnreadableError | ExactSortError | GraphAnchorFilterRequiresIndexError | GraphDistinctBudgetExceededError | GraphMatchOperationLimitExceededError | GraphPathWeightDomainError | GraphQueryUnsupportedError | GraphWorkBudgetExceededError | QueryCandidateBudgetExceededError | QueryDependencyError | QueryFilterError | RerankerCandidateLimitExceededError | UnsupportedHierarchyGroupingError | UnsupportedQueryError | QueryDependencyError | QueryResponses | QueryTemporarilyUnavailableError]
+        Response[DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | RetainedQuerySnapshotUnavailableError | TopologyChangedError | Error | QueryDependencyError | Error | TableStorageUnreadableError | ExactSortError | GraphAnchorFilterRequiresIndexError | GraphDistinctBudgetExceededError | GraphMatchOperationLimitExceededError | GraphPathWeightDomainError | GraphQueryUnsupportedError | GraphWorkBudgetExceededError | QueryCandidateBudgetExceededError | QueryDependencyError | QueryFilterError | RerankerCandidateLimitExceededError | UnsupportedHierarchyGroupingError | UnsupportedQueryError | QueryDependencyError | QueryResponses | QueryTemporarilyUnavailableError]
     """
 
     kwargs = _get_kwargs(
@@ -474,6 +522,7 @@ def sync(
     | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
+    | QueryDependencyError
     | Error
     | TableStorageUnreadableError
     | ExactSortError
@@ -500,11 +549,21 @@ def sync(
 
     ## Query Examples
 
-    **Full-text search:**
+    **Text search** across every text field:
     ```json
     {
       \"table\": \"wikipedia\",
-      \"full_text_search\": {\"query\": \"body:computer\"},
+      \"text\": \"computer\",
+      \"limit\": 10
+    }
+    ```
+
+    **Text search in one field:**
+    ```json
+    {
+      \"table\": \"wikipedia\",
+      \"retrievers\": {\"body\": {\"text\": {\"query\": {\"match\": {\"field\": \"body\", \"text\":
+    \"computer\"}}}}},
       \"limit\": 10
     }
     ```
@@ -513,8 +572,10 @@ def sync(
     ```json
     {
       \"table\": \"articles\",
-      \"semantic_search\": \"artificial intelligence applications\",
-      \"indexes\": [\"title_body_embedding\"],
+      \"retrievers\": {
+        \"meaning\": {\"semantic\": {\"index\": \"title_body_embedding\", \"text\": \"artificial
+    intelligence applications\"}}
+      },
       \"limit\": 20
     }
     ```
@@ -523,10 +584,20 @@ def sync(
     ```json
     {
       \"table\": \"products\",
-      \"full_text_search\": {\"query\": \"laptop gaming\"},
-      \"semantic_search\": \"high performance gaming computers\",
-      \"indexes\": [\"product_embedding\"],
-      \"filter_query\": {\"query\": \"+price:<2000 +in_stock:true\"},
+      \"query\": {
+        \"bool\": {
+          \"filter\": [
+            {\"range\": {\"price\": {\"lt\": 2000}}},
+            {\"term\": {\"field\": \"in_stock\", \"value\": true}}
+          ]
+        }
+      },
+      \"retrievers\": {
+        \"keywords\": {\"text\": {\"query\": {\"match\": {\"field\": \"name\", \"text\": \"laptop
+    gaming\"}}}},
+        \"meaning\": {\"semantic\": {\"index\": \"product_embedding\", \"text\": \"high performance
+    gaming computers\"}}
+      },
       \"fields\": [\"name\", \"price\", \"description\"],
       \"limit\": 15
     }
@@ -536,9 +607,15 @@ def sync(
     ```json
     {
       \"table\": \"users\",
-      \"filter_prefix\": \"tenant:acme:\",
-      \"full_text_search\": {\"query\": \"active:true\"},
-      \"exclusion_query\": {\"query\": \"status:deleted\"},
+      \"query\": {
+        \"bool\": {
+          \"filter\": [
+            {\"prefix\": {\"field\": \"_id\", \"value\": \"tenant:acme:\"}},
+            {\"term\": {\"field\": \"active\", \"value\": true}}
+          ],
+          \"must_not\": [{\"term\": {\"field\": \"status\", \"value\": \"deleted\"}}]
+        }
+      },
       \"limit\": 50
     }
     ```
@@ -547,8 +624,9 @@ def sync(
     For bulk queries, send multiple queries as NDJSON with `Content-Type: application/x-ndjson`.
     Each line must end with `\n`:
     ```
-    {\"table\":\"wiki\",\"semantic_search\":\"AI\",\"indexes\":[\"emb\"],\"limit\":5}
-    {\"table\":\"docs\",\"full_text_search\":{\"query\":\"tutorial\"},\"limit\":10}
+    {\"table\":\"wiki\",\"retrievers\":{\"meaning\":{\"semantic\":{\"index\":\"emb\",\"text\":\"AI\"}}},
+    \"limit\":5}
+    {\"table\":\"docs\",\"text\":\"tutorial\",\"limit\":10}
     ```
 
     Args:
@@ -561,7 +639,7 @@ def sync(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | RetainedQuerySnapshotUnavailableError | TopologyChangedError | Error | Error | TableStorageUnreadableError | ExactSortError | GraphAnchorFilterRequiresIndexError | GraphDistinctBudgetExceededError | GraphMatchOperationLimitExceededError | GraphPathWeightDomainError | GraphQueryUnsupportedError | GraphWorkBudgetExceededError | QueryCandidateBudgetExceededError | QueryDependencyError | QueryFilterError | RerankerCandidateLimitExceededError | UnsupportedHierarchyGroupingError | UnsupportedQueryError | QueryDependencyError | QueryResponses | QueryTemporarilyUnavailableError
+        DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | RetainedQuerySnapshotUnavailableError | TopologyChangedError | Error | QueryDependencyError | Error | TableStorageUnreadableError | ExactSortError | GraphAnchorFilterRequiresIndexError | GraphDistinctBudgetExceededError | GraphMatchOperationLimitExceededError | GraphPathWeightDomainError | GraphQueryUnsupportedError | GraphWorkBudgetExceededError | QueryCandidateBudgetExceededError | QueryDependencyError | QueryFilterError | RerankerCandidateLimitExceededError | UnsupportedHierarchyGroupingError | UnsupportedQueryError | QueryDependencyError | QueryResponses | QueryTemporarilyUnavailableError
     """
 
     return sync_detailed(
@@ -580,6 +658,7 @@ async def asyncio_detailed(
     | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
+    | QueryDependencyError
     | Error
     | TableStorageUnreadableError
     | ExactSortError
@@ -605,11 +684,21 @@ async def asyncio_detailed(
 
     ## Query Examples
 
-    **Full-text search:**
+    **Text search** across every text field:
     ```json
     {
       \"table\": \"wikipedia\",
-      \"full_text_search\": {\"query\": \"body:computer\"},
+      \"text\": \"computer\",
+      \"limit\": 10
+    }
+    ```
+
+    **Text search in one field:**
+    ```json
+    {
+      \"table\": \"wikipedia\",
+      \"retrievers\": {\"body\": {\"text\": {\"query\": {\"match\": {\"field\": \"body\", \"text\":
+    \"computer\"}}}}},
       \"limit\": 10
     }
     ```
@@ -618,8 +707,10 @@ async def asyncio_detailed(
     ```json
     {
       \"table\": \"articles\",
-      \"semantic_search\": \"artificial intelligence applications\",
-      \"indexes\": [\"title_body_embedding\"],
+      \"retrievers\": {
+        \"meaning\": {\"semantic\": {\"index\": \"title_body_embedding\", \"text\": \"artificial
+    intelligence applications\"}}
+      },
       \"limit\": 20
     }
     ```
@@ -628,10 +719,20 @@ async def asyncio_detailed(
     ```json
     {
       \"table\": \"products\",
-      \"full_text_search\": {\"query\": \"laptop gaming\"},
-      \"semantic_search\": \"high performance gaming computers\",
-      \"indexes\": [\"product_embedding\"],
-      \"filter_query\": {\"query\": \"+price:<2000 +in_stock:true\"},
+      \"query\": {
+        \"bool\": {
+          \"filter\": [
+            {\"range\": {\"price\": {\"lt\": 2000}}},
+            {\"term\": {\"field\": \"in_stock\", \"value\": true}}
+          ]
+        }
+      },
+      \"retrievers\": {
+        \"keywords\": {\"text\": {\"query\": {\"match\": {\"field\": \"name\", \"text\": \"laptop
+    gaming\"}}}},
+        \"meaning\": {\"semantic\": {\"index\": \"product_embedding\", \"text\": \"high performance
+    gaming computers\"}}
+      },
       \"fields\": [\"name\", \"price\", \"description\"],
       \"limit\": 15
     }
@@ -641,9 +742,15 @@ async def asyncio_detailed(
     ```json
     {
       \"table\": \"users\",
-      \"filter_prefix\": \"tenant:acme:\",
-      \"full_text_search\": {\"query\": \"active:true\"},
-      \"exclusion_query\": {\"query\": \"status:deleted\"},
+      \"query\": {
+        \"bool\": {
+          \"filter\": [
+            {\"prefix\": {\"field\": \"_id\", \"value\": \"tenant:acme:\"}},
+            {\"term\": {\"field\": \"active\", \"value\": true}}
+          ],
+          \"must_not\": [{\"term\": {\"field\": \"status\", \"value\": \"deleted\"}}]
+        }
+      },
       \"limit\": 50
     }
     ```
@@ -652,8 +759,9 @@ async def asyncio_detailed(
     For bulk queries, send multiple queries as NDJSON with `Content-Type: application/x-ndjson`.
     Each line must end with `\n`:
     ```
-    {\"table\":\"wiki\",\"semantic_search\":\"AI\",\"indexes\":[\"emb\"],\"limit\":5}
-    {\"table\":\"docs\",\"full_text_search\":{\"query\":\"tutorial\"},\"limit\":10}
+    {\"table\":\"wiki\",\"retrievers\":{\"meaning\":{\"semantic\":{\"index\":\"emb\",\"text\":\"AI\"}}},
+    \"limit\":5}
+    {\"table\":\"docs\",\"text\":\"tutorial\",\"limit\":10}
     ```
 
     Args:
@@ -666,7 +774,7 @@ async def asyncio_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | RetainedQuerySnapshotUnavailableError | TopologyChangedError | Error | Error | TableStorageUnreadableError | ExactSortError | GraphAnchorFilterRequiresIndexError | GraphDistinctBudgetExceededError | GraphMatchOperationLimitExceededError | GraphPathWeightDomainError | GraphQueryUnsupportedError | GraphWorkBudgetExceededError | QueryCandidateBudgetExceededError | QueryDependencyError | QueryFilterError | RerankerCandidateLimitExceededError | UnsupportedHierarchyGroupingError | UnsupportedQueryError | QueryDependencyError | QueryResponses | QueryTemporarilyUnavailableError]
+        Response[DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | RetainedQuerySnapshotUnavailableError | TopologyChangedError | Error | QueryDependencyError | Error | TableStorageUnreadableError | ExactSortError | GraphAnchorFilterRequiresIndexError | GraphDistinctBudgetExceededError | GraphMatchOperationLimitExceededError | GraphPathWeightDomainError | GraphQueryUnsupportedError | GraphWorkBudgetExceededError | QueryCandidateBudgetExceededError | QueryDependencyError | QueryFilterError | RerankerCandidateLimitExceededError | UnsupportedHierarchyGroupingError | UnsupportedQueryError | QueryDependencyError | QueryResponses | QueryTemporarilyUnavailableError]
     """
 
     kwargs = _get_kwargs(
@@ -688,6 +796,7 @@ async def asyncio(
     | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
+    | QueryDependencyError
     | Error
     | TableStorageUnreadableError
     | ExactSortError
@@ -714,11 +823,21 @@ async def asyncio(
 
     ## Query Examples
 
-    **Full-text search:**
+    **Text search** across every text field:
     ```json
     {
       \"table\": \"wikipedia\",
-      \"full_text_search\": {\"query\": \"body:computer\"},
+      \"text\": \"computer\",
+      \"limit\": 10
+    }
+    ```
+
+    **Text search in one field:**
+    ```json
+    {
+      \"table\": \"wikipedia\",
+      \"retrievers\": {\"body\": {\"text\": {\"query\": {\"match\": {\"field\": \"body\", \"text\":
+    \"computer\"}}}}},
       \"limit\": 10
     }
     ```
@@ -727,8 +846,10 @@ async def asyncio(
     ```json
     {
       \"table\": \"articles\",
-      \"semantic_search\": \"artificial intelligence applications\",
-      \"indexes\": [\"title_body_embedding\"],
+      \"retrievers\": {
+        \"meaning\": {\"semantic\": {\"index\": \"title_body_embedding\", \"text\": \"artificial
+    intelligence applications\"}}
+      },
       \"limit\": 20
     }
     ```
@@ -737,10 +858,20 @@ async def asyncio(
     ```json
     {
       \"table\": \"products\",
-      \"full_text_search\": {\"query\": \"laptop gaming\"},
-      \"semantic_search\": \"high performance gaming computers\",
-      \"indexes\": [\"product_embedding\"],
-      \"filter_query\": {\"query\": \"+price:<2000 +in_stock:true\"},
+      \"query\": {
+        \"bool\": {
+          \"filter\": [
+            {\"range\": {\"price\": {\"lt\": 2000}}},
+            {\"term\": {\"field\": \"in_stock\", \"value\": true}}
+          ]
+        }
+      },
+      \"retrievers\": {
+        \"keywords\": {\"text\": {\"query\": {\"match\": {\"field\": \"name\", \"text\": \"laptop
+    gaming\"}}}},
+        \"meaning\": {\"semantic\": {\"index\": \"product_embedding\", \"text\": \"high performance
+    gaming computers\"}}
+      },
       \"fields\": [\"name\", \"price\", \"description\"],
       \"limit\": 15
     }
@@ -750,9 +881,15 @@ async def asyncio(
     ```json
     {
       \"table\": \"users\",
-      \"filter_prefix\": \"tenant:acme:\",
-      \"full_text_search\": {\"query\": \"active:true\"},
-      \"exclusion_query\": {\"query\": \"status:deleted\"},
+      \"query\": {
+        \"bool\": {
+          \"filter\": [
+            {\"prefix\": {\"field\": \"_id\", \"value\": \"tenant:acme:\"}},
+            {\"term\": {\"field\": \"active\", \"value\": true}}
+          ],
+          \"must_not\": [{\"term\": {\"field\": \"status\", \"value\": \"deleted\"}}]
+        }
+      },
       \"limit\": 50
     }
     ```
@@ -761,8 +898,9 @@ async def asyncio(
     For bulk queries, send multiple queries as NDJSON with `Content-Type: application/x-ndjson`.
     Each line must end with `\n`:
     ```
-    {\"table\":\"wiki\",\"semantic_search\":\"AI\",\"indexes\":[\"emb\"],\"limit\":5}
-    {\"table\":\"docs\",\"full_text_search\":{\"query\":\"tutorial\"},\"limit\":10}
+    {\"table\":\"wiki\",\"retrievers\":{\"meaning\":{\"semantic\":{\"index\":\"emb\",\"text\":\"AI\"}}},
+    \"limit\":5}
+    {\"table\":\"docs\",\"text\":\"tutorial\",\"limit\":10}
     ```
 
     Args:
@@ -775,7 +913,7 @@ async def asyncio(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | RetainedQuerySnapshotUnavailableError | TopologyChangedError | Error | Error | TableStorageUnreadableError | ExactSortError | GraphAnchorFilterRequiresIndexError | GraphDistinctBudgetExceededError | GraphMatchOperationLimitExceededError | GraphPathWeightDomainError | GraphQueryUnsupportedError | GraphWorkBudgetExceededError | QueryCandidateBudgetExceededError | QueryDependencyError | QueryFilterError | RerankerCandidateLimitExceededError | UnsupportedHierarchyGroupingError | UnsupportedQueryError | QueryDependencyError | QueryResponses | QueryTemporarilyUnavailableError
+        DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | RetainedQuerySnapshotUnavailableError | TopologyChangedError | Error | QueryDependencyError | Error | TableStorageUnreadableError | ExactSortError | GraphAnchorFilterRequiresIndexError | GraphDistinctBudgetExceededError | GraphMatchOperationLimitExceededError | GraphPathWeightDomainError | GraphQueryUnsupportedError | GraphWorkBudgetExceededError | QueryCandidateBudgetExceededError | QueryDependencyError | QueryFilterError | RerankerCandidateLimitExceededError | UnsupportedHierarchyGroupingError | UnsupportedQueryError | QueryDependencyError | QueryResponses | QueryTemporarilyUnavailableError
     """
 
     return (

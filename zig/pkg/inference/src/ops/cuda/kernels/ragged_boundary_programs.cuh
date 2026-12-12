@@ -22,7 +22,7 @@ for (int d=16; d; d>>=1) v=max(v,__shfl_xor_sync(0xffffffffu,v,d));
 struct Gliner25BoundaryParams { uint kind; uint dims[8]; float scalars[4]; };
 static_assert(sizeof(Gliner25BoundaryParams) == 52, "boundary descriptor ABI");
 }
-extern "C" __global__ void termite_gliner25_boundary_f32(
+extern "C" __global__ void antfly_gliner25_boundary_f32(
     const float *a0, const float *a1, const float *a2, const float *a3,
     const float *a4, const float *a5, const float *a6, const float *a7,
     const float *a8, const float *a9, float *out,
@@ -282,7 +282,7 @@ extern "C" __global__ void termite_gliner25_boundary_f32(
 
 // Explicit BF16 experiment: F32 boundary-head attention, parallel over the
 // bounded band. Eight warps share one query; no dense score workspace.
-extern "C" __global__ void termite_gliner25_boundary_banded_f32_v1(
+extern "C" __global__ void antfly_gliner25_boundary_banded_f32_v1(
     const float *a0, const float *a1, const float *a2, const float *a3,
     const float *a4, const float *a5, const float *a6, const float *a7,
     const float *a8, const float *a9, float *out,
@@ -305,7 +305,7 @@ extern "C" __global__ void termite_gliner25_boundary_banded_f32_v1(
 // Preserve each existing F32 normalization boundary and emit its RNE BF16
 // value in the same pass. Flavors 0/1 use the boundary head's centered warp
 // reduction; 2/3 preserve the generic add/plain block reduction respectively.
-extern "C" __global__ void termite_gliner25_norm_bf16_mirror_v1(
+extern "C" __global__ void antfly_gliner25_norm_bf16_mirror_v1(
     float* output, __nv_bfloat16* mirror, const float* a, const float* b,
     const float* gamma, const float* beta, unsigned rows, unsigned width,
     float eps, unsigned flavor) {
@@ -371,7 +371,7 @@ extern "C" __global__ void termite_gliner25_norm_bf16_mirror_v1(
 // Padded words are never loaded; prefix padding carries the last valid sum.
 __device__ __forceinline__ float gliner25_warp_prefix(float x){unsigned lane=threadIdx.x&31;for(unsigned d=1;d<32;d*=2){float y=__shfl_up_sync(0xffffffff,x,d);if(lane>=d)x+=y;}return x;}
 __device__ __forceinline__ float gliner25_block_prefix(float x,float* sums){unsigned lane=threadIdx.x&31,warp=threadIdx.x>>5;x=gliner25_warp_prefix(x);if(lane==31)sums[warp]=x;__syncthreads();if(!warp){float y=lane<16?sums[lane]:0;y=gliner25_warp_prefix(y);if(lane<16)sums[lane]=y;}__syncthreads();return x+(warp?sums[warp-1]:0);}
-extern "C" __global__ void termite_gliner25_boundary_parallel_f32_v1(const float* a0,const float* a1,const float* a2,const float* a3,const float* a4,const float* a5,const float* a6,const float* a7,const float* a8,const float* a9,float* out,Gliner25BoundaryParams p,unsigned work){
+extern "C" __global__ void antfly_gliner25_boundary_parallel_f32_v1(const float* a0,const float* a1,const float* a2,const float* a3,const float* a4,const float* a5,const float* a6,const float* a7,const float* a8,const float* a9,float* out,Gliner25BoundaryParams p,unsigned work){
  const unsigned lane=threadIdx.x&31,B=p.dims[0],N=p.dims[1],C=p.dims[2],D=p.dims[3];
  if(p.kind==8){unsigned row=blockIdx.x*8+(threadIdx.x>>5);if(row>=B*C*N)return;unsigned pos=row%N,qi=row/N,b=qi/C;int len=((const int*)a2)[b];if(((const int*)a3)[qi]==0||int(pos)>=len+int(p.dims[4])){if(!lane)out[row]=-10000;return;}float x=0;for(unsigned d=lane;d<D;d+=32)x+=a0[(b*N+pos)*D+d]*a1[qi*D+d];for(unsigned d=16;d;d>>=1)x+=__shfl_xor_sync(0xffffffff,x,d);if(!lane)out[row]=x*rsqrtf(float(D));return;}
  __shared__ float sums[16];const unsigned t=threadIdx.x,row=blockIdx.x;

@@ -223,7 +223,7 @@ pub const Embeddings = struct {
 };
 
 test "CUDA BF16 patch norm reads BF16 inputs, scales and biases" {
-    var ctx = try Context.initDefault();
+    var ctx = Context.initDefault() catch |err| return @import("../ops/cuda/testing/device.zig").unavailable(err);
     defer ctx.deinit();
     var vision: Vision = .{ .ctx = &ctx };
     defer vision.deinit();

@@ -97,7 +97,7 @@ def main() -> int:
         for k, v in os.environ.items()
         if not k.startswith(
             (
-                "TERMITE_",
+                "ANTFLY_",
                 "ANTFLY_TEST_",
                 "ANTFLY_METAL_",
                 "ANTFLY_GLINER_",
@@ -108,8 +108,8 @@ def main() -> int:
     }
     env.update({key: "2" for key in perf.THREAD_VARIABLES})
     diagnostic_flags = {
-        "qkv-rope": "TERMITE_METAL_DISABLE_GLINER_QKV_ROPE",
-        "add-norm": "TERMITE_METAL_DISABLE_GLINER_ADD_NORM",
+        "qkv-rope": "ANTFLY_METAL_DISABLE_GLINER_QKV_ROPE",
+        "add-norm": "ANTFLY_METAL_DISABLE_GLINER_ADD_NORM",
     }
     env.update({diagnostic_flags[name]: "1" for name in args.diagnostic_disable})
     env.update(

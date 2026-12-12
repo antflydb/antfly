@@ -27,8 +27,8 @@ accelerator training defaults and optional pass/fail thresholds.
 Options:
   --runs N                         Repeated comparison runs (default: 3)
   --seeds CSV                      Isolated per-run seeds (count must match --runs)
-  --out-dir DIR                    Output directory (default: /private/tmp/termite-gliner2-lora-perf-gate)
-  --model-dir DIR                  Zig model dir (default: /private/tmp/termite-models/gliner2)
+  --out-dir DIR                    Output directory (default: /private/tmp/antfly-inference-gliner2-lora-perf-gate)
+  --model-dir DIR                  Zig model dir (default: /private/tmp/antfly-inference-models/gliner2)
   --python-model PATH_OR_ID        Python model path/id (default: model dir)
   --train-data FILE                Training JSONL (default: synthetic smoke diagnostic)
   --eval-data FILE                 Disjoint eval JSONL validated but not scored by --production-ready
@@ -124,11 +124,11 @@ resolve_executable_path() {
 runs=3
 runs_explicit=0
 perf_seeds=""
-out_dir="/private/tmp/termite-gliner2-lora-perf-gate"
-model_dir="/private/tmp/termite-models/gliner2"
+out_dir="/private/tmp/antfly-inference-gliner2-lora-perf-gate"
+model_dir="/private/tmp/antfly-inference-models/gliner2"
 model_dir_explicit=0
 python_model=""
-train_data="/private/tmp/termite-gliner2-smoke-diagnostic/train.jsonl"
+train_data="/private/tmp/antfly-inference-gliner2-smoke-diagnostic/train.jsonl"
 train_data_explicit=0
 eval_data=""
 python_bin="/private/tmp/gliner2-parity-venv/bin/python"
@@ -498,7 +498,7 @@ if (( production_batch32 )); then
   if (( ! model_dir_explicit )) && [[ -n "${hf_gliner2_snapshot}" && -d "${hf_gliner2_snapshot}" && ( ! -f "${model_dir}/model.safetensors" || ! -f "${model_dir}/config.json" || ! -f "${model_dir}/tokenizer.json" || ! -f "${model_dir}/encoder_config/config.json" ) ]]; then
     model_dir="${hf_gliner2_snapshot}"
   fi
-  if (( ! train_data_explicit && allow_smoke_fallback && ! production_ready && ! require_loss_parity )) && [[ "${train_data}" == "/private/tmp/termite-gliner2-smoke-diagnostic/train.jsonl" ]]; then
+  if (( ! train_data_explicit && allow_smoke_fallback && ! production_ready && ! require_loss_parity )) && [[ "${train_data}" == "/private/tmp/antfly-inference-gliner2-smoke-diagnostic/train.jsonl" ]]; then
     if [[ -f /private/tmp/gliner2_realistic.jsonl ]]; then
       train_data="/private/tmp/gliner2_realistic.jsonl"
     elif [[ -f /private/tmp/gliner2_ner_batch32_train.jsonl ]]; then
@@ -584,10 +584,10 @@ if (( production_batch32 )); then
     max_zig_metal_planned_scopes_median=126
   fi
   if [[ "${zig_backend}" == "metal" ]]; then
-    export TERMITE_METAL_BUFFER_REUSE_STATS="${TERMITE_METAL_BUFFER_REUSE_STATS:-1}"
-    export TERMITE_METAL_FRAME_CHUNK_OPS="${TERMITE_METAL_FRAME_CHUNK_OPS:-128}"
-    export TERMITE_GRAPH_EXECUTOR_STATS="${TERMITE_GRAPH_EXECUTOR_STATS:-1}"
-    export TERMITE_METAL_ENABLE_DEBERTA_ENCODER_LAYER_LORA_REGION=1
+    export ANTFLY_METAL_BUFFER_REUSE_STATS="${ANTFLY_METAL_BUFFER_REUSE_STATS:-1}"
+    export ANTFLY_METAL_FRAME_CHUNK_OPS="${ANTFLY_METAL_FRAME_CHUNK_OPS:-128}"
+    export ANTFLY_GRAPH_EXECUTOR_STATS="${ANTFLY_GRAPH_EXECUTOR_STATS:-1}"
+    export ANTFLY_METAL_ENABLE_DEBERTA_ENCODER_LAYER_LORA_REGION=1
   fi
 fi
 
@@ -860,8 +860,8 @@ fi
 cd "${repo_root}"
 env_args=()
 if (( promote_gather_inputs )); then
-  env_args+=("TERMITE_METAL_GATHER_PROMOTE_INPUT=1")
-  env_args+=("TERMITE_METAL_REDUCE_PROMOTE_INPUT=1")
+  env_args+=("ANTFLY_METAL_GATHER_PROMOTE_INPUT=1")
+  env_args+=("ANTFLY_METAL_REDUCE_PROMOTE_INPUT=1")
 fi
 if ((${#env_args[@]})); then
   exec env "${env_args[@]}" "${python_bin}" "${script_dir}/benchmark_gliner2_lora_perf.py" "${bench_args[@]}" -- "${compare_args[@]}"

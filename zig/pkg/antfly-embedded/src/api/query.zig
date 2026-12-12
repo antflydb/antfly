@@ -41,6 +41,7 @@ pub const SemanticResolver = query_contract.SemanticResolver;
 pub const parseQueryRequest = query_contract.parseQueryRequest;
 pub const parseGraphMetricRequestsAlloc = query_contract.parseGraphMetricRequestsAlloc;
 pub const validateStoragePublicQueryRequest = query_contract.validateStoragePublicQueryRequest;
+pub const validateStoragePublicQueryRequestWithOptions = query_contract.validateStoragePublicQueryRequestWithOptions;
 pub const lowerPublicQueryShapeAlloc = query_contract.lowerPublicQueryShapeAlloc;
 pub const parsePublicQueryRequest = query_contract.parsePublicQueryRequest;
 pub const parsePublicQueryRequestWithDeadline = query_contract.parsePublicQueryRequestWithDeadline;
