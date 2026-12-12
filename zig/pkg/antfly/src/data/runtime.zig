@@ -17122,36 +17122,35 @@ pub const DataServer = struct {
 
     fn writeCompletionParticipant(ptr: *anyopaque, alloc: std.mem.Allocator, authority: antfly.public_api.internal_group_operations.RoutedBatchAuthority, group: u64, table: []const u8, req: antfly.db.types.BatchRequest, forwarding: antfly.public_api.internal_batch_forwarding.Context, request: antfly.public_api.operation.RequestContext) !?void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        if (self.quepaxa_shards) |host| if (host.route(group) == .unavailable) {
-            if (authority != .catalog or authority.catalog.route.group_id != group) return error.InvalidCatalogRouteFence;
-            if (forwarding.remaining_ms == 0 or forwarding.forwards_remaining == 0) return error.PreDispatchDecisionAdmissionUnavailable;
-            const remote = self.remote_metadata orelse return error.GroupLeaderUnavailable;
-            const now = self.dataRaftMonotonicNs();
-            const context = try request.platformDeadline();
-            const remaining = @min(@as(u64, forwarding.remaining_ms) * std.time.ns_per_ms, if (context.deadline_ns) |deadline| deadline -| platform_time.monotonicNs() else std.math.maxInt(u64));
-            if (remaining == 0) return error.DeadlineExceeded;
-            const deadline = now +| remaining;
-            const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(deadline, self.dataRaftIo());
-            const peers = try remote.acquireControlReadGeneration(.{ .clock = clock, .cancellation = context.cancellation });
-            defer peers.release();
-            if (!peers.hasQuePaxaReadRoster(group)) return error.GroupLeaderUnavailable;
-            const local_node = if (self.store_registration) |registration| registration.node_id else 0;
-            const target = try peers.quepaxaHistoryProbeVoter(group, local_node);
-            const uri = (try peers.nodeUri(alloc, target)) orelse return error.GroupLeaderUnavailable;
-            defer alloc.free(uri);
-            var cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(context.cancellation);
-            var lane = try self.acquireDataRaftForwardLaneUntil(group, deadline, .{ .discovery = .cached, .cancellation = &cancellation });
-            defer lane.release();
-            var executor = antfly.common.http.IoHttpExecutor.init(alloc, lane.io(), .{});
-            defer executor.deinit();
-            var client = antfly.public_api.ApiHttpClient.init(alloc, executor.executor());
-            _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
-            var writer: @import("../api/completion_participant.zig").HttpWriter = .{ .client = &client, .base_uri = uri };
-            var hop = forwarding;
-            hop.forwards_remaining -= 1;
-            return writer.writer().write(alloc, authority, group, table, req, hop, context);
-        };
-        return localRaftBatchGroupForwarded(self, alloc, authority, group, table, req, forwarding, request);
+        if (authority != .catalog or authority.catalog.route.group_id != group) return error.InvalidCatalogRouteFence;
+        const context = try request.platformDeadline();
+        const observed = try self.observeHistoryRouteOwner(group, true, context);
+        if (observed.local)
+            return localRaftBatchGroupForwarded(self, alloc, authority, group, table, req, forwarding, context);
+
+        if (forwarding.remaining_ms == 0 or forwarding.forwards_remaining == 0) return error.PreDispatchDecisionAdmissionUnavailable;
+        const remote = self.remote_metadata orelse return error.GroupLeaderUnavailable;
+        const now = self.dataRaftMonotonicNs();
+        const remaining = @min(@as(u64, forwarding.remaining_ms) * std.time.ns_per_ms, if (context.deadline_ns) |deadline| deadline -| platform_time.monotonicNs() else std.math.maxInt(u64));
+        if (remaining == 0) return error.DeadlineExceeded;
+        const deadline = now +| remaining;
+        const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(deadline, self.dataRaftIo());
+        const peers = try remote.acquireControlReadGeneration(.{ .clock = clock, .cancellation = context.cancellation });
+        defer peers.release();
+        const target = try self.historyRouteTarget(peers, group, true, observed);
+        const uri = (try peers.nodeUri(alloc, target)) orelse return error.GroupLeaderUnavailable;
+        defer alloc.free(uri);
+        var cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(context.cancellation);
+        var lane = try self.acquireDataRaftForwardLaneUntil(group, deadline, .{ .discovery = .cached, .cancellation = &cancellation });
+        defer lane.release();
+        var executor = antfly.common.http.IoHttpExecutor.init(alloc, lane.io(), .{});
+        defer executor.deinit();
+        var client = antfly.public_api.ApiHttpClient.init(alloc, executor.executor());
+        _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
+        var writer: @import("../api/completion_participant.zig").HttpWriter = .{ .client = &client, .base_uri = uri };
+        var hop = forwarding;
+        hop.forwards_remaining -= 1;
+        return writer.writer().write(alloc, authority, group, table, req, hop, context);
     }
 
     pub fn installTestForwardingSnapshot(self: *DataServer, io: std.Io, snapshot: antfly.metadata_api.AdminSnapshot) !void {
@@ -20202,16 +20201,7 @@ pub const DataServer = struct {
             .control, .page, .bootstrap_page, .grant, .owner, .decision, .resolution, .publication => true,
             else => false,
         };
-        const local_quepaxa = if (self.quepaxa_shards) |host| quepaxa_history and host.route(group) == .mounted else false;
-        const observed: struct { local: bool, node: u64, leader: ?u64, hosted: bool } = if (local_quepaxa)
-            .{ .local = true, .node = 0, .leader = null, .hosted = true }
-        else blk: {
-            try self.lockHistoryRaftOwner(context);
-            defer self.data_raft_mutex.unlock();
-            const raft = self.data_raft orelse break :blk .{ .local = false, .node = 0, .leader = null, .hosted = false };
-            const host = raft.host.http_host.host;
-            break :blk .{ .local = host.isLocalLeader(group), .node = host.cfg.local_node_id, .leader = host.leaderId(group), .hosted = host.raftStatus(group) != null };
-        };
+        const observed = try self.observeHistoryRouteOwner(group, quepaxa_history, context);
         if (observed.local) return switch (kind) {
             .control => historyControlOperation(self, alloc, fence, table, input, context),
             .page => historyPageOperation(self, alloc, fence, table, input, context),
@@ -20242,10 +20232,7 @@ pub const DataServer = struct {
         const metadata = self.remote_metadata orelse return error.GroupLeaderUnavailable;
         const peers = try metadata.acquireControlReadGeneration(.{ .clock = clock, .cancellation = context.cancellation });
         defer peers.release();
-        const target = if (quepaxa_history and self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group))
-            try peers.quepaxaHistoryProbeVoter(group, observed.node)
-        else
-            try peers.historyControlLeader(group, observed.node, observed.leader, observed.hosted);
+        const target = try self.historyRouteTarget(peers, group, quepaxa_history, observed);
         const uri = (try peers.nodeUri(alloc, target)) orelse return error.GroupLeaderUnavailable;
         defer alloc.free(uri);
         try context.ensureActive();
@@ -20280,6 +20267,30 @@ pub const DataServer = struct {
             .source_checkpoint_observe => client.fetchGroupSourceCheckpointObservation(uri, group, table, input, fence, context),
             .source_plan_chunk => client.fetchGroupSourcePlanChunk(uri, group, table, input, fence, context),
         };
+    }
+
+    const HistoryRouteOwner = struct {
+        local: bool = false,
+        node: u64 = 0,
+        leader: ?u64 = null,
+        hosted: bool = false,
+    };
+
+    fn observeHistoryRouteOwner(self: *DataServer, group: u64, quepaxa_history: bool, context: antfly.public_api.operation.RequestContext) !HistoryRouteOwner {
+        if (quepaxa_history) if (self.quepaxa_shards) |host| {
+            if (host.route(group) == .mounted) return .{ .local = true, .hosted = true };
+        };
+        try self.lockHistoryRaftOwner(context);
+        defer self.data_raft_mutex.unlock();
+        const raft = self.data_raft orelse return .{};
+        const host = raft.host.http_host.host;
+        return .{ .local = host.isLocalLeader(group), .node = host.cfg.local_node_id, .leader = host.leaderId(group), .hosted = host.raftStatus(group) != null };
+    }
+
+    fn historyRouteTarget(self: *DataServer, peers: *const ControlReadGeneration, group: u64, quepaxa_history: bool, observed: HistoryRouteOwner) !u64 {
+        if (quepaxa_history and self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group))
+            return peers.quepaxaHistoryProbeVoter(group, observed.node);
+        return peers.historyControlLeader(group, observed.node, observed.leader, observed.hosted);
     }
 
     pub fn historyDecisionPort(self: *DataServer) @import("../api/history_decision_operations.zig").Port {

@@ -16,10 +16,13 @@
 import json
 import secrets
 import time
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import quote
 
 import pytest
 import requests
 import test_backup_restore as backups
+import test_online_merge_recovery as faults
 from conftest import internal_service_headers
 from helpers import wait_until
 from test_cdc import (
@@ -30,6 +33,7 @@ from test_cdc import (
 from test_standalone_trusted_principal import _token
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
+owner_link_fault = faults.owner_link_fault
 
 
 @pytest.fixture
@@ -187,46 +191,95 @@ def test_distributed_changefeed_releases_history_pressure(
         )
 
 
+def _cross_shard_feed(cluster, client):
+    table = f"completion_feed_{time.time_ns()}"
+    backups._create_cluster_table_when_admitted(
+        cluster, client, table, {"num_shards": 3}
+    )
+    topology = wait_until(
+        lambda: cluster.fully_replicated_topology(table), timeout_s=90
+    )
+    assert topology, cluster.debug_logs()
+    table_id, groups = topology
+    snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
+    ranges = {
+        int(item["group_id"]): item
+        for item in snapshot["ranges"]
+        if int(item["table_id"]) == table_id
+    }
+    assert set(ranges) == groups
+    documents = {}
+    for ordinal, shard in enumerate(ranges.values()):
+        start = shard["start_key"]
+        end = shard.get("end_key")
+        key = start or "0"
+        assert key >= start and (not end or key < end), shard
+        documents[key] = {"participant": ordinal}
+    assert len(documents) == 3
+    created = _changefeed_call(
+        client,
+        "POST",
+        f"{cluster.data_api_urls[0]}/changefeeds",
+        headers={"Idempotency-Key": table},
+        json={"tables": [table], "include": "rows"},
+    ).json()
+    return table, documents, created
+
+
+def _completion_feed_page(client, url, cursor):
+    return _changefeed_call(
+        client,
+        "GET",
+        f"{url}/events",
+        params={"after": cursor, "limit": 10},
+    )
+
+
+def _next_completion_page(cluster, client, url, cursor):
+    reply = wait_until(
+        lambda: _completion_feed_page(client, url, cursor),
+        timeout_s=45,
+        ready_when=lambda reply: bool(reply.json()["events"]),
+    )
+    assert reply, cluster.debug_logs()
+    return reply
+
+
+def _assert_completion_transaction(
+    cluster, client, url, cursor, reply, documents, transaction_id
+):
+    seen = {}
+    for _ in range(len(documents)):
+        payload = reply.json()
+        transaction = payload["transaction"]
+        assert transaction["transaction_id"] == transaction_id
+        for event in payload["events"]:
+            assert event["kind"] == "document_committed"
+            assert event["transaction_id"] == transaction_id
+            key = event["key"]["value"]
+            assert key not in seen
+            seen[key] = event["after"]
+        cursor = reply.headers["Antfly-Changefeed-Cursor"]
+        _changefeed_call(client, "POST", f"{url}/ack", json={"cursor": cursor})
+        if transaction["complete"]:
+            break
+        reply = _next_completion_page(cluster, client, url, cursor)
+    else:
+        pytest.fail(cluster.debug_logs())
+    assert seen == documents
+    tail = _completion_feed_page(client, url, cursor)
+    assert tail.json()["events"] == [], tail.text
+
+
 @backups.both_replication_backends
 def test_changefeed_replays_one_cross_shard_transaction_after_cold_restart(
     distributed_feed_principal, three_by_three_backup_cluster
 ):
     cluster = three_by_three_backup_cluster
-    table = f"completion_feed_{time.time_ns()}"
     with requests.Session() as client:
         client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
-        backups._create_cluster_table_when_admitted(
-            cluster, client, table, {"num_shards": 3}
-        )
-        topology = wait_until(
-            lambda: cluster.fully_replicated_topology(table), timeout_s=90
-        )
-        assert topology, cluster.debug_logs()
-        table_id, groups = topology
-        snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
-        ranges = {
-            int(item["group_id"]): item
-            for item in snapshot["ranges"]
-            if int(item["table_id"]) == table_id
-        }
-        assert set(ranges) == groups
-        documents = {}
-        for ordinal, shard in enumerate(ranges.values()):
-            start = shard["start_key"]
-            end = shard.get("end_key")
-            key = start or "0"
-            assert key >= start and (not end or key < end), shard
-            documents[key] = {"participant": ordinal}
-        assert len(documents) == 3
-
+        table, documents, created = _cross_shard_feed(cluster, client)
         origin = cluster.data_api_urls[0]
-        created = _changefeed_call(
-            client,
-            "POST",
-            f"{origin}/changefeeds",
-            headers={"Idempotency-Key": table},
-            json={"tables": [table], "include": "rows"},
-        ).json()
         response = client.post(
             f"{origin}/tables/{table}/batch",
             json={"inserts": documents, "sync_level": "write"},
@@ -234,57 +287,127 @@ def test_changefeed_replays_one_cross_shard_transaction_after_cold_restart(
         )
         assert response.ok, f"{response.text}\n{cluster.debug_logs()}"
 
-        def fetch(base, cursor):
-            return _changefeed_call(
-                client,
-                "GET",
-                f"{base}/changefeeds/{created['id']}/events",
-                params={"after": cursor, "limit": 10},
-            )
-
-        def next_page(base, cursor):
-            reply = wait_until(
-                lambda: fetch(base, cursor),
-                timeout_s=25,
-                ready_when=lambda reply: bool(reply.json()["events"]),
-            )
-            assert reply, cluster.debug_logs()
-            return reply
-
         cursor = created["cursor"]
-        page = next_page(origin, cursor)
-        transaction_id = page.json()["transaction"]["transaction_id"]
+        suffix = f"/changefeeds/{created['id']}"
+        page = _next_completion_page(cluster, client, origin + suffix, cursor)
         _restart_data_voters(cluster)
 
-        successor = cluster.data_api_urls[1]
-        replay = fetch(successor, cursor)
+        url = cluster.data_api_urls[1] + suffix
+        replay = _completion_feed_page(client, url, cursor)
         assert replay.content == page.content
         assert (
             replay.headers["Antfly-Changefeed-Cursor"]
             == page.headers["Antfly-Changefeed-Cursor"]
         )
+        _assert_completion_transaction(
+            cluster,
+            client,
+            url,
+            cursor,
+            replay,
+            documents,
+            page.json()["transaction"]["transaction_id"],
+        )
 
-        seen = {}
-        for _ in range(len(documents)):
-            payload = replay.json()
-            transaction = payload["transaction"]
-            assert transaction["transaction_id"] == transaction_id
-            for event in payload["events"]:
-                assert event["kind"] == "document_committed"
-                assert event["transaction_id"] == transaction_id
-                key = event["key"]["value"]
-                assert key not in seen
-                seen[key] = event["after"]
-            cursor = replay.headers["Antfly-Changefeed-Cursor"]
-            _changefeed_call(
-                client,
-                "POST",
-                f"{successor}/changefeeds/{created['id']}/ack",
-                json={"cursor": cursor},
+
+@pytest.mark.parametrize("owner_link_fault", ["completion_commit_reply"], indirect=True)
+@backups.both_replication_backends
+def test_changefeed_recovers_after_losing_durable_commit_reply(
+    distributed_feed_principal, owner_link_fault, three_by_three_backup_cluster
+):
+    cluster, fault = three_by_three_backup_cluster, owner_link_fault
+    with requests.Session() as client:
+        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        table, documents, created = _cross_shard_feed(cluster, client)
+
+        # Route every completion phase through the proxy. Dropping the first
+        # successful COMMIT response interrupts the frontend before it starts
+        # resolving followers or publishing the certificate.
+        with (
+            cluster.additional_data_frontend() as (origin, frontend_log, frontend),
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+
+            def routes_ready():
+                for key in documents:
+                    reply = client.get(
+                        f"{origin}/tables/{table}/documents/{quote(key, safe='')}",
+                        params={"consistency": "read_index"},
+                        timeout=5,
+                    )
+                    if reply.status_code in (503, 504):
+                        return False
+                    assert reply.status_code == 404, reply.text
+                return True
+
+            assert wait_until(routes_ready, timeout_s=30), (
+                f"{backups._read_log_tail(frontend_log)}\n{cluster.debug_logs()}"
             )
-            if transaction["complete"]:
-                break
-            replay = next_page(successor, cursor)
-        else:
-            pytest.fail(cluster.debug_logs())
-        assert seen == documents
+
+            def submit_until_commit():
+                deadline = time.monotonic() + 40
+                response = None
+                while (remaining := deadline - time.monotonic()) > 0:
+                    response = requests.post(
+                        f"{origin}/tables/{table}/batch",
+                        headers={
+                            "X-Antfly-Trusted-Principal": distributed_feed_principal
+                        },
+                        json={"inserts": documents, "sync_level": "write"},
+                        timeout=remaining,
+                    )
+                    if fault.reply_dropped.is_set():
+                        return response
+                    delay = backups._precommit_batch_retry_delay(response)
+                    if delay is None or delay >= deadline - time.monotonic():
+                        break
+                    time.sleep(delay)
+                return response
+
+            fault.heal_with_lost_reply()
+            pending = executor.submit(submit_until_commit)
+            wait_until(
+                lambda: fault.reply_dropped.is_set() or pending.done(),
+                timeout_s=40,
+                interval_s=0.02,
+            )
+            if not fault.reply_dropped.is_set():
+                result = pending.result() if pending.done() else None
+                pytest.fail(
+                    f"commit reply not observed, public response: "
+                    f"{result.status_code if result is not None else None} "
+                    f"{result.text if result is not None else ''}\n"
+                    f"{fault.transaction_observations}\n"
+                    f"{backups._read_log_tail(frontend_log)}\n{cluster.debug_logs()}"
+                )
+            coordinator, _ = fault.accepted_request
+            interrupted = [frontend, *cluster.data_procs]
+            for process in interrupted:
+                process.kill()
+            for process in interrupted:
+                process.wait(timeout=10)
+            try:
+                response = pending.result(timeout=25)
+                assert not response.ok, response.text
+            except requests.RequestException:
+                pass
+
+        # Leave the voter that accepted the COMMIT offline and reopen only
+        # the surviving majority. A retry of the original write could hide
+        # missing recovery, so the rest of the test only reads and acks.
+        survivors = [index for index in range(3) if index != coordinator]
+        for index in survivors:
+            cluster.restart_crashed_node(metadata=False, index=index)
+        url = f"{cluster.data_api_urls[survivors[0]]}/changefeeds/{created['id']}"
+        cursor = created["cursor"]
+        page = _next_completion_page(cluster, client, url, cursor)
+        _assert_completion_transaction(
+            cluster,
+            client,
+            url,
+            cursor,
+            page,
+            documents,
+            page.json()["transaction"]["transaction_id"],
+        )
+        assert cluster.data_procs[coordinator].poll() is not None

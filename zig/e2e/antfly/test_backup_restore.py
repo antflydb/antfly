@@ -876,8 +876,14 @@ def _precommit_batch_retry_delay(response) -> float | None:
         }
     ):
         return None
-    if payload.get("retryable") is not True or any(
-        payload.get(key) is not None for key in ("transaction_id", "status")
+    if (
+        payload.get("retryable") is not True
+        or payload.get("transaction_id") is not None
+    ):
+        return None
+    status = payload.get("status")
+    if status is not None and not (
+        payload["code"] == "transaction_precommit_aborted" and status == "aborted"
     ):
         return None
     delay_ms = payload.get("retry_after_ms", 1000)
@@ -1473,6 +1479,7 @@ class ThreeByThreeBackupCluster:
                 assert wait_for_server(
                     url,
                     timeout=30,
+                    allow_unauthorized=self.data_status_requires_auth,
                     processes=[(f"data-{node_id}", proc)],
                 ), _read_log_tail(path)
                 yield url, path, proc
@@ -2627,20 +2634,21 @@ def _seed_online_merge_setup_docs(cluster, session, table_name, documents):
 
 
 @pytest.mark.parametrize(
-    "code",
+    "code,status",
     [
-        "transaction_precommit_read_unavailable",
-        "transaction_precommit_aborted",
-        "constraint_activation_pending",
+        ("transaction_precommit_read_unavailable", None),
+        ("transaction_precommit_aborted", None),
+        ("transaction_precommit_aborted", "aborted"),
+        ("constraint_activation_pending", None),
     ],
 )
-def test_setup_batch_retries_explicit_precommit_rejection(monkeypatch, code):
+def test_setup_batch_retries_explicit_precommit_rejection(monkeypatch, code, status):
     from types import SimpleNamespace
 
     unavailable = requests.Response()
     unavailable.status_code = 503
     unavailable._content = json.dumps(
-        {"code": code, "retryable": True, "retry_after_ms": 100}
+        {"code": code, "status": status, "retryable": True, "retry_after_ms": 100}
     ).encode()
     success = requests.Response()
     success.status_code = 200

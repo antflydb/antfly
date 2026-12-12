@@ -327,6 +327,19 @@ class OwnerLinkFault:
                 self.failed_owner_responses.append(
                     (index, path, response.status_code, response.text[:256])
                 )
+            if self.window == "completion_commit_reply":
+                txn = body.get("_transaction", {})
+                if txn and len(self.transaction_observations) < 32:
+                    self.transaction_observations.append(
+                        (
+                            index,
+                            path,
+                            txn.get("phase"),
+                            response.status_code,
+                            response.text[:256],
+                        )
+                    )
+                return
             if self.healed or not self.require_durable_decision:
                 return
             identity = self.transaction_identity(body)
@@ -347,6 +360,14 @@ class OwnerLinkFault:
                 self.committed_decisions.add(txn_id)
 
     def matches(self, body):
+        if self.window == "completion_commit_reply":
+            txn = body.get("_transaction", {})
+            return (
+                body.get("_fault_path", "").endswith("/batch-routed-v1")
+                and txn.get("phase") == "resolve_completion_v1"
+                and txn.get("status") == "committed"
+                and txn.get("txn_id") is not None
+            )
         if self.window.startswith("transaction_"):
             transaction = body.get("_transaction", {})
             phase = self.window.removeprefix("transaction_")
@@ -429,8 +450,9 @@ class OwnerLinkFault:
             if not self.drop_next_reply or not self.matches(body):
                 return False
             self.drop_next_reply = False
-            if self.window == "accept":
+            if self.window in ("accept", "completion_commit_reply"):
                 self.accepted_request = (index, body.copy())
+            if self.window == "accept":
                 self.pause_after_accept = True
             self.hits.add(index)
             self.reply_dropped.set()
@@ -1139,6 +1161,16 @@ def owner_link_fault(request, monkeypatch):
                         if (
                             index < 3
                             and 200 <= response.status_code < 300
+                            and (
+                                fault.window != "completion_commit_reply"
+                                or (
+                                    response.status_code == 201
+                                    and response.headers.get(
+                                        "X-Antfly-Catalog-Route-Fence-Ack"
+                                    )
+                                    == "1"
+                                )
+                            )
                             and fault.drop_reply(index, control)
                         ):
                             # The owner accepted the effect. Close without its
