@@ -71,6 +71,26 @@ const Allocator = std.mem.Allocator;
 const vec = @import("antfly_vector").vector;
 
 pub const HBCConfig = struct {
+    pub fn newIndexBits(self: HBCConfig) u8 {
+        return if (self.quantization_bits != 0) self.quantization_bits else self.defaultBits();
+    }
+
+    pub fn defaultBits(self: HBCConfig) u8 {
+        return if (self.use_quantization and self.dims >= 2) 4 else 1;
+    }
+
+    // Select rotation only after reading the persisted width. Older one-bit
+    // indexes may have neither a width byte nor an explicit rotation option.
+    pub fn applyStoredBits(self: *HBCConfig, bits: u8) !void {
+        if (bits == 0 or bits > 8) return error.Corrupted;
+        if (bits > 1) {
+            if (self.dims < 2) return error.InvalidIndexConfig;
+            if (self.quantization_bits == 0) self.use_random_ortho_trans = true;
+            if (!self.use_random_ortho_trans) return error.QuantizationBitsRequireRotation;
+        }
+        self.quantization_bits = bits;
+    }
+
     pub const RerankPolicy = enum {
         always,
         boundary,
@@ -119,7 +139,8 @@ pub const HBCConfig = struct {
     /// extended RaBitQ codes (`antfly_vector.rabitq_ex`) and leaf scoring
     /// refines 1-bit estimates with them (`quantization_refine`). Extended
     /// codes assume `use_random_ortho_trans`.
-    quantization_bits: u8 = 1,
+    /// Zero requests automatic selection at open. Never persist zero.
+    quantization_bits: u8 = 0,
     quantization_refine: QuantizationRefine = .near_cutoff,
     /// `near_cutoff` rescores a candidate when its 1-bit estimate minus this
     /// many 1-bit error bounds could still enter the heap. The 1-bit bound
@@ -374,4 +395,21 @@ test "node clone frees partial ownership after allocation failure" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
+
+test "HBC automatic width respects stored codecs and one-dimensional vectors" {
+    const defaults = HBCConfig{ .dims = 768 };
+    var fresh = defaults;
+    try fresh.applyStoredBits(fresh.newIndexBits());
+    try std.testing.expectEqual(@as(u8, 4), fresh.quantization_bits);
+    try std.testing.expect(fresh.use_random_ortho_trans);
+    var old = defaults;
+    try old.applyStoredBits(1);
+    try std.testing.expect(!old.use_random_ortho_trans);
+    try std.testing.expectEqual(@as(u8, 1), old.quantization_bits);
+    try std.testing.expectEqual(@as(u8, 1), (HBCConfig{ .dims = 1 }).newIndexBits());
+    try std.testing.expectEqual(@as(u8, 1), (HBCConfig{ .dims = 768, .use_quantization = false }).newIndexBits());
+    try std.testing.expectEqual(@as(u8, 1), (HBCConfig{ .dims = 768, .quantization_bits = 1 }).newIndexBits());
+    try std.testing.expectError(error.Corrupted, old.applyStoredBits(0));
+    try std.testing.expectError(error.QuantizationBitsRequireRotation, old.applyStoredBits(4));
 }

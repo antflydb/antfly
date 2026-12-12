@@ -23874,7 +23874,7 @@ type CreateEmbeddingsIndexRequest struct {
 	PublicationPolicy IndexPublicationPolicy `json:"publication_policy,omitempty,omitzero"`
 
 	// QuantizationBits RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created.
-	// HBC (default 1): larger values also store extended RaBitQ codes and use them to rescore
+	// HBC (default 4, or 1 for a single dimension): values above 1 also store extended RaBitQ codes and use them to rescore
 	// candidates, which improves recall and reduces exact reranking at the cost of index size
 	// (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation
 	// of vectors.
@@ -26874,7 +26874,7 @@ type EmbeddingsIndexConfig struct {
 	PublicationPolicy IndexPublicationPolicy `json:"publication_policy,omitempty,omitzero"`
 
 	// QuantizationBits RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created.
-	// HBC (default 1): larger values also store extended RaBitQ codes and use them to rescore
+	// HBC (default 4, or 1 for a single dimension): values above 1 also store extended RaBitQ codes and use them to rescore
 	// candidates, which improves recall and reduces exact reranking at the cost of index size
 	// (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation
 	// of vectors.
