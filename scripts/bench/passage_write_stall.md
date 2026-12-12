@@ -2575,3 +2575,28 @@ batch. To isolate projection, compare the same filters and ordered hits
 with and without stored fields, keeping presence and policy checks
 equivalent. Do not credit the savings to a covering layout until it also
 returns correct projected values under updates and deletes.
+
+#### Projection reuse versus primary warming
+
+A final ABBA control on the same binary kept ordered posting reads on
+and omitted filter preparation. Both arms loaded all 290,936 page
+projections before dispatch using the private key list. The control
+kept the prepared data alive but served zero hits from it. The reuse
+arm served all 800 hits per wave from it. All 64 cold and warm query
+responses matched the independent digests. Warm waves issued zero
+reads.
+
+| Trial | Preparation reads | Preparation s | Wave reads | Wave s | Preparation plus wave s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control 1 | 349 | 1.378 | 1,415 | 4.626 | 6.004 |
+| Reuse 1 | 349 | 1.294 | 1,409 | 5.005 | 6.299 |
+| Reuse 2 | 355 | 1.340 | 1,430 | 4.768 | 6.108 |
+| Control 2 | 349 | 1.351 | 1,429 | 4.768 | 6.119 |
+
+Preparation read 51,228,672 bytes for 21,230,289 bytes of projected
+values. Warming alone accounted for most of the gain relative to the
+unprepared 7.20 s ordered wave. Reuse did not consistently improve
+on warmed primary reads. This experiment includes neither a persisted
+cover nor maintenance of mutable projected fields. It supports testing
+bounded primary read grouping before adding a second copy of projected
+values. All four combined times still exceed five seconds.
