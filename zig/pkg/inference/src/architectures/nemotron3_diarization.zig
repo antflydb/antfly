@@ -136,7 +136,7 @@ const Weights = struct {
     }
 
     fn resident(self: *Weights, input: CT) !?CT {
-        return if (self.cb.kind() == .metal) try self.cb.ensureDeviceResident(input) else null;
+        return if (self.cb.traits().prefers_resident_inputs) try self.cb.ensureDeviceResident(input) else null;
     }
 
     fn linear(self: *Weights, input: CT, rows: usize, in_dim: usize, out_dim: usize, bias: bool, pattern: []const u8, layer: usize) !CT {

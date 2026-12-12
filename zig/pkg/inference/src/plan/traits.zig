@@ -36,7 +36,7 @@ pub fn isPure(comptime name: []const u8) bool {
 /// Entries that answer from the backend's fixed properties. They take no
 /// tensors, depend on no pending work, and so never end a segment.
 pub fn isQuery(comptime name: []const u8) bool {
-    for ([_][]const u8{"backendKind"}) |entry| if (std.mem.eql(u8, entry, name)) return true;
+    for ([_][]const u8{ "backendKind", "backendTraits" }) |entry| if (std.mem.eql(u8, entry, name)) return true;
     return false;
 }
 

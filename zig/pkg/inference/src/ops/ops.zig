@@ -96,6 +96,38 @@ pub const UnaryConsumeOp = enum {
 
 pub const BackendKind = backend_contracts.BackendKind;
 
+/// What a backend prefers, for model code that would otherwise branch on
+/// `BackendKind`. A backend answers `backendTraits`; one that does not gets
+/// its kind's defaults (`forKind`).
+pub const BackendTraits = struct {
+    /// Host tensors read by several device operators are worth uploading
+    /// once (`ensureDeviceResident`) instead of per operator.
+    prefers_resident_inputs: bool = false,
+    /// Command frames batch submission (`decoderRuntimeBeginFrame`), so
+    /// encoders may open one per group of layers.
+    command_frames: bool = false,
+    /// Commands keep their buffers until their frame is submitted, so long
+    /// loops should submit as they go to bound memory.
+    frames_hold_buffers: bool = false,
+    /// Relative attention runs as batched dot products with an online
+    /// softmax over key tiles rather than one dense bias plus attention.
+    batched_relative_attention: bool = false,
+    /// Per-input caches keep room for at least `warm_frames` rows...
+    cache_warm_rows: bool = false,
+    /// ...rounded up to this many rows, so nearby lengths share a cache.
+    cache_row_alignment: u32 = 1,
+
+    pub fn forKind(backend_kind: BackendKind) BackendTraits {
+        return switch (backend_kind) {
+            .metal => .{ .prefers_resident_inputs = true, .command_frames = true, .frames_hold_buffers = true, .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64 },
+            .cuda => .{ .batched_relative_attention = true, .cache_warm_rows = true, .cache_row_alignment = 64 },
+            .wasm => .{ .command_frames = true, .cache_warm_rows = true },
+            .webgpu => .{ .command_frames = true },
+            else => .{},
+        };
+    }
+};
+
 /// Attention in which query `i` may see key `k` only when `k` lies in one of
 /// its three half-open ranges `ranges[i*6 .. i*6+6]` (`start, end` pairs;
 /// empty when equal) and, unless `window == maxInt(u32)`, the logical
@@ -2409,6 +2441,12 @@ pub const ComputeBackend = struct {
         return self.vtable.backendKind(self.ptr);
     }
 
+    /// What this backend prefers; model code reads these instead of its kind.
+    pub fn traits(self: *const ComputeBackend) BackendTraits {
+        if (self.vtable.backendTraits) |op| return op(self.ptr);
+        return BackendTraits.forKind(self.kind());
+    }
+
     pub fn immutableResidentScalarF32(self: *const ComputeBackend, name: []const u8) !ImmutableScalarF32Lookup {
         const op = self.vtable.immutableResidentScalarF32 orelse return .unsupported;
         return op(self.ptr, name);
@@ -3053,6 +3091,7 @@ pub const ComputeBackend = struct {
         residual: ?*const fn (ctx: *anyopaque, request: ResidualOperation) anyerror!CT = null,
         regions: Regions = .{},
         backendKind: *const fn (ctx: *anyopaque) BackendKind,
+        backendTraits: ?*const fn (ctx: *anyopaque) BackendTraits = null,
         kernels: ?*const KernelBackend = null,
         deinitBackend: *const fn (ctx: *anyopaque) void,
         freeTensor: *const fn (ctx: *anyopaque, tensor: CT) void,
@@ -8195,6 +8234,30 @@ test "MTP shared verify decision covers correction bonus EOS and checked geometr
     request.draft_tokens = fake[0..std.math.maxInt(usize)];
     request.rows = std.math.maxInt(usize);
     try std.testing.expectError(error.InvalidTensorShape, request.verifyLength());
+}
+
+test "backend traits come from the backend, else from its kind" {
+    const Probe = struct {
+        fn metal(_: *anyopaque) BackendKind {
+            return .metal;
+        }
+        fn answer(_: *anyopaque) BackendTraits {
+            return .{ .command_frames = true };
+        }
+    };
+    var marker: u8 = 0;
+    var vtable: ComputeBackend.VTable = undefined;
+    vtable.backendKind = Probe.metal;
+    vtable.backendTraits = null;
+    const cb = ComputeBackend{ .ptr = &marker, .vtable = &vtable };
+    // No answer: Metal's defaults.
+    try std.testing.expectEqual(BackendTraits.forKind(.metal), cb.traits());
+    try std.testing.expect(cb.traits().prefers_resident_inputs and cb.traits().batched_relative_attention);
+    try std.testing.expectEqual(@as(u32, 64), cb.traits().cache_row_alignment);
+    // An answer replaces the defaults whole.
+    vtable.backendTraits = Probe.answer;
+    try std.testing.expectEqual(BackendTraits{ .command_frames = true }, cb.traits());
+    try std.testing.expectEqual(BackendTraits{}, BackendTraits.forKind(.native));
 }
 
 test "native runtime telemetry does not report unmeasured host work as zero" {

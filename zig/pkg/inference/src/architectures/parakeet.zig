@@ -89,7 +89,7 @@ const Weights = struct {
     fn linearUntimed(self: *Weights, input: CT, rows: usize, in_dim: usize, out_dim: usize, bias: bool, comptime fmt: []const u8, args: anytype) !CT {
         const w = try self.get(fmt ++ ".weight", args);
         defer self.cb.free(w);
-        const uploaded = if (self.cb.kind() == .metal) try self.cb.ensureDeviceResident(input) else null;
+        const uploaded = if (self.cb.traits().prefers_resident_inputs) try self.cb.ensureDeviceResident(input) else null;
         defer if (uploaded) |value| self.cb.free(value);
         const activation = uploaded orelse input;
         if (!bias) return self.cb.linearNoBias(activation, w, rows, in_dim, out_dim);
@@ -144,7 +144,7 @@ const Weights = struct {
     }
 
     fn normalize(self: *Weights, input: CT, gamma: CT, beta: CT, dim: usize) !CT {
-        const uploaded = if (self.cb.kind() == .metal) try self.cb.ensureDeviceResident(input) else null;
+        const uploaded = if (self.cb.traits().prefers_resident_inputs) try self.cb.ensureDeviceResident(input) else null;
         defer if (uploaded) |value| self.cb.free(value);
         return self.cb.layerNorm(uploaded orelse input, gamma, beta, dim, layer_norm_eps);
     }
@@ -315,11 +315,11 @@ pub const PositionCache = struct {
         const available_rows = self.max_bytes / all_layers;
         const max_frames = available_rows / 2 + available_rows % 2;
         if (t > max_frames) return false;
-        const capacity = switch (cb.kind()) {
-            .cuda, .metal => @min(max_frames, std.mem.alignForward(usize, @max(t, self.warm_frames), 64)),
-            .wasm => @min(max_frames, @max(t, self.warm_frames)),
-            else => t,
-        };
+        const backend_traits = cb.traits();
+        const capacity = if (backend_traits.cache_warm_rows)
+            @min(max_frames, std.mem.alignForward(usize, @max(t, self.warm_frames), backend_traits.cache_row_alignment))
+        else
+            t;
         const slots = try self.allocator.alloc(?CT, layers);
         @memset(slots, null);
         self.deinit(cb);
@@ -479,7 +479,7 @@ fn encodeLayersClocked(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
     // first run fills the immutable convolution cache outside a frame because
     // folding needs host readback.
     const layers_per_frame = metalLayersPerFrame(t, config.num_hidden_layers);
-    const batch_commands = (cb.kind() == .metal or cb.kind() == .wasm) and unprofiled and
+    const batch_commands = cb.traits().command_frames and unprofiled and
         if (convolution_cache) |value| value.ready(config.num_hidden_layers) else false;
     if (batch_commands and (cache == null or std.mem.indexOfScalar(?CT, cache.?.layers, null) != null)) {
         try positions.ensureTable(cb, allocator);
@@ -646,9 +646,9 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
         if (span) |*value| try value.charge("attention_core_ns");
         return w.linear(fused, t, d, d, bias, "encoder.layers.{d}.self_attn.o_proj", .{layer});
     }
-    const context = switch (cb.kind()) {
-        .cuda, .metal => try relativeAttentionBatched(cb, allocator, q_u, q_v, k, v, r, t, heads, head_dim, if (span) |*value| value else null, positions.command_frame),
-        else => blk: {
+    const context = switch (cb.traits().batched_relative_attention) {
+        true => try relativeAttentionBatched(cb, allocator, q_u, q_v, k, v, r, t, heads, head_dim, if (span) |*value| value else null, positions.command_frame),
+        false => blk: {
             const position = try positionBias(cb, allocator, q_v, r, t, heads, head_dim);
             defer cb.free(position);
             if (span) |*value| try value.charge("position_bias_ns");
@@ -733,7 +733,7 @@ fn relativeQueryTile(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_
         // Metal commands retain their buffers until submission. Complete each
         // key tile before accumulating the next one's score intermediates.
         const outer = if (command_frame) |active| active.* else false;
-        var frame = !outer and cb.kind() == .metal and key_tile < t and span == null and try cb.decoderRuntimeBeginFrame();
+        var frame = !outer and cb.traits().frames_hold_buffers and key_tile < t and span == null and try cb.decoderRuntimeBeginFrame();
         errdefer if (frame) cb.decoderRuntimeCancelFrame() catch {};
         if (frame) try cb.decoderRuntimeSetActiveFrameRegime(.prefill);
         const keys = @min(key_tile, t - next_key);
