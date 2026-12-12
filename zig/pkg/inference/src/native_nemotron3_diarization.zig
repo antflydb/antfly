@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const platform = @import("antfly_platform");
+const plan_mod = @import("plan/root.zig");
 const c_file = @import("util/c_file.zig");
 const model_config = @import("models/nemotron3_diarization.zig");
 const arch = @import("architectures/nemotron3_diarization.zig");
@@ -103,6 +104,9 @@ pub const Model = struct {
     compute: ops.ComputeBackend,
     silence: []f32,
     weight_bytes: usize,
+    /// Plan execution for the embedding and step forwards
+    /// (`plan/compute.zig`), keyed by their row counts.
+    session: plan_mod.Session,
 
     /// Load `model.safetensors`, or else the directory's GGUF export.
     pub fn load(allocator: std.mem.Allocator, io: ?std.Io, model_dir: []const u8, backend: Backend) !Model {
@@ -178,6 +182,7 @@ pub const Model = struct {
             .compute = opened.compute,
             .silence = silence,
             .weight_bytes = opened.weight_bytes,
+            .session = plan_mod.Session.init(allocator, opened.compute, planEnabled()),
         };
     }
 
@@ -262,6 +267,7 @@ pub const Model = struct {
     }
 
     pub fn deinit(self: *Model) void {
+        self.session.deinit();
         self.allocator.free(self.silence);
         self.backend_owner.deinit(self.allocator, self.compute);
     }
@@ -278,9 +284,48 @@ pub const Model = struct {
         };
     }
 
+    /// `ANTFLY_INFERENCE_PLAN=0` runs forwards on the backend directly.
+    fn planEnabled() bool {
+        const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN") orelse return true;
+        return !std.mem.eql(u8, value, "0");
+    }
+
+    const Forward = struct {
+        model: *Model,
+        allocator: std.mem.Allocator,
+        input: []const f32,
+        rows: usize,
+
+        fn discard(self: @This(), result: []f32) void {
+            self.allocator.free(result);
+        }
+    };
+
+    /// Speaker logits for one step of `rows` embedded frames.
+    pub fn stepLogits(self: *Model, allocator: std.mem.Allocator, embeds: []const f32, rows: usize) ![]f32 {
+        const Step = struct {
+            pub fn run(f: Forward, cb: *const ops.ComputeBackend) ![]f32 {
+                return arch.stepLogits(cb, f.allocator, f.model.config, f.input, f.rows);
+            }
+            pub const discard = Forward.discard;
+        };
+        return self.session.run(plan_mod.key("diarization-step", &.{rows}), Step, Forward{ .model = self, .allocator = allocator, .input = embeds, .rows = rows });
+    }
+
+    /// Encoder input embeddings for `frames` log-mel frames.
+    pub fn embed(self: *Model, allocator: std.mem.Allocator, features: []const f32, frames: usize) ![]f32 {
+        const Embed = struct {
+            pub fn run(f: Forward, cb: *const ops.ComputeBackend) ![]f32 {
+                return arch.embed(cb, f.allocator, f.model.config, f.input, f.rows);
+            }
+            pub const discard = Forward.discard;
+        };
+        return self.session.run(plan_mod.key("diarization-embed", &.{frames}), Embed, Forward{ .model = self, .allocator = allocator, .input = features, .rows = frames });
+    }
+
     fn step(context: *anyopaque, allocator: std.mem.Allocator, embeds: []const f32, rows: usize) anyerror![]f32 {
         const self: *Model = @ptrCast(@alignCast(context));
-        return arch.stepLogits(&self.compute, allocator, self.config, embeds, rows);
+        return self.stepLogits(allocator, embeds, rows);
     }
 
     pub fn stepper(self: *Model) diarization.Step {
@@ -289,7 +334,7 @@ pub const Model = struct {
 
     fn embedFeatures(context: *anyopaque, allocator: std.mem.Allocator, features: []const f32, frames: usize) anyerror![]f32 {
         const self: *Model = @ptrCast(@alignCast(context));
-        return arch.embed(&self.compute, allocator, self.config, features, frames);
+        return self.embed(allocator, features, frames);
     }
 
     /// Model operations for incremental `speaker_analysis.Analyzer`s.
@@ -302,7 +347,7 @@ pub const Model = struct {
     pub fn diarizePcm(self: *Model, allocator: std.mem.Allocator, samples: []const f32, profile: ProfileName, check: ?*const fn () anyerror!void) !Result {
         var features = try features_mod.computeLogMel(allocator, self.featureConfig(), samples);
         defer features.deinit(allocator);
-        const embeds = try arch.embed(&self.compute, allocator, self.config, features.data, features.frames);
+        const embeds = try self.embed(allocator, features.data, features.frames);
         defer allocator.free(embeds);
         const embed_frames = arch.embedFrames(self.config, features.frames);
         return diarization.diarizeOffline(allocator, self.stepper(), self.config, self.config.profile(profile), embeds, embed_frames, features.frames, self.silence, check);
@@ -585,6 +630,44 @@ test "nemotron3 diarization matches the transformers reference" {
         std.debug.print("{s}: max |prob diff| {d}, thresholded disagreements {d}/{d}\n", .{ name, worst, disagreements, reference.len });
         try std.testing.expect(disagreements * 1000 <= reference.len);
     }
+}
+
+test "diarization plan execution matches eager calls" {
+    const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var model = try Model.load(a, null, model_dir, .native);
+    defer model.deinit();
+    const plan = model.session.plan orelse return error.TestUnexpectedResult;
+
+    // Deterministic log-mel-like features; the comparison is plan against
+    // eager, so the input only needs to exercise every layer.
+    const frames: usize = 96;
+    const features = try a.alloc(f32, frames * model.config.num_mel_bins);
+    defer a.free(features);
+    for (features, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i % 977)) * 0.37) * 2 - 3;
+
+    const eager_embeds = try arch.embed(&model.compute, a, model.config, features, frames);
+    defer a.free(eager_embeds);
+    const rows = arch.embedFrames(model.config, frames);
+    const eager_logits = try arch.stepLogits(&model.compute, a, model.config, eager_embeds, rows);
+    defer a.free(eager_logits);
+
+    for (0..2) |_| {
+        const embeds = try model.embed(a, features, frames);
+        defer a.free(embeds);
+        try std.testing.expectEqualSlices(f32, eager_embeds, embeds);
+        const logits = try model.stepLogits(a, embeds, rows);
+        defer a.free(logits);
+        try std.testing.expectEqualSlices(f32, eager_logits, logits);
+    }
+    // The plan stayed on: both forwards ran twice, the second time guided.
+    try std.testing.expect(model.session.plan != null);
+    try std.testing.expectEqual(@as(u64, 4), plan.stats.forwards);
+    try std.testing.expectEqual(@as(u64, 2), plan.stats.guided_forwards);
+    try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
+    try std.testing.expect(plan.stats.nodes > 100);
+    try std.testing.expect(plan.stats.early_frees > 0);
+    std.debug.print("diarization plan: {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} early frees, live peak {d} B, arena {d} B, total {d} B\n", .{ plan.stats.segments, plan.stats.nodes, plan.stats.eager_calls, plan.stats.fused_nodes, plan.stats.early_frees, plan.stats.peak_live_bytes, plan.stats.arena_bytes, plan.stats.total_bytes });
 }
 
 test "nemotron3 diarization accelerated backends match native" {

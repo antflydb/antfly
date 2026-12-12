@@ -24,10 +24,20 @@ classified by its signature:
 
 | Class | Signature | Behavior |
 |---|---|---|
-| lazy | tensors, plain values and slices in; `!CT` or `!?CT` out | Becomes a node; slices are copied |
+| lazy | tensors, plain values, slices and request structs in; `!CT` or `!?CT` out | Becomes a node; slices and requests are copied |
 | eager | anything the host reads (readbacks, shapes, non-tensor results) | Ends the segment, runs, wraps result tensors |
 | free | `freeTensor` | Records the end of a lifetime |
-| unsupported | hidden pointers (request structs, execution control) | Optional entries are absent; required ones return `error.PlanUnsupportedOp` |
+| weight | `getWeight` | One shared handle per name; not a node, never ends a segment |
+| query | `traits.isQuery` (`backendKind`) | Answered by the wrapped backend at once; never ends a segment |
+| unsupported | mutable or nested pointers, execution control | Optional entries are absent; required ones return `error.PlanUnsupportedOp` |
+
+A request struct is a `*const` struct whose fields are tensors, plain values or
+slices of plain values. The plan keeps its own copy, so a request built in a
+temporary can be deferred. Of the 326 top-level entries, 202 are deferred, 83
+run at once and 41 are unsupported (`compute.coverage`,
+`compute.unsupported_entries`): training entries, paged KV caches, whole
+decoder blocks and a few entries with nested requests. Entries inside
+`VTable.regions` are not wrapped; architecture code sees them as absent.
 
 Entries in `traits.borrowsOperands` run eagerly, because their result aliases
 host memory the plan cannot keep alive.
@@ -61,12 +71,27 @@ the guide off for that forward.
    not return null.
 3. Replay. Nodes run in order; a tensor is freed after its last consumer.
 
-`Options.executor` is the backend's part:
+The fusion rules also cover `linear`+`silu`.
 
-| Hook | Use |
+Backends take part in three ways:
+
+| Mechanism | Use |
 |---|---|
-| `begin_segment(ctx, live_nodes)` / `end_segment(ctx)` | Bracket a segment with a CUDA graph capture, a Metal frame or a WebGPU command batch |
-| `allow_fusion(ctx, first, second)` | Veto a shared fusion rule |
+| `Options.frames` | Each segment of two or more live nodes is one command frame of the wrapped backend (`regions.commands`): begin, replay, submit and wait; cancel on failure. `plan.optionsFor(backend)` turns it on for WebGPU and WASM, where a frame only marks where to submit. Metal frames restrict which entries may run inside them, so a Metal model opts in itself. |
+| `Options.executor` | `begin_segment`/`end_segment` bracket a segment with something else (a CUDA graph capture); `allow_fusion` vetoes a shared rule. |
+| Fused entries | A backend opts into a fusion rule by implementing the fused entry and may decline operands by returning null. |
+
+Frames belong to the executor: the plan backend's `regions.commands` is empty,
+so frame calls in architecture code do nothing under a plan.
+
+## Plans as data
+
+- `Options.capture_listing` keeps a text listing of the last forward.
+- `Options.profile` times each node; `plan.profile()` returns totals per entry.
+- `exportPlan(key)` / `importPlan(key, bytes)` move a recorded plan between
+  instances, so a cold start is guided from its first forward. The bytes carry
+  a hash of the backend interface and are rejected when it changed. A plan
+  that does not match the forward only turns the guide off.
 
 ## Memory planning
 
@@ -77,29 +102,42 @@ and `arena_bytes`. The placement is not yet handed to a backend allocator.
 
 ## Users
 
-`native_transnetv2.zig` runs every window through a plan
-(`ModelOptions.plan`, default on; `antfly-inference shots --no-plan` turns it
-off and the JSON output carries the plan statistics). The model falls back to
-eager calls on `error.PlanUnsupportedOp`.
+`plan.Session` holds a model's plan and its retry rules: rerun once after
+`PlanDiverged`, turn the plan off for good after `PlanUnsupportedOp`.
+
+| Model | Forwards | Switch |
+|---|---|---|
+| TransNet V2 (`native_transnetv2.zig`) | one per window length | `ModelOptions.plan`, `shots --no-plan` |
+| Nemotron 3 and Sortformer diarization (`native_nemotron3_diarization.zig`) | `embed` per frame count, `stepLogits` per row count | `ANTFLY_INFERENCE_PLAN=0` |
+
+On the native CPU backend the Nemotron 3 embedding and step forwards for 96
+feature frames are 900 nodes in 4 segments; 15.9 MB of activations fit a
+270 KB arena.
 
 ## Verification
 
-`zig build test-plan` in `zig/pkg/inference`. The tests compare plan output
-with eager output bit for bit on the native CPU backend, and cover dead-node
-removal, fusion (accepted, declined and vetoed), recorded optional outcomes,
-segment hooks, unsupported entries and arena placement.
+`zig build test-plan` in `zig/pkg/inference`, with `ANTFLY_TRANSNETV2_MODEL`
+and `ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR` set for the model tests. The tests
+compare plan output with eager output bit for bit on the native CPU backend
+for both models, and cover dead-node removal, fusion (accepted, declined and
+vetoed), recorded optional outcomes, request structs, command frames, segment
+hooks, profiling, plan export and import, unsupported entries and arena
+placement. Command frames are tested against a test double, not a device.
 
 ## Not done
 
-- No backend installs `Options.executor`. CUDA graph capture
-  (`ops/cuda/graph.zig`), Metal frames (`backends/metal_runtime.zig`) and the
-  WebGPU command list (`ops/wasm_compute.zig`) are the intended adapters. Plans
-  have only been run on the native CPU backend.
-- Arena placement is reported, not applied.
-- Backend-specific fusion beyond the veto (new node-sequence rewrites per
-  backend).
-- Entries that take request structs are unsupported, which covers most
-  attention entries. They need a deep-copy rule per request type.
-- The Parakeet, Sortformer and Nemotron encoders still call the backend
-  directly and branch on `cb.kind()`.
-- Plans are not serialized; `Options.capture_listing` gives a text listing.
+- No run on Metal, CUDA or WebGPU. Frames on WebGPU and WASM are on by
+  default for plan users but have only been exercised through the test double.
+- CUDA replay. CUDA has no command frames; a CUDA graph capture needs stable
+  device pointers across forwards, which requires the arena below.
+  `Options.executor` is the attachment point.
+- Arena placement is reported, not applied. `reserveGraphPlanSlots` reserves
+  buffers for the graph partition executors under their slot numbering and is
+  not an allocator for ordinary entries, so applying the arena needs a
+  placement-aware allocation entry in each backend.
+- Parakeet still calls the backend directly. Its encoder uses one
+  unsupported entry (`mergeRelativeAttentionF32`), opens Metal frames by hand
+  and keeps position and convolution caches across calls.
+- Whisper and the other architectures are not converted, and the
+  `cb.kind()` checks in the converted encoders remain.
+- Entries inside `VTable.regions` are not deferred.

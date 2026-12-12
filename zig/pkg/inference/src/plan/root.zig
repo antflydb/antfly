@@ -29,6 +29,67 @@ pub const Stats = compute.Stats;
 
 /// A key for `PlanCompute.begin` from a model tag and the input dimensions
 /// that decide the forward's call sequence.
+/// The executor options a model should use on `backend`. WebGPU and WASM
+/// command frames only mark where to submit, so every segment is one.
+/// Metal frames restrict which entries may run inside them, so a model
+/// opts in itself once its forward is known to be frame-safe.
+pub fn optionsFor(backend: *const ops.ComputeBackend) Options {
+    return .{ .frames = switch (backend.kind()) {
+        .webgpu, .wasm => true,
+        else => false,
+    } };
+}
+
+/// A model's plan: the backend its forwards run on and the retry rules.
+/// Without a plan, forwards run on the wrapped backend unchanged.
+pub const Session = struct {
+    plan: ?*PlanCompute = null,
+    eager: ops.ComputeBackend,
+    forward: ops.ComputeBackend,
+
+    pub fn init(allocator: std.mem.Allocator, backend: ops.ComputeBackend, enabled: bool) Session {
+        if (enabled) {
+            if (PlanCompute.create(allocator, backend, optionsFor(&backend))) |plan| {
+                return .{ .plan = plan, .eager = backend, .forward = plan.backend() };
+            } else |_| {}
+        }
+        return .{ .eager = backend, .forward = backend };
+    }
+
+    pub fn deinit(self: *Session) void {
+        if (self.plan) |plan| plan.destroy();
+        self.plan = null;
+        self.forward = self.eager;
+    }
+
+    /// Run `Forward.run(context, backend)` as the forward named `plan_key`.
+    /// `Forward.discard(context, result)` drops a result whose plan failed
+    /// to finish. A dropped plan is rerun once; a forward that needs an
+    /// entry plans cannot represent turns the plan off for good and runs
+    /// on the wrapped backend.
+    pub fn run(self: *Session, plan_key: u64, comptime Forward: type, context: anytype) !@typeInfo(@typeInfo(@TypeOf(Forward.run)).@"fn".return_type.?).error_union.payload {
+        var attempt: usize = 0;
+        while (self.plan) |plan| : (attempt += 1) {
+            plan.begin(plan_key);
+            const failure: anyerror = blk: {
+                const result = Forward.run(context, &self.forward) catch |err| break :blk err;
+                plan.end() catch |err| {
+                    Forward.discard(context, result);
+                    break :blk err;
+                };
+                return result;
+            };
+            plan.abandon();
+            switch (failure) {
+                error.PlanDiverged => if (attempt != 0) return failure,
+                error.PlanUnsupportedOp => self.deinit(),
+                else => return failure,
+            }
+        }
+        return Forward.run(context, &self.eager);
+    }
+};
+
 pub fn key(tag: []const u8, dims: []const usize) u64 {
     var hasher = std.hash.Wyhash.init(0);
     hasher.update(tag);
@@ -179,13 +240,54 @@ const Capable = struct {
         return try base.vtable.fromFloat32Shape(ctx, zeros, &.{ @intCast(rows), @intCast(dim) });
     }
 
+    var frames_begun: usize = 0;
+    var frames_submitted: usize = 0;
+    var frames_cancelled: usize = 0;
+    var frame_open: bool = false;
+    var request_calls: usize = 0;
+
+    fn beginFrame(_: *anyopaque) anyerror!bool {
+        frames_begun += 1;
+        frame_open = true;
+        return true;
+    }
+
+    fn hasActiveFrame(_: *anyopaque) bool {
+        return frame_open;
+    }
+
+    fn submitAndWaitFrame(_: *anyopaque) anyerror!void {
+        frames_submitted += 1;
+        frame_open = false;
+    }
+
+    fn cancelFrame(_: *anyopaque) anyerror!void {
+        frames_cancelled += 1;
+        frame_open = false;
+    }
+
+    /// A request-struct entry. Callers build the request in a temporary,
+    /// so a deferred call only works from the plan's own copy.
+    fn takeRows(ctx: *anyopaque, request: *const ops.TakeRowsRequest) anyerror!?ops.CT {
+        request_calls += 1;
+        if (request.row_ids.len != 1 or request.row_ids[0] != 1 or request.rows != 2 or request.dim != 3) return error.TestUnexpectedResult;
+        return try base.vtable.sliceRows2D.?(ctx, request.input, 1, 1, 3);
+    }
+
     fn backend(native: ops.ComputeBackend, vtable: *ops.ComputeBackend.VTable) ops.ComputeBackend {
         base = native;
         fused_calls = 0;
         decline_fusion = false;
+        frames_begun = 0;
+        frames_submitted = 0;
+        frames_cancelled = 0;
+        frame_open = false;
+        request_calls = 0;
         vtable.* = native.vtable.*;
         vtable.linearRelu = linearRelu;
         vtable.zeroTensor = zeroTensor;
+        vtable.takeRows = takeRows;
+        vtable.regions.commands = .{ .beginFrame = beginFrame, .hasActiveFrame = hasActiveFrame, .submitAndWaitFrame = submitAndWaitFrame, .cancelFrame = cancelFrame };
         return .{ .ptr = native.ptr, .vtable = vtable };
     }
 };
@@ -275,6 +377,116 @@ test "plan compute brackets segments with the backend executor" {
     try std.testing.expectEqual(before, Capable.fused_calls);
 }
 
+test "plan compute submits each segment as one backend command frame" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
+    const expected = try tinyForward(&native.cb, a, &input, true);
+    defer a.free(expected);
+    var vtable: ops.ComputeBackend.VTable = undefined;
+    const capable = Capable.backend(native.cb, &vtable);
+    const plan = try PlanCompute.create(a, capable, .{ .frames = true, .fuse = false });
+    defer plan.destroy();
+    const cb = plan.backend();
+    // Frames belong to the executor: architecture code sees none.
+    try std.testing.expect(!try cb.decoderRuntimeBeginFrame());
+    plan.begin(1);
+    const out = try tinyForward(&cb, a, &input, true);
+    defer a.free(out);
+    try plan.end();
+    try std.testing.expectEqualSlices(f32, expected, out);
+    try std.testing.expect(plan.stats.frames > 0);
+    try std.testing.expectEqual(@as(usize, @intCast(plan.stats.frames)), Capable.frames_begun);
+    try std.testing.expectEqual(Capable.frames_begun, Capable.frames_submitted);
+    try std.testing.expectEqual(@as(usize, 0), Capable.frames_cancelled);
+    try std.testing.expect(!Capable.frame_open);
+}
+
+test "plan compute defers request structs and outlives the caller's copy" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    var vtable: ops.ComputeBackend.VTable = undefined;
+    const capable = Capable.backend(native.cb, &vtable);
+    const plan = try PlanCompute.create(a, capable, .{});
+    defer plan.destroy();
+    const cb = plan.backend();
+    const Forward = struct {
+        fn second(backend: *const ops.ComputeBackend, hidden: ops.CT) !?ops.CT {
+            var ids = [_]u32{1};
+            const result = try backend.takeRows(hidden, &ids, 2, 3);
+            // The plan holds its own copy from here on.
+            ids[0] = 9;
+            return result;
+        }
+        fn run(backend: *const ops.ComputeBackend, allocator: std.mem.Allocator) ![]f32 {
+            const hidden = try backend.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6 }, &.{ 2, 3 });
+            defer backend.free(hidden);
+            const row = (try second(backend, hidden)) orelse return error.TestUnexpectedResult;
+            defer backend.free(row);
+            return backend.toFloat32(row, allocator);
+        }
+    };
+    for (0..2) |round| {
+        plan.begin(3);
+        const out = try Forward.run(&cb, a);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, &.{ 4, 5, 6 }, out);
+        try std.testing.expectEqual(round + 1, Capable.request_calls);
+    }
+    // The second forward deferred the request instead of asking at once.
+    try std.testing.expectEqual(@as(u64, 1), plan.stats.guided_forwards);
+    try std.testing.expectEqual(@as(u64, 3), plan.stats.nodes);
+}
+
+test "plan compute exports a plan another instance starts guided from" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
+    var vtable: ops.ComputeBackend.VTable = undefined;
+    const capable = Capable.backend(native.cb, &vtable);
+
+    const recorder = try PlanCompute.create(a, capable, .{ .profile = true });
+    defer recorder.destroy();
+    const recorder_cb = recorder.backend();
+    try std.testing.expect(try recorder.exportPlan(a, 5) == null);
+    recorder.begin(5);
+    const expected = try tinyForward(&recorder_cb, a, &input, true);
+    defer a.free(expected);
+    try recorder.end();
+    const bytes = (try recorder.exportPlan(a, 5)).?;
+    defer a.free(bytes);
+
+    const timings = try recorder.profile(a);
+    defer a.free(timings);
+    var timed_nodes: u64 = 0;
+    for (timings) |timing| timed_nodes += timing.calls;
+    try std.testing.expect(timings.len > 0);
+    try std.testing.expectEqual(recorder.stats.nodes - recorder.stats.dead_nodes - 2 * recorder.stats.fused_nodes, timed_nodes);
+
+    const replayer = try PlanCompute.create(a, capable, .{});
+    defer replayer.destroy();
+    const replayer_cb = replayer.backend();
+    try replayer.importPlan(5, bytes);
+    replayer.begin(5);
+    const out = try tinyForward(&replayer_cb, a, &input, true);
+    defer a.free(out);
+    try replayer.end();
+    try std.testing.expectEqualSlices(f32, expected, out);
+    try std.testing.expectEqual(@as(u64, 1), replayer.stats.guided_forwards);
+    try std.testing.expectEqual(@as(u64, 0), replayer.stats.divergences);
+
+    var damaged = try a.dupe(u8, bytes);
+    defer a.free(damaged);
+    damaged[16] ^= 1;
+    try std.testing.expectError(error.PlanInterfaceChanged, replayer.importPlan(6, damaged));
+    try std.testing.expectError(error.PlanFormat, replayer.importPlan(6, bytes[0 .. bytes.len - 1]));
+    try std.testing.expectError(error.PlanFormat, replayer.importPlan(6, "nope"));
+}
+
 test "plan compute reuses recorded outcomes of optional operators" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);
@@ -320,9 +532,16 @@ test "plan compute leaves entries it cannot represent absent or failing" {
     const plan = try PlanCompute.create(a, native.cb, .{});
     defer plan.destroy();
     const cb = plan.backend();
-    // An optional entry taking a request struct is hidden, so callers take
-    // their ordinary fallback.
-    try std.testing.expect(cb.vtable.convTranspose == null);
+    // Optional entries with operands the plan cannot copy are absent, so
+    // callers take their ordinary fallback.
+    var absent: usize = 0;
+    inline for (compute.unsupported_entries) |entry_name| {
+        if (@typeInfo(@FieldType(ops.ComputeBackend.VTable, entry_name)) == .optional) {
+            try std.testing.expect(@field(cb.vtable, entry_name) == null);
+            absent += 1;
+        }
+    }
+    try std.testing.expect(absent > 0);
     // A tensor from the wrapped backend must be adopted first.
     const raw = try native.cb.fromFloat32Shape(&.{ 1, -2 }, &.{ 1, 2 });
     defer native.cb.free(raw);

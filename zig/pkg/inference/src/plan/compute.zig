@@ -55,6 +55,8 @@ const VTable = ComputeBackend.VTable;
 /// One entry of the backend interface.
 pub const Op = std.meta.FieldEnum(VTable);
 
+const op_count = @typeInfo(Op).@"enum".field_names.len;
+
 const handle_magic: u64 = 0x504c414e_48444c45; // "PLANHDLE"
 
 /// A tensor as architecture code sees it.
@@ -71,6 +73,8 @@ const Handle = struct {
     pending: bool = false,
     /// Owned by the caller of `adopt`; never freed here.
     external: bool = false,
+    /// A shared weight lookup: one handle per name for the plan's lifetime.
+    persistent: bool = false,
 };
 
 const Node = struct {
@@ -102,6 +106,10 @@ pub const Stats = struct {
     predicted_null: u64 = 0,
     dead_nodes: u64 = 0,
     fused_nodes: u64 = 0,
+    /// Segments submitted as one backend command frame.
+    frames: u64 = 0,
+    /// Forwards that started from an imported plan.
+    imported_plans: u64 = 0,
     /// Tensors freed before the segment's last node ran.
     early_frees: u64 = 0,
     /// Sizes below come from the last recorded forward, in bytes of F32.
@@ -124,8 +132,19 @@ pub const Executor = struct {
     allow_fusion: ?*const fn (ctx: ?*anyopaque, first: Op, second: Op) bool = null,
 };
 
+/// Time spent in one backend entry, summed over the plan's lifetime.
+pub const OpProfile = struct { op: Op, calls: u64, ns: u64 };
+
 pub const Options = struct {
     executor: Executor = .{},
+    /// Submit each segment as one command frame of the wrapped backend
+    /// (`regions.commands`: Metal frames, WebGPU command batches). Ignored
+    /// when the backend has no frames, one is already open, or `executor`
+    /// brackets segments itself.
+    frames: bool = false,
+    /// Time every node per entry (`profile`). Device backends report the
+    /// time to encode a command, not to run it, unless each node is read.
+    profile: bool = false,
     /// Keep a text listing of every segment of the last forward (`listing`).
     capture_listing: bool = false,
     /// Apply `traits.fusion_rules`.
@@ -133,6 +152,28 @@ pub const Options = struct {
     /// Drop pure nodes whose result is never read.
     eliminate_dead: bool = true,
 };
+
+const plan_magic = "ANTPLAN\x00";
+const plan_version: u32 = 1;
+const plan_header_len = 32;
+const plan_record_len = 9;
+
+/// Names and order of the backend entries: call signatures are seeded with
+/// an entry's index, so a plan is only valid for the interface it was
+/// recorded against.
+const interface_hash: u64 = blk: {
+    @setEvalBranchQuota(200_000);
+    var hasher = std.hash.Wyhash.init(plan_version);
+    for (@typeInfo(Op).@"enum".field_names) |field_name| {
+        hasher.update(field_name);
+        hasher.update(&.{0});
+    }
+    break :blk hasher.final();
+};
+
+fn monotonicNs() u64 {
+    return @import("antfly_platform").time.monotonicNs();
+}
 
 pub const Error = error{
     /// The forward used a backend entry the plan layer cannot represent.
@@ -145,6 +186,10 @@ pub const Error = error{
     /// producing node failed.
     PlanForeignTensor,
     PlanValueUnavailable,
+    /// Bytes that are not an exported plan.
+    PlanFormat,
+    /// A plan exported against a different `ComputeBackend` interface.
+    PlanInterfaceChanged,
 };
 
 pub const PlanCompute = struct {
@@ -171,6 +216,13 @@ pub const PlanCompute = struct {
     guide_ok: bool = false,
     plans: std.AutoHashMapUnmanaged(u64, []CallRecord) = .empty,
 
+    profile_calls: [op_count]u64 = @splat(0),
+    profile_ns: [op_count]u64 = @splat(0),
+
+    /// `getWeight` results by name hash. The wrapped backend shares and
+    /// owns these, so a lookup is not a node and never ends a segment.
+    weights: std.AutoHashMapUnmanaged(u64, *Handle) = .empty,
+
     lifetimes: memory.Recorder = .{},
     listing_text: std.ArrayList(u8) = .empty,
 
@@ -193,6 +245,9 @@ pub const PlanCompute = struct {
         var it = self.plans.valueIterator();
         while (it.next()) |trace| allocator.free(trace.*);
         self.plans.deinit(allocator);
+        var weight_it = self.weights.valueIterator();
+        while (weight_it.next()) |handle| self.destroyHandle(handle.*);
+        self.weights.deinit(allocator);
         self.trace.deinit(allocator);
         self.nodes.deinit(allocator);
         self.lifetimes.deinit(allocator);
@@ -316,6 +371,9 @@ pub const PlanCompute = struct {
         }
         defer if (self.options.executor.end_segment) |end_segment| end_segment(self.options.executor.ctx);
 
+        const framed = self.options.frames and self.options.executor.begin_segment == null and self.beginFrame(nodes);
+        errdefer if (framed) self.inner.decoderRuntimeCancelFrame() catch {};
+
         var failure: ?anyerror = null;
         for (nodes, 0..) |node, index| {
             if (node.dead) {
@@ -339,7 +397,7 @@ pub const PlanCompute = struct {
                 self.discard(node);
                 continue;
             }
-            if (!fused) node.exec(self, node) catch |err| {
+            if (!fused) self.runNode(node) catch |err| {
                 failure = err;
                 self.discard(node);
                 continue;
@@ -356,6 +414,86 @@ pub const PlanCompute = struct {
             if (err == error.PlanDiverged) if (self.key) |key| self.forget(key);
             return err;
         }
+        if (framed) {
+            try self.inner.decoderRuntimeSubmitAndWaitFrame();
+            self.stats.frames += 1;
+        }
+    }
+
+    /// Open a command frame for a segment worth batching.
+    fn beginFrame(self: *PlanCompute, nodes: []*Node) bool {
+        var live: usize = 0;
+        for (nodes) |node| live += @intFromBool(!node.dead);
+        if (live < 2 or self.inner.decoderRuntimeHasActiveFrame()) return false;
+        return self.inner.decoderRuntimeBeginFrame() catch false;
+    }
+
+    fn runNode(self: *PlanCompute, node: *Node) anyerror!void {
+        if (!self.options.profile) return node.exec(self, node);
+        const start = monotonicNs();
+        defer {
+            const at = @backingInt(node.op);
+            self.profile_calls[at] += 1;
+            self.profile_ns[at] += monotonicNs() -| start;
+        }
+        return node.exec(self, node);
+    }
+
+    /// Per-entry totals, slowest first. The caller frees the slice.
+    pub fn profile(self: *const PlanCompute, allocator: std.mem.Allocator) ![]OpProfile {
+        var out: std.ArrayList(OpProfile) = .empty;
+        errdefer out.deinit(allocator);
+        for (self.profile_calls, self.profile_ns, 0..) |calls, ns, at| {
+            if (calls != 0) try out.append(allocator, .{ .op = @fromBackingInt(@intCast(at)), .calls = calls, .ns = ns });
+        }
+        std.mem.sort(OpProfile, out.items, {}, struct {
+            fn slower(_: void, a: OpProfile, b: OpProfile) bool {
+                return a.ns > b.ns;
+            }
+        }.slower);
+        return out.toOwnedSlice(allocator);
+    }
+
+    /// The recorded plan of `key` as bytes: a header, then one record per
+    /// call. Null when nothing is recorded. The caller frees the slice.
+    pub fn exportPlan(self: *const PlanCompute, allocator: std.mem.Allocator, key: u64) !?[]u8 {
+        const records = self.plans.get(key) orelse return null;
+        const out = try allocator.alloc(u8, plan_header_len + records.len * plan_record_len);
+        @memcpy(out[0..8], plan_magic);
+        std.mem.writeInt(u32, out[8..12], plan_version, .little);
+        std.mem.writeInt(u32, out[12..16], @intCast(op_count), .little);
+        std.mem.writeInt(u64, out[16..24], interface_hash, .little);
+        std.mem.writeInt(u64, out[24..32], records.len, .little);
+        for (records, 0..) |record, i| {
+            const at = plan_header_len + i * plan_record_len;
+            std.mem.writeInt(u64, out[at..][0..8], record.sig, .little);
+            out[at + 8] = @intFromBool(record.null_result);
+        }
+        return out;
+    }
+
+    /// Install a plan exported by a build with the same backend interface.
+    /// The first forward under `key` is then guided. A plan from another
+    /// interface is rejected; a plan that does not match the forward only
+    /// turns the guide off, like any divergence.
+    pub fn importPlan(self: *PlanCompute, key: u64, bytes: []const u8) !void {
+        if (bytes.len < plan_header_len or !std.mem.eql(u8, bytes[0..8], plan_magic)) return error.PlanFormat;
+        if (std.mem.readInt(u32, bytes[8..12], .little) != plan_version) return error.PlanFormat;
+        if (std.mem.readInt(u32, bytes[12..16], .little) != op_count) return error.PlanInterfaceChanged;
+        if (std.mem.readInt(u64, bytes[16..24], .little) != interface_hash) return error.PlanInterfaceChanged;
+        const count = std.math.cast(usize, std.mem.readInt(u64, bytes[24..32], .little)) orelse return error.PlanFormat;
+        if ((bytes.len - plan_header_len) / plan_record_len != count or (bytes.len - plan_header_len) % plan_record_len != 0) return error.PlanFormat;
+        const records = try self.allocator.alloc(CallRecord, count);
+        errdefer self.allocator.free(records);
+        for (records, 0..) |*record, i| {
+            const at = plan_header_len + i * plan_record_len;
+            if (bytes[at + 8] > 1) return error.PlanFormat;
+            record.* = .{ .sig = std.mem.readInt(u64, bytes[at..][0..8], .little), .null_result = bytes[at + 8] == 1 };
+        }
+        const entry = try self.plans.getOrPut(self.allocator, key);
+        if (entry.found_existing) self.allocator.free(entry.value_ptr.*);
+        entry.value_ptr.* = records;
+        self.stats.imported_plans += 1;
     }
 
     // ----- internals -----
@@ -394,7 +532,7 @@ pub const PlanCompute = struct {
 
     /// Free a tensor the caller already let go of.
     fn release(self: *PlanCompute, handle: *Handle, early: bool) void {
-        if (handle.magic != handle_magic) return;
+        if (handle.magic != handle_magic or handle.persistent) return;
         if (handle.inner) |tensor| {
             if (!handle.external) self.inner.vtable.freeTensor(self.inner.ptr, tensor);
             if (self.guide == null) self.lifetimes.released(self.allocator, handle.id) catch {};
@@ -433,6 +571,7 @@ pub const PlanCompute = struct {
 
     /// A stable name for a tensor inside one forward's call signature.
     fn localId(self: *const PlanCompute, handle: *const Handle) u64 {
+        if (handle.persistent) return handle.id;
         return if (handle.id >= self.epoch_base) (handle.id - self.epoch_base) | (@as(u64, 1) << 63) else handle.id;
     }
 
@@ -455,8 +594,23 @@ pub const PlanCompute = struct {
         return elements *| @sizeOf(f32);
     }
 
+    fn weight(self: *PlanCompute, name: []const u8) !CT {
+        // Tagged so a weight never shares an identity with a forward's own
+        // tensors, and keeps it across forwards and plan instances.
+        const id = (std.hash.Wyhash.hash(0x77656967687473, name) >> 2) | (@as(u64, 1) << 62);
+        const slot = try self.weights.getOrPut(self.allocator, id);
+        if (slot.found_existing) return @ptrCast(slot.value_ptr.*);
+        errdefer _ = self.weights.remove(id);
+        const tensor = try self.inner.vtable.getWeight(self.inner.ptr, name);
+        const handle = try self.allocator.create(Handle);
+        handle.* = .{ .id = id, .inner = tensor, .external = true, .persistent = true };
+        slot.value_ptr.* = handle;
+        return @ptrCast(handle);
+    }
+
     fn freeHandle(self: *PlanCompute, tensor: CT) void {
         const handle = handleOf(tensor) catch return;
+        if (handle.persistent) return;
         if (handle.pending or handle.pending_uses > 0) {
             handle.freed = true;
             return;
@@ -514,7 +668,7 @@ fn containsPointer(comptime T: type) bool {
     };
 }
 
-const ParamKind = enum { tensor, opt_tensor, tensors, opt_tensors, plain, slice, opt_slice, passthrough, hidden };
+const ParamKind = enum { tensor, opt_tensor, tensors, opt_tensors, plain, slice, opt_slice, request, passthrough, hidden };
 
 fn isPlainSlice(comptime T: type) bool {
     const info = @typeInfo(T);
@@ -531,7 +685,148 @@ fn paramKind(comptime T: type) ParamKind {
     if (isPlainSlice(T)) return .slice;
     if (@typeInfo(T) == .optional and isPlainSlice(@typeInfo(T).optional.child)) return .opt_slice;
     if (T == std.mem.Allocator) return .passthrough;
+    if (isRequest(T)) return .request;
     return .hidden;
+}
+
+/// A request struct passed by const pointer whose fields are themselves
+/// tensors, plain values or slices of plain values. It is copied when the
+/// call is deferred, so the caller's struct need not outlive the call.
+fn isRequest(comptime T: type) bool {
+    @setEvalBranchQuota(200_000);
+    const info = @typeInfo(T);
+    if (info != .pointer or info.pointer.size != .one or !info.pointer.attrs.@"const") return false;
+    const S = info.pointer.child;
+    if (@typeInfo(S) != .@"struct") return false;
+    for (@typeInfo(S).@"struct".field_types) |field_type| switch (fieldKind(field_type)) {
+        .hidden, .passthrough, .request => return false,
+        else => {},
+    };
+    return true;
+}
+
+fn fieldKind(comptime T: type) ParamKind {
+    if (T == CT) return .tensor;
+    if (T == ?CT) return .opt_tensor;
+    if (T == []const CT) return .tensors;
+    if (T == []const ?CT) return .opt_tensors;
+    if (!containsPointer(T)) return .plain;
+    if (isPlainSlice(T)) return .slice;
+    if (@typeInfo(T) == .optional and isPlainSlice(@typeInfo(T).optional.child)) return .opt_slice;
+    return .hidden;
+}
+
+fn SliceChild(comptime T: type) type {
+    return switch (@typeInfo(T)) {
+        .optional => |info| @typeInfo(info.child).pointer.child,
+        else => @typeInfo(T).pointer.child,
+    };
+}
+
+/// The helpers below walk one operand: a parameter, or a field of a request.
+fn hashOperand(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime T: type, value: T) Error!void {
+    switch (comptime paramKind(T)) {
+        .tensor => hasher.update(std.mem.asBytes(&self.localId(try PlanCompute.handleOf(value)))),
+        .opt_tensor => if (value) |tensor| hasher.update(std.mem.asBytes(&self.localId(try PlanCompute.handleOf(tensor)))) else hasher.update(&.{0}),
+        .tensors => for (value) |tensor| hasher.update(std.mem.asBytes(&self.localId(try PlanCompute.handleOf(tensor)))),
+        .opt_tensors => for (value) |maybe| if (maybe) |tensor| hasher.update(std.mem.asBytes(&self.localId(try PlanCompute.handleOf(tensor)))) else hasher.update(&.{0}),
+        .plain => hashPlain(hasher, value),
+        .slice => hashSlice(hasher, value),
+        .opt_slice => if (value) |slice| hashSlice(hasher, slice) else hasher.update(&.{0}),
+        .request => {
+            const S = @typeInfo(T).pointer.child;
+            inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| try hashOperand(self, hasher, field_type, @field(value.*, field_name));
+        },
+        .passthrough, .hidden => {},
+    }
+}
+
+fn translateOperand(self: *PlanCompute, comptime T: type, value: T) !T {
+    const scratch = self.scratch.allocator();
+    switch (comptime paramKind(T)) {
+        .tensor => return (try PlanCompute.handleOf(value)).inner orelse return error.PlanValueUnavailable,
+        .opt_tensor => return if (value) |tensor| (try PlanCompute.handleOf(tensor)).inner orelse return error.PlanValueUnavailable else null,
+        .tensors => {
+            const list = try scratch.alloc(CT, value.len);
+            for (list, value) |*slot, tensor| slot.* = (try PlanCompute.handleOf(tensor)).inner orelse return error.PlanValueUnavailable;
+            return list;
+        },
+        .opt_tensors => {
+            const list = try scratch.alloc(?CT, value.len);
+            for (list, value) |*slot, maybe| slot.* = if (maybe) |tensor| (try PlanCompute.handleOf(tensor)).inner orelse return error.PlanValueUnavailable else null;
+            return list;
+        },
+        .request => {
+            const S = @typeInfo(T).pointer.child;
+            const copy = try scratch.create(S);
+            copy.* = value.*;
+            inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| @field(copy.*, field_name) = try translateOperand(self, field_type, @field(value.*, field_name));
+            return copy;
+        },
+        else => return value,
+    }
+}
+
+fn countOperand(comptime T: type, value: T) usize {
+    switch (comptime paramKind(T)) {
+        .tensor => return 1,
+        .opt_tensor => return @intFromBool(value != null),
+        .tensors => return value.len,
+        .opt_tensors => {
+            var count: usize = 0;
+            for (value) |maybe| count += @intFromBool(maybe != null);
+            return count;
+        },
+        .request => {
+            const S = @typeInfo(T).pointer.child;
+            var count: usize = 0;
+            inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| count += countOperand(field_type, @field(value.*, field_name));
+            return count;
+        },
+        else => return 0,
+    }
+}
+
+/// Copy an operand into the segment arena and append its tensors to `inputs`.
+fn storeOperand(arena: std.mem.Allocator, comptime T: type, value: T, inputs: []*Handle, at: *usize) !T {
+    switch (comptime paramKind(T)) {
+        .tensor => {
+            inputs[at.*] = try PlanCompute.handleOf(value);
+            at.* += 1;
+            return value;
+        },
+        .opt_tensor => {
+            if (value) |tensor| {
+                inputs[at.*] = try PlanCompute.handleOf(tensor);
+                at.* += 1;
+            }
+            return value;
+        },
+        .tensors => {
+            for (value) |tensor| {
+                inputs[at.*] = try PlanCompute.handleOf(tensor);
+                at.* += 1;
+            }
+            return try arena.dupe(CT, value);
+        },
+        .opt_tensors => {
+            for (value) |maybe| if (maybe) |tensor| {
+                inputs[at.*] = try PlanCompute.handleOf(tensor);
+                at.* += 1;
+            };
+            return try arena.dupe(?CT, value);
+        },
+        .slice => return try arena.dupe(SliceChild(T), value),
+        .opt_slice => return if (value) |slice| try arena.dupe(SliceChild(T), slice) else null,
+        .request => {
+            const S = @typeInfo(T).pointer.child;
+            const copy = try arena.create(S);
+            copy.* = value.*;
+            inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| @field(copy.*, field_name) = try storeOperand(arena, field_type, @field(value.*, field_name), inputs, at);
+            return copy;
+        },
+        else => return value,
+    }
 }
 
 /// Whether a result can cross the wrapper: tensors are wrapped, plain data
@@ -551,7 +846,7 @@ fn resultSupported(comptime T: type) bool {
     };
 }
 
-const Class = enum { lazy, eager, free, unsupported };
+const Class = enum { lazy, eager, free, weight, query, unsupported };
 
 fn classify(comptime op: Op) Class {
     @setEvalBranchQuota(200_000);
@@ -560,6 +855,8 @@ fn classify(comptime op: Op) Class {
     const info = @typeInfo(F).@"fn";
     if (info.param_types.len == 0 or info.param_types[0].? != *anyopaque) return .unsupported;
     if (comptime std.mem.eql(u8, name, "freeTensor")) return .free;
+    if (comptime std.mem.eql(u8, name, "getWeight")) return .weight;
+    if (comptime traits.isQuery(name)) return .query;
     var deferrable = true;
     for (info.param_types[1..]) |param| switch (paramKind(param.?)) {
         .hidden => return .unsupported,
@@ -571,6 +868,37 @@ fn classify(comptime op: Op) Class {
     if (deferrable and (R == anyerror!CT or R == anyerror!?CT) and !traits.borrowsOperands(name)) return .lazy;
     return .eager;
 }
+
+pub const Coverage = struct { lazy: usize = 0, eager: usize = 0, unsupported: usize = 0 };
+
+/// How many top-level backend entries the plan layer defers, runs at once,
+/// or cannot represent.
+pub const coverage: Coverage = blk: {
+    @setEvalBranchQuota(2_000_000);
+    var out: Coverage = .{};
+    const fields = @typeInfo(VTable).@"struct";
+    for (fields.field_names, fields.field_types) |field_name, field_type| {
+        if (FnOf(field_type) == null) continue;
+        switch (classify(@field(Op, field_name))) {
+            .lazy => out.lazy += 1,
+            .eager, .free, .weight, .query => out.eager += 1,
+            .unsupported => out.unsupported += 1,
+        }
+    }
+    break :blk out;
+};
+
+/// Names of the entries the plan layer cannot represent.
+pub const unsupported_entries: []const []const u8 = blk: {
+    @setEvalBranchQuota(2_000_000);
+    var names: []const []const u8 = &.{};
+    const fields = @typeInfo(VTable).@"struct";
+    for (fields.field_names, fields.field_types) |field_name, field_type| {
+        if (FnOf(field_type) == null) continue;
+        if (classify(@field(Op, field_name)) == .unsupported) names = names ++ .{field_name};
+    }
+    break :blk names;
+};
 
 /// The plan backend's vtable for a wrapped backend. Optional entries the
 /// wrapped backend lacks, or that the plan layer cannot represent, stay
@@ -689,16 +1017,7 @@ fn Wrapper(comptime op: Op) type {
         /// The call's signature: operator, plain operands, tensor identities.
         fn signature(self: *PlanCompute, args: *const Args) Error!u64 {
             var hasher = std.hash.Wyhash.init(@backingInt(op));
-            inline for (1..info.param_types.len) |i| switch (comptime paramKind(P(i))) {
-                .tensor => hasher.update(std.mem.asBytes(&self.localId(try PlanCompute.handleOf(args[i])))),
-                .opt_tensor => if (args[i]) |tensor| hasher.update(std.mem.asBytes(&self.localId(try PlanCompute.handleOf(tensor)))) else hasher.update(&.{0}),
-                .tensors => for (args[i]) |tensor| hasher.update(std.mem.asBytes(&self.localId(try PlanCompute.handleOf(tensor)))),
-                .opt_tensors => for (args[i]) |maybe| if (maybe) |tensor| hasher.update(std.mem.asBytes(&self.localId(try PlanCompute.handleOf(tensor)))) else hasher.update(&.{0}),
-                .plain => hashPlain(&hasher, args[i]),
-                .slice => hashSlice(&hasher, args[i]),
-                .opt_slice => if (args[i]) |slice| hashSlice(&hasher, slice) else hasher.update(&.{0}),
-                .passthrough, .hidden => {},
-            };
+            inline for (1..info.param_types.len) |i| try hashOperand(self, &hasher, P(i), args[i]);
             return hasher.final();
         }
 
@@ -706,36 +1025,13 @@ fn Wrapper(comptime op: Op) type {
         fn translate(self: *PlanCompute, args: *const Args) !Args {
             var out = args.*;
             out[0] = self.inner.ptr;
-            const scratch = self.scratch.allocator();
-            inline for (1..info.param_types.len) |i| switch (comptime paramKind(P(i))) {
-                .tensor => out[i] = (try PlanCompute.handleOf(args[i])).inner orelse return error.PlanValueUnavailable,
-                .opt_tensor => out[i] = if (args[i]) |tensor| (try PlanCompute.handleOf(tensor)).inner orelse return error.PlanValueUnavailable else null,
-                .tensors => {
-                    const list = try scratch.alloc(CT, args[i].len);
-                    for (list, args[i]) |*slot, tensor| slot.* = (try PlanCompute.handleOf(tensor)).inner orelse return error.PlanValueUnavailable;
-                    out[i] = list;
-                },
-                .opt_tensors => {
-                    const list = try scratch.alloc(?CT, args[i].len);
-                    for (list, args[i]) |*slot, maybe| slot.* = if (maybe) |tensor| (try PlanCompute.handleOf(tensor)).inner orelse return error.PlanValueUnavailable else null;
-                    out[i] = list;
-                },
-                else => {},
-            };
+            inline for (1..info.param_types.len) |i| out[i] = try translateOperand(self, P(i), args[i]);
             return out;
         }
 
         fn countTensors(args: *const Args) usize {
             var count: usize = 0;
-            inline for (1..info.param_types.len) |i| switch (comptime paramKind(P(i))) {
-                .tensor => count += 1,
-                .opt_tensor => count += @intFromBool(args[i] != null),
-                .tensors => count += args[i].len,
-                .opt_tensors => for (args[i]) |maybe| {
-                    count += @intFromBool(maybe != null);
-                },
-                else => {},
-            };
+            inline for (1..info.param_types.len) |i| count += countOperand(P(i), args[i]);
             return count;
         }
 
@@ -859,33 +1155,7 @@ fn Wrapper(comptime op: Op) type {
             stored.* = args.*;
             const inputs = try arena.alloc(*Handle, countTensors(args));
             var at: usize = 0;
-            inline for (1..info.param_types.len) |i| switch (comptime paramKind(P(i))) {
-                .tensor => {
-                    inputs[at] = try PlanCompute.handleOf(args[i]);
-                    at += 1;
-                },
-                .opt_tensor => if (args[i]) |tensor| {
-                    inputs[at] = try PlanCompute.handleOf(tensor);
-                    at += 1;
-                },
-                .tensors => {
-                    stored[i] = try arena.dupe(CT, args[i]);
-                    for (args[i]) |tensor| {
-                        inputs[at] = try PlanCompute.handleOf(tensor);
-                        at += 1;
-                    }
-                },
-                .opt_tensors => {
-                    stored[i] = try arena.dupe(?CT, args[i]);
-                    for (args[i]) |maybe| if (maybe) |tensor| {
-                        inputs[at] = try PlanCompute.handleOf(tensor);
-                        at += 1;
-                    };
-                },
-                .slice => stored[i] = try arena.dupe(@typeInfo(P(i)).pointer.child, args[i]),
-                .opt_slice => stored[i] = if (args[i]) |slice| try arena.dupe(@typeInfo(@typeInfo(P(i)).optional.child).pointer.child, slice) else null,
-                else => {},
-            };
+            inline for (1..info.param_types.len) |i| stored[i] = try storeOperand(arena, P(i), args[i], inputs, &at);
             const out = try self.newHandle();
             errdefer self.destroyHandle(out);
             out.pending = true;
@@ -910,6 +1180,12 @@ fn Wrapper(comptime op: Op) type {
             switch (comptime class) {
                 .unsupported => unreachable,
                 .free => return self.freeHandle(args[1]),
+                .weight => return self.weight(args[1]),
+                .query => {
+                    var direct = args;
+                    direct[0] = self.inner.ptr;
+                    return @call(.auto, innerFn(self), direct);
+                },
                 .lazy => return lazy(self, &args),
                 .eager => {
                     const sig = signature(self, &args) catch |err| {
