@@ -148055,6 +148055,9 @@ test "filtered passage page projects top 100 with bounded source reads" {
     const waves: usize = if (plan != null or configured_width != null) 2 else 1;
     const capture = platform.env.getenvBool("ANTFLY_BENCH_CAPTURE_SHORTLIST");
     if (capture and plan == null) return error.RequiresFrozenServingManifest;
+    const page_checks = platform.env.getenvBool("ANTFLY_EXPERIMENT_MAPPED_TEXT_PAGES");
+    const page_counter = &@import("../../segment_integrity.zig").benchmark_validated_pages;
+    if (page_checks) _ = page_counter.swap(0, .monotonic);
     const crc_hints = platform.env.getenvBool("ANTFLY_BENCH_TEXT_CRC_HINTS");
     if (crc_hints) _ = segment_mod.BenchmarkMappedCrc.issued.swap(0, .monotonic);
     var cold_orders: [8][32]u8 = undefined;
@@ -148125,6 +148128,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
         if (use_filters) for (selections[0..width]) |selection| {
             if (selection.?.hits.load(.monotonic) < repetition + 1) return error.CoverNotExercised;
         };
+        if (page_checks) std.debug.print("passage_text_pages verified={d} warm={}\n", .{ page_counter.swap(0, .monotonic), repetition != 0 });
         if (crc_hints) std.debug.print("passage_text_hints issued={d} warm={}\n", .{ segment_mod.BenchmarkMappedCrc.issued.swap(0, .monotonic), repetition != 0 });
         if (group_limit != 0) std.debug.print("passage_posting_groups limit={d} issued={d} warm={}\n", .{ group_limit, try replacement.benchmarkPostingGroups(null), repetition != 0 });
         if (pin_budget != 0) std.debug.print("passage_metadata_charge bytes={d} warm={}\n", .{ try replacement.benchmarkPinnedBytes(), repetition != 0 });
