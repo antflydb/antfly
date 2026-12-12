@@ -34654,6 +34654,18 @@ pub const IndexManager = struct {
             const LocatedRead = struct { artifact: DenseArtifactReadKey, located: vector_block_store_mod.LocatedValue };
             var wave: [64]LocatedRead = undefined;
             const timed = load_session != null and benchMetricsEnabled();
+            // Offline diagnostic only. Hash the sorted keys before consuming
+            // them so the private oracle can recover each 64-row wave.
+            if (timed and getenv("ANTFLY_BENCH_SPLIT_CAPTURE") != null) {
+                const session = load_session.?;
+                for (artifact_reads[0..key_count], 0..) |read, row| {
+                    var digest: [32]u8 = undefined;
+                    std.crypto.hash.sha2.Sha256.hash(read.key, &digest, .{});
+                    logDenseBenchmark("antfly_bench_split_member index={s} load={d} row={d} count={d} key_sha256={s}", .{
+                        session.context.index_name, session.matrix_generation_attempts, row, key_count, std.fmt.bytesToHex(digest, .lower),
+                    });
+                }
+            }
             var offset: usize = 0;
             while (offset < key_count) {
                 const end = @min(key_count, offset + wave.len);
