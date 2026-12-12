@@ -73,7 +73,7 @@ pub fn main(init: std.process.Init) !void {
     var budget: isolate.memory_budget = .{ .backing = a, .limit = 256 * 1024 * 1024 };
     var cache = try isolate.lsm_backend.Cache.initFallible(budget.allocator(), cache_bytes);
     defer cache.deinit();
-    const config: hbc.HBCConfig = .{ .dims = dims, .leaf_size = 100, .branching_factor = 16, .use_quantization = true, .max_cached_nodes = 50, .max_cached_vectors = 0, .max_cached_metadata = 0, .pinned_tree_depth = 0, .use_random_ortho_trans = false };
+    const config: hbc.HBCConfig = .{ .dims = dims, .leaf_size = 100, .branching_factor = 16, .use_quantization = true, .max_cached_nodes = 50, .max_cached_vectors = 0, .max_cached_metadata = 0, .pinned_tree_depth = 0 };
     const backend_options: isolate.lsm_backend.Options = .{ .max_run_file_entries = if (bounded_entries or adaptive_projection) 65536 else 0, .retain_bloom_filters = !consolidate_projection and !adaptive_projection, .bulk_ingest_tiered_l0_fan_in = 0, .compact_threshold_runs = std.math.maxInt(usize), .l0_soft_limit_runs = std.math.maxInt(usize), .l0_hard_limit_runs = std.math.maxInt(usize) };
     var index = try hbc.HBCIndex.openWithLsmOptions(budget.allocator(), path, config, .{ .cache = &cache, .backend_options = backend_options });
     var opened = true;

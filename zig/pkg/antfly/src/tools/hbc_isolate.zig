@@ -374,6 +374,7 @@ fn runBench(alloc: std.mem.Allocator, cfg: Config, dataset: []const f32, queries
         .rerank_policy = cfg.rerank_policy,
         .quantizer_seed = cfg.seed,
         .use_random_ortho_trans = cfg.use_random_ortho_trans,
+        .quantization_bits = 1,
         .max_cached_nodes = 100_000,
         .max_cached_vectors = 100_000,
         .defer_page_mutation = cfg.defer_page_mutation,
