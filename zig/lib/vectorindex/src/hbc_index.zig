@@ -4002,6 +4002,10 @@ const SubgroupScoreSink = struct {
     }
 };
 
+// Test-only physical row trace. The DB fixture scopes this to one frozen
+// query on its worker thread. No vector data or document keys are logged.
+pub threadlocal var refinement_trace_ordinal: ?usize = null;
+
 /// Rescores 1-bit candidates with a set's extended (multi-bit) codes:
 /// all of them, or only those whose 1-bit lower bound could still enter the
 /// candidate heap (`types.QuantizationRefine`).
@@ -4034,12 +4038,14 @@ const ExRefine = struct {
     all: bool,
     margin: f32 = 2,
     refined: u64 = 0,
+    trace_leaf: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
 
     /// Returns null when the index is 1-bit or the set has no extended codes
     /// (older payloads keep scoring 1-bit).
-    fn init(self: anytype, alloc: Allocator, set: *const proto.RaBitQuantizedVectorSet, approx_query: []const f32) !?ExRefine {
+    fn init(self: anytype, alloc: Allocator, set: *const proto.RaBitQuantizedVectorSet, approx_query: []const f32, leaf_id: u64) !?ExRefine {
         if (self.config.quantization_bits <= 1 or !set.hasEx()) return null;
         return .{
+            .trace_leaf = if (builtin.is_test) leaf_id else {},
             .alloc = alloc,
             .query = approx_query,
             .set = set,
@@ -4066,6 +4072,9 @@ const ExRefine = struct {
         distance.* = e.distance;
         bound.* = e.bound;
         self.refined += 1;
+        if (builtin.is_test) if (refinement_trace_ordinal) |ordinal| {
+            std.debug.print("passage_refine ordinal={d} posting={d} row={d}\n", .{ ordinal, self.trace_leaf, index });
+        };
     }
 };
 
@@ -4658,7 +4667,7 @@ fn scoreLeafMemberIds(
     if (direct_no_copy) {
         try validateQuantizedSet(self, native_quantized.?, member_ids.len);
         var ex_stack: ExRefine.Stack = .{};
-        var refine = try ExRefine.init(self, ex_stack.get(self.alloc, self.config.dims), &native_quantized.?.rabit, approx_query);
+        var refine = try ExRefine.init(self, ex_stack.get(self.alloc, self.config.dims), &native_quantized.?.rabit, approx_query, leaf_id);
         defer if (refine) |*r| {
             profile.ex_refined_vectors += r.refined;
             r.deinit();
@@ -4697,7 +4706,7 @@ fn scoreLeafMemberIds(
                 const count = member_ids.len;
                 try validateQuantizedSet(self, native_quantized.?, count);
                 var ex_stack: ExRefine.Stack = .{};
-                var refine = try ExRefine.init(self, ex_stack.get(self.alloc, self.config.dims), &native_quantized.?.rabit, approx_query);
+                var refine = try ExRefine.init(self, ex_stack.get(self.alloc, self.config.dims), &native_quantized.?.rabit, approx_query, leaf_id);
                 defer if (refine) |*r| {
                     profile.ex_refined_vectors += r.refined;
                     r.deinit();
@@ -4830,7 +4839,7 @@ fn scoreLeafMemberIds(
             };
             if (std.meta.activeTag(quantized_set.*) == .rabit) {
                 var ex_stack: ExRefine.Stack = .{};
-                if (try ExRefine.init(self, ex_stack.get(self.alloc, self.config.dims), &quantized_set.rabit, approx_query)) |refine_init| {
+                if (try ExRefine.init(self, ex_stack.get(self.alloc, self.config.dims), &quantized_set.rabit, approx_query, leaf_id)) |refine_init| {
                     // The heap does not change during this pass, so the cutoff
                     // is conservative: it can only refine more, never less.
                     var refine = refine_init;

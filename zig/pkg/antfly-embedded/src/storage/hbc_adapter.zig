@@ -18157,6 +18157,12 @@ pub const HBCIndex = struct {
         const directory: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
         const view = try self.nativeLeafScanView(try directory.getAt(handle.entry_index, node_id));
         if (builtin.is_test) if (test_rerank_capture_ordinal) |ordinal| {
+            if (@import("antfly_vectorindex").hbc_index.refinement_trace_ordinal != null) {
+                const set = &view.quantized.rabit;
+                std.debug.print("passage_plane ordinal={d} posting={d} rows={d} bits={d} code_bytes={d} factor_bytes={d}\n", .{
+                    ordinal, node_id, set.getCount(), set.ex_bits, std.mem.sliceAsBytes(set.ex_codes).len, std.mem.sliceAsBytes(set.ex_factors).len,
+                });
+            }
             std.debug.print("passage_leaf ordinal={d} slot={d} posting={d} directory_rows={d}\n", .{ ordinal, handle.entry_index, node_id, directory.reader.posting_count });
         };
         return view;

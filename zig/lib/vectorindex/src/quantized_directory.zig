@@ -1442,12 +1442,18 @@ pub const VerifiedReader = struct {
     }
 
     pub fn getAt(self: *VerifiedReader, index: usize, posting_id: u64) !View {
+        return self.getAtWithAdvice(index, posting_id, false);
+    }
+
+    /// An accepted adjacent hint already covers the whole leaf. Avoid
+    /// charging it twice while preserving identity, CRC and layout checks.
+    pub fn getAtWithAdvice(self: *VerifiedReader, index: usize, posting_id: u64, already_advised: bool) !View {
         if (index >= self.reader.posting_count or self.reader.indexId(index) != posting_id) return error.InvalidQuantizedDirectory;
         const state = self.verification[index].load(.acquire);
         if (state == corrupt) return error.QuantizedDirectoryChecksumMismatch;
         if (state == unknown) {
             const entry = try self.reader.entryBytes(index);
-            if (try self.reader.projectionRange(index).checksumForRead(entry, self.mapped_checksum_reads) != self.reader.indexChecksum(index)) {
+            if (try self.reader.projectionRange(index).checksumForRead(entry, self.mapped_checksum_reads and !already_advised) != self.reader.indexChecksum(index)) {
                 self.verification[index].store(corrupt, .release);
                 return error.QuantizedDirectoryChecksumMismatch;
             }
@@ -2022,6 +2028,9 @@ test "adjacent posting hints preserve holes, verified rows, and checksum failure
     try std.testing.expect(reader.canGroupColdEntry(0));
     reader.mapped_checksum_reads = false;
     encoded[entry_alignment + entry_header_size] ^= 0x80;
+    // Advice only influences scheduling. A hit cannot certify an entry.
+    try std.testing.expectError(error.InvalidQuantizedDirectory, reader.getAtWithAdvice(0, 2, true));
+    try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, reader.getAtWithAdvice(0, 1, true));
     try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, reader.getAt(0, 1));
 }
 

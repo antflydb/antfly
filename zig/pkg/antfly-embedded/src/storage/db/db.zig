@@ -147937,6 +147937,10 @@ test "filtered passage page projects top 100 with bounded source reads" {
             r.wave.start.waitUncancelable(std.testing.io);
             if (r.wave.capture_shortlist) hbc_mod.test_rerank_capture_ordinal = r.frozen_query.?.ordinal;
             defer hbc_mod.test_rerank_capture_ordinal = null;
+            const hbc = @import("antfly_vectorindex").hbc_index;
+            if (r.wave.capture_shortlist and platform.env.getenvBool("ANTFLY_BENCH_CAPTURE_REFINEMENT"))
+                hbc.refinement_trace_ordinal = r.frozen_query.?.ordinal;
+            defer hbc.refinement_trace_ordinal = null;
             r.check() catch |err| {
                 r.err = err;
             };
