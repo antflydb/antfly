@@ -285,7 +285,7 @@ and migration qualification.
 | Lite snapshots, restores and indexes | Snapshot readers, integrity checks and index artifact readers authenticate their file with the mounted key. A portable import into a mounted encrypted database creates its temporary database under the destination key before writing restored data. Index builders encrypt spill files in 64 KiB blocks under a disposable key. Readers access encrypted index pages by range. A cold snapshot or restored database requires recovery credentials. [Restore](pkg/antfly-embedded/src/storage/lite/portable_restore.zig) · [Index storage](pkg/antfly-embedded/src/storage/lite/index_storage.zig) | Measure large index builds and queries, including memory for text build and merge paths that ordinarily use filesystem scratch. Qualify temporary storage across other engines and backup entry points. |
 | Transparent tables | A Lite file key covers resident document and relational tables. Directory primaries protect the WAL, changefeed, runs and live manifests through flush, ingest, compaction and split. Fresh embedded directory keyring owners also encrypt their full-text WAL, catalog and immutable segments, their sparse WAL, manifests and sorted runs, each LEANN graph store, the shared exact-vector blocks, WAL, generation manifest and build spills, and bounded HBC posting segments. Earlier directory enrollments can expose indexed values or row IDs in secondary files. Root and named owners can have independent keys. Explicitly enrolled Raft peers have recovered encrypted consensus logs, apply state and transferred checkpoints. Three HTTP voters recovered a committed row after one voter was offline. The native public document path covers policy-selected CREATE, point lookup, single-range batch and DELETE in the default namespace. A six-process packaged test exercised cold recovery, voter outage during deletion, and background reclamation alongside a same-name successor. [Managed directory primaries](#managed-directory-primaries) | Repeat packaged cold recovery and reclamation across platforms and larger fleets. Qualify replacement voters, membership changes and all history, secondary index, artifact and temporary storage paths. |
 | Values and derivatives | PostgreSQL 18.7 and Antfly exchange encrypted text and binary values. Pgwire tests recovered ciphertext from a relational `bytea` column after restart. The embedded owner supports up to 16 document string leaves or 16 binary relational columns under one policy. The Python SDK was verified against the native library with multiple nested paths and a public patch after reopening without the field key. Six-process tests verified multi-path document enrollment after a rolling metadata upgrade and leader failover. Signed grants authorize reads, writes and decryption. Embedded and six-process tests verified independent decryption roles for nested document fields and binary columns. They exercised archive restore, prepared SQL reads after grant revocation, and mixed-version enrollment. A six-process cluster test commits a binary value through the managed Raft owner, then reads the public projection and protected `bytea` through pgwire. Granting and revoking the decrypt role changes access in the same session. The cluster also supports multiple protected relational columns under one shared policy. Tests verified selective writes and receipt recovery across data-leader failover after upgrading an older metadata voter and data replica. The tests scan each enrolled data replica for the raw and base64-encoded private values. [Managed relational enrollment](e2e/antfly/test_managed_enrollment.py) Named tables support atomic document batches and read-only SQL over public relational columns and equality indexes. An embedded public equality index can require its own read role. Whole or selected encrypted directory archives recover both kinds of managed table. [Named enrollments and recovery](#named-managed-tables-in-an-embedded-directory) · [Pgcrypto interoperability](e2e/antfly/test_pgcrypto.py) Packaged cluster tests checked source grants and row images on artifact projections, dependency reports and reverse impact. [Context source authorization](e2e/antfly/test_context_sources_auth.py) | Extend managed SQL beyond exact-key operations. Extend inherited row authorization qualification across graph traversal, ranked queries, derivative search, snippets and embeddings. |
-| Post-quantum migration | The strict TLS profile requires hybrid ML-KEM-1024 key establishment and ML-DSA-87 server authentication. Packaged-server tests cover HTTPS and PostgreSQL ingress, Raft traffic and checkpoint recovery for protected documents and relational rows, and standby WAL replication across an ML-DSA-87 CA rollover. Signed backup recovery passed across a verifier rotation with independent ML-DSA-87 and SLH-DSA trust roots. S3 and KMS have explicit hybrid key-exchange policies and deployment evidence checks. [Post-quantum migration](#post-quantum-migration) | Qualify the deployed clients, proxies, storage and KMS connections. Finish migrating Ed25519 proof families. |
+| Post-quantum migration | The strict TLS profile requires hybrid ML-KEM-1024 key establishment and ML-DSA-87 server authentication. Packaged-server tests cover HTTPS and PostgreSQL ingress, Raft traffic and checkpoint recovery for protected documents and relational rows, QuePaxa catalog and data peer traffic, and standby WAL replication across an ML-DSA-87 CA rollover. Signed backup recovery passed across a verifier rotation with independent ML-DSA-87 and SLH-DSA trust roots. S3 and KMS have explicit hybrid key-exchange policies and deployment evidence checks. [Post-quantum migration](#post-quantum-migration) | Qualify the deployed clients, proxies, storage and KMS connections. Finish migrating Ed25519 proof families. |
 | Key lifecycle | Lite files and archives accept independent offline or AWS KMS wrapping keys. A stopped directory primary supports in-place rewrap. The Lite CLI can rewrap a copy or rewrite its pages under a fresh file ID and data key. Named protected tables can rewrap their field key in one metadata write or switch their file wrapping key by publishing a verified successor generation. Named embedded tables can replace both data keys in resumable pages and recover the resulting encrypted backup with the successor keys. Retained archives preserve the historical envelopes they need for recovery. [Named table rotation](#rotating-a-named-tables-wrapping-keys) | Qualify live IAM recovery and fleet-wide rotation. Qualify large managed-field migrations, extend migration to clustered owners and reconcile retained copies before retiring a key. |
 
 Three packaged cold-recovery cases passed with the complete-image
@@ -1374,17 +1374,19 @@ alongside the restore evidence.
 [Native S3 uploader](lib/objectstore/src/s3.zig) · [CloudTrail S3 data events](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-logging-s3-info.html)
 
 Set the native CLI policy separately for administration and SQL.
-For native Raft peer requests, including snapshots and managed cohorts,
-set `ANTFLY_RAFT_TLS_KEY_EXCHANGE=require_hybrid`. Use
+For native Raft and QuePaxa peer requests, including Raft snapshots,
+managed cohorts, and QuePaxa catalog, agent, and data replicas, set
+`ANTFLY_RAFT_TLS_KEY_EXCHANGE=require_hybrid`. Use
 `ANTFLY_STANDBY_TLS_KEY_EXCHANGE=require_hybrid` for the native standby's
 upstream WAL fetches. Both settings also accept `require_mlkem1024` and
 `require_mlkem1024_mldsa87`.
 Configure HTTPS for the peer URLs, metadata orchestration URLs and replication
 upstream. Terminate TLS at a trusted proxy with the required group. Data
-servers register the Raft proxy address with `--raft-advertise-url`.
+servers register the Raft or QuePaxa peer proxy address with
+`--raft-advertise-url`.
 For managed table provisioning and point reads and writes, advertise the
 data API's HTTPS proxy with `--api-advertise-url`.
-Put metadata Raft proxy addresses in `metadata.raft_urls` and metadata API
+Put metadata peer proxy addresses in `metadata.raft_urls` and metadata API
 proxy addresses in `metadata.orchestration_urls`. Use those same API
 addresses for any explicit data-server `--metadata-api` settings. On each
 metadata node, use `--raft-host` and `--raft-port` to bind the private Raft
@@ -1396,6 +1398,17 @@ transport. The client still verifies the certificate against the
 configured peer or upstream hostname. Test elections, snapshots and
 standby catch-up through these addresses before enforcing the policy.
 Keep each backend listener on its private network.
+
+The stripped macOS arm64 package `eece12805835` ran a six-process
+QuePaxa cluster with an encrypted table primary and a private ML-DSA-87
+CA. Catalog and data peer RPCs used HAProxy 3.2.28 with OpenSSL 3.5.9.
+Switching either peer network to an X25519-only listener blocked the
+operation before a peer RPC reached the backend. Restoring the
+SecP384r1MLKEM1024 listener recovered catalog reads and data writes.
+The drill read the subsequent committed write through all three data
+voters. Deployment qualification still includes each TLS termination
+hop and separate agent traffic.
+[QuePaxa peer TLS drill](e2e/antfly/test_post_quantum_ingress.py)
 
 The six-process qualification uses ML-KEM-1024 and ML-DSA-87 for metadata
 and data Raft peers and data-to-metadata control calls. It checks that both

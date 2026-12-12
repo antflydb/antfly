@@ -54,6 +54,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
         /// A shared listener keeps its router alive until this host drains.
         pub fn openOnRouter(a: std.mem.Allocator, io: std.Io, profile: Profile, node: u64, peers: anytype, root: []const u8, key: [32]u8, context: ?*anyopaque, shared: ?*Router) !*Self {
             if (peers.len != voters or profile.group == 0 or !incarnation.isValid(profile.incarnation)) return Application.invalid_profile;
+            const executor_config = try @import("../raft/host.zig").peerHttpExecutorConfig(.{ .resolve_before_connect = true });
             const self = try a.create(Self);
             errdefer a.destroy(self);
             self.a = a;
@@ -94,7 +95,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             }
             self.store = try storage.ApplyStore.init(a, store_cfg);
             errdefer self.store.deinit();
-            self.http = transport.StdHttpExecutor.init(a, .{ .resolve_before_connect = true });
+            self.http = transport.StdHttpExecutor.init(a, executor_config);
             errdefer self.http.deinit();
             try self.voter.init(a, &self.genesis, &self.log, &self.store, self.http.executor(), .{
                 .key = key,

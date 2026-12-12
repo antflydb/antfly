@@ -865,3 +865,192 @@ def test_data_raft_requires_post_quantum_tls(tmp_path, monkeypatch, strict_metad
             success = True
         finally:
             cluster.stop(test_failed=not success)
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+)
+def test_quepaxa_peers_require_post_quantum_tls(tmp_path):
+    haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
+    openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
+    if not haproxy or not openssl:
+        pytest.skip("Requires HAProxy and OpenSSL with ML-KEM-1024 and ML-DSA-87")
+    group = "SecP384r1MLKEM1024"
+    _require_tls_support(openssl, group, pq_certificate=True)
+    ca, _, pem = _tls_certificate(tmp_path, openssl, "ML-DSA-87")
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    if not Path(binary).is_file():
+        pytest.skip("Set ANTFLY_BIN to a built Antfly server")
+
+    with (
+        ExitStack() as control_proxy,
+        ExitStack() as metadata_proxy,
+        ExitStack() as data_proxy,
+        requests.Session() as api,
+    ):
+
+        class TlsCluster(ThreeByThreeBackupCluster):
+            def _write_config(self):
+                super()._write_config()
+                self.process_env.update(
+                    ANTFLY_RAFT_TLS_KEY_EXCHANGE="require_mlkem1024_mldsa87",
+                    ANTFLY_RAFT_TLS_CA_FILE=str(ca),
+                )
+                control_ports = self.port_reservations.reserve_many(3)
+                self.metadata_peer_ports = self.port_reservations.reserve_many(3)
+                self.data_peer_ports = self.port_reservations.reserve_many(3)
+                self.control_urls = [
+                    f"https://localhost:{port}" for port in control_ports
+                ]
+                config = json.loads(self.config_path.read_text())
+                config["metadata"]["orchestration_urls"] = dict(
+                    enumerate(self.control_urls, start=1)
+                )
+                config["metadata"]["raft_urls"] = {
+                    node: f"https://localhost:{port}"
+                    for node, port in enumerate(self.metadata_peer_ports, start=1)
+                }
+                self.config_path.write_text(json.dumps(config), encoding="utf-8")
+
+                control_proxy.enter_context(
+                    self.proxy(
+                        "control",
+                        group,
+                        control_ports,
+                        self.metadata_admin_ports,
+                        reserved=True,
+                    )
+                )
+                self.metadata_log = metadata_proxy.enter_context(
+                    self.metadata_peers("metadata", group, reserved=True)
+                )
+                self.data_log = data_proxy.enter_context(
+                    self.data_peers("data", group, reserved=True)
+                )
+
+            def _data_command(self, index):
+                command = super()._data_command(index)
+                for at, flag in enumerate(command):
+                    if flag == "--metadata-api":
+                        node = self.metadata_admin_urls.index(command[at + 1])
+                        command[at + 1] = self.control_urls[node]
+                return [
+                    *command,
+                    "--raft-advertise-url",
+                    f"https://localhost:{self.data_peer_ports[index]}",
+                ]
+
+            def proxy(self, name, tls_group, ports, backends, *, reserved):
+                def start_process(start):
+                    if reserved:
+                        return self.port_reservations.handoff_to(tuple(ports), start)
+                    return start()
+
+                return _raft_tls_proxy(
+                    haproxy,
+                    tmp_path / name,
+                    pem,
+                    tls_group,
+                    list(zip(ports, backends, strict=True)),
+                    start_process,
+                )
+
+            def metadata_peers(self, name, tls_group, *, reserved=False):
+                return self.proxy(
+                    name,
+                    tls_group,
+                    self.metadata_peer_ports,
+                    self.metadata_raft_ports,
+                    reserved=reserved,
+                )
+
+            def data_peers(self, name, tls_group, *, reserved=False):
+                return self.proxy(
+                    name,
+                    tls_group,
+                    self.data_peer_ports,
+                    self.data_raft_ports,
+                    reserved=reserved,
+                )
+
+        def require_peer_traffic(log):
+            assert wait_until(
+                lambda: '"POST /quepaxa/v1/peer ' in log.read_text(), timeout_s=15
+            ), log.read_text()
+
+        def require_rejected_peer(log, request):
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                response = workers.submit(request)
+                assert wait_until(
+                    lambda: "no suitable key share" in log.read_text(), timeout_s=20
+                ), log.read_text()
+                try:
+                    assert not response.result().ok
+                except requests.Timeout:
+                    pass
+            assert '"POST /quepaxa/v1/peer ' not in log.read_text(), log.read_text()
+
+        cluster = TlsCluster(binary, backend="quepaxa", protect_primary=True)
+        success = False
+        try:
+            api.auth = ("admin", harness.AUTH_BOOTSTRAP_PASSWORD)
+            table = "pq_quepaxa"
+            _create_cluster_table_when_admitted(cluster, api, table, {"num_shards": 1})
+            assert wait_until(
+                lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                timeout_s=90,
+            ), cluster.debug_logs()
+            _seed_cluster_docs_when_writable(
+                cluster, api, table, {"before": {"phase": "before"}}
+            )
+            require_peer_traffic(cluster.metadata_log)
+            require_peer_traffic(cluster.data_log)
+
+            metadata_proxy.close()
+            with cluster.metadata_peers("metadata-classical", "X25519") as rejected:
+                require_rejected_peer(
+                    rejected,
+                    lambda: cluster.metadata_snapshot_response(0, request_timeout_s=6),
+                )
+            metadata_recovered = metadata_proxy.enter_context(
+                cluster.metadata_peers("metadata-recovered", group)
+            )
+            assert wait_until(cluster.all_data_nodes_registered, timeout_s=30), (
+                cluster.debug_logs()
+            )
+            require_peer_traffic(metadata_recovered)
+
+            data_proxy.close()
+            with cluster.data_peers("data-classical", "X25519") as rejected:
+                require_rejected_peer(
+                    rejected,
+                    lambda: api.post(
+                        f"{cluster.data_api_urls[0]}/tables/{table}/batch",
+                        json={
+                            "inserts": {"isolated": {"phase": "blocked"}},
+                            "sync_level": "write",
+                        },
+                        timeout=10,
+                    ),
+                )
+            data_recovered = data_proxy.enter_context(
+                cluster.data_peers("data-recovered", group)
+            )
+            expected = {"phase": "after"}
+            _seed_cluster_docs_when_writable(cluster, api, table, {"after": expected})
+            require_peer_traffic(data_recovered)
+            for base in cluster.data_api_urls:
+                assert wait_until(
+                    lambda: (
+                        _lookup_doc_from_url(api, base, table, "after", timeout_s=2)
+                        == expected
+                    ),
+                    timeout_s=30,
+                ), cluster.debug_logs()
+            success = True
+        finally:
+            cluster.stop(test_failed=not success)
