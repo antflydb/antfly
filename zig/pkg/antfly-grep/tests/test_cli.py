@@ -1483,7 +1483,7 @@ class CliTests(unittest.TestCase):
         }
         path = str(self.write("catalog.json", json.dumps(catalog)))
         result = self.raw_cli(
-            "--source-catalog",
+            "--catalog",
             path,
             "--source",
             "manuals",
@@ -1501,17 +1501,19 @@ class CliTests(unittest.TestCase):
             source["status"] = state
             self.write("catalog.json", json.dumps(catalog))
             before = len(self.server.index_requests)
-            result = self.raw_cli("--source-catalog", path, "needle", code=2)
+            result = self.raw_cli("--catalog", path, "needle", code=2)
             self.assertIn(b"SourceNotSearchable", result.stderr)
             self.assertEqual(len(self.server.index_requests), before)
         source["status"] = "searchable"
         source["valid_until"] = 1
         self.write("catalog.json", json.dumps(catalog))
-        result = self.raw_cli("--source-catalog", path, "needle", code=2)
+        result = self.raw_cli("--catalog", path, "needle", code=2)
         self.assertIn(b"SourceNotSearchable", result.stderr)
-        result = self.raw_cli("--source-catalog", path, "--cloud", "needle", code=2)
-        self.assertIn(b"ConflictingCloudSourceOptions", result.stderr)
-        self.raw_cli("--source-catalog", "missing.json", "--help")
+        result = self.raw_cli(
+            "--catalog", path, "--url", "http://localhost:8080", "needle", code=2
+        )
+        self.assertIn(b"ConflictingSourceOptions", result.stderr)
+        self.raw_cli("--catalog", "missing.json", "--help")
         source.pop("valid_until")
         for missing in ("filter", "status"):
             incomplete = dict(source)
@@ -1519,7 +1521,7 @@ class CliTests(unittest.TestCase):
             catalog["sources"] = [incomplete]
             self.write("catalog.json", json.dumps(catalog))
             before = len(self.server.index_requests)
-            self.raw_cli("--source-catalog", path, "needle", code=2)
+            self.raw_cli("--catalog", path, "needle", code=2)
             self.assertEqual(len(self.server.index_requests), before)
 
     def test_indexed_manual_selectors_preserve_configured_alias_namespace(self):
@@ -3718,7 +3720,7 @@ class CliTests(unittest.TestCase):
         )
         self.assertNotIn(b"owned-secret", result.stdout + result.stderr)
         self.env["ANTFLY_API_KEY"] = "owned-secret"
-        result = self.raw_cli("doctor")
+        result = self.raw_cli("decision-doctor")
         self.assertIn(b"valid response", result.stdout)
         self.assertEqual(self.server.requests[-1][1], "Bearer owned-secret")
         self.raw_cli("skill", "--agent", "codex", "--agent", "claude", "--yes")
@@ -3804,7 +3806,7 @@ class CliTests(unittest.TestCase):
         )
         self.env["OPENAI_API_KEY"] = "wrong-provider-secret"
         self.env["ANTFLY_API_KEY"] = "wrong-antfly-secret"
-        self.raw_cli("doctor")
+        self.raw_cli("decision-doctor")
         self.assertEqual(self.server.requests[-1][:2], ("/v1/decisions", None))
         self.assertIn("input", self.server.requests[-1][2])
         for endpoint in [
@@ -3850,7 +3852,7 @@ class CliTests(unittest.TestCase):
             )
         )
         self.raw_cli(
-            "doctor",
+            "decision-doctor",
             "--endpoint",
             f"http://127.0.0.1:{self.server.server_port}/decisions",
         )

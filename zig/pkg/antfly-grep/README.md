@@ -6,55 +6,51 @@ running the CLI requires no Rust toolchain, ripgrep executable, shell subprocess
 database, or persistent index. Regex execution, PCRE-style extensions, decompression,
 transcoding, discovery, source analysis, and output are implemented in Zig in this
 monorepo. There is no libpcre2 or libarchive dependency. Explicit `--pre` and
-`--hostname-bin` options run the user-specified program. Cloud source selection
-invokes the public `antfly-cloud context --json` command without a shell.
+`--hostname-bin` options run the user-specified program. Optional credential helpers run directly with an argument array.
 
-This implements local and table-backed search for
-[#1151](https://github.com/antflydb/antfly/issues/1151). Table profiles select
-indexed documents using the versioned schema below. Colony owns provider
-connections and background ingestion; the Cloud integration below discovers its
-authorized canonical sources.
+## Connected sources
 
-## Connected Cloud sources
-
-After `antfly-cloud login` and active instance selection, compatible Colony servers
-provide source discovery without hand-authored table JSON or copied data-plane tokens:
+Set the data endpoint and supply ANTFLY_TOKEN if authentication is required.
+For Google Drive, set ANTFLY_GOOGLE_CREDENTIALS to the connector credential
+JSON before syncing. Initialize once, then repeat sync to publish updates.
 
 ```sh
-antfly-grep --cloud --files
-antfly-grep --source engineering -n 'retry|budget'
-antfly-grep --source engineering --source work-drive 'deadline'
-antfly-grep ask 'Why was this retry policy chosen?' --source engineering --model MODEL
+export ANTFLY_URL=http://localhost:8080/db/v1
+antfly-source init
+antfly-source add google-drive --name engineering
+antfly-source sync
+antfly-grep sources
+antfly-grep doctor
+antfly-grep --source engineering 'architecture'
+antfly-grep --source all --files
 ```
 
-`--cloud` selects all authorized sources; repeat `--source` to select aliases or
-stable source IDs across repositories/providers. Exact IDs take precedence over
-aliases; an ambiguous alias fails before querying. Repeated selectors select each
-resolved source once. `--cloud-cli PATH` selects the CLI
-executable. Cloud selection cannot be mixed with explicit local paths or manual table
-credentials. Identical connection/URI/revision/content from overlapping selections is
-reported once after authorization and path filters. Deduplication memory is bounded by
-`max_page_memory`; independent sources retain independent query snapshots.
+Use `--shared-drive-id ID` or `--folder-id ID` when adding a Drive.
+The local source configuration lives in `~/.config/antfly/sources`.
+Discovery lists provider and last sync when published. Doctor checks replay
+progress. A single observation of lag does not establish a stall.
 
-Discovery reads the ordinary `antfly_sources` table using bounded snapshot pages.
-Cloud identity and current catalog policy are verified through trusted query
-response headers; continuation requests pin the policy proof. Incomplete or
-changed discovery never starts content search. Limits are 1 MiB per response,
-32 MiB total wire bytes, 64 MiB parsing memory, 1,000 sources and 1,024 pages.
-Cloud uses current server-enforced document permissions, with no separate reader
-list API. File catalogs and self-hosted search retain additional local reader hints.
+Alternatively, select a connection using `antfly-grep --profile demo sources` or
+ANTFLY_PROFILE. A profile at `~/.config/antfly/profiles/demo.json` can contain
 
-The session stays in memory. A 401 refreshes through the public CLI and resumes the
-same cursor/snapshot; changing the active instance or authenticated identity fails
-explicitly. Redirects are disabled. Source revocation, stale/pending sync, expired
-snapshots and other source failures preserve earlier results and exit 2. Inference
-endpoint/model/credentials remain independently configured through existing provider
-setup; source discovery never supplies provider refresh tokens or signing keys.
+```json
+{"url":"https://demo.example/db/v1","credential_command":["my-helper","token","--json"]}
+```
 
-Colony's source-management and data-plane protocols, provider setup and current
-format limits are tracked in [Colony #813](https://github.com/antflydb/colony/issues/813)
-and its `docs/dev/connected-source-search.md`. This integration does not itself
-implement provider synchronization, OAuth consent screens or document rendering.
+The helper writes a JSON object containing a nonempty `token` and optionally
+the same `url`. A 401 permits one refresh. Keep profiles private and install
+only trusted helpers. With no explicit connection or ANTFLY_URL, the tools
+read ANTFLY_PROFILE or the name in `~/.config/antfly/current`.
+For Antfly Cloud, unset ANTFLY_URL, run `antfly-cloud login` and then
+`antfly-cloud use workspace-antfly-grep-demo`. The search commands stay the same.
+
+Use `--url URL` for a direct endpoint, `--catalog-table NAME` to override
+`antfly_sources`, or `--catalog PATH` for a portable catalog.
+Discovery reads bounded pages ordered by ID, pinned to one snapshot.
+Servers with policy enforcement supply identity and publication proofs.
+Profiles can require these with `"require_publication_proofs":true`.
+Local reader lists supplement server permissions. Search verifies the
+selected publication before returning content.
 
 ## Build and test
 
@@ -345,7 +341,7 @@ manufactures probability scores. See [the gateway contract](../../../docs/refere
 on POSIX. Keys come from the environment; `--stdin` returns
 `UseEnvironmentCredential` instead of persisting a new token. Old credential
 profiles can be read during migration; remove their `token` after exporting an
-appropriate environment key. `doctor` uses a synthetic request. Agent installation
+appropriate environment key. `decision-doctor` uses a synthetic request. Agent installation
 supports Codex, Claude, and OpenCode; `--global` chooses the home directory.
 Shell completions include provider/transport choices, file types, option arity,
 paths, and setup commands. Local inference needs the explicit model/library setup
@@ -5021,7 +5017,7 @@ A selected-source sharing, principal/group or effective row-policy change ends t
 search explicitly as incomplete.
 
 Portable source profiles use [sources-v2.json](schema/sources-v2.json), independently
-of Cloud login. `antfly-grep --source-catalog catalog.json --source manuals PATTERN`
+of Cloud login. `antfly-grep --catalog catalog.json --source manuals PATTERN`
 loads an explicit endpoint, physical table bindings, source filters and readiness;
 `ANTFLY_GREP_TABLE_TOKEN` supplies its separate data-plane credential. This path
 never invokes `antfly-cloud`. Pending, syncing, stale and expired bindings fail
@@ -5041,17 +5037,17 @@ preconditions, not new Antfly database APIs or authorization capabilities.
 Discover the same source catalog directly from a self-hosted Antfly table:
 
 ```sh
-antfly-grep --source-endpoint https://antfly.example/db/v1 \
+antfly-grep --url https://antfly.example/db/v1 \
   --source manuals 'retry budget'
 ```
 
 The default ordinary catalog table is `antfly_sources`; override it with
-`--source-table NAME`. Authenticate with the normal table token and use
+`--catalog-table NAME`. Authenticate with the normal table token and use
 `--source-principal ID` for additional local reader filtering when needed.
 The ingestion identity publishes versioned source records after content and
 reconciliation become query-visible. Grep traverses one bounded catalog snapshot
 before searching. Catalog and content visibility require server authorization;
-catalog records grant no authority. `--source-catalog FILE` remains available for
+catalog records grant no authority. `--catalog FILE` remains available for
 file exports. See the [source record schema](schema/source-record-v1.json).
 
 Cloud source configuration and sync actions use existing Colony import-job

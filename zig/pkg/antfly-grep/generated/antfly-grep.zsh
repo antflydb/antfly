@@ -19,9 +19,9 @@ _arguments -s \
  '--cache-ttl[cache-ttl]:value:' \
  '--cached-only[cached-only]' \
  '--case-sensitive[case-sensitive]' \
+ '--catalog[catalog]:value:_files' \
+ '--catalog-table[catalog-table]:value:' \
  '--chunk-lines[chunk-lines]:value:' \
- '--cloud[cloud]' \
- '--cloud-cli[cloud-cli]:value:_files' \
  '--color[color]:value:(auto always never ansi)' \
  '--colors[colors]:value:' \
  '--column[column]' \
@@ -155,6 +155,7 @@ _arguments -s \
  '--pre[pre]:value:_files' \
  '--pre-glob[pre-glob]:value:' \
  '--pretty[pretty]' \
+ '--profile[profile]:value:' \
  '--provider[provider]:value:(antfly openai local custom)' \
  '--query[query]:value:' \
  '--quiet[quiet]' \
@@ -170,11 +171,8 @@ _arguments -s \
  '--sort[sort]:value:(none path modified accessed created)' \
  '--sort-files[sort-files]' \
  '--sortr[sortr]:value:(none path modified accessed created)' \
- '--source[source]:value:' \
- '--source-catalog[source-catalog]:value:_files' \
- '--source-endpoint[source-endpoint]:value:' \
+ '--source[source]:value:(all)' \
  '--source-principal[source-principal]:value:' \
- '--source-table[source-table]:value:' \
  '--stats[stats]' \
  '--stdin[stdin]' \
  '--stop-on-nonmatch[stop-on-nonmatch]' \
@@ -196,6 +194,7 @@ _arguments -s \
  '--unicode[unicode]' \
  '--unit[unit]:value:(line block)' \
  '--unrestricted[unrestricted]' \
+ '--url[url]:value:' \
  '--version[version]' \
  '--vimgrep[vimgrep]' \
  '--with-filename[with-filename]' \

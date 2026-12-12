@@ -214,7 +214,7 @@ fn quietArtifactParent(a: A, fetch: *Fetch, matcher: *const @import("matcher.zig
     if (fetch.table.scan_only or !o.quiet or !canPrune(o) or o.ask != null or
         stream.index == null or std.mem.eql(u8, stream.field, "$") or
         fetch.table.source_filter != null or o.table_filter != null or
-        fetch.source_id != null or fetch.access_id != null or o.sourced() or o.cloud_session != null) return null;
+        fetch.source_id != null or fetch.access_id != null or o.sourced() or o.source_session != null) return null;
     // An explicit finite budget belongs to the canonical scan and coverage checks.
     if (o.max_requests_explicit and o.max_requests != std.math.maxInt(usize)) return null;
     // Leave room for verification under the default shared budget.
@@ -344,7 +344,7 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
             const path = document.at(source, table.fields.?.path) orelse return error.MissingSourceField;
             if (path != .string) return error.MissingSourceField;
             const value = try record_view.view(page.arena.allocator(), source, table.fields.?, "");
-            if (!try discovery.indexedAllowed(path.string) or (search.options.cloud_session == null and !document.allowed(value, config.principals))) {
+            if (!try discovery.indexedAllowed(path.string) or (search.options.fenced() == false and !document.allowed(value, config.principals))) {
                 search.skipped();
                 continue;
             }
@@ -391,7 +391,7 @@ fn scanArtifacts(search: anytype, http: *httpx.Client, config: Config, table: Ta
                     doc.provenance.artifact_revision = try document.string(artifact, "revision");
                     if (doc.provenance.artifact_revision.?.len == 0) return error.MissingArtifactRevision;
                     doc.provenance.location = document.at(member, stream.location_field orelse "provenance");
-                    if (search.options.cloud_session == null and !document.allowed(value, config.principals)) {
+                    if (search.options.fenced() == false and !document.allowed(value, config.principals)) {
                         search.skipped();
                         continue;
                     }
@@ -494,16 +494,16 @@ fn streamReadiness(search: anytype, http: *httpx.Client, config: Config, table: 
         if (!Limits.reserve(&search.limits.requests, 1, search.options.max_requests)) return error.RequestBudgetExceeded;
         search.summary.index_requests += 1;
         var headers: std.ArrayList([2][]const u8) = .empty;
-        const credential = if (search.options.cloud_session) |session| session.token() else search.options.table_token;
+        const credential = if (search.options.source_session) |session| session.token() else search.options.table_token;
         if (credential) |token| try headers.append(a, .{ "Authorization", try std.fmt.allocPrint(a, "Bearer {s}", .{token}) });
         if (table.source_id) |id| {
             try headers.append(a, .{ "X-Antfly-Source-ID", id });
-            const proof = if (search.options.cloud_session) |session| session.sourceProof(id) else table.access_id;
+            const proof = if (search.options.source_session) |session| session.sourceProof(id) else table.access_id;
             if (proof) |value| try headers.append(a, .{ "X-Antfly-Source-Access", value });
-            if (search.options.cloud_session) |session| if (session.sourcePublication(id)) |fence| try headers.append(a, .{ "X-Antfly-Source-Publication", fence });
+            if (search.options.source_session) |session| if (session.sourcePublication(id)) |fence| try headers.append(a, .{ "X-Antfly-Source-Publication", fence });
         }
         var result = try http.get(url, .{ .headers = headers.items, .timeout_ms = search.options.timeout_ms, .max_response_size = config.max_response_bytes, .max_retries = 0, .follow_redirects = false, .cookies_enabled = false });
-        if (result.status.code == 401 and !refreshed) if (search.options.cloud_session) |session| {
+        if (result.status.code == 401 and !refreshed) if (search.options.source_session) |session| {
             result.deinit();
             refreshed = true;
             try session.refresh(credential.?);
@@ -515,12 +515,12 @@ fn streamReadiness(search: anytype, http: *httpx.Client, config: Config, table: 
     if (response.status.code == 401 or response.status.code == 403) return error.IndexAuthorizationFailed;
     if (response.status.code == 409) {
         if (response.header("x-antfly-source-publication")) |fence| if (std.mem.eql(u8, fence, "changed")) return error.SourcePublicationChanged;
-        if (response.header("x-antfly-source-access")) |proof| if (std.mem.eql(u8, proof, "changed")) return error.CloudSourceAccessChanged;
+        if (response.header("x-antfly-source-access")) |proof| if (std.mem.eql(u8, proof, "changed")) return error.SourceAccessChanged;
         if (response.header("x-antfly-source-state") != null) return error.SourceNotSearchable;
     }
     if (!response.ok()) return error.ArtifactReadinessUnavailable;
-    if (search.options.cloud_session) |session| {
-        try session.checkSource(table.source_id orelse return error.InvalidCloudSourcePolicy, response.header("x-antfly-subject"), response.header("x-antfly-source-access"), response.header("x-antfly-source-publication"));
+    if (search.options.source_session) |session| {
+        try session.checkSource(table.source_id orelse return error.InvalidSourcePolicy, response.header("x-antfly-subject"), response.header("x-antfly-source-access"), response.header("x-antfly-source-publication"));
     }
     const parsed = try std.json.parseFromSlice(std.json.Value, a, response.body orelse return error.InvalidIndexResponse, .{});
     const index_config = document.field(parsed.value, "config") orelse return error.ArtifactIndexBindingChanged;
@@ -580,17 +580,21 @@ fn streamReadiness(search: anytype, http: *httpx.Client, config: Config, table: 
     };
 }
 // Resolve user-facing selectors once to a set of physical source identities.
-// Cloud IDs take precedence over aliases. Manual configs select alias-or-name
+// Source IDs take precedence over aliases. Manual configs select alias-or-name
 // exclusively, preserving their existing namespace. Alias ambiguity is an error, not
 // authority to widen the search to every matching source. Keep discovery order
 // and deduplicate repeated selectors without affecting independent connections.
-fn resolveTableSelection(a: A, tables: []const Table, selectors: []const []const u8, cloud: bool) ![]bool {
+fn resolveTableSelection(a: A, tables: []const Table, selectors: []const []const u8, source_selection: bool) ![]bool {
     const selected = try a.alloc(bool, tables.len);
     errdefer a.free(selected);
     @memset(selected, selectors.len == 0);
     for (selectors) |selector| {
+        if (source_selection and std.mem.eql(u8, selector, "all")) {
+            @memset(selected, true);
+            continue;
+        }
         var found: ?usize = null;
-        if (!cloud) {
+        if (!source_selection) {
             for (tables, 0..) |table, i| {
                 if (!std.mem.eql(u8, selector, table.alias orelse table.name)) continue;
                 if (found != null) return error.AmbiguousTable;
@@ -601,14 +605,14 @@ fn resolveTableSelection(a: A, tables: []const Table, selectors: []const []const
         }
         for (tables, 0..) |table, i| {
             if (!std.mem.eql(u8, selector, table.name)) continue;
-            if (found != null) return if (cloud) error.AmbiguousSource else error.AmbiguousTable;
+            if (found != null) return if (source_selection) error.AmbiguousSource else error.AmbiguousTable;
             found = i;
         }
         if (found == null) {
             for (tables, 0..) |table, i| {
                 const alias = table.alias orelse continue;
                 if (!std.mem.eql(u8, selector, alias)) continue;
-                if (found != null) return if (cloud) error.AmbiguousSource else error.AmbiguousTable;
+                if (found != null) return if (source_selection) error.AmbiguousSource else error.AmbiguousTable;
                 found = i;
             }
         }
@@ -895,7 +899,7 @@ fn scan(search: anytype, http: *httpx.Client, config: Config, table: Table, coun
             // review field. A full row replacement can remove either field.
             if (table.expected_source_revision) |expected| {
                 const fields = table.fields.?;
-                if (search.options.cloud_session == null and !document.allowedPermissions(document.at(source, fields.permissions), config.principals)) {
+                if (search.options.fenced() == false and !document.allowedPermissions(document.at(source, fields.permissions), config.principals)) {
                     search.skipped();
                     continue;
                 }
@@ -950,7 +954,7 @@ fn scan(search: anytype, http: *httpx.Client, config: Config, table: Table, coun
                     doc.provenance.location = document.at(source, stream.location_field orelse "provenance");
                 }
             }
-            if (search.options.cloud_session == null and !document.allowed(value, config.principals)) {
+            if (search.options.fenced() == false and !document.allowed(value, config.principals)) {
                 search.skipped();
                 continue;
             }
@@ -1142,7 +1146,7 @@ fn prefetchAssets(search: anytype, pool: *@import("worker_pool.zig").Pool, http:
     for (hits, 0..) |hit, hit_index| {
         const source = document.field(hit, "_source") orelse return null;
         const value = document.at(source, table.document_field) orelse return null;
-        if (search.options.cloud_session == null and !document.allowed(value, config.principals)) continue;
+        if (search.options.fenced() == false and !document.allowed(value, config.principals)) continue;
         const id = try document.string(hit, "_id");
         const listing = document.Document.parseListing(value, table.table orelse table.name, id, "", 0) catch return null;
         const path = listing.path;
@@ -1469,7 +1473,7 @@ const Fetch = struct {
     // rejected optimization must not spend retries or decide the grep result.
     fn loadHint(self: *Fetch) !?*Page {
         return self.load(.{ .page_size = 1, .cursor = null, .snapshot = null, .retries = 0 }) catch |err| switch (err) {
-            error.IndexAuthorizationFailed, error.CloudSourceAccessChanged, error.SourceNotSearchable, error.SourcePublicationChanged, error.RequestBudgetExceeded, error.OutOfMemory, error.Canceled => return err,
+            error.IndexAuthorizationFailed, error.SourceAccessChanged, error.SourceNotSearchable, error.SourcePublicationChanged, error.RequestBudgetExceeded, error.OutOfMemory, error.Canceled => return err,
             else => null,
         };
     }
@@ -1534,9 +1538,9 @@ const Fetch = struct {
         if (credential) |token| try headers.append(a, .{ "Authorization", try std.fmt.allocPrint(a, "Bearer {s}", .{token}) });
         if (self.source_id) |id| {
             try headers.append(a, .{ "X-Antfly-Source-ID", id });
-            const proof = if (self.options.cloud_session) |session| session.sourceProof(id) else self.access_id;
+            const proof = if (self.options.source_session) |session| session.sourceProof(id) else self.access_id;
             if (proof) |access| try headers.append(a, .{ "X-Antfly-Source-Access", access });
-            if (self.options.cloud_session) |session| if (session.sourcePublication(id)) |fence| {
+            if (self.options.source_session) |session| if (session.sourcePublication(id)) |fence| {
                 try headers.append(a, .{ "X-Antfly-Source-Publication", fence });
             };
         }
@@ -1562,7 +1566,7 @@ const Fetch = struct {
             page.result = retry: while (true) {
                 if (self.stopped()) return error.Canceled;
                 if (self.valid_until) |until| if (std.Io.Clock.real.now(self.io).toSeconds() >= until) return error.SourceNotSearchable;
-                const credential = if (self.options.cloud_session) |session| session.token() else self.options.table_token;
+                const credential = if (self.options.source_session) |session| session.token() else self.options.table_token;
                 const headers = self.requestHeaders(a, credential) catch |err| return page.allocationError(err);
                 if (!Limits.reserve(&self.limits.requests, 1, self.options.max_requests)) return error.RequestBudgetExceeded;
                 self.summary.index_requests += 1;
@@ -1598,7 +1602,7 @@ const Fetch = struct {
                 }
                 if (status == 409) {
                     if (response.header("x-antfly-source-publication")) |fence| if (std.mem.eql(u8, fence, "changed")) return error.SourcePublicationChanged;
-                    if (response.header("x-antfly-source-access")) |proof| if (std.mem.eql(u8, proof, "changed")) return error.CloudSourceAccessChanged;
+                    if (response.header("x-antfly-source-access")) |proof| if (std.mem.eql(u8, proof, "changed")) return error.SourceAccessChanged;
                     if (response.header("x-antfly-source-state") != null) return error.SourceNotSearchable;
                     const raw = response.body orelse return queryConflict(request.snapshot, null);
                     if (!page.fitResponse(self.config.max_page_memory, raw.len)) return error.IndexPageMemoryExceeded;
@@ -1609,7 +1613,7 @@ const Fetch = struct {
                     };
                     return queryConflict(request.snapshot, document.field(detail, "error"));
                 }
-                if (status == 401 and !refreshed) if (self.options.cloud_session) |session| {
+                if (status == 401 and !refreshed) if (self.options.source_session) |session| {
                     refreshed = true;
                     try session.refresh(credential.?);
                     continue :retry;
@@ -1623,8 +1627,8 @@ const Fetch = struct {
                     attempt += 1;
                     continue;
                 }
-                if (self.options.cloud_session) |session| {
-                    try session.checkSource(self.source_id orelse return error.InvalidCloudSourcePolicy, response.header("x-antfly-subject"), response.header("x-antfly-source-access"), response.header("x-antfly-source-publication"));
+                if (self.options.source_session) |session| {
+                    try session.checkSource(self.source_id orelse return error.InvalidSourcePolicy, response.header("x-antfly-subject"), response.header("x-antfly-source-access"), response.header("x-antfly-source-publication"));
                 }
                 const response_body = response.body orelse return error.EmptyIndexResponse;
                 // Retain the response instead of copying ordinary JSON strings
@@ -2036,7 +2040,7 @@ fn AssetResolver(comptime SearchType: type) type {
             if (!std.mem.eql(u8, try document.string(hit, "_id"), self.id)) return error.InvalidEvidenceParent;
             const source = document.field(hit, "_source") orelse return error.InvalidIndexResponse;
             const parent = document.at(source, self.table.document_field) orelse return error.InvalidIndexResponse;
-            if (self.search.options.cloud_session == null and !document.allowed(parent, self.config.principals)) return error.IndexAuthorizationFailed;
+            if (self.search.options.fenced() == false and !document.allowed(parent, self.config.principals)) return error.IndexAuthorizationFailed;
             if (!std.mem.eql(u8, try document.string(parent, "revision"), self.revision)) return error.EvidenceRevisionChanged;
             if (!borrowed) {
                 for (&self.point_pages) |*slot| if (slot.* == null) {

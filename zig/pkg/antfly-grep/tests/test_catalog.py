@@ -191,9 +191,9 @@ class CatalogTests(unittest.TestCase):
             [
                 BINARY,
                 *(
-                    ["--source-catalog", str(self.file_catalog)]
+                    ["--catalog", str(self.file_catalog)]
                     if self.file_catalog
-                    else ["--source-endpoint", self.endpoint]
+                    else ["--url", self.endpoint]
                 ),
                 "--source",
                 "manuals",
@@ -204,6 +204,42 @@ class CatalogTests(unittest.TestCase):
             capture_output=True,
             timeout=15,
         )
+
+    def test_standard_connection_and_current_profile(self):
+        home = Path(self.temp.name)
+        env = {
+            "HOME": str(home),
+            "ANTFLY_URL": self.endpoint,
+            "ANTFLY_TOKEN": "table-token",
+        }
+        result = subprocess.run(
+            [BINARY, "sources", "--json"], env=env, capture_output=True, timeout=15
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(json.loads(result.stdout)), len(self.records))
+        root = home / ".config" / "antfly"
+        (root / "profiles").mkdir(parents=True)
+        (root / "current").write_text("demo\n")
+        (root / "profiles" / "demo.json").write_text(
+            json.dumps(
+                {
+                    "url": self.endpoint,
+                    "credential_command": [
+                        sys.executable,
+                        "-c",
+                        'print(\'{"token":"table-token"}\')',
+                    ],
+                }
+            )
+        )
+        result = subprocess.run(
+            [BINARY, "--source", "manuals", "retry budget"],
+            env={"HOME": str(home)},
+            capture_output=True,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"retry budget", result.stdout)
 
     def test_discovers_complete_snapshot_without_cloud_or_file(self):
         result = self.search()

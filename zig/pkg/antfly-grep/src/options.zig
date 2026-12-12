@@ -29,13 +29,15 @@ pub const Options = struct {
     workspace_max_files: usize = 100000,
     table_config: ?[]const u8 = null,
     table_config_json: ?[]const u8 = null,
-    cloud: bool = false,
+    use_profile: bool = false,
+    source_list: bool = false,
+    doctor: bool = false,
     source_catalog: ?[]const u8 = null,
     source_endpoint: ?[]const u8 = null,
     source_table: []const u8 = "antfly_sources",
     source_principals: std.ArrayList([]const u8) = .empty,
-    cloud_cli: []const u8 = "antfly-cloud",
-    cloud_session: ?*@import("cloud.zig").Session = null,
+    source_profile: ?[]const u8 = null,
+    source_session: ?*@import("connection.zig").Session = null,
     artifacts: std.ArrayList([]const u8) = .empty,
     all_artifacts: bool = false,
     sources: std.ArrayList([]const u8) = .empty,
@@ -287,8 +289,11 @@ pub const Options = struct {
         inline for (.{ "artifacts", "sources", "source_principals", "tables", "filters", "colors", "type_clear", "pre_globs", "pattern_files", "ignore_files", "types", "types_not", "type_add", "iglobs", "queries", "exclude", "only", "not" }) |field| @field(self, field).deinit(a);
     }
 
+    pub fn fenced(self: *const Options) bool {
+        return if (self.source_session) |session| session.fenced() else false;
+    }
     pub fn sourced(self: *const Options) bool {
-        return self.cloud or self.source_catalog != null or self.source_endpoint != null;
+        return self.use_profile or self.source_catalog != null or self.source_endpoint != null;
     }
     pub fn indexed(self: *const Options) bool {
         return self.sourced() or self.table_config != null or self.table_config_json != null;
@@ -341,10 +346,6 @@ pub const Options = struct {
                 const inline_value = if (eq) |j| arg[j + 1 ..] else null;
                 if (std.mem.eql(u8, name, "--all-artifacts")) {
                     self.all_artifacts = true;
-                    continue;
-                }
-                if (std.mem.eql(u8, name, "--cloud")) {
-                    self.cloud = true;
                     continue;
                 }
                 if (std.mem.eql(u8, name, "--sort-files")) {
@@ -703,17 +704,16 @@ pub const Options = struct {
                     try self.artifacts.append(a, value);
                 } else if (std.mem.eql(u8, name, "--source")) {
                     try self.sources.append(a, value);
-                } else if (std.mem.eql(u8, name, "--source-endpoint")) {
+                } else if (std.mem.eql(u8, name, "--url")) {
                     self.source_endpoint = value;
-                } else if (std.mem.eql(u8, name, "--source-table")) {
+                } else if (std.mem.eql(u8, name, "--catalog-table")) {
                     self.source_table = value;
                 } else if (std.mem.eql(u8, name, "--source-principal")) {
                     try self.source_principals.append(a, value);
-                } else if (std.mem.eql(u8, name, "--source-catalog")) {
+                } else if (std.mem.eql(u8, name, "--catalog")) {
                     self.source_catalog = value;
-                } else if (std.mem.eql(u8, name, "--cloud-cli")) {
-                    self.cloud_cli = value;
-                    self.cloud = true;
+                } else if (std.mem.eql(u8, name, "--profile")) {
+                    self.source_profile = value;
                 } else if (std.mem.eql(u8, name, "--table-config")) self.table_config = value else if (std.mem.eql(u8, name, "--table")) try self.tables.append(a, value) else if (std.mem.eql(u8, name, "--table-filter")) self.table_filter = value else if (std.mem.eql(u8, name, "--max-index-documents")) self.max_index_documents = try number(value) else if (std.mem.eql(u8, name, "--max-spill-bytes")) self.max_spill_bytes = unlimited(try size(value)) else if (std.mem.eql(u8, name, "--max-pending-output")) self.max_pending_output = try number(value) else if (std.mem.eql(u8, name, "--cache-ttl")) self.cache_ttl_seconds = try number(value) else if (std.mem.eql(u8, name, "--max-columns")) self.max_columns = unlimited(try number(value)) else if (std.mem.eql(u8, name, "--max-depth")) self.max_depth = try number(value) else if (std.mem.eql(u8, name, "--max-requests")) {
                     self.max_requests_explicit = true;
                     self.max_requests = if (std.mem.eql(u8, value, "unlimited")) std.math.maxInt(usize) else try number(value);
@@ -860,11 +860,19 @@ pub const Options = struct {
                 }
             }
         }
+        if (positional.items.len == 1 and self.sources.items.len == 0 and self.patterns.items.len == 0 and self.pattern_files.items.len == 0 and !self.jev_mode and self.ask == null) {
+            const command = positional.items[0];
+            if (std.mem.eql(u8, command, "sources") or std.mem.eql(u8, command, "doctor")) {
+                self.source_list = true;
+                self.doctor = std.mem.eql(u8, command, "doctor");
+                positional.clearRetainingCapacity();
+            }
+        }
         if (self.jev_mode and self.ask == null) {
             if (positional.items.len == 0 and !self.help and !self.version and self.generate == null and !self.pcre2_version) return error.InvalidQuestion;
             if (positional.items.len > 0) self.ask = positional.orderedRemove(0);
         }
-        if (self.patterns.items.len == 0 and self.pattern_files.items.len == 0 and self.ask == null and !self.files and !self.type_list and !self.help and !self.version and self.generate == null and !self.pcre2_version) {
+        if (self.patterns.items.len == 0 and self.pattern_files.items.len == 0 and self.ask == null and !self.files and !self.type_list and !self.source_list and !self.help and !self.version and self.generate == null and !self.pcre2_version) {
             if (positional.items.len == 0) return error.MissingPattern;
             try self.patterns.append(a, positional.orderedRemove(0));
         }
@@ -879,13 +887,15 @@ pub const Options = struct {
             if (self.max_image_bytes == 0 or self.max_image_bytes > 768 * 1024 or self.max_image_pixels == 0) return error.InvalidImageLimit;
         }
         if (!std.math.isFinite(self.threshold) or self.threshold < 0 or self.threshold > 1 or self.chunk_lines == 0 or self.batch_size == 0 or self.batch_size > 128 or self.decision_batch_wait_ms > 1000 or self.timeout_ms == 0 or (self.max_file_bytes == 0 and !self.skip_oversize)) return error.InvalidNumber;
-        if (self.sources.items.len > 0 and self.source_catalog == null and self.source_endpoint == null) self.cloud = true;
+        if (self.source_list and (self.files or self.type_list or self.ask != null or self.patterns.items.len != 0 or self.pattern_files.items.len != 0 or self.sources.items.len != 0 or self.all_artifacts or self.artifacts.items.len != 0)) return error.ConflictingFlags;
+        self.use_profile = (self.source_list or self.sources.items.len > 0) and self.source_catalog == null and self.source_endpoint == null;
+        if (self.source_profile != null and !self.use_profile) return error.SourceSelectionRequired;
         if (self.cached_only and (self.ask == null or self.no_cache or self.cache_ttl_seconds == 0 or self.indexed() or self.pre != null or self.hostname_bin != null)) return error.ConflictingCachedOnlyFlags;
         if (self.files and (self.patterns.items.len > 0 or self.ask != null)) return error.ConflictingFlags;
-        if (self.source_endpoint == null and (self.source_principals.items.len > 0 or !std.mem.eql(u8, self.source_table, "antfly_sources"))) return error.SourceEndpointRequired;
-        if (self.source_catalog != null and self.source_endpoint != null) return error.ConflictingCloudSourceOptions;
-        if ((self.source_catalog != null or self.source_endpoint != null) and (self.cloud or self.table_config != null or self.tables.items.len > 0 or self.paths.items.len > 0)) return error.ConflictingCloudSourceOptions;
-        if (self.cloud and (self.table_config != null or self.table_token != null or self.tables.items.len > 0 or self.paths.items.len > 0)) return error.ConflictingCloudSourceOptions;
+        if (!self.use_profile and self.source_endpoint == null and (self.source_principals.items.len > 0 or !std.mem.eql(u8, self.source_table, "antfly_sources"))) return error.SourceEndpointRequired;
+        if (self.source_catalog != null and self.source_endpoint != null) return error.ConflictingSourceOptions;
+        if ((self.source_catalog != null or self.source_endpoint != null) and (self.use_profile or self.table_config != null or self.tables.items.len > 0 or self.paths.items.len > 0)) return error.ConflictingSourceOptions;
+        if (self.use_profile and (self.table_config != null or self.table_token != null or self.tables.items.len > 0 or self.paths.items.len > 0)) return error.ConflictingSourceOptions;
         if ((self.tables.items.len > 0 or self.artifacts.items.len > 0 or self.all_artifacts) and !self.indexed()) return error.TableConfigRequired;
         if (self.artifacts.items.len > 0 and self.all_artifacts) return error.ConflictingArtifactOptions;
         if (self.max_index_documents == 0 or self.max_pending_output == 0) return error.InvalidNumber;

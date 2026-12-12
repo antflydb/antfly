@@ -48,15 +48,16 @@ Use '-' for stdin; '--' ends option parsing.
       --engine ENGINE       default, pcre2, auto
   -z, --search-zip           Native streaming compressed-file search
       --dictionary PATH     Brotli/LZ4/Zstandard external dictionary
-      --source-endpoint URL Discover sources from an ordinary Antfly catalog table
-      --source-table TABLE  Catalog table (default: antfly_sources)
+      --url URL Discover sources from an ordinary Antfly catalog table
+      --catalog-table TABLE  Catalog table (default: antfly_sources)
       --artifact NAME       Select a source text/artifact stream (repeatable)
       --all-artifacts       Search every configured text/artifact stream
       --source-principal ID Additional local reader identity (repeatable)
-      --source-catalog FILE Portable source profile (no Cloud dependency)
-      --cloud              Search authorized sources from antfly-cloud login
-      --source NAME        Select connected source alias/ID (repeatable)
-      --cloud-cli PATH     Cloud CLI executable (default antfly-cloud)
+      --catalog FILE Portable source profile
+      sources                 List connected sources (also --json)
+      doctor                  Check the connection and source readiness
+      --source NAME        Select by alias/ID (repeatable); use --source all for every source
+      --profile NAME          Select an Antfly connection profile
       --table-config PATH  Versioned Antfly table connection JSON
       --table NAME         Select a configured table (repeatable)
       --table-filter JSON  Server-side structured filter
@@ -177,13 +178,13 @@ See antfly-grep --help and the package README for semantics.
 .B --case-sensitive
 See antfly-grep --help and the package README for semantics.
 .TP
+.B --catalog
+See antfly-grep --help and the package README for semantics.
+.TP
+.B --catalog-table
+See antfly-grep --help and the package README for semantics.
+.TP
 .B --chunk-lines
-See antfly-grep --help and the package README for semantics.
-.TP
-.B --cloud
-See antfly-grep --help and the package README for semantics.
-.TP
-.B --cloud-cli
 See antfly-grep --help and the package README for semantics.
 .TP
 .B --color
@@ -585,6 +586,9 @@ See antfly-grep --help and the package README for semantics.
 .B --pretty
 See antfly-grep --help and the package README for semantics.
 .TP
+.B --profile
+See antfly-grep --help and the package README for semantics.
+.TP
 .B --provider
 See antfly-grep --help and the package README for semantics.
 .TP
@@ -633,16 +637,7 @@ See antfly-grep --help and the package README for semantics.
 .B --source
 See antfly-grep --help and the package README for semantics.
 .TP
-.B --source-catalog
-See antfly-grep --help and the package README for semantics.
-.TP
-.B --source-endpoint
-See antfly-grep --help and the package README for semantics.
-.TP
 .B --source-principal
-See antfly-grep --help and the package README for semantics.
-.TP
-.B --source-table
 See antfly-grep --help and the package README for semantics.
 .TP
 .B --stats
@@ -706,6 +701,9 @@ See antfly-grep --help and the package README for semantics.
 See antfly-grep --help and the package README for semantics.
 .TP
 .B --unrestricted
+See antfly-grep --help and the package README for semantics.
+.TP
+.B --url
 See antfly-grep --help and the package README for semantics.
 .TP
 .B --version

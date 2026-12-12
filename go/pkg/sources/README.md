@@ -18,6 +18,29 @@ cd go/pkg/sources
 go install ./cmd/antfly-source
 ```
 
+Set the data endpoint and supply ANTFLY_TOKEN if authentication is required.
+For Google Drive, set ANTFLY_GOOGLE_CREDENTIALS to the connector credential
+JSON before syncing. Initialize once, then repeat sync to publish updates.
+
+```sh
+export ANTFLY_URL=http://localhost:8080/db/v1
+antfly-source init
+antfly-source add google-drive --name engineering
+antfly-source sync
+antfly-grep sources
+antfly-grep doctor
+antfly-grep --source engineering 'architecture'
+antfly-grep --source all --files
+```
+
+Use `--shared-drive-id ID` or `--folder-id ID` when adding a Drive.
+The local source configuration lives in `~/.config/antfly/sources`.
+Discovery lists provider and last sync when published. Doctor checks replay
+progress. A single observation of lag does not establish a stall.
+
+For advanced configurations use an explicit profile and state directory.
+
+
 Create `sources.json` with secret **references**, rather than secret values:
 
 ```json
@@ -89,7 +112,7 @@ antfly-source sync --config sources.json \
   --state-dir /var/lib/antfly-sources --catalog-out ./catalog.json
 
 export ANTFLY_GREP_TABLE_TOKEN="$ANTFLY_READ_KEY"
-antfly-grep --source-catalog ./catalog.json --source manuals 'retry budget'
+antfly-grep --catalog ./catalog.json --source manuals 'retry budget'
 ```
 
 The runner creates a missing destination through the normal table API, writes
@@ -167,11 +190,11 @@ runner also retains a private mirror in its state directory for recovery.
 
 ```sh
 antfly-source sync --config sources.json --state-dir /var/lib/antfly-sources
-antfly-grep --source-endpoint https://antfly.example/db/v1 \
+antfly-grep --url https://antfly.example/db/v1 \
   --source manuals 'retry budget'
 ```
 
-Use `--source-table NAME` for a custom catalog and repeat `--source-principal ID`
+Use `--catalog-table NAME` for a custom catalog and repeat `--source-principal ID`
 for additional local reader filtering on private content. Authenticate with the
 normal data-plane token. Provision server read/row policy for both catalog and
 content tables; only the ingestion identity should be able to write the catalog.

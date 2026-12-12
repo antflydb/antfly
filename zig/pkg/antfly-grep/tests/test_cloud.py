@@ -342,6 +342,19 @@ class CloudTests(unittest.TestCase):
         }
         self.env.update(ANTFLY_GREP_CONFIG_PATH="", RIPGREP_CONFIG_PATH="")
 
+        self.env["HOME"] = str(self.directory)
+        profiles = self.directory / ".config" / "antfly" / "profiles"
+        profiles.mkdir(parents=True)
+        (profiles / "fixture.json").write_text(
+            json.dumps(
+                {
+                    "url": self.root + self.instance_root,
+                    "credential_command": [str(self.cli)],
+                    "require_publication_proofs": True,
+                }
+            )
+        )
+
     def write_cli(self):
         self.cli.write_text(
             "#!"
@@ -362,7 +375,7 @@ class CloudTests(unittest.TestCase):
 
     def run_cli(self, *args):
         return subprocess.run(
-            [BINARY, "--cloud-cli", str(self.cli), *args],
+            [BINARY, "--profile", "fixture", *args],
             cwd=self.directory,
             env=self.env,
             capture_output=True,
@@ -419,8 +432,8 @@ class CloudTests(unittest.TestCase):
 
     def test_identity_and_instance_changes_are_explicit(self):
         for mode, error in (
-            ("identity-changed", b"CloudIdentityChanged"),
-            ("instance-changed", b"CloudContextChanged"),
+            ("identity-changed", b"IdentityChanged"),
+            ("instance-changed", b"CredentialEndpointChanged"),
         ):
             with self.subTest(mode=mode):
                 self.mode = mode
@@ -462,7 +475,7 @@ class CloudTests(unittest.TestCase):
                 self.mode = mode
                 result = self.run_cli("--source", "manuals", "retry budget")
                 self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertIn(b"CloudSourceAccessChanged", result.stderr)
+                self.assertIn(b"SourceAccessChanged", result.stderr)
                 self.assertIn(b"Doc retry budget", result.stdout)
                 self.assertTrue(self.content_requests[-1][1])
 

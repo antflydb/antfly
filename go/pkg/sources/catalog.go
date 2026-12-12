@@ -30,6 +30,8 @@ type Catalog struct {
 	Principals []string  `json:"principals"`
 }
 type Binding struct {
+	Provider          string                `json:"provider,omitempty"`
+	LastSync          int64                 `json:"last_sync,omitempty"`
 	AcquisitionID     string                `json:"acquisition_id,omitempty"`
 	Knowledge         *KnowledgeDeclaration `json:"knowledge,omitempty"`
 	SearchVersion     int                   `json:"search_version,omitempty"`
