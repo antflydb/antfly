@@ -1805,7 +1805,7 @@ pub const RaftTableApplyStateMachine = struct {
     }
 
     pub fn nativeSnapshotDelegate(self: *RaftTableApplyStateMachine) @import("../replication/native_snapshot_delegate.zig").Delegate {
-        return .{ .ptr = self, .capture = captureNativeSnapshot, .install = installNativeSnapshot };
+        return .{ .ptr = self, .capture = captureNativeSnapshot, .install = installNativeSnapshot, .install_quepaxa = installQuePaxaNativeSnapshot };
     }
 
     fn captureNativeSnapshot(ptr: *anyopaque, group_id: u64, applied_index: u64) !*anyopaque {
@@ -1829,6 +1829,14 @@ pub const RaftTableApplyStateMachine = struct {
     }
 
     fn installNativeSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, projection_store: *anyopaque, group_id: u64, applied_index: u64, encoded: []const u8) !void {
+        return installNativeSnapshotForReplication(ptr, alloc, projection_store, group_id, applied_index, encoded, false);
+    }
+
+    fn installQuePaxaNativeSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, projection_store: *anyopaque, group_id: u64, applied_index: u64, encoded: []const u8) !void {
+        return installNativeSnapshotForReplication(ptr, alloc, projection_store, group_id, applied_index, encoded, true);
+    }
+
+    fn installNativeSnapshotForReplication(ptr: *anyopaque, alloc: std.mem.Allocator, projection_store: *anyopaque, group_id: u64, applied_index: u64, encoded: []const u8, allow_missing_bounds: bool) !void {
         const self: *RaftTableApplyStateMachine = @ptrCast(@alignCast(ptr));
         // Reserve the completion receipt before either store can publish. A
         // version tag alone must never let a custom/absent raw installer cause
@@ -1844,7 +1852,11 @@ pub const RaftTableApplyStateMachine = struct {
         // Drain all volatile group preparation before waiting for publication;
         // uncovered committed entries reprepare against the replacement root.
         if (self.kernel_owner_source) |owner| owner.discardSchemaApplyForRootReplacement(group_id);
-        try self.write_source.installNativeRaftSnapshotGroupLocal(alloc, projection_store, group_id, applied_index, encoded);
+        if (allow_missing_bounds) {
+            try self.write_source.installNativeQuePaxaSnapshotGroupLocal(alloc, projection_store, group_id, applied_index, encoded);
+        } else {
+            try self.write_source.installNativeRaftSnapshotGroupLocal(alloc, projection_store, group_id, applied_index, encoded);
+        }
         lockAtomic(&self.applied_mutex);
         self.retry_apply_checkpoints.getPtr(group_id).?.native_snapshot_installed = applied_index;
         self.applied_mutex.unlock();

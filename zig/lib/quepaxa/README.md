@@ -536,7 +536,13 @@ scenario establishes the behavior described in that row.
 Successor snapshots use the shard bounds pinned with the native checkpoint
 when the projection has no range record. Snapshot creation rejects conflicting
 recorded bounds, and installation still verifies the snapshot against the
-current catalog and the physical checkpoint.
+current catalog and the physical checkpoint. A receiver restarted on the new
+binary can resume a package staged by the previous binary with both projection
+bounds empty. It uses the catalog bounds only for storage installation, after
+authenticating the original package and checking its committed prefix. An
+eight-shard process run upgraded the affected receiver with the package already
+staged, recovered the same authenticated claim, and strongly read the original
+document in every shard.
 
 The [WAL fault test](../../bench/consensus/wal_recovery_test.zig) runs the native
 LSM WAL against a modeled device in synchronous and explicitly synced

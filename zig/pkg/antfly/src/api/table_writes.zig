@@ -23905,7 +23905,7 @@ pub const ProvisionedTableWriteSource = struct {
         encoded: []const u8,
     ) !void {
         if (comptime control_only_storage_sources) {
-            return try self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, null, 0, null);
+            return try self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, null, 0, null, false);
         }
         return try self.installRaftSnapshotGroupLocalLegacy(alloc, group_id, encoded);
     }
@@ -23920,7 +23920,20 @@ pub const ProvisionedTableWriteSource = struct {
     ) !void {
         if (expected_applied_index == 0) return error.InvalidGroupStateSnapshot;
         if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
-        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index, null);
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index, null, false);
+    }
+
+    pub fn installNativeQuePaxaSnapshotGroupLocal(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        projection_store: *anyopaque,
+        group_id: u64,
+        expected_applied_index: u64,
+        encoded: []const u8,
+    ) !void {
+        if (expected_applied_index == 0) return error.InvalidGroupStateSnapshot;
+        if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index, null, true);
     }
 
     pub fn installNativeRaftImportGroupLocal(
@@ -23934,7 +23947,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) !void {
         if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
         if (cut == 0 or std.mem.allEqual(u8, &origin, 0)) return error.InvalidGroupStateSnapshot;
-        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, cut, origin);
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, cut, origin, false);
     }
 
     fn installRaftSnapshotGroupLocalLegacy(
@@ -24091,6 +24104,7 @@ pub const ProvisionedTableWriteSource = struct {
         projection_store: ?*anyopaque,
         expected_applied_index: u64,
         import_origin: ?[32]u8,
+        allow_missing_bounds: bool,
     ) !void {
         const snapshot_source = self.storage_snapshot_source orelse return error.StorageKernelSnapshotUnavailable;
         const state = try shard_state_store.GroupStateSnapshotStream.init(encoded);
@@ -24123,11 +24137,15 @@ pub const ProvisionedTableWriteSource = struct {
             table_name,
         );
         defer catalog_contract.deinit(alloc);
-        if (!std.mem.eql(u8, state.byte_range.start, catalog_contract.range.start_key) or
-            !std.mem.eql(u8, state.byte_range.end, catalog_contract.range.end_key orelse ""))
-        {
-            return error.SnapshotRangeMismatch;
-        }
+        const expected_range: shard_state_store.AppliedDataRange = .{ .start = catalog_contract.range.start_key, .end = catalog_contract.range.end_key orelse "" };
+        const repaired = if (!std.mem.eql(u8, state.byte_range.start, expected_range.start) or !std.mem.eql(u8, state.byte_range.end, expected_range.end)) repaired: {
+            if (!allow_missing_bounds) return error.SnapshotRangeMismatch;
+            // Preserve the staged package and its durable claim. The compiled
+            // installer independently checks these bounds against the native
+            // checkpoint before publishing either image.
+            break :repaired try state.withMissingNativeBounds(alloc, expected_range);
+        } else null;
+        defer if (repaired) |bytes| alloc.free(bytes);
         const identity_namespace = tableIdentityNamespaceForRangeId(
             catalog_contract.table_id,
             catalog_contract.range,
@@ -24155,7 +24173,7 @@ pub const ProvisionedTableWriteSource = struct {
             },
             .schema_json = catalog_contract.schema_json,
             .indexes_json = catalog_contract.indexes_json,
-            .encoded_snapshot = encoded,
+            .encoded_snapshot = repaired orelse encoded,
         });
         defer prepared.deinit();
 
