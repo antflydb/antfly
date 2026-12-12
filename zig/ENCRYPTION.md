@@ -4878,6 +4878,21 @@ Cold search returned the imported document after removal of the source key,
 archive and archive key.
 [Directory migration test](pkg/antfly-embedded/src/capi/db.zig)
 
+A separate SDK and CLI drill used a stripped build of the original
+full-text-only writer at `0c96e97d2f`. The source sparse index contained the
+test row ID in plaintext. The current CLI rejected a wrong archive key
+before publishing and restored with the authorized key into a fresh
+directory. After removing the source key, archive and archive key, cold
+sparse ranking and full-text search returned both records. The test found
+neither of the sampled plaintext markers in the destination tree.
+The same drill passed with the current writer on stripped macOS arm64 CLI
+`1b5d7fc63c29` and current SDK library `a69f85166a90`. The CLI now runs
+archive staging and index activation inside the storage owner. An indexed
+restore into a protected directory fails before publication if a
+configured index reports a load failure.
+[Historical writer](https://github.com/antflydb/antfly/commit/0c96e97d2f) ·
+[SDK and CLI migration drill](../py/packages/embedded/tests/test_directory_sparse_encryption.py)
+
 Embedded plaintext-to-encrypted migration has been tested with relational
 equality and full-text lookup, unique constraint enforcement, sparse ranking,
 and exact/HBC vector search after cold reopen. The tests inspect the new
