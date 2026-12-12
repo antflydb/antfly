@@ -966,7 +966,36 @@ fn findSegmentField(comptime Field: type, fields: []Field, sorted: bool, name: [
     return null;
 }
 
+// The checksum gate hashes the entire section once. Only its winning reader
+// hints, only for an actual local mapping, and only for bytes it must visit.
+// Reuse the same nonblocking page budget as native postings.
+pub const BenchmarkMappedCrc = struct {
+    pub var issued = std.atomic.Value(usize).init(0);
+
+    pub fn hash(bytes: []const u8) u32 {
+        return hashWindows(bytes, true);
+    }
+
+    fn hashWindows(bytes: []const u8, comptime mapped: bool) u32 {
+        const hints = @import("antfly_vectorindex").mapped_checksum_read;
+        var crc = Crc32.init();
+        var rest = bytes;
+        while (rest.len > 0) {
+            const prefix = @intFromPtr(rest.ptr) % std.heap.pageSize();
+            const length = @min(rest.len, @max(std.heap.pageSize(), hints.max_advice_bytes) - prefix);
+            const part = rest[0..length];
+            var hint: hints.Hint = if (mapped) hints.advise(part) else .{};
+            defer hint.release();
+            if (hint.bytes > 0) _ = issued.fetchAdd(1, .monotonic);
+            crc.update(part);
+            rest = rest[length..];
+        }
+        return crc.final();
+    }
+};
+
 pub const SegmentReader = struct {
+    benchmark_mapped_crc: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
     postings_loader: ?PostingsLoader = null,
     alloc: Allocator,
     data: []const u8,
@@ -1630,7 +1659,10 @@ pub const SegmentReader = struct {
                     // before admission. A whole-section CRC would read all
                     // postings and defeat selective access.
                     if (section_type == .inverted_text and self.postings_loader != null) return bytes;
-                    try section.checksum_gate.verify(&section.validation, Crc32, bytes, section.checksum);
+                    if (@import("builtin").is_test and self.benchmark_mapped_crc)
+                        try section.checksum_gate.verify(&section.validation, BenchmarkMappedCrc, bytes, section.checksum)
+                    else
+                        try section.checksum_gate.verify(&section.validation, Crc32, bytes, section.checksum);
                     return bytes;
                 }
             }
@@ -13562,4 +13594,16 @@ test "optional numeric range directory is reused across bound readers and metada
     try std.testing.expectEqual(NumericRangeCoverage.empty, (try result.numericRangeCoverage("rank")).?);
     try std.testing.expectEqual(NumericRangeCoverage.empty, (try result.numericRangeCoverage("score")).?);
     try std.testing.expectEqual(@as(u16, 1), result.num_fields);
+}
+
+test "mapped text CRC windows match whole section at unaligned boundaries" {
+    const alloc = std.testing.allocator;
+    const data = try alloc.alloc(u8, 600 * 1024);
+    defer alloc.free(data);
+    var prng = std.Random.DefaultPrng.init(17);
+    prng.random().bytes(data);
+    for ([_]usize{ 0, 1, 4095, 262143, 262144, 262145, data.len - 17 }) |length| {
+        const part = data[17..][0..length];
+        try std.testing.expectEqual(Crc32.hash(part), BenchmarkMappedCrc.hashWindows(part, false));
+    }
 }

@@ -13200,6 +13200,21 @@ pub const HBCIndex = struct {
         return self.openExperimentalPostingStoreWithSegment(authoritative);
     }
 
+    /// The scratch owner has no DB resource manager. Only enable the
+    /// selected-leaf planner, without changing unrelated admission settings.
+    pub fn benchmarkPostingGroups(self: *HBCIndex, setup: ?usize) !usize {
+        if (!builtin.is_test) @compileError("fixture only");
+        const gen = self.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoNativeGeneration;
+        defer gen.release();
+        const root = experimentalPostingRootState(gen) orelse return error.NoNativeGeneration;
+        const directory = if (root.quantized_directory) |*q| q else return error.MissingQuantizedDirectory;
+        if (setup) |limit| {
+            if (!directory.mapped_checksum_reads or (limit != 131072 and limit != 262144)) return error.InvalidPostingGroupLimit;
+            directory.benchmark_span = limit;
+        }
+        return directory.benchmark_groups.swap(0, .monotonic);
+    }
+
     /// Linux frozen-fixture residency. Install before query threads start.
     pub fn benchmarkPinServingMetadata(self: *HBCIndex, limit: usize) !void {
         if (!builtin.is_test) @compileError("fixture only");
@@ -18127,8 +18142,13 @@ pub const HBCIndex = struct {
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return .{};
         if (handle.generation != @as(*const anyopaque, generation)) return .{};
         const directory: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
-        if (builtin.is_test and probe.shared_hint) return directory.benchmark_hints.advise(std.testing.io, directory, handle.entry_index);
-        return directory.adviseAdjacent(handle.entry_index, probe.adjacent_span);
+        const hint = if (builtin.is_test and probe.shared_hint)
+            directory.benchmark_hints.advise(std.testing.io, directory, handle.entry_index)
+        else
+            directory.adviseAdjacent(handle.entry_index, probe.adjacent_span);
+        if (builtin.is_test and directory.benchmark_span != 0 and hint.bytes != 0)
+            _ = directory.benchmark_groups.fetchAdd(1, .monotonic);
+        return hint;
     }
 
     pub fn loadNativeLeafScanViewFromHandle(self: *HBCIndex, txn: anytype, node_id: u64, handle: vectorindex_search_types.NativeLeafScanHandle) !?vectorindex_hbc_runtime.NativeLeafScanView {
@@ -19487,10 +19507,12 @@ pub const HBCIndex = struct {
 
     fn planAdjacentLeafReads(self: *HBCIndex, lease: *SearchAdmissionLease, generation: *ExperimentalPostingReadGeneration, probes: []vectorindex_search_types.FlatCentroidProbe) void {
         if (builtin.os.tag != .linux) return;
-        const manager = self.resource_manager orelse return;
-        if (!manager.dense_adjacent_leaf_reads or probes.len < 2) return;
+        if (probes.len < 2) return;
+        const enabled = if (self.resource_manager) |manager| manager.dense_adjacent_leaf_reads else false;
+        if (!builtin.is_test and !enabled) return;
         const root = experimentalPostingRootState(generation) orelse return;
         const directory = if (root.quantized_directory) |*dir| dir else return;
+        if (builtin.is_test and !enabled and directory.benchmark_span == 0) return;
         const count = directory.reader.posting_count;
         // At most one byte of auxiliary bitmap per selected probe. Sparse
         // frontiers and overlays retain their ordinary lookup paths.

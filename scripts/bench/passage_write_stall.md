@@ -2096,3 +2096,38 @@ up to 8560 within 180 seconds. Two remained at 8485. On one excluded
 startup the first acknowledged document returned 200, then four point
 probes returned 503 in both consistency modes. Neither the isolated native
 waves nor this older server measured the new opt-in replay pacing.
+
+### Distinguishing posting hints from full-section reads
+
+In the native shared trace above, the 1,773 issued posting requests
+occupied 97 contiguous device ranges after sorting. This is an upper
+bound on locality. Different callers may need neighboring blocks at
+different times. The 588 issued text reads were all 4 KiB. Intersecting
+them with the four segment directories showed complete coverage of the
+four document ordinal columns (1,163,764 bytes), along with inverted and
+typed-value sections. The requests span section boundaries.
+
+Run the same native 4-bit shared DB fixture with the following benchmark
+switches. Keep the arrival schedule, filters, projection and device limit
+fixed. The scratch owner lacks the ordinary DB resource manager, so the
+production adjacent-leaf switch alone does not exercise that path.
+
+| Treatment | Additional benchmark settings |
+| --- | --- |
+| Baseline | None |
+| Narrow grouping | `ANTFLY_BENCH_DB_POSTING_LIMIT=131072` |
+| Wider grouping | `ANTFLY_BENCH_DB_POSTING_LIMIT=262144` |
+| Shared selections | Wider grouping and `ANTFLY_BENCH_SHARED_POSTING_HINTS=1` |
+| Mapped text checksums | `ANTFLY_BENCH_TEXT_CRC_HINTS=1` |
+| Combined | Wider grouping and mapped text checksums |
+
+Only selected neighboring cold leaves qualify. Text hints run inside
+the existing checksum gate on local mapped sections that require a full
+CRC. The remote selective posting path retains its bypass. Both paths
+charge the same 1 MiB budget and fall back to demand reads if full.
+`passage_posting_groups` and `passage_text_hints` count accepted advice
+calls, which can include resident pages. Check actual reads separately
+and reject a claimed treatment effect if no advice was issued. Compare
+cold and warm ordered results with the frozen 4-bit reference and scoped
+exhaustive overlap. Include preparation time, wave and slowest-caller
+latency, bytes and peak RSS. These switches are test-only.

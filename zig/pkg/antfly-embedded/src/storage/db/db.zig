@@ -147700,6 +147700,8 @@ test "filtered passage page projects top 100 with bounded source reads" {
     // Evict only clean files belonging to this fixture. Database open may
     // subsequently warm metadata; other processes keep their page caches.
     const native = platform.env.getenvBool("ANTFLY_BENCH_DB_NATIVE");
+    const group_limit = if (platform.env.getenv("ANTFLY_BENCH_DB_POSTING_LIMIT")) |value| try std.fmt.parseInt(usize, value, 10) else 0;
+    if (group_limit != 0 and !native) return error.InvalidPostingGroupLimit;
     if (native and (platform.env.getenv("ANTFLY_BENCH_DB_REBUILD") == null or frozen == null or owner_mode != null or builtin.os.tag != .linux)) return error.RequiresReadOnlyFrozenLinuxFixture;
     const pin_budget = if (platform.env.getenv("ANTFLY_BENCH_DB_PIN_BYTES")) |value| try std.fmt.parseInt(usize, value, 10) else 0;
     if (pin_budget != 0 and !native) return error.RequiresNativeRebuild;
@@ -147783,6 +147785,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
         try index_manager_mod.IndexManager.bindPassageLoaders(entry, &replacement);
         if (sequence) |seq| {
             try replacement.activateExperimentalPostingReads(seq);
+            if (group_limit != 0) _ = try replacement.benchmarkPostingGroups(group_limit);
             if (pin_budget != 0) try replacement.benchmarkPinServingMetadata(pin_budget);
             if (replacement.experimentalPostingDurableAppliedSequence() != seq) return error.UncoveredNativeGeneration;
             std.debug.print("passage_db_native sequence={d} preparation_ns={d}\n", .{ seq, prep_ns });
@@ -148052,6 +148055,8 @@ test "filtered passage page projects top 100 with bounded source reads" {
     const waves: usize = if (plan != null or configured_width != null) 2 else 1;
     const capture = platform.env.getenvBool("ANTFLY_BENCH_CAPTURE_SHORTLIST");
     if (capture and plan == null) return error.RequiresFrozenServingManifest;
+    const crc_hints = platform.env.getenvBool("ANTFLY_BENCH_TEXT_CRC_HINTS");
+    if (crc_hints) _ = segment_mod.BenchmarkMappedCrc.issued.swap(0, .monotonic);
     var cold_orders: [8][32]u8 = undefined;
     for (0..waves) |repetition| {
         var wave: Wave = .{ .cover = if (use_projection and cover.rows.count() != 0) &cover else null, .capture_shortlist = capture and repetition == 0, .width = width, .admission = if (limit < width) .{ .permits = limit } else null };
@@ -148120,6 +148125,8 @@ test "filtered passage page projects top 100 with bounded source reads" {
         if (use_filters) for (selections[0..width]) |selection| {
             if (selection.?.hits.load(.monotonic) < repetition + 1) return error.CoverNotExercised;
         };
+        if (crc_hints) std.debug.print("passage_text_hints issued={d} warm={}\n", .{ segment_mod.BenchmarkMappedCrc.issued.swap(0, .monotonic), repetition != 0 });
+        if (group_limit != 0) std.debug.print("passage_posting_groups limit={d} issued={d} warm={}\n", .{ group_limit, try replacement.benchmarkPostingGroups(null), repetition != 0 });
         if (pin_budget != 0) std.debug.print("passage_metadata_charge bytes={d} warm={}\n", .{ try replacement.benchmarkPinnedBytes(), repetition != 0 });
         if (precision) |fixture| for (readers[0..width], 0..) |r, n| {
             if (r.err) |err| return err;
