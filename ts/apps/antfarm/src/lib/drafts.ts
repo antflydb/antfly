@@ -10,6 +10,9 @@
  * is neither read nor written. Drafts are kept for one server and one person,
  * and when that person signs out, or another account takes their place, their
  * drafts are removed, as the query cache is emptied.
+ *
+ * A draft whose field can hold a credential, such as the gateway's request
+ * body, is kept in memory for this page alone, whoever the owner is.
  */
 
 /** Who the drafts belong to. */
@@ -31,8 +34,9 @@ const SHARED_EVAL_SETS = "antfarm-eval-sets";
 
 /**
  * Keys no page reads: drafts kept for no one in particular, an owner's drafts
- * kept under `tools.`, a name no page uses, and texts kept for an address
- * that held only their start.
+ * kept under `tools.`, a name no page uses, texts kept for an address that
+ * held only their start, and the gateway's request body, which can hold a
+ * credential and is never read from the browser's storage.
  */
 const UNOWNED = [
   /^antfarm\.tools\./,
@@ -40,6 +44,7 @@ const UNOWNED = [
   /^antfarm\.drafts:.*:tools\./,
   /^antfarm\.drafts:.*:playground\.[^.]+\.address-/,
   /^antfarm\.drafts:.*:chunking\.text$/,
+  /^antfarm\.drafts:.*:playground\.gateway\./,
 ];
 
 /**
@@ -139,6 +144,16 @@ export function draftStore(): DraftStore {
   } catch {
     return memoryStore;
   }
+}
+
+/**
+ * Where the current owner's drafts that can hold a credential are read and
+ * written: this page's memory, whoever the owner is. They stay while the page
+ * is open and are gone when it is loaded again, and the browser's storage is
+ * neither read nor written.
+ */
+export function memoryDraftStore(): DraftStore {
+  return memoryStore;
 }
 
 /**

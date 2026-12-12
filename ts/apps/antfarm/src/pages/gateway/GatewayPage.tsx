@@ -16,6 +16,7 @@ import { useAddressForm } from "@/hooks/use-address-form";
 import { useAudioAddress, useGatewayCatalog, useGatewayRun } from "@/hooks/use-gateway";
 import { readView } from "@/lib/explorers";
 import {
+  clearGatewayDraft,
   DECISION_BATCH,
   DECISION_IMAGE,
   decides,
@@ -46,9 +47,10 @@ import {
   gatewayRawResponse,
   gatewayRequest,
   gatewaySummary,
+  keepGatewayDraft,
   readGatewayForm,
 } from "@/lib/gateway";
-import { clearDraft, formatToolTime, keepDraft, MODEL_PARAM } from "@/lib/model-playground";
+import { formatToolTime, MODEL_PARAM } from "@/lib/model-playground";
 import { MODELS_PATH } from "@/lib/routes";
 
 const RUN = "Run request";
@@ -100,9 +102,10 @@ export function GatewayPage() {
     strip: GATEWAY_OLD_PARAMS,
   });
   const { form, setForm } = address;
-  // The request is kept as a draft in this browser, never in the address.
+  // The request is kept as a draft while the page is open, never in the
+  // address and never in the browser's storage: it can hold an API key.
   useEffect(() => {
-    keepDraft("gateway", form);
+    keepGatewayDraft(form);
   }, [form]);
   const selected = models.find((entry) => entry.id === form.model);
 
@@ -190,7 +193,7 @@ export function GatewayPage() {
               onSelect: () => {
                 clear();
                 mine.current = "";
-                clearDraft("gateway");
+                clearGatewayDraft();
                 address.reset();
                 // The reset form names no model, though the address it leaves did.
                 setForm(defaultGatewayForm("", models));

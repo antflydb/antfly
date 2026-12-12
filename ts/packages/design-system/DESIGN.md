@@ -327,6 +327,10 @@ its result looks like and which controls its request uses are its own.
   storage. The same holds for anything else a console keeps in the browser for a person.
   A draft is filled back in only where it was entered: for the same connection and the
   same model. A link that names another one opens the page without it.
+- A field that can hold a credential, such as a raw request body that may carry a
+  provider's API key, is never kept in the browser's storage. It is kept in memory for
+  as long as the page is open, so it stays while the person moves between the
+  workbench's operations and views, and is gone when the page is loaded again.
 - A workbench creates no nouns. Anything a person keeps is a noun with its own pages. A
   workbench may link to the thing it runs against, and may show it beside the request
   (the items of an eval set) with the action that edits it, which opens that noun's own

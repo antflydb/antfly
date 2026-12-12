@@ -10,13 +10,8 @@
 
 import type { AntflyClient, InferenceGatewayModel, InferenceGatewayOperation } from "@antfly/sdk";
 import { ApiRequestError, statusOfError } from "@/lib/api-request";
-import {
-  busyWait,
-  MODEL_PARAM,
-  readDraft,
-  toolErrorMessage,
-  toolFailureData,
-} from "@/lib/model-playground";
+import { draftKey, memoryDraftStore } from "@/lib/drafts";
+import { busyWait, MODEL_PARAM, toolErrorMessage, toolFailureData } from "@/lib/model-playground";
 import { GATEWAY_PATH as PATH } from "@/lib/routes";
 
 export const GATEWAY_PATH = PATH;
@@ -393,13 +388,36 @@ export function readGatewayForm(
   return { ...base, request: held.request };
 }
 
+// The draft. A request body can hold a provider's API key, so the draft is
+// kept in this page's memory and never in the browser's storage: it stays
+// while the page is open, and is gone when the page is loaded again.
+
+const GATEWAY_DRAFT = "playground.gateway.draft";
+
+/** Keeps the gateway's form for as long as the page is open. */
+export function keepGatewayDraft(form: GatewayForm): void {
+  memoryDraftStore().setItem(draftKey(GATEWAY_DRAFT), JSON.stringify(form));
+}
+
+/** Lets the gateway's draft go. */
+export function clearGatewayDraft(): void {
+  memoryDraftStore().removeItem(draftKey(GATEWAY_DRAFT));
+}
+
 /**
- * The draft this browser kept of the gateway's form, when it is for the model
- * the address names. An address that names no model takes the draft's.
+ * The draft of the gateway's form kept while the page is open, when it is for
+ * the model the address names. An address that names no model takes the
+ * draft's.
  */
 export function gatewayDraft(params: URLSearchParams): GatewayForm | null {
-  const kept = readDraft<GatewayForm>("gateway");
-  if (!kept || typeof kept.request !== "string" || typeof kept.model !== "string") return null;
+  let kept: Partial<GatewayForm> | null;
+  try {
+    kept = JSON.parse(memoryDraftStore().getItem(draftKey(GATEWAY_DRAFT)) ?? "null");
+  } catch {
+    return null;
+  }
+  if (!kept || typeof kept !== "object") return null;
+  if (typeof kept.request !== "string" || typeof kept.model !== "string") return null;
   const named = params.get(MODEL_PARAM);
   if (named !== null && named !== kept.model) return null;
   const operation = GATEWAY_OPERATIONS.includes(kept.operation as InferenceGatewayOperation)

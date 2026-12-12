@@ -112,7 +112,9 @@ is in `ANTFARM.md`; workspace conventions are in `ts/AGENTS.md`.
   record of a graph write) is read and written through `draftStore()` in
   `src/lib/drafts.ts`, under `draftKey` or `keptKey`, never through `localStorage`
   directly. It is the browser's storage only when Antfarm knows who is signed in, and
-  this page's memory otherwise.
+  this page's memory otherwise. A draft whose field can hold a credential (the gateway's
+  request body) goes through `memoryDraftStore()`, which is this page's memory for
+  everyone, and its old key is in the list `clearUnownedDrafts` removes.
 - Eval sets are kept in this browser's storage, behind query hooks, and are the noun to
   copy from for state that belongs to the browser and for a workbench whose rows arrive
   one request at a time: `src/lib/eval-sets.ts`, `src/hooks/use-eval-sets.ts`,
