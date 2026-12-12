@@ -1,0 +1,977 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Plan execution: a `ComputeBackend` that builds a graph instead of running.
+//!
+//! `PlanCompute` wraps a real backend. Architecture code calls it exactly as
+//! it calls any backend, so an eager forward becomes a graph builder without
+//! being rewritten (llama.cpp rebuilds its ggml graph the same way on every
+//! decode). Each `ComputeBackend` call is one node, so fused operators stay
+//! single nodes and kernel choice stays inside the backend.
+//!
+//! Calls that produce a tensor are deferred. A call the host needs an answer
+//! from (a readback, a shape query, an operator with a non-tensor result)
+//! ends the current *segment*: the pending nodes run, then the call runs.
+//! Plans therefore cover exactly the stretches between host decisions.
+//!
+//! Before a segment runs, the executor rewrites its node sequence:
+//!   - nodes whose result was freed unread are dropped (pure operators only);
+//!   - a tensor is freed right after its last consumer, from trace lifetimes;
+//!   - operator pairs with a fused backend entry (`fusion_rules`) run as the
+//!     fused entry when the backend has one and accepts the operands.
+//!
+//! `begin(key)` names the forward (model and input shape). The first forward
+//! under a key records its call sequence; later forwards are checked against
+//! it call by call. While they match, optional operators (`!?CT`) reuse the
+//! recorded outcome instead of ending the segment to find out. A mismatch
+//! only turns the guide off for the rest of that forward.
+//!
+//! The wrapper is generated at comptime from `ComputeBackend.VTable`. An
+//! entry is deferred, run eagerly, or reported unsupported by its signature
+//! alone (`classify`); no operator is listed by hand except in the purity
+//! and fusion tables in `traits.zig`.
+
+const std = @import("std");
+const ops = @import("../ops/ops.zig");
+const traits = @import("traits.zig");
+const memory = @import("memory.zig");
+
+const CT = ops.CT;
+const ComputeBackend = ops.ComputeBackend;
+const VTable = ComputeBackend.VTable;
+
+/// One entry of the backend interface.
+pub const Op = std.meta.FieldEnum(VTable);
+
+const handle_magic: u64 = 0x504c414e_48444c45; // "PLANHDLE"
+
+/// A tensor as architecture code sees it.
+const Handle = struct {
+    magic: u64 = handle_magic,
+    id: u64,
+    /// The backend tensor, once the producing node has run.
+    inner: ?CT = null,
+    /// Pending nodes that read this tensor.
+    pending_uses: u32 = 0,
+    /// The caller freed it while a pending node still produces or reads it.
+    freed: bool = false,
+    /// Produced by a node that has not run yet.
+    pending: bool = false,
+    /// Owned by the caller of `adopt`; never freed here.
+    external: bool = false,
+};
+
+const Node = struct {
+    op: Op,
+    args: *anyopaque,
+    inputs: []*Handle,
+    out: *Handle,
+    exec: *const fn (*PlanCompute, *Node) anyerror!void,
+    /// Runs this node and `consumer` as one fused entry; false to decline.
+    fuse: ?*const fn (*PlanCompute, *Node, *Node) anyerror!bool = null,
+    pure: bool,
+    dead: bool = false,
+    done: bool = false,
+};
+
+const CallRecord = struct { sig: u64, null_result: bool };
+
+pub const Stats = struct {
+    forwards: u64 = 0,
+    /// Forwards that matched their recorded call sequence to the end.
+    guided_forwards: u64 = 0,
+    divergences: u64 = 0,
+    segments: u64 = 0,
+    /// Calls deferred into segments.
+    nodes: u64 = 0,
+    /// Calls that ended a segment and ran immediately.
+    eager_calls: u64 = 0,
+    /// Optional operators answered from the recorded outcome.
+    predicted_null: u64 = 0,
+    dead_nodes: u64 = 0,
+    fused_nodes: u64 = 0,
+    /// Tensors freed before the segment's last node ran.
+    early_frees: u64 = 0,
+    /// Sizes below come from the last recorded forward, in bytes of F32.
+    /// Zero when the backend cannot report tensor shapes.
+    measured_values: u64 = 0,
+    peak_live_bytes: u64 = 0,
+    arena_bytes: u64 = 0,
+    total_bytes: u64 = 0,
+};
+
+/// What a backend adds to the generic call-by-call replay. A CUDA graph
+/// capture, a Metal frame or a WebGPU command batch brackets a segment here;
+/// `allow_fusion` is the backend's say over the shared fusion rules.
+pub const Executor = struct {
+    ctx: ?*anyopaque = null,
+    /// Called before the first live node of a segment runs.
+    begin_segment: ?*const fn (ctx: ?*anyopaque, live_nodes: usize) anyerror!void = null,
+    /// Called after the last node, also when a node failed.
+    end_segment: ?*const fn (ctx: ?*anyopaque) void = null,
+    allow_fusion: ?*const fn (ctx: ?*anyopaque, first: Op, second: Op) bool = null,
+};
+
+pub const Options = struct {
+    executor: Executor = .{},
+    /// Keep a text listing of every segment of the last forward (`listing`).
+    capture_listing: bool = false,
+    /// Apply `traits.fusion_rules`.
+    fuse: bool = true,
+    /// Drop pure nodes whose result is never read.
+    eliminate_dead: bool = true,
+};
+
+pub const Error = error{
+    /// The forward used a backend entry the plan layer cannot represent.
+    /// Run the model on the wrapped backend directly.
+    PlanUnsupportedOp,
+    /// An optional operator answered differently than its recorded outcome.
+    /// The recorded plan is dropped; rerun the forward.
+    PlanDiverged,
+    /// A tensor that did not come from this plan backend, or one whose
+    /// producing node failed.
+    PlanForeignTensor,
+    PlanValueUnavailable,
+};
+
+pub const PlanCompute = struct {
+    allocator: std.mem.Allocator,
+    inner: ComputeBackend,
+    vtable: VTable,
+    options: Options,
+    stats: Stats = .{},
+    /// Name of the first unsupported entry a forward reached.
+    unsupported: ?[]const u8 = null,
+
+    next_id: u64 = 1,
+    epoch_base: u64 = 1,
+    nodes: std.ArrayList(*Node) = .empty,
+    /// Owns pending nodes and their argument copies; reset per segment.
+    arena: std.heap.ArenaAllocator,
+    scratch: std.heap.ArenaAllocator,
+    /// Realized tensors freed by the caller while pending nodes read them.
+    deferred_error: ?anyerror = null,
+
+    key: ?u64 = null,
+    trace: std.ArrayList(CallRecord) = .empty,
+    guide: ?[]const CallRecord = null,
+    guide_ok: bool = false,
+    plans: std.AutoHashMapUnmanaged(u64, []CallRecord) = .empty,
+
+    lifetimes: memory.Recorder = .{},
+    listing_text: std.ArrayList(u8) = .empty,
+
+    pub fn create(allocator: std.mem.Allocator, inner: ComputeBackend, options: Options) !*PlanCompute {
+        const self = try allocator.create(PlanCompute);
+        self.* = .{
+            .allocator = allocator,
+            .inner = inner,
+            .vtable = buildVTable(inner.vtable),
+            .options = options,
+            .arena = std.heap.ArenaAllocator.init(allocator),
+            .scratch = std.heap.ArenaAllocator.init(allocator),
+        };
+        return self;
+    }
+
+    pub fn destroy(self: *PlanCompute) void {
+        const allocator = self.allocator;
+        self.abandon();
+        var it = self.plans.valueIterator();
+        while (it.next()) |trace| allocator.free(trace.*);
+        self.plans.deinit(allocator);
+        self.trace.deinit(allocator);
+        self.nodes.deinit(allocator);
+        self.lifetimes.deinit(allocator);
+        self.listing_text.deinit(allocator);
+        self.arena.deinit();
+        self.scratch.deinit();
+        allocator.destroy(self);
+    }
+
+    /// The backend to hand to architecture code. Request-scoped fields of
+    /// the wrapped backend (execution control, call context) are not
+    /// forwarded; bind them on the wrapped backend.
+    pub fn backend(self: *PlanCompute) ComputeBackend {
+        return .{ .ptr = self, .vtable = &self.vtable, .arithmetic_publication_dtype = self.inner.arithmetic_publication_dtype };
+    }
+
+    /// Start a forward. `key` identifies the model and input shape; forwards
+    /// with one key are expected to make the same calls.
+    pub fn begin(self: *PlanCompute, key: u64) void {
+        self.key = key;
+        self.trace.clearRetainingCapacity();
+        self.guide = self.plans.get(key);
+        self.guide_ok = self.guide != null;
+        self.epoch_base = self.next_id;
+        self.stats.forwards += 1;
+        if (self.guide == null) self.lifetimes.reset();
+        if (self.options.capture_listing) self.listing_text.clearRetainingCapacity();
+    }
+
+    /// Finish a forward: run what is pending and keep its call sequence.
+    pub fn end(self: *PlanCompute) !void {
+        try self.flush();
+        const key = self.key orelse return;
+        self.key = null;
+        const complete = self.guide_ok and self.guide.?.len == self.trace.items.len;
+        if (complete) {
+            self.stats.guided_forwards += 1;
+            return;
+        }
+        const copy = try self.allocator.dupe(CallRecord, self.trace.items);
+        errdefer self.allocator.free(copy);
+        const entry = try self.plans.getOrPut(self.allocator, key);
+        if (entry.found_existing) self.allocator.free(entry.value_ptr.*);
+        entry.value_ptr.* = copy;
+        if (self.guide != null) return;
+        const plan = self.lifetimes.plan(self.allocator) catch return;
+        self.stats.measured_values = plan.values;
+        self.stats.peak_live_bytes = plan.peak_live_bytes;
+        self.stats.arena_bytes = plan.arena_bytes;
+        self.stats.total_bytes = plan.total_bytes;
+    }
+
+    /// Drop a failed forward: pending nodes are discarded without running.
+    pub fn abandon(self: *PlanCompute) void {
+        for (self.nodes.items) |node| self.discard(node);
+        self.nodes.clearRetainingCapacity();
+        _ = self.arena.reset(.retain_capacity);
+        self.deferred_error = null;
+        self.key = null;
+    }
+
+    /// Forget the recorded call sequence of `key`.
+    pub fn forget(self: *PlanCompute, key: u64) void {
+        if (self.plans.fetchRemove(key)) |entry| self.allocator.free(entry.value);
+        if (self.key == key) {
+            self.guide = null;
+            self.guide_ok = false;
+        }
+    }
+
+    /// Wrap a tensor of the wrapped backend so planned calls can read it.
+    /// The caller keeps ownership; `free` on the result only drops the wrap.
+    pub fn adopt(self: *PlanCompute, tensor: CT) !CT {
+        const handle = try self.newHandle();
+        handle.inner = tensor;
+        handle.external = true;
+        return @ptrCast(handle);
+    }
+
+    /// The text listing of the last forward's segments (`capture_listing`).
+    pub fn listing(self: *const PlanCompute) []const u8 {
+        return self.listing_text.items;
+    }
+
+    /// Run every pending node.
+    pub fn flush(self: *PlanCompute) !void {
+        if (self.deferred_error) |err| {
+            self.deferred_error = null;
+            return err;
+        }
+        const nodes = self.nodes.items;
+        if (nodes.len == 0) return;
+        defer {
+            self.nodes.clearRetainingCapacity();
+            _ = self.arena.reset(.retain_capacity);
+        }
+        self.stats.segments += 1;
+
+        // Dead nodes: result freed unread, operator pure. Reverse order so a
+        // chain feeding only dead nodes dies with them.
+        if (self.options.eliminate_dead) {
+            var i = nodes.len;
+            while (i > 0) {
+                i -= 1;
+                const node = nodes[i];
+                if (!node.pure or !node.out.freed or node.out.pending_uses != 0) continue;
+                node.dead = true;
+                self.stats.dead_nodes += 1;
+                for (node.inputs) |input| input.pending_uses -= 1;
+            }
+        }
+        if (self.options.capture_listing) self.appendListing(nodes) catch {};
+
+        if (self.options.executor.begin_segment) |begin_segment| {
+            var live: usize = 0;
+            for (nodes) |node| live += @intFromBool(!node.dead);
+            begin_segment(self.options.executor.ctx, live) catch |err| {
+                for (nodes) |node| self.discard(node);
+                return err;
+            };
+        }
+        defer if (self.options.executor.end_segment) |end_segment| end_segment(self.options.executor.ctx);
+
+        var failure: ?anyerror = null;
+        for (nodes, 0..) |node, index| {
+            if (node.dead) {
+                self.releaseInputs(node, false);
+                self.destroyHandle(node.out);
+                continue;
+            }
+            if (node.done) {
+                self.releaseInputs(node, false);
+                continue;
+            }
+            if (failure != null) {
+                self.discard(node);
+                continue;
+            }
+            const fused = if (self.options.fuse and node.fuse != null) self.tryFuse(nodes, index) catch |err| blk: {
+                failure = err;
+                break :blk false;
+            } else false;
+            if (failure != null) {
+                self.discard(node);
+                continue;
+            }
+            if (!fused) node.exec(self, node) catch |err| {
+                failure = err;
+                self.discard(node);
+                continue;
+            };
+            _ = self.scratch.reset(.retain_capacity);
+            if (!fused) {
+                node.out.pending = false;
+                if (self.guide == null) self.lifetimes.produced(self.allocator, node.out.id, self.measure(node.out.inner.?)) catch {};
+                if (node.out.freed and node.out.pending_uses == 0) self.release(node.out, index + 1 < nodes.len);
+            }
+            self.releaseInputs(node, index + 1 < nodes.len);
+        }
+        if (failure) |err| {
+            if (err == error.PlanDiverged) if (self.key) |key| self.forget(key);
+            return err;
+        }
+    }
+
+    // ----- internals -----
+
+    fn tryFuse(self: *PlanCompute, nodes: []*Node, index: usize) !bool {
+        const node = nodes[index];
+        if (!node.out.freed or node.out.pending_uses != 1) return false;
+        const consumer = for (nodes[index + 1 ..]) |candidate| {
+            if (candidate.dead or candidate.done) continue;
+            if (std.mem.indexOfScalar(*Handle, candidate.inputs, node.out) != null) break candidate;
+        } else return false;
+        if (self.options.executor.allow_fusion) |allow| {
+            if (!allow(self.options.executor.ctx, node.op, consumer.op)) return false;
+        }
+        if (!try node.fuse.?(self, node, consumer)) return false;
+        self.stats.fused_nodes += 1;
+        consumer.done = true;
+        consumer.out.pending = false;
+        if (self.guide == null) self.lifetimes.produced(self.allocator, consumer.out.id, self.measure(consumer.out.inner.?)) catch {};
+        // The intermediate was never materialized.
+        node.out.pending_uses = 0;
+        const at = std.mem.indexOfScalar(*Handle, consumer.inputs, node.out).?;
+        consumer.inputs[at] = consumer.inputs[consumer.inputs.len - 1];
+        consumer.inputs.len -= 1;
+        self.destroyHandle(node.out);
+        if (consumer.out.freed and consumer.out.pending_uses == 0) self.release(consumer.out, true);
+        return true;
+    }
+
+    fn releaseInputs(self: *PlanCompute, node: *Node, early: bool) void {
+        for (node.inputs) |input| {
+            if (!node.dead) input.pending_uses -= 1;
+            if (input.freed and input.pending_uses == 0 and !input.pending) self.release(input, early);
+        }
+    }
+
+    /// Free a tensor the caller already let go of.
+    fn release(self: *PlanCompute, handle: *Handle, early: bool) void {
+        if (handle.magic != handle_magic) return;
+        if (handle.inner) |tensor| {
+            if (!handle.external) self.inner.vtable.freeTensor(self.inner.ptr, tensor);
+            if (self.guide == null) self.lifetimes.released(self.allocator, handle.id) catch {};
+            if (early) self.stats.early_frees += 1;
+        }
+        self.destroyHandle(handle);
+    }
+
+    /// Drop a node that will not run.
+    fn discard(self: *PlanCompute, node: *Node) void {
+        for (node.inputs) |input| {
+            if (!node.dead and input.pending_uses > 0) input.pending_uses -= 1;
+            if (input.freed and input.pending_uses == 0 and !input.pending) self.release(input, false);
+        }
+        node.out.pending = false;
+        if (node.out.freed) self.destroyHandle(node.out);
+    }
+
+    fn newHandle(self: *PlanCompute) !*Handle {
+        const handle = try self.allocator.create(Handle);
+        handle.* = .{ .id = self.next_id };
+        self.next_id += 1;
+        return handle;
+    }
+
+    fn destroyHandle(self: *PlanCompute, handle: *Handle) void {
+        handle.magic = 0;
+        self.allocator.destroy(handle);
+    }
+
+    fn handleOf(tensor: CT) Error!*Handle {
+        const handle: *Handle = @ptrCast(@alignCast(tensor));
+        if (handle.magic != handle_magic) return error.PlanForeignTensor;
+        return handle;
+    }
+
+    /// A stable name for a tensor inside one forward's call signature.
+    fn localId(self: *const PlanCompute, handle: *const Handle) u64 {
+        return if (handle.id >= self.epoch_base) (handle.id - self.epoch_base) | (@as(u64, 1) << 63) else handle.id;
+    }
+
+    /// The recorded outcome of the call about to be made, while guided.
+    fn guard(self: *PlanCompute, sig: u64) ?bool {
+        const guide = self.guide orelse return null;
+        if (!self.guide_ok) return null;
+        const at = self.trace.items.len;
+        if (at < guide.len and guide[at].sig == sig) return guide[at].null_result;
+        self.guide_ok = false;
+        self.stats.divergences += 1;
+        return null;
+    }
+
+    fn measure(self: *PlanCompute, tensor: CT) u64 {
+        const shape_of = self.inner.vtable.tensorShape orelse return 0;
+        const shape = shape_of(self.inner.ptr, tensor, self.scratch.allocator()) catch return 0;
+        var elements: u64 = 1;
+        for (shape) |dim| elements *|= @intCast(@max(dim, 0));
+        return elements *| @sizeOf(f32);
+    }
+
+    fn freeHandle(self: *PlanCompute, tensor: CT) void {
+        const handle = handleOf(tensor) catch return;
+        if (handle.pending or handle.pending_uses > 0) {
+            handle.freed = true;
+            return;
+        }
+        self.release(handle, false);
+    }
+
+    fn appendListing(self: *PlanCompute, nodes: []*Node) !void {
+        const a = self.allocator;
+        const header = try std.fmt.allocPrint(a, "segment {d}: {d} nodes\n", .{ self.stats.segments, nodes.len });
+        defer a.free(header);
+        try self.listing_text.appendSlice(a, header);
+        for (nodes) |node| {
+            const line = try std.fmt.allocPrint(a, "  %{d} = {s}(", .{ self.localId(node.out) & ~(@as(u64, 1) << 63), @tagName(node.op) });
+            defer a.free(line);
+            try self.listing_text.appendSlice(a, line);
+            for (node.inputs, 0..) |input, i| {
+                const local = self.localId(input);
+                const text = if (local >> 63 == 1) try std.fmt.allocPrint(a, "{s}%{d}", .{ if (i == 0) "" else ", ", local & ~(@as(u64, 1) << 63) }) else try std.fmt.allocPrint(a, "{s}@{d}", .{ if (i == 0) "" else ", ", local });
+                defer a.free(text);
+                try self.listing_text.appendSlice(a, text);
+            }
+            try self.listing_text.appendSlice(a, if (node.dead) ") dead\n" else ")\n");
+        }
+    }
+};
+
+// ----- comptime classification of backend entries -----
+
+fn FnOf(comptime T: type) ?type {
+    var t = T;
+    if (@typeInfo(t) == .optional) t = @typeInfo(t).optional.child;
+    if (@typeInfo(t) != .pointer) return null;
+    const child = @typeInfo(t).pointer.child;
+    return if (@typeInfo(child) == .@"fn") child else null;
+}
+
+fn Payload(comptime R: type) type {
+    return if (@typeInfo(R) == .error_union) @typeInfo(R).error_union.payload else R;
+}
+
+fn containsPointer(comptime T: type) bool {
+    @setEvalBranchQuota(200_000);
+    return switch (@typeInfo(T)) {
+        .int, .float, .bool, .@"enum", .void, .comptime_int, .comptime_float => false,
+        .array => |info| containsPointer(info.child),
+        .optional => |info| containsPointer(info.child),
+        .@"struct" => |info| for (info.field_types) |field_type| {
+            if (containsPointer(field_type)) break true;
+        } else false,
+        .@"union" => |info| for (info.field_types) |field_type| {
+            if (containsPointer(field_type)) break true;
+        } else false,
+        else => true,
+    };
+}
+
+const ParamKind = enum { tensor, opt_tensor, tensors, opt_tensors, plain, slice, opt_slice, passthrough, hidden };
+
+fn isPlainSlice(comptime T: type) bool {
+    const info = @typeInfo(T);
+    return info == .pointer and info.pointer.size == .slice and info.pointer.attrs.@"const" and !containsPointer(info.pointer.child);
+}
+
+fn paramKind(comptime T: type) ParamKind {
+    @setEvalBranchQuota(200_000);
+    if (T == CT) return .tensor;
+    if (T == ?CT) return .opt_tensor;
+    if (T == []const CT) return .tensors;
+    if (T == []const ?CT) return .opt_tensors;
+    if (!containsPointer(T)) return .plain;
+    if (isPlainSlice(T)) return .slice;
+    if (@typeInfo(T) == .optional and isPlainSlice(@typeInfo(T).optional.child)) return .opt_slice;
+    if (T == std.mem.Allocator) return .passthrough;
+    return .hidden;
+}
+
+/// Whether a result can cross the wrapper: tensors are wrapped, plain data
+/// and slices of plain data pass through.
+fn resultSupported(comptime T: type) bool {
+    @setEvalBranchQuota(200_000);
+    if (T == CT or T == ?CT) return true;
+    if (!containsPointer(T)) return true;
+    return switch (@typeInfo(T)) {
+        .pointer => |info| info.size == .slice and !containsPointer(info.child),
+        .optional => |info| resultSupported(info.child),
+        .array => |info| resultSupported(info.child),
+        .@"struct" => |info| for (info.field_types) |field_type| {
+            if (!resultSupported(field_type)) break false;
+        } else true,
+        else => false,
+    };
+}
+
+const Class = enum { lazy, eager, free, unsupported };
+
+fn classify(comptime op: Op) Class {
+    @setEvalBranchQuota(200_000);
+    const name = @tagName(op);
+    const F = FnOf(@FieldType(VTable, name)).?;
+    const info = @typeInfo(F).@"fn";
+    if (info.param_types.len == 0 or info.param_types[0].? != *anyopaque) return .unsupported;
+    if (comptime std.mem.eql(u8, name, "freeTensor")) return .free;
+    var deferrable = true;
+    for (info.param_types[1..]) |param| switch (paramKind(param.?)) {
+        .hidden => return .unsupported,
+        .passthrough => deferrable = false,
+        else => {},
+    };
+    const R = info.return_type.?;
+    if (!resultSupported(Payload(R))) return .unsupported;
+    if (deferrable and (R == anyerror!CT or R == anyerror!?CT) and !traits.borrowsOperands(name)) return .lazy;
+    return .eager;
+}
+
+/// The plan backend's vtable for a wrapped backend. Optional entries the
+/// wrapped backend lacks, or that the plan layer cannot represent, stay
+/// absent so callers take their ordinary fallback.
+fn buildVTable(inner: *const VTable) VTable {
+    var vtable: VTable = undefined;
+    @setEvalBranchQuota(200_000);
+    const fields = @typeInfo(VTable).@"struct";
+    inline for (fields.field_names, fields.field_types, fields.field_attrs) |field_name, field_type, field_attrs| {
+        if (comptime FnOf(field_type) != null) {
+            const op = @field(Op, field_name);
+            if (@typeInfo(field_type) == .optional) {
+                @field(vtable, field_name) = if (comptime classify(op) == .unsupported) null else if (@field(inner, field_name) != null) Wrapper(op).entry else null;
+            } else @field(vtable, field_name) = Wrapper(op).entry;
+        } else if (comptime field_attrs.defaultValue(field_type)) |value| {
+            @field(vtable, field_name) = value;
+        } else @compileError("ComputeBackend.VTable field without a default: " ++ field_name);
+    }
+    vtable.mrope_strided_prefix = inner.mrope_strided_prefix;
+    return vtable;
+}
+
+fn hashPlain(hasher: *std.hash.Wyhash, value: anytype) void {
+    const T = @TypeOf(value);
+    switch (@typeInfo(T)) {
+        .void => {},
+        .bool => hasher.update(&.{@intFromBool(value)}),
+        .int => hasher.update(std.mem.asBytes(&value)),
+        .float => |info| {
+            const bits: @Int(.unsigned, info.bits) = @bitCast(value);
+            hasher.update(std.mem.asBytes(&bits));
+        },
+        .@"enum" => {
+            const tag = @backingInt(value);
+            hasher.update(std.mem.asBytes(&tag));
+        },
+        .array => for (value) |item| hashPlain(hasher, item),
+        .optional => if (value) |item| {
+            hasher.update(&.{1});
+            hashPlain(hasher, item);
+        } else hasher.update(&.{0}),
+        .@"struct" => |info| inline for (info.field_names) |field_name| hashPlain(hasher, @field(value, field_name)),
+        .@"union" => |info| if (info.tag_type != null) {
+            const tag = @backingInt(std.meta.activeTag(value));
+            hasher.update(std.mem.asBytes(&tag));
+            switch (value) {
+                inline else => |payload| hashPlain(hasher, payload),
+            }
+        } else hasher.update(std.mem.asBytes(&value)),
+        else => @compileError("unhashable plain type " ++ @typeName(T)),
+    }
+}
+
+/// Slice operands are data, not structure: short ones (shapes, axes) are
+/// hashed whole, long ones by length.
+fn hashSlice(hasher: *std.hash.Wyhash, slice: anytype) void {
+    hasher.update(std.mem.asBytes(&slice.len));
+    const bytes = std.mem.sliceAsBytes(slice);
+    if (bytes.len <= 256) hasher.update(bytes);
+}
+
+/// Replace wrapped tensors in a backend result with plan handles.
+fn wrapResult(self: *PlanCompute, comptime T: type, value: T) !T {
+    if (T == CT) {
+        const handle = try self.newHandle();
+        handle.inner = value;
+        if (self.guide == null) self.lifetimes.produced(self.allocator, handle.id, self.measure(value)) catch {};
+        return @ptrCast(handle);
+    }
+    if (comptime !containsPointer(T)) return value;
+    switch (@typeInfo(T)) {
+        .optional => |info| return if (value) |item| try wrapResult(self, info.child, item) else null,
+        .array => |info| {
+            var out = value;
+            for (&out, value) |*slot, item| slot.* = try wrapResult(self, info.child, item);
+            return out;
+        },
+        .@"struct" => |info| {
+            var out = value;
+            inline for (info.field_names, info.field_types) |field_name, field_type| @field(out, field_name) = try wrapResult(self, field_type, @field(value, field_name));
+            return out;
+        },
+        else => return value,
+    }
+}
+
+fn Wrapper(comptime op: Op) type {
+    @setEvalBranchQuota(200_000);
+    const name = @tagName(op);
+    const F = FnOf(@FieldType(VTable, name)).?;
+    const info = @typeInfo(F).@"fn";
+    const R = info.return_type.?;
+    const Args = std.meta.ArgsTuple(F);
+    const class = classify(op);
+    const fallible = @typeInfo(R) == .error_union;
+
+    return struct {
+        fn P(comptime i: usize) type {
+            return info.param_types[i].?;
+        }
+
+        fn innerFn(self: *PlanCompute) *const F {
+            const slot = @field(self.inner.vtable, name);
+            return if (@typeInfo(@TypeOf(slot)) == .optional) slot.? else slot;
+        }
+
+        fn zero() R {
+            if (fallible) return error.PlanUnsupportedOp;
+            return switch (@typeInfo(R)) {
+                .void => {},
+                .optional => null,
+                else => std.mem.zeroes(R),
+            };
+        }
+
+        /// The call's signature: operator, plain operands, tensor identities.
+        fn signature(self: *PlanCompute, args: *const Args) Error!u64 {
+            var hasher = std.hash.Wyhash.init(@backingInt(op));
+            inline for (1..info.param_types.len) |i| switch (comptime paramKind(P(i))) {
+                .tensor => hasher.update(std.mem.asBytes(&self.localId(try PlanCompute.handleOf(args[i])))),
+                .opt_tensor => if (args[i]) |tensor| hasher.update(std.mem.asBytes(&self.localId(try PlanCompute.handleOf(tensor)))) else hasher.update(&.{0}),
+                .tensors => for (args[i]) |tensor| hasher.update(std.mem.asBytes(&self.localId(try PlanCompute.handleOf(tensor)))),
+                .opt_tensors => for (args[i]) |maybe| if (maybe) |tensor| hasher.update(std.mem.asBytes(&self.localId(try PlanCompute.handleOf(tensor)))) else hasher.update(&.{0}),
+                .plain => hashPlain(&hasher, args[i]),
+                .slice => hashSlice(&hasher, args[i]),
+                .opt_slice => if (args[i]) |slice| hashSlice(&hasher, slice) else hasher.update(&.{0}),
+                .passthrough, .hidden => {},
+            };
+            return hasher.final();
+        }
+
+        /// Arguments for the wrapped backend: handles become its tensors.
+        fn translate(self: *PlanCompute, args: *const Args) !Args {
+            var out = args.*;
+            out[0] = self.inner.ptr;
+            const scratch = self.scratch.allocator();
+            inline for (1..info.param_types.len) |i| switch (comptime paramKind(P(i))) {
+                .tensor => out[i] = (try PlanCompute.handleOf(args[i])).inner orelse return error.PlanValueUnavailable,
+                .opt_tensor => out[i] = if (args[i]) |tensor| (try PlanCompute.handleOf(tensor)).inner orelse return error.PlanValueUnavailable else null,
+                .tensors => {
+                    const list = try scratch.alloc(CT, args[i].len);
+                    for (list, args[i]) |*slot, tensor| slot.* = (try PlanCompute.handleOf(tensor)).inner orelse return error.PlanValueUnavailable;
+                    out[i] = list;
+                },
+                .opt_tensors => {
+                    const list = try scratch.alloc(?CT, args[i].len);
+                    for (list, args[i]) |*slot, maybe| slot.* = if (maybe) |tensor| (try PlanCompute.handleOf(tensor)).inner orelse return error.PlanValueUnavailable else null;
+                    out[i] = list;
+                },
+                else => {},
+            };
+            return out;
+        }
+
+        fn countTensors(args: *const Args) usize {
+            var count: usize = 0;
+            inline for (1..info.param_types.len) |i| switch (comptime paramKind(P(i))) {
+                .tensor => count += 1,
+                .opt_tensor => count += @intFromBool(args[i] != null),
+                .tensors => count += args[i].len,
+                .opt_tensors => for (args[i]) |maybe| {
+                    count += @intFromBool(maybe != null);
+                },
+                else => {},
+            };
+            return count;
+        }
+
+        /// Run now: finish the pending segment first.
+        fn eager(self: *PlanCompute, args: *const Args, sig: ?u64) R {
+            self.flush() catch |err| {
+                if (fallible) return err;
+                self.deferred_error = err;
+                return zero();
+            };
+            defer _ = self.scratch.reset(.retain_capacity);
+            const call_args = translate(self, args) catch |err| {
+                if (fallible) return err;
+                self.deferred_error = err;
+                return zero();
+            };
+            self.stats.eager_calls += 1;
+            const raw = @call(.auto, innerFn(self), call_args);
+            const value = if (fallible) try raw else raw;
+            const wrapped = wrapResult(self, Payload(R), value) catch |err| {
+                if (fallible) return err;
+                self.deferred_error = err;
+                return zero();
+            };
+            if (sig) |s| {
+                const null_result = if (comptime Payload(R) == ?CT) wrapped == null else false;
+                self.trace.append(self.allocator, .{ .sig = s, .null_result = null_result }) catch |err| {
+                    if (fallible) return err;
+                    self.deferred_error = err;
+                };
+            }
+            return wrapped;
+        }
+
+        fn exec(self: *PlanCompute, node: *Node) anyerror!void {
+            const stored: *const Args = @ptrCast(@alignCast(node.args));
+            const call_args = try translate(self, stored);
+            const result = try @call(.auto, innerFn(self), call_args);
+            node.out.inner = if (comptime Payload(R) == ?CT) result orelse return error.PlanDiverged else result;
+        }
+
+        /// Run this node and its only consumer as one fused entry. The
+        /// fused entry takes this node's operands, then the consumer's
+        /// operands after the intermediate tensor.
+        fn fuse(self: *PlanCompute, node: *Node, consumer: *Node) anyerror!bool {
+            inline for (traits.fusion_rules) |rule| {
+                if (comptime std.mem.eql(u8, rule.first, name) and @hasField(VTable, rule.second) and @hasField(VTable, rule.fused)) {
+                    if (consumer.op == @field(Op, rule.second)) {
+                        const Second = comptime Wrapper(@field(Op, rule.second));
+                        const Fused = comptime FnOf(@FieldType(VTable, rule.fused)).?;
+                        const second_params = comptime Second.params();
+                        comptime {
+                            const fused_params = @typeInfo(Fused).@"fn".param_types;
+                            const mismatch = "fusion rule " ++ rule.fused ++ " must take the operands of " ++ rule.first ++ " then those of " ++ rule.second ++ " after its input";
+                            if (second_params.len < 2 or second_params[1].? != CT) @compileError(mismatch);
+                            if (fused_params.len != info.param_types.len + second_params.len - 2) @compileError(mismatch);
+                            for (info.param_types, 0..) |param, i| if (fused_params[i].? != param.?) @compileError(mismatch);
+                            for (second_params[2..], 0..) |param, i| if (fused_params[info.param_types.len + i].? != param.?) @compileError(mismatch);
+                            if (@typeInfo(Fused).@"fn".return_type.? != anyerror!?CT) @compileError("fusion rule " ++ rule.fused ++ " must return !?CT");
+                        }
+                        const fused_entry = @field(self.inner.vtable, rule.fused) orelse return false;
+                        const consumer_stored: *const Second.Arguments = @ptrCast(@alignCast(consumer.args));
+                        if (@as(*anyopaque, consumer_stored[1]) != @as(*anyopaque, @ptrCast(node.out))) return false;
+                        const stored: *const Args = @ptrCast(@alignCast(node.args));
+                        const call_args = try translate(self, stored);
+                        const rest = try Second.translateAfterInput(self, consumer_stored);
+                        var fused_args: std.meta.ArgsTuple(Fused) = undefined;
+                        inline for (0..info.param_types.len) |i| fused_args[i] = call_args[i];
+                        inline for (2..second_params.len) |i| fused_args[info.param_types.len + i - 2] = rest[i];
+                        const result = (try @call(.auto, fused_entry, fused_args)) orelse return false;
+                        consumer.out.inner = result;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        pub const Arguments = Args;
+
+        pub fn params() []const ?type {
+            return info.param_types;
+        }
+
+        /// `translate` for a consumer whose first tensor operand is an
+        /// intermediate that was never materialized.
+        pub fn translateAfterInput(self: *PlanCompute, args: *const Args) !Args {
+            var copy = args.*;
+            // Any realized tensor stands in for the skipped operand; the
+            // fused entry never receives it.
+            var placeholder = Handle{ .id = 0, .inner = self.inner.ptr };
+            copy[1] = @ptrCast(&placeholder);
+            return translate(self, &copy);
+        }
+
+        const has_fusion = blk: {
+            for (traits.fusion_rules) |rule| {
+                if (std.mem.eql(u8, rule.first, name) and @hasField(VTable, rule.second) and @hasField(VTable, rule.fused)) break :blk true;
+            }
+            break :blk false;
+        };
+
+        fn lazy(self: *PlanCompute, args: *const Args) R {
+            if (self.deferred_error) |err| {
+                self.deferred_error = null;
+                return err;
+            }
+            const sig = try signature(self, args);
+            const nullable = comptime R == anyerror!?CT;
+            const recorded = self.guard(sig);
+            if (nullable) {
+                const null_result = recorded orelse return eager(self, args, sig);
+                if (null_result) {
+                    self.stats.predicted_null += 1;
+                    try self.trace.append(self.allocator, .{ .sig = sig, .null_result = true });
+                    return null;
+                }
+            }
+            const arena = self.arena.allocator();
+            const stored = try arena.create(Args);
+            stored.* = args.*;
+            const inputs = try arena.alloc(*Handle, countTensors(args));
+            var at: usize = 0;
+            inline for (1..info.param_types.len) |i| switch (comptime paramKind(P(i))) {
+                .tensor => {
+                    inputs[at] = try PlanCompute.handleOf(args[i]);
+                    at += 1;
+                },
+                .opt_tensor => if (args[i]) |tensor| {
+                    inputs[at] = try PlanCompute.handleOf(tensor);
+                    at += 1;
+                },
+                .tensors => {
+                    stored[i] = try arena.dupe(CT, args[i]);
+                    for (args[i]) |tensor| {
+                        inputs[at] = try PlanCompute.handleOf(tensor);
+                        at += 1;
+                    }
+                },
+                .opt_tensors => {
+                    stored[i] = try arena.dupe(?CT, args[i]);
+                    for (args[i]) |maybe| if (maybe) |tensor| {
+                        inputs[at] = try PlanCompute.handleOf(tensor);
+                        at += 1;
+                    };
+                },
+                .slice => stored[i] = try arena.dupe(@typeInfo(P(i)).pointer.child, args[i]),
+                .opt_slice => stored[i] = if (args[i]) |slice| try arena.dupe(@typeInfo(@typeInfo(P(i)).optional.child).pointer.child, slice) else null,
+                else => {},
+            };
+            const out = try self.newHandle();
+            errdefer self.destroyHandle(out);
+            out.pending = true;
+            const node = try arena.create(Node);
+            node.* = .{ .op = op, .args = stored, .inputs = inputs, .out = out, .exec = exec, .fuse = if (has_fusion) fuse else null, .pure = comptime traits.isPure(name) };
+            try self.nodes.append(self.allocator, node);
+            try self.trace.append(self.allocator, .{ .sig = sig, .null_result = false });
+            for (inputs) |input| input.pending_uses += 1;
+            self.stats.nodes += 1;
+            return @ptrCast(out);
+        }
+
+        fn call(args: Args) R {
+            if (comptime class == .unsupported) {
+                if (comptime P(0) == *anyopaque) {
+                    const owner: *PlanCompute = @ptrCast(@alignCast(args[0]));
+                    if (owner.unsupported == null) owner.unsupported = name;
+                }
+                return zero();
+            }
+            const self: *PlanCompute = @ptrCast(@alignCast(args[0]));
+            switch (comptime class) {
+                .unsupported => unreachable,
+                .free => return self.freeHandle(args[1]),
+                .lazy => return lazy(self, &args),
+                .eager => {
+                    const sig = signature(self, &args) catch |err| {
+                        if (fallible) return err;
+                        self.deferred_error = err;
+                        return zero();
+                    };
+                    _ = self.guard(sig);
+                    return eager(self, &args, sig);
+                },
+            }
+        }
+
+        pub const entry = @field(@This(), std.fmt.comptimePrint("a{d}", .{info.param_types.len}));
+
+        fn a1(p0: P(0)) R {
+            return call(.{p0});
+        }
+        fn a2(p0: P(0), p1: P(1)) R {
+            return call(.{ p0, p1 });
+        }
+        fn a3(p0: P(0), p1: P(1), p2: P(2)) R {
+            return call(.{ p0, p1, p2 });
+        }
+        fn a4(p0: P(0), p1: P(1), p2: P(2), p3: P(3)) R {
+            return call(.{ p0, p1, p2, p3 });
+        }
+        fn a5(p0: P(0), p1: P(1), p2: P(2), p3: P(3), p4: P(4)) R {
+            return call(.{ p0, p1, p2, p3, p4 });
+        }
+        fn a6(p0: P(0), p1: P(1), p2: P(2), p3: P(3), p4: P(4), p5: P(5)) R {
+            return call(.{ p0, p1, p2, p3, p4, p5 });
+        }
+        fn a7(p0: P(0), p1: P(1), p2: P(2), p3: P(3), p4: P(4), p5: P(5), p6: P(6)) R {
+            return call(.{ p0, p1, p2, p3, p4, p5, p6 });
+        }
+        fn a8(p0: P(0), p1: P(1), p2: P(2), p3: P(3), p4: P(4), p5: P(5), p6: P(6), p7: P(7)) R {
+            return call(.{ p0, p1, p2, p3, p4, p5, p6, p7 });
+        }
+        fn a9(p0: P(0), p1: P(1), p2: P(2), p3: P(3), p4: P(4), p5: P(5), p6: P(6), p7: P(7), p8: P(8)) R {
+            return call(.{ p0, p1, p2, p3, p4, p5, p6, p7, p8 });
+        }
+        fn a10(p0: P(0), p1: P(1), p2: P(2), p3: P(3), p4: P(4), p5: P(5), p6: P(6), p7: P(7), p8: P(8), p9: P(9)) R {
+            return call(.{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9 });
+        }
+        fn a11(p0: P(0), p1: P(1), p2: P(2), p3: P(3), p4: P(4), p5: P(5), p6: P(6), p7: P(7), p8: P(8), p9: P(9), p10: P(10)) R {
+            return call(.{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10 });
+        }
+        fn a12(p0: P(0), p1: P(1), p2: P(2), p3: P(3), p4: P(4), p5: P(5), p6: P(6), p7: P(7), p8: P(8), p9: P(9), p10: P(10), p11: P(11)) R {
+            return call(.{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11 });
+        }
+        fn a13(p0: P(0), p1: P(1), p2: P(2), p3: P(3), p4: P(4), p5: P(5), p6: P(6), p7: P(7), p8: P(8), p9: P(9), p10: P(10), p11: P(11), p12: P(12)) R {
+            return call(.{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12 });
+        }
+        fn a14(p0: P(0), p1: P(1), p2: P(2), p3: P(3), p4: P(4), p5: P(5), p6: P(6), p7: P(7), p8: P(8), p9: P(9), p10: P(10), p11: P(11), p12: P(12), p13: P(13)) R {
+            return call(.{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13 });
+        }
+        fn a15(p0: P(0), p1: P(1), p2: P(2), p3: P(3), p4: P(4), p5: P(5), p6: P(6), p7: P(7), p8: P(8), p9: P(9), p10: P(10), p11: P(11), p12: P(12), p13: P(13), p14: P(14)) R {
+            return call(.{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14 });
+        }
+        fn a16(p0: P(0), p1: P(1), p2: P(2), p3: P(3), p4: P(4), p5: P(5), p6: P(6), p7: P(7), p8: P(8), p9: P(9), p10: P(10), p11: P(11), p12: P(12), p13: P(13), p14: P(14), p15: P(15)) R {
+            return call(.{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15 });
+        }
+    };
+}

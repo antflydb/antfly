@@ -161,6 +161,7 @@ pub const native_transcribe = @import("native_transcribe.zig");
 pub const native_parakeet = @import("native_parakeet.zig");
 pub const native_nemotron3_diarization = @import("native_nemotron3_diarization.zig");
 pub const native_transnetv2 = @import("native_transnetv2.zig");
+pub const plan = @import("plan/root.zig");
 pub const whisper_prompt = @import("pipelines/whisper_prompt.zig");
 pub const native_read = @import("native_read.zig");
 pub const scraping = @import("antfly_scraping");
@@ -377,6 +378,7 @@ test {
     _ = @import("pipelines/parakeet_features.zig");
     _ = native_nemotron3_diarization;
     _ = native_transnetv2;
+    _ = plan;
     _ = @import("models/transnetv2.zig");
     _ = @import("architectures/transnetv2.zig");
     _ = @import("pipelines/shot_boundaries.zig");
