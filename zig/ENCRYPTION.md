@@ -104,7 +104,15 @@ the destination primary's own key. The owner suite covered independent
 archive and destination wrapping keys, resume after reopening, and rejection
 of a modified manifest, a modified envelope, and an unavailable archive key.
 The native restore depends on recovering the archived wrapping key with the
-deployed recovery identity.
+deployed recovery identity. During a bounded native checkpoint transfer
+into a protected primary, the worker seals the transfer cursor, including
+the checksum's partial block, under a wrapped key bound to the restore
+scope. On upgrade from an unkeyed cursor, the worker discards that cursor
+and downloads and checks its staged prefix again. Owner tests verified an
+interrupted transfer across this upgrade, cold reopen, and ciphertext
+damage. The stripped macOS arm64 CLI `3726f31fc1c8` passed native and
+portable QuePaxa crash recovery, QuePaxa cluster backup and restore, and
+Raft key rotation.
 [Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Mixed-version catalog test](bench/consensus/metadata_replication_test.zig)
 
 When a restore targets a protected directory primary, portable import uses a

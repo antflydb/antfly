@@ -22,7 +22,7 @@ const std = @import("std");
 const local = @import("antfly_local_sources");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const native = local.storage_db_native_backup;
-const Cipher = local.storage_lite_file_cipher.FileCipher;
+pub const Cipher = local.storage_lite_file_cipher.FileCipher;
 const record = local.common_secret_record;
 const FileReader = local.storage_backup_codec.FileReader;
 pub const block_bytes = 64 * 1024;
@@ -39,6 +39,64 @@ const Buffer = struct {
     plain: [block_bytes]u8 = undefined,
 };
 
+/// Open the wrapping-key-backed cipher before opening its authenticated work
+/// file. A missing envelope for an existing file is a recovery error.
+pub fn openCipher(alloc: std.mem.Allocator, io: std.Io, root: []const u8, protected_path: []const u8, managed: local.common_directory_key.Managed) !Cipher {
+    const key_path = try std.fs.path.join(alloc, &.{ root, key_name });
+    defer alloc.free(key_path);
+    const binding: record.Identity = .{ .scope = key_domain, .key = managed.owner, .revision = 1 };
+    const existing = native.readFileAlloc(alloc, io, key_path, max_key_bytes) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (existing) |bytes| {
+        defer alloc.free(bytes);
+        return unpack(alloc, managed.provider, binding, bytes);
+    }
+    if (try present(io, protected_path)) return error.InvalidRestoreSourceCheckpoint;
+    const selected = managed.required_wal_cipher orelse managed.wal_cipher orelse .xchacha20_poly1305;
+    var cipher = try Cipher.createWithSuite(io, if (selected == .aes256_gcm) .aes256_gcm else .xchacha20_poly1305);
+    errdefer cipher.deinit();
+    var secret: [key_payload_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &secret);
+    secret[0] = if (cipher.suite == .aes256_gcm) 2 else 1;
+    secret[1..17].* = cipher.file_id;
+    secret[17..49].* = cipher.key;
+    const sealed = try record.seal(alloc, io, managed.provider, binding, &secret);
+    defer alloc.free(sealed);
+    const proposed = try std.fs.path.join(alloc, &.{ root, key_name ++ ".next" });
+    defer alloc.free(proposed);
+    _ = try native.writeFileDurable(io, proposed, sealed);
+    try std.Io.Dir.rename(.cwd(), proposed, .cwd(), key_path, io);
+    try fs.syncDirPortable(io, root);
+    return cipher;
+}
+
+pub fn requireUnprotected(alloc: std.mem.Allocator, io: std.Io, root: []const u8, protected_path: []const u8) !void {
+    const key_path = try std.fs.path.join(alloc, &.{ root, key_name });
+    defer alloc.free(key_path);
+    if (try present(io, key_path) or try present(io, protected_path)) return error.LsmDirectoryKeyRequired;
+}
+
+fn present(io: std.Io, path: []const u8) !bool {
+    _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
+fn unpack(alloc: std.mem.Allocator, provider: record.KeyProvider, binding: record.Identity, bytes: []const u8) !Cipher {
+    var secret = try record.open(alloc, provider, binding, bytes);
+    defer secret.deinit(alloc);
+    if (secret.bytes.len != key_payload_bytes) return error.InvalidRestoreSourceCheckpoint;
+    return .{ .file_id = secret.bytes[1..17].*, .key = secret.bytes[17..49].*, .suite = switch (secret.bytes[0]) {
+        1 => .xchacha20_poly1305,
+        2 => .aes256_gcm,
+        else => return error.InvalidRestoreSourceCheckpoint,
+    } };
+}
+
 pub const Spool = struct {
     file: std.Io.File,
     io: std.Io,
@@ -49,66 +107,19 @@ pub const Spool = struct {
     cached_block: ?u64 = null,
 
     pub fn open(alloc: std.mem.Allocator, io: std.Io, root: []const u8, total: u64, key: ?local.common_directory_key.Managed) !Spool {
-        const key_path = try std.fs.path.join(alloc, &.{ root, key_name });
-        defer alloc.free(key_path);
-        const raw_key = native.readFileAlloc(alloc, io, key_path, max_key_bytes) catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => return err,
-        };
-        defer if (raw_key) |bytes| alloc.free(bytes);
-        if (key == null) {
-            if (raw_key != null) return error.LsmDirectoryKeyRequired;
-            const protected_path = try std.fs.path.join(alloc, &.{ root, "source.afb.enc" });
-            defer alloc.free(protected_path);
-            if (std.Io.Dir.cwd().statFile(io, protected_path, .{})) |_| return error.LsmDirectoryKeyRequired else |err| switch (err) {
-                error.FileNotFound => {},
-                else => return err,
-            }
-        }
         const path = try std.fs.path.join(alloc, &.{ root, if (key == null) "source.afb" else "source.afb.enc" });
         defer alloc.free(path);
-        var cipher: ?Cipher = null;
+        var cipher: ?Cipher = if (key) |managed| try openCipher(alloc, io, root, path, managed) else unprotected: {
+            const protected_path = try std.fs.path.join(alloc, &.{ root, "source.afb.enc" });
+            defer alloc.free(protected_path);
+            try requireUnprotected(alloc, io, root, protected_path);
+            break :unprotected null;
+        };
         errdefer if (cipher) |*value| value.deinit();
-        if (key) |managed| {
-            const binding: record.Identity = .{ .scope = key_domain, .key = managed.owner, .revision = 1 };
-            cipher = if (raw_key) |bytes| try unpack(alloc, managed.provider, binding, bytes) else created: {
-                if (std.Io.Dir.cwd().statFile(io, path, .{})) |_| return error.InvalidRestoreSourceCheckpoint else |err| switch (err) {
-                    error.FileNotFound => {},
-                    else => return err,
-                }
-                const selected = managed.required_wal_cipher orelse managed.wal_cipher orelse .xchacha20_poly1305;
-                var new = try Cipher.createWithSuite(io, if (selected == .aes256_gcm) .aes256_gcm else .xchacha20_poly1305);
-                errdefer new.deinit();
-                var secret: [key_payload_bytes]u8 = undefined;
-                defer std.crypto.secureZero(u8, &secret);
-                secret[0] = if (new.suite == .aes256_gcm) 2 else 1;
-                secret[1..17].* = new.file_id;
-                secret[17..49].* = new.key;
-                const sealed = try record.seal(alloc, io, managed.provider, binding, &secret);
-                defer alloc.free(sealed);
-                const proposed = try std.fs.path.join(alloc, &.{ root, key_name ++ ".next" });
-                defer alloc.free(proposed);
-                _ = try native.writeFileDurable(io, proposed, sealed);
-                try std.Io.Dir.rename(.cwd(), proposed, .cwd(), key_path, io);
-                try fs.syncDirPortable(io, root);
-                break :created new;
-            };
-        }
         const buffer = if (key != null) try alloc.create(Buffer) else null;
         errdefer if (buffer) |owned| alloc.destroy(owned);
         const file = try fs.createFilePortable(io, path, .{ .read = true, .truncate = false, .permissions = .fromMode(0o600) });
         return .{ .file = file, .io = io, .total = total, .alloc = alloc, .cipher = cipher, .buffer = buffer };
-    }
-
-    fn unpack(alloc: std.mem.Allocator, provider: record.KeyProvider, binding: record.Identity, bytes: []const u8) !Cipher {
-        var secret = try record.open(alloc, provider, binding, bytes);
-        defer secret.deinit(alloc);
-        if (secret.bytes.len != key_payload_bytes) return error.InvalidRestoreSourceCheckpoint;
-        return .{ .file_id = secret.bytes[1..17].*, .key = secret.bytes[17..49].*, .suite = switch (secret.bytes[0]) {
-            1 => .xchacha20_poly1305,
-            2 => .aes256_gcm,
-            else => return error.InvalidRestoreSourceCheckpoint,
-        } };
     }
 
     pub fn deinit(self: *Spool) void {
