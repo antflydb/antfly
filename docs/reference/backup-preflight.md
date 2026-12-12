@@ -126,6 +126,13 @@ to absent or plaintext shards. It counts primary documents and relational
 rows in the inventory. Retained secondary indexes and artifacts still need
 restore verification before the recovered table serves traffic.
 
+A complete scan with the native-primary arguments reports
+`source.native_primary_protection`, which lists each authenticated shard's
+`group_id`, `wrapping_key_id`, and `envelope_sha256`. For AFE input it also
+reports `source.archive_protection`, including the wrapping key, archive
+cipher, stream ID, and SHA-256 and size of the exact ciphertext. The existing
+`source.sha256` still identifies the inner source. Incomplete scans return null for both key evidence fields.
+
 ### Verify a retained encrypted archive
 
 Run this check under the recovery identity for each retained copy.
@@ -161,7 +168,7 @@ inventory or absolute), `format` (`aflite`, `afe`, `managed_afe`, `directory_key
 `directory_primary_checkpoint`, `directory_wal_segment`, `directory_manifest_artifact`,
 `directory_index_artifact`, `raft_cohort_snapshot`, `raft_cohort_selection`,
 `raft_rotation_capture`, `raft_physical_generation`, `raft_ordinary_state`,
-`raft_managed_primary` or `native_repository`), and the lowercase
+`raft_managed_primary`, `native_primary_afe` or `native_repository`), and the lowercase
 `sha256` recorded when the copy
 entered retention. Keep the catalog
 and its digests independently of the files being checked. For a retained
@@ -192,6 +199,19 @@ A single directory envelope can be checked directly with
 `antfly storage verify-directory-key <directory.key> <owner-id> <keyring>`.
 The JSON report includes the authenticated store ID, wrapping key ID, index
 format and digest of the exact envelope bytes.
+
+For an AFE export of managed native primaries, use `native_primary_afe`.
+Pin the exact ciphertext digest in `sha256` and supply
+`native_primary_owners` as an array of `{"group_id":9,"owner":"recorded-owner"}`
+bindings from the catalog. Use `--archive-keyring` for the export wrapper
+and `--directory-keyring` for the primary envelopes, or select independent
+named keyrings with `recovery_profile` and `primary_recovery_profile`.
+Provide private encrypted scratch through `--staging-dir`. One authenticated
+inspection checks the archive and every recorded primary. A match on either
+layer returns exit 1. An incomplete scan or mismatched digest returns exit 2.
+This entry covers wrapping keys for the archive and native primaries. Account
+for other components in the retirement inventory. Cipher retirement requires
+separate evidence for the physical formats inside the archive.
 
 For a signed `native_repository` copy, set `path` to the local repository
 directory and `sha256` to the retained manifest digest. Set `policy` and

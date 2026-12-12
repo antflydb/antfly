@@ -102,12 +102,28 @@ pub const FileProtection = struct {
     wrapping_key_id: []const u8,
     cipher: []const u8,
 };
+pub const NativePrimaryProtection = struct {
+    group_id: u64,
+    wrapping_key_id: []const u8,
+    envelope_sha256: Digest,
+};
+
+pub const ArchiveProtection = struct {
+    ciphertext_sha256: Digest,
+    ciphertext_size_bytes: u64,
+    stream_id: [32]u8,
+    wrapping_key_id: []const u8,
+    cipher: []const u8,
+};
+
 pub const Report = struct {
     allocator: Allocator,
     format: []const u8 = "unknown",
     format_version: u32 = 0,
     encrypted_lite: bool = false,
     file_protection: ?FileProtection = null,
+    archive_protection: ?ArchiveProtection = null,
+    native_primary_protection: std.ArrayList(NativePrimaryProtection) = .empty,
     source_sha256: ?Digest = null,
     source_bytes: u64 = 0,
     catalog_source: ?[]const u8 = null,
@@ -134,6 +150,9 @@ pub const Report = struct {
         }
         self.requirements.deinit(self.allocator);
         if (self.file_protection) |p| self.allocator.free(p.wrapping_key_id);
+        if (self.archive_protection) |p| self.allocator.free(p.wrapping_key_id);
+        for (self.native_primary_protection.items) |p| self.allocator.free(p.wrapping_key_id);
+        self.native_primary_protection.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -194,6 +213,11 @@ pub const Report = struct {
                     .wrapping_key_id = p.wrapping_key_id,
                     .cipher = p.cipher,
                 } else null,
+                .archive_protection = if (self.scan_complete) self.archive_protection else null,
+                .native_primary_protection = if (self.scan_complete and self.native_primary_protection.items.len != 0)
+                    self.native_primary_protection.items
+                else
+                    null,
                 .catalog_source = self.catalog_source,
                 .catalog_sha256 = if (self.catalog_sha256) |*d| d[0..] else null,
                 .format = self.format,

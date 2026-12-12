@@ -5915,7 +5915,10 @@ Antfly restore job identity and the verified archive identity in status.
 Retain the captured directory owner for every protected shard alongside
 the immutable archive identity in the trusted recovery catalog. The
 operator supplies those bindings when verifying the retained native
-primary with its mounted recovery keyring.
+primary with its mounted recovery keyring. A retained native AFE audit
+authenticates the archive digest and checks both its outer wrapping key
+and its protected primary envelopes in one inspection.
+[Native primary retirement evidence](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 Use the provisioned volume and snapshot identities to check the effective
 KMS policy. A StorageClass change for an existing cluster requires
 replacement storage and a verified recovery.

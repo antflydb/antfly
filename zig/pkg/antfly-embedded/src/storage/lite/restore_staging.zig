@@ -172,7 +172,10 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
     if (n == magic.len and std.mem.eql(u8, &magic, encryption.magic)) {
         const path = options.archive_keyring orelse return error.BackupKeyRequired;
         var keys: @import("../../common/secret_keyring.zig").Keyring = .{ .alloc = allocator, .io = io, .path = path };
-        var opened = encryption.IndexedFile.initWithCachePolicy(allocator, io, source, keys.provider(), options.max_input_bytes, options.max_expanded_bytes, options.cancellation, .retain_small_body) catch |err| {
+        var opened = (if (options.native_primary_keys != null)
+            encryption.IndexedFile.initForKeyInspection(allocator, io, source, keys.provider(), options.max_input_bytes, options.max_expanded_bytes, options.cancellation)
+        else
+            encryption.IndexedFile.initWithCachePolicy(allocator, io, source, keys.provider(), options.max_input_bytes, options.max_expanded_bytes, options.cancellation, .retain_small_body)) catch |err| {
             report.failure_code = switch (err) {
                 error.Unavailable => "backup_key_unavailable",
                 error.CorruptInput, error.EndOfStream => "encrypted_input_invalid",
@@ -187,6 +190,13 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
         stores.options.staging_dir = options.staging_dir orelse ".";
         try inspectAfb(allocator, io, input_path, backup_codec.FileReader.initEncrypted(&opened), digest, stores.options, &stores, report);
         try opened.checkUnchanged();
+        if (opened.key_evidence) |evidence| report.archive_protection = .{
+            .ciphertext_sha256 = std.fmt.bytesToHex(evidence.ciphertext.sha256, .lower),
+            .ciphertext_size_bytes = evidence.ciphertext.size_bytes,
+            .stream_id = evidence.stream_id,
+            .wrapping_key_id = try allocator.dupe(u8, evidence.wrapping_key_id),
+            .cipher = evidence.cipher.name(),
+        };
         try finishInspection(io, input_path, initial, digest, report);
         return;
     }
@@ -378,6 +388,7 @@ fn inspectAfb(allocator: Allocator, io: std.Io, input_path: []const u8, archive:
                 try stores.inspectNativeShard(path, .{
                     .indexes_json = manifest.indexes_json,
                     .native_primary_owner = expected_owner,
+                    .native_group_id = shard.group_id,
                 });
             }
             if (native_owners) |*owners| {
@@ -432,6 +443,7 @@ fn preflightFileDigest(io: std.Io, source: std.Io.File, size: u64, options: pref
 /// gets its own selector/model scope so names cannot leak between tables.
 pub const InspectionCatalogs = struct {
     native_primary_owner: ?[]const u8 = null,
+    native_group_id: ?u64 = null,
     indexes_json: []const u8 = "",
     replication_sources_json: []const u8 = "",
 };
@@ -551,6 +563,19 @@ pub const StoreInspection = struct {
         };
         defer store.close();
         try self.inspectNativeStore(&store, catalogs);
+        if (managed) {
+            const group_id = catalogs.native_group_id orelse return error.InvalidNativePrimaryOwners;
+            // The read mount has authenticated these exact envelope bytes.
+            const envelope = backend.backend.directory_key_envelope orelse return error.NativeCheckpointKeyInvalid;
+            const view = try @import("../../common/secret_record.zig").decode(envelope);
+            const key_id = try a.dupe(u8, view.key_id);
+            errdefer a.free(key_id);
+            try self.report.native_primary_protection.append(a, .{
+                .group_id = group_id,
+                .wrapping_key_id = key_id,
+                .envelope_sha256 = preflight.hash(envelope),
+            });
+        }
     }
 
     fn inspectLogicalShard(self: *StoreInspection, path: []const u8, catalogs: InspectionCatalogs) !bool {
@@ -2359,7 +2384,11 @@ test "backup preflight requires the trusted owner and key for a managed native p
     try std.testing.expectError(error.NativeCheckpointKeyUnavailable, stores.inspectNativeShard(snapshot, .{ .native_primary_owner = expected }));
     try std.testing.expectEqual(@as(u64, 0), report.documents);
     try tmp.dir.writeFile(io, .{ .sub_path = "keyring.json", .data = key_json });
-    try stores.inspectNativeShard(snapshot, .{ .native_primary_owner = expected });
+    try stores.inspectNativeShard(snapshot, .{ .native_primary_owner = expected, .native_group_id = 9 });
+    try std.testing.expectEqual(@as(usize, 1), report.native_primary_protection.items.len);
+    const receipt = report.native_primary_protection.items[0];
+    try std.testing.expectEqual(@as(u64, 9), receipt.group_id);
+    try std.testing.expectEqualStrings("primary", receipt.wrapping_key_id);
     try std.testing.expectEqual(@as(u64, 1), report.shards);
     try std.testing.expectEqual(@as(u64, 1), report.documents);
 }

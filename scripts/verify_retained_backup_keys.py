@@ -89,6 +89,7 @@ RAFT_CAPTURE_FILES = (
 )
 
 
+NATIVE_PRIMARY_AFE_FORMAT = "native_primary_afe"
 PLAIN_AFE_PAYLOADS = frozenset({"embedded", "other"})
 
 
@@ -97,6 +98,26 @@ def unique_fields(pairs):
     if len(fields) != len(pairs):
         raise ValueError("repeated JSON field")
     return fields
+
+
+def native_primary_owner_groups(shards):
+    if not isinstance(shards, list) or not shards:
+        raise ValueError("native primary archive requires owner bindings")
+    groups = set()
+    for shard in shards:
+        if (
+            not isinstance(shard, dict)
+            or shard.keys() != {"group_id", "owner"}
+            or type(shard["group_id"]) is not int
+            or not 0 < shard["group_id"] < 2**64
+            or shard["group_id"] in groups
+            or not isinstance(shard["owner"], str)
+            or not shard["owner"]
+            or "\x00" in shard["owner"]
+        ):
+            raise ValueError("invalid native primary owner binding")
+        groups.add(shard["group_id"])
+    return groups
 
 
 def managed_table_inventory(copy):
@@ -151,6 +172,7 @@ def inventory(raw):
             *RAFT_DIRECTORY_FORMATS,
             MANAGED_PRIMARY_FORMAT,
             "managed_afe",
+            NATIVE_PRIMARY_AFE_FORMAT,
             "native_repository",
         ) or not re.fullmatch("[0-9a-f]{64}", copy["sha256"]):
             raise ValueError(f"invalid format or SHA-256 at index {i}")
@@ -176,6 +198,7 @@ def inventory(raw):
                 *RAFT_DIRECTORY_FORMATS,
             ),
             "field_recovery_profile": (PHYSICAL_FORMAT, MANAGED_PRIMARY_FORMAT),
+            "primary_recovery_profile": (NATIVE_PRIMARY_AFE_FORMAT,),
         }.items():
             if key in copy and (
                 fmt not in formats
@@ -188,6 +211,10 @@ def inventory(raw):
             if copy["disposition"] != "destroyed" or "recovery_profile" in copy:
                 raise ValueError(f"invalid destruction disposition at index {i}")
             continue
+        if fmt == NATIVE_PRIMARY_AFE_FORMAT:
+            native_primary_owner_groups(copy.get("native_primary_owners"))
+        elif "native_primary_owners" in copy:
+            raise ValueError(f"unexpected native primary owner bindings at index {i}")
         profile = copy.get("recovery_profile")
         if "recovery_profile" in copy and (
             not isinstance(profile, str) or not profile.strip()
@@ -1469,11 +1496,122 @@ def verify_physical_generation(
     }
 
 
+def verify_native_primary_archive(copy, args, source, verified_sources):
+    # A cipher audit also needs the historical formats of physical runs,
+    # catalogs, and projections.
+    if getattr(args, "retiring_archive_ciphers", ()):
+        return {"status": "unverified", "reason": "archive_cipher_unverified"}
+
+    def select_ring(profile_field, default):
+        name = copy.get(profile_field)
+        return args.keyring_profiles.get(name, {}).get("keyring") if name else default
+
+    archive_ring = select_ring("recovery_profile", args.archive_keyring)
+    primary_ring = select_ring("primary_recovery_profile", args.directory_keyring)
+    if archive_ring is None or primary_ring is None or args.staging_dir is None:
+        return {"status": "unverified", "reason": "missing_recovery_configuration"}
+
+    try:
+        initial = source.stat()
+        if not stat.S_ISREG(initial.st_mode):
+            return {"status": "unverified", "reason": "invalid_source_type"}
+        size = initial.st_size
+        if args.max_input_bytes is not None and size > args.max_input_bytes:
+            return {"status": "unverified", "reason": "input_limit_exceeded"}
+        observed = [
+            (source, file_generation(initial)),
+            recovery_generation(Path(archive_ring)),
+            recovery_generation(Path(primary_ring)),
+        ]
+        if "recovery_profile" in copy or "primary_recovery_profile" in copy:
+            observed.append(args.keyring_profiles_generation)
+        expected_groups = native_primary_owner_groups(copy["native_primary_owners"])
+        with tempfile.TemporaryDirectory(dir=args.staging_dir) as scratch:
+            owner_path = Path(scratch) / "owners.json"
+            owner_path.write_text(
+                json.dumps({"version": 1, "shards": copy["native_primary_owners"]}),
+                encoding="utf-8",
+            )
+            command = [
+                args.antfly,
+                "--no-agent",
+                "backup",
+                "inspect",
+                "--input",
+                source,
+                "--keyring",
+                archive_ring,
+                "--native-primary-keyring",
+                primary_ring,
+                "--native-primary-owners",
+                owner_path,
+                "--staging-dir",
+                scratch,
+            ]
+            append_limits(command, args)
+            report = native_report(command, args.timeout)
+        if not current_generations(observed):
+            return {"status": "unverified", "reason": "source_changed"}
+        if report["completeness"]["scan_complete"] is not True:
+            return {"status": "unverified", "reason": "incomplete_scan"}
+        inspected = report["source"]
+        if inspected["format"] != "native":
+            return {"status": "unverified", "reason": "unexpected_format"}
+        archive = inspected["archive_protection"]
+        if (
+            archive["ciphertext_sha256"] != copy["sha256"]
+            or archive["ciphertext_size_bytes"] != size
+        ):
+            return {"status": "unverified", "reason": "digest_mismatch"}
+        key, stream = archive["wrapping_key_id"], archive["stream_id"]
+        cipher = archive["cipher"]
+        if (
+            not isinstance(key, str)
+            or not key
+            or not re.fullmatch("[0-9a-f]{32}", stream)
+            or cipher not in ARCHIVE_CIPHERS
+        ):
+            raise ValueError("invalid authenticated archive identity")
+        primaries = inspected["native_primary_protection"]
+        seen = set()
+        for primary in primaries:
+            group, primary_key = primary["group_id"], primary["wrapping_key_id"]
+            if (
+                type(group) is not int
+                or group in seen
+                or not isinstance(primary_key, str)
+                or not primary_key
+                or not re.fullmatch("[0-9a-f]{64}", primary["envelope_sha256"])
+            ):
+                raise ValueError("invalid authenticated primary identity")
+            seen.add(group)
+        if seen != expected_groups:
+            return {
+                "status": "unverified",
+                "reason": "incomplete_native_primary_inventory",
+            }
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return {"status": "unverified", "reason": "verification_failed"}
+    verified_sources[copy["ref"]] = observed
+    return {
+        **retirement_result(
+            args, [key, *(p["wrapping_key_id"] for p in primaries)], ()
+        ),
+        "scope": "archive_and_native_primary_wrapping_keys",
+        "wrapping_key_id": key,
+        "object_id": stream,
+        "archive_cipher": cipher,
+        "native_primaries": primaries,
+    }
+
+
 def verify(copy, args, verified_sources, blob_reports=None):
     fmt = copy["format"]
     source_path = args.inventory.parent / copy["path"]
     if copy.get("disposition") == "destroyed":
         return verify_destruction(copy, args, source_path, verified_sources)
+    if fmt == NATIVE_PRIMARY_AFE_FORMAT:
+        return verify_native_primary_archive(copy, args, source_path, verified_sources)
     if fmt == "native_repository":
         if blob_reports is None:
             blob_reports = {}
@@ -1691,6 +1829,7 @@ def mark_unverified(result, reason):
             "expected_sha256",
             "recovery_profile",
             "transfer_recovery_profile",
+            "primary_recovery_profile",
         )
         if field in result
     }
@@ -2158,6 +2297,7 @@ def main(argv=None):
                     "recovery_profile",
                     "transfer_recovery_profile",
                     "field_recovery_profile",
+                    "primary_recovery_profile",
                 )
                 if field in c
             },

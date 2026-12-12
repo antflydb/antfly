@@ -565,10 +565,17 @@ fn transferFrames(alloc: Allocator, header: *const Header, input: *std.Io.Reader
 pub const IndexedFile = struct {
     pub const CachePolicy = enum { sparse, retain_small_body };
     pub const CiphertextIdentity = struct { size_bytes: u64, sha256: [32]u8 };
+    pub const KeyEvidence = struct {
+        ciphertext: CiphertextIdentity,
+        stream_id: [32]u8,
+        wrapping_key_id: []u8,
+        cipher: Cipher,
+    };
     const ScanOptions = struct {
         cache: CachePolicy = .sparse,
         digest_without_manifest: bool = true,
         expected_ciphertext: ?CiphertextIdentity = null,
+        capture_key_evidence: bool = false,
     };
     const resident_limit = 2 * 1024 * 1024;
     const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -589,6 +596,7 @@ pub const IndexedFile = struct {
     manifest: record.SecretBytes,
     size: u64 = 0,
     sha256: ?[32]u8 = null,
+    key_evidence: ?KeyEvidence = null,
     groups: std.ArrayList(Group) = .empty,
     cache: []u8 = &.{},
     cached_group: ?usize = null,
@@ -638,6 +646,15 @@ pub const IndexedFile = struct {
         return scan(alloc, io, file, provider, max_wire, max_plain, cancellation, .{ .cache = policy });
     }
 
+    /// Offline inspection binds key evidence to the exact ciphertext during
+    /// the authenticated frame scan. The caller holds the shared file lock.
+    pub fn initForKeyInspection(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64, cancellation: @import("antfly_cancellation").CancellationToken) !IndexedFile {
+        return scan(alloc, io, file, provider, max_wire, max_plain, cancellation, .{
+            .cache = .retain_small_body,
+            .capture_key_evidence = true,
+        });
+    }
+
     fn scan(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64, cancellation: @import("antfly_cancellation").CancellationToken, options: ScanOptions) !IndexedFile {
         try cancellation.check();
         const stat = try file.stat(io);
@@ -650,9 +667,11 @@ pub const IndexedFile = struct {
         var reader = file.reader(io, &io_buf);
         var hash_buf: [64]u8 = undefined;
         var hashed = std.Io.Reader.Hashed(Sha256).init(&reader.interface, .init(.{}), &hash_buf);
-        const input = if (options.expected_ciphertext != null) &hashed.reader else &reader.interface;
-        var header = try Header.read(alloc, provider, input, null);
+        const input = if (options.expected_ciphertext != null or options.capture_key_evidence) &hashed.reader else &reader.interface;
+        var wrapping_key_id: []u8 = undefined;
+        var header = try Header.read(alloc, provider, input, if (options.capture_key_evidence) &wrapping_key_id else null);
         errdefer header.key.deinit(alloc);
+        errdefer if (options.capture_key_evidence) alloc.free(wrapping_key_id);
         var manifest = try readManifest(alloc, &header, input, null, max_plain);
         errdefer manifest.deinit(alloc);
         const frame_buffer = try alloc.alloc(u8, chunk_bytes);
@@ -716,6 +735,12 @@ pub const IndexedFile = struct {
             if (!std.crypto.timing_safe.eql([32]u8, expected.sha256, hashed.hasher.finalResult()))
                 return error.BackupArtifactIntegrityMismatch;
         }
+        if (options.capture_key_evidence) self.key_evidence = .{
+            .ciphertext = .{ .size_bytes = stat.size, .sha256 = hashed.hasher.finalResult() },
+            .stream_id = std.fmt.bytesToHex(header.prefix[magic.len + 2 ..].*, .lower),
+            .wrapping_key_id = wrapping_key_id,
+            .cipher = header.cipher,
+        };
         if (body_hash) |*hash| self.sha256 = hash.finalResult();
         if (self.resident == null) self.cache = try alloc.alloc(u8, max_group);
         return self;
@@ -726,6 +751,7 @@ pub const IndexedFile = struct {
         self.header.key.deinit(self.alloc);
         self.epoch.clear();
         self.manifest.deinit(self.alloc);
+        if (self.key_evidence) |evidence| self.alloc.free(evidence.wrapping_key_id);
         if (self.resident) |*body| body.deinit(self.alloc);
         std.crypto.secureZero(u8, self.cache);
         self.alloc.free(self.cache);

@@ -3768,6 +3768,65 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 assert inspection["completeness"]["counts_complete"], inspection
                 assert inspection["inventory"]["shards"] == 1, inspection
                 assert inspection["inventory"]["documents"] == 1, inspection
+                wrapping = inspection["source"]["archive_protection"]
+                ciphertext_sha256 = hashlib.sha256(exported.read_bytes()).hexdigest()
+                assert wrapping["ciphertext_sha256"] == ciphertext_sha256
+                assert wrapping["ciphertext_size_bytes"] == exported.stat().st_size
+                assert wrapping["wrapping_key_id"] == "inspection"
+                (primary,) = inspection["source"]["native_primary_protection"]
+                assert primary == {
+                    "group_id": shard["group_id"],
+                    "wrapping_key_id": "journal",
+                    "envelope_sha256": hashlib.sha256(archived_envelope).hexdigest(),
+                }, inspection
+
+                inventory = cluster.root / "native-primary-retention.json"
+                inventory.write_text(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "copies": [
+                                {
+                                    "ref": "retained-native:1",
+                                    "format": "native_primary_afe",
+                                    "path": exported.name,
+                                    "sha256": ciphertext_sha256,
+                                    "native_primary_owners": [
+                                        {
+                                            "group_id": shard["group_id"],
+                                            "owner": archive_owner,
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    )
+                )
+                audit = subprocess.run(
+                    [
+                        sys.executable,
+                        REPO_ROOT.parent / "scripts" / "verify_retained_backup_keys.py",
+                        inventory,
+                        "--antfly",
+                        binary,
+                        "--staging-dir",
+                        cluster.root,
+                        "--archive-keyring",
+                        transport_key,
+                        "--directory-keyring",
+                        primary_ring,
+                        "--retiring-key",
+                        "journal",
+                    ],
+                    cwd=cluster.root,
+                    capture_output=True,
+                    timeout=30,
+                )
+                assert audit.returncode == 1, audit.stdout.decode(errors="replace")
+                (retained,) = json.loads(audit.stdout)["copies"]
+                assert retained["status"] == "requires_key", retained
+                assert retained["scope"] == "archive_and_native_primary_wrapping_keys"
+                assert retained["native_primaries"] == [primary], retained
 
             for index, stores in enumerate(primary_stores):
                 process = cluster.data_procs[index]

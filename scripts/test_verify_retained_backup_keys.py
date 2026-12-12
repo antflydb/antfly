@@ -2642,3 +2642,123 @@ def test_ordinary_raft_retirement_checks_wal_apply_and_snapshots(
     assert retention.main(args) == exit_code
     result = json.loads(capsys.readouterr().out)["copies"][0]
     assert result.get("reason", result["status"]) == expected
+
+
+@pytest.mark.parametrize(
+    ("receipt_change", "exit_code", "status", "reason"),
+    [
+        (None, 1, "requires_key", None),
+        ("missing_group", 2, "unverified", "incomplete_native_primary_inventory"),
+        ("digest_mismatch", 2, "unverified", "digest_mismatch"),
+        ("incomplete_scan", 2, "unverified", "incomplete_scan"),
+        ("cipher_audit", 2, "unverified", "archive_cipher_unverified"),
+        ("changed_keyring", 2, "unverified", "source_changed"),
+        ("unrelated_key", 0, "verified_other_key", None),
+    ],
+)
+def test_native_primary_archive_checks_inner_keys(
+    tmp_path, monkeypatch, capsys, receipt_change, exit_code, status, reason
+):
+    archive = tmp_path / "sealed.afe"
+    archive.write_bytes(b"test ciphertext")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    archive_ring = tmp_path / "archive-ring.json"
+    archive_ring.write_text("{}")
+    primary_ring = tmp_path / "primary-ring.json"
+    primary_ring.write_text("{}")
+    profiles = tmp_path / "profiles.json"
+    profiles.write_text(json.dumps({"primary": {"keyring": primary_ring.name}}))
+    bindings = [
+        {"group_id": 7, "owner": "voter-1/shard-7"},
+        {"group_id": 8, "owner": "voter-2/shard-8"},
+    ]
+    manifest = tmp_path / "inventory.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "copies": [
+                    {
+                        "ref": "archive/1",
+                        "path": archive.name,
+                        "format": "native_primary_afe",
+                        "sha256": digest,
+                        "native_primary_owners": bindings,
+                        "primary_recovery_profile": "primary",
+                    }
+                ],
+            }
+        )
+    )
+    calls = []
+
+    def scan(command, timeout):
+        calls.append(command)
+        assert command[2:4] == ["backup", "inspect"]
+        assert command[command.index("--keyring") + 1] == str(archive_ring)
+        assert (
+            Path(command[command.index("--native-primary-keyring") + 1]) == primary_ring
+        )
+        owner_path = command[command.index("--native-primary-owners") + 1]
+        assert json.loads(owner_path.read_text()) == {"version": 1, "shards": bindings}
+        if receipt_change == "changed_keyring":
+            primary_ring.write_text('{"changed":true}')
+        return {
+            "completeness": {"scan_complete": receipt_change != "incomplete_scan"},
+            "source": {
+                "format": "native",
+                "archive_protection": {
+                    "ciphertext_sha256": "00" * 32
+                    if receipt_change == "digest_mismatch"
+                    else digest,
+                    "ciphertext_size_bytes": archive.stat().st_size,
+                    "stream_id": "22" * 16,
+                    "wrapping_key_id": "outer",
+                    "cipher": "aes256-gcm",
+                },
+                "native_primary_protection": [
+                    {
+                        "group_id": 7,
+                        "wrapping_key_id": "inner-old",
+                        "envelope_sha256": "33" * 32,
+                    },
+                    *(
+                        []
+                        if receipt_change == "missing_group"
+                        else [
+                            {
+                                "group_id": 8,
+                                "wrapping_key_id": "inner-new",
+                                "envelope_sha256": "44" * 32,
+                            },
+                        ]
+                    ),
+                ],
+            },
+        }
+
+    monkeypatch.setattr(retention, "native_report", scan)
+    flags = [
+        str(manifest),
+        "--archive-keyring",
+        str(archive_ring),
+        "--staging-dir",
+        str(tmp_path),
+        "--keyring-profiles",
+        str(profiles),
+        "--retiring-key",
+        "unrelated" if receipt_change == "unrelated_key" else "inner-old",
+    ]
+    if receipt_change == "cipher_audit":
+        flags.extend(("--retiring-archive-cipher", "aes256-gcm"))
+    assert retention.main(flags) == exit_code
+    (copy,) = json.loads(capsys.readouterr().out)["copies"]
+    assert copy["status"] == status
+    assert copy.get("reason") == reason
+    assert len(calls) == (0 if receipt_change == "cipher_audit" else 1)
+    if status == "requires_key":
+        assert copy["wrapping_key_id"] == "outer"
+        assert [primary["wrapping_key_id"] for primary in copy["native_primaries"]] == [
+            "inner-old",
+            "inner-new",
+        ]
