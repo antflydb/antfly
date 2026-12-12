@@ -13,8 +13,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Nemotron 3 Diarization (NVIDIA streaming Sortformer) checkpoint
-//! configuration.
+//! Nemotron 3 Diarization and NVIDIA Sortformer checkpoint configuration.
+//!
+//! Both are Sortformer diarizers: an encoder, a speaker head and the
+//! Arrival-Order Speaker Cache. Nemotron 3 encodes with a rotary Transformer;
+//! streaming Sortformer (`diar_streaming_sortformer_4spk-v2` and `-v2.1`)
+//! with a FastConformer followed by a post-norm Transformer, configured by
+//! the `sortformer.*` metadata of its GGUF export (`sortformerFromMetadata`).
+//! The offline `diar_sortformer_4spk-v1` normalizes features over the whole
+//! recording, which streaming analysis cannot, and is not supported.
 //!
 //! Reads the Hugging Face `transformers` layout
 //! (`Nemotron3DiarizationForAudioFrameClassification`): a nested
@@ -67,6 +74,28 @@ pub const PostProcessing = struct {
 /// NVIDIA's NeMo-named GGUF export (fused QKV attention).
 pub const Layout = enum { transformers, nemo };
 
+/// The encoder in front of the shared speaker head and cache.
+pub const Encoder = enum { nemotron3, sortformer };
+
+/// Sortformer's encoder: a FastConformer (`hidden_size`,
+/// `intermediate_size`, `num_hidden_layers`, `num_attention_heads`) whose
+/// projection to `head_hidden_size` feeds a post-norm Transformer.
+pub const Sortformer = struct {
+    conv_kernel_size: u32 = 9,
+    subsampling_conv_channels: u32 = 256,
+    /// Scale the subsampled input by sqrt(hidden_size).
+    xscaling: bool = true,
+    use_bias: bool = true,
+    transformer_layers: u32 = 18,
+    transformer_inner_size: u32 = 768,
+    transformer_heads: u32 = 8,
+    /// Popped FIFO frames whose speaker probabilities sum below this
+    /// update the running silence embedding of the speaker cache.
+    silence_threshold: f32 = 0.2,
+    /// Set by the loader: whether the Transformer key projection has a bias.
+    key_bias: bool = true,
+};
+
 pub const ProfileName = enum {
     offline,
     low_latency,
@@ -81,6 +110,8 @@ pub const ProfileName = enum {
 pub const Config = struct {
     /// Set by the loader from the checkpoint's tensor names.
     layout: Layout = .transformers,
+    encoder: Encoder = .nemotron3,
+    sortformer: Sortformer = .{},
     // Encoder.
     hidden_size: u32 = 512,
     intermediate_size: u32 = 2048,
@@ -105,6 +136,8 @@ pub const Config = struct {
     // Streaming chunking; FIFO sizes are shared by every streaming mode.
     streaming_fifo_length: u32 = 264,
     streaming_update_period: u32 = 222,
+    /// Look-back frames fed again in streaming modes.
+    streaming_left_context: u32 = 0,
     low_latency: [2]u32 = .{ 9, 4 },
     very_low_latency: [2]u32 = .{ 6, 2 },
     ultra_low_latency: [2]u32 = .{ 3, 1 },
@@ -142,6 +175,7 @@ pub const Config = struct {
         return .{
             .chunk_length = sizes[0],
             .right_context = sizes[1],
+            .left_context = self.streaming_left_context,
             .fifo_length = self.streaming_fifo_length,
             .speaker_cache_update_period = self.streaming_update_period,
         };
@@ -153,7 +187,7 @@ pub const Config = struct {
 
     pub fn validate(self: Config) !void {
         if (self.hidden_size == 0 or self.num_attention_heads == 0 or self.hidden_size % self.num_attention_heads != 0 or
-            self.headDim() % 2 != 0 or self.num_hidden_layers == 0 or self.intermediate_size == 0 or self.num_mel_bins == 0 or
+            (self.encoder == .nemotron3 and self.headDim() % 2 != 0) or self.num_hidden_layers == 0 or self.intermediate_size == 0 or self.num_mel_bins == 0 or
             self.subsampling_factor == 0 or self.head_hidden_size == 0 or
             self.num_speakers == 0 or self.num_speakers > max_speakers or
             self.speaker_cache_length < self.num_speakers * (self.silence_frames_per_speaker + 1) or
@@ -161,6 +195,13 @@ pub const Config = struct {
             self.sampling_rate == 0 or self.n_fft == 0 or self.win_length < 2 or self.win_length > self.n_fft or
             self.hop_length == 0 or self.frameMs() == 0 or !std.math.isFinite(self.preemphasis))
             return error.InvalidNemotron3DiarizationConfig;
+        if (self.encoder == .sortformer) {
+            const sf = self.sortformer;
+            if (sf.conv_kernel_size % 2 == 0 or sf.subsampling_conv_channels == 0 or sf.transformer_layers == 0 or
+                sf.transformer_inner_size == 0 or sf.transformer_heads == 0 or self.head_hidden_size % sf.transformer_heads != 0 or
+                !std.math.isFinite(sf.silence_threshold) or !std.math.isPowerOfTwo(self.subsampling_factor))
+                return error.InvalidNemotron3DiarizationConfig;
+        }
         inline for (.{ "offline", "low_latency", "very_low_latency", "ultra_low_latency" }) |name| {
             const p = self.profile(@field(ProfileName, name));
             if (p.chunk_length == 0 or p.fifo_length == 0 or p.speaker_cache_update_period == 0) return error.InvalidNemotron3DiarizationConfig;
@@ -186,6 +227,115 @@ pub const default_post_processing: [4]PostProcessing = .{
 pub fn isNemotron3DiarizationModel(model_type: []const u8) bool {
     return std.mem.eql(u8, model_type, "nemotron3_diarization");
 }
+
+/// Sortformer defaults: NVIDIA's published streaming configurations (very
+/// high latency offline; low and ultra low latency streaming, FIFO 188,
+/// update period 144, cache 188). NVIDIA publishes nothing between low
+/// (6, 7) and ultra low (3, 1); very low latency (6, 2) is ours.
+fn sortformerDefaults() Config {
+    return .{
+        .encoder = .sortformer,
+        .num_hidden_layers = 17,
+        .num_mel_bins = 128,
+        .num_speakers = 4,
+        .speaker_cache_length = 188,
+        .silence_frames_per_speaker = 3,
+        .offline = .{ .chunk_length = 340, .right_context = 40, .left_context = 1, .fifo_length = 40, .speaker_cache_update_period = 300 },
+        .streaming_fifo_length = 188,
+        .streaming_update_period = 144,
+        .streaming_left_context = 1,
+        .low_latency = .{ 6, 7 },
+        .very_low_latency = .{ 6, 2 },
+        .ultra_low_latency = .{ 3, 1 },
+        .post_processing = @splat(.{}),
+    };
+}
+
+/// A Sortformer configuration from `sortformer.*` key/value metadata, as
+/// NVIDIA's GGUF export carries it. `lookup` answers `getU64(key)`,
+/// `getF32(key)`, `getBool(key)` and `getString(key)` with optionals, as
+/// the GGUF metadata view does.
+pub fn sortformerFromMetadata(lookup: anytype) !Config {
+    var config = sortformerDefaults();
+    if (lookup.getString("general.architecture")) |arch| if (!std.mem.eql(u8, arch, "sortformer")) return error.UnsupportedNemotron3DiarizationModel;
+    const fields = .{
+        .{ "sortformer.encoder.d_model", &config.hidden_size },
+        .{ "sortformer.encoder.n_layers", &config.num_hidden_layers },
+        .{ "sortformer.encoder.n_heads", &config.num_attention_heads },
+        .{ "sortformer.encoder.d_ff", &config.intermediate_size },
+        .{ "sortformer.encoder.conv_kernel_size", &config.sortformer.conv_kernel_size },
+        .{ "sortformer.encoder.subsampling_factor", &config.subsampling_factor },
+        .{ "sortformer.encoder.subsampling_conv_channels", &config.sortformer.subsampling_conv_channels },
+        .{ "sortformer.encoder.feat_in", &config.num_mel_bins },
+        .{ "sortformer.transformer.n_layers", &config.sortformer.transformer_layers },
+        .{ "sortformer.transformer.hidden_size", &config.head_hidden_size },
+        .{ "sortformer.transformer.inner_size", &config.sortformer.transformer_inner_size },
+        .{ "sortformer.transformer.n_heads", &config.sortformer.transformer_heads },
+        .{ "sortformer.num_speakers", &config.num_speakers },
+        .{ "sortformer.preprocessor.sample_rate", &config.sampling_rate },
+        .{ "sortformer.preprocessor.n_fft", &config.n_fft },
+        .{ "sortformer.scoring.spkcache_sil_frames_per_spk", &config.silence_frames_per_speaker },
+        .{ "sortformer.streaming.spkcache_len", &config.speaker_cache_length },
+        .{ "sortformer.streaming.chunk_left_context", &config.streaming_left_context },
+    };
+    inline for (fields) |field| if (lookup.getU64(field[0])) |value| {
+        field[1].* = std.math.cast(u32, value) orelse return error.InvalidNemotron3DiarizationConfig;
+    };
+    config.offline.left_context = config.streaming_left_context;
+    if (lookup.getBool("sortformer.encoder.xscaling")) |v| config.sortformer.xscaling = v;
+    if (lookup.getBool("sortformer.encoder.use_bias")) |v| config.sortformer.use_bias = v;
+    if (lookup.getBool("sortformer.transformer.pre_ln")) |pre_ln| if (pre_ln) return error.UnsupportedNemotron3DiarizationModel;
+    if (lookup.getString("sortformer.encoder.conv_norm")) |norm| if (!std.mem.eql(u8, norm, "batch_norm")) return error.UnsupportedNemotron3DiarizationModel;
+    if (lookup.getString("sortformer.encoder.att_context_style")) |style| if (!std.mem.eql(u8, style, "regular")) return error.UnsupportedNemotron3DiarizationModel;
+    // Per-recording feature normalization (v1) cannot stream.
+    if (lookup.getString("sortformer.preprocessor.normalize")) |norm| if (!std.mem.eql(u8, norm, "NA")) return error.UnsupportedNemotron3DiarizationModel;
+    if (lookup.getF32("sortformer.preprocessor.window_size")) |seconds| config.win_length = @intFromFloat(@round(seconds * @as(f32, @floatFromInt(config.sampling_rate))));
+    if (lookup.getF32("sortformer.preprocessor.window_stride")) |seconds| config.hop_length = @intFromFloat(@round(seconds * @as(f32, @floatFromInt(config.sampling_rate))));
+    if (lookup.getF32("sortformer.preprocessor.preemph")) |v| config.preemphasis = v;
+    if (lookup.getF32("sortformer.scoring.pred_score_threshold")) |v| config.prediction_score_threshold = v;
+    if (lookup.getF32("sortformer.scoring.scores_boost_latest")) |v| config.latest_frames_score_boost = v;
+    if (lookup.getF32("sortformer.scoring.sil_threshold")) |v| config.sortformer.silence_threshold = v;
+    if (lookup.getF32("sortformer.scoring.strong_boost_rate")) |v| config.strong_boost_rate = v;
+    if (lookup.getF32("sortformer.scoring.weak_boost_rate")) |v| config.weak_boost_rate = v;
+    if (lookup.getF32("sortformer.scoring.min_pos_scores_rate")) |v| config.min_positive_scores_rate = v;
+    try config.validate();
+    return config;
+}
+
+/// `sortformerFromMetadata` over a flat JSON object of GGUF metadata (the
+/// browser reads the GGUF header itself).
+pub fn sortformerFromMetadataJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Config {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidNemotron3DiarizationConfig;
+    return sortformerFromMetadata(JsonLookup{ .object = parsed.value.object });
+}
+
+pub const JsonLookup = struct {
+    object: std.json.ObjectMap,
+
+    pub fn getU64(self: JsonLookup, key: []const u8) ?u64 {
+        return switch (self.object.get(key) orelse return null) {
+            .integer => |v| std.math.cast(u64, v),
+            else => null,
+        };
+    }
+    pub fn getF32(self: JsonLookup, key: []const u8) ?f32 {
+        return jsonF32(self.object.get(key) orelse return null);
+    }
+    pub fn getBool(self: JsonLookup, key: []const u8) ?bool {
+        return switch (self.object.get(key) orelse return null) {
+            .bool => |v| v,
+            else => null,
+        };
+    }
+    pub fn getString(self: JsonLookup, key: []const u8) ?[]const u8 {
+        return switch (self.object.get(key) orelse return null) {
+            .string => |v| v,
+            else => null,
+        };
+    }
+};
 
 fn jsonU32(value: std.json.Value) ?u32 {
     return switch (value) {
@@ -228,6 +378,8 @@ pub fn parseConfig(allocator: std.mem.Allocator, json_bytes: []const u8, process
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidNemotron3DiarizationConfig;
     const root = parsed.value.object;
+    // GGUF metadata as a flat object (a Sortformer GGUF without config.json).
+    if (root.get("general.architecture") != null) return sortformerFromMetadata(JsonLookup{ .object = root });
     const model_type = switch (root.get("model_type") orelse return error.InvalidNemotron3DiarizationConfig) {
         .string => |s| s,
         else => return error.InvalidNemotron3DiarizationConfig,
@@ -391,4 +543,28 @@ test "nemotron3 diarization config rejects unsupported variants" {
         \\{"model_type":"nemotron3_diarization","audio_config":{},"head_config":{"num_speakers":9},"streaming_config":{"num_speakers":9}}
     ;
     try std.testing.expectError(error.InvalidNemotron3DiarizationConfig, parseConfig(a, too_many, null));
+}
+
+test "sortformer config reads GGUF metadata" {
+    const a = std.testing.allocator;
+    const v2 = try sortformerFromMetadataJson(a,
+        \\{"general.architecture":"sortformer","sortformer.encoder.d_model":512,"sortformer.encoder.n_layers":17,
+        \\ "sortformer.encoder.feat_in":128,"sortformer.encoder.xscaling":true,"sortformer.encoder.conv_norm":"batch_norm",
+        \\ "sortformer.transformer.pre_ln":false,"sortformer.transformer.hidden_size":192,"sortformer.num_speakers":4,
+        \\ "sortformer.preprocessor.window_size":0.025,"sortformer.preprocessor.window_stride":0.01,"sortformer.preprocessor.normalize":"NA",
+        \\ "sortformer.scoring.spkcache_sil_frames_per_spk":3,"sortformer.streaming.spkcache_len":188,"sortformer.streaming.chunk_left_context":1}
+    );
+    try std.testing.expectEqual(@as(u32, 17), v2.num_hidden_layers);
+    try std.testing.expectEqual(@as(u32, 400), v2.win_length);
+    try std.testing.expectEqual(@as(u32, 160), v2.hop_length);
+    const low = v2.profile(.low_latency);
+    try std.testing.expectEqual(@as(u32, 6), low.chunk_length);
+    try std.testing.expectEqual(@as(u32, 188), low.fifo_length);
+    try std.testing.expectEqual(@as(u32, 340), v2.profile(.offline).chunk_length);
+    try std.testing.expectError(error.UnsupportedNemotron3DiarizationModel, sortformerFromMetadataJson(a,
+        \\{"general.architecture":"sortformer","sortformer.transformer.pre_ln":true}
+    ));
+    try std.testing.expectError(error.UnsupportedNemotron3DiarizationModel, sortformerFromMetadataJson(a,
+        \\{"general.architecture":"sortformer","sortformer.preprocessor.normalize":"per_feature"}
+    ));
 }

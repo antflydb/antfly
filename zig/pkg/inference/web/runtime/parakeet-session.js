@@ -140,13 +140,26 @@ function parseGgufHeader(bytes, size) {
   const tensorCount = u64();
   const metadataCount = u64();
   let alignment = 32;
+  // Scalar metadata (strings, numbers, booleans); arrays are skipped.
+  const metadata = {};
+  const scalar = {
+    0: () => view.getUint8(pos), 1: () => view.getInt8(pos), 2: () => view.getUint16(pos, true), 3: () => view.getInt16(pos, true),
+    4: () => view.getUint32(pos, true), 5: () => view.getInt32(pos, true), 6: () => view.getFloat32(pos, true), 7: () => view.getUint8(pos) !== 0,
+    12: () => view.getFloat64(pos, true),
+  };
   for (let i = 0; i < metadataCount; i++) {
     const key = str();
     const type = u32();
     if (key === 'general.alignment' && type === 4) {
       alignment = u32();
       if (alignment === 0 || (alignment & (alignment - 1)) !== 0) throw new Error('Invalid GGUF alignment');
+      metadata[key] = alignment;
       continue;
+    }
+    if (type === 8) { metadata[key] = str(); continue; }
+    if (scalar[type]) {
+      if (pos + scalarSize[type] > bytes.length) throw new RangeError('truncated');
+      metadata[key] = scalar[type]();
     }
     skipValue(type);
   }
@@ -163,7 +176,7 @@ function parseGgufHeader(bytes, size) {
   }
   if (pos > bytes.length) throw new RangeError('truncated');
   const dataStart = Math.ceil(pos / alignment) * alignment;
-  return infos.map(({ name, dims, type, offset }) => {
+  const tensors = infos.map(({ name, dims, type, offset }) => {
     const block = GGUF_BLOCK[type];
     if (!block) throw new Error(`Unsupported GGUF tensor type ${type} for ${name}`);
     const count = checkShape(dims);
@@ -174,6 +187,8 @@ function parseGgufHeader(bytes, size) {
     }
     return { name, shape: [...dims].reverse(), type, offset: dataStart + offset, length };
   });
+  tensors.metadata = metadata;
+  return tensors;
 }
 
 async function readJson(source) {

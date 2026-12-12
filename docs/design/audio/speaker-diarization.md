@@ -225,9 +225,31 @@ Caveats:
 
 If Nemotron 3 fails qualification, the fallback is Streaming Sortformer v2.1,
 not CAM++. It has the same output shape (frame activities in arrival order),
-so nothing above the model changes. Its FastConformer encoder could reuse
-`parakeet.encoderForward`, `PositionCache`, `ConvolutionCache` and
-`ComputeBackend.relativeShiftAttention` almost directly.
+so nothing above the model changes.
+
+Streaming Sortformer is supported alongside Nemotron 3
+(`architectures/sortformer.zig`): v2 from NVIDIA's GGUF, v2.1 from
+`scripts/sortformer/export_gguf.py`. The offline v1 normalizes features over
+the whole recording, which streaming analysis cannot, and is not supported. Its FastConformer is Parakeet's encoder,
+split into subsampling (the cached embedding) and layers (the step), reading
+the checkpoint through a renaming tensor store. Three differences from
+Nemotron 3 live in the shared pipeline:
+
+- Logits come at 80 ms and are repeated to the 10 ms timeline; pooling
+  recovers them exactly.
+- There is no learned silence embedding. The speaker cache keeps NeMo's
+  running mean of popped frames whose probabilities sum below
+  `sil_threshold`.
+- The subsampler reads 7 feature frames past each side of a group, so the
+  live analyzer embeds with one group of context on each side and holds the
+  last group until the next push. Streaming is then exact against one pass.
+
+NeMo pre-encodes each streaming chunk from that chunk's features alone, so
+its embeddings near chunk edges see zero padding where Antfly's see the real
+neighbours. Given the same exact embeddings, NeMo and Antfly agree to 1e-5
+(F32) in every profile. Against NeMo as published, v2 agreed on every frame
+decision of the test clips and v2.1 at low latency differed on 1.5% of one
+clip's decisions.
 
 ## Design
 

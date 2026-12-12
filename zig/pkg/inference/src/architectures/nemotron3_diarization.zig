@@ -14,6 +14,8 @@
 // limitations under the License.
 
 //! Nemotron 3 Diarization (streaming Sortformer) over `ComputeBackend`.
+//! NVIDIA's Sortformer checkpoints (`config.encoder == .sortformer`) route
+//! to `sortformer.zig`, which shares the speaker cache and head contract.
 //!
 //! - Embedder: `subsampling_factor` consecutive log-mel frames stacked and
 //!   projected to the encoder width (one encoder frame per 80 ms).
@@ -34,6 +36,7 @@ const ops = @import("../ops/ops.zig");
 const CT = ops.CT;
 const ComputeBackend = ops.ComputeBackend;
 const model = @import("../models/nemotron3_diarization.zig");
+const sortformer = @import("sortformer.zig");
 
 pub const Config = model.Config;
 
@@ -162,6 +165,7 @@ const Weights = struct {
 /// Verify the checkpoint contains every tensor the forward reads, in the
 /// layout `config` names.
 pub fn validateWeights(config: Config, context: anytype, comptime contains: fn (@TypeOf(context), []const u8) bool) !void {
+    if (config.encoder == .sortformer) return sortformer.validateWeights(config, context, contains);
     const names = namesFor(config.layout);
     const Check = struct {
         fn pair(ctx: @TypeOf(context), pattern: []const u8, layer: usize, bias: bool) !void {
@@ -195,6 +199,7 @@ fn shapeI64(dims: anytype) [dims.len]i64 {
 /// Number of encoder frames for `frames` spectrogram frames: the last
 /// incomplete group is zero-padded.
 pub fn embedFrames(config: Config, frames: usize) usize {
+    if (config.encoder == .sortformer) return sortformer.embedFrames(config, frames);
     const factor: usize = config.subsampling_factor;
     return (frames + factor - 1) / factor;
 }
@@ -202,6 +207,7 @@ pub fn embedFrames(config: Config, frames: usize) usize {
 /// Stack and project time-major log-mel features `[frames, n_mels]` into
 /// host encoder embeddings `[embedFrames(frames), hidden]`. Caller frees.
 pub fn embed(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize) ![]f32 {
+    if (config.encoder == .sortformer) return sortformer.embed(cb, allocator, config, features, frames);
     const mels: usize = config.num_mel_bins;
     if (frames == 0 or features.len != frames * mels) return error.InvalidInputShape;
     const factor: usize = config.subsampling_factor;
@@ -221,6 +227,13 @@ pub fn embed(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Co
 /// The learned embedding that fills the reserved silence slots of a
 /// compressed speaker cache. Caller frees.
 pub fn silenceEmbedding(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config) ![]f32 {
+    // Sortformer learns no silence embedding: the speaker cache keeps a
+    // running mean of silent frames, starting from zero.
+    if (config.encoder == .sortformer) {
+        const zero = try allocator.alloc(f32, config.hidden_size);
+        @memset(zero, 0);
+        return zero;
+    }
     const tensor = try cb.getWeight(namesFor(config.layout).silence);
     defer cb.free(tensor);
     return cb.toFloat32(tensor, allocator);
@@ -231,6 +244,7 @@ pub fn silenceEmbedding(cb: *const ComputeBackend, allocator: std.mem.Allocator,
 /// speaker logits of every input frame at the spectrogram rate,
 /// `[rows * subsampling_factor, num_speakers]`, on the host. Caller frees.
 pub fn stepLogits(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, embeds: []const f32, rows: usize) ![]f32 {
+    if (config.encoder == .sortformer) return sortformer.stepLogits(cb, allocator, config, embeds, rows);
     const d: usize = config.hidden_size;
     if (rows == 0 or embeds.len != rows * d) return error.InvalidInputShape;
     var w = Weights{ .cb = cb, .names = namesFor(config.layout) };

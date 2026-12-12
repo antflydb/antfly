@@ -24,6 +24,9 @@ const platform = @import("antfly_platform");
 const c_file = @import("util/c_file.zig");
 const model_config = @import("models/nemotron3_diarization.zig");
 const arch = @import("architectures/nemotron3_diarization.zig");
+const sortformer = @import("architectures/sortformer.zig");
+const renamed_store = @import("models/renamed_tensor_store.zig");
+const gguf_metadata = @import("gguf/metadata.zig");
 const features_mod = @import("pipelines/parakeet_features.zig");
 const diarization = @import("pipelines/speaker_diarization.zig");
 const audio = @import("pipelines/audio.zig");
@@ -103,7 +106,11 @@ pub const Model = struct {
 
     /// Load `model.safetensors`, or else the directory's GGUF export.
     pub fn load(allocator: std.mem.Allocator, io: ?std.Io, model_dir: []const u8, backend: Backend) !Model {
-        const config = try loadConfig(allocator, model_dir);
+        // NVIDIA's Sortformer GGUF carries its configuration; it may come alone.
+        const config: ?Config = loadConfig(allocator, model_dir) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
         const weights_path = try weightsPathAlloc(allocator, model_dir);
         defer allocator.free(weights_path);
         return loadCheckpoint(allocator, io, config, weights_path, backend);
@@ -111,20 +118,24 @@ pub const Model = struct {
 
     /// Load a parsed configuration's checkpoint: the `transformers`
     /// safetensors file, or NVIDIA's GGUF export (`.gguf`), whose quantized
-    /// linears stay quantized where the backend runs them so.
-    pub fn loadCheckpoint(allocator: std.mem.Allocator, io: ?std.Io, parsed_config: Config, weights_path: []const u8, backend: Backend) !Model {
-        var config = parsed_config;
-        const tensor_store = if (std.mem.endsWith(u8, weights_path, ".gguf"))
+    /// linears stay quantized where the backend runs them so. Without a
+    /// configuration, the GGUF's Sortformer metadata supplies it.
+    pub fn loadCheckpoint(allocator: std.mem.Allocator, io: ?std.Io, parsed_config: ?Config, weights_path: []const u8, backend: Backend) !Model {
+        const raw_store = if (std.mem.endsWith(u8, weights_path, ".gguf"))
             (try tensor_store_mod.GgufStore.initAbsolute(allocator, weights_path)).tensorStore()
         else
             (try tensor_store_mod.SafetensorsStore.initAbsolute(allocator, weights_path)).tensorStore();
-        var source: ?tensor_store_mod.TensorStore = tensor_store;
+        var source: ?tensor_store_mod.TensorStore = raw_store;
         defer if (source) |store| store.deinit();
+        var config = parsed_config orelse blk: {
+            const file = raw_store.ggufFile() orelse return error.InvalidNemotron3DiarizationConfig;
+            break :blk try model_config.sortformerFromMetadata(gguf_metadata.View.init(file));
+        };
 
-        const names = try tensorNames(allocator, tensor_store);
+        const store_names = try tensorNames(allocator, raw_store);
         defer {
-            for (names) |name| allocator.free(name);
-            allocator.free(names);
+            for (store_names) |name| allocator.free(name);
+            allocator.free(store_names);
         }
         const Names = struct {
             fn contains(items: []const []const u8, required: []const u8) bool {
@@ -132,8 +143,27 @@ pub const Model = struct {
                 return false;
             }
         };
-        config.layout = arch.detectLayout(names, Names.contains);
-        try arch.validateWeights(config, names, Names.contains);
+        var tensor_store = raw_store;
+        var names = store_names;
+        var model_names: ?[][]const u8 = null;
+        defer if (model_names) |list| {
+            for (list) |name| allocator.free(name);
+            allocator.free(list);
+        };
+        if (config.encoder == .sortformer) {
+            // The FastConformer reads Parakeet's tensor names.
+            config.layout = .nemo;
+            config.sortformer.key_bias = sortformer.hasKeyBias(store_names, Names.contains);
+            try sortformer.validateWeights(config, store_names, Names.contains);
+            model_names = try sortformerModelNames(allocator, store_names);
+            names = model_names.?;
+            source = null;
+            tensor_store = try renamed_store.RenamedStore.init(allocator, raw_store, sortformer.storeName);
+            source = tensor_store;
+        } else {
+            config.layout = arch.detectLayout(names, Names.contains);
+            try arch.validateWeights(config, names, Names.contains);
+        }
         const opened = switch (backend) {
             .native => try openNative(allocator, io, tensor_store, &source, names),
             .metal => try openMetal(allocator, io, &source, names),
@@ -279,6 +309,21 @@ pub const Model = struct {
     }
 };
 
+/// The names Sortformer's forward reads, for every checkpoint tensor it uses.
+fn sortformerModelNames(allocator: std.mem.Allocator, store_names: []const []const u8) ![][]const u8 {
+    var out: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer {
+        for (out.items) |name| allocator.free(name);
+        out.deinit(allocator);
+    }
+    for (store_names) |name| {
+        if (sortformer.unused(name)) continue;
+        var buf: [256]u8 = undefined;
+        try out.append(allocator, try allocator.dupe(u8, sortformer.modelName(&buf, name) orelse name));
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 /// `model.safetensors` when present, else the one `*.gguf` file. Caller
 /// frees.
 fn weightsPathAlloc(allocator: std.mem.Allocator, model_dir: []const u8) ![]u8 {
@@ -291,7 +336,7 @@ fn weightsPathAlloc(allocator: std.mem.Allocator, model_dir: []const u8) ![]u8 {
     var found: ?[]u8 = null;
     errdefer if (found) |path| allocator.free(path);
     while (try it.next(std.Options.debug_io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".gguf")) continue;
+        if ((entry.kind != .file and entry.kind != .sym_link) or !std.mem.endsWith(u8, entry.name, ".gguf")) continue;
         if (found != null) return error.AmbiguousNemotron3DiarizationWeights;
         found = try std.fs.path.join(allocator, &.{ model_dir, entry.name });
     }
@@ -610,4 +655,87 @@ test "nemotron3 diarization loads NVIDIA's GGUF export" {
     }
     std.debug.print("gguf q8_0: thresholded disagreements {d}/{d}\n", .{ disagreements, expected.probabilities.len });
     try std.testing.expect(disagreements * 50 <= expected.probabilities.len);
+}
+
+// Set ANTFLY_SORTFORMER_MODEL_DIR to a directory holding a Sortformer GGUF
+// (NVIDIA's v2 export, or `scripts/sortformer/export_gguf.py` output) and
+// ANTFLY_SORTFORMER_REFERENCE_DIR to the output of
+// `scripts/sortformer/reference.py` for the same checkpoint.
+test "sortformer matches the NeMo reference" {
+    const model_dir = platform.env.getenv("ANTFLY_SORTFORMER_MODEL_DIR") orelse return error.SkipZigTest;
+    const reference_dir = platform.env.getenv("ANTFLY_SORTFORMER_REFERENCE_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var model = try Model.load(a, null, model_dir, .native);
+    defer model.deinit();
+    try std.testing.expectEqual(model_config.Encoder.sortformer, model.config.encoder);
+    const s: usize = model.config.num_speakers;
+    const factor: usize = model.config.subsampling_factor;
+
+    const short = try readF32File(a, reference_dir, "short_audio.f32");
+    defer a.free(short);
+    var features = try features_mod.computeLogMel(a, model.featureConfig(), short);
+    defer features.deinit(a);
+    const ref_features = try readF32File(a, reference_dir, "short_features.f32");
+    defer a.free(ref_features);
+    try std.testing.expectEqual(ref_features.len, features.data.len);
+    const feature_diff = maxAbsDiff(features.data, ref_features);
+    const embeds = try arch.embed(&model.compute, a, model.config, ref_features, features.frames);
+    defer a.free(embeds);
+    const ref_embeds = try readF32File(a, reference_dir, "short_embeds.f32");
+    defer a.free(ref_embeds);
+    try std.testing.expectEqual(ref_embeds.len, embeds.len);
+    // Relative to the embeddings' range: Q8_0 checkpoints round the
+    // subsampling projection.
+    var embed_scale: f32 = 0;
+    for (ref_embeds) |value| embed_scale = @max(embed_scale, @abs(value));
+    const embed_diff = maxAbsDiff(embeds, ref_embeds) / embed_scale;
+
+    // One step over every embedding, no cache.
+    const rows = ref_embeds.len / model.config.hidden_size;
+    const logits = try arch.stepLogits(&model.compute, a, model.config, ref_embeds, rows);
+    defer a.free(logits);
+    const ref_step = try readF32File(a, reference_dir, "short_step_probs.f32");
+    defer a.free(ref_step);
+    try std.testing.expectEqual(ref_step.len, rows * s);
+    var step_diff: f32 = 0;
+    for (0..rows) |row| for (0..s) |speaker| {
+        step_diff = @max(step_diff, @abs(diarization.sigmoid(logits[row * factor * s + speaker]) - ref_step[row * s + speaker]));
+    };
+    std.debug.print("sortformer features {d}, embeds (relative) {d}, step probabilities {d}\n", .{ feature_diff, embed_diff, step_diff });
+    // F32 exports match to 1e-6; Q8_0 ones within quantization.
+    try std.testing.expect(feature_diff < 2e-3);
+    try std.testing.expect(embed_diff < 2e-2);
+    try std.testing.expect(step_diff < 5e-2);
+
+    // NeMo's streaming inference per profile, including speaker-cache
+    // compression and the running silence embedding on the long clip.
+    // NeMo embeds each chunk from its own features, so embeddings near chunk
+    // edges see zero padding; Antfly's are exact. `_exact_probs` is NeMo's
+    // run with exact embeddings, which this must match; the default run may
+    // differ near chunk edges.
+    inline for (.{ "short", "long" }) |clip| {
+        const pcm = try readF32File(a, reference_dir, clip ++ "_audio.f32");
+        defer a.free(pcm);
+        inline for (.{ "offline", "low_latency", "ultra_low_latency" }) |profile| {
+            var result = try model.diarizePcm(a, pcm, @field(ProfileName, profile), null);
+            defer result.deinit(a);
+            inline for (.{ .{ "_exact_probs.f32", 0.01 }, .{ "_probs.f32", 0.025 } }) |variant| {
+                const reference = try readF32File(a, reference_dir, clip ++ "_" ++ profile ++ variant[0]);
+                defer a.free(reference);
+                const ref_rows = reference.len / s;
+                try std.testing.expect(ref_rows * factor >= result.probabilities.len / s);
+                var disagreements: usize = 0;
+                var worst: f32 = 0;
+                for (0..ref_rows) |row| for (0..s) |speaker| {
+                    const expected = reference[row * s + speaker];
+                    const actual = result.probabilities[row * factor * s + speaker];
+                    worst = @max(worst, @abs(expected - actual));
+                    if ((expected > 0.5) != (actual > 0.5)) disagreements += 1;
+                };
+                const rate = @as(f64, @floatFromInt(disagreements)) / @as(f64, @floatFromInt(ref_rows * s));
+                std.debug.print("sortformer {s} {s} vs NeMo{s}: {d} of {d} decisions differ, max |diff| {d}\n", .{ clip, profile, variant[0][0 .. variant[0].len - 4], disagreements, ref_rows * s, worst });
+                try std.testing.expect(rate < variant[1]);
+            }
+        }
+    }
 }

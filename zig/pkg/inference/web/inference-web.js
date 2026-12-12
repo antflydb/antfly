@@ -1095,12 +1095,12 @@ export class InferenceWeb {
   loadDiarizationBundle(files, onProgress) {
     this._requireDiarizationWorker();
     const map = files instanceof Map ? files : new Map(Object.entries(files));
-    for (const name of ['config.json', 'processor_config.json']) {
-      if (!map.has(name)) throw new Error(`Diarization bundle is missing ${name}`);
-    }
-    if (!map.has('model.safetensors') && ![...map.keys()].some((name) => name.endsWith('.gguf'))) {
+    const gguf = [...map.keys()].some((name) => name.endsWith('.gguf'));
+    if (!map.has('model.safetensors') && !gguf) {
       throw new Error('Diarization bundle is missing model.safetensors or a .gguf export');
     }
+    // NVIDIA's Sortformer GGUF carries its configuration; anything else needs config.json.
+    if (!map.has('config.json') && !gguf) throw new Error('Diarization bundle is missing config.json');
     return this._workerCall('diarization-load', { files: map }, [], { onProgress }).then(r => r.model);
   }
 

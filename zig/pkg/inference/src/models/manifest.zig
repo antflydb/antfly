@@ -2591,6 +2591,10 @@ fn applyGgufTokenizerMetadata(
             if (manifest.config_model_arch.len == 0) {
                 manifest.config_model_arch = try allocator.dupe(u8, arch);
             }
+            // NVIDIA's Sortformer GGUF export carries its whole configuration.
+            if (std.mem.eql(u8, arch, "sortformer") and manifest.native_arch_hint == .none) {
+                manifest.native_arch_hint = .nemotron3_diarization;
+            }
             if (std.mem.eql(u8, arch, "inkling2_loop")) {
                 inline for (.{ .{ "embedding_length", "hidden_size" }, .{ "context_length", "max_position_embeddings" }, .{ "block_count", "num_hidden_layers" }, .{ "expert_feed_forward_length", "intermediate_size" } }) |field| {
                     if (view.getU64("inkling2_loop." ++ field[0])) |value| {

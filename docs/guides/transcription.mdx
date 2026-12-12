@@ -262,11 +262,11 @@ The `diarization` object accepts:
 
 | Field | Meaning |
 |---|---|
-| `model` | Diarization model. Defaults to `nvidia/Nemotron-3-Diarization:safetensors` (alias `nemotron-3-diarization`). |
+| `model` | Diarization model. Defaults to `nvidia/Nemotron-3-Diarization:safetensors` (alias `nemotron-3-diarization`). NVIDIA's Streaming Sortformer (`nvidia/diar_streaming_sortformer_4spk-v2:gguf`) also works; see [Supported Models](/docs/guides/supported-models#speaker-diarization). |
 | `model_identity` | Optional SHA-256 pin of the model revision. |
-| `max_speakers` | Speakers reported, 1 to 8. Defaults to 8. |
+| `max_speakers` | Most speakers reported, 1 to 8. Defaults to all the model can separate: 8 for Nemotron 3, 4 for Sortformer. |
 
-Eight speakers is a hard limit. A recording with more voices, such as a large panel, gets merged labels; the response then reports `speakers_saturated: true` so callers can warn about it. Labels are per recording: `SPEAKER_00` in one file is not the same person as `SPEAKER_00` in another.
+Eight speakers is a hard limit (four with Sortformer). A recording with more voices, such as a large panel, gets merged labels; the response then reports `speakers_saturated: true` so callers can warn about it. Labels are per recording: `SPEAKER_00` in one file is not the same person as `SPEAKER_00` in another.
 
 A transcript produced as text (rather than JSON) keeps the turns as `SPEAKER_00: ...` lines; the JSON form carries `speaker` and `speakers` on each segment and a `speakers` list.
 

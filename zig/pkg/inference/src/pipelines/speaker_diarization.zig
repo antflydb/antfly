@@ -49,6 +49,11 @@ pub const CachePolicy = struct {
     min_positive_scores: usize,
     strong_boosted_frames: usize,
     weak_boosted_frames: usize,
+    /// Fill silence slots with the running mean of popped frames whose
+    /// probabilities sum below `silence_threshold` (Sortformer), rather than
+    /// the model's learned silence embedding (Nemotron 3).
+    running_silence: bool = false,
+    silence_threshold: f32 = 0,
 
     pub fn init(config: model.Config, profile: model.Profile) CachePolicy {
         const speakers: usize = config.num_speakers;
@@ -67,6 +72,8 @@ pub const CachePolicy = struct {
             .min_positive_scores = @intFromFloat(@floor(budget * config.min_positive_scores_rate)),
             .strong_boosted_frames = @intFromFloat(@floor(budget * config.strong_boost_rate)),
             .weak_boosted_frames = @intFromFloat(@floor(budget * config.weak_boost_rate)),
+            .running_silence = config.encoder == .sortformer,
+            .silence_threshold = config.sortformer.silence_threshold,
         };
     }
 };
@@ -85,6 +92,10 @@ pub const SpeakerCache = struct {
     /// True once any speaker slot was active in a frame that reached the
     /// cache, per slot.
     used: [model.max_speakers]bool = @splat(false),
+    /// With `policy.running_silence`: the mean of the silent frames popped so
+    /// far `[hidden]` (zero before any) and how many there were.
+    silence_mean: []f32,
+    silence_count: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, policy: CachePolicy) !SpeakerCache {
         if (policy.speakers == 0 or policy.speakers > model.max_speakers) return error.InvalidSpeakerCachePolicy;
@@ -93,16 +104,44 @@ pub const SpeakerCache = struct {
         const probs = try allocator.alloc(f32, policy.cache_length * policy.speakers);
         errdefer allocator.free(probs);
         const fifo = try allocator.alloc(f32, policy.fifo_length * policy.hidden);
+        errdefer allocator.free(fifo);
+        const silence_mean = try allocator.alloc(f32, policy.hidden);
         @memset(embeds, 0);
         @memset(probs, 0);
         @memset(fifo, 0);
-        return .{ .allocator = allocator, .policy = policy, .embeds = embeds, .probs = probs, .fifo = fifo };
+        @memset(silence_mean, 0);
+        return .{ .allocator = allocator, .policy = policy, .embeds = embeds, .probs = probs, .fifo = fifo, .silence_mean = silence_mean };
     }
 
     pub fn deinit(self: *SpeakerCache) void {
         self.allocator.free(self.embeds);
         self.allocator.free(self.probs);
         self.allocator.free(self.fifo);
+        self.allocator.free(self.silence_mean);
+    }
+
+    /// Fold popped frames whose probabilities sum below the threshold into
+    /// the running silence mean, as NeMo's `_get_silence_profile` does.
+    fn updateSilence(self: *SpeakerCache, embeds: []const f32, probs: []const f32, frames: usize) !void {
+        const d = self.policy.hidden;
+        const s = self.policy.speakers;
+        const sum = try self.allocator.alloc(f32, d);
+        defer self.allocator.free(sum);
+        @memset(sum, 0);
+        var added: u64 = 0;
+        for (0..frames) |frame| {
+            var total: f32 = 0;
+            for (probs[frame * s ..][0..s]) |p| total += p;
+            if (total >= self.policy.silence_threshold) continue;
+            for (sum, embeds[frame * d ..][0..d]) |*acc, x| acc.* += x;
+            added += 1;
+        }
+        if (added == 0) return;
+        // mean' = (mean * n + sum) / (n + k), one batch per pop.
+        const n: f32 = @floatFromInt(self.silence_count);
+        const total: f32 = @floatFromInt(self.silence_count + added);
+        for (self.silence_mean, sum) |*mean, x| mean.* = (mean.* * n + x) / total;
+        self.silence_count += added;
     }
 
     /// Frames prepended to every step: the cache, then the FIFO.
@@ -143,6 +182,7 @@ pub const SpeakerCache = struct {
             defer a.free(fifo_probs);
             @memcpy(fifo_probs[0 .. self.fifo_frames * s], probs[self.cache_frames * s ..][0 .. self.fifo_frames * s]);
             @memcpy(fifo_probs[self.fifo_frames * s ..], probs[chunk_start * s ..][0 .. chunk * s]);
+            if (p.running_silence) try self.updateSilence(fifo_embeds, fifo_probs, popped);
 
             const merged = self.cache_frames + popped;
             const cache_embeds = try a.alloc(f32, merged * d);
@@ -158,7 +198,7 @@ pub const SpeakerCache = struct {
             @memcpy(cache_probs[self.cache_frames * s ..], fifo_probs[0 .. popped * s]);
 
             if (merged > p.cache_length) {
-                try self.compress(cache_embeds, cache_probs, merged, silence);
+                try self.compress(cache_embeds, cache_probs, merged, if (p.running_silence) self.silence_mean else silence);
                 self.compressed = true;
                 self.cache_frames = p.cache_length;
             } else {

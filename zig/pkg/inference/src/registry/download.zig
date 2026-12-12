@@ -3775,6 +3775,24 @@ test "gguf selection skips projector and appends it as companion artifact" {
     try std.testing.expectEqualStrings("mmproj-gemma-4-e2b-it-f16.gguf", to_download.items[1].name);
 }
 
+test "gguf selection takes NVIDIA's Sortformer export and not the .nemo checkpoint" {
+    const allocator = std.testing.allocator;
+
+    const files = [_]HubFile{
+        .{ .name = "README.md" },
+        .{ .name = "diar_streaming_sortformer_4spk-v2.nemo" },
+        .{ .name = "diar_streaming_sortformer_4spk-v2.q8_0.gguf" },
+        .{ .name = "figures/fifo.png" },
+    };
+
+    var to_download = std.ArrayListUnmanaged(HubFile).empty;
+    defer to_download.deinit(allocator);
+
+    try std.testing.expect(try appendBestRequestedGgufPayload(allocator, &to_download, &files, null, .auto));
+    try std.testing.expectEqual(@as(usize, 1), to_download.items.len);
+    try std.testing.expectEqualStrings("diar_streaming_sortformer_4spk-v2.q8_0.gguf", to_download.items[0].name);
+}
+
 test "gguf selection handles google gemma4 e4b qat q4_0 layout" {
     const allocator = std.testing.allocator;
 

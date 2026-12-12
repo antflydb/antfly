@@ -58,7 +58,8 @@ function speakerLimit(maxSpeakers = 8) {
  * Load a diarization model into a WASM instance.
  * @param {object} options
  * @param {object} options.abi  createWasmAbi() result
- * @param {object|string|Uint8Array|Blob} options.config  config.json
+ * @param {object|string|Uint8Array|Blob} [options.config]  config.json; NVIDIA's Sortformer GGUF carries
+ *   its configuration and needs none
  * @param {object|string|Uint8Array|Blob} [options.processor]  processor_config.json
  * @param {object} options.weights  byte-range reader over model.safetensors or the .gguf export
  */
@@ -81,7 +82,10 @@ export async function loadDiarizer({ abi, config, processor, weights, onProgress
   const releaseScratch = () => { while (scratch.length) abi.free(...scratch.pop()); };
   let handle = 0;
   try {
-    const [c, p] = await Promise.all([bytesOf(config), bytesOf(processor)]);
+    // Without a config.json, a Sortformer GGUF's metadata is the configuration.
+    const sortformerGguf = isGguf && config == null && tensors.metadata?.['general.architecture'] === 'sortformer';
+    if (config == null && !sortformerGguf) throw new Error('Diarization model is missing config.json');
+    const [c, p] = await Promise.all([bytesOf(sortformerGguf ? JSON.stringify(tensors.metadata) : config), bytesOf(processor)]);
     handle = abi.invoke('diarization_create', [put(c), abi.size(c.length), put(p), abi.size(p.length)]);
     releaseScratch();
     let loaded = 0;

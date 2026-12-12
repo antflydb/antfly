@@ -127,17 +127,13 @@ const AddNorm = struct { sum: CT, normed: CT };
 /// Verify the checkpoint contains the tensors the configured encoder and
 /// decoder will read. Backends retain ownership of their weight stores.
 pub fn validateWeights(config: Config, context: anytype, comptime contains: fn (@TypeOf(context), []const u8) bool) !void {
-    const Check = struct {
-        fn one(ctx: @TypeOf(context), name: []const u8) !void {
-            if (!contains(ctx, name)) return error.MissingWeight;
-        }
+    try validateEncoderWeights(config, context, contains);
+    try validateHeadWeights(config, context, contains);
+}
 
-        fn pair(ctx: @TypeOf(context), comptime prefix: []const u8, args: anytype, bias: bool) !void {
-            var buf: [128]u8 = undefined;
-            try one(ctx, try std.fmt.bufPrint(&buf, prefix ++ ".weight", args));
-            if (bias) try one(ctx, try std.fmt.bufPrint(&buf, prefix ++ ".bias", args));
-        }
-    };
+/// The FastConformer encoder's tensors alone.
+pub fn validateEncoderWeights(config: Config, context: anytype, comptime contains: fn (@TypeOf(context), []const u8) bool) !void {
+    const Check = checks(@TypeOf(context), contains);
     try Check.pair(context, "encoder.subsampling.layers.0", .{}, true);
     for (1..config.subsamplingLayers()) |stage| {
         const depthwise = 2 + 3 * (stage - 1);
@@ -161,6 +157,24 @@ pub fn validateWeights(config: Config, context: anytype, comptime contains: fn (
             try Check.one(context, try std.fmt.bufPrint(&buf, "encoder.layers.{d}.{s}", .{ layer, name }));
         }
     }
+}
+
+fn checks(comptime Context: type, comptime contains: fn (Context, []const u8) bool) type {
+    return struct {
+        fn one(ctx: Context, name: []const u8) !void {
+            if (!contains(ctx, name)) return error.MissingWeight;
+        }
+
+        fn pair(ctx: Context, comptime prefix: []const u8, args: anytype, bias: bool) !void {
+            var buf: [128]u8 = undefined;
+            try one(ctx, try std.fmt.bufPrint(&buf, prefix ++ ".weight", args));
+            if (bias) try one(ctx, try std.fmt.bufPrint(&buf, prefix ++ ".bias", args));
+        }
+    };
+}
+
+fn validateHeadWeights(config: Config, context: anytype, comptime contains: fn (@TypeOf(context), []const u8) bool) !void {
+    const Check = checks(@TypeOf(context), contains);
     switch (config.head) {
         .ctc => try Check.pair(context, "ctc_head", .{}, true),
         .tdt => {
@@ -307,11 +321,35 @@ const PositionProjection = struct {
 /// Run the encoder over time-major log-mel features `[frames, n_mels]` and
 /// return the hidden states `[enc_frames, hidden]` resident on the backend.
 pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize, sections: ?*Sections, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, control: ?ExecutionControl) !CT {
+    var clock = Clock.init(cb, sections);
+    const sub = try subsampleClocked(cb, config, features, frames, &clock);
+    return encodeLayersClocked(cb, allocator, config, sub.hidden, sub.frames, &clock, sections == null, position_cache, convolution_cache, control);
+}
+
+/// The subsampled, projected (and, with `scale_input`, scaled) input of the
+/// Conformer layers, `[frames, hidden]` resident on the backend.
+pub const Subsampled = struct { hidden: CT, frames: usize };
+
+/// Stage one of `encoderForward`: the convolutional subsampling of
+/// time-major log-mel features `[frames, n_mels]`.
+pub fn subsample(cb: *const ComputeBackend, config: Config, features: []const f32, frames: usize) !Subsampled {
+    var clock = Clock.init(cb, null);
+    return subsampleClocked(cb, config, features, frames, &clock);
+}
+
+/// Stage two of `encoderForward`: the Conformer layers over `input`
+/// `[frames, hidden]`, with relative positions over those frames. Takes
+/// ownership of `input`.
+pub fn encodeLayers(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input: CT, frames: usize) !CT {
+    var clock = Clock.init(cb, null);
+    return encodeLayersClocked(cb, allocator, config, input, frames, &clock, true, null, null, null);
+}
+
+fn subsampleClocked(cb: *const ComputeBackend, config: Config, features: []const f32, frames: usize, clock: *Clock) !Subsampled {
     const mels: usize = config.num_mel_bins;
     if (frames == 0 or features.len != frames * mels) return error.InvalidInputShape;
     const d: usize = config.hidden_size;
-    var clock = Clock.init(cb, sections);
-    var w = Weights{ .cb = cb, .clock = &clock };
+    var w = Weights{ .cb = cb, .clock = clock };
 
     // 1. Subsampling: treat features as a one-channel [frames, mels] image.
     const channels: usize = config.subsampling_conv_channels;
@@ -320,7 +358,7 @@ pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
     const padding = (kernel - 1) / 2;
     var height = frames;
     var width = mels;
-    var x = subsample: {
+    const x = subsample: {
         var hidden = blk: {
             const image = try cb.fromFloat32Shape(features, &shapeI32(.{ 1, 1, frames, mels }));
             defer cb.free(image);
@@ -368,9 +406,16 @@ pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
         defer cb.free(projected);
         break :subsample try scale(cb, projected, @sqrt(@as(f32, @floatFromInt(d))), t * d);
     };
-    const t = height;
     errdefer cb.free(x);
     try clock.lap("subsampling_ns");
+    return .{ .hidden = x, .frames = height };
+}
+
+fn encodeLayersClocked(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input: CT, t: usize, clock: *Clock, unprofiled: bool, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, control: ?ExecutionControl) !CT {
+    const d: usize = config.hidden_size;
+    var w = Weights{ .cb = cb, .clock = clock };
+    var x = input;
+    errdefer cb.free(x);
 
     // 2. Relative positions, shared by every layer, projected per layer
     // unless the cache already holds that layer's projection.
@@ -387,7 +432,7 @@ pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
     // the full encoder. The first run fills the immutable convolution cache
     // outside a frame because folding needs host readback.
     const layers_per_frame = metalLayersPerFrame(t, config.num_hidden_layers);
-    const batch_commands = cb.kind() == .metal and sections == null and
+    const batch_commands = cb.kind() == .metal and unprofiled and
         if (convolution_cache) |value| value.ready(config.num_hidden_layers) else false;
     if (batch_commands and (cache == null or std.mem.indexOfScalar(?CT, cache.?.layers, null) != null)) {
         try positions.ensureTable(cb, allocator);
@@ -401,7 +446,7 @@ pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
             frame = try cb.decoderRuntimeBeginFrame();
             if (frame) try cb.decoderRuntimeSetActiveFrameRegime(.prefill);
         }
-        const next = try conformerBlock(cb, allocator, config, &w, layer, x, &positions, convolution_cache, t, &clock);
+        const next = try conformerBlock(cb, allocator, config, &w, layer, x, &positions, convolution_cache, t, clock);
         cb.free(x);
         x = next;
         if (frame and ((layer + 1) % layers_per_frame == 0 or layer + 1 == config.num_hidden_layers)) {

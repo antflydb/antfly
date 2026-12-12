@@ -24,6 +24,7 @@
 
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { extname, join, resolve, sep } from 'node:path';
@@ -77,7 +78,9 @@ try {
   await page.goto(url);
   // DIARIZATION_WEIGHTS picks model.safetensors (default) or the .gguf export.
   const weightsName = process.env.DIARIZATION_WEIGHTS ?? 'model.safetensors';
-  await page.locator('input').setInputFiles(['config.json', 'processor_config.json', weightsName].map((n) => join(DIARIZATION_MODEL, n)));
+  // A Sortformer GGUF alone carries its configuration.
+  const present = ['config.json', 'processor_config.json'].filter((n) => existsSync(join(DIARIZATION_MODEL, n)));
+  await page.locator('input').setInputFiles([...present, weightsName].map((n) => join(DIARIZATION_MODEL, n)));
   const run = (backend) => page.evaluate(async ({ backend }) => {
     const { InferenceWeb } = await import('/inference-web.js');
     const files = new Map([...document.querySelector('input').files].map((f) => [f.name, f]));

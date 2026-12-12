@@ -46,7 +46,8 @@ pub const Backend = struct {
 
 pub const Options = struct {
     profile: model.ProfileName = .offline,
-    /// Speakers reported; activity of higher slots is ignored.
+    /// Most speakers reported (capped at the model's slots); activity of
+    /// higher slots is ignored.
     max_speakers: u8 = model.max_speakers,
     /// The model's tuned post-processing for `profile` when null.
     post_processing: ?model.PostProcessing = null,
@@ -71,9 +72,21 @@ pub const Analyzer = struct {
     /// Speakers ever active.
     seen: u8 = 0,
     finished: bool = false,
+    /// Sortformer's subsampling reads 7 feature frames past each side of a
+    /// group, so its embeddings come from a window with one group of context
+    /// on either side: the last group pushed waits for the next push, and the
+    /// group before it stays as left context. Equal to embedding the whole
+    /// recording at once.
+    window: std.ArrayListUnmanaged(f32) = .empty,
+    /// Whether the window starts with an already embedded context group.
+    window_context: bool = false,
 
-    pub fn init(allocator: std.mem.Allocator, config: model.Config, options: Options, backend: Backend) !Analyzer {
-        if (options.max_speakers == 0 or options.max_speakers > config.num_speakers) return error.InvalidDiarizationConfig;
+    pub fn init(allocator: std.mem.Allocator, config: model.Config, requested: Options, backend: Backend) !Analyzer {
+        if (requested.max_speakers == 0) return error.InvalidDiarizationConfig;
+        // A limit is an upper bound: a 4-speaker Sortformer reports at most 4
+        // whatever the default of 8 asks for.
+        var options = requested;
+        options.max_speakers = @intCast(@min(requested.max_speakers, config.num_speakers));
         if (config.sampling_rate != sample_rate) return error.UnsupportedAudioFormat;
         var plan = try features_mod.LogMelPlan.init(allocator, .{
             .sampling_rate = config.sampling_rate,
@@ -98,6 +111,7 @@ pub const Analyzer = struct {
     }
 
     pub fn deinit(self: *Analyzer) void {
+        self.window.deinit(self.allocator);
         self.plan.deinit();
         self.stream.deinit();
         for (&self.smoothers) |*smoother| smoother.deinit(self.allocator);
@@ -147,7 +161,13 @@ pub const Analyzer = struct {
         const frames = if (remaining) |left| @min(count, left) else count;
         const closing = remaining != null and frames == remaining.?;
         if (!closing and frames % factor != 0) return error.InvalidInputShape;
-        if (frames != 0) {
+        const windowed = self.config.encoder == .sortformer;
+        if (windowed and (frames != 0 or closing)) {
+            const rows = if (frames == 0) &.{} else try self.plan.rangeAlloc(self.allocator, pcm, pcm_start, total orelse std.math.maxInt(u64), self.pushed_frames, @intCast(frames));
+            defer if (frames != 0) self.allocator.free(rows);
+            try self.pushWindowed(backend, rows, closing);
+            self.pushed_frames += frames;
+        } else if (frames != 0) {
             const mels: usize = self.config.num_mel_bins;
             const rows = try self.plan.rangeAlloc(self.allocator, pcm, pcm_start, total orelse std.math.maxInt(u64), self.pushed_frames, @intCast(frames));
             defer self.allocator.free(rows);
@@ -176,6 +196,44 @@ pub const Analyzer = struct {
             return;
         }
         try self.emit(out);
+    }
+
+    /// Embed what the window holds with context on both sides and push it:
+    /// every group but the last (held for its right context), or with
+    /// `closing` everything left, at its exact length.
+    fn pushWindowed(self: *Analyzer, backend: Backend, rows: []const f32, closing: bool) !void {
+        const mels: usize = self.config.num_mel_bins;
+        const factor: usize = self.config.subsampling_factor;
+        const d: usize = self.config.hidden_size;
+        try self.window.appendSlice(self.allocator, rows);
+        const frames = self.window.items.len / mels;
+        const context: usize = @intFromBool(self.window_context);
+        if (closing) {
+            defer {
+                self.window.clearRetainingCapacity();
+                self.window_context = false;
+            }
+            if (frames <= context * factor) return;
+            const embeds = try backend.embed(backend.context, self.allocator, self.window.items, frames);
+            defer self.allocator.free(embeds);
+            try self.stream.push(embeds[context * d ..]);
+            return;
+        }
+        const groups = frames / factor;
+        if (groups < context + 2) return;
+        const embeds = try backend.embed(backend.context, self.allocator, self.window.items, frames);
+        defer self.allocator.free(embeds);
+        try self.stream.push(embeds[context * d ..][0 .. (groups - context - 1) * d]);
+        const keep = 2 * factor * mels;
+        std.mem.copyForwards(f32, self.window.items[0..keep], self.window.items[self.window.items.len - keep ..]);
+        self.window.shrinkRetainingCapacity(keep);
+        self.window_context = true;
+    }
+
+    /// Groups pushed into the window but not yet into the stream.
+    fn heldGroups(self: *const Analyzer) u64 {
+        const groups = self.window.items.len / (self.config.num_mel_bins * self.config.subsampling_factor);
+        return groups - @intFromBool(self.window_context);
     }
 
     /// Feed newly final activity to the smoothers.
@@ -231,7 +289,7 @@ pub const Analyzer = struct {
     // -----------------------------------------------------------------------
     // Checkpoints
 
-    const magic = "AFDS0002";
+    const magic = "AFDS0003";
 
     /// Encoded analysis state; restoring it into an analyzer with the same
     /// model and options continues exactly where this one stopped. Caller
@@ -254,6 +312,11 @@ pub const Analyzer = struct {
         try w.writeAll(std.mem.sliceAsBytes(cache.probs[0 .. cache.cache_frames * s]));
         try w.writeAll(std.mem.sliceAsBytes(cache.fifo[0 .. cache.fifo_frames * d]));
         try w.writeAll(std.mem.sliceAsBytes(self.stream.pending.items));
+        try w.writeInt(u64, cache.silence_count, .little);
+        try w.writeAll(std.mem.sliceAsBytes(cache.silence_mean));
+        try w.writeByte(@intFromBool(self.window_context));
+        try w.writeInt(u32, @intCast(self.window.items.len), .little);
+        try w.writeAll(std.mem.sliceAsBytes(self.window.items));
         for (self.smoothers[0..self.visibleSpeakers()]) |*smoother| try smoother.encode(w);
         return out.toOwnedSlice();
     }
@@ -282,9 +345,9 @@ pub const Analyzer = struct {
         const next = counters[4];
         const drained = counters[5];
         if (base > next or next > received or received != base + pending_len / d or region_frames > drained or
-            drained > received * factor or received != std.math.divCeil(u64, pushed, factor) catch unreachable)
+            drained > received * factor)
             return error.InvalidSpeakerCheckpoint;
-        const sizes = [_]usize{ cache_frames * d, cache_frames * s, fifo_frames * d, pending_len };
+        const sizes = [_]usize{ cache_frames * d, cache_frames * s, fifo_frames * d, pending_len, d + 2 };
         var total: usize = 0;
         for (sizes) |n| total += n * @sizeOf(f32);
         if (r.bufferedLen() < total) return error.InvalidSpeakerCheckpoint;
@@ -293,6 +356,19 @@ pub const Analyzer = struct {
         readFloats(&r, cache.probs[0 .. cache_frames * s]);
         readFloats(&r, cache.fifo[0 .. fifo_frames * d]);
         readFloats(&r, self.stream.pending.items);
+        const silence_count = r.takeInt(u64, .little) catch return error.InvalidSpeakerCheckpoint;
+        readFloats(&r, cache.silence_mean);
+        const window_context = (r.takeByte() catch return error.InvalidSpeakerCheckpoint) != 0;
+        const window_len = r.takeInt(u32, .little) catch return error.InvalidSpeakerCheckpoint;
+        const group = self.config.num_mel_bins * factor;
+        if (window_len % group != 0 or window_len > 2 * group or (window_context and window_len == 0) or
+            (self.config.encoder != .sortformer and window_len != 0) or r.bufferedLen() < window_len * @sizeOf(f32))
+            return error.InvalidSpeakerCheckpoint;
+        try self.window.resize(self.allocator, window_len);
+        readFloats(&r, self.window.items);
+        self.window_context = window_context;
+        // Every pushed group reached the stream unless the window holds it.
+        if (received + self.heldGroups() != std.math.divCeil(u64, pushed, factor) catch unreachable) return error.InvalidSpeakerCheckpoint;
         for (self.smoothers[0..self.visibleSpeakers()]) |*smoother| {
             try smoother.decode(self.allocator, &r);
             // Every frame the stream released was smoothed, and regions
@@ -300,12 +376,13 @@ pub const Analyzer = struct {
             if (smoother.frames != drained or region_frames > smoother.frames) return error.InvalidSpeakerCheckpoint;
         }
         if (r.bufferedLen() != 0) return error.InvalidSpeakerCheckpoint;
-        for ([_][]const f32{ cache.embeds[0 .. cache_frames * d], cache.probs[0 .. cache_frames * s], cache.fifo[0 .. fifo_frames * d], self.stream.pending.items }) |values| {
+        for ([_][]const f32{ cache.embeds[0 .. cache_frames * d], cache.probs[0 .. cache_frames * s], cache.fifo[0 .. fifo_frames * d], self.stream.pending.items, cache.silence_mean }) |values| {
             for (values) |v| if (!std.math.isFinite(v)) return error.InvalidSpeakerCheckpoint;
         }
         cache.cache_frames = cache_frames;
         cache.fifo_frames = fifo_frames;
         cache.compressed = flags[3] != 0;
+        cache.silence_count = silence_count;
         cache.used = usedFromBits(flags[4]);
         self.stream.base = @intCast(base);
         self.stream.received = @intCast(received);
@@ -418,7 +495,8 @@ pub fn maxEncodedBytes(config: model.Config, profile: model.Profile) usize {
         lookahead = @max(lookahead, frames.pad_onset + frames.pad_offset + frames.min_speech + frames.min_silence + 2);
     }
     const smoother = 3 + 3 * 8 + 4 + 16 * (lookahead / 2 + 1);
-    return 8 + 6 * 8 + 5 + 3 * 4 + 4 * (config.speaker_cache_length * (d + s) + profile.fifo_length * d + pending) + s * smoother;
+    const window = 2 * config.subsampling_factor * config.num_mel_bins;
+    return 8 + 6 * 8 + 5 + 3 * 4 + 8 + 5 + 4 * (config.speaker_cache_length * (d + s) + profile.fifo_length * d + pending + d + window) + s * smoother;
 }
 
 // ---------------------------------------------------------------------------
@@ -502,15 +580,80 @@ fn testAudio(a: std.mem.Allocator, samples: usize) ![]f32 {
 }
 
 fn analyzeAll(a: std.mem.Allocator, stub: *Stub, pcm: []const f32, pieces: []const u64) !std.ArrayListUnmanaged(Region) {
-    var analyzer = try Analyzer.init(a, testConfig(), .{}, stub.backend());
+    return analyzeWith(a, testConfig(), stub.backend(), pcm, pieces);
+}
+
+fn analyzeWith(a: std.mem.Allocator, config: model.Config, backend: Backend, pcm: []const f32, pieces: []const u64) !std.ArrayListUnmanaged(Region) {
+    var analyzer = try Analyzer.init(a, config, .{}, backend);
     defer analyzer.deinit();
     var regions: std.ArrayListUnmanaged(Region) = .empty;
     errdefer regions.deinit(a);
     for (pieces) |count| {
         const range = analyzer.need(count, pcm.len);
-        try analyzer.advance(stub.backend(), pcm[range.first..range.end], range.first, pcm.len, count, &regions);
+        try analyzer.advance(backend, pcm[range.first..range.end], range.first, pcm.len, count, &regions);
     }
     return regions;
+}
+
+/// Like Sortformer's subsampling, a group's embedding reads frames past both
+/// ends of the group (one each side here), and a partial last group counts.
+const NeighborStub = struct {
+    stub: Stub,
+
+    fn embed(raw: *anyopaque, allocator: std.mem.Allocator, features: []const f32, frames: usize) anyerror![]f32 {
+        const self: *NeighborStub = @ptrCast(@alignCast(raw));
+        const mels = features.len / frames;
+        const groups = (frames + 1) / 2;
+        const out = try allocator.alloc(f32, groups * self.stub.hidden);
+        for (0..groups) |g| {
+            var level: f32 = 0;
+            var count: f32 = 0;
+            for (2 * g -| 1..@min(2 * g + 3, frames)) |frame| {
+                level += features[frame * mels];
+                count += 1;
+            }
+            @memset(out[g * self.stub.hidden ..][0..self.stub.hidden], level / count);
+        }
+        return out;
+    }
+
+    fn backend(self: *NeighborStub) Backend {
+        return .{ .context = self, .embed = embed, .step = .{ .context = &self.stub, .run = Stub.step }, .silence = &self.stub.silence };
+    }
+};
+
+test "windowed sortformer embeddings stream and resume exactly like one pass" {
+    const a = std.testing.allocator;
+    const pcm = try testAudio(a, 2 * sample_rate + 37);
+    defer a.free(pcm);
+    var neighbors = NeighborStub{ .stub = try Stub.calibrated(a, pcm) };
+    var config = testConfig();
+    config.encoder = .sortformer;
+    var whole = try analyzeWith(a, config, neighbors.backend(), pcm, &.{1000});
+    defer whole.deinit(a);
+    var pieces = try analyzeWith(a, config, neighbors.backend(), pcm, &.{ 2, 6, 2, 4, 60, 2, 1000 });
+    defer pieces.deinit(a);
+    try std.testing.expectEqualSlices(Region, whole.items, pieces.items);
+    var heard: u8 = 0;
+    for (whole.items) |region| heard |= region.speakers;
+    try std.testing.expectEqual(@as(u8, 0b11), heard);
+
+    var first = try Analyzer.init(a, config, .{}, neighbors.backend());
+    defer first.deinit();
+    var regions: std.ArrayListUnmanaged(Region) = .empty;
+    defer regions.deinit(a);
+    var range = first.need(42, pcm.len);
+    try first.advance(neighbors.backend(), pcm[range.first..range.end], range.first, pcm.len, 42, &regions);
+    try std.testing.expect(first.window.items.len != 0);
+    const saved = try first.encode(a);
+    defer a.free(saved);
+    try std.testing.expect(saved.len <= maxEncodedBytes(config, config.offline));
+    var resumed = try Analyzer.init(a, config, .{}, neighbors.backend());
+    defer resumed.deinit();
+    try resumed.restore(saved);
+    range = resumed.need(1000, pcm.len);
+    try resumed.advance(neighbors.backend(), pcm[range.first..range.end], range.first, pcm.len, 1000, &regions);
+    try std.testing.expectEqualSlices(Region, whole.items, regions.items);
 }
 
 test "incremental analysis matches one pass and covers the whole recording" {

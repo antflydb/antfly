@@ -537,7 +537,7 @@ NVIDIA's own GGUF exports (for example `parakeet-tdt-0.6b-v3.q8_0.gguf`, 714 MB)
 **Tests:** `PARAKEET_MODEL=<hf-dir> [PARAKEET_MEMORY_MODEL=wasm64] node web/test-parakeet-wasm.mjs [--weights model.Q4_0.gguf] [--json] audio.wav...`; in Chromium on WebGPU and WASM SIMD, `PARAKEET_MODEL=<dir> PARAKEET_WEIGHTS=<file> WEBGPU_WASM=<webgpu build> CPU_WASM=<cpu build> PLAYWRIGHT_CHANNEL=chrome node web/test-parakeet-webgpu.mjs`. On an M4 Max the TDT 0.6B v3 Q8_0 export transcribes at about real time on WebGPU and 2.2x real time on WASM SIMD.
 
 ### Speaker Diarization
-NVIDIA Nemotron 3 Diarization over the server's incremental speaker analysis (`src/web/diarization_api.zig`), from `model.safetensors` or NVIDIA's Q8_0 GGUF export (107 MB, NeMo names, fused QKV).
+NVIDIA Nemotron 3 Diarization over the server's incremental speaker analysis (`src/web/diarization_api.zig`), from `model.safetensors` or NVIDIA's Q8_0 GGUF export (107 MB, NeMo names, fused QKV). NVIDIA's streaming Sortformer loads from its GGUF alone (NVIDIA's v2 export, or v2.1 through `scripts/sortformer/export_gguf.py`): `loadDiarizer` passes the GGUF metadata as the configuration. Its FastConformer runs on the same generated WebGPU kernels as Parakeet's.
 
 **WASM exports:** `diarization_create` (config and processor JSON), `diarization_register_tensor`, `diarization_finalize`, `diarization_run_alloc` (a whole recording, any sample rate, a latency profile and speaker limit), `diarization_stream_open` / `_push_alloc` / `_finish_alloc` / `_close` (live 16 kHz streams whose returned regions are final) and `diarization_unload`. Results are JSON region timelines.
 

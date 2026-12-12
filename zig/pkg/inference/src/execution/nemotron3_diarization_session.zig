@@ -63,14 +63,17 @@ pub fn open(a: Allocator, io: ?std.Io, artifacts: *PublishedArtifacts, man: *con
         .gguf => man.gguf_path orelse return error.UnsupportedNemotron3DiarizationWeights,
         else => return error.UnsupportedNemotron3DiarizationWeights,
     };
-    const config_bytes = try artifacts.readPath(man.config_path orelse return error.InvalidNemotron3DiarizationConfig, 1 << 20);
-    defer artifacts.allocator.free(config_bytes);
-    const processor_bytes = if (man.processor_config_path orelse man.preprocessor_config_path) |processor|
-        try artifacts.readPath(processor, 1 << 20)
-    else
-        null;
-    defer if (processor_bytes) |bytes| artifacts.allocator.free(bytes);
-    const parsed = try model_config.parseConfig(a, config_bytes, processor_bytes);
+    // NVIDIA's Sortformer GGUF carries its configuration and may come alone.
+    const parsed: ?model_config.Config = if (man.config_path) |config_path| parsed: {
+        const config_bytes = try artifacts.readPath(config_path, 1 << 20);
+        defer artifacts.allocator.free(config_bytes);
+        const processor_bytes = if (man.processor_config_path orelse man.preprocessor_config_path) |processor|
+            try artifacts.readPath(processor, 1 << 20)
+        else
+            null;
+        defer if (processor_bytes) |bytes| artifacts.allocator.free(bytes);
+        break :parsed try model_config.parseConfig(a, config_bytes, processor_bytes);
+    } else if (man.gguf_path != null) null else return error.InvalidNemotron3DiarizationConfig;
     const self = try a.create(Owner);
     errdefer a.destroy(self);
     self.* = .{

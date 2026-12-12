@@ -96,14 +96,14 @@ parts.reduce((at, p) => { pcm.set(p, at); return at + p.length; }, 0);
 const root = process.env.ANTFLY_INFERENCE_WASM_ROOT ?? fileURLToPath(new URL('../', import.meta.url));
 const { wasm, abi } = await instantiateAntflyInferenceWasm(root, {});
 assert.equal(wasm.diarization_abi_version(), 1);
-const weights = fileReader(join(modelDir, 'model.safetensors'));
+// The transformers checkpoint, or a GGUF export alone (NVIDIA's Sortformer
+// GGUF carries its configuration).
+const optional = (name) => (fs.existsSync(join(modelDir, name)) ? fs.readFileSync(join(modelDir, name)) : undefined);
+const ggufName = fs.readdirSync(modelDir).find((name) => name.endsWith('.gguf'));
+const primary = fs.existsSync(join(modelDir, 'model.safetensors')) ? 'model.safetensors' : ggufName;
+const weights = fileReader(join(modelDir, primary));
 const started = performance.now();
-const model = await loadDiarizer({
-  abi,
-  config: fs.readFileSync(join(modelDir, 'config.json')),
-  processor: fs.readFileSync(join(modelDir, 'processor_config.json')),
-  weights,
-});
+const model = await loadDiarizer({ abi, config: optional('config.json'), processor: optional('processor_config.json'), weights });
 weights.close();
 console.log(`loaded ${model.tensorCount} tensors (${(model.weightBytes / 1e6).toFixed(0)} MB) in ${(performance.now() - started).toFixed(0)} ms`);
 
@@ -143,15 +143,10 @@ unloadDiarizer(abi, model);
 
 // NVIDIA's GGUF export (Q8_0 linears, NeMo tensor names) gives the same
 // speakers; quantization may move a boundary by a few frames.
-const gguf = fs.readdirSync(modelDir).find((name) => name.endsWith('.gguf'));
+const gguf = primary === ggufName ? undefined : ggufName;
 if (gguf) {
   const reader = fileReader(join(modelDir, gguf));
-  const quantized = await loadDiarizer({
-    abi,
-    config: fs.readFileSync(join(modelDir, 'config.json')),
-    processor: fs.readFileSync(join(modelDir, 'processor_config.json')),
-    weights: reader,
-  });
+  const quantized = await loadDiarizer({ abi, config: optional('config.json'), processor: optional('processor_config.json'), weights: reader });
   reader.close();
   assert.equal(quantized.format, 'gguf');
   const result = diarize(abi, quantized, pcm, 16000, { profile: 'low_latency' });

@@ -13,7 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Browser speaker diarization with Nemotron 3 Diarization.
+//! Browser speaker diarization with Nemotron 3 Diarization or NVIDIA's
+//! streaming Sortformer (whose GGUF metadata is passed as the config).
 //!
 //! Loading is streamed like Parakeet: the host creates a model from
 //! `config.json` and `processor_config.json`, then registers one tensor at a
@@ -30,6 +31,7 @@
 const std = @import("std");
 const model_config = @import("../models/nemotron3_diarization.zig");
 const arch = @import("../architectures/nemotron3_diarization.zig");
+const sortformer = @import("../architectures/sortformer.zig");
 const analysis = @import("../pipelines/speaker_analysis.zig");
 const diarization = @import("../pipelines/speaker_diarization.zig");
 const live_mod = @import("../pipelines/live_speakers.zig");
@@ -117,7 +119,12 @@ pub fn registerTensor(handle: u32, name: []const u8, shape: []const i64, tensor_
         .known => |known| known,
         else => return error.UnsupportedTensorType,
     };
-    try model.compute.registerShapedWeight(name, shape, bytes, kind);
+    var renamed: [256]u8 = undefined;
+    const model_name = if (model.config.encoder == .sortformer) blk: {
+        if (sortformer.unused(name)) return;
+        break :blk sortformer.modelName(&renamed, name) orelse name;
+    } else name;
+    try model.compute.registerShapedWeight(model_name, shape, bytes, kind);
     model.tensors += 1;
     model.weight_bytes += bytes.len;
 }
@@ -132,8 +139,22 @@ pub fn finalize(handle: u32) !void {
             return m.compute.weights.contains(name);
         }
     };
-    model.config.layout = arch.detectLayout(model, Lookup.contains);
-    try arch.validateWeights(model.config, model, Lookup.contains);
+    if (model.config.encoder == .sortformer) {
+        // Weights are registered under the forward's names; validation reads
+        // checkpoint names.
+        const Checkpoint = struct {
+            fn contains(m: *Model, name: []const u8) bool {
+                var buf: [256]u8 = undefined;
+                return m.compute.weights.contains(sortformer.modelName(&buf, name) orelse name);
+            }
+        };
+        model.config.layout = .nemo;
+        model.config.sortformer.key_bias = sortformer.hasKeyBias(model, Checkpoint.contains);
+        try sortformer.validateWeights(model.config, model, Checkpoint.contains);
+    } else {
+        model.config.layout = arch.detectLayout(model, Lookup.contains);
+        try arch.validateWeights(model.config, model, Lookup.contains);
+    }
     model.silence = try arch.silenceEmbedding(&model.cb, model.backing, model.config);
     model.finalized = true;
     model.pool.packing = false;
