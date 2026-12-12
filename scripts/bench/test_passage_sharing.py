@@ -14,7 +14,7 @@
 # limitations under the License.
 
 import unittest
-from passage_sharing import ARMS, cold_gate, compare
+from passage_sharing import ARMS, cold_gate, compare, pressure_delta
 
 
 def trials():
@@ -72,6 +72,26 @@ class TestSharingGate(unittest.TestCase):
         runs[2]["warm"]["order"] = "y"
         with self.assertRaises(ValueError):
             cold_gate(runs)
+
+    def test_reclaim_requires_real_pressure_in_same_group(self):
+        a = dict(
+            group="/trial",
+            high="128",
+            maximum="256",
+            swap="0",
+            events=dict(high=5, oom=0),
+        )
+        b = dict(a, events=dict(high=8, oom=0))
+        self.assertEqual(pressure_delta(a, b)["events"]["high"], 3)
+        self.assertIsNone(pressure_delta(None, b))
+        for invalid in (
+            dict(b, high="129"),
+            dict(b, group="/other"),
+            dict(b, events=dict(high=1, oom=0)),
+            dict(b, events=dict(high=9, oom=1)),
+        ):
+            with self.assertRaises(ValueError):
+                pressure_delta(a, invalid)
 
     def test_limits_are_strict(self):
         rows = trials()

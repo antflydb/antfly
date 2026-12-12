@@ -94,6 +94,55 @@ def inspect_reopen(root, binary, port, timeout):
     return dict(binary=digest(binary), documents=documents, order=order.hexdigest())
 
 
+def memory_events():
+    """Sample the caller's Linux cgroup v2. The HTTP child inherits this group."""
+    try:
+        group = next(
+            line[3:]
+            for line in Path("/proc/self/cgroup").read_text().splitlines()
+            if line.startswith("0::")
+        )
+        if ".." in Path(group).parts:
+            return None
+        root = Path("/sys/fs/cgroup") / group.lstrip("/")
+        return dict(
+            group=group,
+            high=(root / "memory.high").read_text().strip(),
+            maximum=(root / "memory.max").read_text().strip(),
+            swap=(root / "memory.swap.max").read_text().strip(),
+            events={
+                k: int(v)
+                for k, v in (
+                    line.split()
+                    for line in (root / "memory.events").read_text().splitlines()
+                )
+            },
+        )
+    except (OSError, StopIteration):
+        return None
+
+
+def pressure_delta(before, after):
+    if before is None or after is None:
+        return None
+    limits = ("group", "high", "maximum", "swap")
+    if any(before[k] != after[k] for k in limits):
+        raise ValueError("memory constraints changed during trial")
+    events = {k: after["events"][k] - v for k, v in before["events"].items()}
+    if (
+        any(v < 0 for v in events.values())
+        or events.get("oom")
+        or events.get("oom_kill")
+    ):
+        raise ValueError("cgroup reset or out of memory")
+    return dict(
+        high=before["high"],
+        maximum=before["maximum"],
+        swap=before["swap"],
+        events=events,
+    )
+
+
 def metrics(row, arm):
     if row["payload_distribution"] not in SHAPES:
         raise ValueError("unknown payload distribution")
@@ -292,6 +341,11 @@ def main():
         action="store_true",
         help="Verify Linux vector-file cache eviction and compare cold HTTP waves",
     )
+    p.add_argument(
+        "--require-pressure",
+        action="store_true",
+        help="Require cgroup v2 memory.high reclaim during every HTTP workload",
+    )
     p.add_argument("--legacy", type=Path)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--distribution", choices=SHAPES, required=True)
@@ -303,6 +357,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     if args.legacy and digest(args.binary) == digest(args.legacy):
         raise ValueError("legacy binary must be distinct")
+    pressure = []
     rows = []
     for i, arm in enumerate(ARMS):
         root = args.output / str(i)
@@ -335,7 +390,10 @@ def main():
             "--payload-distribution",
             args.distribution,
         ]
+        before = memory_events()
         subprocess.run(cmd, env=env, check=True)
+        pressure.append(pressure_delta(before, memory_events()))
+        (root / "pressure.json").write_text(json.dumps(pressure[-1], indent=2))
         row = json.loads((root / "summary.json").read_text())
         print("MEASURED", i, metrics(row, arm), flush=True)
         headers = {}
@@ -370,9 +428,16 @@ def main():
             if len({r["order"] for r in checks}) != 1:
                 raise ValueError("ordered rankings changed across versions")
     result = compare(rows)
+    result["pressure"] = pressure
+    result["pressure_verified"] = (
+        all(r and r["events"].get("high", 0) > 0 for r in pressure)
+        and len({(r["high"], r["maximum"], r["swap"]) for r in pressure}) == 1
+    )
     result["cold_passed"] = cold_passed if args.cold else None
     result["version_round_trip"] = bool(args.legacy)
     (args.output / "comparison.json").write_text(json.dumps(result, indent=2))
+    if args.require_pressure and not result["pressure_verified"]:
+        raise SystemExit("matched memory pressure not verified")
     if not result["performance_passed"] or (
         args.distribution == "duplicate" and args.cold and not cold_passed
     ):

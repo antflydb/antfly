@@ -3540,7 +3540,7 @@ uses a single builder without concurrent serving or memory pressure.
 
 ### Synthetic HTTP comparison of live payload sharing
 
-Run in an isolated Linux VM with a disposable local output path on a
+Use Python 3.11+ in an isolated Linux VM with a disposable path on a
 block device. The server binds to loopback with authentication disabled.
 This tests filtered cohort membership. The separate two-key retained
 replay is still required for tenant authorization. The script writes
@@ -3554,6 +3554,9 @@ python3 scripts/bench/passage_sharing.py --binary "$candidate" \
 Use a fresh output directory for each of `unique`, `mixed` and `duplicate`.
 Repeat with the same cgroup memory limits across all arms and record
 `memory.events` to distinguish actual reclaim from an unused limit.
+Pass `--require-pressure` in an isolated cgroup v2 with a finite
+`memory.high`. Each trial must increment the high counter under the same
+limits, without an OOM. See each arm's `pressure.json` for the event delta.
 The harness runs control, enabled, enabled, control. It records every
 acknowledgment, during-build reads, replacement convergence, restart
 probes and post-restart document/vector checks. The comparison rejects
@@ -3572,3 +3575,31 @@ The separate frozen scheduled workload remains the latency gate for
 the retained corpus. `--legacy` exercises a candidate, older reader,
 candidate sequence against that same database. It verifies stored
 payloads and ordered results after each change.
+
+### Live checkpoint reader, before the first reopen
+
+Linux binary SHA-256
+`0c4c2956e2724af3966ec6ce6d4e1cd7acb2ac94948bc78a1320cd55998e7db0`
+ran the incremental suite with a 1,536 MiB cgroup, no swap and a 300
+reads/s limit on the lower device. A fresh logical reference map pointed
+at each newly published source snapshot. The fixture verified eviction
+of every immutable source block page and made 1,334 deterministic
+lookups through `locateMatrixPayload` and `viewExact`. Every returned
+version and payload was checked, followed by two warm repeats, a full
+scan and artifact verification after reopening. The numbers below
+measure serial storage access, excluding HBC traversal and HTTP.
+
+| Distribution | Control reads | Enabled reads | Control cold s | Enabled cold s | Control checkpoint s | Enabled checkpoint s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,192 unique | 2,448 | 2,448 | 8.109 / 8.114 | 8.109 / 8.114 | 1.403 / 1.096 | 0.907 / 1.104 |
+| 8,192 rows, 64 values | 2,443 | 474 | 8.112 / 8.114 | 1.527 / 1.528 | 1.302 / 0.903 | 0.831 / 0.875 |
+| 65,536 mixed | 4,128 | 3,651 | 13.714 / 13.719 | 12.119 / 12.121 | 4.962 / 3.379 | 3.746 / 4.563 |
+
+On both mixed trials scratch pressure stopped further dictionary
+growth at 92,565,824 charged bytes. The writer retained 16,320 matches
+and installed 524,288 directory bytes. The unique workload used 815,744
+peak charged bytes and no directory. The first warm unique passes took
+9.25 and 10.64 ms with sharing enabled versus 9.00 and 8.04 ms in
+controls. The second passes took 4.53 and 5.95 ms versus 5.56 and
+4.46 ms. These are totals for the 1,334 lookups. They cannot establish
+the warm p95 gate. No warm pass issued a lower-device read.
