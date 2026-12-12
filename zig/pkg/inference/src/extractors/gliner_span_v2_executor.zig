@@ -968,6 +968,14 @@ pub fn plan(allocator: Allocator, tokenizer: Tokenizer, request: *const wire.Req
         processor_options.overflow_tokens = &overflow;
         out.* = prepareItem(allocator, tokenizer, item, processor_options, options) catch |err| {
             if (options.failure) |failure| {
+                // Window planning can stop inside this input. Include earlier
+                // inputs in the request count without tokenizing the suffix.
+                if (err == error.ExtractionRequestLimitExceeded) {
+                    if (failure.limit) |*limit| {
+                        limit.used +|= prompt_tokens;
+                        limit.lower_bound = limit.lower_bound or index + 1 < items.len;
+                    }
+                }
                 if (err == error.BoundarySequenceLimitExceeded) {
                     const allowed = if (options.specialty_profile != null) @min(512, processor_options.max_sequence_tokens) else processor_options.max_sequence_tokens;
                     failure.limit = .{ .name = "sequence_tokens", .used = @max(overflow, allowed +| 1), .allowed = allowed, .lower_bound = true };
@@ -978,7 +986,7 @@ pub fn plan(allocator: Allocator, tokenizer: Tokenizer, request: *const wire.Req
         prepared += 1;
         prompt_tokens = std.math.add(usize, prompt_tokens, out.prompt_tokens) catch return error.ExtractionRequestLimitExceeded;
         if (prompt_tokens > options.max_request_tokens) {
-            if (options.failure) |failure| failure.limit = .{ .name = "request_tokens", .used = prompt_tokens, .allowed = options.max_request_tokens };
+            if (options.failure) |failure| failure.limit = .{ .name = "request_tokens", .used = prompt_tokens, .allowed = options.max_request_tokens, .lower_bound = index + 1 < items.len };
             return error.ExtractionRequestLimitExceeded;
         }
     }
@@ -1925,6 +1933,28 @@ test "gliner span v2 diagnostics count split sequences and request tokens withou
     try std.testing.expectEqual(2, failure.limit.?.used);
     try std.testing.expectError(error.ExtractionRequestLimitExceeded, plan(a, tokenizer.tokenizer(), &request, .{ .max_request_tokens = 1, .failure = &failure }));
     try std.testing.expectEqualStrings("request_tokens", failure.limit.?.name);
+}
+
+test "gliner span v2 partial request diagnostics include prior inputs and flag unencoded suffixes" {
+    const a = std.testing.allocator;
+    var tokenizer = CountingTokenizer{};
+    var request = try wire.parseJson(a,
+        \\{"schema_version":2,"model":"decide","schema":{"classifications":[{"name":"x","labels":["yes","no"]}]},
+        \\"inputs":[{"content":"a"},{"content":"a much longer input","options":{"long_document":{"mode":"window"}}},{"content":"remaining"}]}
+    , .{});
+    defer request.deinit();
+    var full = try plan(a, tokenizer.tokenizer(), &request, .{});
+    defer full.deinit(a);
+    const first = full.items[0].prompt_tokens;
+    const second = full.items[1].prompt_tokens;
+    try std.testing.expect(second > first);
+    var failure: wire.FailureContext = .{};
+    for ([_]usize{ first, second }) |allowed| {
+        try std.testing.expectError(error.ExtractionRequestLimitExceeded, plan(a, tokenizer.tokenizer(), &request, .{ .max_request_tokens = allowed, .failure = &failure }));
+        try std.testing.expectEqual(1, failure.input_index.?);
+        try std.testing.expectEqual(first + second, failure.limit.?.used);
+        try std.testing.expect(failure.limit.?.lower_bound);
+    }
 }
 
 test "gliner span v2 window admission rejects oversized examples once and recovers" {

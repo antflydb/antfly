@@ -45,6 +45,18 @@ const FeatureErrors = struct {
         if (self.items.items.len < 64) try self.items.append(self.a, .{ .feature = name, .pointer = pointer });
     }
 
+    fn namedEntries(self: *@This(), entries: Object, path: []const u8, depth: usize, fields: bool) !void {
+        for (entries.keys(), entries.values()) |key, child| {
+            if (self.items.items.len >= 64) break;
+            const tilde = try std.mem.replaceOwned(u8, self.a, key, "~", "~0");
+            const token = try std.mem.replaceOwned(u8, self.a, tilde, "/", "~1");
+            const pointer = try std.fmt.allocPrint(self.a, "{s}/{s}", .{ path, token });
+            if (fields and child == .string and self.err == error.UnsupportedExtractionFieldType) {
+                if (schema.dtypeName(child.string)) |_| {} else |_| try self.add("field_type", pointer);
+            } else try self.scan(child, pointer, depth + 1);
+        }
+    }
+
     // Traverse only schema containers. Examples, labels, text and arbitrary
     // metadata are never included in diagnostics.
     fn scan(self: *@This(), value: Value, path: []const u8, depth: usize) anyerror!void {
@@ -52,6 +64,7 @@ const FeatureErrors = struct {
         if (value == .array) {
             for (value.array.items, 0..) |child, n| {
                 if (self.items.items.len >= 64) break;
+                if (std.mem.eql(u8, path, "/inputs") and self.failure.input_index != null and n != self.failure.input_index.?) continue;
                 try self.scan(child, try std.fmt.allocPrint(self.a, "{s}/{d}", .{ path, n }), depth + 1);
             }
             return;
@@ -59,18 +72,35 @@ const FeatureErrors = struct {
         if (value != .object) return;
         const missing = self.failure.missing;
         for (value.object.keys(), value.object.values()) |key, child| {
-            if (child == .null) continue;
             const eq = std.mem.eql;
+            if (child == .null and !(self.err == error.UnsupportedExtractionFeature and (eq(u8, key, "reader") or eq(u8, key, "resolver")))) continue;
+            // An input replaces the entire shared schema/options object.
+            if (depth == 0 and (eq(u8, key, "schema") or eq(u8, key, "options"))) {
+                if (value.object.get("inputs")) |inputs| {
+                    if (inputs == .array and inputs.array.items.len != 0) {
+                        for (inputs.array.items, 0..) |input, i| {
+                            if (self.failure.input_index != null and i != self.failure.input_index.?) continue;
+                            if (input != .object or !input.object.contains(key)) break;
+                        } else continue;
+                    }
+                }
+            }
+            if (child == .object and (eq(u8, key, "structures") or eq(u8, key, "fields") or eq(u8, key, "entity_definitions"))) {
+                if (self.err == error.UnsupportedExtractionFieldType or self.err == error.UnsupportedExtractionValidator or self.err == error.RegexValidationUnavailable or missing.contains(.regex_validation)) {
+                    try self.namedEntries(child.object, try std.fmt.allocPrint(self.a, "{s}/{s}", .{ path, key }), depth, eq(u8, key, "fields"));
+                    continue;
+                }
+            }
             const text = if (child == .string) child.string else "";
             const name: ?[]const u8 = blk: {
                 if (eq(u8, key, "type") or eq(u8, key, "dtype")) {
                     if (self.err == error.UnsupportedEmbeddingDecisionKind and !eq(u8, text, "choice") and !eq(u8, text, "multi_choice")) break :blk "decision_kind";
-                    if (self.err == error.UnsupportedExtractionFieldType and !eq(u8, text, "str") and !eq(u8, text, "string") and !eq(u8, text, "list") and !eq(u8, text, "array")) break :blk "field_type";
+                    if (self.err == error.UnsupportedExtractionFieldType) _ = schema.dtypeName(text) catch break :blk "field_type";
                 }
                 if (eq(u8, key, "hypothesis_template") and (self.err == error.UnsupportedDecisionHypothesisTemplate or self.err == error.UnsupportedBoundaryHypothesisTemplate)) break :blk key;
                 if (missing.contains(.classification_context) and (eq(u8, key, "prompt") or eq(u8, key, "instruction") or eq(u8, key, "examples") or eq(u8, key, "hypothesis_template"))) break :blk "classification_context";
                 if (missing.contains(.classification_multi) and ((eq(u8, key, "mode") and eq(u8, text, "multi")) or (eq(u8, key, "multi_label") and child == .bool and child.bool))) break :blk "classification_multi";
-                if (eq(u8, key, "validators") and (missing.contains(.regex_validation) or self.err == error.UnsupportedExtractionValidator or self.err == error.RegexValidationUnavailable)) break :blk "regex_validation";
+                if (eq(u8, key, "validators") and child == .array and child.array.items.len != 0 and (missing.contains(.regex_validation) or self.err == error.UnsupportedExtractionValidator or self.err == error.RegexValidationUnavailable)) break :blk "regex_validation";
                 if (eq(u8, key, "overlap")) {
                     inline for (.{ .overlap_allow, .overlap_nested, .overlap_longest, .overlap_flat }) |feature| {
                         if (missing.contains(feature) and eq(u8, text, @tagName(feature)["overlap_".len..])) break :blk @tagName(feature);
@@ -83,7 +113,7 @@ const FeatureErrors = struct {
                 break :blk null;
             };
             if (name) |feature| try self.add(feature, try std.fmt.allocPrint(self.a, "{s}/{s}", .{ path, key }));
-            for ([_][]const u8{ "inputs", "questions", "schema", "options", "entities", "structures", "fields", "classifications" }) |container| {
+            for ([_][]const u8{ "inputs", "questions", "schema", "options", "entities", "classifications" }) |container| {
                 if (eq(u8, key, container)) try self.scan(child, try std.fmt.allocPrint(self.a, "{s}/{s}", .{ path, key }), depth + 1);
             }
         }
@@ -103,6 +133,26 @@ pub fn featureDiagnostics(a: Allocator, body: []const u8, err: anyerror, failure
         } else try errors.add(@tagName(feature), null);
     }
     return errors.items.items;
+}
+
+test "extraction feature diagnostics follow effective named schema fields" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body =
+        \\{"model":"m","schema_version":2,"schema":{"structures":{"unused":{"fields":{"x":"int"}}}},
+        \\"inputs":[{"content":"hello","schema":{"structures":{"a/b":{"fields":{"good":"str","~x":{"dtype":"int"},"y":"date"}}}}}]}
+    ;
+    var failure: FailureContext = .{};
+    try std.testing.expectError(error.UnsupportedExtractionFieldType, parseJson(a, body, .{ .failure = &failure }));
+    const items = try featureDiagnostics(a, body, error.UnsupportedExtractionFieldType, failure);
+    try std.testing.expectEqual(2, items.len);
+    try std.testing.expectEqualStrings("/inputs/0/schema/structures/a~1b/fields/~0x/dtype", items[0].pointer.?);
+    try std.testing.expectEqualStrings("/inputs/0/schema/structures/a~1b/fields/y", items[1].pointer.?);
+    const validators = try featureDiagnostics(a,
+        \\{"schema":{"entity_definitions":{"name":{"validators":[{"pattern":"private"}]}}}}
+    , error.RegexValidationUnavailable, .{});
+    try std.testing.expectEqualStrings("/schema/entity_definitions/name/validators", validators[0].pointer.?);
 }
 
 test "extraction feature diagnostics identify options and schema paths without copying prompts" {

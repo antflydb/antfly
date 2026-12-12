@@ -7015,11 +7015,17 @@ test "memory indexed assertion backfill keeps denied sources as fair readiness d
     var index = try std.json.parseFromSliceLeaky(m.types.RecallIndex, a, store.values.get("assertion-recall-index").?, .{});
     try std.testing.expect(!index.complete);
     try std.testing.expectEqual(@as(usize, 1), (try Store.scan(&store, a, "assertion-recall-blocked/", null, 8)).rows.len);
-    store.resource_state = .current;
     svc.context.now_ms = 40000;
+    _ = try svc.execute(a, .advance, "", "{}", "still-denied");
+    const stalled = try std.json.parseFromSliceLeaky(m.types.Inspection, a, try svc.execute(a, .inspect, "", "{}", ""), .{});
+    try std.testing.expectEqual(index.last_progress_at, stalled.state.recall_index.?.last_progress_at);
+    try std.testing.expectEqual(1, stalled.state.recall_index.?.blocked_items);
+    store.resource_state = .current;
+    svc.context.now_ms = 80000;
     try IndexedRecallFixture.drain(svc, a, "restore");
     index = try std.json.parseFromSliceLeaky(m.types.RecallIndex, a, store.values.get("assertion-recall-index").?, .{});
     try std.testing.expect(index.complete);
+    try std.testing.expectEqual(svc.context.now_ms, index.last_progress_at.?);
     const scans = store.assertion_scans;
     _ = try svc.execute(a, .recall, "", "{\"query\":\"approved\",\"token_budget\":8192}", "");
     try std.testing.expectEqual(scans, store.assertion_scans);
@@ -10049,4 +10055,20 @@ test "memory application metadata and recall index progress survive ingestion" {
     try std.testing.expectEqual(1, result.items.len);
     try std.testing.expectEqual(0.9, result.items[0].memory.assertion.metadata.?.object.get("score").?.float);
     try std.testing.expectEqualStrings("r1", result.items[0].evidence_metadata[0].metadata.object.get("run").?.string);
+}
+
+test "memory immutable retries ignore metadata order but preserve values" {
+    var store = Store.init();
+    defer store.deinit();
+    const a = store.arena.allocator();
+    const svc = IndexedRecallFixture.service(&store, 10);
+    _ = try svc.execute(a, .create, "", "{}", "create");
+    const first =
+        \\{"evidence":[{"id":"e","text":"fact","metadata":{"z":1,"a":true}}],"assertions":[{"id":"a","subject":"s","predicate":"p","value":"v","statement":"fact","evidence":[{"id":"e"}],"metadata":{"z":1,"a":true}}]}
+    ;
+    _ = try svc.execute(a, .observe, "", first, "first");
+    const reordered = try std.mem.replaceOwned(u8, a, first, "\"z\":1,\"a\":true", "\"a\":true,\"z\":1");
+    _ = try svc.execute(a, .observe, "", reordered, "retry");
+    const changed = try std.mem.replaceOwned(u8, a, first, "\"z\":1", "\"z\":2");
+    try std.testing.expectError(error.MemoryEvidenceConflict, svc.execute(a, .observe, "", changed, "changed"));
 }

@@ -104,7 +104,7 @@ fn prepareAttempt(a: A, tokenizer: Tokenizer, item: *const wire.Item, preprocess
         total = try std.math.add(usize, total, batch.input_ids.len);
         const allowed = @min(options.max_request_tokens, limits.max_request_tokens);
         if (total > allowed) {
-            if (options.failure) |failure| failure.limit = .{ .name = "request_tokens", .used = total, .allowed = allowed };
+            if (options.failure) |failure| failure.limit = .{ .name = "request_tokens", .used = total, .allowed = allowed, .lower_bound = built < batches.len };
             return error.ExtractionRequestLimitExceeded;
         }
     }

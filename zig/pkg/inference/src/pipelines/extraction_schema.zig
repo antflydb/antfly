@@ -714,7 +714,7 @@ fn sameSet(a: []const usize, b: []const usize) bool {
     }
     return true;
 }
-fn dtypeName(name: []const u8) !DType {
+pub fn dtypeName(name: []const u8) !DType {
     if (std.mem.eql(u8, name, "str") or std.mem.eql(u8, name, "string")) return .str;
     if (std.mem.eql(u8, name, "list") or std.mem.eql(u8, name, "array")) return .list;
     return error.UnsupportedExtractionFieldType;

@@ -124,7 +124,7 @@ fn pointerToken(a: std.mem.Allocator, name: []const u8) ![]const u8 {
 }
 
 fn graphErrorBody(alloc: std.mem.Allocator, body: []const u8) !?[]u8 {
-    if (std.mem.indexOf(u8, body, "graph_queries") == null) return null;
+    if (std.mem.indexOf(u8, body, "graph_queries") == null and std.mem.indexOf(u8, body, "\\u00") == null) return null;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
@@ -135,8 +135,8 @@ fn graphErrorBody(alloc: std.mem.Allocator, body: []const u8) !?[]u8 {
     for (queries.map.keys(), queries.map.values()) |name, value| {
         const problem = query_contract.graphFieldError(value) orelse continue;
         const pointer = try std.fmt.allocPrint(a, "/graph_queries/{s}{s}{s}{s}{s}", .{
-            try pointerToken(a, name),               if (problem.parent != null) "/" else "", problem.parent orelse "",
-            if (problem.field.len != 0) "/" else "", try pointerToken(a, problem.field),
+            try pointerToken(a, name),              if (problem.parent != null) "/" else "",      problem.parent orelse "",
+            if (problem.field != null) "/" else "", try pointerToken(a, problem.field orelse ""),
         });
         return try std.json.Stringify.valueAlloc(alloc, .{
             .@"error" = "invalid_query_request",
@@ -156,6 +156,11 @@ test "graph validation names the operation and escapes the JSON pointer" {
     )).?;
     defer a.free(body);
     try std.testing.expect(std.mem.indexOf(u8, body, "/graph_queries/a~1b/traverse/fields") != null);
+    const empty = (try graphErrorBody(a,
+        \\{"graph\u005fqueries":{"g~1":{"index":"g","traverse":{"":1}}}}
+    )).?;
+    defer a.free(empty);
+    try std.testing.expect(std.mem.indexOf(u8, empty, "/graph_queries/g~01/traverse/") != null);
     const extra = (try graphErrorBody(a,
         \\{"graph_queries":{"m":{"index":"g","match":{},"limit":1}}}
     )).?;

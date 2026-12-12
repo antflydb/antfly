@@ -2771,7 +2771,6 @@ const Run = struct {
             if (self.state.config.intake_screening.mode == .redact and source_index < self.original_evidence.len) {
                 materialization_report = (try screening.typed(t.Evidence, self.a, self.original_evidence[source_index], self.state.config.intake_screening)).report;
             }
-            try validateMetadata(original.metadata);
             var source = original;
             if (self.state.config.processing == .managed) source.managed = true;
             if (source.resource_selector) |selector| {
@@ -2827,6 +2826,7 @@ const Run = struct {
             self.intake_report.add(screened_source.report);
             materialization_report.add(screened_source.report);
             source = screened_source.value;
+            try normalizeMetadata(&source.metadata);
             try t.validateId(source.id);
             // An ungrouped observation is its own logical source. Its default
             // version is a digest of screened evidence, never wall-clock state.
@@ -3039,6 +3039,7 @@ const Run = struct {
             var claim = original;
             if (!generated and std.mem.startsWith(u8, claim.producer, "managed:")) return error.MemoryProducerConflict;
             if (generated) claim.producer = try std.fmt.allocPrint(self.a, "managed:{d}", .{self.state.config.generation});
+            try normalizeMetadata(&claim.metadata);
             const input_hash = try hash(self.a, claim);
             var embedding_inputs: ResourceSet = .empty;
             if (self.state.config.features.semantic_recall and claim.embedding == null) {
@@ -6601,6 +6602,9 @@ const Run = struct {
         const page = try self.backendScan(if (initial) "assertion/" else if (blocked) "assertion-recall-blocked/" else "assertion-recall-work/", if (initial or blocked) index.cursor else null, 8);
         var position = if (initial or blocked) index.cursor else null;
         var progressed = false;
+        // Retrying a denied source advances the scan cursor, but only
+        // resolving or removing blocked work constitutes new progress.
+        var resolved_blocked = false;
         var yielded = false;
         for (page.rows) |row| {
             const checkpoint = try self.a.dupe(Change, self.changes.items);
@@ -6609,10 +6613,13 @@ const Run = struct {
                 break :blk (try self.assertion(work.id)) orelse {
                     try self.remove(row.key);
                     progressed = true;
+                    resolved_blocked = blocked;
                     continue;
                 };
             };
-            self.recallRecord(record) catch |err| {
+            if (self.recallRecord(record)) |_| {
+                resolved_blocked = blocked;
+            } else |err| {
                 if (err == error.MemorySourceAccessDenied) {
                     try self.resetChanges(checkpoint);
                     try self.put(try key(self.a, "assertion-recall-blocked", record.assertion.id), .{ .id = record.assertion.id });
@@ -6630,7 +6637,7 @@ const Run = struct {
                     yielded = true;
                     break;
                 } else return err;
-            };
+            }
             position = row.key;
             progressed = true;
         }
@@ -6640,7 +6647,7 @@ const Run = struct {
         } else if (blocked) index.cursor = if (yielded) position else page.next;
         index.next_retry_at = self.service.context.now_ms +| (if (blocked and page.next != null) @as(i64, 0) else resource_check_interval_ms);
         index.yield_to_semantic = true;
-        if (progressed and !blocked) index.last_progress_at = self.service.context.now_ms;
+        if ((progressed and !blocked) or resolved_blocked) index.last_progress_at = self.service.context.now_ms;
         self.recall_ready_after_commit = index.backfill_complete and !yielded;
         try self.put("assertion-recall-index", index);
     }
@@ -9286,6 +9293,20 @@ fn cosine(left: []const f32, right: []const f32) !f64 {
         rn += @as(f64, r) * r;
     }
     return if (ln == 0 or rn == 0) 0 else @max(0, dot / @sqrt(ln * rn));
+}
+
+// JSON object order is not part of an immutable record's identity. Sort
+// the screened request once before deriving source versions and claim hashes.
+fn normalizeMetadata(metadata: *?std.json.Value) !void {
+    try validateMetadata(metadata.*);
+    const value = if (metadata.*) |*v| v else return;
+    const Order = struct {
+        keys: [][]const u8,
+        pub fn lessThan(self: @This(), lhs: usize, rhs: usize) bool {
+            return std.mem.lessThan(u8, self.keys[lhs], self.keys[rhs]);
+        }
+    };
+    if (value.object.count() > 1) value.object.sort(Order{ .keys = value.object.keys() });
 }
 
 fn validateMetadata(metadata: ?std.json.Value) !void {

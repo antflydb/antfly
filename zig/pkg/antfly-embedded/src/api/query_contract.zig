@@ -10596,14 +10596,14 @@ fn unknownGraphField(comptime T: type, object: std.json.ObjectMap) ?[]const u8 {
 
 pub const GraphFieldError = struct {
     parent: ?[]const u8 = null,
-    field: []const u8,
+    field: ?[]const u8 = null,
     message: []const u8 = "Unknown graph query field",
 };
 
 /// Recover the offending member when generated union decoding fails before
 /// canonical parsing. Keep the accepted keys tied to the generated contract.
 pub fn graphFieldError(value: std.json.Value) ?GraphFieldError {
-    if (value != .object) return .{ .field = "", .message = "Expected a graph operation object" };
+    if (value != .object) return .{ .message = "Expected a graph operation object" };
     const op = value.object;
     inline for (.{ "traverse", "match", "shortest_path", "k_shortest_paths" }, .{
         indexes_openapi.GraphTraverseQuery,     indexes_openapi.GraphMatchQuery,
@@ -10623,7 +10623,7 @@ pub fn graphFieldError(value: std.json.Value) ?GraphFieldError {
             return null;
         }
     }
-    return .{ .field = "", .message = "Expected traverse, match, shortest_path or k_shortest_paths" };
+    return .{ .message = "Expected traverse, match, shortest_path or k_shortest_paths" };
 }
 
 pub fn parseGraphQuery(

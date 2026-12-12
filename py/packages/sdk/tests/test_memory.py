@@ -409,3 +409,25 @@ def test_wait_for_recall_index(monkeypatch):
         memory.wait_for_recall_index("notes", database="team", timeout=0)
     with pytest.raises(RuntimeError):
         memory.wait_for_recall_index("notes", database="team")
+
+
+def test_wait_for_recall_index_does_not_poll_after_deadline(monkeypatch):
+    memory = AntflyClient("http://memory.test").memory
+    calls = []
+    now = 0.0
+
+    def inspect(*args, **kwargs):
+        calls.append(now)
+        return {"state": {"recall_index": {"ready": len(calls) > 1, "pending_items": 3}}}
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(memory, "execute", inspect)
+    monkeypatch.setattr("antfly.memory.time.monotonic", lambda: now)
+    monkeypatch.setattr("antfly.memory.time.sleep", sleep)
+    with pytest.raises(TimeoutError, match="pending_items"):
+        memory.wait_for_recall_index("notes", timeout=0.25, poll_interval=1)
+    assert calls == [0.0]
+    assert now == 0.25

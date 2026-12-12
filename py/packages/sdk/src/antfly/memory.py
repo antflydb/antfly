@@ -108,7 +108,11 @@ class MemoryOperations:
         namespace: str = "public",
         branch: str = "",
     ) -> dict[str, Any]:
-        """Poll space inspection until supersession retrieval is indexed. Times are in seconds."""
+        """Poll until supersession retrieval is indexed. Times are in seconds.
+
+        Always inspect once. The timeout bounds subsequent polling, while an
+        in-flight inspection uses the client's request timeout.
+        """
         if not math.isfinite(timeout) or timeout < 0 or not math.isfinite(poll_interval) or poll_interval <= 0:
             raise ValueError("Expected a finite nonnegative timeout and a positive polling interval")
         deadline = time.monotonic() + timeout
@@ -122,9 +126,10 @@ class MemoryOperations:
             if progress["ready"]:
                 return progress
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if remaining > 0:
+                time.sleep(min(remaining, poll_interval))
+            if time.monotonic() >= deadline:
                 raise TimeoutError(f"Recall index for {space!r} is still pending: {progress}")
-            time.sleep(min(remaining, poll_interval))
 
     def execute(
         self,
