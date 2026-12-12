@@ -1008,6 +1008,66 @@ test "parakeet export preserves its source and publishes complete output" {
     try std.testing.expectEqualStrings("ctc_head.bias", file.tensors[0].name);
 }
 
+test "parakeet plan accelerated backends match native eager" {
+    const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const weights = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
+    defer a.free(weights);
+    defer plan_mod.test_override = null;
+
+    const bytes = try c_file.readFile(a, "src/testdata/video/codecs/aac-lc-speech-en.m4a.reference.wav");
+    defer a.free(bytes);
+    var decoded = try audio.decode(a, bytes, .{});
+    defer decoded.deinit();
+
+    plan_mod.test_override = false;
+    var reference = try Model.load(a, null, model_dir, weights, .native, false);
+    defer reference.deinit();
+    const pcm = try audio.copyOrResample(a, decoded.samples, decoded.sample_rate, reference.config.sampling_rate);
+    defer a.free(pcm);
+    var expected = try reference.transcribePcmWithOptions(a, pcm, 30, .{});
+    defer expected.deinit(a);
+    try std.testing.expect(expected.text.len > 0);
+    const expected_hidden = try reference.encodePcm(a, pcm, null);
+    defer a.free(expected_hidden.hidden);
+
+    // Each accelerated backend runs its encoder through a plan (with the
+    // device log-mel front end where it has one), against native eager.
+    var checked: usize = 0;
+    inline for (.{ Backend.metal, Backend.cuda }) |backend| {
+        plan_mod.test_override = true;
+        if (Model.load(a, null, model_dir, weights, backend, false)) |loaded| {
+            var model = loaded;
+            defer model.deinit();
+            // Repeat until the forward is guided (its caches fill first).
+            for (0..4) |_| {
+                const encoded = try model.encodePcm(a, pcm, null);
+                defer a.free(encoded.hidden);
+                try std.testing.expectEqual(expected_hidden.hidden.len, encoded.hidden.len);
+                var worst: f32 = 0;
+                var scale: f32 = 0;
+                for (expected_hidden.hidden, encoded.hidden) |e, x| {
+                    worst = @max(worst, @abs(e - x));
+                    scale = @max(scale, @abs(e));
+                }
+                std.debug.print("parakeet {s} plan: hidden max |diff| {d} (max |value| {d})\n", .{ @tagName(backend), worst, scale });
+                try std.testing.expect(worst <= 2e-2 * @max(1, scale));
+            }
+            var actual = try model.transcribePcmWithOptions(a, pcm, 30, .{});
+            defer actual.deinit(a);
+            std.debug.print("parakeet {s} plan: \"{s}\"\n", .{ @tagName(backend), actual.text });
+            try std.testing.expectEqualStrings(expected.text, actual.text);
+            const plan = model.session.active() orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
+            try std.testing.expect(plan.stats.guided_forwards >= 1);
+            checked += 1;
+        } else |err| {
+            if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) return err;
+        }
+    }
+    if (checked == 0) return error.SkipZigTest;
+}
+
 test "parakeet plan encoder matches eager transcription" {
     const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;

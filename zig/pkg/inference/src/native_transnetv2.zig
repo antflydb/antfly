@@ -588,19 +588,29 @@ test "transnetv2 accelerated backends match native" {
     const expected = try reference.window(a, pixels, model_weights.window_frames);
     defer a.free(expected);
     var checked: usize = 0;
+    // Each backend runs eagerly and through a plan, both against native eager.
     inline for (.{ Backend.metal, Backend.cuda }) |backend| {
-        if (Model.fromWeights(a, null, &weights, backend)) |loaded| {
-            var model = loaded;
-            defer model.deinit();
-            const actual = try model.window(a, pixels, model_weights.window_frames);
-            defer a.free(actual);
-            var worst: f32 = 0;
-            for (expected, actual) |e, x| worst = @max(worst, @max(@abs(e[0] - x[0]), @abs(e[1] - x[1])));
-            std.log.info("transnetv2 {s}: max |prob diff| {d}", .{ @tagName(backend), worst });
-            try std.testing.expect(worst < 1e-3);
-            checked += 1;
-        } else |err| {
-            if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) return err;
+        for ([_]bool{ false, true }) |planned| {
+            if (Model.fromWeightsWith(a, null, &weights, backend, .{ .plan = planned })) |loaded| {
+                var model = loaded;
+                defer model.deinit();
+                // Twice, so the planned model also runs a guided forward.
+                for (0..2) |_| {
+                    const actual = try model.window(a, pixels, model_weights.window_frames);
+                    defer a.free(actual);
+                    var worst: f32 = 0;
+                    for (expected, actual) |e, x| worst = @max(worst, @max(@abs(e[0] - x[0]), @abs(e[1] - x[1])));
+                    std.debug.print("transnetv2 {s} {s}: max |prob diff| {d}\n", .{ @tagName(backend), if (planned) "plan" else "eager", worst });
+                    try std.testing.expect(worst < 1e-3);
+                }
+                if (planned) {
+                    const plan = model.plan orelse return error.TestUnexpectedResult;
+                    try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
+                }
+                checked += 1;
+            } else |err| {
+                if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) return err;
+            }
         }
     }
     if (checked == 0) return error.SkipZigTest;
