@@ -1952,6 +1952,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "portable accepted-generation proof page reads only canonical sealed decoder metadata",
             "portable restore validates historical rows with their public schema epoch",
             "portable archive accepts long history with a bounded decoded working set",
+            "portable archive schema scratch authenticates ciphertext and record positions",
             "encrypted positional portable restore reads released AFB1 and AFB2 generations",
             "portable complete image validation reports legacy canonical map gaps",
             "identity validation accepts missing canonical rows but rejects conflicts",

@@ -137,11 +137,17 @@ primary is protected. The download resumes by byte range and verifies the
 full archive SHA-256 before import. The stripped restore owner suite
 verified restart during this download, rejection of a damaged archive frame
 before publication, and recovery of rows and vector queries after repair.
-The compatibility decoder reads through the spool and may use the host
-scratch directory for schema validation. Legacy native staging and older
-plaintext staging generations still need
-upgrade and migration qualification.
-[Restore owner tests](pkg/antfly/src/storage/restore_owner.zig) · [Cluster recovery cases](e2e/antfly/test_backup_restore.py)
+The compatibility decoder reads through the spool. When archive validation
+spills historical schemas to host scratch, it encrypts each record with a
+key that exists only for that validation run. Reads authenticate the
+record's file and offset before using it. AFB2 staging reuses the schema
+records already written to the destination store. The stripped macOS
+arm64 CLI `30c02053c18d` recovered portable archives without scratch using
+both supported archive ciphers and passed QuePaxa portable crash recovery
+and cold restart for protected document and relational replicas. Legacy
+native staging and older plaintext staging generations still need upgrade
+and migration qualification.
+[Restore owner tests](pkg/antfly/src/storage/restore_owner.zig) · [Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Schema scratch tests](pkg/antfly-embedded/src/storage/schema_spool.zig)
 
 ## Implementation coverage
 
