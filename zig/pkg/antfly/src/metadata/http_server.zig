@@ -2228,7 +2228,12 @@ pub const MetadataHttpServer = struct {
         try server.post(table_path ++ routes.Routes.internal_table_restore_suffix, httpx.Handler.bind(self, metadataRestoreTable));
         try server.post(table_path ++ routes.Routes.internal_table_replication_sources_infix ++ ":source_ordinal" ++ routes.Routes.internal_table_reseed_exact_cutover_suffix, httpx.Handler.bind(self, metadataReseedReplicationSourceExactCutover));
         try server.post(table_path ++ routes.Routes.internal_split_suffix, httpx.Handler.bind(self, metadataRequestTableSplit));
-        try server.post(table_path ++ routes.Routes.internal_merge_suffix, httpx.Handler.bind(self, metadataRequestTableMerge));
+        try self.registerTableMerge(server);
+    }
+
+    pub fn registerTableMerge(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        const path = routes.Routes.internal_tables_prefix ++ ":table_name" ++ routes.Routes.internal_merge_suffix;
+        try server.post(path, httpx.Handler.bind(self, metadataRequestTableMerge));
     }
 
     fn metadataSecretPublish(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
