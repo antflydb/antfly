@@ -218,6 +218,14 @@ pub fn embed(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Co
     return cb.toFloat32(sub.hidden, allocator);
 }
 
+/// `embed` over features already on the backend, `[frames, n_mels]`.
+pub fn embedTensor(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: CT, frames: usize) ![]f32 {
+    const sub = try parakeet.subsampleTensor(cb, fastConformer(config), features, frames);
+    defer cb.free(sub.hidden);
+    if (sub.frames != embedFrames(config, frames)) return error.InvalidInputShape;
+    return cb.toFloat32(sub.hidden, allocator);
+}
+
 /// One encoder step over host embeddings `[rows, hidden]` (cache, FIFO,
 /// look-back, chunk and look-ahead). Returns speaker logits
 /// `[rows * subsampling_factor, num_speakers]`, each frame's repeated per

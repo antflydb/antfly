@@ -351,7 +351,7 @@ const PositionProjection = struct {
 /// return the hidden states `[enc_frames, hidden]` resident on the backend.
 pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize, sections: ?*Sections, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, control: ?ExecutionControl) !CT {
     var clock = Clock.init(cb, sections);
-    const sub = try subsampleClocked(cb, config, features, frames, &clock);
+    const sub = try subsampleClocked(cb, config, .{ .host = features }, frames, &clock);
     return encodeLayersClocked(cb, allocator, config, sub.hidden, sub.frames, &clock, sections == null, position_cache, convolution_cache, control);
 }
 
@@ -363,8 +363,18 @@ pub const Subsampled = struct { hidden: CT, frames: usize };
 /// time-major log-mel features `[frames, n_mels]`.
 pub fn subsample(cb: *const ComputeBackend, config: Config, features: []const f32, frames: usize) !Subsampled {
     var clock = Clock.init(cb, null);
-    return subsampleClocked(cb, config, features, frames, &clock);
+    return subsampleClocked(cb, config, .{ .host = features }, frames, &clock);
 }
+
+/// `subsample` over features already on the backend, `[frames, n_mels]`
+/// (`pipelines/log_mel_graph.zig`). The tensor stays the caller's.
+pub fn subsampleTensor(cb: *const ComputeBackend, config: Config, features: CT, frames: usize) !Subsampled {
+    var clock = Clock.init(cb, null);
+    return subsampleClocked(cb, config, .{ .tensor = features }, frames, &clock);
+}
+
+/// Log-mel features on the host or on the backend.
+pub const FeatureSource = union(enum) { host: []const f32, tensor: CT };
 
 /// Stage two of `encoderForward`: the Conformer layers over `input`
 /// `[frames, hidden]`, with relative positions over those frames. Takes
@@ -374,9 +384,13 @@ pub fn encodeLayers(cb: *const ComputeBackend, allocator: std.mem.Allocator, con
     return encodeLayersClocked(cb, allocator, config, input, frames, &clock, true, null, null, null);
 }
 
-fn subsampleClocked(cb: *const ComputeBackend, config: Config, features: []const f32, frames: usize, clock: *Clock) !Subsampled {
+fn subsampleClocked(cb: *const ComputeBackend, config: Config, features: FeatureSource, frames: usize, clock: *Clock) !Subsampled {
     const mels: usize = config.num_mel_bins;
-    if (frames == 0 or features.len != frames * mels) return error.InvalidInputShape;
+    if (frames == 0) return error.InvalidInputShape;
+    switch (features) {
+        .host => |data| if (data.len != frames * mels) return error.InvalidInputShape,
+        .tensor => {},
+    }
     const d: usize = config.hidden_size;
     var w = Weights{ .cb = cb, .clock = clock };
 
@@ -389,7 +403,10 @@ fn subsampleClocked(cb: *const ComputeBackend, config: Config, features: []const
     var width = mels;
     const x = subsample: {
         var hidden = blk: {
-            const image = try cb.fromFloat32Shape(features, &shapeI32(.{ 1, 1, frames, mels }));
+            const image = switch (features) {
+                .host => |data| try cb.fromFloat32Shape(data, &shapeI32(.{ 1, 1, frames, mels })),
+                .tensor => |rows| try cb.primReshape(rows, &shapeI64(.{ 1, 1, frames, mels })),
+            };
             defer cb.free(image);
             const cw = try w.get("encoder.subsampling.layers.0.weight", .{});
             defer cb.free(cw);

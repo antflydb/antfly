@@ -48,6 +48,7 @@ pub const Session = struct {
     plan: ?*PlanCompute = null,
     eager: ops.ComputeBackend,
     forward: ops.ComputeBackend,
+    views: std.AutoHashMapUnmanaged(ops.CT, ops.CT) = .empty,
 
     /// `host_arena` is the arena `backend` allocates from, when it was
     /// built on one.
@@ -62,7 +63,25 @@ pub const Session = struct {
         return .{ .eager = backend, .forward = backend };
     }
 
+    /// `tensor` of the wrapped backend as the forward backend sees it. The
+    /// caller keeps `tensor`; the session drops the wrap when the plan goes,
+    /// so ask again for each forward instead of keeping the result.
+    pub fn view(self: *Session, tensor: ops.CT) !ops.CT {
+        const plan = self.plan orelse return tensor;
+        if (self.views.get(tensor)) |wrapped| return wrapped;
+        const wrapped = try plan.adopt(tensor);
+        errdefer self.forward.free(wrapped);
+        try self.views.put(plan.allocator, tensor, wrapped);
+        return wrapped;
+    }
+
     pub fn deinit(self: *Session) void {
+        if (self.plan) |plan| {
+            var it = self.views.valueIterator();
+            while (it.next()) |wrapped| self.forward.free(wrapped.*);
+            self.views.deinit(plan.allocator);
+            self.views = .empty;
+        }
         if (self.plan) |plan| plan.destroy();
         self.plan = null;
         self.forward = self.eager;
@@ -103,13 +122,13 @@ pub fn key(tag: []const u8, dims: []const usize) u64 {
     return hasher.final();
 }
 
-const TestBackend = struct {
+pub const TestBackend = struct {
     const native = @import("../ops/native_compute.zig");
     const compute_factory = @import("../backends/compute_factory.zig");
     store: *native.WeightStore,
     cb: ops.ComputeBackend,
 
-    fn init(a: std.mem.Allocator) !TestBackend {
+    pub fn init(a: std.mem.Allocator) !TestBackend {
         const store = try a.create(native.WeightStore);
         errdefer a.destroy(store);
         store.* = .{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
@@ -117,7 +136,7 @@ const TestBackend = struct {
         return .{ .store = store, .cb = try compute_factory.createNative(a, store, null, null, .{ .prepare_native_weight_matrices = false }) };
     }
 
-    fn deinit(self: *TestBackend, a: std.mem.Allocator) void {
+    pub fn deinit(self: *TestBackend, a: std.mem.Allocator) void {
         self.cb.deinit();
         self.store.deinitOwned();
         a.destroy(self.store);

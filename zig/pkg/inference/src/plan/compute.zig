@@ -76,6 +76,8 @@ const Handle = struct {
     external: bool = false,
     /// A shared weight lookup: one handle per name for the plan's lifetime.
     persistent: bool = false,
+    /// `id` does not depend on when the handle was made.
+    fixed_identity: bool = false,
 };
 
 const Node = struct {
@@ -335,9 +337,16 @@ pub const PlanCompute = struct {
     /// Wrap a tensor of the wrapped backend so planned calls can read it.
     /// The caller keeps ownership; `free` on the result only drops the wrap.
     pub fn adopt(self: *PlanCompute, tensor: CT) !CT {
-        const handle = try self.newHandle();
-        handle.inner = tensor;
-        handle.external = true;
+        // Named by the tensor it wraps and outside the forward's numbering,
+        // so calls read the same whether the wrap was made before this
+        // forward or during it.
+        const handle = try self.allocator.create(Handle);
+        handle.* = .{
+            .id = (std.hash.Wyhash.hash(0x61646f7074, std.mem.asBytes(&@intFromPtr(tensor))) >> 2) | (@as(u64, 1) << 62),
+            .inner = tensor,
+            .external = true,
+            .fixed_identity = true,
+        };
         return @ptrCast(handle);
     }
 
@@ -585,7 +594,7 @@ pub const PlanCompute = struct {
 
     /// A stable name for a tensor inside one forward's call signature.
     fn localId(self: *const PlanCompute, handle: *const Handle) u64 {
-        if (handle.persistent) return handle.id;
+        if (handle.persistent or handle.fixed_identity) return handle.id;
         return if (handle.id >= self.epoch_base) (handle.id - self.epoch_base) | (@as(u64, 1) << 63) else handle.id;
     }
 

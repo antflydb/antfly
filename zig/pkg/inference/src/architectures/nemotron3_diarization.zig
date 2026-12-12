@@ -224,6 +224,33 @@ pub fn embed(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Co
     return cb.toFloat32(projected, allocator);
 }
 
+/// `embed` over features already on the backend, `[frames, n_mels]`
+/// (`pipelines/log_mel_graph.zig`). The tensor stays the caller's.
+pub fn embedTensor(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: CT, frames: usize) ![]f32 {
+    if (config.encoder == .sortformer) return sortformer.embedTensor(cb, allocator, config, features, frames);
+    const mels: usize = config.num_mel_bins;
+    if (frames == 0) return error.InvalidInputShape;
+    const factor: usize = config.subsampling_factor;
+    const rows = embedFrames(config, frames);
+    // Zero frames complete the last stack.
+    const missing = rows * factor - frames;
+    const full = if (missing == 0) features else blk: {
+        const zeros = try allocator.alloc(f32, missing * mels);
+        defer allocator.free(zeros);
+        @memset(zeros, 0);
+        const tail = try cb.fromFloat32Shape(zeros, &.{ @intCast(missing), @intCast(mels) });
+        defer cb.free(tail);
+        break :blk try cb.concatRows2D(allocator, features, tail, frames, missing, mels);
+    };
+    defer if (missing != 0) cb.free(full);
+    var w = Weights{ .cb = cb, .names = namesFor(config.layout) };
+    const input = try cb.primReshape(full, &.{ @intCast(rows), @intCast(factor * mels) });
+    defer cb.free(input);
+    const projected = try w.linear(input, rows, factor * mels, config.hidden_size, false, w.names.embed, 0);
+    defer cb.free(projected);
+    return cb.toFloat32(projected, allocator);
+}
+
 /// The learned embedding that fills the reserved silence slots of a
 /// compressed speaker cache. Caller frees.
 pub fn silenceEmbedding(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config) ![]f32 {

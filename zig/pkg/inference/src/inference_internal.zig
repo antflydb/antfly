@@ -225,6 +225,7 @@ test "transnetv2 shot detection declarations" {
     _ = pipelines.shot_boundaries;
     _ = native_transnetv2;
     _ = native_nemotron3_diarization;
+    _ = @import("pipelines/log_mel_graph.zig");
 }
 
 test "plan compute declarations" {
