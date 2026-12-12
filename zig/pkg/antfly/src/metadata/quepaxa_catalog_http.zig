@@ -598,6 +598,10 @@ fn AdapterFor(comptime Group: type) type {
                     .create, .rename, .comment, .drop => true,
                     else => false,
                 },
+                .tablespace => switch (mutation.action) {
+                    .create, .rename, .drop => true,
+                    else => false,
+                },
                 else => false,
             };
         }
@@ -992,7 +996,8 @@ fn AdapterFor(comptime Group: type) type {
             if ((try store.getTableTransitionFence(session.metadata_group_id, table.table_id)).active()) return error.TableTransitionActive;
             for ([_]u64{ req.donor_group_id, req.receiver_group_id }) |group_id| {
                 for (admin_view.placement_intents) |intent| {
-                    if (intent.record.group_id == group_id and intent.record.bootstrap_mode == .quepaxa_genesis and intent.serving_state == .serving) break;
+                    if (intent.record.group_id == group_id and intent.record.bootstrap_mode == .quepaxa_genesis and
+                        intent.serving_state == .serving and intent.peer_node_ids.len == 3) break;
                 } else return error.UnsupportedOperation;
             }
 

@@ -29306,9 +29306,9 @@ pub const DataServer = struct {
         if (mounted.len == 0 and desired.count() == 0) return;
         const changed = mounted.len != desired.count() or for (mounted) |id| {
             const intent = desired.get(id) orelse break true;
-            const replica = host.servingReplica(id) orelse break true;
-            if (replica.placement_version != intent.record.metadata_version or host.retainedMerge(id) != retained.get(id)) break true;
-            if (!replica.mount.publicServing() and findRangeByGroupId(snapshot.ranges, id) != null) break true;
+            const replica = host.mountedReplica(id) orelse break true;
+            if (replica.placementVersion() != intent.record.metadata_version or host.retainedMerge(id) != retained.get(id)) break true;
+            if (!replica.publicServing() and findRangeByGroupId(snapshot.ranges, id) != null) break true;
         } else false;
         if (changed and authority == .observation) return error.MetadataReconciliationRequiresAuthority;
         const table_host = host.bind(registration.node_id, catalog) catch |err| {
@@ -29346,9 +29346,9 @@ pub const DataServer = struct {
         while (it.next()) |entry| {
             const id = entry.key_ptr;
             try host.remember(id.*);
-            const existing = host.servingReplica(id.*);
+            const existing = host.mountedReplica(id.*);
             if (existing) |replica| {
-                if (replica.mount.publicServing()) continue;
+                if (replica.publicServing()) continue;
             }
             const public_range = findRangeByGroupId(snapshot.ranges, id.*);
             if (existing != null and public_range == null) continue;
@@ -29405,7 +29405,11 @@ pub const DataServer = struct {
                         !std.mem.eql(u8, split.start_key, range.start_key) or !std.mem.eql(u8, split.end_key, range.end_key orelse "") or
                         split.identity.shard_id != manager.rangeDocIdentityShardId(range) or
                         split.identity.range_id != manager.rangeDocIdentityRangeId(range)) continue;
-                    if (existing) |replica| {
+                    if (existing) |local_replica| {
+                        const replica = switch (local_replica) {
+                            .three => |replica| replica,
+                            .five => return error.WrongReplicaPlacement,
+                        };
                         const binding = replica.mount.binding.split_binding orelse return error.WrongReplicaPlacement;
                         if (binding.destination_group != id.* or !std.meta.eql(binding.reservation, proof))
                             return error.WrongReplicaPlacement;
@@ -29487,10 +29491,10 @@ pub const DataServer = struct {
                 if (active.plan.predecessor_epoch == 1) layout.root_dir else try local_host.successorReplicaPath(a, layout.root_dir, active.plan.predecessor_epoch)
             else
                 null;
-            const mount = if (successor) |active|
-                openActiveQuePaxaReplica(a, host, table_host, options, active, predecessor_path.?, remote, snapshot)
-            else
-                local_host.Host.Replica.open(table_host, &host.router, options);
+            const mount = if (successor) |active| mount: {
+                const opened = openActiveQuePaxaReplica(a, host, table_host, options, active, predecessor_path.?, remote, snapshot);
+                break :mount if (opened) |replica| local_host.Host.MountedReplica{ .three = replica } else |err| err;
+            } else host.openInitialReplica(table_host, options);
             const opened = mount catch |err| switch (err) {
                 error.MissingReplicaLog, error.ApplicationSnapshotRecoveryRequired, error.IncompleteHandoff, error.HandoffUnavailable, error.ApplyBudgetExhausted, error.Timeout, error.DeadlineExceeded, error.UnknownPeer => {
                     // A missing or incomplete local WAL cannot vote. Leave
@@ -29516,7 +29520,7 @@ pub const DataServer = struct {
                     else => return err,
                 };
             }
-            try opened.scheduleFollowing(&host.followers);
+            try host.scheduleFollowing(opened);
             host.publish(id.*, opened, retained_merge);
             if (authority == .linearizable) if (successor) |active| {
                 recoverLocalRetiredHistory(a, host, root, predecessor_path.?, remote, catalog, placement_authority.local_root, active) catch |err|
@@ -30805,10 +30809,10 @@ pub const DataServer = struct {
                 status.raft_membership_index = 0;
                 status.joint_consensus = false;
                 status.local_voter = voters != null;
-                status.voter_count = if (voters != null) 3 else 0;
+                status.voter_count = if (voters) |set| set.count else 0;
                 status.voter_set_known = voters != null;
-                status.voter_set_fingerprint = if (voters) |nodes|
-                    antfly.metadata.table_manager.voterSetFingerprint(&nodes, null)
+                status.voter_set_fingerprint = if (voters) |set|
+                    antfly.metadata.table_manager.voterSetFingerprint(set.nodes(), null)
                 else
                     @splat(0);
                 if (voters == null) {

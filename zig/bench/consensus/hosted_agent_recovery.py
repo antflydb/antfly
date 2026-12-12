@@ -66,6 +66,7 @@ class MetadataCluster:
         catalog=False,
         initial_placement=False,
         placement_backend="raft",
+        five_voter_shards=False,
         reconcile_successors=False,
         repair_placements=False,
         repair_failed_stores=False,
@@ -112,6 +113,8 @@ class MetadataCluster:
             if initial_placement:
                 profile["initial_placement"] = True
                 profile["initial_placement_backend"] = placement_backend
+            if five_voter_shards:
+                profile["five_voter_shards"] = True
             if reconcile_successors:
                 profile["reconcile_successors"] = True
             if repair_placements:

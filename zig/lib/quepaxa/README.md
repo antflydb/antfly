@@ -430,6 +430,15 @@ a different voter map.
 
 Build the normal data executable with `zig build runtime-artifact -Druntime-artifact-role=data` and add `--data-binary zig-out/bin/antfly-data` to test a replicated insert, follower point read, scan and query on a Raft shard placed by QuePaxa metadata. Both data modes patch the schema through the public API, observe it in table details and listings, and verify that the old publication contract is rejected. Also pass `--quepaxa-data` to reopen a QuePaxa shard with the two voters that did not originate the insert, verify an update and a post-publication delete, and check that point reads, scans and queries fail after the shard loses quorum. The test starts an additional data node outside the shard's placement and submits an identified mutation through its public API. The ingress routes to a placed voter over the authenticated batch endpoint. Retries through either node preserve the original outcome, and a changed payload returns HTTP 409.
 
+For fixed five-voter data shards, set `"five_voter_shards":true` in each
+QuePaxa metadata profile that runs initial QuePaxa placement. Enable it after
+upgrading the data servers. Create a table in a tablespace with
+`desired_replica_count` set to five. The catalog places the full roster
+before opening the shard and data-store reports use the mounted roster.
+Split, merge, replica replacement and restore qualification for five-voter
+shards remain open. The hosted scenario uses the stripped metadata and data
+binaries with `--five-voter-data --quepaxa-data --data-binary zig-out/bin/antfly-data`.
+
 The native WAL device model discards all unsynced state immediately after a vote reply and again after an injected sync error on the next vote. It checks the durable preferred binding, the acknowledged recorder state, refusal to serve after the error and recovery of the next vote on retry. It exercises synchronous commits and an asynchronous WAL that requires an explicit barrier. The replica starts in a newly created nested directory. Recovery checks that the entire path to its WAL survives the crash.
 
 A three-voter test exhausts the proposer’s modeled disk separately while retaining a payload, recording a vote and persisting a decision. The surviving pair recovers the acknowledged prefix. When a majority already recorded the second value, a backup proposing a different command recovers the original choice. The same three cuts also crash the proposer after syncing seven bytes of a physical WAL record and after syncing the entire record before its caller receives success. Before catch-up, the cold voter checks exactly which payload, vote and decision survived. After it rejoins, all three replicas agree on both receipts and the prefix hash. [WAL recovery tests](../../bench/consensus/wal_recovery_test.zig)

@@ -1081,6 +1081,7 @@ def start_catalog_voter(
     placement_backend,
     *,
     binary=None,
+    five_voter_shards=False,
     reconcile_successors=False,
     repair_placements=False,
     repair_failed_stores=False,
@@ -1094,6 +1095,7 @@ def start_catalog_voter(
             catalog=True,
             initial_placement=True,
             placement_backend=placement_backend,
+            five_voter_shards=five_voter_shards,
             reconcile_successors=reconcile_successors,
             repair_placements=repair_placements,
             repair_failed_stores=repair_failed_stores,
@@ -2255,10 +2257,11 @@ def assert_initial_placement(
     read_voters=1,
     voter_rejoin=False,
     voter_replacement=None,
+    data_voters=3,
 ):
     processes = {}
     logs = {}
-    ids = (100, 101, 102)
+    ids = tuple(range(100, 100 + data_voters))
     scan_path = "/db/v1/tables/placed/documents"
     scan = {"fields": ["count"]}
     query_path = "/db/v1/tables/placed/query"
@@ -2639,6 +2642,66 @@ def assert_initial_placement(
                     pass
             time.sleep(0.2)
         raise AssertionError("Cold data quorum did not recover the committed row")
+
+    def assert_five_voter_data(stores, shard):
+        first = ids[:3]
+        cold = ids[2:]
+        for voter in ids[3:]:
+            processes[voter].kill()
+            processes[voter].wait(timeout=15)
+        batch_path = "/db/v1/tables/placed/batch"
+        read_path = "/db/v1/tables/placed/documents/first?consistency=read_index"
+        key = {"Idempotency-Key": f"{shard}:before-five-voter-restart"}
+        payload = {"inserts": {"first": {"count": 1}}, "sync_level": "write"}
+        status, body = json_request(
+            stores[first[0]]["api_url"] + batch_path,
+            "POST",
+            payload,
+            headers=key,
+            timeout=35,
+        )
+        assert status == 201 and json.loads(body)["status"] == "committed", (
+            status,
+            body,
+        )
+
+        restarted = cold_open_data_majority(stores, cold, read_path)
+        for voter in cold:
+            assert_mixed_document(
+                restarted[voter]["api_url"], "first", 1, False, cold=True
+            )
+        survivor = restarted[cold[-1]]["api_url"]
+        status, body = json_request(
+            survivor + batch_path, "POST", payload, headers=key, timeout=35
+        )
+        assert status == 201 and json.loads(body)["status"] == "committed", (
+            status,
+            body,
+        )
+        status, body = json_request(
+            survivor + batch_path,
+            "POST",
+            {"deletes": ["first"], "sync_level": "write"},
+            headers=key,
+        )
+        assert status == 409 and b"already used" in body, (status, body)
+        status, body = json_request(
+            survivor + batch_path,
+            "POST",
+            {"inserts": {"first": {"count": 2}}, "sync_level": "write"},
+            timeout=35,
+        )
+        assert status == 201 and json.loads(body)["status"] == "committed", (
+            status,
+            body,
+        )
+        assert_mixed_document(
+            restarted[cold[0]]["api_url"], "first", 2, False, cold=True
+        )
+        processes[cold[0]].kill()
+        processes[cold[0]].wait(timeout=15)
+        status, body = json_request(survivor + read_path, "GET", timeout=25)
+        assert status == 503, (status, body)
 
     def assert_voter_replacement(snapshot, placed, batch, write_headers, read_path):
         nonlocal node
@@ -4018,6 +4081,24 @@ def assert_initial_placement(
         return restarted
 
     try:
+        if data_voters == 5:
+            tablespace = catalog_call(
+                cluster,
+                node,
+                {
+                    "mutate": {
+                        "mutation": {
+                            "action": "create",
+                            "kind": "tablespace",
+                            "name": "five",
+                            "placement_policy": {"desired_replica_count": 5},
+                        }
+                    }
+                },
+            )
+            assert (
+                tablespace["resource"]["placement_policy"]["desired_replica_count"] == 5
+            )
         for node_id in ids:
             start_data(node_id)
 
@@ -4062,7 +4143,14 @@ def assert_initial_placement(
                         }
                     },
                 }
-                if voter_replacement == "cross-shard":
+                if data_voters == 5:
+                    public = stores[ids[0]]["api_url"] + "/db/v1"
+                    status, body = json_request(
+                        public + "/tables/placed",
+                        "POST",
+                        {"num_shards": 1, "indexes": {}, "tablespace_name": "five"},
+                    )
+                elif voter_replacement == "cross-shard":
                     # Both transaction participants need a public catalog binding.
                     status, body = json_request(
                         stores[100]["api_url"] + "/db/v1/tables/placed",
@@ -4086,7 +4174,8 @@ def assert_initial_placement(
                     time.sleep(0.2)
                     continue
                 assert status == 201 or (
-                    voter_replacement == "cross-shard" and status == 200
+                    (voter_replacement == "cross-shard" or data_voters == 5)
+                    and status == 200
                 ), (status, body)
                 table_created = True
                 continue
@@ -4101,7 +4190,7 @@ def assert_initial_placement(
                         else set()
                     )
                     assert set(indexes) == expected, placed
-                assert len(intents) == 3, intents
+                assert len(intents) == data_voters, intents
                 assert {intent["record"]["local_node_id"] for intent in intents} == set(
                     ids
                 )
@@ -4119,6 +4208,22 @@ def assert_initial_placement(
                     if all(
                         any((cluster.root / f"data-{i}").rglob(marker)) for i in ids
                     ):
+                        if data_voters == 5:
+                            shard = next(iter(groups))
+                            if not all(
+                                any(
+                                    row["group_id"] == shard
+                                    and row["local_voter"]
+                                    and row["voter_count"] == data_voters
+                                    and row["voter_set_known"]
+                                    for row in stores[voter].get("group_statuses", [])
+                                )
+                                for voter in ids
+                            ):
+                                time.sleep(0.2)
+                                continue
+                            assert_five_voter_data(stores, shard)
+                            return intents
                         if voter_rejoin:
                             assert_voter_rejoin(stores, next(iter(groups)), 100)
                             return intents
@@ -4816,6 +4921,7 @@ def exercise_placed(
                 metadata_backend,
                 "provision",
                 placement_backend,
+                five_voter_shards=workload.get("data_voters") == 5,
                 repair_placements=voter_replacement in ("automatic", "cross-shard"),
                 repair_failed_stores=voter_replacement in ("outage", "split"),
             )
@@ -5330,6 +5436,11 @@ if __name__ == "__main__":
     )
     qualification = parser.add_mutually_exclusive_group()
     qualification.add_argument(
+        "--five-voter-data",
+        action="store_true",
+        help="Verify a five-voter QuePaxa data shard through its public API",
+    )
+    qualification.add_argument(
         "--five-voter-catalog",
         action="store_true",
         help="Verify production QuePaxa metadata recovery across cold five-voter quorums",
@@ -5598,6 +5709,13 @@ if __name__ == "__main__":
         or args.voter_rejoin
         or args.voter_replacement
     )
+    if args.five_voter_data and (
+        args.metadata_backend != "quepaxa"
+        or not args.quepaxa_data
+        or not args.data_binary
+        or args.mixed_rows
+    ):
+        parser.error("--five-voter-data requires --quepaxa-data and --data-binary")
     if args.five_voter_catalog and (
         args.metadata_backend != "quepaxa" or args.data_binary or args.mixed_rows
     ):
@@ -5683,6 +5801,19 @@ if __name__ == "__main__":
         if args.root is not None
         else tempfile.TemporaryDirectory(prefix="quepaxa-catalog-")
     ) as root:
+        if args.five_voter_data:
+            exercise_placed(
+                args.binary.resolve(),
+                Path(root),
+                args.data_binary.resolve(),
+                "quepaxa",
+                True,
+                data_voters=5,
+            )
+            print(
+                "A five-voter QuePaxa data shard recovered its public writes and receipt on a cold majority."
+            )
+            raise SystemExit(0)
         if args.five_voter_catalog:
             exercise_five_voter_catalog(args.binary.resolve(), Path(root))
             print(

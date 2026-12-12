@@ -251,7 +251,8 @@ pub fn run(group: anytype, previous: ?u64, backend: initial.Backend) !?u64 {
         } else owned;
         if (selected.len != table.desired_replica_count) continue;
         if (backend == .quepaxa) {
-            if (selected.len != 3) continue;
+            if (selected.len != 3 and
+                (selected.len != 5 or is_private or !group.allow_five_voter_shards)) continue;
             for (selected) |*intent| intent.record.bootstrap_mode = .quepaxa_genesis;
         }
         const command: initial.Command = .{

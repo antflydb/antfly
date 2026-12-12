@@ -29,6 +29,39 @@ pub fn successorReplicaPath(a: std.mem.Allocator, genesis_path: []const u8, epoc
 
 pub const Host = struct {
     pub const Replica = replica.Replica(3);
+    const FiveVoterReplica = replica.Replica(5);
+
+    pub const MountedReplica = union(enum) {
+        three: *Replica,
+        five: *FiveVoterReplica,
+
+        pub fn deinit(self: MountedReplica) void {
+            switch (self) {
+                inline else => |opened| opened.deinit(),
+            }
+        }
+
+        pub fn placementVersion(self: MountedReplica) u64 {
+            return switch (self) {
+                inline else => |opened| opened.placement_version,
+            };
+        }
+
+        pub fn publicServing(self: MountedReplica) bool {
+            return switch (self) {
+                inline else => |opened| opened.mount.publicServing(),
+            };
+        }
+    };
+
+    pub const VoterSet = struct {
+        members: [5]u64 = @splat(0),
+        count: u16,
+
+        pub fn nodes(self: *const VoterSet) []const u64 {
+            return self.members[0..self.count];
+        }
+    };
     const follower_workers = 4;
 
     alloc: std.mem.Allocator,
@@ -38,6 +71,7 @@ pub const Host = struct {
     endpoints: resolver.MemoryPeerResolver,
     executor: transport.StdHttpExecutor,
     followers: Replica.FollowerScheduler,
+    five_voter_followers: ?FiveVoterReplica.FollowerScheduler = null,
     mutex: std.Io.Mutex = .init,
     table_host: ?*table.TableHost = null,
     // Retain classification after draining a QuePaxa assignment. Native
@@ -48,7 +82,7 @@ pub const Host = struct {
     history_catalog: ?CatalogIdentity = null,
 
     const Mount = struct {
-        replica: ?*Replica = null,
+        replica: ?MountedReplica = null,
         generation: u64 = 0,
         missing_log_reported: bool = false,
         retained_merge: ?u64 = null,
@@ -103,7 +137,7 @@ pub const Host = struct {
         defer self.mutex.unlock(self.io);
         const entry = self.groups.get(group) orelse return .raft;
         const mounted = entry.replica orelse return .unavailable;
-        if (entry.retained_merge != null or !mounted.mount.publicServing()) return .unavailable;
+        if (entry.retained_merge != null or !mounted.publicServing()) return .unavailable;
         return .{ .mounted = self.table_host.? };
     }
 
@@ -120,18 +154,26 @@ pub const Host = struct {
         defer self.mutex.unlock(self.io);
         const entry = self.groups.get(group) orelse return null;
         const mounted = entry.replica orelse return null;
-        return mounted.placement_version;
+        return mounted.placementVersion();
     }
 
     /// Membership from the mounted manifest at the observed catalog placement.
     /// The report uses only this roster, so ordinary Raft role fields stay empty.
-    pub fn publicVoters(self: *Host, group: u64, placement_version: u64) ?[3]u64 {
+    pub fn publicVoters(self: *Host, group: u64, placement_version: u64) ?VoterSet {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const entry = self.groups.get(group) orelse return null;
         const mounted = entry.replica orelse return null;
-        if (entry.retained_merge != null or mounted.placement_version != placement_version or !mounted.mount.publicServing()) return null;
-        return mounted.mount.peer.log.config.members;
+        if (entry.retained_merge != null or !mounted.publicServing()) return null;
+        return switch (mounted) {
+            inline else => |opened| set: {
+                if (opened.placement_version != placement_version) return null;
+                const members = opened.log.config.members;
+                var set: VoterSet = .{ .count = members.len };
+                @memcpy(set.members[0..members.len], &members);
+                break :set set;
+            },
+        };
     }
 
     pub fn splitCutoverReady(self: *Host, group: u64, request: @import("../metadata/quepaxa_split_cutover.zig").Readiness) bool {
@@ -139,8 +181,12 @@ pub const Host = struct {
         defer self.mutex.unlock(self.io);
         const entry = self.groups.get(group) orelse return false;
         const mounted = entry.replica orelse return false;
-        const binding = mounted.mount.binding;
-        const cfg = mounted.mount.peer.log.config;
+        const opened = switch (mounted) {
+            .three => |opened| opened,
+            .five => return false,
+        };
+        const binding = opened.mount.binding;
+        const cfg = opened.log.config;
         return cfg.node == request.node_id and cfg.epoch == request.epoch and
             binding.table_id == request.table_id and binding.metadata_group == request.metadata_group and
             std.meta.eql(binding.metadata_incarnation, request.metadata_incarnation);
@@ -151,8 +197,11 @@ pub const Host = struct {
         defer self.mutex.unlock(self.io);
         const entry = self.groups.get(group) orelse return false;
         const mounted = entry.replica orelse return false;
-        return entry.retained_merge == null and mounted.mount.publicServing() and mounted.mount.binding.table_id == table_id and
-            std.mem.eql(u8, mounted.mount.binding.table, table_name);
+        return switch (mounted) {
+            .three => |opened| entry.retained_merge == null and opened.mount.publicServing() and opened.mount.binding.table_id == table_id and
+                std.mem.eql(u8, opened.mount.binding.table, table_name),
+            .five => false,
+        };
     }
 
     pub fn workRoutingMount(self: *Host, group: u64, request: @import("../replication/shard_work_routing.zig").Request, work: ?table.WorkToken) ?*table.TableHost {
@@ -160,18 +209,22 @@ pub const Host = struct {
         defer self.mutex.unlock(self.io);
         const entry = self.groups.get(group) orelse return null;
         const mounted = entry.replica orelse return null;
-        const binding = mounted.mount.binding;
-        const cfg = mounted.mount.peer.log.config;
-        if (entry.retained_merge != request.retained_merge or
-            (entry.retained_merge == null and !mounted.mount.publicServing()) or
-            mounted.placement_version != request.placement_version or
-            cfg.node != request.node or binding.table_id != request.table_id or
-            binding.metadata_group != request.metadata_group or !std.meta.eql(binding.metadata_incarnation, request.metadata_incarnation))
-            return null;
-        if (work) |token| {
-            if (token.group != group or token.node != cfg.node or token.application != cfg.application or
-                token.configuration != cfg.epoch or !std.meta.eql(@as(?[32]u8, token.incarnation), cfg.incarnation))
-                return null;
+        switch (mounted) {
+            inline else => |opened| {
+                const binding = opened.mount.binding;
+                const cfg = opened.log.config;
+                if (entry.retained_merge != request.retained_merge or
+                    (entry.retained_merge == null and !opened.mount.publicServing()) or
+                    opened.placement_version != request.placement_version or
+                    cfg.node != request.node or binding.table_id != request.table_id or
+                    binding.metadata_group != request.metadata_group or !std.meta.eql(binding.metadata_incarnation, request.metadata_incarnation))
+                    return null;
+                if (work) |token| {
+                    if (token.group != group or token.node != cfg.node or token.application != cfg.application or
+                        token.configuration != cfg.epoch or !std.meta.eql(@as(?[32]u8, token.incarnation), cfg.incarnation))
+                        return null;
+                }
+            },
         }
         return self.table_host;
     }
@@ -179,7 +232,11 @@ pub const Host = struct {
     pub fn splitDestination(self: *Host, group: u64, table_name: []const u8) !*table.TableHost {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const mounted = (self.groups.get(group) orelse return error.GroupLeaderUnavailable).replica orelse return error.GroupLeaderUnavailable;
+        const replica_mount = (self.groups.get(group) orelse return error.GroupLeaderUnavailable).replica orelse return error.GroupLeaderUnavailable;
+        const mounted = switch (replica_mount) {
+            .three => |mounted| mounted,
+            .five => return error.TopologyChanged,
+        };
         if (mounted.mount.binding.split_binding == null or !std.mem.eql(u8, mounted.mount.binding.table, table_name))
             return error.TopologyChanged;
         return self.table_host.?;
@@ -189,19 +246,32 @@ pub const Host = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const mounted = (self.groups.get(group) orelse return null).replica orelse return null;
-        const binding = mounted.mount.binding.split_binding orelse return null;
-        return binding.reservation;
+        return switch (mounted) {
+            .three => |opened| if (opened.mount.binding.split_binding) |binding| binding.reservation else null,
+            .five => null,
+        };
     }
 
     /// Caller holds the data server's reconciliation lock for the borrow.
-    pub fn servingReplica(self: *Host, group: u64) ?*Replica {
+    pub fn mountedReplica(self: *Host, group: u64) ?MountedReplica {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const entry = self.groups.get(group) orelse return null;
         return entry.replica;
     }
 
+    pub fn servingReplica(self: *Host, group: u64) ?*Replica {
+        return switch (self.mountedReplica(group) orelse return null) {
+            .three => |opened| opened,
+            .five => null,
+        };
+    }
+
     pub fn peerConfig(self: *Host) @FieldType(Replica.Options, "peer") {
+        return self.peerConfigFor(Replica);
+    }
+
+    fn peerConfigFor(self: *Host, comptime R: type) @FieldType(R.Options, "peer") {
         return .{
             .key = self.key,
             .peer_resolver = self.endpoints.resolver(),
@@ -211,12 +281,54 @@ pub const Host = struct {
         };
     }
 
+    pub fn openInitialReplica(self: *Host, host: *table.TableHost, options: Replica.Options) !MountedReplica {
+        return switch (options.authority.assignment.genesis.members.len) {
+            3 => .{ .three = try Replica.open(host, &self.router, options) },
+            5 => .{ .five = try FiveVoterReplica.open(host, &self.router, .{
+                .root = options.root,
+                .mode = @fromBackingInt(@intCast(@backingInt(options.mode))),
+                .admission_root = options.admission_root,
+                .authority = options.authority,
+                .binding = options.binding,
+                .executor = options.executor,
+                .peer = self.peerConfigFor(FiveVoterReplica),
+                .apply = options.apply,
+                .projection = options.projection,
+                .restore_descriptor = options.restore_descriptor,
+                .max_local_batch = options.max_local_batch,
+                .sql_lock_authorizer = options.sql_lock_authorizer,
+                .split_authority = options.split_authority,
+            }) },
+            else => error.WrongReplicaPlacement,
+        };
+    }
+
+    pub fn scheduleFollowing(self: *Host, mounted: MountedReplica) !void {
+        switch (mounted) {
+            .three => |opened| try opened.scheduleFollowing(&self.followers),
+            .five => |opened| {
+                if (self.five_voter_followers == null) {
+                    self.five_voter_followers = .{ .io = self.io };
+                    self.five_voter_followers.?.start(follower_workers) catch |err| {
+                        self.five_voter_followers = null;
+                        return err;
+                    };
+                }
+                try opened.scheduleFollowing(&self.five_voter_followers.?);
+            },
+        }
+    }
+
     pub fn initialChildReplicaId(self: *Host, group: u64, generation: u64) !u64 {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const mount = self.groups.get(group) orelse return error.GenerationAdmissionPending;
         if (mount.generation != generation) return error.GenerationAdmissionPending;
-        const opened = mount.replica orelse return error.GenerationAdmissionPending;
+        const replica_mount = mount.replica orelse return error.GenerationAdmissionPending;
+        const opened = switch (replica_mount) {
+            .three => |opened| opened,
+            .five => return error.InitialChildPublicationChanged,
+        };
         if (opened.mount.binding.fk_reservation == null) return error.InitialChildPublicationChanged;
         return @as(u64, @intCast(opened.log.local)) + 1;
     }
@@ -251,7 +363,7 @@ pub const Host = struct {
         entry.retained_merge = transition;
     }
 
-    pub fn publish(self: *Host, group: u64, opened: *Replica, retained_merge: ?u64) void {
+    pub fn publish(self: *Host, group: u64, opened: MountedReplica, retained_merge: ?u64) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const entry = self.groups.getPtr(group).?;
@@ -272,7 +384,7 @@ pub const Host = struct {
         return groups.toOwnedSlice(a);
     }
 
-    fn takeReplica(self: *Host, group: u64) ?*Replica {
+    fn takeReplica(self: *Host, group: u64) ?MountedReplica {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const entry = self.groups.getPtr(group) orelse return null;
@@ -289,7 +401,14 @@ pub const Host = struct {
     /// has retired this placement. Old application routes drain before the
     /// read-only history route opens.
     pub fn retireWithHistory(self: *Host, group: u64, root: []const u8, catalog: CatalogIdentity) void {
-        const opened = self.takeReplica(group) orelse return;
+        const replica_mount = self.takeReplica(group) orelse return;
+        const opened = switch (replica_mount) {
+            .three => |opened| opened,
+            .five => |opened| {
+                opened.deinit();
+                return;
+            },
+        };
         var name_buf: [48]u8 = undefined;
         const node = opened.log.config.node;
         const name = history.publish(self.alloc, self.io, root, &opened.peer, catalog, &name_buf) catch |err| blk: {
@@ -388,6 +507,7 @@ pub const Host = struct {
             if (entry.value_ptr.replica) |mounted| mounted.deinit();
         }
         self.followers.stop();
+        if (self.five_voter_followers) |*scheduler| scheduler.stop();
         for (self.history_archives.items) |archive| archive.deinit(self.alloc);
         self.history_archives.deinit(self.alloc);
         self.groups.deinit(self.alloc);

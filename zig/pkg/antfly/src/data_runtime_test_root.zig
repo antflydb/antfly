@@ -2149,7 +2149,7 @@ const QuePaxaWorkHandoff = struct {
                 .split_authority = split_authority,
             };
             const replica = try Replica.open(self.table_host, &network.router, options);
-            self.host.publish(local_group, replica, null);
+            self.host.publish(local_group, .{ .three = replica }, null);
             return replica;
         }
 

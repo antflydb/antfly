@@ -1349,7 +1349,10 @@ pub fn runFromIterator(
         defer alloc.free(raw);
         const profile = try std.json.parseFromSlice(catalog_voter.Profile, alloc, raw, .{});
         defer profile.deinit();
-        if (profile.value.group != group_ids.main_metadata_group_id) return error.InvalidConfiguration;
+        if (profile.value.group != group_ids.main_metadata_group_id or
+            (profile.value.five_voter_shards and
+                (!profile.value.initial_placement or profile.value.initial_placement_backend != .quepaxa)))
+            return error.InvalidConfiguration;
         const key = try loadQuePaxaPeerKey(alloc, if (secret_store_initialized) &secret_store else null);
         const cfg = if (loaded_config) |*loaded| loaded else null;
         const node = cli.local_node_id orelse 1;
@@ -1558,6 +1561,7 @@ fn mountCatalog(comptime voters: usize, alloc: std.mem.Allocator, io: std.Io, su
     const host = try Runtime.Host.open(alloc, io, options.profile, options.node, options.peers, options.root, options.key, options.storage_context);
     defer host.deinit();
     host.voter.catalog.allow_online_merge_admissions = options.allow_online_merge;
+    host.voter.catalog.allow_five_voter_shards = options.profile.five_voter_shards;
     const Restore = @import("quepaxa_restore_runtime.zig").Runtime(@TypeOf(host.voter.catalog));
     const restore = try Restore.open(alloc, &host.voter.catalog, options.root, options.api);
     defer restore.close();
