@@ -251,12 +251,30 @@ fn sortformerDefaults() Config {
     };
 }
 
+/// Manifest resolution and session loading must agree even when a
+/// checkpoint supplies the timeline without opening a model session.
+pub fn speakerSlots(root: std.json.ObjectMap) !u8 {
+    var count: u32 = max_speakers;
+    if (root.get("head_config")) |head| if (head == .object) {
+        setU32(head.object, "num_speakers", &count);
+    };
+    if (count == 0 or count > max_speakers) return error.InvalidNemotron3DiarizationConfig;
+    return @intCast(count);
+}
+
+pub fn sortformerSlots(lookup: anytype) !u8 {
+    const count = lookup.getU64("sortformer.num_speakers") orelse sortformerDefaults().num_speakers;
+    if (count == 0 or count > max_speakers) return error.InvalidNemotron3DiarizationConfig;
+    return @intCast(count);
+}
+
 /// A Sortformer configuration from `sortformer.*` key/value metadata, as
 /// NVIDIA's GGUF export carries it. `lookup` answers `getU64(key)`,
 /// `getF32(key)`, `getBool(key)` and `getString(key)` with optionals, as
 /// the GGUF metadata view does.
 pub fn sortformerFromMetadata(lookup: anytype) !Config {
     var config = sortformerDefaults();
+    config.num_speakers = try sortformerSlots(lookup);
     if (lookup.getString("general.architecture")) |arch| if (!std.mem.eql(u8, arch, "sortformer")) return error.UnsupportedNemotron3DiarizationModel;
     const fields = .{
         .{ "sortformer.encoder.d_model", &config.hidden_size },
@@ -271,7 +289,6 @@ pub fn sortformerFromMetadata(lookup: anytype) !Config {
         .{ "sortformer.transformer.hidden_size", &config.head_hidden_size },
         .{ "sortformer.transformer.inner_size", &config.sortformer.transformer_inner_size },
         .{ "sortformer.transformer.n_heads", &config.sortformer.transformer_heads },
-        .{ "sortformer.num_speakers", &config.num_speakers },
         .{ "sortformer.preprocessor.sample_rate", &config.sampling_rate },
         .{ "sortformer.preprocessor.n_fft", &config.n_fft },
         .{ "sortformer.scoring.spkcache_sil_frames_per_spk", &config.silence_frames_per_speaker },
@@ -411,7 +428,7 @@ pub fn parseConfig(allocator: std.mem.Allocator, json_bytes: []const u8, process
 
     const head = try object(root, "head_config");
     setU32(head, "hidden_size", &config.head_hidden_size);
-    setU32(head, "num_speakers", &config.num_speakers);
+    config.num_speakers = try speakerSlots(root);
     var audio_hidden: u32 = config.hidden_size;
     setU32(head, "audio_hidden_size", &audio_hidden);
     var head_subsampling: u32 = config.subsampling_factor;

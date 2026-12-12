@@ -396,6 +396,7 @@ pub const ModelManifest = struct {
     model_manifest_declarations: ModelManifestDeclarations = .{},
     sparse_3d_output_layout: ?Sparse3DOutputLayout = null,
     native_arch_hint: NativeArchHint = .none,
+    diarization_slots: u8 = @import("nemotron3_diarization.zig").max_speakers,
     /// Fixed spatial input owned by the resolved vision preprocessor. These
     /// remain null for dynamic or unrecognized processors; callers must never
     /// infer a default merely from image modality.
@@ -2593,6 +2594,7 @@ fn applyGgufTokenizerMetadata(
             }
             // NVIDIA's Sortformer GGUF export carries its whole configuration.
             if (std.mem.eql(u8, arch, "sortformer") and manifest.native_arch_hint == .none) {
+                manifest.diarization_slots = try @import("nemotron3_diarization.zig").sortformerSlots(view);
                 manifest.native_arch_hint = .nemotron3_diarization;
             }
             if (std.mem.eql(u8, arch, "inkling2_loop")) {
@@ -3257,6 +3259,7 @@ fn parseConfigJson(manifest: *ModelManifest, allocator: std.mem.Allocator, json_
             } else if (@import("parakeet.zig").isParakeetModel(s)) {
                 manifest.native_arch_hint = .parakeet;
             } else if (@import("nemotron3_diarization.zig").isNemotron3DiarizationModel(s)) {
+                manifest.diarization_slots = try @import("nemotron3_diarization.zig").speakerSlots(obj);
                 manifest.native_arch_hint = .nemotron3_diarization;
             } else if (std.mem.eql(u8, s, "florence2") or
                 std.mem.eql(u8, s, "florence-2") or
@@ -3431,6 +3434,7 @@ fn parseListingConfigJson(manifest: *ModelManifest, allocator: std.mem.Allocator
             } else if (@import("parakeet.zig").isParakeetModel(s)) {
                 manifest.native_arch_hint = .parakeet;
             } else if (@import("nemotron3_diarization.zig").isNemotron3DiarizationModel(s)) {
+                manifest.diarization_slots = try @import("nemotron3_diarization.zig").speakerSlots(obj);
                 manifest.native_arch_hint = .nemotron3_diarization;
             } else if (std.mem.eql(u8, s, "florence2") or
                 std.mem.eql(u8, s, "florence-2") or
@@ -9452,4 +9456,16 @@ test "model selection catalog pins metadata and graph names before an alias swit
     try std.testing.expectEqualStrings("first", bytes);
     // A switched alias is not allowed to publish the old snapshot as current.
     try std.testing.expectError(error.ModelArtifactsChanging, loadFromCatalog(a, &catalog, .execution));
+}
+
+test "diarization manifest keeps the model speaker limit in both lookup paths" {
+    const a = std.testing.allocator;
+    inline for (.{ parseConfigJson, parseListingConfigJson }) |parse| {
+        var manifest = ModelManifest{ .allocator = a };
+        defer manifest.deinit();
+        try parse(&manifest, a,
+            \\{"model_type":"nemotron3_diarization","head_config":{"num_speakers":4}}
+        );
+        try std.testing.expectEqual(4, manifest.diarization_slots);
+    }
 }
