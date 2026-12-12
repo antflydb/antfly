@@ -5014,6 +5014,10 @@ fn jsonValuesContainGeoShape(alloc: Allocator, values: []const std.json.Value, g
 }
 
 fn jsonNumberFromValue(value: std.json.Value) !f64 {
+    // Lake columns carry IEEE non-finite values that JSON documents cannot
+    // spell. The matcher compares them unordered, and kernels decline
+    // non-finite bounds; doc-value parsing below stays finite-only.
+    if (value == .float and !std.math.isFinite(value.float)) return value.float;
     const column = @import("../../../section/typed_doc_values.zig");
     return column.numericValueAsF64(column.numericValueFromJson(value) orelse return error.InvalidArgument);
 }

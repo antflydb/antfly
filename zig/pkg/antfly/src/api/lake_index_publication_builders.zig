@@ -1066,7 +1066,14 @@ test "external lake file-first publication shares one decode across five native 
         defer group.deinit();
         while (try reader.cursor().next(reader, out, 8)) |rows| try group.importPartialBatch(rows);
         var total: i64 = 0;
-        while (try group.nextResult(out)) |row| total += row.aggregates[0].value.integer;
+        while (try group.nextResult(out)) |row| {
+            // Integer SUM is NUMERIC, as in PostgreSQL; COUNT stays an integer.
+            const datum = row.aggregates[0];
+            total += if (datum.numeric) |numeric| exact: {
+                var context: local.sql_numeric_value.Context = .{ .alloc = out };
+                break :exact try local.sql_numeric_value.toInteger(i64, &context, numeric.*);
+            } else datum.value.integer;
+        }
         try std.testing.expectEqual(@as(i64, if (recipe.inputs[0].spec.kind == .sum) 30 else 12), total);
     }
     // A declined per-file replay preserves the ordinary streaming path and
