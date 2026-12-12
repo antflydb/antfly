@@ -2525,3 +2525,53 @@ eight callers and 10 MB for one. This revision included ordered I/O
 in the scan admission clock. Its admission duration does not establish
 queue contention. Later builds charge this work to native leaf lookup
 and restrict it to the initial scoring frontier.
+
+#### Initial-wave planner verification
+
+The v0.3.x standalone Linux DB test at `c6f9fc645c` used binary
+SHA-256 `27744833248ece49b254b8156a7f414a6943bdec1444f8350cee234781ae2d79`.
+The paired trials changed only the ordered posting flag within each
+width. They used the same frozen predicates, public profiling mix,
+4-bit index, shared exact payloads, primed vector directory and bounded
+text checksums as the previous comparison. No filter or projection
+cover was prepared. Results are ranges across two trials in ABBA order
+for each width on the 300-read-IOPS VM.
+
+| Callers | Read path | Device reads | MB | Wave s | Slowest s | Warm max ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 8 | Control | 3,234–3,409 | 146.91–146.93 | 10.706–11.302 | 10.700–11.302 | 50.5–67.2 |
+| 8 | Ordered | 2,161–2,179 | 150.47–150.64 | 7.200–7.207 | 6.303–6.406 | 48.4–53.6 |
+| 1 | Control | 1,545–1,548 | 129.65 | 5.105–5.113 | 5.105–5.113 | 28.3–29.3 |
+| 1 | Ordered | 1,023–1,024 | 138.37 | 3.403–3.410 | 3.403–3.410 | 28.4–28.5 |
+
+All 72 cold and warm responses matched the source oracle. Warm device
+reads were zero. Process peak RSS including rebuild was 3,100–3,136 MiB.
+On the slowest ordered request in each eight-caller trial, scan admission
+took under 0.4 ms, native leaf lookup took 2.39–2.40 s, exact artifact
+access took 0.97–0.98 s and projection took 2.60–2.70 s. These elapsed
+times include device contention. The single-caller warm samples cannot
+establish a p95. The timed runs cover the DB path on a frozen generation.
+They exclude HTTP, concurrent recovery and restart.
+
+A separate traced repeat completed in 7.197 s. Over both the counter
+and execution intervals, the device queue matched cgroup accounting
+at 2,156 reads and 150,048,768 bytes. The issue trace had 2,126
+operations and the same byte count. The 30-operation difference
+was confined to posting and vector files. Use the queue counts for
+comparisons to the cgroup gate.
+
+| File class | Queued | Issued | Bytes |
+| --- | ---: | ---: | ---: |
+| Primary store | 803 | 803 | 22,413,312 |
+| Rebuilt native postings | 735 | 723 | 121,556,992 |
+| Exact vector payloads | 597 | 579 | 3,670,016 |
+| Text index | 21 | 21 | 2,408,448 |
+
+Per-thread counters attributed 18,231,296 bytes to projection and
+zero bytes to identity resolution. They do not associate each individual
+block request with its caller. Treat the 803 reads as a file-class total.
+The primary path already sorts keys and calls `getManySorted` once per
+batch. To isolate projection, compare the same filters and ordered hits
+with and without stored fields, keeping presence and policy checks
+equivalent. Do not credit the savings to a covering layout until it also
+returns correct projected values under updates and deletes.
