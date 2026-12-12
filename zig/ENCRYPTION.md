@@ -6004,6 +6004,12 @@ stripped package `e8f3813c764a` passed both QuePaxa rotation drills
 and native Raft recovery on encrypted APFS. The merge through
 `9f961f47f0` passed the regenerated Go SDK and native memory catalog
 tests, including Raft replay and recovery of service ownership.
+After merging upstream `8a21926714`, stripped package `510de5eb1b67`
+passed both QuePaxa data-key rotation drills and native Raft recovery on
+encrypted APFS. Native backup inspection checks coordinator export receipts
+against the verified shard byte count. The managed-primary fixture counted
+the valid receipt and left one artifact unclassified after changing the
+receipt's declared generation length.
 The stripped macOS arm64 ReleaseFast
 CLI `15677ad39407` also passed the native Raft recovery, QuePaxa
 relational data-key rotation, and pgcrypto interoperability drills.
