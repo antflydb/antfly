@@ -2797,6 +2797,7 @@ pub const IndexManager = struct {
         matrix_location_ns: u64 = 0,
         matrix_payload_ns: u64 = 0,
         matrix_advised_windows: usize = 0,
+        matrix_redirects: usize = 0,
         matrix_generation_attempts: u64 = 0,
         matrix_generation_rejections: u64 = 0,
         matrix_generation_vectors: u64 = 0,
@@ -2825,14 +2826,14 @@ pub const IndexManager = struct {
         pub fn deinit(self: *@This()) void {
             if (benchMetricsEnabled() and (self.matrix_generation_attempts != 0 or self.matrix_captured_vectors != 0)) {
                 const batch = self.source_batch_reads;
-                logDenseBenchmark("antfly_bench_dense_matrix_load index={s} generation_attempts={d} generation_rejections={d} generation_vectors={d} fallback_vectors={d} source_batches={d} source_vectors={d} source_bytes={d} source_lock_wait_ns={d} source_locked_ns={d} scratch_fallbacks={d} primary_lookup_ns={d} payload_consume_ns={d} positional_batches={d} positional_bytes={d} lease_fallbacks={d} captured_vectors={d} native_location_ns={d} native_payload_ns={d} native_advised_windows={d}", .{
+                logDenseBenchmark("antfly_bench_dense_matrix_load index={s} generation_attempts={d} generation_rejections={d} generation_vectors={d} fallback_vectors={d} source_batches={d} source_vectors={d} source_bytes={d} source_lock_wait_ns={d} source_locked_ns={d} scratch_fallbacks={d} primary_lookup_ns={d} payload_consume_ns={d} positional_batches={d} positional_bytes={d} lease_fallbacks={d} captured_vectors={d} native_location_ns={d} native_payload_ns={d} native_advised_windows={d} native_redirects={d}", .{
                     self.context.index_name,        self.matrix_generation_attempts, self.matrix_generation_rejections,
                     self.matrix_generation_vectors, self.matrix_fallback_vectors,    batch.batches,
                     batch.vectors,                  batch.bytes,                     batch.lock_wait_ns,
                     batch.locked_ns,                batch.scratch_fallbacks,         batch.primary_lookup_ns,
                     batch.payload_consume_ns,       batch.positional_batches,        batch.positional_bytes,
                     batch.lease_fallbacks,          self.matrix_captured_vectors,    self.matrix_location_ns,
-                    self.matrix_payload_ns,         self.matrix_advised_windows,
+                    self.matrix_payload_ns,         self.matrix_advised_windows,     self.matrix_redirects,
                 });
             }
             if (getenv("ANTFLY_DEBUG_DENSE_VECTOR_LOAD_SESSION") != null and self.raw_cache_hits + self.raw_cache_misses + self.vector_cache_hits + self.vector_cache_misses >= 128) {
@@ -34672,7 +34673,7 @@ pub const IndexManager = struct {
                 const location_start = if (timed) platform_time.monotonicNs() else 0;
                 var wave_count: usize = 0;
                 for (artifact_reads[offset..end]) |artifact_read| {
-                    const found = generation.opened.locateHashed(artifact_read.key, artifact_read.block_hash, generation.opened.store.covered_source_sequence, null) catch null;
+                    const found = generation.opened.locateMatrixPayload(artifact_read.key, artifact_read.block_hash, if (timed) &load_session.?.matrix_redirects else null) catch null;
                     if (found == null or found.? != .vector) {
                         artifact_reads[remaining_count] = artifact_read;
                         remaining_count += 1;
