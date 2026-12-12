@@ -183,10 +183,21 @@ so a retry can reuse the authenticated download. Multiple small vector files
 can share one transfer turn's byte budget. The stripped owner suite recovered
 both a current logical export and a legacy-format fixture with external
 vector references. It resumed with the repository unavailable and rejected
-damaged vector ciphertext. Logical archives with external vectors and no
-verifiable native manifest still need the historical recovery path. The
-stripped macOS arm64 CLI `d9e9fcff2dba` passed the Raft and QuePaxa recovery
-regressions and the standalone source-vector restart case.
+damaged vector ciphertext. The stripped macOS arm64 CLI `d9e9fcff2dba`
+passed the Raft and QuePaxa recovery regressions and the standalone
+source-vector restart case.
+
+Unmanifested logical backups with plaintext-format source vectors stage
+those files as ciphertext in the same pass that verifies the whole-tree
+checksum. After the checksum matches, the owner seals a file inventory
+under the restore scope. A published decoder can reopen the encrypted
+vector files using that inventory without reaching the repository. The
+stripped owner suite recovered an exact vector from a legacy cohort
+fixture and rejected damage to the retained inventory on cold reopen.
+An interrupted whole-tree verification can restart from the source.
+The stripped macOS arm64 CLI `a0d702da8bfc` passed both native
+crash-recovery regressions on Raft and QuePaxa, the QuePaxa portable
+regression, and the standalone source-vector restart case.
 [Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Mixed-version catalog test](bench/consensus/metadata_replication_test.zig)
 
 When a restore targets a protected directory primary, portable import uses a
@@ -5432,16 +5443,18 @@ ranges overlapped, at 14,135–28,516 rows/s with the earlier build and
 
 Antfly owns the durable formats, authenticated reads and writes, grant
 enforcement, peer protocol minimums, and the resumable migration and recovery
-operations. Its verification commands supply the evidence used to advance a
-rollout or retire a key.
+operations. Its verification commands supply machine-readable evidence
+for the operator to advance a rollout and for Colony to retire a key.
 
-The Kubernetes operator turns encryption policy into cluster configuration.
+The Kubernetes operator in Colony turns encryption policy into cluster
+configuration.
 It selects storage classes, mounts key references, schedules backup and restore
 drills, and coordinates migration or rotation one voter at a time. Quorum
 health and successful Antfly verification gate the next voter.
 
 Colony owns hosted volumes, snapshots, buckets, KMS, workload and recovery
-identities, and cloud retention. Its production drills must recover retained
+identities, and cloud retention. The backup writer and recovery identity
+have separate permissions. Production drills must recover retained
 copies with the deployed recovery identity and record evidence for the
 provider and proxy connections. Before retiring a key, reconcile Antfly's
 live and retained key dependencies, the operator's voter recovery results,
@@ -5451,7 +5464,7 @@ and Colony's cloud copies and recovery permissions.
 |---|---|
 | Fresh and replacement storage | Colony records the encryption key on each attached volume and retained source snapshot, plus the key policy for backup buckets. The operator verifies that each replacement PVC uses the approved storage class and gates voter admission on quorum health and Antfly recovery verification. |
 | Retained backup recovery | Antfly verifies the archive and reports whether the restored generation is ready to publish. The operator runs the drill in an isolated cluster. Colony verifies that the recovery identity can read the retained copy and unwrap its key from that environment. |
-| Key retirement | Antfly identifies the key versions required by live generations and retained artifacts. The operator verifies every affected voter after rotation and reopen. Colony reconciles provider-side copies and recovery grants before removing the old key. |
+| Key retirement | Antfly identifies the key versions required by live generations and retained artifacts. The operator verifies every affected voter after rotation and reopen. Colony reconciles retained snapshots, object versions, replicas, and recovery grants before removing the old key. Copies within their retention window must remain recoverable. |
 | Post-quantum rollout | Antfly enforces and reports the configured peer protocol minimums. The operator stages changes across voters and verifies health after each rollout step. Colony records the negotiated protection from deployed clients through proxies and on storage and KMS connections wherever the endpoint exposes that evidence. |
 
 The AWS deployment runbook includes read-only checks with JSON output for

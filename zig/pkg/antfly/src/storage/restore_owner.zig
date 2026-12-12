@@ -401,6 +401,9 @@ fn materializeProtectedNativeLogical(alloc: std.mem.Allocator, env: Environment,
     const tail = try alloc.create([@import("../api/restore_spool.zig").block_bytes]u8);
     defer alloc.destroy(tail);
     const source = input.source.?;
+    const vector_spool = @import("../api/restore_vector_spool.zig");
+    const vector_root = try std.fs.path.join(alloc, &.{ scratch.path(), vector_spool.basename });
+    defer alloc.free(vector_root);
     var inputs: @import("../api/restore_native_logical.zig").Inputs = .{
         .alloc = alloc,
         .io = env.io,
@@ -408,6 +411,7 @@ fn materializeProtectedNativeLogical(alloc: std.mem.Allocator, env: Environment,
         .key = key,
         .tail = tail,
         .capture_receipt = source.artifact.cohort_seal != null,
+        .vectors = .{ .alloc = alloc, .io = env.io, .root = vector_root, .scope = input.scope, .key = key },
     };
     defer inputs.deinit();
     const digest = std.fmt.bytesToHex(source.artifact.artifact_sha256, .lower);
@@ -415,6 +419,7 @@ fn materializeProtectedNativeLogical(alloc: std.mem.Allocator, env: Environment,
     shard.artifact_sha256 = &digest;
     try local.api_local_backups.verifyNativeTreeStreaming(alloc, env.io, location, &shard, inputs.sink(), context.cancellation);
     if (inputs.has_native_manifest) return false;
+    const vectors = try inputs.finishVectors();
     var store = if (inputs.store) |*part| try part.reader() else return error.BackupArtifactMissing;
     var journal = if (inputs.journal) |*part| try part.reader() else null;
     try publishSinglePassDecoder(alloc, env, transition, input.scope, key, .{
@@ -425,17 +430,18 @@ fn materializeProtectedNativeLogical(alloc: std.mem.Allocator, env: Environment,
             .journal = if (journal) |*reader| reader else null,
             .descriptor = inputs.descriptor.data(),
             .cohort_receipt = inputs.cohort_receipt.data(),
+            .repository_schema_digest = source.artifact.repository_schema_digest,
         },
         .expected_namespace = input.scope.source_namespace,
         .owner_range = owner_range,
         .cohort_seal = source.artifact.cohort_seal,
         .cancellation = context.cancellation,
-    }, null, context);
+    }, if (vectors) |path| .{ .vector_tree = path } else null, context);
     return true;
 }
 
 const NativeDecoderFiles = struct {
-    manifest: []const u8,
+    manifest: ?[]const u8 = null,
     vector_tree: ?[]const u8,
 };
 
@@ -454,7 +460,7 @@ fn publishSinglePassDecoder(alloc: std.mem.Allocator, env: Environment, transiti
     const vectors = if (native_files) |files| open: {
         const tree = files.vector_tree orelse break :open null;
         const key = protection orelse return error.LsmDirectoryKeyRequired;
-        var manifest: ?native_backup.LoadedManifest = try native_backup.parseManifestBytes(alloc, files.manifest);
+        var manifest: ?native_backup.LoadedManifest = if (files.manifest) |raw| try native_backup.parseManifestBytes(alloc, raw) else null;
         defer if (manifest) |*loaded| loaded.deinit();
         const vector_spool = @import("../api/restore_vector_spool.zig");
         break :open try vector_spool.View.open(alloc, env.io, candidate.path(), tree, &manifest, scope, key);
@@ -465,12 +471,12 @@ fn publishSinglePassDecoder(alloc: std.mem.Allocator, env: Environment, transiti
     // Initialize the protected primary before attaching the immutable vector files.
     if (vectors) |view| try view.linkInto(candidate.path(), plan.cancellation);
 
-    if (native_files) |files| {
+    if (native_files) |files| if (files.manifest) |raw| {
         const record = @import("../api/restore_materialization.zig").retained_native_manifest;
         const manifest_path = try std.fs.path.join(alloc, &.{ candidate.path(), record });
         defer alloc.free(manifest_path);
-        _ = try native_backup.writeFileDurable(env.io, manifest_path, files.manifest);
-    }
+        _ = try native_backup.writeFileDurable(env.io, manifest_path, raw);
+    };
 
     const candidate_marker = try std.fmt.allocPrint(alloc, "{s}/restore-source.scope", .{candidate.path()});
     defer alloc.free(candidate_marker);
@@ -1615,7 +1621,11 @@ test "restore owner verified decoder resumes an in-flight legacy logical archive
     try testVerifiedDecoderOrigin(false, true, true, .legacy_logical_vectors);
 }
 
-const DecoderOriginTestMode = enum { bounded, single_pass, sealed_logical, logical_wrong_receipt, logical_missing_receipt, pinned_logical, legacy_native_vectors, legacy_plain_vectors, pinned_logical_vectors, legacy_logical_vectors };
+test "restore owner verified decoder seals external vectors from an unmanifested logical archive" {
+    try testVerifiedDecoderOrigin(false, false, true, .sealed_unmanifested_vectors);
+}
+
+const DecoderOriginTestMode = enum { bounded, single_pass, sealed_logical, logical_wrong_receipt, logical_missing_receipt, pinned_logical, legacy_native_vectors, legacy_plain_vectors, pinned_logical_vectors, legacy_logical_vectors, sealed_unmanifested_vectors };
 
 /// Old logical archives can retain source-vector references in their raw KV records.
 fn writeLegacyLogicalReferenceFixture(source: *db.DB, alloc: std.mem.Allocator, root: []const u8) !u64 {
@@ -1648,9 +1658,10 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
     const single_pass = mode != .bounded and !legacy_native_vectors;
     const logical_vectors = mode == .pinned_logical_vectors or mode == .legacy_logical_vectors;
     const pinned_logical = mode == .pinned_logical or logical_vectors;
-    const external_vectors = legacy_native_vectors or logical_vectors;
+    const unmanifested_vectors = mode == .sealed_unmanifested_vectors;
+    const external_vectors = legacy_native_vectors or logical_vectors or unmanifested_vectors;
     const explicit_manifest = !portable and (!single_pass or pinned_logical) and !legacy_native_vectors and mode != .legacy_logical_vectors;
-    const native_sealed = mode == .sealed_logical or mode == .logical_wrong_receipt or mode == .logical_missing_receipt;
+    const native_sealed = mode == .sealed_logical or mode == .logical_wrong_receipt or mode == .logical_missing_receipt or unmanifested_vectors;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1734,19 +1745,19 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
         try file.sync(std.testing.io);
     } else if (single_pass) {
         try @import("antfly_runtime_fs").fs_paths.createDirPathPortable(std.testing.io, artifact_path);
-        const store_bytes = if (mode == .legacy_logical_vectors)
+        const store_bytes = if (mode == .legacy_logical_vectors or unmanifested_vectors)
             try writeLegacyLogicalReferenceFixture(&source, alloc, artifact_path)
         else bytes: {
             var logical = try source.core.pinPortableSnapshot();
             defer logical.deinit();
             break :bytes try logical.materialize(alloc, std.testing.io, artifact_path, .none);
         };
-        if (logical_vectors) {
+        const vector_bytes = if (logical_vectors or unmanifested_vectors) bytes: {
             const path = try std.fs.path.join(alloc, &.{ artifact_path, "source-vectors" });
             defer alloc.free(path);
             var remaining: u64 = 64 * 1024 * 1024;
-            _ = try source.local_execution.source_vectors.load(.acquire).?.sealQuerySnapshot(std.testing.io, path, &remaining, .none);
-        }
+            break :bytes try source.local_execution.source_vectors.load(.acquire).?.sealQuerySnapshot(std.testing.io, path, &remaining, .none);
+        } else 0;
         const descriptor_bytes = if (pinned_logical) bytes: {
             var txn = try source.core.store.beginReadTxn();
             defer txn.abort();
@@ -1761,17 +1772,17 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
         if (native_sealed and mode != .logical_missing_receipt) {
             var archived_seal = seal.?;
             if (mode == .logical_wrong_receipt) archived_seal.digest[0] ^= 1;
-            try @import("antfly_local_sources").storage_db_native_backup_seal.recordExport(alloc, std.testing.io, artifact_path, archived_seal, store_bytes + descriptor_bytes);
+            try @import("antfly_local_sources").storage_db_native_backup_seal.recordExport(alloc, std.testing.io, artifact_path, archived_seal, store_bytes + descriptor_bytes + vector_bytes);
         }
         const store_path = try std.fs.path.join(alloc, &.{ artifact_path, "store.bin" });
         defer alloc.free(store_path);
         const archived = try native_backup.readFileAlloc(alloc, std.testing.io, store_path, 1024 * 1024);
         defer alloc.free(archived);
         try std.testing.expect(std.mem.indexOf(u8, archived, logical_sentinel) != null);
-        if (logical_vectors) {
+        if (logical_vectors or unmanifested_vectors) {
             const has_reference = std.mem.indexOf(u8, archived, local.storage_artifact_payload.magic) != null;
             const has_inline = std.mem.indexOf(u8, archived, std.mem.sliceAsBytes(&vector)) != null;
-            try std.testing.expectEqual(mode == .legacy_logical_vectors, has_reference);
+            try std.testing.expectEqual(mode == .legacy_logical_vectors or unmanifested_vectors, has_reference);
             try std.testing.expectEqual(mode == .pinned_logical_vectors, has_inline);
         }
     } else _ = try source.exportBackupCohort(seal.?, "source-image", .none);
@@ -2144,13 +2155,17 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash("source-vectors/CURRENT", &digest, .{});
         const vector_spool = @import("../api/restore_vector_spool.zig");
-        const path = try std.fs.path.join(alloc, &.{ cache_path, vector_spool.basename, &std.fmt.bytesToHex(digest, .lower), "body.enc" });
+        const path = if (unmanifested_vectors)
+            try std.fs.path.join(alloc, &.{ cache_path, vector_spool.basename, vector_spool.inventory_name })
+        else
+            try std.fs.path.join(alloc, &.{ cache_path, vector_spool.basename, &std.fmt.bytesToHex(digest, .lower), "body.enc" });
         defer alloc.free(path);
         const bytes = try native_backup.readFileAlloc(alloc, env.io, path, 1024 * 1024);
         defer alloc.free(bytes);
         bytes[bytes.len - 1] ^= 1;
         _ = try native_backup.writeFileDurable(env.io, path, bytes);
-        try std.testing.expectError(error.SourceSnapshotCorrupt, executeResident(alloc, &target, env, resume_request, .{}));
+        const expected = if (unmanifested_vectors) error.InvalidRestoreSourceCheckpoint else error.SourceSnapshotCorrupt;
+        try std.testing.expectError(expected, executeResident(alloc, &target, env, resume_request, .{}));
         bytes[bytes.len - 1] ^= 1;
         _ = try native_backup.writeFileDurable(env.io, path, bytes);
     }

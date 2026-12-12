@@ -19,6 +19,7 @@ const local = @import("antfly_local_sources");
 const core = local.storage_db_core;
 const native_seal = local.storage_db_native_backup_seal;
 const Spool = @import("restore_spool.zig").Spool;
+const vector_spool = @import("restore_vector_spool.zig");
 const spool_mod = @import("restore_spool.zig");
 const fs = @import("antfly_runtime_fs").fs_paths;
 
@@ -69,6 +70,7 @@ pub const Inputs = struct {
     cohort_receipt: Metadata = .{},
     capture_receipt: bool = false,
     has_native_manifest: bool = false,
+    vectors: ?vector_spool.LegacyTransfer = null,
 
     const Metadata = struct {
         bytes: [native_seal.max_export_receipt_bytes]u8 = undefined,
@@ -100,9 +102,15 @@ pub const Inputs = struct {
     pub fn deinit(self: *Inputs) void {
         if (self.store) |*part| part.spool.deinit();
         if (self.journal) |*part| part.spool.deinit();
+        if (self.vectors) |*transfer| transfer.deinit();
         std.crypto.secureZero(u8, self.tail);
         std.crypto.secureZero(u8, &self.descriptor.bytes);
         std.crypto.secureZero(u8, &self.cohort_receipt.bytes);
+    }
+
+    pub fn finishVectors(self: *const Inputs) !?[]const u8 {
+        if (self.vectors) |*transfer| return transfer.finish();
+        return null;
     }
 
     pub fn sink(self: *Inputs) local.api_local_backups.NativeTreeSink {
@@ -130,6 +138,10 @@ pub const Inputs = struct {
         if (std.mem.eql(u8, path, local.storage_db_native_backup.manifest_file_name))
             self.has_native_manifest = true;
         if (self.has_native_manifest) return;
+        if (native.isSourceVectorPath(path)) {
+            if (self.vectors) |*transfer| try transfer.write(path, size, offset, bytes, self.tail);
+            return;
+        }
         if (std.mem.eql(u8, path, "store.bin"))
             return self.append(&self.store, "store", size, offset, bytes);
         if (std.mem.eql(u8, path, "change-journal.bin"))
