@@ -1216,9 +1216,10 @@ pub const VerifiedReader = struct {
     projection_verification: []std.atomic.Value(u8),
     mapped_checksum_reads: bool = false,
     residency: if (@import("builtin").is_test) ?@import("passage_residency.zig").Budget else void = if (@import("builtin").is_test) null else {},
+    pending: []std.atomic.Mutex = &.{},
+    active: std.atomic.Value(u32) = .init(0),
+    epoch: std.atomic.Value(u32) = .init(0),
     // Optional frozen-wave instrumentation. Never change production defaults.
-    benchmark_pending: if (@import("builtin").is_test) []std.atomic.Mutex else void = if (@import("builtin").is_test) &.{} else {},
-    benchmark_active: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     benchmark_span: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     benchmark_groups: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     benchmark_hints: if (@import("builtin").is_test) WavePostingHints else void = if (@import("builtin").is_test) .{} else {},
@@ -1244,7 +1245,7 @@ pub const VerifiedReader = struct {
     }
 
     pub fn deinit(self: *VerifiedReader) void {
-        if (@import("builtin").is_test) self.alloc.free(self.benchmark_pending);
+        self.alloc.free(self.pending);
         if (@import("builtin").is_test) if (self.residency) |*budget| budget.deinit(self.alloc);
         self.alloc.free(self.verification);
         self.alloc.free(self.projection_offsets);
@@ -1295,6 +1296,106 @@ pub const VerifiedReader = struct {
     /// corpus-sized query mmap while rewriting a generation.
     pub fn entryLocation(self: *const VerifiedReader, posting_id: u64) ?EntryLocation {
         const index = self.reader.findIndex(posting_id) orelse return null;
+        return self.locationAt(index);
+    }
+
+    // The owner enables planning once, before publication. Generation leases
+    // cover all claims and waiters. There is no cross-generation slot reuse.
+    pub fn enableOrderedReads(self: *VerifiedReader) !void {
+        if (!self.mapped_checksum_reads or self.pending.len != 0) return error.InvalidOrderedReadSetup;
+        if (self.reader.posting_count > max_slots) return error.OrderedDirectoryTooLarge;
+        self.pending = try self.alloc.alloc(std.atomic.Mutex, self.reader.posting_count);
+        @memset(self.pending, .unlocked);
+    }
+
+    const max_slots = 1 << 20;
+    pub const ordered_limit = 256 * 1024;
+    const workers = 4;
+    var buffers = std.atomic.Value(u32).init(0);
+    pub const ReadStats = struct { calls: usize = 0, bytes: usize = 0 };
+
+    fn notifyReaders(self: *VerifiedReader, io: std.Io) void {
+        _ = self.epoch.fetchAdd(1, .release);
+        io.futexWake(u32, &self.epoch.raw, std.math.maxInt(u32));
+    }
+
+    fn waitForReaders(self: *VerifiedReader, io: std.Io, observed: u32) !void {
+        // The request token can expire separately from the I/O task.
+        try io.futexWaitTimeout(u32, &self.epoch.raw, observed, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(10) } });
+    }
+
+    /// Consume a private bitmap of authenticated directory positions. A
+    /// positional read populates the kernel cache only. The mapped entry is
+    /// still authoritative, including its independent CRC and layout checks.
+    pub fn readOrdered(self: *VerifiedReader, alloc: Allocator, io: std.Io, selected: *std.DynamicBitSetUnmanaged, source: anytype) !ReadStats {
+        var stats: ReadStats = .{};
+        if (self.pending.len == 0 or selected.bit_length != self.pending.len) return error.InvalidOrderedReadSetup;
+        if (selected.count() < 2) return stats;
+        while (true) {
+            try source.check();
+            const observed = self.epoch.load(.acquire);
+            if (self.active.fetchAdd(1, .acq_rel) < workers) break;
+            _ = self.active.fetchSub(1, .release);
+            try self.waitForReaders(io, observed);
+        }
+        defer {
+            _ = self.active.fetchSub(1, .release);
+            self.notifyReaders(io);
+        }
+        // Other directories must not queue behind a busy generation.
+        defer _ = buffers.fetchSub(1, .release);
+        if (buffers.fetchAdd(1, .acq_rel) >= 8) return stats;
+        var buf: []u8 = &.{};
+        defer alloc.free(buf);
+        while (selected.findFirstSet() != null) {
+            try source.check();
+            const observed = self.epoch.load(.acquire);
+            var progress = false;
+            var pos: usize = 0;
+            while (pos < self.pending.len) {
+                const first = pos;
+                pos += 1;
+                if (!selected.isSet(first)) continue;
+                if (!self.canGroupColdEntry(first)) {
+                    selected.unset(first);
+                    progress = true;
+                    continue;
+                }
+                const loc = self.locationAt(first) orelse return error.InvalidQuantizedDirectory;
+                if (loc.len > ordered_limit) {
+                    selected.unset(first);
+                    progress = true;
+                    continue;
+                }
+                if (!self.pending[first].tryLock()) continue;
+                defer for (self.pending[first..pos]) |*claim| claim.unlock();
+                if (!self.needsVerificationAt(first)) continue;
+                var length = loc.len;
+                while (pos < self.pending.len and selected.isSet(pos) and self.canGroupColdEntry(pos)) {
+                    const next = self.locationAt(pos) orelse return error.InvalidQuantizedDirectory;
+                    if (next.offset != loc.offset + length or next.len > ordered_limit - length or !self.pending[pos].tryLock()) break;
+                    length += next.len;
+                    pos += 1;
+                }
+                try source.check();
+                if (buf.len == 0) buf = alloc.alloc(u8, ordered_limit) catch return stats;
+                try source.read(@intCast(loc.offset), buf[0..length]);
+                stats.calls += 1;
+                stats.bytes += length;
+                try source.check();
+                for (first..pos) |slot| {
+                    _ = try self.getAtWithAdvice(slot, self.reader.indexId(slot), true);
+                    selected.unset(slot);
+                }
+                progress = true;
+            }
+            // Publish a batch of completed slots only after dropping claims.
+            if (progress) self.notifyReaders(io) else try self.waitForReaders(io, observed);
+        }
+        return stats;
+    }
+
+    fn locationAt(self: *const VerifiedReader, index: usize) ?EntryLocation {
         const start = self.reader.indexOffset(index);
         const end = if (index + 1 < self.reader.posting_count)
             self.reader.indexOffset(index + 1)
@@ -2180,4 +2281,108 @@ test "quantized directory carries extended RaBitQ columns through both writers" 
     defer w2.deinit();
     try std.testing.expectError(error.InvalidQuantizedDirectoryEntry, w2.append(9, &broken));
     broken.ex_factors.len += 2;
+}
+
+test "ordered posting reads coordinate eight callers and release claims on failure" {
+    const alloc = std.testing.allocator;
+    var writer = try Writer.init(alloc, 3, 2);
+    defer writer.deinit();
+    const set = proto.RaBitQuantizedVectorSet{
+        .metric = .cosine,
+        .centroid = @constCast(&[_]f32{ 1, 2, 3 }),
+        .codes = .{ .count = 2, .width = 1, .data = @constCast(&[_]u64{ 7, 9 }) },
+        .code_counts = @constCast(&[_]u32{ 2, 3 }),
+        .centroid_distances = @constCast(&[_]f32{ 0.25, 0.5 }),
+        .quantized_dot_products = @constCast(&[_]f32{ 1.25, 1.5 }),
+        .centroid_dot_products = @constCast(&[_]f32{ 2.25, 2.5 }),
+        .centroid_norm = 3.5,
+    };
+    for (1..6) |id| try writer.append(id, &set);
+    const encoded = try writer.build();
+    defer alloc.free(encoded);
+    var reader = try VerifiedReader.init(alloc, encoded);
+    defer reader.deinit();
+    reader.mapped_checksum_reads = true;
+    try reader.enableOrderedReads();
+    const Source = struct {
+        dir: *VerifiedReader,
+        calls: std.atomic.Value(u32) = .init(0),
+        failed: std.atomic.Value(bool) = .init(false),
+        entered: std.atomic.Value(u32) = .init(0),
+        fault: enum { read_error, cancel, none } = .read_error,
+        release: std.Io.Event = .unset,
+
+        pub fn check(self: *@This()) !void {
+            if (self.fault == .cancel and self.calls.load(.acquire) > 0) return error.Cancelled;
+        }
+
+        pub fn read(self: *@This(), offset: usize, out: []u8) !void {
+            if (self.fault == .read_error) return error.InjectedReadError;
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            if (self.fault == .none) self.release.waitUncancelable(std.testing.io);
+            const hole = self.dir.locationAt(2).?;
+            if (out.len > VerifiedReader.ordered_limit or (offset < hole.offset + hole.len and offset + out.len > hole.offset)) return error.CrossedUnselectedSlot;
+            @memcpy(out, self.dir.reader.data[offset..][0..out.len]);
+        }
+
+        fn run(self: *@This(), selected: *std.DynamicBitSetUnmanaged) void {
+            _ = self.entered.fetchAdd(1, .release);
+            _ = self.dir.readOrdered(std.testing.allocator, std.testing.io, selected, self) catch {
+                self.failed.store(true, .release);
+                return;
+            };
+        }
+    };
+    var source = Source{ .dir = &reader };
+    var selected = try std.DynamicBitSetUnmanaged.initFull(alloc, 5);
+    defer selected.deinit(alloc);
+    selected.unset(2);
+    const io = std.testing.io;
+    try std.testing.expectError(error.InjectedReadError, reader.readOrdered(alloc, io, &selected, &source));
+    source.fault = .cancel;
+    try std.testing.expectError(error.Cancelled, reader.readOrdered(alloc, io, &selected, &source));
+    try std.testing.expectEqual(@as(usize, 4), selected.count());
+    source.fault = .none;
+    source.calls.store(0, .release);
+    var bits: [8]std.DynamicBitSetUnmanaged = undefined;
+    var initialized: usize = 0;
+    defer for (bits[0..initialized]) |*b| b.deinit(alloc);
+    {
+        var threads: [8]std.Thread = undefined;
+        var started: usize = 0;
+        defer {
+            source.release.set(io);
+            for (threads[0..started]) |t| t.join();
+        }
+        for (&threads, &bits) |*t, *b| {
+            b.* = try selected.clone(alloc);
+            initialized += 1;
+            t.* = try std.Thread.spawn(.{}, Source.run, .{ &source, b });
+            started += 1;
+        }
+        while (source.entered.load(.acquire) < 8) std.atomic.spinLoopHint();
+    }
+    try std.testing.expect(!source.failed.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), source.calls.load(.acquire));
+    for (bits) |b| try std.testing.expectEqual(@as(usize, 0), b.count());
+    try std.testing.expect(reader.needsVerificationAt(2));
+    try std.testing.expectEqual(@as(usize, 0), (try reader.readOrdered(alloc, io, &selected, &source)).calls);
+    selected.set(2);
+    try std.testing.expectEqual(@as(usize, 0), (try reader.readOrdered(alloc, io, &selected, &source)).calls);
+    try std.testing.expect(reader.needsVerificationAt(2));
+
+    // Same slots, different generation. No claim or CRC state carries over.
+    var successor = try VerifiedReader.init(alloc, encoded);
+    defer successor.deinit();
+    successor.mapped_checksum_reads = true;
+    try successor.enableOrderedReads();
+    const off = successor.locationAt(1).?.offset;
+    encoded[off] ^= 1;
+    defer encoded[off] ^= 1;
+    selected.unset(2);
+    selected.set(0);
+    selected.set(1);
+    source.dir = &successor;
+    try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, successor.readOrdered(alloc, io, &selected, &source));
+    try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, successor.getAt(1, 2));
 }
