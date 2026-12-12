@@ -6981,6 +6981,7 @@ fn prepareAsyncPointBlockRead(
     }
 
     backend.recordSharedBlockCacheMiss();
+    @import("../projection_trace.zig").request("async", path, absolute_offset, physical_len);
     var future = try backend.storage.?.beginReadFileRangeAllocWithRuntime(backend.options.read_runtime, cache.valueAllocator(), path, absolute_offset, physical_len);
     errdefer future.cancel();
     return .{
@@ -7843,6 +7844,7 @@ fn loadRunTableIndexWithStats(backend: anytype, allocator: Allocator, path: []co
 
 fn loadRunTableBlockWithStats(backend: anytype, allocator: Allocator, path: []const u8, absolute_offset: u64, len: usize) ![]u8 {
     const start_ns = backend.readStatsNowNs();
+    @import("../projection_trace.zig").request("sync", path, absolute_offset, len);
     const loaded = if (@hasDecl(@TypeOf(backend.*), "readRunRangeAlloc")) backend.readRunRangeAlloc(allocator, path, absolute_offset, len) else backend.storage.?.readFileRangeAlloc(allocator, path, absolute_offset, len);
     const elapsed_ns = backend.readStatsElapsedNs(start_ns);
     if (loaded) |bytes| backend.recordTableBlockLoad(bytes.len, elapsed_ns) else |_| backend.recordTableBlockLoad(len, elapsed_ns);

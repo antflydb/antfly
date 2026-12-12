@@ -2660,3 +2660,60 @@ traffic. The bucket, thread and whole-wave policies see future demand
 and omit collection delays. Their timings bound opportunities in this
 fixture only. A DB implementation should measure ranges known when
 each sorted batch arrives before introducing speculative reads.
+
+#### Projection batch opportunities
+
+Set `ANTFLY_BENCH_PROJECTION_TRACE=1` on a separate Linux test run
+with device counters. The trace brackets sorted document probes and
+records synchronous table block loads and async point block submissions
+on the caller thread. Each record carries a batch ID, monotonic time,
+hashed file name, byte offset and length. Keep the log and plans private.
+A submission may hit the kernel page cache. Index loading, worker-thread
+reads and unrelated DB activity fall outside these two hooks.
+
+```sh
+python3 scripts/bench/passage_projection_ranges.py DB.log --plan submissions.json
+python3 scripts/bench/passage_projection_ranges.py DB.log --batch-clock --plan batches.json
+```
+
+The parser selects the cold execution interval using release and final
+response timestamps. Both plans round ranges out to 4 KiB pages. The
+last field replaces the synthetic range fixture's issuing thread with
+a batch ID. The second plan moves each submission to the beginning of
+its batch and keeps submission order within a batch. Feed it to the
+primary range replay above. The `thread` arm now groups a single probe's
+ranges and the time buckets group by batch arrival. These plans use the
+observed misses after the fact. A real reader must obtain the table
+index, check memtables and filters, resolve overlapping runs and retain
+the correct read generation before using those offsets.
+
+The diagnostic binary SHA-256 was
+`d59ca896201eaeef459c93aa0903ae234b84ea974883578c3151e1ff059bd492`.
+The scheduled 4-bit ordered DB wave took 7.201 s and 2,154 reads.
+The eight cold and eight warm rankings and projected results passed the
+scoped checks. All 800 cold submissions were synchronous across two
+files. Each query used one sorted batch of 100 keys. The first batch's
+first block submission came 505 ms after its start. Six other batches
+started within 1.7 ms of one another. These observations come from a
+single traced run.
+
+The synthetic batch-clock plan SHA-256 was
+`0f6eb3e5eff3982b51fc84eeff330f6182eeff0accd31b631ffe7bd44e701a4f`.
+The following replay uses a 64 KiB gap for grouping and caps each span
+at 1 MiB. Device counts repeated in reverse policy order.
+
+| Scope | Logical calls | Device reads | Device MB | Replay s |
+| --- | ---: | ---: | ---: | ---: |
+| Demand | 800 | 717 | 10.01 | 2.313–2.392 |
+| Single batch | 660 | 606 | 13.09 | 1.990–2.077 |
+| 1 ms bucket | 502 | 471 | 15.79 | 1.573–1.591 |
+| 10 ms bucket | 357 | 348 | 18.98 | 1.086–1.196 |
+| Whole wave | 186 | 186 | 21.43 | 0.581–0.589 |
+
+All five arms retained 25 reads and 372,736 bytes on the sparse sample
+and zero warm device reads. Timings exclude planning and waiting for
+other batches. The 10 ms model nearly doubled cold traffic, and the
+first probe spent substantial time before submitting its first block.
+Prefer measuring the overlap of ready block offsets before introducing
+a waiting period. These measurements do not establish an end-to-end
+speedup or a reason to delay isolated readers.

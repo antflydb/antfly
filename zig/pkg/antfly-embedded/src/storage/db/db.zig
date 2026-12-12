@@ -53626,7 +53626,12 @@ fn loadStoredSearchDocumentsMany(
     defer txn.abort();
     if (bench_profile) txn_ns = platform_time.monotonicNs() - txn_start_ns;
     const get_many_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-    try txn.getManySorted(read_keys, read_values);
+    {
+        const trace = @import("../projection_trace.zig");
+        const previous = trace.begin(read_keys.len);
+        defer trace.end(previous);
+        try txn.getManySorted(read_keys, read_values);
+    }
     var members = @import("artifact_chunk_generation.zig").MemberReader.init(alloc);
     defer members.deinit();
     for (read_keys, read_values) |key, *value| value.* = try members.override(&txn, key, value.*);
