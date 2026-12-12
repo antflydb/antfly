@@ -289,30 +289,57 @@ pub const RaftApplyStore = struct {
     /// Open the process-local projection owner for one catalog-admitted group.
     /// Verify its sentinel and group directory before exposing a writable store.
     pub fn initManagedKeyring(alloc: std.mem.Allocator, cfg: RaftApplyStoreConfig, group_id: u64, node_scope: [16]u8, keyring_path: []const u8) !RaftApplyStore {
-        if (group_id == 0 or std.mem.allEqual(u8, &node_scope, 0) or cfg.managed_keys != null) return error.InvalidManagedApplyIdentity;
+        if (group_id == 0) return error.InvalidManagedApplyIdentity;
+        return initKeyring(alloc, cfg, group_id, node_scope, keyring_path);
+    }
+
+    fn initKeyring(alloc: std.mem.Allocator, cfg: RaftApplyStoreConfig, group: ?u64, node_scope: [16]u8, keyring_path: []const u8) !RaftApplyStore {
+        if (std.mem.allEqual(u8, &node_scope, 0) or cfg.managed_keys != null) return error.InvalidManagedApplyIdentity;
         const Mount = @import("antfly_local_sources").common_directory_key_mount.Mount;
         const mount = try Mount.init(alloc, .{ .owner = &std.fmt.bytesToHex(node_scope, .lower), .keyring_path = keyring_path, .wrapping_key_id = cfg.wrapping_key_id });
         var next = cfg;
         next.managed_keys = .{ .io = mount.keyring.io, .node_scope = node_scope, .provider = mount.keyring.provider() };
-        var store = initScoped(alloc, next, group_id) catch |err| {
+        var store = initScoped(alloc, next, group) catch |err| {
             mount.deinit();
             return err;
         };
         errdefer store.deinit();
         store.keyring_mount = mount;
-        _ = (try store.groupStoreLocked(store.batchShard(group_id), group_id, !cfg.read_only)) orelse return error.FileNotFound;
-        // Following cache eviction this group must authenticate its original directory.
-        store.create_if_missing = false;
+        if (group) |id| {
+            _ = (try store.groupStoreLocked(store.batchShard(id), id, !cfg.read_only)) orelse return error.FileNotFound;
+            // Following cache eviction this group must authenticate its original directory.
+            store.create_if_missing = false;
+        }
         return store;
     }
 
     pub fn initManagedKeyringWithSnapshot(alloc: std.mem.Allocator, cfg: RaftApplyStoreConfig, group_id: u64, node_scope: [16]u8, keyring_path: []const u8, transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring) !RaftApplyStore {
+        if (group_id == 0) return error.InvalidManagedApplyIdentity;
+        return initKeyringWithSnapshot(alloc, cfg, group_id, node_scope, keyring_path, transfer);
+    }
+
+    pub fn initNodeKeyringWithSnapshot(alloc: std.mem.Allocator, cfg: RaftApplyStoreConfig, keyring_path: []const u8, transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring) !RaftApplyStore {
+        if (cfg.read_only or cfg.no_sync) return error.InvalidArgument;
+        var identity_io = threaded_io_limits.initService(alloc);
+        defer identity_io.deinit();
+        const io = cfg.io orelse identity_io.io();
+        const authority = @import("antfly_local_sources").storage_db_root_identity;
+        const root = if (cfg.create_if_missing)
+            try authority.loadOrCreate(alloc, io, cfg.root_dir)
+        else
+            try authority.load(alloc, io, cfg.root_dir);
+        var node_scope: [16]u8 = undefined;
+        std.mem.writeInt(u128, &node_scope, root.incarnation, .little);
+        return initKeyringWithSnapshot(alloc, cfg, null, node_scope, keyring_path, transfer);
+    }
+
+    fn initKeyringWithSnapshot(alloc: std.mem.Allocator, cfg: RaftApplyStoreConfig, group: ?u64, node_scope: [16]u8, keyring_path: []const u8, transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring) !RaftApplyStore {
         if (std.mem.allEqual(u8, &transfer.scope, 0) or std.mem.eql(u8, &node_scope, &transfer.scope)) return error.InvalidManagedApplyIdentity;
         const Mount = @import("antfly_local_sources").common_directory_key_mount.Mount;
         const snapshot = try Mount.init(alloc, .{ .owner = &std.fmt.bytesToHex(transfer.scope, .lower), .keyring_path = transfer.keyring_path });
         errdefer snapshot.deinit();
         try snapshot.keyring.validate();
-        var store = try initManagedKeyring(alloc, cfg, group_id, node_scope, keyring_path);
+        var store = try initKeyring(alloc, cfg, group, node_scope, keyring_path);
         store.snapshot_mount = snapshot;
         store.managed_keys.?.snapshot_authority = .{ .scope = transfer.scope, .provider = snapshot.keyring.provider() };
         return store;
@@ -3975,20 +4002,16 @@ test "data raft apply store managed snapshot seals spool and logical export for 
     defer a.free(key_path);
     var ring = @import("antfly_local_sources").common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = key_path };
     const authority: apply_snapshot.Authority = .{ .scope = @splat(0x71), .provider = ring.provider() };
-    const cfg: RaftApplyStoreConfig = .{ .root_dir = sender_root, .managed_keys = .{ .node_scope = @splat(1), .io = io, .provider = ring.provider(), .snapshot_authority = authority } };
-    var sender = try RaftApplyStore.init(a, cfg);
+    const transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring = .{ .scope = authority.scope, .keyring_path = key_path };
+    var sender = try RaftApplyStore.initNodeKeyringWithSnapshot(a, .{ .root_dir = sender_root, .io = io }, key_path, transfer);
     defer sender.deinit();
-    var dst_cfg = cfg;
-    dst_cfg.root_dir = recipient_root;
-    dst_cfg.managed_keys.?.node_scope = @splat(2);
     try tmp.dir.writeFile(io, .{ .sub_path = "recipient.json", .data =
         \\{"active":"k","keys":[{"id":"k","key":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}]}
     });
     const recipient_key = try tmp.dir.realPathFileAlloc(io, "recipient.json", a);
     defer a.free(recipient_key);
     var recipient_ring = @import("antfly_local_sources").common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = recipient_key };
-    dst_cfg.managed_keys.?.provider = recipient_ring.provider();
-    var receiver = try RaftApplyStore.init(a, dst_cfg);
+    var receiver = try RaftApplyStore.initNodeKeyringWithSnapshot(a, .{ .root_dir = recipient_root, .io = io }, recipient_key, transfer);
     defer receiver.deinit();
     const marker = "private-raft-snapshot-document-9b21";
     const data = try a.alloc(u8, 600 * 1024);

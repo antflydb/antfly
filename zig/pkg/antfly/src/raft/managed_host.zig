@@ -78,8 +78,14 @@ pub const ManagedHttpHostDeps = struct {
     leader_observer: ?leader_runtime.LeaderObserver = null,
     read_state_observer: ?state_machine.ReadStateObserver = null,
     data_apply_storage_context: ?*anyopaque = null,
+    data_apply_protection: ?DataApplyProtection = null,
     raft_returns: []const return_admission.Binding = &.{},
     native_raft_returns: []const return_admission.NativeAuthorization = &.{},
+};
+
+pub const DataApplyProtection = struct {
+    keyring_path: []const u8,
+    transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring,
 };
 
 pub const ManagedSyncResult = struct {
@@ -201,6 +207,7 @@ pub const ManagedHost = struct {
             deps.data_snapshot_builder,
             deps.read_state_observer,
             deps.data_apply_storage_context,
+            null,
             deps.native_snapshot_delegate,
             controlled,
             deps.raft_returns,
@@ -540,6 +547,7 @@ pub const ManagedHttpHost = struct {
             deps.data_snapshot_builder,
             deps.read_state_observer,
             deps.data_apply_storage_context,
+            deps.data_apply_protection,
             deps.native_snapshot_delegate,
             null,
             deps.raft_returns,
@@ -1120,6 +1128,7 @@ fn prepareHostDeps(
     data_snapshot_builder: ?state_machine.SnapshotBuilder,
     read_state_observer: ?state_machine.ReadStateObserver,
     data_apply_storage_context: ?*anyopaque,
+    data_apply_protection: ?DataApplyProtection,
     native_snapshot_delegate: ?@import("../replication/native_snapshot_delegate.zig").Delegate,
     controlled: ?*@import("../data/managed_replica.zig").Replica,
     raft_returns: []const return_admission.Binding,
@@ -1205,21 +1214,28 @@ fn prepareHostDeps(
         } else if (effective_data_builder == null) {
             const owned_store = try alloc.create(DataApplyStore);
             errdefer alloc.destroy(owned_store);
-            owned_store.* = if (comptime linked_storage)
-                try data_apply_client.RaftApplyStore.init(alloc, .{
+            owned_store.* = if (comptime linked_storage) blk: {
+                const options: data_apply_client.RaftApplyStoreConfig = .{
                     .root_dir = replica_root_dir,
                     .no_sync = replica_apply_store_no_sync,
                     .context = data_apply_storage_context,
                     .native_source_delegate = prepared.host.runtime_hooks.state_machine != null,
-                })
-            else
-                try data_storage.RaftApplyStore.init(alloc, .{
+                };
+                if (data_apply_protection) |keys|
+                    break :blk try DataApplyStore.initNodeKeyringWithSnapshot(alloc, options, keys.keyring_path, keys.transfer);
+                break :blk try DataApplyStore.init(alloc, options);
+            } else blk: {
+                const options: data_storage.RaftApplyStoreConfig = .{
                     .root_dir = replica_root_dir,
                     .no_sync = replica_apply_store_no_sync,
                     .io = if (backend_runtime) |runtime| runtime.apiIo() else null,
                     .backend_runtime = backend_runtime,
                     .native_source_delegate = prepared.host.runtime_hooks.state_machine != null,
-                });
+                };
+                if (data_apply_protection) |keys|
+                    break :blk try DataApplyStore.initNodeKeyringWithSnapshot(alloc, options, keys.keyring_path, keys.transfer);
+                break :blk try DataApplyStore.init(alloc, options);
+            };
             prepared.owned_data_store = owned_store;
             if (comptime linked_storage) owned_store.native_snapshot_delegate = native_snapshot_delegate;
             effective_data_builder = dataApplySnapshotBuilder(owned_store);

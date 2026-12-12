@@ -4715,6 +4715,7 @@ fn openDataApplyStore(
     if (managed) |keys| {
         if (keys.require_existing > 1 or (keys.wrapping_key_id.len != 0 and
             (keys.wrapping_key_id.ptr == null or keys.wrapping_key_id.len > @import("antfly_local_sources").common_secret_contract.max_identity_bytes))) return .invalid_argument;
+        if (keys.group_id == 0 and (scoped == null or !std.mem.allEqual(u8, &keys.node_scope, 0))) return .invalid_argument;
     }
     if (request.native_source_delegate > 1) return .invalid_argument;
     const root_dir = request.root_dir.slice();
@@ -4736,9 +4737,15 @@ fn openDataApplyStore(
         .io = if (context) |value| value.backend_runtime.ptr().filesystemIo() else null,
     };
     const handle = alloc.create(DataApplyStoreHandle) catch return .out_of_memory;
-    const store = (if (scoped) |keys|
-        data_raft_apply.RaftApplyStore.initManagedKeyringWithSnapshot(alloc, cfg, keys.managed.group_id, keys.managed.node_scope, keys.managed.keyring_path.slice(), .{ .scope = keys.snapshot_scope, .keyring_path = keys.snapshot_keyring_path.slice() })
-    else if (managed) |keys|
+    const store = (if (scoped) |keys| blk: {
+        const transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring = .{
+            .scope = keys.snapshot_scope,
+            .keyring_path = keys.snapshot_keyring_path.slice(),
+        };
+        if (keys.managed.group_id == 0)
+            break :blk data_raft_apply.RaftApplyStore.initNodeKeyringWithSnapshot(alloc, cfg, keys.managed.keyring_path.slice(), transfer);
+        break :blk data_raft_apply.RaftApplyStore.initManagedKeyringWithSnapshot(alloc, cfg, keys.managed.group_id, keys.managed.node_scope, keys.managed.keyring_path.slice(), transfer);
+    } else if (managed) |keys|
         data_raft_apply.RaftApplyStore.initManagedKeyring(alloc, cfg, keys.group_id, keys.node_scope, keys.keyring_path.slice())
     else
         data_raft_apply.RaftApplyStore.init(alloc, cfg)) catch |err| {

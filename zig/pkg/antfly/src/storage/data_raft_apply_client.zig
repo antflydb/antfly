@@ -77,6 +77,15 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn initManagedKeyringWithSnapshot(_: std.mem.Allocator, cfg: RaftApplyStoreConfig, group_id: u64, node_scope: [16]u8, keyring_path: []const u8, transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring) !RaftApplyStore {
+        if (group_id == 0) return error.InvalidArgument;
+        return initScoped(cfg, group_id, node_scope, keyring_path, transfer);
+    }
+
+    pub fn initNodeKeyringWithSnapshot(_: std.mem.Allocator, cfg: RaftApplyStoreConfig, keyring_path: []const u8, transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring) !RaftApplyStore {
+        return initScoped(cfg, 0, @splat(0), keyring_path, transfer);
+    }
+
+    fn initScoped(cfg: RaftApplyStoreConfig, group_id: u64, node_scope: [16]u8, keyring_path: []const u8, transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring) !RaftApplyStore {
         var handle: ?*anyopaque = null;
         try statusToError(abi.antfly_data_apply_store_open_scoped(&.{
             .managed = managedRequest(cfg, group_id, node_scope, keyring_path),

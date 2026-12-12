@@ -40295,6 +40295,21 @@ pub const DataServer = struct {
             break :blk host;
         } else null;
         errdefer if (quepaxa_shards) |host| host.deinit();
+        const data_apply_protection: ?@import("../raft/managed_host.zig").DataApplyProtection = if (quepaxa_shards != null) blk: {
+            const keys = @import("../quepaxa/replica_wal.zig");
+            const keyring = try keys.keyringPath("ANTFLY_QUEPAXA_DATA_KEYRING");
+            const transfer_keyring = try keys.keyringPath("ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING");
+            const transfer_scope = try keys.keyringPath("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE");
+            if (keyring == null and transfer_keyring == null and transfer_scope == null) break :blk null;
+            var scope: [16]u8 = undefined;
+            const encoded = transfer_scope orelse return error.InvalidConfiguration;
+            if (encoded.len != scope.len * 2) return error.InvalidConfiguration;
+            _ = std.fmt.hexToBytes(&scope, encoded) catch return error.InvalidConfiguration;
+            break :blk .{
+                .keyring_path = keyring orelse return error.InvalidConfiguration,
+                .transfer = .{ .scope = scope, .keyring_path = transfer_keyring orelse return error.InvalidConfiguration },
+            };
+        } else null;
         var data_raft: ?*antfly.raft.ManagedHttpHostService = null;
         errdefer if (data_raft) |raft| {
             raft.deinit();
@@ -40370,6 +40385,7 @@ pub const DataServer = struct {
                             },
                         },
                         .data_apply_storage_context = cfg.storage_kernel_context_handle orelse if (storage_kernel_context) |context| context.handle else null,
+                        .data_apply_protection = data_apply_protection,
                         .native_snapshot_delegate = data_raft_apply.?.nativeSnapshotDelegate(),
                         .native_raft_returns = cfg.native_raft_returns,
                     }, .{}, .{

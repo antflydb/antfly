@@ -10,9 +10,9 @@ The merge preserves the upstream QuePaxa command and capability IDs
 and assigns new IDs to conflicting commands from the encryption draft.
 Replaying a pre-merge encryption draft metadata WAL requires separate
 upgrade evidence. The [QuePaxa storage settings](#quepaxa-replica-storage)
-protect consensus records and metadata projections. QuePaxa table storage,
-peer transport, and cross-backend recovery require separate encryption
-qualification.
+protect consensus records, metadata projections, and data apply projections.
+QuePaxa table storage, peer transport, and cross-backend recovery require
+separate encryption qualification.
 
 The macOS arm64 CLI at SHA-256 prefix `4b5700345e95` was built with
 `-Dstrip=true` after merging `c9583c4bbe`. It passed the encrypted
@@ -58,6 +58,17 @@ thread stack budget. The unencrypted control and encrypted agent deployment
 both recovered an acknowledged job across quorum loss and worker handoff.
 The encrypted drill authenticated all three agent projection envelopes.
 [Catalog recovery](e2e/antfly/test_backup_restore.py) · [Agent recovery drill](bench/consensus/hosted_agent_recovery.py)
+
+The stripped macOS arm64 CLI `b818aa04c55e` passed QuePaxa cold
+recovery, online merge, shard split, and backup and restore with encrypted
+data apply projections in 58.59 seconds. The cold drill authenticated the
+node and group envelopes, checked the projection WALs for the document
+marker, rejected missing and wrong projection keys, and recovered the
+document after restarting all three data voters. A separate native test
+recovered an encrypted snapshot spool into a store with a different local
+wrapping key and rejected plaintext, damaged, truncated, and wrong-scope input.
+Encrypted Raft replica rotation also passed on the same CLI.
+[Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Native snapshot test](pkg/antfly/src/data/storage/raft_apply_store.zig)
 
 ## Implementation coverage
 
@@ -4076,6 +4087,17 @@ owner ID from trusted replica configuration. It consists of the purpose
 of the 32-byte incarnation, and the decimal application ID, group ID, epoch,
 and voter ID, joined with slashes.
 
+For a fresh data node serving QuePaxa, set `ANTFLY_QUEPAXA_DATA_KEYRING`
+to the local wrapping keyring. This protects the node's shared apply store
+and every group projection under `data-apply-groups`, including co-located
+Raft groups. Each group has a separate envelope bound to the durable
+data-root identity and group ID. Supply
+`ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING` and
+`ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE` with it. The latter is a nonzero
+128-bit scope encoded as 32 hexadecimal characters. Use the same transfer
+scope and corresponding wrapping keys on members of the snapshot recovery
+cohort. Local projection wrapping keyrings can differ by node.
+
 Use encrypted volumes for QuePaxa table state, checkpoint staging, and other
 local files. A retained journal or projection needs its envelope and wrapping
 key in addition to its ciphertext. Existing plaintext stores require a
@@ -5237,6 +5259,23 @@ ranges overlapped, at 14,135–28,516 rows/s with the earlier build and
 12,700–27,172 rows/s with the new build.
 
 ## Delivery and acceptance
+
+Antfly owns the durable formats, authenticated reads and writes, grant
+enforcement, peer protocol minimums, and the resumable migration and recovery
+operations. Its verification commands supply the evidence used to advance a
+rollout or retire a key.
+
+The Kubernetes operator turns encryption policy into cluster configuration.
+It selects storage classes, mounts key references, schedules backup and restore
+drills, and coordinates migration or rotation one voter at a time. Quorum
+health and successful Antfly verification gate the next voter.
+
+Colony owns hosted volumes, snapshots, buckets, KMS, workload and recovery
+identities, and cloud retention. Its production drills must recover retained
+copies with the deployed recovery identity and record evidence for the
+provider and proxy connections. Before retiring a key, reconcile Antfly's
+live and retained key dependencies, the operator's voter recovery results,
+and Colony's cloud copies and recovery permissions.
 
 Upgrades from upstream preserve data Raft protocol 80 for split
 finalization acknowledgments. Context and artifact gates in the

@@ -3243,10 +3243,18 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(tmp_path, monkeypatch):
     metadata_ring = write_keyring("metadata.json")
     next_metadata_ring = write_keyring("metadata-next.json", "metadata-next")
     wrong_ring = write_keyring("wrong.json")
+    data_ring = write_keyring("data-projection.json")
+    snapshot_ring = write_keyring("data-snapshot.json", "transfer")
     journal_keyring = "ANTFLY_QUEPAXA_WAL_KEYRING"
     metadata_keyring = "ANTFLY_QUEPAXA_METADATA_KEYRING"
+    data_keyring = "ANTFLY_QUEPAXA_DATA_KEYRING"
+    snapshot_keyring = "ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING"
+    snapshot_scope = "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"
     monkeypatch.setenv(journal_keyring, str(ring))
     monkeypatch.setenv(metadata_keyring, str(metadata_ring))
+    monkeypatch.setenv(data_keyring, str(data_ring))
+    monkeypatch.setenv(snapshot_keyring, str(snapshot_ring))
+    monkeypatch.setenv(snapshot_scope, secrets.token_hex(16))
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     cluster = ThreeByThreeBackupCluster(binary, backend="quepaxa")
     try:
@@ -3270,6 +3278,25 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(tmp_path, monkeypatch):
             catalog_id = (1 << 63) | 1
             catalog_kind = int.from_bytes(b"AFMCATL1", "big")
             scope = cluster.catalog_incarnation.encode().hex()
+
+            def verify_key(root, owner, keyring):
+                verified = subprocess.run(
+                    [
+                        binary,
+                        "storage",
+                        "verify-directory-key",
+                        root / "directory.key",
+                        owner,
+                        keyring,
+                    ],
+                    capture_output=True,
+                    timeout=10,
+                )
+                assert verified.returncode == 0, verified.stderr.decode(
+                    errors="replace"
+                )
+                assert json.loads(verified.stdout)["wrapping_key_id"] == "journal"
+
             for node in range(1, 4):
                 root = cluster.root / f"metadata-{node}-replicas"
                 for relative_path, purpose, keyring in (
@@ -3281,22 +3308,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(tmp_path, monkeypatch):
                     ),
                 ):
                     owner = f"{purpose}/{scope}/{catalog_kind}/{catalog_id}/1/{node}"
-                    verified = subprocess.run(
-                        [
-                            binary,
-                            "storage",
-                            "verify-directory-key",
-                            root / relative_path / "directory.key",
-                            owner,
-                            keyring,
-                        ],
-                        capture_output=True,
-                        timeout=10,
-                    )
-                    assert verified.returncode == 0, verified.stderr.decode(
-                        errors="replace"
-                    )
-                    assert json.loads(verified.stdout)["wrapping_key_id"] == "journal"
+                    verify_key(root / relative_path, owner, keyring)
 
             cluster.metadata_procs[0].kill()
             cluster.metadata_procs[0].wait(timeout=10)
@@ -3304,9 +3316,9 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(tmp_path, monkeypatch):
                 cluster._metadata_command(1, recover=True)
             )
 
-            def assert_recovery_rejected(env):
+            def assert_recovery_rejected(env, command=recovery_command):
                 rejected = subprocess.run(
-                    recovery_command,
+                    command,
                     env=env,
                     cwd=REPO_ROOT,
                     capture_output=True,
@@ -3362,20 +3374,29 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(tmp_path, monkeypatch):
             for process in cluster.data_procs:
                 process.wait(timeout=10)
             for node in range(4, 7):
-                journal = (
-                    cluster.root
-                    / f"data-{node}-replicas"
-                    / f"group-{group}"
-                    / f"node-{node}"
-                    / "wal"
-                )
+                root = cluster.root / f"data-{node}-replicas"
+                journal = root / f"group-{group}" / f"node-{node}" / "wal"
                 assert (journal / "directory.key").is_file()
                 assert (journal / "wal.protection").is_file()
-                segments = list((journal / "wal").glob("*.log"))
-                assert segments
-                assert all(
-                    marker.encode() not in path.read_bytes() for path in segments
-                )
+                projection = root / "data-apply-groups" / f"group-{group}"
+                identity = (root / "root_identity.checkpoint").read_bytes()
+                assert identity.startswith(b"AFROOTI1") and len(identity) == 32
+                owner = f"antfly/data-raft/apply/v1/{identity[12:28].hex()}"
+                verify_key(root / "data-apply-store", owner + "/root", data_ring)
+                verify_key(projection, f"{owner}/group-{group}", data_ring)
+                for store in (journal, projection):
+                    segments = list((store / "wal").glob("*.log"))
+                    assert segments
+                    assert all(
+                        marker.encode() not in path.read_bytes() for path in segments
+                    )
+
+            data_command = debuggable_command(cluster._data_command(0))
+            env = {**cluster.process_env, data_keyring: str(wrong_ring)}
+            assert_recovery_rejected(env, data_command)
+            for variable in (data_keyring, snapshot_keyring, snapshot_scope):
+                del env[variable]
+            assert_recovery_rejected(env, data_command)
 
             for index in range(3):
                 cluster.restart_crashed_node(metadata=False, index=index)
