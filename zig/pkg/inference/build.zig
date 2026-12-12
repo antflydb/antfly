@@ -2032,6 +2032,13 @@ pub fn build(b: *std.Build) void {
     install_media_chunks.dependOn(&b.addInstallArtifact(chunk_audio_tests, .{ .dest_sub_path = "media-chunk-audio-tests" }).step);
     install_media_chunks.dependOn(&b.addInstallArtifact(chunk_planning_tests, .{ .dest_sub_path = "media-chunk-planning-tests" }).step);
     install_media_chunks.dependOn(&b.addInstallArtifact(chunk_sampling_tests, .{ .dest_sub_path = "media-chunk-sampling-tests" }).step);
+    // Shot-boundary detection: geometry, windowing and timeline tests always
+    // run; ONNX parity and accelerated-backend checks run when
+    // ANTFLY_TRANSNETV2_MODEL (or the default model path) names the weights.
+    const shot_tests = b.addTest(.{ .root_module = video_model_root, .filters = &.{ "transnetv2", "shot detector", "shot timeline", "model aware media video windows close at shot" } });
+    const run_shot_tests = b.addRunArtifact(shot_tests);
+    run_shot_tests.has_side_effects = true;
+    b.step("test-shot-boundaries", "Qualify native shot-boundary detection, windowing and shot-cut chunk placement").dependOn(&run_shot_tests.step);
     const run_video_model_tests = b.addRunArtifact(video_model_tests);
     // Device availability and producer/consumer lifetimes must be checked on
     // each qualification run, even when the executable itself is cached.

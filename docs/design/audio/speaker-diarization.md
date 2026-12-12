@@ -548,6 +548,26 @@ analysis keeps its current behaviour: if speaker analysis fails, only outputs
 that depend on speakers degrade, and windows fall back to fixed placement for
 the uncovered range, reported in the coverage failures.
 
+**Shot boundaries.** `video_shot_cuts` adds a second boundary source for
+video windows: TransNet V2 (Souček and Lokoč, 2020, MIT) shot transitions.
+It runs natively on the shared `ComputeBackend` operators, so CPU, Metal and
+CUDA run the same forward pass. The (2+1)D dilated convolutions become a spatial
+`conv2d` with the frames as the batch, then a temporal convolution: rows
+shifted by the dilation and concatenated, followed by a pointwise `conv2d`
+with batch norm folded in. Average pooling is a depthwise `conv2d`, and the
+dense head runs as linears. The frame-similarity bands and colour histograms
+are computed on the host. The ONNX export loads directly. Against
+onnxruntime, the largest difference in cut probability is 5e-7, and the test
+allows 1e-3.
+
+Placement follows the speaker-turn rules: a window closes at the first cut at
+least one picture step after its start, otherwise at its limit. Combined with
+turns, the earlier boundary wins. Speakers are stamped only from turns.
+Analysis is incremental. 100-frame windows with a stride of 50 run only until
+every boundary before the window's limit is final. Video read through an
+unbuffered transport keeps fixed placement, as speaker turns do when the
+soundtrack can't be analyzed.
+
 ### Dictation
 
 Two surfaces get live speaker labels (`specs/openapi/inference/api.yaml`):

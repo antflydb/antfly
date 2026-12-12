@@ -352,6 +352,8 @@ pub fn runFromArgs(
         try inference.native_transcribe.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "diarize")) {
         try inference.native_nemotron3_diarization.diarizeMain(allocator, init.io, command_args);
+    } else if (std.mem.eql(u8, command, "shots")) {
+        try inference.native_transnetv2.shotsMain(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "read")) {
         try inference.native_read.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "extract")) {
@@ -870,6 +872,7 @@ fn printUsage(usage_name: []const u8) void {
         \\  run-artifact Run or validate a compiled offline artifact
         \\  transcribe Run native audio transcription from the command line
         \\  diarize    Run native speaker diarization from the command line
+        \\  shots      Run native video shot-boundary detection from the command line
         \\  read      Run image/document reading from the command line
         \\  extract   Run entity extraction or version 2 extraction with --request
         \\  compare   Compare inference backends or implementations
