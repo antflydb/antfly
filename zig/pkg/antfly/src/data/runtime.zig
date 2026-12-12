@@ -17249,9 +17249,8 @@ pub const DataServer = struct {
         const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(deadline, self.dataRaftIo());
         const peers = try remote.acquireControlReadGeneration(.{ .clock = clock, .cancellation = context.cancellation });
         defer peers.release();
-        const target = try self.historyRouteTarget(peers, group, true, observed);
-        const uri = (try peers.nodeUri(alloc, target)) orelse return error.GroupLeaderUnavailable;
-        defer alloc.free(uri);
+        const quepaxa = self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group);
+        const target = if (quepaxa) null else try self.historyRouteTarget(peers, group, true, observed);
         var cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(context.cancellation);
         var lane = try self.acquireDataRaftForwardLaneUntil(group, deadline, .{ .discovery = .cached, .cancellation = &cancellation });
         defer lane.release();
@@ -17259,10 +17258,39 @@ pub const DataServer = struct {
         defer executor.deinit();
         var client = antfly.public_api.ApiHttpClient.init(alloc, executor.executor());
         _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
-        var writer: @import("../api/completion_participant.zig").HttpWriter = .{ .client = &client, .base_uri = uri };
         var hop = forwarding;
         hop.forwards_remaining -= 1;
-        return writer.writer().write(alloc, authority, group, table, req, hop, context);
+        const Writer = @import("../api/completion_participant.zig").HttpWriter;
+        if (target) |node| {
+            const uri = (try peers.nodeUri(alloc, node)) orelse return error.GroupLeaderUnavailable;
+            defer alloc.free(uri);
+            var writer: Writer = .{ .client = &client, .base_uri = uri };
+            return writer.writer().write(alloc, authority, group, table, req, hop, context);
+        }
+
+        const candidates = try peers.readingNodes(alloc, group);
+        defer alloc.free(candidates);
+        var last: anyerror = error.GroupLeaderUnavailable;
+        for (candidates) |node| {
+            try context.ensureActive();
+            const remaining_ms = (deadline -| self.dataRaftMonotonicNs()) / std.time.ns_per_ms;
+            if (remaining_ms == 0) return error.DeadlineExceeded;
+            const uri = (try peers.nodeUri(alloc, node)) orelse continue;
+            defer alloc.free(uri);
+            hop.remaining_ms = @intCast(remaining_ms);
+            var writer: Writer = .{ .client = &client, .base_uri = uri };
+            return writer.writer().write(alloc, authority, group, table, req, hop, context) catch |err| switch (err) {
+                // These errors establish that transport sent no request or
+                // the destination rejected it before proposing. Unknown
+                // outcomes return to the completion coordinator.
+                error.ConnectionRefused, error.DecisionNotProposed, error.LeaderUnavailable, error.StorageReadTemporarilyUnavailable => {
+                    last = err;
+                    continue;
+                },
+                else => return err,
+            };
+        }
+        return last;
     }
 
     pub fn installTestForwardingSnapshot(self: *DataServer, io: std.Io, snapshot: antfly.metadata_api.AdminSnapshot) !void {

@@ -557,6 +557,7 @@ def test_changefeed_recovers_after_losing_durable_commit_reply(
                     time.sleep(delay)
                 return response
 
+            fault.reject_first_completion = cluster.backend == "quepaxa"
             fault.heal_with_lost_reply()
             pending = executor.submit(submit_until_commit)
             wait_until(
@@ -573,7 +574,17 @@ def test_changefeed_recovers_after_losing_durable_commit_reply(
                     f"{fault.transaction_observations}\n"
                     f"{backups._read_log_tail(frontend_log)}\n{cluster.debug_logs()}"
                 )
-            coordinator, _ = fault.accepted_request
+            coordinator, committed = fault.accepted_request
+            if cluster.backend == "quepaxa":
+                rejected_voter, rejected = fault.rejected_completion
+                assert coordinator != rejected_voter
+                assert rejected == committed
+                # The accepted proposal lost its reply. The ingress must
+                # return an unknown outcome once it can no longer prove that
+                # the decision was rejected before proposal.
+                response = pending.result(timeout=25)
+                assert response.status_code == 409, response.text
+                assert response.json()["code"] == "transaction_outcome_unknown"
             interrupted = [frontend, *cluster.data_procs]
             for process in interrupted:
                 process.kill()

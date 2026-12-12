@@ -218,6 +218,8 @@ class OwnerLinkFault:
         self.allow_begin_copy = False
         self.require_durable_decision = False
         self.lose_first_committed_reply = False
+        self.reject_first_completion = False
+        self.rejected_completion = None
         self.transaction_coordinators = {}
         self.committed_decisions = set()
         self.transaction_observations = []
@@ -476,6 +478,18 @@ class OwnerLinkFault:
     def observed(self):
         with self.lock:
             return set(self.hits)
+
+    def reject_before_proposal(self, index, body):
+        with self.lock:
+            if (
+                not self.reject_first_completion
+                or self.rejected_completion is not None
+                or self.window != "completion_commit_reply"
+                or not self.matches(body)
+            ):
+                return False
+            self.rejected_completion = (index, body.copy())
+            return True
 
     def failed_responses(self):
         with self.lock:
@@ -1193,6 +1207,13 @@ def owner_link_fault(request, monkeypatch):
                     fault.observe_request(control)
                 if raft_blocked:
                     fault.raft_seen.set()
+                if is_owner and fault.reject_before_proposal(index, control):
+                    self.send_response(503)
+                    self.send_header("X-Antfly-Raft-Batch-Outcome", "not-proposed-v1")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
                 if raft_blocked or (is_owner and fault.block(index, control)):
                     self.send_response(503)
                     self.send_header("Content-Length", "0")
