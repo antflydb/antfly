@@ -85,7 +85,7 @@ fn mergePromotionDocument(a: std.mem.Allocator, destination: *std.json.Value, so
     while (fields.next()) |field| {
         const name = field.key_ptr.*;
         var incoming = field.value_ptr.*;
-        if (std.mem.eql(u8, name, "aliases")) {
+        if (std.mem.eql(u8, name, "aliases") or std.mem.eql(u8, name, "labels")) {
             try normalizePromotionAliases(a, &incoming);
             if (destination.object.getPtr(name)) |existing| {
                 try normalizePromotionAliases(a, existing);
@@ -417,6 +417,7 @@ fn buildMergeOps(a: std.mem.Allocator, doc_json: []const u8) ![]db_mod.types.Tra
 
     var ops = std.ArrayListUnmanaged(db_mod.types.TransformOp).empty;
 
+    try alias_curation.appendObservedLabels(a, &ops, obj);
     if (obj.get("entity_type")) |v| {
         if (v == .string) try ops.append(a, .{ .op = .set_on_insert, .path = "entity_type", .value_json = try jsonStringAlloc(a, v.string) });
     }
@@ -626,6 +627,7 @@ test "DistributedEntitySink upserts a merge transform per entity" {
     try testing.expectEqualStrings("person/ada_lovelace", fake.keys.items[0]);
     const ops = fake.transforms_json.items[0];
     // Seeds scalar fields only when creating the entity and unions the alias.
+    try testing.expect(std.mem.indexOf(u8, ops, "add_to_set labels=\"person\"") != null);
     try testing.expect(std.mem.indexOf(u8, ops, "set_on_insert entity_type=\"person\"") != null);
     try testing.expect(std.mem.indexOf(u8, ops, "set_on_insert canonical_name=\"Ada Lovelace\"") != null);
     try testing.expect(std.mem.indexOf(u8, ops, "add_to_set aliases=\"Ada Lovelace\"") != null);

@@ -2444,8 +2444,9 @@ pub const StatusSource = struct {
         if (input == .mutate and input.mutate.mutation.action == .comment and !context.setting_admin) return error.Forbidden;
         switch (input) {
             .policy_definition_read => if (!context.setting_admin) return error.Forbidden,
-            .native_memory_create => |request| {
-                if (context.native_service != .memory or !context.setting_admin or request.mutation.kind != .table or request.mutation.action != .create) return error.Forbidden;
+            .native_memory_create, .native_memory_drop => {
+                if (!context.setting_admin) return error.Forbidden;
+                try input.validateNativeMemoryMutation(context.native_service);
             },
             .mutate => |request| {
                 if (request.mutation.native_service != null) return error.Forbidden;
@@ -26757,6 +26758,7 @@ pub const ApiHttpServer = struct {
         const parsed = try std.json.parseFromSlice(?system_catalog.ResolvedTable, alloc, bytes, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const table = parsed.value orelse return error.TableNotFound;
+        if (context.native_service == .memory and table.native_service != .memory) return error.Forbidden;
         if (table_id_out) |out| out.* = table.table_id;
         if (identity.*) |*value| try projectCatalogIdentity(self.alloc, value, logical, table.name);
         return alloc.dupe(u8, table.name);
@@ -26902,6 +26904,12 @@ pub const ApiHttpServer = struct {
             return contextual_operations.jsonWithStatus(status_code, try std.json.Stringify.valueAlloc(self.alloc, .{ .code = @errorName(err), .@"error" = @import("memory.zig").errorMessage(err), .retryable = status_code == 503 or status_code == 429 }, .{}), false);
         };
     }
+    fn checkMemoryTableAccess(self: *ApiHttpServer, a: std.mem.Allocator, request: api_operation.RequestContext, table: []const u8, write: bool) !void {
+        const row_filter = try self.authorizedReadFilter(a, request, table);
+        if (row_filter.len != 0) return error.MemoryRowPolicyUnsupported;
+        if (write) try self.authorizeIntegrityMutations(request, &.{.{ .table_name = table, .writes = &.{.{ .key = "control", .value = "{}" }} }});
+    }
+
     fn executeMemoryServiceInner(self: *ApiHttpServer, space: []const u8, input: @import("memory.zig").Request, borrowed_identity: ?AuthenticatedIdentity, borrowed_context: api_operation.RequestContext) !contextual_operations.OwnedResponse {
         const module = @import("memory.zig");
         try module.memory.types.validateId(space);
@@ -26933,25 +26941,15 @@ pub const ApiHttpServer = struct {
             .curator => .curator,
             .write => if (module.memory.mutates(input.action)) .write else .read,
         };
-        if (input.action == .create) {
-            const config = try std.json.parseFromSliceLeaky(module.memory.types.Config, a, try @import("antfly-json").stringifyValueAlloc(a, input.body), .{ .ignore_unknown_fields = false });
-            try config.validate();
-            if (identity) |value| if (!permissionsAllow(value.permissions, .table, logical, .admin)) return error.Forbidden;
-            const physical = if (self.source.vtable.system_catalog != null) try self.catalogStorageNameAlloc(a) else logical;
-            const create: tables_api.CreateTableRequest = .{ .num_shards = 1 };
-            var created = true;
-            self.createNativeMemoryTable(a, request, logical, physical, create) catch |err| switch (err) {
-                error.TableAlreadyExists, error.CatalogAlreadyExists, error.AlreadyExists, error.ObjectAlreadyExists => created = false,
-                else => return err,
-            };
-            if (created) _ = self.materializeCommittedTableCreate(a, physical, create);
-        }
         var table_id: ?u64 = null;
-        const table = try self.resolveCatalogKeyAlloc(a, request, logical, &identity, &table_id);
+        const table = self.resolveCatalogKeyAlloc(a, request, logical, &identity, &table_id) catch |err| blk: {
+            if (err != error.TableNotFound or input.action != .create) return err;
+            if (identity) |value| if (!permissionsAllow(value.permissions, .table, logical, .admin)) return error.Forbidden;
+            const physical = try self.catalogStorageNameAlloc(a);
+            if (identity) |*value| try projectCatalogIdentity(self.alloc, value, logical, physical);
+            break :blk physical;
+        };
         if (identity) |value| if (!permissionsAllow(value.permissions, .table, table, required)) return error.Forbidden;
-        const row_filter = try self.authorizedReadFilter(a, request, table);
-        if (row_filter.len != 0) return error.MemoryRowPolicyUnsupported;
-        if (module.memory.mutates(input.action)) try self.authorizeIntegrityMutations(request, &.{.{ .table_name = table, .writes = &.{.{ .key = "control", .value = "{}" }} }});
         const Check = struct {
             fn call(ptr: *anyopaque) !void {
                 try (@as(*api_operation.RequestContext, @ptrCast(@alignCast(ptr)))).ensureActive();
@@ -26973,7 +26971,9 @@ pub const ApiHttpServer = struct {
             break :blk try a.dupe(u8, &std.fmt.bytesToHex(mac, .lower));
         } else "";
         var publication: MemoryPublicationAuthority = .{ .server = self, .alloc = a, .executor = executor, .signature = signature, .payload = grant_payload, .logical = logical, .table = table, .identity = &identity, .request = &request, .required = required };
+        var rejection: ?module.memory.Rejection = null;
         const context: module.memory.Context = .{
+            .rejection = &rejection,
             .branch = input.branch,
             .table_id = table_id orelse 0,
             .grant_ptr = &publication,
@@ -26996,7 +26996,36 @@ pub const ApiHttpServer = struct {
             .check_fn = Check.call,
         };
         var resources: MemoryResourceReader = .{ .server = self, .identity = &identity, .database = input.database, .request = request };
-        var adapter: module.engine.Routed = .{ .table = table, .reads = self.table_reads orelse return error.MemoryCapabilityUnavailable, .writes = self.table_writes orelse return error.MemoryCapabilityUnavailable, .index_catalog = self.memoryIndexCatalog(), .context = context, .request = request, .resource_ptr = &resources, .resource_fn = MemoryResourceReader.read };
+        var adapter: module.engine.Routed = .{ .entropy_io = self.inferenceIo(), .table = table, .reads = self.table_reads orelse return error.MemoryCapabilityUnavailable, .writes = self.table_writes orelse return error.MemoryCapabilityUnavailable, .index_catalog = self.memoryIndexCatalog(), .context = context, .request = request, .resource_ptr = &resources, .resource_fn = MemoryResourceReader.read };
+        if (input.delete_space) {
+            try self.checkMemoryTableAccess(a, request, table, true);
+            if (input.action != .configure) return error.Forbidden;
+            const Delete = struct { expected_revision: u64, table_id: u64 };
+            const deletion = try std.json.parseFromSliceLeaky(Delete, a, try @import("antfly-json").stringifyValueAlloc(a, input.body), .{});
+            try context.requireGrant(.admin);
+            const target = try system_catalog.Target.parse(logical);
+            var catalog_request = request;
+            catalog_request.setting_admin = true;
+            var drop: @import("../system_catalog/server_call.zig").Call = .{ .native_memory_drop = .{
+                .prepare = true,
+                .request = .{ .mutation = .{ .action = .drop, .kind = .table, .database = target.database, .namespace = target.namespace, .name = target.table, .expected_resource_id = deletion.table_id } },
+            } };
+            // Check that the current metadata owner accepts native deletion
+            // before marking the space unavailable to ordinary callers.
+            a.free(self.source.systemCatalog(a, catalog_request, drop) catch |err| switch (err) {
+                error.CatalogGenerationChanged => return error.MemorySpaceBindingChanged,
+                else => return err,
+            });
+            const service = module.memory.Service{ .backend = adapter.backend(), .context = context };
+            try service.beginDelete(a, deletion.expected_revision, deletion.table_id);
+            try context.finish();
+            drop.native_memory_drop.prepare = false;
+            a.free(self.source.systemCatalog(a, catalog_request, drop) catch |err| switch (err) {
+                error.CatalogGenerationChanged => return error.MemorySpaceBindingChanged,
+                else => return err,
+            });
+            return contextual_operations.jsonWithStatus(200, try self.alloc.dupe(u8, "{\"deleted\":true}"), false);
+        }
         const models = @import("antfly_local_sources").memory_models;
         const Runtime = @import("antfly_local_sources").asset_producer_runtime.Runtime;
         const connections = if (self.cfg.node_config) |config| &config.connections else null;
@@ -27004,7 +27033,39 @@ pub const ApiHttpServer = struct {
         const runtime = try Runtime.createOwned(a, self.inferenceIo(), .{ .provider_runtime = &self.embedding_provider_runtime, .inference_connections = connections, .attribution_principal = attribution_principal, .attribution_metadata_json = attribution_metadata_json, .inference_api_key = self.cfg.inference_api_key, .antfly_provider = self.antfly_provider, .inference_api_url = self.configuredInferenceAPIURL(), .secret_store = self.cfg.secret_store, .source_table = table });
         defer runtime.deinit();
         var bridge: models.Bridge = .{ .base = adapter.backend(), .producer = runtime.producer().withInvocationContext(.{ .io = self.inferenceIo(), .deadline_ns = request.deadline_ns, .cancellation = request.cancellation }), .alloc = a, .embedding_options = .{ .inference_connections = connections, .attribution_principal = attribution_principal, .attribution_metadata_json = attribution_metadata_json, .inference_api_key = self.cfg.inference_api_key, .antfly_provider = self.antfly_provider, .io = self.inferenceIo(), .bounded_http_request = true, .deadline_ns = request.deadline_ns, .cancellation = request.cancellation, .secret_store = self.cfg.secret_store, .inference_api_url = self.configuredInferenceAPIURL(), .source_table = table } };
-        const result = try (module.memory.Service{ .backend = bridge.backend(), .context = context }).execute(self.alloc, input.action, input.id, try @import("antfly-json").stringifyValueAlloc(a, input.body), input.idempotency_key);
+        var service = module.memory.Service{ .backend = bridge.backend(), .context = context };
+        if (input.action == .create and table_id == null) {
+            try context.requireGrant(.admin);
+            const config = try std.json.parseFromSliceLeaky(module.memory.types.Config, a, try @import("antfly-json").stringifyValueAlloc(a, input.body), .{});
+            _ = try service.validate(a, config, false);
+            try module.memory.screenIdentity(a, input.idempotency_key);
+            try context.finish();
+            const create: tables_api.CreateTableRequest = .{ .num_shards = 1 };
+            self.createNativeMemoryTable(a, request, logical, table, create) catch |err| switch (err) {
+                // A concurrent provisioner may not have written the control
+                // row or idempotency receipt yet. Retry through the binding.
+                error.TableAlreadyExists, error.CatalogAlreadyExists, error.AlreadyExists, error.ObjectAlreadyExists => return error.MemoryCommitPending,
+                else => return err,
+            };
+            _ = self.materializeCommittedTableCreate(a, table, create);
+            const bound = try self.resolveCatalogKeyAlloc(a, request, logical, &identity, &table_id);
+            if (!std.mem.eql(u8, table, bound)) return error.MemorySpaceBindingChanged;
+            service.context.table_id = table_id orelse return error.MemorySpaceBindingChanged;
+            adapter.context.table_id = service.context.table_id;
+        }
+        try self.checkMemoryTableAccess(a, request, table, module.memory.mutates(input.action));
+        const result = service.execute(self.alloc, input.action, input.id, try @import("antfly-json").stringifyValueAlloc(a, input.body), input.idempotency_key) catch |err| {
+            if (err == error.MemorySecretDetected) if (rejection) |detail| {
+                return contextual_operations.jsonWithStatus(400, try std.json.Stringify.valueAlloc(self.alloc, .{
+                    .code = @errorName(err),
+                    .@"error" = module.errorMessage(err),
+                    .retryable = false,
+                    .evidence_id = detail.id[0..detail.len],
+                    .detector = detail.category,
+                }, .{}), false);
+            };
+            return err;
+        };
         return contextual_operations.jsonWithStatus(if (input.action == .create) 201 else 200, result, false);
     }
 
@@ -28159,6 +28220,8 @@ pub const ApiHttpServer = struct {
             ),
             error.UnsupportedQueryRequest => if (queryBodyHasSortPageControls(self.alloc, body))
                 try contextualUnsupportedExactSortResponse(self.alloc)
+            else if (try public_table_http.unsupportedMatchBody(self.alloc, body)) |diagnostic|
+                contextual_operations.jsonWithStatus(422, diagnostic, false)
             else
                 try contextualUnsupportedQueryResponse(self.alloc),
             error.UnsupportedHierarchyGrouping => try contextualUnsupportedHierarchyGroupingResponse(self.alloc),

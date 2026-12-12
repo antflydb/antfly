@@ -23,6 +23,7 @@ class MemoryObservationRequest:
     """
     Attributes:
         evidence (list[MemoryEvidence]):
+        recorded_at (int | None | Unset):
         scoped_evidence_ids (bool | Unset):  Default: False.
         origin (MemoryObservationRequestOriginType0 | None | Unset):
         context_evidence_ids (list[str] | Unset):
@@ -32,6 +33,7 @@ class MemoryObservationRequest:
     """
 
     evidence: list[MemoryEvidence]
+    recorded_at: int | None | Unset = UNSET
     scoped_evidence_ids: bool | Unset = False
     origin: MemoryObservationRequestOriginType0 | None | Unset = UNSET
     context_evidence_ids: list[str] | Unset = UNSET
@@ -46,6 +48,12 @@ class MemoryObservationRequest:
         for evidence_item_data in self.evidence:
             evidence_item = evidence_item_data.to_dict()
             evidence.append(evidence_item)
+
+        recorded_at: int | None | Unset
+        if isinstance(self.recorded_at, Unset):
+            recorded_at = UNSET
+        else:
+            recorded_at = self.recorded_at
 
         scoped_evidence_ids = self.scoped_evidence_ids
 
@@ -89,6 +97,8 @@ class MemoryObservationRequest:
                 "evidence": evidence,
             }
         )
+        if recorded_at is not UNSET:
+            field_dict["recorded_at"] = recorded_at
         if scoped_evidence_ids is not UNSET:
             field_dict["scoped_evidence_ids"] = scoped_evidence_ids
         if origin is not UNSET:
@@ -119,6 +129,15 @@ class MemoryObservationRequest:
             evidence_item = MemoryEvidence.from_dict(evidence_item_data)
 
             evidence.append(evidence_item)
+
+        def _parse_recorded_at(data: object) -> int | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            return cast(int | None | Unset, data)
+
+        recorded_at = _parse_recorded_at(d.pop("recorded_at", UNSET))
 
         scoped_evidence_ids = d.pop("scoped_evidence_ids", UNSET)
 
@@ -170,6 +189,7 @@ class MemoryObservationRequest:
 
         memory_observation_request = cls(
             evidence=evidence,
+            recorded_at=recorded_at,
             scoped_evidence_ids=scoped_evidence_ids,
             origin=origin,
             context_evidence_ids=context_evidence_ids,

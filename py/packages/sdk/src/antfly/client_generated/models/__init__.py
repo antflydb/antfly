@@ -912,6 +912,7 @@ from .graph_index_stats import GraphIndexStats
 from .graph_index_stats_algebraic_graph import GraphIndexStatsAlgebraicGraph
 from .graph_index_stats_algebraic_graph_traversal import GraphIndexStatsAlgebraicGraphTraversal
 from .graph_index_stats_async_indexing import GraphIndexStatsAsyncIndexing
+from .graph_index_stats_dropped_relations import GraphIndexStatsDroppedRelations
 from .graph_index_stats_edge_types import GraphIndexStatsEdgeTypes
 from .graph_index_stats_index_type import GraphIndexStatsIndexType
 from .graph_index_stats_promotion import GraphIndexStatsPromotion
@@ -1405,6 +1406,7 @@ from .linkup_search_config_output_type import LinkupSearchConfigOutputType
 from .linkup_search_config_provider import LinkupSearchConfigProvider
 from .list_chat_gpt_models_response_200 import ListChatGPTModelsResponse200
 from .list_document_artifact_manifests_detail import ListDocumentArtifactManifestsDetail
+from .list_memories_lifecycle import ListMemoriesLifecycle
 from .list_namespace_table_privacy_findings_response_403 import ListNamespaceTablePrivacyFindingsResponse403
 from .list_namespace_table_privacy_findings_response_412 import ListNamespaceTablePrivacyFindingsResponse412
 from .list_namespace_table_privacy_findings_response_422 import ListNamespaceTablePrivacyFindingsResponse422
@@ -1461,6 +1463,13 @@ from .memory_assertion_evidence_item_span_type_0 import MemoryAssertionEvidenceI
 from .memory_assertion_kind import MemoryAssertionKind
 from .memory_assertion_modality import MemoryAssertionModality
 from .memory_assertion_request import MemoryAssertionRequest
+from .memory_assertion_request_append_support_type_0 import MemoryAssertionRequestAppendSupportType0
+from .memory_assertion_request_append_support_type_0_evidence_item import (
+    MemoryAssertionRequestAppendSupportType0EvidenceItem,
+)
+from .memory_assertion_request_append_support_type_0_evidence_item_span_type_0 import (
+    MemoryAssertionRequestAppendSupportType0EvidenceItemSpanType0,
+)
 from .memory_assertion_role import MemoryAssertionRole
 from .memory_assertion_stability import MemoryAssertionStability
 from .memory_assertion_support_sets_item import MemoryAssertionSupportSetsItem
@@ -1489,6 +1498,8 @@ from .memory_correction_lifecycle import MemoryCorrectionLifecycle
 from .memory_correction_stability import MemoryCorrectionStability
 from .memory_count import MemoryCount
 from .memory_create_space_request import MemoryCreateSpaceRequest
+from .memory_delete_space_request import MemoryDeleteSpaceRequest
+from .memory_delete_space_result import MemoryDeleteSpaceResult
 from .memory_embedding_batch import MemoryEmbeddingBatch
 from .memory_embedding_batch_items_item import MemoryEmbeddingBatchItemsItem
 from .memory_embedding_batch_model import MemoryEmbeddingBatchModel
@@ -1777,6 +1788,11 @@ from .memory_intake_screening_custom_rules_item import MemoryIntakeScreeningCust
 from .memory_intake_screening_custom_rules_item_alphabet import MemoryIntakeScreeningCustomRulesItemAlphabet
 from .memory_intake_screening_mode import MemoryIntakeScreeningMode
 from .memory_intake_screening_report import MemoryIntakeScreeningReport
+from .memory_join_request import MemoryJoinRequest
+from .memory_join_request_query import MemoryJoinRequestQuery
+from .memory_join_result import MemoryJoinResult
+from .memory_join_result_matches_item import MemoryJoinResultMatchesItem
+from .memory_join_result_result import MemoryJoinResultResult
 from .memory_lineage_checkpoint_request import MemoryLineageCheckpointRequest
 from .memory_lineage_fork import MemoryLineageFork
 from .memory_lineage_fork_visibility import MemoryLineageForkVisibility
@@ -1825,6 +1841,7 @@ from .memory_recall_request import MemoryRecallRequest
 from .memory_recall_request_embedding_model_type_0 import MemoryRecallRequestEmbeddingModelType0
 from .memory_recall_request_graph_type_0 import MemoryRecallRequestGraphType0
 from .memory_recall_request_kind import MemoryRecallRequestKind
+from .memory_recall_request_lifecycle import MemoryRecallRequestLifecycle
 from .memory_recall_request_missing_relationship import MemoryRecallRequestMissingRelationship
 from .memory_recall_request_relationship import MemoryRecallRequestRelationship
 from .memory_recall_result import MemoryRecallResult
@@ -3788,6 +3805,7 @@ __all__ = (
     "GraphIndexStatsAlgebraicGraph",
     "GraphIndexStatsAlgebraicGraphTraversal",
     "GraphIndexStatsAsyncIndexing",
+    "GraphIndexStatsDroppedRelations",
     "GraphIndexStatsEdgeTypes",
     "GraphIndexStatsIndexType",
     "GraphIndexStatsPromotion",
@@ -4281,6 +4299,7 @@ __all__ = (
     "LinkupSearchConfigProvider",
     "ListChatGPTModelsResponse200",
     "ListDocumentArtifactManifestsDetail",
+    "ListMemoriesLifecycle",
     "ListNamespaceTablePrivacyFindingsResponse403",
     "ListNamespaceTablePrivacyFindingsResponse412",
     "ListNamespaceTablePrivacyFindingsResponse422",
@@ -4337,6 +4356,9 @@ __all__ = (
     "MemoryAssertionKind",
     "MemoryAssertionModality",
     "MemoryAssertionRequest",
+    "MemoryAssertionRequestAppendSupportType0",
+    "MemoryAssertionRequestAppendSupportType0EvidenceItem",
+    "MemoryAssertionRequestAppendSupportType0EvidenceItemSpanType0",
     "MemoryAssertionRole",
     "MemoryAssertionStability",
     "MemoryAssertionSupportSetsItem",
@@ -4363,6 +4385,8 @@ __all__ = (
     "MemoryCorrectionStability",
     "MemoryCount",
     "MemoryCreateSpaceRequest",
+    "MemoryDeleteSpaceRequest",
+    "MemoryDeleteSpaceResult",
     "MemoryEmbeddingBatch",
     "MemoryEmbeddingBatchItemsItem",
     "MemoryEmbeddingBatchModel",
@@ -4573,6 +4597,11 @@ __all__ = (
     "MemoryIntakeScreeningCustomRulesItemAlphabet",
     "MemoryIntakeScreeningMode",
     "MemoryIntakeScreeningReport",
+    "MemoryJoinRequest",
+    "MemoryJoinRequestQuery",
+    "MemoryJoinResult",
+    "MemoryJoinResultMatchesItem",
+    "MemoryJoinResultResult",
     "MemoryLineageCheckpointRequest",
     "MemoryLineageFork",
     "MemoryLineageForkVisibility",
@@ -4607,6 +4636,7 @@ __all__ = (
     "MemoryRecallRequestEmbeddingModelType0",
     "MemoryRecallRequestGraphType0",
     "MemoryRecallRequestKind",
+    "MemoryRecallRequestLifecycle",
     "MemoryRecallRequestMissingRelationship",
     "MemoryRecallRequestRelationship",
     "MemoryRecallResult",
