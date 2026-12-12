@@ -32790,6 +32790,16 @@ fn prepareOrderedGraphPublications(runtime: *EnrichmentRuntime, alloc: Allocator
         defer alloc.free(logical);
         try materializeGraphAssetForRuntime(context, request, value, logical, &window, null);
     } else try materializeGraphAssetDeleteForRuntime(context, request, &window, null);
+    for (context.catalog.entries) |entry| {
+        if (!entry.drops.any()) continue;
+        // Keep the snapshot planner independent of the primary writer. Pin
+        // the open generation only while publishing operational telemetry.
+        if (!runtime.index_manager.tryAcquireCatalogRead()) continue;
+        defer runtime.index_manager.releaseCatalogRead();
+        if (runtime.index_manager.graphIndex(entry.config.name)) |live| {
+            if (live.config.coverage_generation == entry.config.coverage_generation) live.recordDrops(entry.drops);
+        }
+    }
     // Own the bytes and receipt keys before closing the snapshot. Queue
     // admission must run after the graph planning state is released.
     try encoded.ensureTotalCapacity(alloc, context.commands.items.len);
@@ -32993,8 +33003,13 @@ fn prepareGraphAssetForRuntime(
         const source = runtime.index_manager.graphArtifactSourceForArtifact(graph_entry.config.name, artifact_name) orelse continue;
 
         const edge_limit = graph_asset_state.effectiveEdgeLimit(graph_entry.max_edges_per_document);
-        var graph_writes = try runtimeGraphWritesWithResolutionsAlloc(runtime.alloc, graph_entry.config.name, request.doc_key, value, source, request.content_type, raw_doc, endpoint_resolutions, graph_asset_state.hard_max_relation_items_per_artifact);
+        var drops: types.GraphRelationDrops = .{};
+        var graph_writes = try runtimeGraphWritesWithResolutionsAlloc(runtime.alloc, graph_entry.config.name, request.doc_key, value, source, request.content_type, raw_doc, endpoint_resolutions, graph_asset_state.hard_max_relation_items_per_artifact, &drops);
         defer runtimeFreeGraphWrites(runtime.alloc, graph_writes);
+        if (drops.any()) {
+            const entry = runtime.index_manager.graphIndex(graph_entry.config.name) orelse return error.IndexNotFound;
+            entry.recordDrops(drops);
+        }
         if (comptime @hasDecl(@typeInfo(@TypeOf(runtime)).pointer.child, "getResolutionAlloc")) {
             if (source.mention_edge_type.len > 0) for (runtime.index_manager.resolvers.items) |*cfg| {
                 if (!std.mem.eql(u8, cfg.source_artifact, artifact_name)) continue;
@@ -33922,7 +33937,7 @@ fn runtimeGraphWritesFromArtifactValueAlloc(
     raw_doc: ?[]const u8,
     edge_limit: usize,
 ) ![]types.GraphEdgeWrite {
-    return runtimeGraphWritesWithResolutionsAlloc(alloc, index_name, doc_key, raw, source, artifact_content_type, raw_doc, null, edge_limit);
+    return runtimeGraphWritesWithResolutionsAlloc(alloc, index_name, doc_key, raw, source, artifact_content_type, raw_doc, null, edge_limit, null);
 }
 
 fn runtimeGraphWritesWithResolutionsAlloc(
@@ -33935,6 +33950,7 @@ fn runtimeGraphWritesWithResolutionsAlloc(
     raw_doc: ?[]const u8,
     endpoint_resolutions: ?[]const u8,
     edge_limit: usize,
+    drops: ?*types.GraphRelationDrops,
 ) ![]types.GraphEdgeWrite {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .parse_numbers = false });
     defer parsed.deinit();
@@ -33949,25 +33965,8 @@ fn runtimeGraphWritesWithResolutionsAlloc(
     defer if (parsed_doc) |*doc| doc.deinit();
     const doc_value: ?std.json.Value = if (parsed_doc) |doc| doc.value else null;
 
-    var writes = std.ArrayListUnmanaged(types.GraphEdgeWrite).empty;
-    errdefer {
-        for (writes.items) |write| runtimeFreeGraphWriteFields(alloc, write);
-        writes.deinit(alloc);
-    }
-
-    switch (source.format) {
-        .extraction_relation => try runtimeAppendRelationItemsFromPath(alloc, &writes, index_name, doc_key, doc_value, parsed.value, source.path, source.mapping, source.artifact_name, artifact_content_type, parsed.value, edge_limit),
-        .extraction_graph => {
-            if (source.path.len > 0) {
-                try runtimeAppendRelationItemsFromPath(alloc, &writes, index_name, doc_key, doc_value, parsed.value, source.path, source.mapping, source.artifact_name, artifact_content_type, parsed.value, edge_limit);
-            } else if (parsed.value == .object) {
-                if (parsed.value.object.get("relations")) |relations| try runtimeAppendRelationValueItems(alloc, &writes, index_name, doc_key, doc_value, relations, source.mapping, source.artifact_name, artifact_content_type, parsed.value, edge_limit);
-                if (parsed.value.object.get("edges")) |edges| try runtimeAppendRelationValueItems(alloc, &writes, index_name, doc_key, doc_value, edges, source.mapping, source.artifact_name, artifact_content_type, parsed.value, edge_limit);
-            }
-        },
-    }
-
-    return try writes.toOwnedSlice(alloc);
+    var ignored: types.GraphRelationDrops = .{};
+    return @import("../graph_restore_materialization.zig").renderAll(alloc, index_name, doc_key, parsed.value, source, artifact_content_type, doc_value, edge_limit, drops orelse &ignored);
 }
 
 fn runtimeFreeGraphWrites(alloc: Allocator, writes: []types.GraphEdgeWrite) void {
@@ -34055,94 +34054,6 @@ test "enrichment runtime graph materializer rejects non-finite mapped weights" {
     try std.testing.expectError(error.InvalidGraphEdges, processPlannedAsset(runtime, request, &.{dependent}, &queued, &sources, &window));
     try std.testing.expectEqual(fingerprint, runtime.active_failure_fingerprint);
     try std.testing.expectEqual(@as(u32, 0), runtime.consecutive_retry_count);
-}
-
-fn runtimeAppendRelationItemsFromPath(
-    alloc: Allocator,
-    writes: *std.ArrayListUnmanaged(types.GraphEdgeWrite),
-    index_name: []const u8,
-    doc_key: []const u8,
-    doc_value: ?std.json.Value,
-    root: std.json.Value,
-    path: []const u8,
-    mapping: index_manager_mod.GraphArtifactMapping,
-    artifact_name: []const u8,
-    artifact_content_type: []const u8,
-    artifact_value: std.json.Value,
-    edge_limit: usize,
-) !void {
-    if (path.len == 0 or std.mem.eql(u8, path, "$")) return runtimeAppendRelationValueItems(alloc, writes, index_name, doc_key, doc_value, root, mapping, artifact_name, artifact_content_type, artifact_value, edge_limit);
-    const selected = runtimeSelectGraphArtifactPath(root, path) orelse return;
-    try runtimeAppendRelationValueItems(alloc, writes, index_name, doc_key, doc_value, selected, mapping, artifact_name, artifact_content_type, artifact_value, edge_limit);
-}
-
-fn runtimeSelectGraphArtifactPath(root: std.json.Value, path: []const u8) ?std.json.Value {
-    var trimmed = path;
-    if (std.mem.startsWith(u8, trimmed, "$.")) trimmed = trimmed[2..];
-    if (std.mem.endsWith(u8, trimmed, "[*]")) trimmed = trimmed[0 .. trimmed.len - 3];
-    if (trimmed.len == 0) return root;
-
-    var current = root;
-    var parts = std.mem.splitScalar(u8, trimmed, '.');
-    while (parts.next()) |part| {
-        if (part.len == 0) return null;
-        if (current != .object) return null;
-        current = current.object.get(part) orelse return null;
-    }
-    return current;
-}
-
-fn runtimeAppendRelationValueItems(
-    alloc: Allocator,
-    writes: *std.ArrayListUnmanaged(types.GraphEdgeWrite),
-    index_name: []const u8,
-    doc_key: []const u8,
-    doc_value: ?std.json.Value,
-    value: std.json.Value,
-    mapping: index_manager_mod.GraphArtifactMapping,
-    artifact_name: []const u8,
-    artifact_content_type: []const u8,
-    artifact_value: std.json.Value,
-    edge_limit: usize,
-) !void {
-    if (value == .array) {
-        for (value.array.items, 0..) |item, i| try runtimeAppendRelationItem(alloc, writes, index_name, doc_key, doc_value, item, i, mapping, artifact_name, artifact_content_type, artifact_value, edge_limit);
-    } else {
-        try runtimeAppendRelationItem(alloc, writes, index_name, doc_key, doc_value, value, 0, mapping, artifact_name, artifact_content_type, artifact_value, edge_limit);
-    }
-}
-
-fn runtimeAppendRelationItem(
-    alloc: Allocator,
-    writes: *std.ArrayListUnmanaged(types.GraphEdgeWrite),
-    index_name: []const u8,
-    doc_key: []const u8,
-    doc_value: ?std.json.Value,
-    item: std.json.Value,
-    item_index: usize,
-    mapping: index_manager_mod.GraphArtifactMapping,
-    artifact_name: []const u8,
-    artifact_content_type: []const u8,
-    artifact_value: std.json.Value,
-    edge_limit: usize,
-) !void {
-    // Replay and recovery must interpret extraction endpoints identically.
-    // In particular, an unresolved source belongs to the producer document
-    // when no resolver is configured, rather than silently dropping its edge.
-    try @import("../graph_restore_materialization.zig").appendRelationItem(
-        alloc,
-        writes,
-        index_name,
-        doc_key,
-        doc_value,
-        item,
-        item_index,
-        mapping,
-        artifact_name,
-        artifact_content_type,
-        artifact_value,
-        edge_limit,
-    );
 }
 
 fn sameChunkedDenseBatchKey(
@@ -53881,12 +53792,12 @@ test "capi graph replay injects canonical endpoints and isolates malformed resol
     const a = std.testing.allocator;
     const raw = "{\"entities\":[{\"id\":\"e0\",\"label\":\"concept\",\"text\":\"Alias\"},{\"id\":\"e1\",\"label\":\"concept\",\"text\":\"Parent\"}],\"relations\":[{\"type\":\"is_a\",\"source\":\"e0\",\"target\":\"e1\"}]}";
     const source = index_manager_mod.GraphArtifactSource{ .artifact_name = @constCast("kg"), .format = .extraction_graph, .mention_edge_type = @constCast("mentions") };
-    const writes = try runtimeGraphWritesWithResolutionsAlloc(a, "knowledge", "claim", raw, source, "application/json", null, "{\"e0\":{\"key\":\"concept/canonical\",\"table\":\"entities\"},\"e1\":{\"key\":\"concept/parent\",\"table\":\"entities\"}}", 10);
+    const writes = try runtimeGraphWritesWithResolutionsAlloc(a, "knowledge", "claim", raw, source, "application/json", null, "{\"e0\":{\"key\":\"concept/canonical\",\"table\":\"entities\"},\"e1\":{\"key\":\"concept/parent\",\"table\":\"entities\"}}", 10, null);
     defer runtimeFreeGraphWrites(a, writes);
     try std.testing.expectEqual(@as(usize, 1), writes.len);
     try std.testing.expectEqualStrings("concept/canonical", writes[0].source);
     try std.testing.expectEqualStrings("concept/parent", writes[0].target);
-    const malformed = try runtimeGraphWritesWithResolutionsAlloc(a, "knowledge", "claim", raw, source, "application/json", null, "{", 10);
+    const malformed = try runtimeGraphWritesWithResolutionsAlloc(a, "knowledge", "claim", raw, source, "application/json", null, "{", 10, null);
     defer runtimeFreeGraphWrites(a, malformed);
     // No inferred/fallback edge may be substituted for missing canonical refs.
     try std.testing.expectEqual(@as(usize, 0), malformed.len);

@@ -160,7 +160,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         const PrecomputedCoverageOutcome = execution_resources.PrecomputedCoverageOutcome;
         const StoreWritePositions = execution_resources.StoreWritePositions;
         const appendJsonString = D.appendJsonString;
-        const appendRelationItem = D.appendRelationItem;
         const artifact_repair_completion_state_len = D.artifact_repair_completion_state_len;
         const artifact_repair_summary_dirty_marker = D.artifact_repair_summary_dirty_marker;
         const chunkPayloadTextAlloc = D.chunkPayloadTextAlloc;
@@ -2935,45 +2934,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             });
             key_owned = false;
             payload_owned = false;
-        }
-
-        pub fn appendRelationItemsFromPath(
-            alloc: Allocator,
-            writes: *std.ArrayListUnmanaged(types.GraphEdgeWrite),
-            index_name: []const u8,
-            doc_key: []const u8,
-            doc_value: ?std.json.Value,
-            root: std.json.Value,
-            path: []const u8,
-            mapping: index_manager_mod.GraphArtifactMapping,
-            artifact_name: []const u8,
-            artifact_content_type: []const u8,
-            artifact_value: std.json.Value,
-            edge_limit: usize,
-        ) !void {
-            if (path.len == 0 or std.mem.eql(u8, path, "$")) return appendRelationValueItems(alloc, writes, index_name, doc_key, doc_value, root, mapping, artifact_name, artifact_content_type, artifact_value, edge_limit);
-            const selected = selectGraphArtifactPath(root, path) orelse return;
-            try appendRelationValueItems(alloc, writes, index_name, doc_key, doc_value, selected, mapping, artifact_name, artifact_content_type, artifact_value, edge_limit);
-        }
-
-        pub fn appendRelationValueItems(
-            alloc: Allocator,
-            writes: *std.ArrayListUnmanaged(types.GraphEdgeWrite),
-            index_name: []const u8,
-            doc_key: []const u8,
-            doc_value: ?std.json.Value,
-            value: std.json.Value,
-            mapping: index_manager_mod.GraphArtifactMapping,
-            artifact_name: []const u8,
-            artifact_content_type: []const u8,
-            artifact_value: std.json.Value,
-            edge_limit: usize,
-        ) !void {
-            if (value == .array) {
-                for (value.array.items, 0..) |item, i| try appendRelationItem(alloc, writes, index_name, doc_key, doc_value, item, i, mapping, artifact_name, artifact_content_type, artifact_value, edge_limit);
-            } else {
-                try appendRelationItem(alloc, writes, index_name, doc_key, doc_value, value, 0, mapping, artifact_name, artifact_content_type, artifact_value, edge_limit);
-            }
         }
 
         pub fn appendRetiredDirectGraphTtlDueDeletes(
@@ -11890,25 +11850,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer if (parsed_doc) |*doc| doc.deinit();
             const doc_value: ?std.json.Value = if (parsed_doc) |doc| doc.value else null;
 
-            var writes = std.ArrayListUnmanaged(types.GraphEdgeWrite).empty;
-            errdefer {
-                for (writes.items) |write| freeGraphWriteFields(alloc, write);
-                writes.deinit(alloc);
-            }
-
-            switch (source.format) {
-                .extraction_relation => try appendRelationItemsFromPath(alloc, &writes, index_name, doc_key, doc_value, parsed.value, source.path, source.mapping, source.artifact_name, artifact_content_type, parsed.value, edge_limit),
-                .extraction_graph => {
-                    if (source.path.len > 0) {
-                        try appendRelationItemsFromPath(alloc, &writes, index_name, doc_key, doc_value, parsed.value, source.path, source.mapping, source.artifact_name, artifact_content_type, parsed.value, edge_limit);
-                    } else if (parsed.value == .object) {
-                        if (parsed.value.object.get("relations")) |relations| try appendRelationValueItems(alloc, &writes, index_name, doc_key, doc_value, relations, source.mapping, source.artifact_name, artifact_content_type, parsed.value, edge_limit);
-                        if (parsed.value.object.get("edges")) |edges| try appendRelationValueItems(alloc, &writes, index_name, doc_key, doc_value, edges, source.mapping, source.artifact_name, artifact_content_type, parsed.value, edge_limit);
-                    }
-                },
-            }
-
-            return try writes.toOwnedSlice(alloc);
+            var drops: types.GraphRelationDrops = .{};
+            return @import("graph_restore_materialization.zig").renderAll(alloc, index_name, doc_key, parsed.value, source, artifact_content_type, doc_value, edge_limit, &drops);
         }
 
         pub fn hexBytesAlloc(alloc: Allocator, bytes: []const u8) ![]u8 {
@@ -12604,12 +12547,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var parsed_document = if (raw_doc) |value| try std.json.parseFromSlice(std.json.Value, alloc, value, .{ .parse_numbers = false }) else null;
             defer if (parsed_document) |*document| document.deinit();
 
+            const renderer = @import("graph_restore_materialization.zig");
+            var lookup: renderer.MentionLookup = .{};
+            defer lookup.deinit(alloc);
+            var drops: types.GraphRelationDrops = .{};
             var item_offset: usize = 0;
             var segment_index: usize = 0;
             var key_count: usize = 0;
             var manifest_bytes: usize = 0;
             while (true) {
-                const page = graphWritesFromArtifactParsedPageAlloc(
+                const page = renderer.renderPage(
                     alloc,
                     index_name,
                     artifact_ref.document_id,
@@ -12621,6 +12568,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     2048,
                     4 * 1024 * 1024,
                     options.max_relation_items,
+                    &lookup,
+                    true,
                 ) catch |err| switch (err) {
                     error.OutOfMemory, error.ResourceLimitExceeded => return err,
                     else => return error.InvalidGraphArtifact,
@@ -12706,8 +12655,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     &.{},
                 );
 
+                drops.add(page.drops);
                 item_offset = page.next_item_offset orelse break;
             }
+            if (index_manager.graphIndex(index_name)) |entry| entry.recordDrops(drops);
         }
 
         pub fn materializeGraphSourceArtifactsForIndex(

@@ -60361,7 +60361,7 @@ fn runtimeGroupStatusRecordVersion(record: metadata.RuntimeGroupStatusReport) u1
                 version = @max(version, runtime_status_protocol.artifact_source_failure_status_record_version);
             }
         }
-        if (index.source_replay.len != 0 or index.graph_counts_pending) {
+        if (index.source_replay.len != 0 or index.graph_counts_pending or index.graph_relation_drops.any()) {
             version = @max(version, runtime_status_protocol.framed_index_status_record_version);
         }
         if (index.repair_status != null) {
@@ -60899,7 +60899,15 @@ fn appendRuntimeIndexStatusRecordBody(
         // Optional field 1: graph counts are physical upper bounds while
         // ownership retirement is pending. Old readers skip the extension.
         const producer_extension_len: u32 = if (record.source_replay.len == 0) 0 else @intCast(8 + record.source_replay.len);
-        try appendInt(alloc, out, u32, (if (record.graph_counts_pending) @as(u32, 7) else 0) + producer_extension_len);
+        try appendInt(alloc, out, u32, (if (record.graph_counts_pending) @as(u32, 7) else 0) + producer_extension_len + @as(u32, if (record.graph_relation_drops.any()) 30 else 0));
+        if (record.graph_relation_drops.any()) {
+            // Optional field 3. Older readers skip the framed payload.
+            try appendInt(alloc, out, u16, 3);
+            try appendInt(alloc, out, u32, 24);
+            try appendInt(alloc, out, u64, record.graph_relation_drops.unmatched);
+            try appendInt(alloc, out, u64, record.graph_relation_drops.ambiguous);
+            try appendInt(alloc, out, u64, record.graph_relation_drops.unresolved);
+        }
         if (record.graph_counts_pending) {
             try appendInt(alloc, out, u16, 1);
             try appendInt(alloc, out, u32, 1);
@@ -61077,6 +61085,7 @@ fn readRuntimeIndexStatusRecordBody(
             return error.InvalidMetadataTransitionEncoding;
     } else .legacy;
     var graph_counts_pending = false;
+    var graph_relation_drops: @import("antfly_local_sources").common_index_repair_status.GraphRelationDrops = .{};
     if (version >= runtime_status_protocol.framed_index_status_record_version) {
         const extensions_len = try readInt(encoded, pos, u32);
         const extensions_end = std.math.add(usize, pos.*, extensions_len) catch
@@ -61095,6 +61104,12 @@ fn readRuntimeIndexStatusRecordBody(
             if (field_id == 1) {
                 if (field_len != 1 or encoded[pos.*] > 1) return error.InvalidMetadataTransitionEncoding;
                 graph_counts_pending = encoded[pos.*] == 1;
+            }
+            if (field_id == 3) {
+                if (field_len != 24) return error.InvalidMetadataTransitionEncoding;
+                graph_relation_drops.unmatched = try readInt(encoded, pos, u64);
+                graph_relation_drops.ambiguous = try readInt(encoded, pos, u64);
+                graph_relation_drops.unresolved = try readInt(encoded, pos, u64);
             }
             if (field_id == 2) {
                 const producer_count = try readInt(encoded[0..field_end], pos, u16);
@@ -61116,6 +61131,7 @@ fn readRuntimeIndexStatusRecordBody(
         .term_count = term_count,
         .edge_count = edge_count,
         .graph_counts_pending = graph_counts_pending,
+        .graph_relation_drops = graph_relation_drops,
         .node_count = node_count,
         .root_node = root_node,
         .publication_target_count = publication_target_count,
@@ -72049,11 +72065,15 @@ test "metadata runtime index status graph count uncertainty survives framed pers
         .kind = "graph",
         .edge_count = 12,
         .graph_counts_pending = true,
+        .graph_relation_drops = .{ .unmatched = 4, .ambiguous = 5, .unresolved = 6 },
     }, runtime_status_protocol.current_record_version);
     var pos: usize = 0;
     const decoded = try readRuntimeIndexStatusRecord(alloc, encoded.items, &pos, runtime_status_protocol.current_record_version);
     defer metadata_table_manager.freeRuntimeIndexStatusReport(alloc, decoded);
     try std.testing.expect(decoded.graph_counts_pending);
+    try std.testing.expectEqual(@as(u64, 4), decoded.graph_relation_drops.unmatched);
+    try std.testing.expectEqual(@as(u64, 5), decoded.graph_relation_drops.ambiguous);
+    try std.testing.expectEqual(@as(u64, 6), decoded.graph_relation_drops.unresolved);
     try std.testing.expectEqual(@as(u64, 12), decoded.edge_count);
     try std.testing.expectEqual(encoded.items.len, pos);
     encoded.items[encoded.items.len - 1] = 2;

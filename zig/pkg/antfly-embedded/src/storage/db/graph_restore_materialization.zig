@@ -20,6 +20,7 @@ const index_manager_mod = @import("catalog/index_manager.zig");
 const graph_metadata_tables = @import("../../graph/metadata_tables.zig");
 const graph_mod = @import("../../graph/graph.zig");
 pub const GraphArtifactWritePage = struct {
+    drops: types.GraphRelationDrops = .{},
     writes: []types.GraphEdgeWrite,
     next_item_offset: ?usize,
     item_count: usize,
@@ -62,6 +63,36 @@ pub fn graphWritesFromArtifactParsedPageAlloc(
     output_byte_limit: usize,
     relation_limit: usize,
 ) !GraphArtifactWritePage {
+    var lookup: MentionLookup = .{};
+    defer lookup.deinit(alloc);
+    return renderPage(alloc, index_name, doc_key, artifact_value, source, artifact_content_type, doc_value, item_offset, item_limit, output_byte_limit, relation_limit, &lookup, true);
+}
+
+/// Nonpaged ingestion limits emitted edges. Paged replay additionally caps
+/// raw item count and numbers items across both relations and edges.
+pub fn renderAll(alloc: Allocator, index_name: []const u8, doc_key: []const u8, artifact: std.json.Value, source: index_manager_mod.GraphArtifactSource, content_type: []const u8, doc: ?std.json.Value, edge_limit: usize, drops: *types.GraphRelationDrops) ![]types.GraphEdgeWrite {
+    var lookup: MentionLookup = .{};
+    defer lookup.deinit(alloc);
+    const page = try renderPage(alloc, index_name, doc_key, artifact, source, content_type, doc, 0, std.math.maxInt(usize), std.math.maxInt(usize), edge_limit, &lookup, false);
+    drops.* = page.drops;
+    return page.writes;
+}
+
+pub fn renderPage(
+    alloc: Allocator,
+    index_name: []const u8,
+    doc_key: []const u8,
+    artifact_value: std.json.Value,
+    source: index_manager_mod.GraphArtifactSource,
+    artifact_content_type: []const u8,
+    doc_value: ?std.json.Value,
+    item_offset: usize,
+    item_limit: usize,
+    output_byte_limit: usize,
+    relation_limit: usize,
+    lookup: *MentionLookup,
+    comptime paged: bool,
+) !GraphArtifactWritePage {
     var values: [2]std.json.Value = undefined;
     var value_count: usize = 0;
     switch (source.format) {
@@ -97,7 +128,7 @@ pub fn graphWritesFromArtifactParsedPageAlloc(
     for (values[0..value_count]) |value| {
         item_count = std.math.add(usize, item_count, if (value == .array) value.array.items.len else 1) catch
             return error.ResourceLimitExceeded;
-        if (item_count > relation_limit) return error.ResourceLimitExceeded;
+        if (paged and item_count > relation_limit) return error.ResourceLimitExceeded;
     }
     if (item_offset > item_count) return error.InvalidRestoreState;
 
@@ -106,6 +137,7 @@ pub fn graphWritesFromArtifactParsedPageAlloc(
         for (writes.items) |write| freeGraphWriteFields(alloc, write);
         writes.deinit(alloc);
     }
+    var drops: types.GraphRelationDrops = .{};
     var value_base: usize = 0;
     var processed_until = item_offset;
     var output_bytes: usize = 0;
@@ -129,14 +161,16 @@ pub fn graphWritesFromArtifactParsedPageAlloc(
                 doc_key,
                 doc_value,
                 item,
-                ordinal,
+                if (paged) ordinal else local_ordinal,
                 source.mapping,
                 source.artifact_name,
                 artifact_content_type,
                 artifact_value,
                 relation_limit,
+                lookup,
+                &drops,
             );
-            if (writes.items.len > before) {
+            if (paged and writes.items.len > before) {
                 const write = writes.items[writes.items.len - 1];
                 const write_bytes = write.retainedBytes();
                 if (writes.items.len > 1 and output_bytes +| write_bytes > output_byte_limit) {
@@ -157,6 +191,7 @@ pub fn graphWritesFromArtifactParsedPageAlloc(
         processed_until = @min(item_count, item_offset + item_limit);
     }
     return .{
+        .drops = drops,
         .writes = try writes.toOwnedSlice(alloc),
         .next_item_offset = if (processed_until < item_count) processed_until else null,
         .item_count = item_count,
@@ -179,7 +214,7 @@ pub fn selectGraphArtifactPath(root: std.json.Value, path: []const u8) ?std.json
     return current;
 }
 
-pub fn appendRelationItem(
+fn appendRelationItem(
     alloc: Allocator,
     writes: *std.ArrayListUnmanaged(types.GraphEdgeWrite),
     index_name: []const u8,
@@ -192,10 +227,12 @@ pub fn appendRelationItem(
     artifact_content_type: []const u8,
     artifact_value: std.json.Value,
     edge_limit: usize,
+    lookup: *MentionLookup,
+    drops: *types.GraphRelationDrops,
 ) !void {
     if (item != .object) return;
     const mapped_edge_type = if (mapping.edge_type_template.len > 0)
-        try renderGraphArtifactTemplateAlloc(alloc, mapping.edge_type_template, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value)
+        try renderTemplate(alloc, mapping.edge_type_template, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value, lookup)
     else
         null;
     defer if (mapped_edge_type) |value| alloc.free(value);
@@ -206,7 +243,7 @@ pub fn appendRelationItem(
     if (edge_type.len == 0) return;
 
     const mapped_source = if (mapping.source_template.len > 0)
-        try renderGraphArtifactTemplateAlloc(alloc, mapping.source_template, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value)
+        try renderTemplate(alloc, mapping.source_template, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value, lookup)
     else
         null;
     defer if (mapped_source) |value| alloc.free(value);
@@ -229,9 +266,10 @@ pub fn appendRelationItem(
     const source_doc = blk: {
         if (mapped_source) |value| break :blk value;
         const source_value = item.object.get("source") orelse break :blk doc_key;
-        if (resolveGraphEndpointEntity(source_value, artifact_value)) |entity| {
+        const match = try lookup.resolve(alloc, source_value, artifact_value);
+        if (match.entity) |entity| {
             const canonical = canonicalEntityDocumentId(entity) orelse {
-                if (artifact_value == .object and artifact_value.object.get("_entities") != null) return;
+                if (artifact_value == .object and artifact_value.object.get("_entities") != null) return match.drop(drops);
                 break :blk doc_key;
             };
             // The resolved SOURCE endpoint's home table must survive into
@@ -245,13 +283,13 @@ pub fn appendRelationItem(
         // node id. Inline objects must carry an explicit document reference.
         break :blk switch (source_value) {
             .string => |external| if (external.len > 0) external else doc_key,
-            .object => |endpoint| if (jsonStringField(.{ .object = endpoint }, "document_id") orelse jsonStringField(.{ .object = endpoint }, "doc_key") orelse jsonStringField(.{ .object = endpoint }, "key")) |explicit| explicit else return,
-            else => return,
+            .object => |endpoint| if (jsonStringField(.{ .object = endpoint }, "document_id") orelse jsonStringField(.{ .object = endpoint }, "doc_key") orelse jsonStringField(.{ .object = endpoint }, "key")) |explicit| explicit else return match.drop(drops),
+            else => return match.drop(drops),
         };
     };
     if (source_doc.len == 0) return error.InvalidGraphEdges;
     const mapped_id = if (mapping.edge_id_template.len > 0)
-        try renderGraphArtifactTemplateAlloc(alloc, mapping.edge_id_template, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value)
+        try renderTemplate(alloc, mapping.edge_id_template, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value, lookup)
     else
         null;
     defer if (mapped_id) |value| alloc.free(value);
@@ -259,34 +297,35 @@ pub fn appendRelationItem(
     if (mapped_id != null and edge_id.len == 0) return error.InvalidGraphEdges;
 
     const mapped_target = if (mapping.target_template.len > 0)
-        try renderGraphArtifactTemplateAlloc(alloc, mapping.target_template, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value)
+        try renderTemplate(alloc, mapping.target_template, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value, lookup)
     else
         null;
     defer if (mapped_target) |value| alloc.free(value);
+    var target_table: ?[]const u8 = null;
     const target_doc = if (mapped_target) |value| blk: {
         const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
         if (trimmed.len == 0) return;
         break :blk trimmed;
     } else blk: {
-        const target_value = item.object.get("target") orelse return;
-        break :blk jsonEndpointDocumentIdResolved(target_value, artifact_value) orelse return;
-    };
-    const target_table: ?[]const u8 = if (mapped_target != null) null else blk: {
-        const target_value = item.object.get("target") orelse break :blk null;
-        const entity = resolveGraphEndpointEntity(target_value, artifact_value) orelse break :blk null;
-        break :blk canonicalEntityTable(entity);
+        const target_value = item.object.get("target") orelse return EndpointMatch.drop(.{}, drops);
+        const match = try lookup.resolve(alloc, target_value, artifact_value);
+        if (match.entity) |entity| {
+            target_table = canonicalEntityTable(entity);
+            break :blk canonicalEntityDocumentId(entity) orelse return match.drop(drops);
+        }
+        break :blk jsonEndpointDocumentId(target_value) orelse return match.drop(drops);
     };
     if (writes.items.len >= edge_limit) return error.ResourceLimitExceeded;
 
     const weight = if (mapping.weight_template.len > 0) blk: {
-        const rendered = try renderGraphArtifactTemplateAlloc(alloc, mapping.weight_template, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value);
+        const rendered = try renderTemplate(alloc, mapping.weight_template, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value, lookup);
         defer alloc.free(rendered);
         const trimmed = std.mem.trim(u8, rendered, &std.ascii.whitespace);
         break :blk if (trimmed.len > 0) try std.fmt.parseFloat(f64, trimmed) else 1.0;
     } else jsonFloatField(item, "weight") orelse jsonFloatField(item, "confidence") orelse 1.0;
     graph_mod.validateEdgeWeight(weight) catch return error.InvalidGraphEdges;
     const metadata_json = if (mapping.metadata_template_json.len > 0) blk: {
-        const rendered = try renderGraphArtifactMetadataTemplateAlloc(alloc, mapping.metadata_template_json, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value);
+        const rendered = try renderGraphArtifactMetadataTemplateAlloc(alloc, mapping.metadata_template_json, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value, lookup);
         // A custom metadata template must not silently strip the resolved
         // endpoint's home-table tag: without it the node looks same-table to
         // traversal identity, admission, routing, and hydration. An explicit
@@ -348,6 +387,23 @@ pub fn renderGraphArtifactTemplateAlloc(
     artifact_content_type: []const u8,
     artifact_value: std.json.Value,
 ) ![]u8 {
+    var lookup: MentionLookup = .{};
+    defer lookup.deinit(alloc);
+    return renderTemplate(alloc, template_source, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value, &lookup);
+}
+
+fn renderTemplate(
+    alloc: Allocator,
+    template_source: []const u8,
+    doc_key: []const u8,
+    doc_value: ?std.json.Value,
+    item: std.json.Value,
+    item_index: usize,
+    artifact_name: []const u8,
+    artifact_content_type: []const u8,
+    artifact_value: std.json.Value,
+    lookup: *MentionLookup,
+) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     var pos: usize = 0;
@@ -363,7 +419,7 @@ pub fn renderGraphArtifactTemplateAlloc(
             break;
         };
         const expr = std.mem.trim(u8, template_source[body_start..end], &std.ascii.whitespace);
-        const rendered = try renderGraphArtifactExpressionAlloc(alloc, expr, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value);
+        const rendered = try renderGraphArtifactExpressionAlloc(alloc, expr, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value, lookup);
         defer alloc.free(rendered);
         try out.appendSlice(alloc, rendered);
         pos = end + 2;
@@ -381,12 +437,13 @@ fn renderGraphArtifactExpressionAlloc(
     artifact_name: []const u8,
     artifact_content_type: []const u8,
     artifact_value: std.json.Value,
+    lookup: *MentionLookup,
 ) ![]u8 {
     if (std.mem.startsWith(u8, expr, "default ")) {
         var parts = std.mem.tokenizeAny(u8, expr["default ".len..], &std.ascii.whitespace);
         const path = parts.next() orelse return try alloc.dupe(u8, "");
         const fallback = parts.next() orelse "";
-        const value = graphTemplateValue(path, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value);
+        const value = try graphTemplateValue(alloc, path, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value, lookup);
         const text = if (value) |found| try graphJsonValueTextAlloc(alloc, found) else try alloc.dupe(u8, fallback);
         if (std.mem.trim(u8, text, &std.ascii.whitespace).len == 0 and fallback.len > 0) {
             alloc.free(text);
@@ -394,13 +451,14 @@ fn renderGraphArtifactExpressionAlloc(
         }
         return text;
     }
-    if (graphTemplateValue(expr, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value)) |value| {
+    if (try graphTemplateValue(alloc, expr, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value, lookup)) |value| {
         return try graphJsonValueTextAlloc(alloc, value);
     }
     return try alloc.dupe(u8, "");
 }
 
 fn graphTemplateValue(
+    alloc: Allocator,
     path: []const u8,
     doc_key: []const u8,
     doc_value: ?std.json.Value,
@@ -409,7 +467,8 @@ fn graphTemplateValue(
     artifact_name: []const u8,
     artifact_content_type: []const u8,
     artifact_value: std.json.Value,
-) ?std.json.Value {
+    lookup: *MentionLookup,
+) !?std.json.Value {
     if (std.mem.eql(u8, path, "_doc.key")) return .{ .string = doc_key };
     if (std.mem.startsWith(u8, path, "_doc.value.")) {
         const doc = doc_value orelse return null;
@@ -421,22 +480,22 @@ fn graphTemplateValue(
     if (std.mem.startsWith(u8, path, "_artifact.value.")) return selectJsonDotPath(artifact_value, path["_artifact.value.".len..]);
     if (std.mem.eql(u8, path, "_item_index")) return .{ .integer = @intCast(item_index) };
     if (std.mem.eql(u8, path, "_item")) return item;
-    if (std.mem.startsWith(u8, path, "_item.")) return selectGraphItemDotPath(item, path["_item.".len..], artifact_value);
+    if (std.mem.startsWith(u8, path, "_item.")) return selectGraphItemDotPath(alloc, item, path["_item.".len..], artifact_value, lookup);
     return null;
 }
 
-fn selectGraphItemDotPath(item: std.json.Value, path: []const u8, artifact_value: std.json.Value) ?std.json.Value {
+fn selectGraphItemDotPath(alloc: Allocator, item: std.json.Value, path: []const u8, artifact_value: std.json.Value, lookup: *MentionLookup) !?std.json.Value {
     if (std.mem.eql(u8, path, "source") or std.mem.startsWith(u8, path, "source.")) {
         if (item != .object) return null;
         const endpoint = item.object.get("source") orelse return null;
-        const selected = resolveGraphEndpointEntity(endpoint, artifact_value) orelse endpoint;
+        const selected = (try lookup.resolve(alloc, endpoint, artifact_value)).entity orelse endpoint;
         if (std.mem.eql(u8, path, "source")) return selected;
         return selectJsonDotPath(selected, path["source.".len..]);
     }
     if (std.mem.eql(u8, path, "target") or std.mem.startsWith(u8, path, "target.")) {
         if (item != .object) return null;
         const endpoint = item.object.get("target") orelse return null;
-        const selected = resolveGraphEndpointEntity(endpoint, artifact_value) orelse endpoint;
+        const selected = (try lookup.resolve(alloc, endpoint, artifact_value)).entity orelse endpoint;
         if (std.mem.eql(u8, path, "target")) return selected;
         return selectJsonDotPath(selected, path["target.".len..]);
     }
@@ -476,10 +535,11 @@ fn renderGraphArtifactMetadataTemplateAlloc(
     artifact_name: []const u8,
     artifact_content_type: []const u8,
     artifact_value: std.json.Value,
+    lookup: *MentionLookup,
 ) ![]u8 {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, metadata_template_json, .{ .parse_numbers = false });
     defer parsed.deinit();
-    var rendered = try renderGraphArtifactMetadataValueAlloc(alloc, parsed.value, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value);
+    var rendered = try renderGraphArtifactMetadataValueAlloc(alloc, parsed.value, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value, lookup);
     defer freeGraphRenderedJsonValue(alloc, &rendered);
     return try std.json.Stringify.valueAlloc(alloc, rendered, .{});
 }
@@ -494,9 +554,10 @@ fn renderGraphArtifactMetadataValueAlloc(
     artifact_name: []const u8,
     artifact_content_type: []const u8,
     artifact_value: std.json.Value,
+    lookup: *MentionLookup,
 ) !std.json.Value {
     return switch (value) {
-        .string => |text| .{ .string = try renderGraphArtifactTemplateAlloc(alloc, text, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value) },
+        .string => |text| .{ .string = try renderTemplate(alloc, text, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value, lookup) },
         .array => |array| blk: {
             var out = std.json.Array.init(alloc);
             errdefer {
@@ -504,7 +565,7 @@ fn renderGraphArtifactMetadataValueAlloc(
                 out.deinit();
             }
             try out.ensureUnusedCapacity(array.items.len);
-            for (array.items) |child| out.appendAssumeCapacity(try renderGraphArtifactMetadataValueAlloc(alloc, child, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value));
+            for (array.items) |child| out.appendAssumeCapacity(try renderGraphArtifactMetadataValueAlloc(alloc, child, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value, lookup));
             break :blk .{ .array = out };
         },
         .object => |object| blk: {
@@ -518,7 +579,7 @@ fn renderGraphArtifactMetadataValueAlloc(
             while (it.next()) |entry| {
                 const key = try alloc.dupe(u8, entry.key_ptr.*);
                 errdefer alloc.free(key);
-                const child = try renderGraphArtifactMetadataValueAlloc(alloc, entry.value_ptr.*, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value);
+                const child = try renderGraphArtifactMetadataValueAlloc(alloc, entry.value_ptr.*, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value, lookup);
                 out.putAssumeCapacity(key, child);
             }
             break :blk .{ .object = out };
@@ -555,23 +616,6 @@ pub fn jsonEndpointDocumentId(value: std.json.Value) ?[]const u8 {
     };
 }
 
-fn jsonEndpointDocumentIdResolved(value: std.json.Value, artifact_value: std.json.Value) ?[]const u8 {
-    // A relation endpoint referencing an extraction entity (a plain string
-    // like "e0" matching the artifact's entities, or {entity_id}/
-    // {entity_index}) renders the entity's canonical identity — fields on
-    // the entity entry itself or an injected "_entities" resolution map (see
-    // injectGraphEndpointResolutions) — or nothing at all: before resolution
-    // there is no durable node for a local mention, and rendering the local
-    // id would strand an orphan edge that no later replay retires. The
-    // resolution-artifact replay re-renders the artifact once canonical keys
-    // exist. Endpoints matching no extraction entity keep the legacy
-    // string-passthrough external-node behavior.
-    if (resolveGraphEndpointEntity(value, artifact_value)) |entity| {
-        return canonicalEntityDocumentId(entity);
-    }
-    return jsonEndpointDocumentId(value);
-}
-
 fn canonicalEntityDocumentId(entity: std.json.Value) ?[]const u8 {
     if (entity != .object) return null;
     if (jsonStringField(entity, "document_id") orelse jsonStringField(entity, "doc_key") orelse jsonStringField(entity, "key")) |id| return id;
@@ -600,33 +644,96 @@ fn prependTargetTableToItemMetadataAlloc(alloc: Allocator, target_table: []const
     return graph_metadata_tables.withTableAlloc(alloc, "target_table", target_table, item_json, false);
 }
 
-fn resolveGraphEndpointEntity(value: std.json.Value, artifact_value: std.json.Value) ?std.json.Value {
-    switch (value) {
-        .string => return findGraphArtifactEntity(artifact_value, value.string),
-        .object => {
-            if (jsonIntegerField(value, "entity_index")) |entity_index| return graphArtifactEntityAtIndex(artifact_value, entity_index);
-            const entity_id = jsonStringField(value, "entity_id") orelse jsonStringField(value, "id") orelse jsonStringField(value, "local_id") orelse {
-                const text = jsonStringField(value, "text") orelse return null;
-                if (artifact_value != .object) return null;
-                const entities = artifact_value.object.get("entities") orelse return null;
-                if (entities != .array) return null;
-                var found: ?std.json.Value = null;
-                var found_index: usize = 0;
-                for (entities.array.items, 0..) |entity, index| {
-                    const surface = jsonStringField(entity, "text") orelse continue;
-                    if (!std.mem.eql(u8, surface, text)) continue;
-                    if (found != null) return null;
-                    found = entity;
-                    found_index = index;
-                }
-                if (found != null) return graphArtifactEntityAtIndex(artifact_value, @intCast(found_index));
-                return null;
-            };
-            return findGraphArtifactEntity(artifact_value, entity_id);
-        },
-        else => return null,
+const EndpointMatch = struct {
+    entity: ?std.json.Value = null,
+    ambiguous: bool = false,
+
+    fn drop(self: EndpointMatch, drops: *types.GraphRelationDrops) void {
+        if (self.entity != null) {
+            // A local mention must never leak as a node before canonical replay.
+            drops.unresolved += 1;
+        } else if (self.ambiguous) {
+            drops.ambiguous += 1;
+        } else drops.unmatched += 1;
     }
-}
+};
+
+const Span = struct {
+    start: i64,
+    end: i64,
+
+    fn from(value: std.json.Value) ?Span {
+        const start = jsonIntegerField(value, "start") orelse return null;
+        const end = jsonIntegerField(value, "end") orelse return null;
+        if (start < 0 or end <= start) return null;
+        return .{ .start = start, .end = end };
+    }
+};
+
+/// Borrow the artifact's strings. Explicit references need no text index.
+/// The first occurrence is a stable, collision-free group id for span keys.
+pub const MentionLookup = struct {
+    const Group = struct { first: usize, repeated: bool = false };
+    const Key = struct { group: usize, span: Span };
+    groups: std.StringHashMapUnmanaged(Group) = .empty,
+    spans: std.AutoHashMapUnmanaged(Key, ?usize) = .empty,
+    built: bool = false,
+    // Restore keeps this lookup across page-local scratch allocators.
+    owner: ?Allocator = null,
+
+    pub fn deinit(self: *MentionLookup, alloc: Allocator) void {
+        self.groups.deinit(self.owner orelse alloc);
+        self.spans.deinit(self.owner orelse alloc);
+    }
+
+    fn addSpan(self: *MentionLookup, alloc: Allocator, group: usize, index: usize, entity: std.json.Value) !void {
+        const span = Span.from(entity) orelse return;
+        const slot = try self.spans.getOrPut(alloc, .{ .group = group, .span = span });
+        slot.value_ptr.* = if (slot.found_existing) null else index;
+    }
+
+    fn build(self: *MentionLookup, alloc: Allocator, entities: []const std.json.Value) !void {
+        errdefer {
+            self.groups.deinit(alloc);
+            self.spans.deinit(alloc);
+            self.groups = .empty;
+            self.spans = .empty;
+        }
+        for (entities, 0..) |entity, index| {
+            const text = jsonStringField(entity, "text") orelse continue;
+            const entry = try self.groups.getOrPut(alloc, text);
+            const group = entry.value_ptr;
+            if (!entry.found_existing) {
+                group.* = .{ .first = index };
+                continue;
+            }
+            if (!group.repeated) try self.addSpan(alloc, group.first, group.first, entities[group.first]);
+            group.repeated = true;
+            try self.addSpan(alloc, group.first, index, entity);
+        }
+        self.built = true;
+    }
+
+    fn resolve(self: *MentionLookup, alloc: Allocator, value: std.json.Value, artifact: std.json.Value) !EndpointMatch {
+        if (value == .string) return .{ .entity = findGraphArtifactEntity(artifact, value.string) };
+        if (value != .object or artifact != .object) return .{};
+        if (jsonIntegerField(value, "entity_index")) |index| return .{ .entity = graphArtifactEntityAtIndex(artifact, index) };
+        if (jsonStringField(value, "entity_id") orelse jsonStringField(value, "id") orelse jsonStringField(value, "local_id")) |id|
+            return .{ .entity = findGraphArtifactEntity(artifact, id) };
+        const text = jsonStringField(value, "text") orelse return .{};
+        const entities = artifact.object.get("entities") orelse return .{};
+        if (entities != .array) return .{};
+        if (!self.built) try self.build(self.owner orelse alloc, entities.array.items);
+        const group = self.groups.get(text) orelse return .{};
+        const index = if (!group.repeated) group.first else blk: {
+            const ambiguous = EndpointMatch{ .ambiguous = true };
+            const span = Span.from(value) orelse return ambiguous;
+            const exact = self.spans.get(.{ .group = group.first, .span = span }) orelse return ambiguous;
+            break :blk exact orelse return ambiguous;
+        };
+        return .{ .entity = graphArtifactEntityAtIndex(artifact, @intCast(index)) };
+    }
+};
 
 pub fn findGraphArtifactEntity(artifact_value: std.json.Value, entity_id: []const u8) ?std.json.Value {
     if (artifact_value != .object) return null;
@@ -713,6 +820,7 @@ fn jsonFloatField(value: std.json.Value, field: []const u8) ?f64 {
 /// complete construction; a failed replacement leaves the prior cache valid.
 pub const Cache = struct {
     artifact_key: []u8,
+    lookup: MentionLookup = .{},
     index_name: []u8,
     artifact: std.json.Parsed(std.json.Value),
     document: ?std.json.Parsed(std.json.Value),
@@ -724,12 +832,13 @@ pub const Cache = struct {
         const artifact_key = try alloc.dupe(u8, key);
         errdefer alloc.free(artifact_key);
         const index_name = try alloc.dupe(u8, index);
-        return .{ .artifact_key = artifact_key, .index_name = index_name, .artifact = artifact, .document = document };
+        return .{ .artifact_key = artifact_key, .index_name = index_name, .artifact = artifact, .document = document, .lookup = .{ .owner = alloc } };
     }
     pub fn matches(self: Cache, key: []const u8, index: []const u8) bool {
         return std.mem.eql(u8, self.artifact_key, key) and std.mem.eql(u8, self.index_name, index);
     }
     pub fn deinit(self: *Cache, alloc: Allocator) void {
+        self.lookup.deinit(alloc);
         self.artifact.deinit();
         if (self.document) |*document| document.deinit();
         alloc.free(self.artifact_key);
@@ -787,10 +896,12 @@ test "graph restore text endpoints resolve unique canonical mentions and drop am
     , .{});
     defer parsed.deinit();
     const artifact = parsed.value;
-    const endpoint = resolveGraphEndpointEntity(artifact.object.get("endpoint").?, artifact).?;
+    var lookup: MentionLookup = .{};
+    defer lookup.deinit(std.testing.allocator);
+    const endpoint = (try lookup.resolve(std.testing.allocator, artifact.object.get("endpoint").?, artifact)).entity.?;
     try std.testing.expectEqualStrings("concept/antfly", jsonEndpointDocumentId(endpoint).?);
-    try std.testing.expect(resolveGraphEndpointEntity(artifact.object.get("ambiguous").?, artifact) == null);
-    try std.testing.expect(resolveGraphEndpointEntity(artifact.object.get("unknown").?, artifact) == null);
+    try std.testing.expect((try lookup.resolve(std.testing.allocator, artifact.object.get("ambiguous").?, artifact)).entity == null);
+    try std.testing.expect((try lookup.resolve(std.testing.allocator, artifact.object.get("unknown").?, artifact)).entity == null);
 }
 
 test "graph endpoint routing prefers immutable resolution binding" {
@@ -800,4 +911,29 @@ test "graph endpoint routing prefers immutable resolution binding" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings("table:original", canonicalEntityTable(parsed.value).?);
     try std.testing.expectEqualStrings("a", canonicalEntityDocumentId(parsed.value).?);
+}
+
+test "graph restore disambiguates repeated text by exact span and counts each skipped relation once" {
+    const a = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"entities":[{"text":"Ledger","start":0,"end":6},{"text":"Ledger","start":13,"end":19},{"text":"Ledger","start":0,"end":6},{"text":"X"}],
+        \\"_entities":{"1":{"key":"entity/ledger","table":"products"}},
+        \\"relations":[
+        \\{"type":"uses","target":{"text":"Ledger","start":13,"end":19}},
+        \\{"type":"uses","source":{"text":"Ledger","start":13,"end":19},"target":"external"},
+        \\{"type":"uses","target":{"text":"Ledger","start":0,"end":6}},
+        \\{"type":"uses","target":{"text":"Ledger","start":13,"end":20}},
+        \\{"type":"uses","source":{"text":"missing"},"target":{"text":"missing"}},
+        \\{"type":"uses","target":{"entity_index":3,"text":"Ledger","start":13,"end":19}}]}
+    , .{ .parse_numbers = false });
+    defer parsed.deinit();
+    const page = try graphWritesFromArtifactParsedPageAlloc(a, "g", "doc", parsed.value, .{ .artifact_name = @constCast("r"), .format = .extraction_graph }, "application/json", null, 0, 10, 4096, 10);
+    defer {
+        for (page.writes) |write| freeGraphWriteFields(a, write);
+        a.free(page.writes);
+    }
+    try std.testing.expectEqual(@as(usize, 2), page.writes.len);
+    try std.testing.expectEqualStrings("entity/ledger", page.writes[0].target);
+    try std.testing.expectEqualStrings("entity/ledger", page.writes[1].source);
+    try std.testing.expectEqual(types.GraphRelationDrops{ .ambiguous = 2, .unmatched = 1, .unresolved = 1 }, page.drops);
 }
