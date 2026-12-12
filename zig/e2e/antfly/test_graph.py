@@ -3387,3 +3387,99 @@ def test_stateful_stage_shaped_query_fuses_traversal_retrievers_across_shards(
     )
     assert filtered is not None
     assert "blocked-leaf" not in hit_ids(filtered), hit_ids(filtered)
+
+
+@pytest.mark.fresh_antfly_process
+def test_stateful_join_reviewed_claims_to_graph(stateful_api):
+    api = stateful_api
+    table = f"claims_graph_{time.time_ns()}"
+    _create_stateful_table(
+        api,
+        table,
+        num_shards=1,
+        indexes={
+            "knowledge": {
+                "type": "graph",
+                "edge_types": [{"name": "link", "field": "links"}],
+            }
+        },
+    )
+    _batch_write_stateful(
+        api,
+        table,
+        inserts={"root": {"links": ["pilot"]}, "pilot": {"stage": "pilot"}},
+        sync_level="full_index",
+    )
+    root = api.url.removesuffix("/db/v1") + "/memory/v1/spaces"
+    space = f"review_{time.time_ns()}"
+    url = f"{root}/{space}"
+
+    def call(method, path, body=None, status=200):
+        response = api.s.request(
+            method,
+            path,
+            json=body,
+            headers={"Idempotency-Key": f"review-{time.time_ns()}"},
+            timeout=30,
+        )
+        assert response.status_code == status, response.text
+        return response.json()
+
+    call(
+        "POST",
+        root,
+        {"space": space, "config": {"intake_screening": {"mode": "redact"}}},
+        201,
+    )
+    try:
+        call(
+            "POST",
+            url + "/observations",
+            {
+                "recorded_at": 100,
+                "evidence": [
+                    {
+                        "id": "e",
+                        "source_id": "s",
+                        "source_version": "1",
+                        "text": "Pilot",
+                    }
+                ],
+                "assertions": [
+                    {
+                        "id": "review",
+                        "subject": "pilot",
+                        "predicate": "stage",
+                        "value": "pilot",
+                        "statement": "Pilot",
+                        "evidence": [{"id": "e"}],
+                    }
+                ],
+            },
+        )
+        query = {
+            "limit": 0,
+            "graph_queries": {
+                "links": {
+                    "index": "knowledge",
+                    "traverse": {"start": {"keys": ["root"]}, "max_depth": 1},
+                }
+            },
+        }
+        request = {
+            "table": table,
+            "graph": "links",
+            "query": query,
+            "claims": {"known_at": 100, "lifecycle": "active"},
+        }
+        joined = call("POST", url + "/join", request)
+        assert joined["matches"] == [{"row": 0, "claim": 0}]
+        assert joined["claims"]["items"][0]["assertion"]["id"] == "review"
+        request["claims"]["known_at"] = 99
+        assert call("POST", url + "/join", request)["matches"] == []
+    finally:
+        state = call("GET", url)["state"]
+        delete = {"table_id": state["table_id"], "expected_revision": state["revision"]}
+        call("DELETE", url, {**delete, "expected_revision": state["revision"] - 1}, 409)
+        call("DELETE", url, delete)
+        call("GET", url, status=404)
