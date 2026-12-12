@@ -444,7 +444,12 @@ from each shard before publishing the new range. The catalog enrolls decoder
 support across its voters before admission so an in-flight split can complete
 on a metadata quorum. The process test cold-starts three of five data voters,
 reads the recovered rows, and submits the first cross-shard update and delete.
-Five-voter merge and replica replacement qualification remain open.
+Five-voter online merges use the same fenced donor and receiver workflow.
+Upgraded owners check the five-voter merge capability across their group
+before admission. The merge process test cold-starts three of five data voters
+after cutover, drops the first successful donor-release reply, and verifies
+that the donor is retired and the merged rows remain readable.
+Five-voter replica replacement qualification remains open.
 The hosted scenario uses the stripped metadata and data
 binaries with `--five-voter-data --quepaxa-data --data-binary zig-out/bin/antfly-data`.
 

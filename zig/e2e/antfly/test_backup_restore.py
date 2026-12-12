@@ -2894,6 +2894,7 @@ def _exercise_online_document_merge(
     schema=None,
     documents=None,
     timings=None,
+    offline_data_after_accept: tuple[int, ...] = (),
 ) -> str:
     table_name = table_name or f"online_merge_{time.time_ns()}"
     session = requests.Session()
@@ -2904,7 +2905,7 @@ def _exercise_online_document_merge(
     }
     if schema is not None:
         table_config["schema"] = schema
-    _create_cluster_table_when_admitted(
+    _create_full_roster_table(
         cluster,
         session,
         table_name,
@@ -2955,10 +2956,11 @@ def _exercise_online_document_merge(
         before_merge(cluster, session, table_name, documents)
     metadata_count = len(cluster.metadata_admin_urls)
     next_probe = 0
+    offline_data = ()
 
     def current_topology():
         nonlocal next_probe
-        cluster.assert_processes_alive()
+        cluster.assert_processes_alive(offline_data=offline_data)
         if cluster.backend == "raft":
             leader = cluster.metadata_leader_id_once(request_timeout_s=1.0)
             if leader is None:
@@ -3047,6 +3049,7 @@ def _exercise_online_document_merge(
         observed_online = after_accept(
             cluster, table_id, donor, receiver, table_name, documents
         )
+        offline_data = offline_data_after_accept
     if timings:
         timings.mark("merge.fault_callback_complete")
     initial_scope = observed_online["scope"] if observed_online is not None else None
@@ -3125,6 +3128,13 @@ def _exercise_online_document_merge(
         if int(value["table_id"]) == table_id
     }
     assert donor not in remaining and receiver in remaining and len(remaining) == 2
+    if len(cluster.data_node_ids) == 5:
+        for group in remaining:
+            assert {
+                int(intent["record"]["local_node_id"])
+                for intent in snapshot["placement_intents"]
+                if int(intent["record"]["group_id"]) == group
+            } == set(cluster.data_node_ids)
     for key, expected in documents.items():
         actual = wait_until(
             lambda key=key: _lookup_doc_from_url(
@@ -3173,10 +3183,10 @@ def _exercise_online_document_merge(
     return table_name
 
 
-def _quepaxa_backend(**options):
+def _quepaxa_backend(*, test_id="quepaxa", **options):
     return pytest.param(
         {"backend": "quepaxa", **options},
-        id="quepaxa",
+        id=test_id,
         marks=pytest.mark.skipif(
             os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
             reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",

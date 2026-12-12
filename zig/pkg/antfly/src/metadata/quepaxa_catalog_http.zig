@@ -24,6 +24,7 @@ const topology = @import("table_topology_mutations.zig");
 const topology_protocol = @import("topology_protocol.zig");
 const topology_projection = @import("table_topology_projection.zig");
 const Catalog = @import("quepaxa_catalog.zig");
+const initial_placement = @import("initial_placement.zig");
 const restore_staging = @import("restore_staging.zig");
 const WorkToken = @import("job_state.zig").WorkToken;
 const tables = @import("../api/tables.zig");
@@ -997,7 +998,7 @@ fn AdapterFor(comptime Group: type) type {
             for ([_]u64{ req.donor_group_id, req.receiver_group_id }) |group_id| {
                 for (admin_view.placement_intents) |intent| {
                     if (intent.record.group_id == group_id and intent.record.bootstrap_mode == .quepaxa_genesis and
-                        intent.serving_state == .serving and intent.peer_node_ids.len == 3) break;
+                        intent.serving_state == .serving and initial_placement.supportsHostedVoterCount(intent.peer_node_ids.len)) break;
                 } else return error.UnsupportedOperation;
             }
 

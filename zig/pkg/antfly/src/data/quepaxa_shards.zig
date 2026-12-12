@@ -198,9 +198,8 @@ pub const Host = struct {
         const entry = self.groups.get(group) orelse return false;
         const mounted = entry.replica orelse return false;
         return switch (mounted) {
-            .three => |opened| entry.retained_merge == null and opened.mount.publicServing() and opened.mount.binding.table_id == table_id and
+            inline else => |opened| entry.retained_merge == null and opened.mount.publicServing() and opened.mount.binding.table_id == table_id and
                 std.mem.eql(u8, opened.mount.binding.table, table_name),
-            .five => false,
         };
     }
 
