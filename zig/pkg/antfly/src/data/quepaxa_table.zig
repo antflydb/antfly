@@ -2044,9 +2044,16 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     if (active < row_protocol or active > decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
                     const required = if (work.history_control) |control|
                         @max(row_protocol, history_entry.requiredProtocol(control.command))
-                    else if (work.control != null)
-                        @max(row_protocol, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req))
-                    else if (local.api_internal_batch.requiresCompletionProtocol(req))
+                    else if (work.control) |control| required_version: {
+                        // Activate the receiver's final receipt format while
+                        // all voters are available to accept a new merge.
+                        // Post-cutover cleanup can then run on a cold majority.
+                        const minimum = if (control.* == .merge and req.merge_checkpoint != null and req.merge_checkpoint.?.kind == .accept)
+                            protocol.batch_merge_cutover_receipt_protocol_version
+                        else
+                            row_protocol;
+                        break :required_version @max(minimum, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req));
+                    } else if (local.api_internal_batch.requiresCompletionProtocol(req))
                         writeProtocol(req, try requiredBatchProtocol(a, req))
                     else
                         writeProtocol(req, 0);
