@@ -14,12 +14,12 @@ order: 3
 
 ## The Result
 
-Each document you write is chunked and embedded for search, and GLiNER extracts the components it mentions and how they relate. Mentions of the same name in different documents resolve to one entity, so one query reaches from an entity to every related entity and section:
+Each document you write is chunked and embedded for search, and GLiNER extracts the components it mentions and how they relate. Mentions of the same name in different documents resolve to one entity, so one query reaches from an entity to every related entity and section, and each relation names the section that states it:
 
 ```json
 {"key": "entity/backup_service", "table": "entities", "depth": 1,
  "document": {"canonical_name": "backup service", "entity_type": "component"},
- "path_edges": [{"type": "depends_on", "weight": 0.985,
+ "path_edges": [{"type": "depends_on", "weight": 0.985, "owner_document": "backups",
    "from": {"key": "entity/storage_engine", "table": "entities"},
    "to": {"key": "entity/backup_service", "table": "entities"}, "direction": "in"}]}
 ```
@@ -53,7 +53,7 @@ curl -X POST http://127.0.0.1:8080/db/v1/tables/entities \
 
 ### 2. Create the Docs Table
 
-`chunk_vectors` chunks and embeds each `body` for semantic search. `knowledge` is a graph index: an `extractor` produces entities and relations per document, `source` turns each relation into an edge, and the resolver gives every mention a key such as `entity/storage_engine`, adding a `mentions` edge from the document to it.
+`chunk_vectors` chunks and embeds each `body` for semantic search. `knowledge` is a graph index: an `extractor` produces entities and relations per document, `source` turns each relation into an edge, and the resolver gives every mention a key such as `entity/storage_engine`, adding a `mentions` edge from the document to it. `edge_id` ties each relation edge to the document that produced it, so results name that document as the edge's `owner_document`.
 
 ```bash
 curl -X POST http://127.0.0.1:8080/db/v1/tables/docs \
@@ -89,7 +89,7 @@ curl -X POST http://127.0.0.1:8080/db/v1/tables/docs \
       "source": {
         "artifact": "relations", "path": "$.relations[*]",
         "format": "extraction_relation", "mention_edge_type": "mentions",
-        "edge": {"type": "{{ _item.type }}", "weight": "{{ _item.score }}"}
+        "edge": {"type": "{{ _item.type }}", "weight": "{{ _item.score }}", "edge_id": "{{ _doc.key }}"}
       },
       "edge_types": [{"name": "mentions"}, {"name": "depends_on"}, {"name": "implements"}, {"name": "owns"}],
       "resolvers": [{
@@ -160,7 +160,7 @@ curl -X POST http://127.0.0.1:8080/db/v1/tables/docs/query \
 }'
 ```
 
-The result is `entity/backup_service` over a `depends_on` edge, plus the `storage` and `backups` sections over `mentions` edges.
+The result is `entity/backup_service` over a `depends_on` edge whose `owner_document` is `backups`, the section that states the dependency, plus the `storage` and `backups` sections over `mentions` edges.
 
 ## Multiple Seeds and Permissions
 
@@ -188,7 +188,7 @@ Authenticated row permissions continue to intersect with the node filter.
 
 ## Tradeoffs
 
-The extraction schema decides what the graph can answer. GLiNER only finds the entity labels and relation types you list, so name the things your readers ask about ("component", "protocol") rather than generic labels, and keep relation types few and specific. `min_confidence` trades recall for precision: below about 0.5, weak mentions mint entities that connect unrelated sections. The resolver keys entities by name alone, so "the storage engine" in two documents becomes one node, but two different things with the same name also merge. The embedder and the extractor share Antfly Inference's memory, so extraction can wait while chunks are embedded; the graph lags the vector index during a large ingest.
+The extraction schema decides what the graph can answer. GLiNER only finds the entity labels and relation types you list, so name the things your readers ask about ("component", "protocol") rather than generic labels, and keep relation types few and specific. `min_confidence` trades recall for precision: below about 0.5, weak mentions mint entities that connect unrelated sections. The resolver keys entities by name alone, so "the storage engine" in two documents becomes one node, but two different things with the same name also merge. With `edge_id` set to the document key, a relation stated in two sections is two edges, each with its own `owner_document`; without `edge_id` they merge into one edge that names no section. "Graph Sources and Edge Ownership" in [Artifact-Backed Indexes](/docs/guides/artifact-indexes) covers the choice. The embedder and the extractor share Antfly Inference's memory, so extraction can wait while chunks are embedded; the graph lags the vector index during a large ingest.
 
 ## Use Agent Skills
 
