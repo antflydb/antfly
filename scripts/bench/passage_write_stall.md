@@ -2249,3 +2249,125 @@ open paused. The observer can borrow an already resident sibling and
 leaves an opening owner to the recovery report. The report distinguishes
 missing, recovering and primary-readable recovering groups. Only the
 regular readiness checks can establish queryability.
+
+### Which refinement rows actually participate?
+
+On a 768-dimensional index, Antfly stores a 96-byte sign code and,
+when configured for 4-bit refinement, a separate 384-byte extended code
+plus two float32 factors. The extended plane consumes 392 bytes per
+row. The existing reader checks the extended bytes in the candidate
+CRC even when the score never crosses the refinement cutoff.
+
+For a private diagnostic, repeat the native 4-bit frozen DB wave with
+`ANTFLY_BENCH_CAPTURE_SHORTLIST=1` and
+`ANTFLY_BENCH_CAPTURE_REFINEMENT=1`. Keep the trace and plan private.
+Capture adds logging to the scoring path and invalidates elapsed times.
+Use the ordered digests and exhaustive overlap from a separate successful
+4-bit reference. The parser checks that all eight cold and warm responses
+match, native leaf visits agree with the profile, each posting has a
+consistent shape, and every refinement event reconciles with the
+independent HBC counter. It rejects fallback scans.
+
+```sh
+python3 scripts/bench/passage_refinement_plan.py CAPTURE REFERENCE PLAN.json
+cd zig
+zig test -OReleaseFast -target aarch64-linux-musl -lc --test-no-exec \
+  --test-filter 'independent refinement block trace replay' \
+  --dep antfly_hash --dep antfly_vectorindex --dep antfly_platform \
+  -Mroot=pkg/antfly-embedded/src/storage/refinement_blocks_bench.zig \
+  --dep antfly_hash --dep antfly_vector --dep antfly_platform \
+  -Mantfly_vectorindex=lib/vectorindex/src/mod.zig \
+  --dep protobuf --dep antfly_tile -Mantfly_vector=lib/vector/src/mod.zig \
+  -Mprotobuf=lib/protobuf/src/root.zig -Mantfly_tile=lib/tile/src/mod.zig \
+  -Mantfly_hash=lib/hash/src/mod.zig -Mantfly_platform=lib/platform/src/root.zig \
+  -femit-bin=/tmp/refinement-blocks -fstrip
+```
+
+Run the binary in the isolated Linux cgroup with the device cap.
+Set `ANTFLY_BENCH_DENSE_IO_DEVICE` to its major:minor pair and
+`ANTFLY_BENCH_REFINEMENT_PLAN` to the JSON path. Vary
+`ANTFLY_BENCH_REFINEMENT_KIB` over 4, 16, 64 and 256. Use
+`ANTFLY_BENCH_REFINEMENT_MODE=eager` for every visited leaf,
+`selective` for the exact refinement decisions or `sparse` for
+the first selected row per caller. Set `ANTFLY_BENCH_ONE=1` for a
+one-caller control. Otherwise eight threads start simultaneously.
+
+The prototype packs synthetic records for the visited union in slot
+order and omits unvisited slots. It uses the trace to coalesce each
+caller's known ranges up to 256 KiB, then checks row identities in
+scoring order. This is an optimistic I/O experiment. It excludes sign
+codes, projection, live selection cost and HTTP. The sparse control is
+a sensitivity test. It does not represent a new tenant predicate.
+The separate DB digest check covers the original scoring path only.
+
+The cold pass requires zero initial resident pages and verifies each
+touched block once across readers. The warm pass must hash zero bytes.
+`REFINE_HASH` measures an additional resident CRC pass. Cold verification
+time includes faults and is summed across threads. RSS includes fixture
+creation. Report validation state bytes separately from process peak.
+
+#### Filter membership and resident columns
+
+The refinement flag enables shortlist tracing and full profiles for all
+callers. Each leaf reports a mask for every 64 physical rows, including
+empty masks, after all predicates. To check these against the filter
+counters and actual refinement decisions, run
+
+```sh
+python3 scripts/bench/passage_eligibility_plan.py CAPTURE REFERENCE ELIGIBLE.json
+```
+
+The summary counts both query visits and the union of touched rows.
+Only the union estimates bytes the device could avoid on a cold wave.
+The last group of each posting can be short. The 1,000,000-row control
+treats each observed leaf as one group. To generate an I/O plan that
+charges all rows in each nonempty group, add `--charge-subgroups N`
+with N equal to 16, 32, 64 or 128. Use a fresh output file per run.
+The expansion affects synthetic reads only. It must never grant access.
+
+Use the same Linux replay with the eligibility file and
+`ANTFLY_BENCH_COLUMN=directory` (12 bytes per row for ordinal and offset)
+or `ANTFLY_BENCH_COLUMN=sign` (96 bytes). Compare eager and selective
+4 KiB reads. Set `ANTFLY_BENCH_REFINEMENT_SHARED=1` to read the union
+with up to four workers fetching adjacent ranges up to 256 KiB each.
+The union is known at dispatch in this fixture. Set
+`ANTFLY_BENCH_PIN_COLUMN=1` only for the resident trials. Allow at
+least 64 MiB locked memory. The fixture separately charges the initial
+load and verification, then unlocks and evicts the column and repeats
+the cold pass. It models a compact column over the visited union,
+excluding the cost of building that column and the unvisited rows.
+
+#### Scheduled DB control
+
+Repeat the native 4-bit wave with no capture flags. Keep bounded text
+CRC hints and payload sharing on for both arms. Add
+`ANTFLY_BENCH_DB_ORDERED_READS=1` and
+`ANTFLY_BENCH_DB_POSTING_LIMIT=262144` for the ordered arm. Each
+caller discovers its own selected slots after scan bandwidth admission.
+The pinned directory coordinates claims on cold slots across readers.
+At most four 256 KiB buffers are active per directory. Positional reads
+populate the page cache. The normal mapped reader verifies each entry
+and scoring retains probe order. Sparse frontiers, oversized entries,
+overlays and warm hits retain demand access. Compare device counters,
+not the number of positional calls. Verify scoped projected results
+and ordered digests before using timings.
+
+#### Matched 4-bit observations
+
+Of 1,628,734 row visits across eight queries, 51,044 triggered extended
+scoring. The 47,369 distinct refined rows represented 22.3% of the
+212,159 distinct rows visited. In the compact model they touched 79.6%
+of the 83.17 MB refinement plane even at 4 KiB granularity.
+
+| Block KiB | Selective MB | Independent reads | Shared reads |
+| ---: | ---: | ---: | ---: |
+| 4 | 66.17 | 11,472 | 2,237 |
+| 16 | 79.82 | 2,744 | 366 |
+| 64 | 82.51 | 1,764 | 319 |
+| 256 | 83.17 | 2,304 | 318 |
+
+In a separate 64 KiB control, shared reads took 1.017 and 1.024 s
+versus 5.408 and 5.817 s for independent callers at equal byte counts.
+These timings cover only the synthetic plane with simultaneous starts.
+The shared eager pass needed 318 reads. Separating the refinement plane
+alone offers little benefit for these broad queries.

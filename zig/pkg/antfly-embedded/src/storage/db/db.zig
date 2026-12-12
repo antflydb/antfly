@@ -162179,6 +162179,10 @@ test "filtered passage page projects top 100 with bounded source reads" {
             r.wave.start.waitUncancelable(std.testing.io);
             if (r.wave.capture_shortlist) hbc_mod.test_rerank_capture_ordinal = r.frozen_query.?.ordinal;
             defer hbc_mod.test_rerank_capture_ordinal = null;
+            const hbc = @import("antfly_vectorindex").hbc_index;
+            if (r.wave.capture_shortlist and platform.env.getenvBool("ANTFLY_BENCH_CAPTURE_REFINEMENT"))
+                hbc.refinement_trace_ordinal = r.frozen_query.?.ordinal;
+            defer hbc.refinement_trace_ordinal = null;
             r.check() catch |err| {
                 r.err = err;
             };
@@ -162293,9 +162297,12 @@ test "filtered passage page projects top 100 with bounded source reads" {
     };
     const limit = if (platform.env.getenv("ANTFLY_BENCH_PASSAGE_INFLIGHT")) |v| try std.fmt.parseInt(usize, v, 10) else width;
     if (limit == 0 or limit > width) return error.InvalidPassageInflight;
-    const public_mix = platform.env.getenvBool("ANTFLY_BENCH_PASSAGE_PUBLIC_PROFILE_MIX");
+    // A refinement capture is an untimed diagnostic. Every reader must
+    // report an independent score count even under the public profile mix.
+    const capture_refinement = platform.env.getenvBool("ANTFLY_BENCH_CAPTURE_REFINEMENT");
+    const public_mix = !capture_refinement and platform.env.getenvBool("ANTFLY_BENCH_PASSAGE_PUBLIC_PROFILE_MIX");
     const waves: usize = if (plan != null or configured_width != null) 2 else 1;
-    const capture = platform.env.getenvBool("ANTFLY_BENCH_CAPTURE_SHORTLIST");
+    const capture = capture_refinement or platform.env.getenvBool("ANTFLY_BENCH_CAPTURE_SHORTLIST");
     if (capture and plan == null) return error.RequiresFrozenServingManifest;
     const page_checks = platform.env.getenvBool("ANTFLY_EXPERIMENT_MAPPED_TEXT_PAGES");
     const page_counter = &@import("../../segment_integrity.zig").benchmark_validated_pages;

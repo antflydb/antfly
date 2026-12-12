@@ -19682,6 +19682,13 @@ fn searchDenseInternal(
             profile.hbc_leaf_payload_stale = profiled.profile.leaf_payload_stale;
             profile.hbc_leaf_payload_missing = profiled.profile.leaf_payload_missing;
             profile.hbc_native_leaf_scan_hits = profiled.profile.native_leaf_scan_hits;
+            if (@import("builtin").is_test) if (vectorindex_mod.hbc_index.refinement_trace_ordinal) |ordinal| {
+                const stats = profiled.profile;
+                std.debug.print("passage_filter_total ordinal={d} eligible={d} candidates={d} rejected={d}\n", .{ ordinal, stats.traversal_eligible_vectors, stats.filter_candidates, stats.filter_rejected });
+                std.debug.print("passage_refine_total ordinal={d} scored={d} refined={d} reranked={d} fallbacks={d}\n", .{
+                    ordinal, stats.approx_vectors_scored, stats.ex_refined_vectors, stats.reranked_vectors, stats.native_leaf_scan_fallbacks,
+                });
+            };
             profile.hbc_native_adjacent_leaf_hints = profiled.profile.native_adjacent_leaf_hints;
             profile.hbc_native_adjacent_leaf_hint_bytes = profiled.profile.native_adjacent_leaf_hint_bytes;
             profile.hbc_native_leaf_scan_fallbacks = profiled.profile.native_leaf_scan_fallbacks;

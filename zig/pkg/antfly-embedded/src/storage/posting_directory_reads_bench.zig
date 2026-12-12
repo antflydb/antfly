@@ -346,6 +346,14 @@ test "cold posting directory traversal benchmark" {
         try std.fmt.parseInt(usize, std.mem.span(value), 10)
     else
         8;
+    const Trial = vi.mapped_checksum_read.Trial;
+    const original_limit = Trial.limit;
+    defer Trial.limit = original_limit;
+    if (std.c.getenv("ANTFLY_BENCH_POSTING_HINT_MIB")) |raw| {
+        const mib = try std.fmt.parseInt(usize, std.mem.span(raw), 10);
+        if (mib != 1 and mib != 2) return error.InvalidPostingBudget;
+        Trial.limit = mib * 1024 * 1024;
+    }
     const reuse_advice = std.c.getenv("ANTFLY_BENCH_REUSE_ADVICE") != null;
     const extended = std.c.getenv("ANTFLY_BENCH_POSTING_4BIT") != null;
     const opening_effort = std.c.getenv("ANTFLY_BENCH_POSTING_OPENING_EFFORT") != null;
@@ -540,6 +548,7 @@ test "cold posting directory traversal benchmark" {
             var started: usize = 0;
             var start_ns: u64 = 0;
             const device_start = try Device.sample();
+            Trial.declined.store(0, .monotonic);
             var before: std.c.rusage = undefined;
             try std.testing.expectEqual(@as(c_int, 0), std.c.getrusage(std.c.rusage.SELF, &before));
             {
@@ -568,6 +577,7 @@ test "cold posting directory traversal benchmark" {
                 slowest = @max(slowest, c.elapsed);
                 if (c.sparse) slowest_sparse = @max(slowest_sparse, c.elapsed) else slowest_broad = @max(slowest_broad, c.elapsed);
             }
+            if (extended) std.debug.print("POSTING_BUDGET bytes={d} declined={d} warm={}\n", .{ Trial.limit, Trial.declined.load(.monotonic), warm });
             if (extended or reuse_advice) std.debug.print("POSTING_ADVICE extended={} reuse={} warm={} accepted={d}\n", .{ extended, reuse_advice, warm, advised });
             std.debug.print("POSTING_WAVE plane={s} advice={s} warm={} elapsed_ns={d} slowest_ns={d}\n", .{ @tagName(plane), @tagName(mode), warm, wave_ns, slowest });
             if (presence) |policy| {

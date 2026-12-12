@@ -13510,7 +13510,11 @@ pub const HBCIndex = struct {
         const directory = if (root.quantized_directory) |*q| q else return error.MissingQuantizedDirectory;
         if (setup) |limit| {
             if (!directory.mapped_checksum_reads or (limit != 131072 and limit != 262144)) return error.InvalidPostingGroupLimit;
-            directory.benchmark_span = limit;
+            if (@import("antfly_platform").env.getenvBool("ANTFLY_BENCH_DB_ORDERED_READS")) {
+                if (directory.benchmark_pending.len != 0) return error.AlreadyInitialized;
+                directory.benchmark_pending = try directory.alloc.alloc(std.atomic.Mutex, directory.reader.posting_count);
+                @memset(directory.benchmark_pending, .unlocked);
+            } else directory.benchmark_span = limit;
         }
         return directory.benchmark_groups.swap(0, .monotonic);
     }
@@ -18982,6 +18986,12 @@ pub const HBCIndex = struct {
         const directory: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
         const view = try self.nativeLeafScanView(try directory.getAt(handle.entry_index, node_id));
         if (builtin.is_test) if (test_rerank_capture_ordinal) |ordinal| {
+            if (@import("antfly_vectorindex").hbc_index.refinement_trace_ordinal != null) {
+                const set = &view.quantized.rabit;
+                std.debug.print("passage_plane ordinal={d} posting={d} rows={d} bits={d} code_bytes={d} factor_bytes={d}\n", .{
+                    ordinal, node_id, set.getCount(), set.ex_bits, std.mem.sliceAsBytes(set.ex_codes).len, std.mem.sliceAsBytes(set.ex_factors).len,
+                });
+            }
             std.debug.print("passage_leaf ordinal={d} slot={d} posting={d} directory_rows={d}\n", .{ ordinal, handle.entry_index, node_id, directory.reader.posting_count });
         };
         return view;
@@ -20351,6 +20361,92 @@ pub const HBCIndex = struct {
         return experimentalPostingGenerationFromTxn(txn);
     }
 
+    /// Synthetic read-only generation only. Sort by authenticated directory
+    /// slot after bandwidth admission. Keep scoring in the original probe
+    /// order. Overlays, sparse frontiers and projections stay on demand.
+    fn benchmarkReadSelected(self: *HBCIndex, generation: *ExperimentalPostingReadGeneration, probes: []const vectorindex_search_types.FlatCentroidProbe, req: SearchRequest) !void {
+        if (!builtin.is_test) @compileError("fixture only");
+        const root = experimentalPostingRootState(generation) orelse return;
+        const dir = if (root.quantized_directory) |*q| q else return;
+        const pending = dir.benchmark_pending;
+        if (pending.len == 0 or probes.len < 2 or pending.len > probes.len *| 8) return;
+        const mapping = root.retained_segments[0].benchmarkMapping() orelse return error.NoMappedBase;
+        const base = @intFromPtr(dir.reader.data.ptr);
+        const origin = @intFromPtr(mapping.bytes.ptr);
+        if (base < origin or base - origin > mapping.bytes.len or dir.reader.data.len > mapping.bytes.len - (base - origin)) return error.InvalidQuantizedDirectory;
+        const offset = base - origin;
+        var ids: []?u64 = &.{};
+        defer self.alloc.free(ids);
+        var remaining: usize = 0;
+        for (probes) |probe| {
+            const handle = probe.native_scan_handle orelse continue;
+            if (handle.directory != @as(*anyopaque, @ptrCast(dir)) or handle.generation != @as(*const anyopaque, generation) or !dir.canGroupColdEntry(handle.entry_index)) continue;
+            if (ids.len == 0) {
+                ids = try self.alloc.alloc(?u64, pending.len);
+                @memset(ids, null);
+            }
+            if (ids[handle.entry_index] == null) remaining += 1;
+            ids[handle.entry_index] = probe.posting_id;
+        }
+        if (remaining == 0) return;
+        const limit = 256 * 1024;
+        var reads: usize = 0;
+        var bytes: usize = 0;
+        while (remaining != 0) {
+            try vectorindex_search_types.checkCancelled(req);
+            if (dir.benchmark_active.fetchAdd(1, .acq_rel) >= 4) {
+                _ = dir.benchmark_active.fetchSub(1, .release);
+                try std.Io.sleep(std.testing.io, .fromMicroseconds(250), .awake);
+                continue;
+            }
+            defer _ = dir.benchmark_active.fetchSub(1, .release);
+            const buffer = try self.alloc.alloc(u8, limit);
+            defer self.alloc.free(buffer);
+            const before = remaining;
+            var i: usize = 0;
+            while (i < ids.len) {
+                const first = i;
+                i += 1;
+                const id = ids[first] orelse continue;
+                if (!dir.needsVerificationAt(first)) {
+                    ids[first] = null;
+                    remaining -= 1;
+                    continue;
+                }
+                try vectorindex_search_types.checkCancelled(req);
+                const loc = dir.entryLocation(id) orelse return error.InvalidQuantizedDirectory;
+                if (loc.len > limit) {
+                    ids[first] = null;
+                    remaining -= 1;
+                    continue;
+                }
+                if (!pending[first].tryLock()) continue;
+                // A claim covers immutable slots only. No registry lock or
+                // admission mutex is held during the positional read.
+                defer for (pending[first..i]) |*claim| claim.unlock();
+                if (!dir.needsVerificationAt(first)) continue;
+                var length = loc.len;
+                while (i < ids.len) {
+                    const next = ids[i] orelse break;
+                    const range = dir.entryLocation(next) orelse return error.InvalidQuantizedDirectory;
+                    if (range.offset != loc.offset + length or range.len > limit - length or !dir.needsVerificationAt(i) or !pending[i].tryLock()) break;
+                    length += range.len;
+                    i += 1;
+                }
+                try mapping.readAllAt(buffer[0..length], offset + @as(usize, @intCast(loc.offset)));
+                reads += 1;
+                bytes += length;
+                for (first..i) |slot| {
+                    _ = try dir.getAtWithAdvice(slot, ids[slot].?, true);
+                    ids[slot] = null;
+                    remaining -= 1;
+                }
+            }
+            if (before == remaining) try std.Io.sleep(std.testing.io, .fromMicroseconds(250), .awake);
+        }
+        std.debug.print("passage_ordered_reads calls={d} bytes={d}\n", .{ reads, bytes });
+    }
+
     fn planAdjacentLeafReads(self: *HBCIndex, lease: *SearchAdmissionLease, generation: *ExperimentalPostingReadGeneration, probes: []vectorindex_search_types.FlatCentroidProbe) void {
         if (builtin.os.tag != .linux) return;
         if (probes.len < 2) return;
@@ -20428,6 +20524,7 @@ pub const HBCIndex = struct {
         self.planAdjacentLeafReads(lease, generation, probes);
         lease.selected_scan_bytes = selected_bytes;
         try self.reserveSelectedScanBandwidth(lease, selected_bytes, req);
+        if (builtin.is_test and builtin.os.tag == .linux) try self.benchmarkReadSelected(generation, probes, req);
         lease.deferred_flat_bandwidth = false;
     }
 

@@ -1217,6 +1217,8 @@ pub const VerifiedReader = struct {
     mapped_checksum_reads: bool = false,
     residency: if (@import("builtin").is_test) ?@import("passage_residency.zig").Budget else void = if (@import("builtin").is_test) null else {},
     // Optional frozen-wave instrumentation. Never change production defaults.
+    benchmark_pending: if (@import("builtin").is_test) []std.atomic.Mutex else void = if (@import("builtin").is_test) &.{} else {},
+    benchmark_active: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     benchmark_span: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     benchmark_groups: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     benchmark_hints: if (@import("builtin").is_test) WavePostingHints else void = if (@import("builtin").is_test) .{} else {},
@@ -1242,6 +1244,7 @@ pub const VerifiedReader = struct {
     }
 
     pub fn deinit(self: *VerifiedReader) void {
+        if (@import("builtin").is_test) self.alloc.free(self.benchmark_pending);
         if (@import("builtin").is_test) if (self.residency) |*budget| budget.deinit(self.alloc);
         self.alloc.free(self.verification);
         self.alloc.free(self.projection_offsets);
