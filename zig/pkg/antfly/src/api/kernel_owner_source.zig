@@ -106,7 +106,14 @@ fn exerciseStagedColdOwnerBatch() !void {
         abandoned: usize = 0,
         observed_abandoned_close: bool = false,
         batch_acknowledged: bool = false,
+        prior_reader: ?Source.Lease = null,
+        reader_fenced_publication: bool = false,
         failure: ?anyerror = null,
+        fn releaseReader(f: *@This()) void {
+            if (f.prior_reader) |*lease| lease.deinit();
+            f.prior_reader = null;
+        }
+
         const tables = [_]@import("../metadata/table_manager.zig").TableRecord{.{ .table_id = 1, .name = "docs", .schema_json = "{}", .indexes_json = "{\"dense\":{\"type\":\"embeddings\",\"external\":true,\"dimension\":2}}" }};
         const ranges = [_]@import("../metadata/table_manager.zig").RangeRecord{.{ .table_id = 1, .group_id = 2, .range_id = 3, .doc_identity_shard_id = 2, .start_key = "" }};
         fn capture(ptr: *anyopaque, _: []const u8, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
@@ -142,7 +149,7 @@ fn exerciseStagedColdOwnerBatch() !void {
             f.abandoned += 1;
             Source.lock(&f.source.mutex.state);
             defer f.source.mutex.unlock();
-            std.debug.assert(f.source.entries.items[0].active_users == 1);
+            std.debug.assert(f.source.entries.items[0].active_users == @as(usize, 1) + @intFromBool(f.prior_reader != null));
         }
         fn publication(ptr: *anyopaque) bool {
             const f: *@This() = @ptrCast(@alignCast(ptr));
@@ -165,6 +172,14 @@ fn exerciseStagedColdOwnerBatch() !void {
             if (f.change_catalog) {
                 f.revision += 1;
             } else if (!f.batch_acknowledged) {
+                // Keep the original owner borrowed across the acknowledgement
+                // and the attempted promotion. A later read must still join.
+                var binding = try f.source.loadDescriptorWithDeadline(std.testing.allocator, 2, "docs", null);
+                defer binding.deinit(std.testing.allocator);
+                f.prior_reader = f.source.tryPinStartupOwner(2, "docs", binding.view()) orelse return error.MissingPriorReader;
+                var known = try f.prior_reader.?.owner().lookupJson("docs", "{\"key\":\"seed\",\"include_all_fields\":true}");
+                defer known.deinit();
+                try std.testing.expect(std.mem.indexOf(u8, known.bytes(), "\"stable\"") != null);
                 _ = (try f.source.writeSource().batchGroupLocal(std.testing.allocator, 2, "docs", .{
                     .writes = &.{
                         .{ .key = "other", .value = "{\"tenant\":\"audit\",\"title\":\"private\",\"_embeddings\":{\"dense\":[0,1]}}" },
@@ -183,13 +198,14 @@ fn exerciseStagedColdOwnerBatch() !void {
         defer owner.deinit();
         f.source = &owner;
         const src = owner.pairedWriteSource();
-        _ = (try src.batchGroupLocal(a, 2, "docs", .{ .writes = &.{.{ .key = "seed", .value = "{}" }}, .sync_level = .write })) orelse return error.MissingTable;
+        _ = (try src.batchGroupLocal(a, 2, "docs", .{ .writes = &.{.{ .key = "seed", .value = "{\"tenant\":\"archive\",\"title\":\"stable\"}" }}, .sync_level = .write })) orelse return error.MissingTable;
     }
     {
         var owner = Source.init(a, root, catalog, read_gate.alreadyReadSafeBarrier());
         defer owner.deinit();
         f.source = &owner;
         const src = owner.pairedWriteSource();
+        defer f.releaseReader();
         owner.test_apply_control_hooks = .{ .ptr = &f, .before_close = Fixture.beforeClose };
         for ([_]bool{ true, false, true }) |change| {
             f.change_catalog = change;
@@ -207,6 +223,17 @@ fn exerciseStagedColdOwnerBatch() !void {
                 // The acknowledged batch can leave background work holding
                 // the DB writer. Startup publication retries this busy state.
                 try std.testing.expect(f.batch_acknowledged);
+                if (f.prior_reader) |*lease| {
+                    defer f.releaseReader();
+                    try std.testing.expectEqual(.busy, result.result.state);
+                    var old = try lease.owner().lookupJson("docs", "{\"key\":\"seed\",\"include_all_fields\":true}");
+                    defer old.deinit();
+                    try std.testing.expect(std.mem.indexOf(u8, old.bytes(), "\"stable\"") != null);
+                    var fresh = (try Source.lookupGroupLocal(&owner, a, 2, "docs", "last", .{ .include_all_fields = true }, .stale)) orelse return error.MissingAcknowledgedDocument;
+                    defer fresh.deinit(a);
+                    try std.testing.expect(std.mem.indexOf(u8, fresh.json, "\"ack\"") != null);
+                    f.reader_fenced_publication = true;
+                }
                 if (result.result.state == .busy) {
                     if (platform_time.monotonicNs() >= deadline) return error.SchemaPublicationDidNotComplete;
                     try std.testing.io.sleep(.fromMilliseconds(1), .awake);
@@ -223,6 +250,7 @@ fn exerciseStagedColdOwnerBatch() !void {
                 break;
             }
         }
+        try std.testing.expect(f.reader_fenced_publication);
         if (!f.observed_abandoned_close) return error.MissingStaleCandidateRetirement;
         try std.testing.expectEqual(@as(usize, 2), f.cold_opens);
         try std.testing.expect(f.abandoned >= 2);

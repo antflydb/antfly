@@ -2457,3 +2457,38 @@ and 1,521 independent reads in 5.012 s, both at 82,509,824 bytes. The
 sparse control needed two shared reads at every size with the same bytes
 as independent reads at that size. Larger blocks still amplified sparse
 traffic from 12 KiB at 4 KiB to 512 KiB at 256 KiB.
+
+#### Generation-scoped ordered read path
+
+On Linux set `ANTFLY_EXPERIMENT_ORDERED_POSTING_READS=1` before
+opening the generation. Omit both `ANTFLY_BENCH_DB_ORDERED_READS`
+and `ANTFLY_BENCH_DB_POSTING_LIMIT` to exercise the same setup used
+outside the benchmark. The experiment defaults off. It changes neither
+the posting format nor the decision to refine or rerank a candidate.
+
+Each enabled mapped directory reserves a claim per slot at open, up to
+1,048,576 slots. Allocation failure or a larger directory keeps the
+ordinary mapped path. After scan admission, each broad caller builds
+a private bitmap of selected cold slots for this generation. Four
+workers per directory can each use one 256 KiB scratch buffer. A shared
+limit of eight buffers bounds scratch space across generations. A
+caller encountering global pressure falls back to mapped access.
+Contending readers check request cancellation before waiting, on each
+wake and at most 10 ms apart while parked. An in-flight synchronous
+read can take longer. Completion releases claims before waking readers.
+The original mapping remains authoritative if a backing file is
+replaced or its descriptor cannot be retained.
+
+Run the vectorindex test filtered to `ordered posting reads coordinate`.
+It checks cancellation, a failed read, the unselected gap between two
+runs, eight overlapping callers, reuse without further reads, a
+single-slot bypass and corruption in another generation.
+
+For the serving gate run `zig build antfly-storage-owner-source-test`
+from `zig/`. In the staged configuration test, an owner lease acquired
+before the write must remain readable after acknowledgement. Its
+presence must defer exclusive promotion. A new reader verifies the
+acknowledged row before the old lease drains. The test then checks
+sequence coverage and tenant-filtered rankings in process and on reopen.
+The separate paused-open and restore tests exercise the public route
+and its consistency proof.
