@@ -5955,9 +5955,14 @@ verifies a known document. The stripped macOS arm64 CLI `eece128058355`
 passed this drill with simulated S3 and STS responses. The stripped
 macOS arm64 CLI `3a8d76f1fbb7` passed the local three-shard native and
 portable recovery drills on encrypted APFS. The native inspector
-authenticated all three shard trees and reported zero documents for
-this fixture. The drill verified the expected rows on every replacement
-data voter after cold restart. The stripped macOS arm64 ReleaseFast
+authenticated all three shard trees and reported zero documents on
+that package. Inspection now opens the captured primary's document
+namespace and visits records directly, preserving the portable export
+admission rules for coordinated sources. Preflight verified the released
+physical and logical fixtures and counted the three documents in the
+retained multi-shard Raft archive. A native primary that requires a
+separate key produces an incomplete inspection report. The recovery drill
+verified the expected rows on every replacement data voter after cold restart. The stripped macOS arm64 ReleaseFast
 CLI `15677ad39407` also passed the native Raft recovery, QuePaxa
 relational data-key rotation, and pgcrypto interoperability drills.
 Recovery from retained cloud repositories using production IAM roles

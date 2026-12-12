@@ -475,7 +475,7 @@ pub const StoreInspection = struct {
             return err;
         };
         defer store.close();
-        try self.inspect(&store, catalogs);
+        try self.inspectNativeStore(&store, catalogs);
     }
 
     fn inspectLogicalShard(self: *StoreInspection, path: []const u8, catalogs: InspectionCatalogs) !bool {
@@ -501,8 +501,24 @@ pub const StoreInspection = struct {
         var store = try @import("../docstore.zig").DocStore.open(a, scratch_z, .{});
         defer store.close();
         _ = try @import("../db/core.zig").importStoreSnapshotWithIo(a, io, &store, path, self.options.cancellation);
-        try self.inspect(&store, catalogs);
+        try self.inspectNativeStore(&store, catalogs);
         return true;
+    }
+
+    fn inspectNativeStore(self: *StoreInspection, store: *@import("../docstore.zig").DocStore, catalogs: InspectionCatalogs) !void {
+        var options = self.options;
+        options.max_expanded_bytes = self.remaining_logical_bytes;
+        var inspector: preflight.Inspector = .{ .allocator = self.allocator, .report = self.report, .options = options };
+        defer inspector.deinit();
+        if (catalogs.indexes_json.len != 0) try inspector.indexCatalogJson(catalogs.indexes_json);
+        if (catalogs.replication_sources_json.len != 0) try inspector.replicationSourcesJson(catalogs.replication_sources_json);
+        const scanned = try portable_backup.visitNativePrimaryForInspection(self.allocator, store, .{
+            .max_logical_bytes = options.max_expanded_bytes,
+            .max_metadata_bytes = options.max_metadata_bytes,
+            .max_document_bytes = options.max_document_bytes,
+            .cancellation = options.cancellation,
+        }, &inspector, preflight.Inspector.visit);
+        self.remaining_logical_bytes -= scanned;
     }
 
     fn inspectFile(self: *StoreInspection, file: std.Io.File, size: u64, catalogs: InspectionCatalogs) !void {
@@ -2193,6 +2209,12 @@ test "backup preflight counts released physical and logical native records" {
         });
         defer source.close();
         try source.batch(.{ .writes = &.{.{ .key = "one", .value = "{\"title\":\"preserved\"}" }} });
+        // A routed native checkpoint can be inspected without minting a
+        // standalone portable backup that omits its coordination authority.
+        try source.core.store.put(@import("../db/relational/integrity/topology.zig").fence_key, "present");
+        var portable: std.ArrayList(u8) = .empty;
+        defer portable.deinit(a);
+        try std.testing.expectError(error.CoordinatedConstraintPortableBackupUnsupported, portable_backup.exportPortable(a, source.core.store, &portable));
         var snapshot = try source.core.pinPortableSnapshot();
         defer snapshot.deinit();
         _ = try snapshot.materialize(a, io, logical_root, .none);

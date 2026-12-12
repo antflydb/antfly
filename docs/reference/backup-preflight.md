@@ -87,8 +87,10 @@ choose an encrypted volume for `--staging-dir` (the working directory by
 default for encrypted archives). Antfly extracts the component files there
 and removes them on normal completion or handled errors. After a crash, check
 the staging directory for leftover files. The inspector validates each shard
-tree and scans its primary checkpoint. Legacy logical shard images are decoded
-in a private directory on the staging volume. A separately protected native
+tree and visits the primary records directly, including records in coordinated
+Raft checkpoints. This scan produces an inspection report and does not create a
+portable backup. Legacy logical shard images are decoded in a private directory
+on the staging volume. A separately protected native
 primary returns an incomplete report with `native_checkpoint_key_required`.
 The archive keyring authenticates the enclosing AFE stream. The inspector
 reports the authenticated inner source and companion identities. A missing keyring argument produces

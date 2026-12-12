@@ -282,7 +282,15 @@ const PortableBlob = struct {
     size_bytes: u64,
 };
 
+const PrimaryInspection = struct {
+    options: FileInspectionOptions,
+    logical_bytes: u64 = 0,
+    context: *anyopaque,
+    visit: *const fn (*anyopaque, backup_codec.BlockType, []const u8) anyerror!void,
+};
+
 const PortableOutputMode = union(enum) {
+    inspection: *PrimaryInspection,
     inventory: *std.ArrayListUnmanaged(PortableObject),
     bundle: struct {
         expected: []const PortableObject,
@@ -325,7 +333,7 @@ const PortableOutput = struct {
         try self.chargeBytes(backup_codec.header_size);
         switch (self.mode) {
             .inventory => if (self.writer) |writer| try backup_codec.writeHeaderTo(writer, header),
-            .bundle => {},
+            .inspection, .bundle => {},
         }
     }
 
@@ -334,6 +342,10 @@ const PortableOutput = struct {
         if (self.source_certificate) |builder| try builder.addBlock(@backingInt(block_type), payload);
         try self.chargeBytes(backup_codec.block_envelope_overhead + payload.len);
         switch (self.mode) {
+            .inspection => |inspection| {
+                try chargeInspectionBlock(self.alloc, inspection.options, &inspection.logical_bytes, block_type, payload, false);
+                try inspection.visit(inspection.context, block_type, payload);
+            },
             .inventory => |objects| {
                 var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
                 std.crypto.hash.sha2.Sha256.hash(payload, &digest, .{});
@@ -920,18 +932,43 @@ fn exportSourceProofs(alloc: Allocator, scan: *DocStore.Txn, out: *PortableOutpu
     }
 }
 
+/// Visit primary records for offline native inspection. This mode has no
+/// archive writer and cannot emit a portable backup or a restore proof.
+pub fn visitNativePrimaryForInspection(
+    alloc: Allocator,
+    store: *DocStore,
+    options: FileInspectionOptions,
+    context: anytype,
+    comptime visit: anytype,
+) !u64 {
+    const Adapter = struct {
+        fn run(opaque_context: *anyopaque, kind: backup_codec.BlockType, payload: []const u8) anyerror!void {
+            const typed: @TypeOf(context) = @ptrCast(@alignCast(opaque_context));
+            return visit(typed, kind, payload);
+        }
+    };
+    var inspection: PrimaryInspection = .{ .options = options, .context = context, .visit = Adapter.run };
+    var out: PortableOutput = .{ .alloc = alloc, .mode = .{ .inspection = &inspection }, .cancellation = options.cancellation };
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    try exportPortableSnapshot(alloc, &read, &out, null, null);
+    return inspection.logical_bytes;
+}
+
 fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableOutput, cohort: ?CohortProof, source_copy: ?SourceCopyProof) !void {
-    // The relational cohort and source-copy proofs enroll different state.
-    // No portable format carries the table-wide DAG ledger or pending votes.
-    if (try @import("db/artifact_inventory.zig").requiresDagCohort(alloc, scan))
-        return error.CoordinatedConstraintPortableBackupUnsupported;
-    // Pending jobs are local control state, not portable primary records.
-    // Refuse the immutable cut rather than silently omitting their authority.
-    {
-        var cursor = try scan.openPhysicalCursorAdapter();
-        defer cursor.close();
-        for ([_][]const u8{ internal_keys.graph_endpoint_cleanup_prefix, internal_keys.graph_owner_replay_prefix }) |prefix| {
-            if (try cursor.seekAtOrAfter(prefix)) |row| if (std.mem.startsWith(u8, row.key, prefix)) return error.StorageBusy;
+    if (out.mode != .inspection) {
+        // The relational cohort and source-copy proofs enroll different state.
+        // No portable format carries the table-wide DAG ledger or pending votes.
+        if (try @import("db/artifact_inventory.zig").requiresDagCohort(alloc, scan))
+            return error.CoordinatedConstraintPortableBackupUnsupported;
+        // Pending jobs are local control state, not portable primary records.
+        // Refuse the immutable cut rather than silently omitting their authority.
+        {
+            var cursor = try scan.openPhysicalCursorAdapter();
+            defer cursor.close();
+            for ([_][]const u8{ internal_keys.graph_endpoint_cleanup_prefix, internal_keys.graph_owner_replay_prefix }) |prefix| {
+                if (try cursor.seekAtOrAfter(prefix)) |row| if (std.mem.startsWith(u8, row.key, prefix)) return error.StorageBusy;
+            }
         }
     }
 
@@ -953,69 +990,7 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
             return error.SourceSnapshotCutMismatch;
         }
     }
-    // A retirement can have already removed its last catalog binding while
-    // still retaining cross-table cleanup authority. The catalog alone cannot
-    // establish that this is a portable, table-local image.
-    const retirement = scan.get(@import("db/relational/integrity/retirement.zig").key) catch |err| switch (err) {
-        error.NotFound => null,
-        else => return err,
-    };
-    if (retirement != null) return error.CoordinatedConstraintPortableBackupUnsupported;
-    const generation_retirement = scan.get(@import("db/relational/integrity/generation_retirement.zig").key) catch |err| switch (err) {
-        error.NotFound => null,
-        else => return err,
-    };
-    if (generation_retirement != null) return error.CoordinatedConstraintPortableBackupUnsupported;
-    const generation_gc = @import("db/relational/integrity/generation_retirement.zig");
-    const gc_progress = scan.get(generation_gc.gc_progress_key) catch |err| switch (err) {
-        error.NotFound => null,
-        else => return err,
-    };
-    if (gc_progress != null) return error.CoordinatedConstraintPortableBackupUnsupported;
-    inline for (.{ generation_gc.activation_receipt_key, generation_gc.completed_pending_key, generation_gc.acknowledged_receipt_key }) |authority_key| {
-        const authority = scan.get(authority_key) catch |err| switch (err) {
-            error.NotFound => null,
-            else => return err,
-        };
-        if (authority != null) return error.CoordinatedConstraintPortableBackupUnsupported;
-    }
-    // Replicated GC may remove physical tombstones, but the permanent
-    // accepted-generation scope still denies delayed old-generation attaches.
-    // Portable backup cannot silently discard either authority.
-    var retired_cursor = try scan.openCursor();
-    defer retired_cursor.close();
-    if (try retired_cursor.seekAtOrAfter(generation_gc.active_prefix)) |entry| {
-        if (std.mem.startsWith(u8, entry.key, generation_gc.active_prefix)) return error.CoordinatedConstraintPortableBackupUnsupported;
-    }
-    const admitted_prefix = @import("db/relational/integrity/generation_admission.zig").prefix;
-    if (try retired_cursor.seekAtOrAfter(admitted_prefix)) |entry| {
-        // A certified source-copy stream is a private logical decoder, not
-        // an independently restorable database. It carries the pinned row
-        // cut and excludes physical acceptance authority; the destination
-        // cohort reconstructs that authority at its activation barrier.
-        if (std.mem.startsWith(u8, entry.key, admitted_prefix) and cohort == null and source_copy == null)
-            return error.CoordinatedConstraintPortableBackupUnsupported;
-    }
-    const topology_fence = scan.get(@import("db/relational/integrity/topology.zig").fence_key) catch |err| switch (err) {
-        error.NotFound => null,
-        else => return err,
-    };
-    if (cohort) |proof| {
-        _ = try proof.encode();
-        const fence = try @import("db/relational/integrity/topology.zig").Fence.decode(topology_fence orelse return error.BackupIntegrityFailure);
-        if (!fence.eql(proof.seal.fence)) return error.BackupIntegrityFailure;
-        const namespace = try doc_identity.loadNamespaceTxn(scan) orelse return error.BackupIntegrityFailure;
-        if (!namespace.eql(proof.namespace)) return error.BackupIntegrityFailure;
-    } else if (topology_fence != null) return error.CoordinatedConstraintPortableBackupUnsupported;
-    // A table-local portable stream cannot prove cross-table FK coverage or
-    // relocate globally routed claims. Do not silently export declarations
-    // while dropping their enforcement records. Native coordinated snapshots
-    // retain these records; portable support needs its distributed barrier.
-    const integrity_catalog = scan.get(@import("db/relational/integrity/catalog.zig").key) catch |err| switch (err) {
-        error.NotFound => null,
-        else => return err,
-    };
-    if (cohort == null and source_copy == null) try requireUncoordinatedRelationalState(alloc, scan, integrity_catalog);
+    const integrity_catalog = if (out.mode == .inspection) null else try requirePortableSnapshotAuthority(alloc, scan, cohort, source_copy);
     if (out.stats) |stats| stats.snapshot_passes += 1;
     const backup_id = @as([16]u8, @splat(0)); // zero UUID for now
     try out.writeHeader(.{
@@ -1173,8 +1148,10 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
         var proofs: std.ArrayListUnmanaged(backup_codec.KeyValueEntry) = .empty;
         defer deinitKeyValueBatch(alloc, &proofs);
         var proof_bytes: usize = 0;
-        var accepted = try retired_cursor.seekAtOrAfter(admission.prefix);
-        while (accepted) |item| : (accepted = try retired_cursor.next()) {
+        var admission_cursor = try scan.openCursor();
+        defer admission_cursor.close();
+        var accepted = try admission_cursor.seekAtOrAfter(admission.prefix);
+        while (accepted) |item| : (accepted = try admission_cursor.next()) {
             if (!std.mem.startsWith(u8, item.key, admission.prefix)) break;
             try out.cancellation.check();
             if (out.source_generation_admission_count >= max_source_generation_admissions)
@@ -1526,6 +1503,73 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
         .total_bytes = out.bytes_written,
     });
     try out.writeBlock(.file_footer, &file_footer);
+}
+
+fn requirePortableSnapshotAuthority(alloc: Allocator, scan: *DocStore.Txn, cohort: ?CohortProof, source_copy: ?SourceCopyProof) !?[]const u8 {
+    // A retirement can have already removed its last catalog binding while
+    // still retaining cross-table cleanup authority. The catalog alone cannot
+    // establish that this is a portable, table-local image.
+    const retirement = scan.get(@import("db/relational/integrity/retirement.zig").key) catch |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+    if (retirement != null) return error.CoordinatedConstraintPortableBackupUnsupported;
+    const generation_retirement = scan.get(@import("db/relational/integrity/generation_retirement.zig").key) catch |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+    if (generation_retirement != null) return error.CoordinatedConstraintPortableBackupUnsupported;
+    const generation_gc = @import("db/relational/integrity/generation_retirement.zig");
+    const gc_progress = scan.get(generation_gc.gc_progress_key) catch |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+    if (gc_progress != null) return error.CoordinatedConstraintPortableBackupUnsupported;
+    inline for (.{ generation_gc.activation_receipt_key, generation_gc.completed_pending_key, generation_gc.acknowledged_receipt_key }) |authority_key| {
+        const authority = scan.get(authority_key) catch |err| switch (err) {
+            error.NotFound => null,
+            else => return err,
+        };
+        if (authority != null) return error.CoordinatedConstraintPortableBackupUnsupported;
+    }
+    // Replicated GC may remove physical tombstones, but the permanent
+    // accepted-generation scope still denies delayed old-generation attaches.
+    // Portable backup cannot silently discard either authority.
+    var retired_cursor = try scan.openCursor();
+    defer retired_cursor.close();
+    if (try retired_cursor.seekAtOrAfter(generation_gc.active_prefix)) |entry| {
+        if (std.mem.startsWith(u8, entry.key, generation_gc.active_prefix)) return error.CoordinatedConstraintPortableBackupUnsupported;
+    }
+    const admitted_prefix = @import("db/relational/integrity/generation_admission.zig").prefix;
+    if (try retired_cursor.seekAtOrAfter(admitted_prefix)) |entry| {
+        // A certified source-copy stream is a private logical decoder, not
+        // an independently restorable database. It carries the pinned row
+        // cut and excludes physical acceptance authority; the destination
+        // cohort reconstructs that authority at its activation barrier.
+        if (std.mem.startsWith(u8, entry.key, admitted_prefix) and cohort == null and source_copy == null)
+            return error.CoordinatedConstraintPortableBackupUnsupported;
+    }
+    const topology_fence = scan.get(@import("db/relational/integrity/topology.zig").fence_key) catch |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+    if (cohort) |proof| {
+        _ = try proof.encode();
+        const fence = try @import("db/relational/integrity/topology.zig").Fence.decode(topology_fence orelse return error.BackupIntegrityFailure);
+        if (!fence.eql(proof.seal.fence)) return error.BackupIntegrityFailure;
+        const namespace = try doc_identity.loadNamespaceTxn(scan) orelse return error.BackupIntegrityFailure;
+        if (!namespace.eql(proof.namespace)) return error.BackupIntegrityFailure;
+    } else if (topology_fence != null) return error.CoordinatedConstraintPortableBackupUnsupported;
+    // A table-local portable stream cannot prove cross-table FK coverage or
+    // relocate globally routed claims. Do not silently export declarations
+    // while dropping their enforcement records. Native coordinated snapshots
+    // retain these records; portable support needs its distributed barrier.
+    const integrity_catalog = scan.get(@import("db/relational/integrity/catalog.zig").key) catch |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+    if (cohort == null and source_copy == null) try requireUncoordinatedRelationalState(alloc, scan, integrity_catalog);
+    return integrity_catalog;
 }
 
 /// A pristine empty catalog is a schema-identity fact, not cross-table
@@ -3465,6 +3509,54 @@ const InspectionMetadata = struct {
     }
 };
 
+fn chargeInspectionBlock(
+    alloc: Allocator,
+    options: FileInspectionOptions,
+    logical_bytes: *u64,
+    kind: backup_codec.BlockType,
+    payload: []const u8,
+    replays_admitted_documents: bool,
+) !void {
+    if (payload.len > options.max_logical_bytes -| logical_bytes.*)
+        return error.BackupExpansionLimitExceeded;
+    logical_bytes.* += payload.len;
+    if (kind == .metadata_batch) {
+        const metadata = try backup_codec.KeyValueBatchReader.init(payload);
+        metadata.checkEntryLimit(options.max_metadata_bytes) catch |err| switch (err) {
+            error.StreamTooLong => return error.BackupExpansionLimitExceeded,
+            else => return err,
+        };
+    }
+    if (kind == .artifact_batch or kind == .chunk_batch) {
+        checkArtifactDocumentLimit(alloc, payload, options.max_document_bytes) catch |err| switch (err) {
+            error.StreamTooLong => return error.BackupExpansionLimitExceeded,
+            else => return err,
+        };
+    }
+    // A document may be compressed inside an already decoded block.
+    // Charge its expansion before visiting it unless this exact block
+    // has already been admitted and each reread pins its plaintext.
+    if (kind == .document_batch and !replays_admitted_documents) {
+        const entries = try backup_codec.decodeDocumentBatchBorrowed(alloc, payload);
+        defer alloc.free(entries);
+        for (entries) |entry| {
+            if (entry.value_flags & backup_codec.doc_value_flag_compressed == 0) {
+                if (entry.value_flags & backup_codec.doc_value_flag_relational_row == 0 and entry.value.len > options.max_document_bytes)
+                    return error.BackupExpansionLimitExceeded;
+                continue;
+            }
+            try options.cancellation.check();
+            const remaining = options.max_logical_bytes - logical_bytes.*;
+            const limit = @min(options.max_document_bytes, std.math.cast(usize, remaining +| entry.value.len) orelse std.math.maxInt(usize));
+            const expanded_size = backup_codec.zstdExpandedSizeLimited(alloc, entry.value, limit) catch |err| switch (err) {
+                error.StreamTooLong => return error.BackupExpansionLimitExceeded,
+                else => return err,
+            };
+            logical_bytes.* += expanded_size -| entry.value.len;
+        }
+    }
+}
+
 const InspectionReader = struct {
     inner: PortableArchiveReader(backup_codec.FileReader),
     options: FileInspectionOptions,
@@ -3481,44 +3573,9 @@ const InspectionReader = struct {
         const remaining_bytes = std.math.cast(usize, self.options.max_logical_bytes -| self.logical_bytes) orelse std.math.maxInt(usize);
         const block = try self.inner.readBlockLimited(alloc, remaining_bytes);
         errdefer alloc.free(block.payload);
-        if (block.payload.len > self.options.max_logical_bytes -| self.logical_bytes)
-            return error.BackupExpansionLimitExceeded;
-        self.logical_bytes += block.payload.len;
+        try chargeInspectionBlock(alloc, self.options, &self.logical_bytes, block.block_type, block.payload, self.replays_admitted_documents);
         if (block.block_type == .metadata_batch) {
-            const metadata = try backup_codec.KeyValueBatchReader.init(block.payload);
-            metadata.checkEntryLimit(self.options.max_metadata_bytes) catch |err| switch (err) {
-                error.StreamTooLong => return error.BackupExpansionLimitExceeded,
-                else => return err,
-            };
             if (self.capture_metadata) |capture| capture.remember(alloc, block.payload);
-        }
-        if (block.block_type == .artifact_batch or block.block_type == .chunk_batch) {
-            checkArtifactDocumentLimit(alloc, block.payload, self.options.max_document_bytes) catch |err| switch (err) {
-                error.StreamTooLong => return error.BackupExpansionLimitExceeded,
-                else => return err,
-            };
-        }
-        // A document may be compressed inside an already decoded block.
-        // Charge its expansion before visiting it unless this exact block
-        // has already been admitted and each reread pins its plaintext.
-        if (block.block_type == .document_batch and !self.replays_admitted_documents) {
-            const entries = try backup_codec.decodeDocumentBatchBorrowed(alloc, block.payload);
-            defer alloc.free(entries);
-            for (entries) |entry| {
-                if (entry.value_flags & backup_codec.doc_value_flag_compressed == 0) {
-                    if (entry.value_flags & backup_codec.doc_value_flag_relational_row == 0 and entry.value.len > self.options.max_document_bytes)
-                        return error.BackupExpansionLimitExceeded;
-                    continue;
-                }
-                try self.options.cancellation.check();
-                const remaining = self.options.max_logical_bytes - self.logical_bytes;
-                const limit = @min(self.options.max_document_bytes, std.math.cast(usize, remaining +| entry.value.len) orelse std.math.maxInt(usize));
-                const expanded_size = backup_codec.zstdExpandedSizeLimited(alloc, entry.value, limit) catch |err| switch (err) {
-                    error.StreamTooLong => return error.BackupExpansionLimitExceeded,
-                    else => return err,
-                };
-                self.logical_bytes += expanded_size -| entry.value.len;
-            }
         }
         return block;
     }

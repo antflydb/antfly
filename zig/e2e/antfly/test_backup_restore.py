@@ -3678,6 +3678,52 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             (shard,) = manifest["shards"]
             archived = backup_root / shard["snapshot_path"] / "primary-lsm"
             archived_envelope = (archived / "directory.key").read_bytes()
+            if replace_live:
+                exported = cluster.root / "protected-native.afe"
+                transport_key = write_keyring("inspection-transport.json", "inspection")
+                subprocess.run(
+                    [
+                        binary,
+                        "backup",
+                        "--export-existing",
+                        "--backup-id",
+                        entry["table_backup_id"],
+                        "--location",
+                        repository["location"],
+                        "--out",
+                        exported,
+                        "--keyring",
+                        transport_key,
+                    ],
+                    cwd=cluster.root,
+                    capture_output=True,
+                    check=True,
+                    timeout=30,
+                )
+                inspection = json.loads(
+                    subprocess.check_output(
+                        [
+                            binary,
+                            "backup",
+                            "inspect",
+                            "--input",
+                            exported,
+                            "--keyring",
+                            transport_key,
+                            "--staging-dir",
+                            cluster.root,
+                        ],
+                        cwd=cluster.root,
+                        timeout=30,
+                    )
+                )
+                assert inspection["source"]["format"] == "native", inspection
+                completeness = inspection["completeness"]
+                assert not completeness["scan_complete"], inspection
+                assert not completeness["counts_complete"], inspection
+                assert (
+                    completeness["failure_code"] == "native_checkpoint_key_required"
+                ), inspection
             (archive_owner,) = [
                 owner
                 for (primary, owner), _ in primary_stores
