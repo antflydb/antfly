@@ -416,7 +416,7 @@ fn transcribeAudioHelper(ctx: HelperContext) anyerror!Value {
         .url = url_str,
         .language = language,
         .timestamps = timestamps,
-        .diarization = diarization,
+        .diarization = if (diarization orelse false) .{} else null,
     }) catch |err| {
         const result = try formatErrorDirective(ctx.arena, 0, @errorName(err));
         return .{ .safe_string = result };

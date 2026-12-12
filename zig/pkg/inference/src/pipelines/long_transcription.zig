@@ -64,10 +64,13 @@ pub const Segment = struct {
     end_ms: u64,
     /// Word spans estimated inside the phrase; see `whisper_timestamps.splitWords`.
     words: []Word,
-    /// Speaker cluster from local diarization (`speaker_embedding.zig`), in
+    /// Dominant speaker from diarization (`speaker_attribution.zig`), in
     /// order of first appearance; null when diarization was off or the
     /// phrase had no usable audio.
     speaker_index: ?u8 = null,
+    /// Every speaker heard during the phrase, as a bit per speaker index;
+    /// more than one bit means overlapping speech. Zero without diarization.
+    speakers: u8 = 0,
 };
 
 pub fn freeSegments(allocator: std.mem.Allocator, segments: []Segment) void {
@@ -100,6 +103,9 @@ pub fn makeSegment(allocator: std.mem.Allocator, text: []const u8, start_ms: u64
 }
 
 pub const Result = struct {
+    /// All visible speaker slots were used, even if some activity did
+    /// not overlap any recognized words. Null when analysis did not run.
+    speakers_saturated: ?bool = null,
     decode_observation: transcription.DecodeObservation = .{},
     allocator: std.mem.Allocator,
     segments: []Segment,

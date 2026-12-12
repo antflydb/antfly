@@ -35,6 +35,14 @@ const vad = @import("vad.zig");
 const transcription = @import("transcription.zig");
 const whisper_timestamps = @import("whisper_timestamps.zig");
 
+/// Source of finalized speaker turns on the session timeline.
+pub const TurnSource = struct {
+    context: *anyopaque,
+    /// First turn change after `start_ms` and before `end_ms`, in session
+    /// milliseconds, or null when none is final.
+    turnBefore: *const fn (context: *anyopaque, start_ms: u64, end_ms: u64) ?u64,
+};
+
 pub const Config = struct {
     /// Internal buffer rate. Whisper consumes 16 kHz.
     sample_rate: u32 = audio.WHISPER_SAMPLE_RATE,
@@ -59,6 +67,9 @@ pub const Config = struct {
     /// re-decode short open segments many times, so trimming the encoder to
     /// the audio present is the default here.
     audio_context: transcription.AudioContext = .dynamic,
+    /// Speaker turns: an open segment closes at a finalized turn change,
+    /// like silence closes it.
+    turns: ?TurnSource = null,
 
     pub fn validate(self: Config) !void {
         try self.vad.validate();
@@ -90,6 +101,10 @@ pub const Event = struct {
     language: ?[]u8,
     /// Word spans on the session timeline. Empty for partials.
     words: []Word = &.{},
+    /// Dominant speaker of a final event when the session diarizes.
+    speaker: ?u8 = null,
+    /// Every speaker heard during a final event, a bit per speaker index.
+    speakers: u8 = 0,
 
     pub fn deinit(self: *Event, allocator: std.mem.Allocator) void {
         allocator.free(self.text);
@@ -195,6 +210,18 @@ pub const Session = struct {
         events: *std.ArrayListUnmanaged(Event),
         commit: bool,
     ) !void {
+        return self.processWithHoldback(transcriber, events, commit, null);
+    }
+
+    /// Reserve both destinations before committing the decoder state.
+    /// A speaker holdback can release all older events in this same batch.
+    pub fn processWithHoldback(
+        self: *Session,
+        transcriber: anytype,
+        events: *std.ArrayListUnmanaged(Event),
+        commit: bool,
+        waiting: ?*std.ArrayListUnmanaged(Event),
+    ) !void {
         var staged = try self.stageProcessing();
         defer {
             // Processing borrows the original PCM allocation. Neither a failed
@@ -210,7 +237,9 @@ pub const Session = struct {
         try staged.processInPlace(transcriber, &staged_events, commit);
         // Reserve before changing either owner; allocation failure rolls back
         // the same way as a decoder or policy failure.
-        try events.ensureUnusedCapacity(self.allocator, staged_events.items.len);
+        if (waiting) |queue| try queue.ensureUnusedCapacity(self.allocator, staged_events.items.len);
+        const backlog = if (waiting) |queue| queue.items.len else 0;
+        try events.ensureUnusedCapacity(self.allocator, staged_events.items.len + backlog);
         var owned_buffer = self.buffer;
         std.mem.copyForwards(f32, owned_buffer.items[0..staged.buffer.items.len], staged.buffer.items);
         owned_buffer.items.len = staged.buffer.items.len;
@@ -277,6 +306,22 @@ pub const Session = struct {
             // span would lose its tail.
             const span_end = if (settled) first.end else self.buffer.items.len;
             const span_len = span_end - first.start;
+            // A finalized turn inside the decode window takes precedence
+            // over a forced length split, even on one large append.
+            if (self.config.turns) |turns| {
+                const start_ms = vad.samplesToMs(rate, self.buffer_start + first.start);
+                const end_ms = vad.samplesToMs(rate, self.buffer_start + span_end);
+                if (turns.turnBefore(turns.context, start_ms + 1, end_ms)) |turn_ms| {
+                    const turn_sample: u64 = @intCast(@as(u128, turn_ms) * rate / 1000);
+                    const cut: usize = @intCast(@max(turn_sample, self.buffer_start) - self.buffer_start);
+                    if (cut > first.start and cut < span_end and cut - first.start <= max_segment) {
+                        try self.finalize(transcriber, events, first.start, cut);
+                        self.drop(cut);
+                        continue;
+                    }
+                }
+            }
+
             if (if (settled) span_len > max_segment else span_len >= max_segment) {
                 const search_lo = first.start + (max_segment / 4) * 3;
                 var split = vad.quietestSplit(self.buffer.items, rate, search_lo, first.start + max_segment, self.config.vad);
@@ -793,7 +838,9 @@ fn processAllocationFailureProbe(a: std.mem.Allocator) !void {
     try session.append(speech, test_rate);
     const audio_pointer = session.buffer.items.ptr;
     var fake = FakeTranscriber{ .allocator = a };
-    session.process(&fake, &events, true) catch |err| {
+    var waiting = std.ArrayListUnmanaged(Event).empty;
+    defer waiting.deinit(a);
+    session.processWithHoldback(&fake, &events, true, &waiting) catch |err| {
         try std.testing.expectEqual(@as(u64, 0), session.buffer_start);
         try std.testing.expectEqual(audio_pointer, session.buffer.items.ptr);
         try std.testing.expectEqualSlices(f32, speech, session.buffer.items);
@@ -805,4 +852,30 @@ fn processAllocationFailureProbe(a: std.mem.Allocator) !void {
 
 test "streaming transcription processing is atomic under allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, processAllocationFailureProbe, .{});
+}
+
+test "streaming session honors turns before forced splits on a long append" {
+    const a = std.testing.allocator;
+    const Turns = struct {
+        fn next(_: *anyopaque, start: u64, end: u64) ?u64 {
+            for ([_]u64{ 1000, 5500 }) |turn| if (start < turn and turn < end) return turn;
+            return null;
+        }
+    };
+    var context: u8 = 0;
+    const speech = try toneChunk(a, 7000, 0.2);
+    defer a.free(speech);
+    for ([_]bool{ false, true }) |commit| {
+        var session = try Session.init(a, .{ .max_segment_ms = 3000, .emit_partials = false, .turns = .{ .context = &context, .turnBefore = Turns.next } });
+        defer session.deinit();
+        var fake = FakeTranscriber{ .allocator = a };
+        var events = std.ArrayListUnmanaged(Event).empty;
+        defer freeEvents(a, &events);
+        try session.append(speech, test_rate);
+        try session.process(&fake, &events, commit);
+        try std.testing.expect(events.items.len >= 3);
+        try std.testing.expectEqual(1000, events.items[0].end_ms);
+        try std.testing.expectEqual(5500, events.items[2].end_ms);
+        for (events.items) |event| try std.testing.expect(event.end_ms - event.start_ms <= 3000);
+    }
 }

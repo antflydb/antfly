@@ -10,8 +10,8 @@ from ..models.chunk_output_target_kind import ChunkOutputTargetKind
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
-    from ..models.chunk_diarization_config import ChunkDiarizationConfig
     from ..models.chunk_output_target_skip_windows_item import ChunkOutputTargetSkipWindowsItem
+    from ..models.diarization_config import DiarizationConfig
 
 
 T = TypeVar("T", bound="ChunkOutputTarget")
@@ -34,13 +34,11 @@ class ChunkOutputTarget:
         task_type (str | Unset):  Default: 'RETRIEVAL_DOCUMENT'.
         dimensions (int | Unset):
         language (str | Unset):
-        diarize (bool | Unset): Convenience option on transcription outputs; enables source-wide diarization with the
-            default speaker model. Default: False.
-        diarization (ChunkDiarizationConfig | Unset): Source-wide online speaker clustering on a fixed 1.5 s grid with 3
-            s embedding windows. Identities are stable within a source and recipe. Silence and ambiguous voices remain
-            unassigned. Analysis advances incrementally; admitted cached timelines and durable centroid/sample-position
-            checkpoints are shared across matching outputs and continuations. Missing checkpoints reconstruct the required
-            prefix deterministically.
+        diarization (DiarizationConfig | Unset): Speaker diarization with a local end-to-end diarizer (default
+            nvidia/Nemotron-3-Diarization). Its presence enables diarization; an empty object uses the defaults. Speakers
+            are numbered SPEAKER_00, SPEAKER_01, ... in order of first appearance and are stable for the whole source.
+            Overlapping speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged
+            labels and speakers_saturated=true.
         top_k (int | Unset):  Default: 5.
     """
 
@@ -54,8 +52,7 @@ class ChunkOutputTarget:
     task_type: str | Unset = "RETRIEVAL_DOCUMENT"
     dimensions: int | Unset = UNSET
     language: str | Unset = UNSET
-    diarize: bool | Unset = False
-    diarization: ChunkDiarizationConfig | Unset = UNSET
+    diarization: DiarizationConfig | Unset = UNSET
     top_k: int | Unset = 5
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
@@ -84,8 +81,6 @@ class ChunkOutputTarget:
         dimensions = self.dimensions
 
         language = self.language
-
-        diarize = self.diarize
 
         diarization: dict[str, Any] | Unset = UNSET
         if not isinstance(self.diarization, Unset):
@@ -116,8 +111,6 @@ class ChunkOutputTarget:
             field_dict["dimensions"] = dimensions
         if language is not UNSET:
             field_dict["language"] = language
-        if diarize is not UNSET:
-            field_dict["diarize"] = diarize
         if diarization is not UNSET:
             field_dict["diarization"] = diarization
         if top_k is not UNSET:
@@ -127,8 +120,8 @@ class ChunkOutputTarget:
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
-        from ..models.chunk_diarization_config import ChunkDiarizationConfig
         from ..models.chunk_output_target_skip_windows_item import ChunkOutputTargetSkipWindowsItem
+        from ..models.diarization_config import DiarizationConfig
 
         d = dict(src_dict)
         name = d.pop("name")
@@ -158,14 +151,12 @@ class ChunkOutputTarget:
 
         language = d.pop("language", UNSET)
 
-        diarize = d.pop("diarize", UNSET)
-
         _diarization = d.pop("diarization", UNSET)
-        diarization: ChunkDiarizationConfig | Unset
+        diarization: DiarizationConfig | Unset
         if isinstance(_diarization, Unset):
             diarization = UNSET
         else:
-            diarization = ChunkDiarizationConfig.from_dict(_diarization)
+            diarization = DiarizationConfig.from_dict(_diarization)
 
         top_k = d.pop("top_k", UNSET)
 
@@ -180,7 +171,6 @@ class ChunkOutputTarget:
             task_type=task_type,
             dimensions=dimensions,
             language=language,
-            diarize=diarize,
             diarization=diarization,
             top_k=top_k,
         )

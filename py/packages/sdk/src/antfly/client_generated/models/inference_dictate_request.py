@@ -11,6 +11,7 @@ from ..models.inference_dictation_style import InferenceDictationStyle
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
+    from ..models.diarization_config import DiarizationConfig
     from ..models.inference_vad_config import InferenceVadConfig
 
 
@@ -37,6 +38,11 @@ class InferenceDictateRequest:
             and `casual` also adjust register; `verbatim` skips the generator and
             returns the raw transcript.
         dictionary (list[str] | Unset): Preferred spellings for names and terms the recognizer tends to miss.
+        diarization (DiarizationConfig | Unset): Speaker diarization with a local end-to-end diarizer (default
+            nvidia/Nemotron-3-Diarization). Its presence enables diarization; an empty object uses the defaults. Speakers
+            are numbered SPEAKER_00, SPEAKER_01, ... in order of first appearance and are stable for the whole source.
+            Overlapping speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged
+            labels and speakers_saturated=true.
         context (str | Unset): Where the text will be inserted, for example "email to a customer". Steers tone and
             formatting.
         instructions (str | Unset): Extra cleanup instructions appended to the built-in rules.
@@ -68,6 +74,7 @@ class InferenceDictateRequest:
     cleanup_model: str | Unset = UNSET
     style: InferenceDictationStyle | Unset = UNSET
     dictionary: list[str] | Unset = UNSET
+    diarization: DiarizationConfig | Unset = UNSET
     context: str | Unset = UNSET
     instructions: str | Unset = UNSET
     transcript_prompt: str | Unset = UNSET
@@ -97,6 +104,10 @@ class InferenceDictateRequest:
         dictionary: list[str] | Unset = UNSET
         if not isinstance(self.dictionary, Unset):
             dictionary = self.dictionary
+
+        diarization: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.diarization, Unset):
+            diarization = self.diarization.to_dict()
 
         context = self.context
 
@@ -136,6 +147,8 @@ class InferenceDictateRequest:
             field_dict["style"] = style
         if dictionary is not UNSET:
             field_dict["dictionary"] = dictionary
+        if diarization is not UNSET:
+            field_dict["diarization"] = diarization
         if context is not UNSET:
             field_dict["context"] = context
         if instructions is not UNSET:
@@ -155,6 +168,7 @@ class InferenceDictateRequest:
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
+        from ..models.diarization_config import DiarizationConfig
         from ..models.inference_vad_config import InferenceVadConfig
 
         d = dict(src_dict)
@@ -178,6 +192,13 @@ class InferenceDictateRequest:
             style = InferenceDictationStyle(_style)
 
         dictionary = cast(list[str], d.pop("dictionary", UNSET))
+
+        _diarization = d.pop("diarization", UNSET)
+        diarization: DiarizationConfig | Unset
+        if isinstance(_diarization, Unset):
+            diarization = UNSET
+        else:
+            diarization = DiarizationConfig.from_dict(_diarization)
 
         context = d.pop("context", UNSET)
 
@@ -212,6 +233,7 @@ class InferenceDictateRequest:
             cleanup_model=cleanup_model,
             style=style,
             dictionary=dictionary,
+            diarization=diarization,
             context=context,
             instructions=instructions,
             transcript_prompt=transcript_prompt,

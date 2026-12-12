@@ -17296,6 +17296,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             kernel_size,
             stride,
             padding,
+            1,
+            1,
         )) |device| return device;
         return self.hostFallbackConv1d(
             input,
@@ -17346,6 +17348,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             padding_h,
             padding_w,
             groups,
+            1,
+            1,
         )) |device| return device;
         return self.hostFallbackConv2d(
             input,
@@ -17979,6 +17983,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         kernel_size: usize,
         stride: usize,
         padding: usize,
+        dilation: usize,
+        groups: usize,
     ) !?CT {
         if (bufHasAnyQuantizedStorage(toBuf(input)) or
             bufHasAnyQuantizedStorage(toBuf(weight)) or
@@ -18001,6 +18007,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .kernel_size = kernel_size,
             .stride = stride,
             .padding = padding,
+            .dilation = dilation,
+            .groups = groups,
         })) |tensor| return try self.takeTensor(tensor);
         return null;
     }
@@ -18022,6 +18030,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         padding_h: usize,
         padding_w: usize,
         groups: usize,
+        dilation_h: usize,
+        dilation_w: usize,
     ) !?CT {
         if (bufHasAnyQuantizedStorage(toBuf(input)) or
             bufHasAnyQuantizedStorage(toBuf(weight)) or
@@ -18049,8 +18059,62 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .padding_h = padding_h,
             .padding_w = padding_w,
             .groups = groups,
+            .dilation_h = dilation_h,
+            .dilation_w = dilation_w,
         })) |tensor| return try self.takeTensor(tensor);
         return null;
+    }
+
+    /// Dilated/grouped 1-D convolution for imported ONNX `conv_general` nodes
+    /// (`graph/metal_partition_executor.zig`). Declines (returns `null`) for
+    /// anything the device kernel can't run (non-f32, quantized storage, not
+    /// device-resident); the caller falls back to the host interpreter, same
+    /// as it does today for every other declined op.
+    pub fn conv1dDilated(
+        cb: *const ops.ComputeBackend,
+        input: CT,
+        weight: CT,
+        bias: CT,
+        batch: usize,
+        in_channels: usize,
+        out_channels: usize,
+        time_steps: usize,
+        kernel_size: usize,
+        stride: usize,
+        padding: usize,
+        dilation: usize,
+        groups: usize,
+    ) !?CT {
+        if (cb.kind() != .metal) return null;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        return self.tryDeviceConv1d(input, weight, bias, batch, in_channels, out_channels, time_steps, kernel_size, stride, padding, dilation, groups);
+    }
+
+    /// Dilated 2-D convolution for imported ONNX `conv_general` nodes; see
+    /// `conv1dDilated`.
+    pub fn conv2dDilated(
+        cb: *const ops.ComputeBackend,
+        input: CT,
+        weight: CT,
+        bias: CT,
+        batch: usize,
+        in_channels: usize,
+        out_channels: usize,
+        height: usize,
+        width: usize,
+        kernel_h: usize,
+        kernel_w: usize,
+        stride_h: usize,
+        stride_w: usize,
+        padding_h: usize,
+        padding_w: usize,
+        groups: usize,
+        dilation_h: usize,
+        dilation_w: usize,
+    ) !?CT {
+        if (cb.kind() != .metal) return null;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        return self.tryDeviceConv2d(input, weight, bias, batch, in_channels, out_channels, height, width, kernel_h, kernel_w, stride_h, stride_w, padding_h, padding_w, groups, dilation_h, dilation_w);
     }
 
     fn tryDirectHostLinearDotGeneral(
@@ -41444,6 +41508,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     pub const QwenWorkspaceMetadata = qwen3_family.QwenWorkspaceMetadata;
     const executeQwen3DensePrefillFrame = qwen3_family.executeQwen3DensePrefillFrame;
 } else struct {
+    pub fn conv1dDilated(_: *const ops.ComputeBackend, _: CT, _: CT, _: CT, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize) !?CT {
+        return null;
+    }
+
+    pub fn conv2dDilated(_: *const ops.ComputeBackend, _: CT, _: CT, _: CT, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize) !?CT {
+        return null;
+    }
+
     pub fn lightOnRecurrentGroupRows(_: *const ops.ComputeBackend) usize {
         return 16;
     }

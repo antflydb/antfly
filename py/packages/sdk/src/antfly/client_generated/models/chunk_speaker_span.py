@@ -6,24 +6,22 @@ from typing import Any, TypeVar
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
-from ..types import UNSET, Unset
-
 T = TypeVar("T", bound="ChunkSpeakerSpan")
 
 
 @_attrs_define
 class ChunkSpeakerSpan:
-    """
+    """One continuous stretch of one speaker's speech. Spans of different speakers may overlap.
+
     Attributes:
         start_ns (int):
         end_ns (int):
-        speaker_index (int | Unset): Source-scoped voice index in order of first appearance; absent for silence or
-            ambiguous audio.
+        speaker (str): Source-scoped speaker in order of first appearance.
     """
 
     start_ns: int
     end_ns: int
-    speaker_index: int | Unset = UNSET
+    speaker: str
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -31,7 +29,7 @@ class ChunkSpeakerSpan:
 
         end_ns = self.end_ns
 
-        speaker_index = self.speaker_index
+        speaker = self.speaker
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
@@ -39,10 +37,9 @@ class ChunkSpeakerSpan:
             {
                 "start_ns": start_ns,
                 "end_ns": end_ns,
+                "speaker": speaker,
             }
         )
-        if speaker_index is not UNSET:
-            field_dict["speaker_index"] = speaker_index
 
         return field_dict
 
@@ -53,12 +50,12 @@ class ChunkSpeakerSpan:
 
         end_ns = d.pop("end_ns")
 
-        speaker_index = d.pop("speaker_index", UNSET)
+        speaker = d.pop("speaker")
 
         chunk_speaker_span = cls(
             start_ns=start_ns,
             end_ns=end_ns,
-            speaker_index=speaker_index,
+            speaker=speaker,
         )
 
         chunk_speaker_span.additional_properties = d

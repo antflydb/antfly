@@ -4425,7 +4425,7 @@ pub fn executeNode(
                 return result orelse error.UnsupportedPrimitiveOp;
             }
 
-            if (attrs.num_spatial == 1 and attrs.groups == 1 and
+            if (attrs.num_spatial == 1 and
                 input_shape.rank() == 3 and weight_shape.rank() == 3 and
                 attrs.padding[0][0] == attrs.padding[0][1] and
                 attrs.dilations[0] > 0 and attrs.output_padding[0] == 0)
@@ -4438,66 +4438,108 @@ pub fn executeNode(
                 const stride = std.math.cast(usize, attrs.strides[0]) orelse return error.UnsupportedShape;
                 const padding = std.math.cast(usize, attrs.padding[0][0]) orelse return error.UnsupportedShape;
                 const dilation = std.math.cast(usize, attrs.dilations[0]) orelse return error.UnsupportedShape;
+                const groups = std.math.cast(usize, attrs.groups) orelse return error.UnsupportedShape;
+                if (groups == 0 or in_channels % groups != 0 or out_channels % groups != 0) return error.UnsupportedShape;
+                const in_per_group = in_channels / groups;
 
-                const tmp_alloc = std.heap.page_allocator;
-                const bias_data = try tmp_alloc.alloc(f32, out_channels);
-                defer tmp_alloc.free(bias_data);
-                @memset(bias_data, 0.0);
-                const bias = try cb.fromFloat32(bias_data);
-                defer cb.free(bias);
+                if (groups == 1) {
+                    const tmp_alloc = std.heap.page_allocator;
+                    const bias_data = try tmp_alloc.alloc(f32, out_channels);
+                    defer tmp_alloc.free(bias_data);
+                    @memset(bias_data, 0.0);
+                    const bias = try cb.fromFloat32(bias_data);
+                    defer cb.free(bias);
 
-                // A dilated kernel is the dense kernel of size d*(k-1)+1
-                // with zeros between the taps; the dense conv1d then
-                // produces exactly the dilated result.
-                const effective_kernel = if (dilation > 1) dilation * (kernel_size - 1) + 1 else kernel_size;
-                var dilated_weight: ?CT = null;
-                defer if (dilated_weight) |w| cb.free(w);
-                if (dilation > 1) {
-                    const dense = try cb.toFloat32(V.get(ins[1]), tmp_alloc);
-                    defer tmp_alloc.free(dense);
-                    if (dense.len != out_channels * in_channels * kernel_size) return error.InvalidInputShape;
-                    const expanded = try tmp_alloc.alloc(f32, out_channels * in_channels * effective_kernel);
-                    defer tmp_alloc.free(expanded);
-                    @memset(expanded, 0);
-                    for (0..out_channels * in_channels) |oc_ic| {
-                        for (0..kernel_size) |tap| {
-                            expanded[oc_ic * effective_kernel + tap * dilation] = dense[oc_ic * kernel_size + tap];
+                    // A dilated kernel is the dense kernel of size d*(k-1)+1
+                    // with zeros between the taps; the dense conv1d then
+                    // produces exactly the dilated result.
+                    const effective_kernel = if (dilation > 1) dilation * (kernel_size - 1) + 1 else kernel_size;
+                    var dilated_weight: ?CT = null;
+                    defer if (dilated_weight) |w| cb.free(w);
+                    if (dilation > 1) {
+                        const dense = try cb.toFloat32(V.get(ins[1]), tmp_alloc);
+                        defer tmp_alloc.free(dense);
+                        if (dense.len != out_channels * in_channels * kernel_size) return error.InvalidInputShape;
+                        const expanded = try tmp_alloc.alloc(f32, out_channels * in_channels * effective_kernel);
+                        defer tmp_alloc.free(expanded);
+                        @memset(expanded, 0);
+                        for (0..out_channels * in_channels) |oc_ic| {
+                            for (0..kernel_size) |tap| {
+                                expanded[oc_ic * effective_kernel + tap * dilation] = dense[oc_ic * kernel_size + tap];
+                            }
                         }
+                        dilated_weight = try cb.fromFloat32Shape(expanded, &[_]i32{ @intCast(out_channels), @intCast(in_channels), @intCast(effective_kernel) });
                     }
-                    dilated_weight = try cb.fromFloat32Shape(expanded, &[_]i32{ @intCast(out_channels), @intCast(in_channels), @intCast(effective_kernel) });
+
+                    return cb.conv1d(
+                        V.get(ins[0]),
+                        dilated_weight orelse V.get(ins[1]),
+                        bias,
+                        batch,
+                        in_channels,
+                        out_channels,
+                        time_steps,
+                        effective_kernel,
+                        stride,
+                        padding,
+                    ) catch |err| {
+                        if (err == error.UnsupportedShape or err == error.InvalidInputShape) {
+                            std.log.warn("conv_general 1d execution failed node_id={d} input_shape={any} weight_shape={any} strides={any} padding={any} groups={d}", .{
+                                node_id,
+                                input_shape,
+                                weight_shape,
+                                attrs.strides,
+                                attrs.padding,
+                                attrs.groups,
+                            });
+                        }
+                        return err;
+                    };
                 }
 
-                return cb.conv1d(
-                    V.get(ins[0]),
-                    dilated_weight orelse V.get(ins[1]),
-                    bias,
-                    batch,
-                    in_channels,
-                    out_channels,
-                    time_steps,
-                    effective_kernel,
-                    stride,
-                    padding,
-                ) catch |err| {
-                    if (err == error.UnsupportedShape or err == error.InvalidInputShape) {
-                        std.log.warn("conv_general 1d execution failed node_id={d} input_shape={any} weight_shape={any} strides={any} padding={any} groups={d}", .{
-                            node_id,
-                            input_shape,
-                            weight_shape,
-                            attrs.strides,
-                            attrs.padding,
-                            attrs.groups,
-                        });
+                // `cb.conv1d` has no notion of groups; grouped (including
+                // depthwise, groups == in_channels) 1-D convolution is
+                // computed directly on the host, matching the Metal direct
+                // kernel's indexing exactly.
+                const tmp_alloc = std.heap.page_allocator;
+                const input_host = try cb.toFloat32(V.get(ins[0]), tmp_alloc);
+                defer tmp_alloc.free(input_host);
+                const weight_host = try cb.toFloat32(V.get(ins[1]), tmp_alloc);
+                defer tmp_alloc.free(weight_host);
+                if (input_host.len != batch * in_channels * time_steps) return error.InvalidInputShape;
+                if (weight_host.len != out_channels * in_per_group * kernel_size) return error.InvalidInputShape;
+                const effective_kernel = (kernel_size - 1) * dilation + 1;
+                if (time_steps + 2 * padding < effective_kernel) return error.InvalidInputShape;
+                const out_time = (time_steps + 2 * padding - effective_kernel) / stride + 1;
+                const out_channels_per_group = out_channels / groups;
+                const output_host = try tmp_alloc.alloc(f32, batch * out_channels * out_time);
+                defer tmp_alloc.free(output_host);
+                for (0..batch) |b| {
+                    for (0..out_channels) |oc| {
+                        const group = oc / out_channels_per_group;
+                        for (0..out_time) |ot| {
+                            var acc: f32 = 0.0;
+                            for (0..in_per_group) |ig| {
+                                const ic = group * in_per_group + ig;
+                                for (0..kernel_size) |k| {
+                                    const in_pos_signed = @as(i64, @intCast(ot * stride + k * dilation)) - @as(i64, @intCast(padding));
+                                    if (in_pos_signed < 0 or in_pos_signed >= @as(i64, @intCast(time_steps))) continue;
+                                    const in_pos: usize = @intCast(in_pos_signed);
+                                    acc += input_host[(b * in_channels + ic) * time_steps + in_pos] * weight_host[(oc * in_per_group + ig) * kernel_size + k];
+                                }
+                            }
+                            output_host[(b * out_channels + oc) * out_time + ot] = acc;
+                        }
                     }
-                    return err;
-                };
+                }
+                return try cb.fromFloat32Shape(output_host, &[_]i32{ @intCast(batch), @intCast(out_channels), @intCast(out_time) });
             }
 
             if (attrs.num_spatial == 2 and
                 input_shape.rank() == 4 and weight_shape.rank() == 4 and
                 attrs.padding[0][0] == attrs.padding[0][1] and
                 attrs.padding[1][0] == attrs.padding[1][1] and
-                attrs.dilations[0] == 1 and attrs.dilations[1] == 1 and
+                attrs.dilations[0] > 0 and attrs.dilations[1] > 0 and
                 attrs.output_padding[0] == 0 and attrs.output_padding[1] == 0)
             {
                 const batch = try positiveResolvedDim(input_actual, input_shape, 0);
@@ -4512,10 +4554,10 @@ pub fn executeNode(
                 const padding_h = std.math.cast(usize, attrs.padding[0][0]) orelse return error.UnsupportedShape;
                 const padding_w = std.math.cast(usize, attrs.padding[1][0]) orelse return error.UnsupportedShape;
                 const groups = std.math.cast(usize, attrs.groups) orelse return error.UnsupportedShape;
-                if (attrs.hasDilation()) {
-                    std.log.warn("conv_general 2d with dilation is not supported node_id={d} dilations={any}", .{ node_id, attrs.dilations });
-                    return error.UnsupportedShape;
-                }
+                const dilation_h = std.math.cast(usize, attrs.dilations[0]) orelse return error.UnsupportedShape;
+                const dilation_w = std.math.cast(usize, attrs.dilations[1]) orelse return error.UnsupportedShape;
+                if (groups == 0 or in_channels % groups != 0) return error.UnsupportedShape;
+                const in_per_group = in_channels / groups;
 
                 const tmp_alloc = std.heap.page_allocator;
                 const bias_data = try tmp_alloc.alloc(f32, out_channels);
@@ -4524,17 +4566,43 @@ pub fn executeNode(
                 const bias = try cb.fromFloat32(bias_data);
                 defer cb.free(bias);
 
+                // Dilation is expanded into a dense kernel with zeros between
+                // the taps on both spatial axes, exactly as the 1-D case
+                // does; the dense conv2d (which already supports `groups`)
+                // then produces exactly the dilated result.
+                const effective_kh = if (dilation_h > 1) dilation_h * (kernel_h - 1) + 1 else kernel_h;
+                const effective_kw = if (dilation_w > 1) dilation_w * (kernel_w - 1) + 1 else kernel_w;
+                var dilated_weight: ?CT = null;
+                defer if (dilated_weight) |w| cb.free(w);
+                if (dilation_h > 1 or dilation_w > 1) {
+                    const dense = try cb.toFloat32(V.get(ins[1]), tmp_alloc);
+                    defer tmp_alloc.free(dense);
+                    if (dense.len != out_channels * in_per_group * kernel_h * kernel_w) return error.InvalidInputShape;
+                    const expanded = try tmp_alloc.alloc(f32, out_channels * in_per_group * effective_kh * effective_kw);
+                    defer tmp_alloc.free(expanded);
+                    @memset(expanded, 0);
+                    for (0..out_channels * in_per_group) |oc_ic| {
+                        for (0..kernel_h) |ky| {
+                            for (0..kernel_w) |kx| {
+                                expanded[(oc_ic * effective_kh + ky * dilation_h) * effective_kw + kx * dilation_w] =
+                                    dense[(oc_ic * kernel_h + ky) * kernel_w + kx];
+                            }
+                        }
+                    }
+                    dilated_weight = try cb.fromFloat32Shape(expanded, &[_]i32{ @intCast(out_channels), @intCast(in_per_group), @intCast(effective_kh), @intCast(effective_kw) });
+                }
+
                 return cb.conv2d(
                     V.get(ins[0]),
-                    V.get(ins[1]),
+                    dilated_weight orelse V.get(ins[1]),
                     bias,
                     batch,
                     in_channels,
                     out_channels,
                     height,
                     width,
-                    kernel_h,
-                    kernel_w,
+                    effective_kh,
+                    effective_kw,
                     stride_h,
                     stride_w,
                     padding_h,
