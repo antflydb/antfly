@@ -10,9 +10,10 @@ The merge preserves the upstream QuePaxa command and capability IDs
 and assigns new IDs to conflicting commands from the encryption draft.
 Replaying a pre-merge encryption draft metadata WAL requires separate
 upgrade evidence. The [QuePaxa storage settings](#quepaxa-replica-storage)
-protect consensus records, metadata projections, and data apply projections.
-QuePaxa table storage, peer transport, and cross-backend recovery require
-separate encryption qualification.
+protect consensus records, metadata and data apply projections, and enrolled
+group table primaries and change journals. Separate artifact stores, transfer
+staging, peer transport, and cross-backend recovery require their own
+encryption qualification.
 
 The macOS arm64 CLI at SHA-256 prefix `4b5700345e95` was built with
 `-Dstrip=true` after merging `c9583c4bbe`. It passed the encrypted
@@ -69,6 +70,17 @@ recovered an encrypted snapshot spool into a store with a different local
 wrapping key and rejected plaintext, damaged, truncated, and wrong-scope input.
 Encrypted Raft replica rotation also passed on the same CLI.
 [Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Native snapshot test](pkg/antfly/src/data/storage/raft_apply_store.zig)
+
+The stripped macOS arm64 CLI `0d93e7fe6f5f` passed QuePaxa cold
+recovery for documents and indexed relational rows, document online merge,
+automatic split, and document backup and restore with table-owner encryption
+enabled. The cold drills authenticated the table primary and change journal
+envelopes on all three voters and checked the primary WALs for a plaintext
+marker before restarting them. Encrypted Raft replica rotation passed on
+the same CLI. Both portable and native mixed relational restore drills
+stalled at the catalog topology decoder gate with
+`TableTopologyProtocolUpgradeRequired` before staging restored ranges.
+[Cluster recovery cases](e2e/antfly/test_backup_restore.py)
 
 ## Implementation coverage
 
@@ -4098,10 +4110,19 @@ data-root identity and group ID. Supply
 scope and corresponding wrapping keys on members of the snapshot recovery
 cohort. Local projection wrapping keyrings can differ by node.
 
-Use encrypted volumes for QuePaxa table state, checkpoint staging, and other
-local files. A retained journal or projection needs its envelope and wrapping
-key in addition to its ciphertext. Existing plaintext stores require a
-migration before enrollment. [Journal open path](pkg/antfly/src/quepaxa/replica_wal.zig) · [Metadata projection open path](pkg/antfly/src/metadata/quepaxa_replica_host.zig)
+Set `ANTFLY_QUEPAXA_PRIMARY_KEYRING` on a fresh QuePaxa data node to
+enroll its filesystem-managed group table primaries. The storage owner
+uses the node's durable root incarnation and the group ID to scope a
+separate primary and change journal key. Each key has its own envelope.
+Enrollment is recorded beside `table-db` so a missing primary is treated
+as missing state after enrollment. Keep the enrollment marker, root
+identity, key envelopes, and retained wrapping keys together with the
+ciphertext. Existing plaintext stores require migration before enrollment.
+
+Use encrypted volumes for checkpoint and transfer staging, artifacts, and
+other local files outside the enrolled stores. Raft-to-QuePaxa and
+QuePaxa-to-Raft native transfers require separate encryption qualification.
+[Journal open path](pkg/antfly/src/quepaxa/replica_wal.zig) · [Metadata projection open path](pkg/antfly/src/metadata/quepaxa_replica_host.zig) · [Table owner open path](pkg/antfly/src/capi/server_owner.zig)
 
 ### Managed directory primaries
 

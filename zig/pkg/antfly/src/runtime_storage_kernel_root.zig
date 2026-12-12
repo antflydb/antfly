@@ -88,6 +88,7 @@ comptime {
     exportInternal(&storage_kernel_exports.storageOwnerContextStopPhysicalMaintenance, "antfly_storage_context_stop_physical_maintenance");
     exportInternal(&storage_kernel_exports.storageContextAttachInferenceProvider, "antfly_storage_context_attach_inference_provider");
     exportInternal(&storage_kernel_exports.storageOwnerContextConfigureSecrets, "antfly_storage_context_configure_secrets");
+    exportInternal(&storage_kernel_exports.storageOwnerContextConfigureTableDirectoryKeys, "antfly_storage_context_configure_table_directory_keys");
     exportInternal(&storage_kernel_exports.storageOwnerContextConfigureNativeQueries, "antfly_storage_context_configure_native_queries");
     exportInternal(&storage_kernel_exports.storageOwnerContextConfigureInferenceDefaults, "antfly_storage_context_configure_inference_defaults");
     exportInternal(&storage_kernel_exports.storageOwnerContextConfigureInferenceConnections, "antfly_storage_context_configure_inference_connections");

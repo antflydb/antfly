@@ -149,6 +149,7 @@ pub const Handle = struct {
     /// registry pin must be drained on the control lane before owner close.
     storage_owner_schema_preparing: std.atomic.Value(bool) = .init(false),
     storage_owner_context: ?*anyopaque = null,
+    storage_owner_directory_keys: ?*anyopaque = null,
     storage_owner_transaction_recovery: ?*anyopaque = null,
     storage_owner_runtime_hooks: ?*anyopaque = null,
     storage_owner_native_primary_keys: ?*anyopaque = null,

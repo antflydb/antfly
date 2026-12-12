@@ -164,6 +164,7 @@ pub const StorageOwnerContext = struct {
     inference_connections: ?*const common_config.Config.ConnectionsConfig = null,
     lite_backend: ?lite_backend.Handle = null,
     lite_file_keyring: ?@import("antfly_local_sources").common_secret_keyring.Keyring = null,
+    table_directory_keys: ?TableDirectoryKeys = null,
     auth_backend: ?antfly.lsm_backend.BackendHandle = null,
     auth_users_store: ?antfly.storage_backend_erased.Store = null,
     auth_casbin_store: ?antfly.storage_backend_erased.Store = null,
@@ -258,6 +259,10 @@ pub const StorageOwnerContext = struct {
         if (self.auth_backend) |*backend| backend.close();
         if (self.lite_backend) |*backend| backend.deinit();
         if (self.lite_file_keyring) |ring| self.alloc.free(ring.path);
+        if (self.table_directory_keys) |keys| {
+            keys.mount.deinit();
+            self.alloc.free(keys.root);
+        }
         if (self.remote_content_security) |*parsed| parsed.deinit();
         if (self.remote_content_snapshot) |snapshot| RemoteContentSnapshot.release(snapshot);
         self.clearInferenceDefaults();
@@ -1149,6 +1154,96 @@ pub fn storageOwnerContextConfigureSecrets(context: ?*anyopaque, store: ?*anyopa
     if (owner_context.active_owners != 0) return .busy;
     owner_context.secret_store = if (store) |ptr| @ptrCast(@alignCast(ptr)) else null;
     return .ok;
+}
+
+const TableDirectoryKeys = struct {
+    root: []u8,
+    mount: *@import("antfly_local_sources").common_directory_key_mount.Mount,
+    const enrollment_name = "table-directory-key.enrolled";
+
+    const Scope = struct {
+        primary: [64]u8,
+        journal: [64]u8,
+    };
+
+    fn enrolled(io: std.Io, path: []const u8) !bool {
+        if (!std.mem.eql(u8, "table-db", std.fs.path.basename(path))) return false;
+        const parent = std.fs.path.dirname(path) orelse return false;
+        const dir = std.Io.Dir.cwd().openDir(io, parent, .{}) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        defer dir.close(io);
+        dir.access(io, enrollment_name, .{}) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        return true;
+    }
+
+    fn publishEnrollment(io: std.Io, path: []const u8) !void {
+        const dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path).?, .{});
+        defer dir.close(io);
+        const file = dir.createFile(io, enrollment_name, .{ .exclusive = true }) catch |err| switch (err) {
+            error.PathAlreadyExists => return fs_paths.syncDirectoryHandlePortable(io, dir),
+            else => return err,
+        };
+        defer file.close(io);
+        try file.sync(io);
+        try fs_paths.syncDirectoryHandlePortable(io, dir);
+    }
+
+    fn configure(self: TableDirectoryKeys, path: []const u8, expected_group: ?u64, scope: *Scope, options: *db_mod.OpenOptions) !void {
+        const group_path = std.fs.path.dirname(path) orelse return error.InvalidManagedApplyIdentity;
+        const root = std.fs.path.dirname(group_path) orelse return error.InvalidManagedApplyIdentity;
+        const group_component = std.fs.path.basename(group_path);
+        if (!std.mem.eql(u8, self.root, root) or !std.mem.eql(u8, "table-db", std.fs.path.basename(path)) or
+            !std.mem.startsWith(u8, group_component, "group-")) return error.InvalidManagedApplyIdentity;
+        const group = std.fmt.parseInt(u64, group_component["group-".len..], 10) catch return error.InvalidManagedApplyIdentity;
+        if (group == 0 or group != (expected_group orelse group)) return error.InvalidManagedApplyIdentity;
+        options.primary_backend.lsm.directory_key = self.mount.table(group, &scope.primary);
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/quepaxa/change-journal/v1\x00");
+        hash.update(&scope.primary);
+        scope.journal = std.fmt.bytesToHex(hash.finalResult(), .lower);
+        var journal = self.mount.root();
+        journal.owner = &scope.journal;
+        options.change_journal_directory_key = journal;
+    }
+};
+
+pub fn storageOwnerContextConfigureTableDirectoryKeys(context: ?*anyopaque, root: kernel_owner_abi.BorrowedBytes, keyring: kernel_owner_abi.BorrowedBytes) callconv(.c) kernel_owner_abi.Status {
+    const owner_context = asStorageOwnerContext(context) orelse return .invalid_argument;
+    if (!borrowedBytesValid(root) or !borrowedBytesValid(keyring) or root.len == 0 or keyring.len == 0) return .invalid_argument;
+    configureTableDirectoryKeys(owner_context, root.slice(), keyring.slice()) catch |err| return storageOwnerStatusFromError(err);
+    return .ok;
+}
+
+fn configureTableDirectoryKeys(context: *StorageOwnerContext, root: []const u8, keyring: []const u8) !void {
+    context.lock();
+    defer context.mutex.unlock();
+    if (context.lite_backend != null) return error.InvalidArgument;
+    if (context.table_directory_keys) |current| {
+        if (!std.mem.eql(u8, current.root, root) or !std.mem.eql(u8, current.mount.keyring.path, keyring)) return error.InvalidArgument;
+        return;
+    }
+    const local = @import("antfly_local_sources");
+    const io = context.backend_runtime.ptr().filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
+    const identity = try local.storage_db_root_identity.loadOrCreate(context.alloc, io, root);
+    var bytes: [16]u8 = undefined;
+    std.mem.writeInt(u128, &bytes, identity.incarnation, .little);
+    var owner_buffer: [80]u8 = undefined;
+    const owner = try std.fmt.bufPrint(&owner_buffer, "antfly/quepaxa/table-root/v1/{s}", .{&std.fmt.bytesToHex(bytes, .lower)});
+    const owned_root = try context.alloc.dupe(u8, root);
+    errdefer context.alloc.free(owned_root);
+    const mount = try local.common_directory_key_mount.Mount.init(context.alloc, .{
+        .owner = owner,
+        .keyring_path = keyring,
+        .index_format = .paged_vector_metadata,
+    });
+    errdefer mount.deinit();
+    try mount.keyring.validate();
+    context.table_directory_keys = .{ .root = owned_root, .mount = mount };
 }
 
 /// Copies the node-level default inference endpoint and credential reference.
@@ -6143,6 +6238,20 @@ fn storageOwnerOpenImpl(
         keys.configure(&open_options, false);
         open_options.start_independent_maintenance = false;
     }
+    var directory_scope: ?*TableDirectoryKeys.Scope = null;
+    var publish_directory_enrollment = false;
+    defer if (!success) if (directory_scope) |scope| alloc.destroy(scope);
+    if (primary_keys == null) if (owner_context) |context| {
+        const io = context.backend_runtime.ptr().filesystemIo() orelse std.Options.debug_io;
+        const enrolled = TableDirectoryKeys.enrolled(io, path) catch |err| return storageOwnerStatusFromError(err);
+        if (context.table_directory_keys) |keys| {
+            const scope = alloc.create(TableDirectoryKeys.Scope) catch return .out_of_memory;
+            directory_scope = scope;
+            keys.configure(path, request.group_id, scope, &open_options) catch |err| return storageOwnerStatusFromError(err);
+            open_options.primary_backend.lsm.backend.create_if_missing = !enrolled;
+            publish_directory_enrollment = !enrolled;
+        } else if (enrolled) return storageOwnerStatusFromError(error.LsmDirectoryKeyRequired);
+    };
     if (owner_context) |context| if (context.lite_backend) |*backend|
         backend.configureDbOpenOptionsForNamespace(&open_options, path) catch |err|
             return storageOwnerStatusFromError(err);
@@ -6220,6 +6329,7 @@ fn storageOwnerOpenImpl(
         .storage_owner_group_id = request.group_id,
         .storage_owner_root_generation = request.lsm_root_generation,
         .storage_owner_context = owner_context,
+        .storage_owner_directory_keys = directory_scope,
         .storage_owner_transaction_recovery = recovery,
         .storage_owner_runtime_hooks = runtime_hooks,
         .storage_owner_native_primary_keys = primary_keys,
@@ -6229,6 +6339,10 @@ fn storageOwnerOpenImpl(
         .storage_owner_target_observer = request.target_observer,
     };
     defer if (!success) handle.db.close();
+    if (publish_directory_enrollment) {
+        handle.db.sync(true) catch |err| return storageOwnerStatusFromError(err);
+        TableDirectoryKeys.publishEnrollment(owner_context.?.table_directory_keys.?.mount.keyring.io, path) catch |err| return storageOwnerStatusFromError(err);
+    }
     if (primary) |selected| native_primary.requirePrepared(alloc, &handle.db, selected) catch |err|
         return nativePrimaryStatus(err);
     handle.db.local_execution.sql_preparation_secret = owned_sql_secret orelse owned_policy_secret;
@@ -11813,7 +11927,11 @@ pub fn storageOwnerHiddenRestoreJson(owner_ptr: ?*anyopaque, request: *const ker
         error.FileNotFound => return .ok,
         else => return storageOwnerStatusFromError(err),
     };
-    var db = db_mod.DB.open(alloc, request.path.slice(), .{ .backend_runtime = runtime, .open_mode = if (request.operation == .cancel_initial_child_retirement) .writer else .query_readonly, .primary_only_readonly = request.operation != .cancel_initial_child_retirement, .start_index_workers = false, .start_optional_runtimes = false }) catch |err| return storageOwnerStatusFromError(err);
+    var options: db_mod.OpenOptions = .{ .backend_runtime = runtime, .open_mode = if (request.operation == .cancel_initial_child_retirement) .writer else .query_readonly, .primary_only_readonly = request.operation != .cancel_initial_child_retirement, .start_index_workers = false, .start_optional_runtimes = false };
+    var scope: TableDirectoryKeys.Scope = undefined;
+    if (context.table_directory_keys) |keys|
+        keys.configure(request.path.slice(), null, &scope, &options) catch |err| return storageOwnerStatusFromError(err);
+    var db = db_mod.DB.open(alloc, request.path.slice(), options) catch |err| return storageOwnerStatusFromError(err);
     defer db.close();
     hiddenRestoreJson(alloc, &db, request, out_result) catch |err| return storageOwnerStatusFromError(err);
     return .ok;
@@ -11860,6 +11978,10 @@ pub fn storageOwnerMergeCleanupKeysPage(owner_ptr: ?*anyopaque, request: *const 
 }
 
 pub fn cleanupServerHandle(handle: *Handle) void {
+    if (handle.storage_owner_directory_keys) |ptr| {
+        const scope: *TableDirectoryKeys.Scope = @ptrCast(@alignCast(ptr));
+        handle.alloc.destroy(scope);
+    }
     if (handle.storage_owner_native_primary_keys) |ptr| {
         const keys: *native_primary.Keys = @ptrCast(@alignCast(ptr));
         keys.deinit(handle.alloc);

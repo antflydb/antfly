@@ -10298,6 +10298,13 @@ pub const DataServer = struct {
         if (comptime linked_storage) {
             if (self.storageKernelContextHandle()) |handle|
                 _ = owner_source.withStorageContextHandle(handle);
+            if (self.quepaxa_shards != null) {
+                const settings = @import("../quepaxa/replica_wal.zig");
+                if (try settings.keyringPath("ANTFLY_QUEPAXA_PRIMARY_KEYRING")) |keyring| {
+                    const handle = try owner_source.storageContextHandle() orelse return error.StorageKernelOwnerUnavailable;
+                    try kernel_owner_client.Context.configureTableDirectoryKeys(handle, self.write_source.replica_root_dir, keyring);
+                }
+            }
             if (self.data_raft != null) {
                 var control_lease = try (try self.ensureBackendRuntime()).acquireWorkers(.{ .capacity = 1 });
                 errdefer control_lease.release();

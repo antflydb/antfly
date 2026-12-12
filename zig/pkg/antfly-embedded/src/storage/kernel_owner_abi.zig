@@ -2489,6 +2489,7 @@ pub extern fn antfly_storage_context_attach_inference_provider(
 /// Borrows the runtime secret facade until context destruction. Configure before
 /// opening any table owner; the caller retains ownership and controls its lifetime.
 pub extern fn antfly_storage_context_configure_secrets(context: ?*anyopaque, store: ?*anyopaque) callconv(.c) Status;
+pub extern fn antfly_storage_context_configure_table_directory_keys(context: ?*anyopaque, root: BorrowedBytes, keyring: BorrowedBytes) callconv(.c) Status;
 pub extern fn antfly_storage_context_configure_native_queries(context: ?*anyopaque, setup: BorrowedBytes) callconv(.c) Status;
 
 /// Copies the node-level default inference endpoint and credential that

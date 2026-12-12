@@ -3225,7 +3225,10 @@ def test_three_by_three_cluster_backup_restore_through_metadata_public_api(
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
-def test_quepaxa_encrypted_replica_survives_cold_restart(tmp_path, monkeypatch):
+@pytest.mark.parametrize("storage_mode", ["document", "relational"])
+def test_quepaxa_encrypted_replica_survives_cold_restart(
+    tmp_path, monkeypatch, storage_mode
+):
     def write_keyring(name, key_id="journal"):
         path = tmp_path / name
         path.touch(mode=0o600)
@@ -3244,6 +3247,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(tmp_path, monkeypatch):
     next_metadata_ring = write_keyring("metadata-next.json", "metadata-next")
     wrong_ring = write_keyring("wrong.json")
     data_ring = write_keyring("data-projection.json")
+    primary_ring = write_keyring("table-primary.json")
     snapshot_ring = write_keyring("data-snapshot.json", "transfer")
     journal_keyring = "ANTFLY_QUEPAXA_WAL_KEYRING"
     metadata_keyring = "ANTFLY_QUEPAXA_METADATA_KEYRING"
@@ -3253,6 +3257,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(tmp_path, monkeypatch):
     monkeypatch.setenv(journal_keyring, str(ring))
     monkeypatch.setenv(metadata_keyring, str(metadata_ring))
     monkeypatch.setenv(data_keyring, str(data_ring))
+    monkeypatch.setenv("ANTFLY_QUEPAXA_PRIMARY_KEYRING", str(primary_ring))
     monkeypatch.setenv(snapshot_keyring, str(snapshot_ring))
     monkeypatch.setenv(snapshot_scope, secrets.token_hex(16))
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
@@ -3261,19 +3266,75 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(tmp_path, monkeypatch):
         table = f"encrypted_journal_{time.time_ns()}"
         marker = "quepaxa-private-" + secrets.token_hex(32)
         row = {"body": marker}
+        definition = {"num_shards": 1}
+        if storage_mode == "relational":
+            definition["schema"] = {
+                "storage_mode": "relational",
+                "default_type": "row",
+                "document_schemas": {
+                    "row": {
+                        "schema": {
+                            "type": "object",
+                            "properties": {"body": {"type": "string"}},
+                            "required": ["body"],
+                            "additionalProperties": False,
+                        }
+                    }
+                },
+                "relational_indexes": [
+                    {"name": "by_body", "keys": [{"column": "body"}]}
+                ],
+            }
         with requests.Session() as session:
-            _create_cluster_table_when_admitted(
-                cluster, session, table, {"num_shards": 1}
-            )
+            _create_cluster_table_when_admitted(cluster, session, table, definition)
             topology = wait_until(
                 lambda: cluster.fully_replicated_topology(table, shard_count=1),
                 timeout_s=90.0,
             )
             assert topology is not None, cluster.debug_logs()
             (group,) = topology[1]
-            _batch_cluster_docs_when_writable(
-                cluster, session, table, inserts={"retained": row}
-            )
+            if storage_mode == "relational":
+                url = f"{cluster.data_api_urls[0]}/tables/{table}"
+                schema_version = _check_response(session.get(url, timeout=10))[
+                    "schema"
+                ]["version"]
+                response = session.post(
+                    f"{url}/rows/mutate",
+                    json={
+                        "schema_version": schema_version,
+                        "mutations": [
+                            {"key": "retained", "expected_version": "0", "row": row}
+                        ],
+                        "sync_level": "write",
+                    },
+                    timeout=30,
+                )
+                assert response.status_code == 201, response.text
+            else:
+                _batch_cluster_docs_when_writable(
+                    cluster, session, table, inserts={"retained": row}
+                )
+
+            def read_retained(api_url):
+                if storage_mode == "document":
+                    return _lookup_doc_from_url(session, api_url, table, "retained")
+                response = session.post(
+                    f"{api_url}/tables/{table}/rows/query",
+                    json={
+                        "schema_version": schema_version,
+                        "index": "by_body",
+                        "fields": ["body"],
+                        "limit": 1,
+                        "lower": {"values": [marker]},
+                        "upper": {"values": [marker]},
+                    },
+                    timeout=3,
+                )
+                if response.status_code in (404, 409, 503):
+                    return None
+                assert response.status_code == 200, response.text
+                rows = [json.loads(line) for line in response.text.splitlines()]
+                return rows[0]["row"] if rows else None
 
             catalog_id = (1 << 63) | 1
             catalog_kind = int.from_bytes(b"AFMCATL1", "big")
@@ -3384,7 +3445,21 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(tmp_path, monkeypatch):
                 owner = f"antfly/data-raft/apply/v1/{identity[12:28].hex()}"
                 verify_key(root / "data-apply-store", owner + "/root", data_ring)
                 verify_key(projection, f"{owner}/group-{group}", data_ring)
-                for store in (journal, projection):
+                group_root = root / f"group-{group}"
+                primary = group_root / "table-db"
+                assert (group_root / "table-directory-key.enrolled").is_file()
+                primary_owner = hashlib.sha256(
+                    b"antfly/embedded/directory-table-owner/v1\x00"
+                    + b"antfly/quepaxa/table-root/v1/"
+                    + identity[12:28].hex().encode()
+                    + group.to_bytes(8, "little")
+                ).hexdigest()
+                journal_owner = hashlib.sha256(
+                    b"antfly/quepaxa/change-journal/v1\x00" + primary_owner.encode()
+                ).hexdigest()
+                verify_key(primary, primary_owner, primary_ring)
+                verify_key(primary / "change_journal", journal_owner, primary_ring)
+                for store in (journal, projection, primary):
                     segments = list((store / "wal").glob("*.log"))
                     assert segments
                     assert all(
@@ -3402,7 +3477,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(tmp_path, monkeypatch):
                 cluster.restart_crashed_node(metadata=False, index=index)
             for api_url in cluster.data_api_urls:
                 assert wait_until(
-                    lambda: _lookup_doc_from_url(session, api_url, table, "retained"),
+                    lambda: read_retained(api_url),
                     ready_when=lambda found: (
                         found is not None and found.get("body") == marker
                     ),
