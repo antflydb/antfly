@@ -45,6 +45,9 @@ fn buildSegment(include_centroids: bool, singleton_count: usize, absent_probes: 
     defer v.deinit();
     var centroid: [dims]f32 = @splat(1);
     var codes: [rows * (dims / 64)]u64 = @splat(0x5555555555555555);
+    const extended = std.c.getenv("ANTFLY_BENCH_POSTING_4BIT") != null;
+    var extra: [rows * dims / 16]u64 = @splat(0x1234567812345678);
+    var factors: [rows * 2]f32 = @splat(1);
     var counts: [rows]u32 = @splat(dims / 2);
     var values: [rows]f32 = @splat(1);
     for (1..leaves + 1) |id| {
@@ -53,7 +56,7 @@ fn buildSegment(include_centroids: bool, singleton_count: usize, absent_probes: 
             try c.append(id, 1, &centroid, 1);
         }
         codes[0] = id;
-        try q.append(id, &.{ .metric = .cosine, .centroid = &centroid, .codes = .{ .count = rows, .width = dims / 64, .data = &codes }, .code_counts = &counts, .centroid_distances = &values, .quantized_dot_products = &values, .centroid_dot_products = &values, .centroid_norm = 1 });
+        try q.append(id, &.{ .metric = .cosine, .centroid = &centroid, .codes = .{ .count = rows, .width = dims / 64, .data = &codes }, .code_counts = &counts, .centroid_distances = &values, .quantized_dot_products = &values, .centroid_dot_products = &values, .centroid_norm = 1, .ex_bits = if (extended) 4 else 0, .ex_codes = if (extended) &extra else &.{}, .ex_factors = if (extended) &factors else &.{} });
         for (0..rows) |r| {
             const member = (id - 1) * rows + r + 1;
             var metadata: [52]u8 = @splat('x');
@@ -81,7 +84,7 @@ fn buildSegment(include_centroids: bool, singleton_count: usize, absent_probes: 
         var single = try vi.quantized_directory.Writer.init(a, dims, 2);
         defer single.deinit();
         codes[0] = id;
-        try single.append(id, &.{ .metric = .cosine, .centroid = &centroid, .codes = .{ .count = rows, .width = dims / 64, .data = &codes }, .code_counts = &counts, .centroid_distances = &values, .quantized_dot_products = &values, .centroid_dot_products = &values, .centroid_norm = 1 });
+        try single.append(id, &.{ .metric = .cosine, .centroid = &centroid, .codes = .{ .count = rows, .width = dims / 64, .data = &codes }, .code_counts = &counts, .centroid_distances = &values, .quantized_dot_products = &values, .centroid_dot_products = &values, .centroid_norm = 1, .ex_bits = if (extended) 4 else 0, .ex_codes = if (extended) &extra else &.{}, .ex_factors = if (extended) &factors else &.{} });
         const encoded = try single.build();
         defer a.free(encoded);
         try segment.appendValueAt(id, .quantized_directory, 1, encoded);
@@ -98,6 +101,8 @@ const Caller = struct {
     sparse: bool,
     opening_effort: bool = false,
     adjacent_on_access: bool = false,
+    reuse_advice: bool = false,
+    advised: usize = 0,
     wave_hints: ?*WavePostingHints = null,
     opening_plan: ?*const OpeningPlan = null,
     singletons: []vi.quantized_directory.VerifiedReader = &.{},
@@ -273,7 +278,7 @@ const Caller = struct {
             if (std.mem.readInt(u64, value[0..8], .little) != id) return error.WrongMetadata;
         }
     }
-    fn consumeSlots(self: *const Caller, q: *vi.quantized_directory.VerifiedReader, slots: []const u16) !void {
+    fn consumeSlots(self: *Caller, q: *vi.quantized_directory.VerifiedReader, slots: []const u16) !void {
         if (self.adjacent_on_access and slots.len > 1) {
             var remaining = try std.DynamicBitSetUnmanaged.initEmpty(a, leaves);
             defer remaining.deinit(a);
@@ -292,7 +297,10 @@ const Caller = struct {
                 else
                     q.adviseAdjacent(slot, q.planAdjacentSpan(&remaining, slot));
                 defer hint.release();
-                try checkPosting(q, @as(usize, slot) + 1);
+                self.advised += @intFromBool(hint.bytes != 0);
+                const leaf = @as(usize, slot) + 1;
+                const view = try q.getAtWithAdvice(slot, leaf, self.reuse_advice and hint.bytes != 0);
+                if (view.count != rows or view.codes[0] != leaf) return error.WrongPosting;
             }
             return;
         }
@@ -338,6 +346,8 @@ test "cold posting directory traversal benchmark" {
         try std.fmt.parseInt(usize, std.mem.span(value), 10)
     else
         8;
+    const reuse_advice = std.c.getenv("ANTFLY_BENCH_REUSE_ADVICE") != null;
+    const extended = std.c.getenv("ANTFLY_BENCH_POSTING_4BIT") != null;
     const opening_effort = std.c.getenv("ANTFLY_BENCH_POSTING_OPENING_EFFORT") != null;
     var singleton_count: usize = 0;
     const opening = if (std.c.getenv("ANTFLY_BENCH_POSTING_OPENING_PLAN")) |path| blk: {
@@ -472,6 +482,7 @@ test "cold posting directory traversal benchmark" {
         defer v.deinit();
         v.mapped_checksum_reads = mode == .checksum;
         q.mapped_checksum_reads = mode == .checksum and verification != .fresh_demand;
+        if (extended) q.benchmark_span = 256 * 1024;
         const singletons = try a.alloc(vi.quantized_directory.VerifiedReader, singleton_count);
         defer a.free(singletons);
         var singletons_open: usize = 0;
@@ -537,7 +548,7 @@ test "cold posting directory traversal benchmark" {
                     for (threads[0..started]) |thread| thread.join();
                 }
                 for (callers[0..width], 0..) |*caller, id| {
-                    caller.* = .{ .id = id, .opening_effort = opening_effort, .adjacent_on_access = verification == .adjacent or verification == .shared_adjacent, .wave_hints = if (wave_hints) |*hints| hints else null, .opening_plan = opening_plan, .singletons = singletons, .plane = plane, .segment = &segment, .deltas = readers[0..depth], .metadata_only = metadata_only, .presence = presence, .mixed_presence = mixed_presence, .delta_membership = if (delta_membership) |*m| m else null, .membership = if (membership) |*m| m else null, .sparse = sparse or (mixed and id % 2 == 1) };
+                    caller.* = .{ .id = id, .reuse_advice = reuse_advice, .opening_effort = opening_effort, .adjacent_on_access = verification == .adjacent or verification == .shared_adjacent, .wave_hints = if (wave_hints) |*hints| hints else null, .opening_plan = opening_plan, .singletons = singletons, .plane = plane, .segment = &segment, .deltas = readers[0..depth], .metadata_only = metadata_only, .presence = presence, .mixed_presence = mixed_presence, .delta_membership = if (delta_membership) |*m| m else null, .membership = if (membership) |*m| m else null, .sparse = sparse or (mixed and id % 2 == 1) };
                     threads[id] = try std.Thread.spawn(.{}, Caller.run, .{ caller, &q, &v, &gate, &ready });
                     started += 1;
                 }
@@ -547,14 +558,17 @@ test "cold posting directory traversal benchmark" {
             const wave_ns = clock.monotonicNs() - start_ns;
             var after: std.c.rusage = undefined;
             try std.testing.expectEqual(@as(c_int, 0), std.c.getrusage(std.c.rusage.SELF, &after));
+            var advised: usize = 0;
             var slowest: u64 = 0;
             var slowest_sparse: u64 = 0;
             var slowest_broad: u64 = 0;
             for (callers[0..width]) |c| {
                 if (c.failure) |err| return err;
+                advised += c.advised;
                 slowest = @max(slowest, c.elapsed);
                 if (c.sparse) slowest_sparse = @max(slowest_sparse, c.elapsed) else slowest_broad = @max(slowest_broad, c.elapsed);
             }
+            if (extended or reuse_advice) std.debug.print("POSTING_ADVICE extended={} reuse={} warm={} accepted={d}\n", .{ extended, reuse_advice, warm, advised });
             std.debug.print("POSTING_WAVE plane={s} advice={s} warm={} elapsed_ns={d} slowest_ns={d}\n", .{ @tagName(plane), @tagName(mode), warm, wave_ns, slowest });
             if (presence) |policy| {
                 std.debug.print("POSTING_PRESENCE policy={s} warm={} callers=1 {s}=2048 deltas={d} elapsed_ns={d}\n", .{ @tagName(policy), warm, if (mixed_presence) "mixed" else "absent", depth, slowest });
