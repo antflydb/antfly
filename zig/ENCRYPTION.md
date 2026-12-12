@@ -4880,7 +4880,10 @@ table names in `tables` and the ordinary named tables in
 inventory and reports dependencies on historical file and field keys.
 `backup verify` reports the embedded payload format from authenticated
 frames. A managed payload listed as a plain AFE copy blocks retirement
-until the managed table inventory and authority are supplied.
+until the managed table inventory and authority are supplied. The S3
+audit can select a historical authority profile per pinned version and
+include its recovered table key IDs and file ciphers in the retirement
+decision.
 [Retirement audit runbook](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 
 The physical backup qualification compared the installed full-text segment

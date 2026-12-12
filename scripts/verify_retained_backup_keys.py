@@ -99,6 +99,23 @@ def unique_fields(pairs):
     return fields
 
 
+def managed_table_inventory(copy):
+    tables = copy.get("tables")
+    ordinary_tables = copy.get("ordinary_tables", [])
+    if (
+        not isinstance(tables, list)
+        or not tables
+        or not isinstance(ordinary_tables, list)
+    ):
+        raise ValueError("managed_afe requires a managed table inventory")
+    names = [*tables, *ordinary_tables]
+    if any(not isinstance(name, str) or not name.strip() for name in names) or len(
+        set(names)
+    ) != len(names):
+        raise ValueError("managed_afe requires unique table names")
+    return sorted(tables), sorted(ordinary_tables)
+
+
 def inventory(raw):
     manifest = json.loads(raw, object_pairs_hook=unique_fields)
     if (
@@ -338,23 +355,7 @@ def inventory(raw):
         if "ordinary_tables" in copy and fmt != "managed_afe":
             raise ValueError(f"ordinary_tables requires managed_afe at index {i}")
         if fmt == "managed_afe":
-            tables = copy.get("tables")
-            ordinary_tables = copy.get("ordinary_tables", [])
-            if (
-                not isinstance(tables, list)
-                or not tables
-                or not isinstance(ordinary_tables, list)
-            ):
-                raise ValueError(
-                    f"managed_afe requires a managed table inventory at index {i}"
-                )
-            names = [*tables, *ordinary_tables]
-            if any(
-                not isinstance(name, str) or not name.strip() for name in names
-            ) or len(set(names)) != len(names):
-                raise ValueError(
-                    f"managed_afe requires unique table names at index {i}"
-                )
+            managed_table_inventory(copy)
         if fmt == "native_repository" and profile is not None and "policy" in copy:
             raise ValueError(
                 f"native recovery profile supplies the policy at index {i}"
@@ -752,7 +753,7 @@ def load_recovery_profiles(path, field_names):
     return profiles, observed
 
 
-def managed_dependencies(copy, args, source, deadline, profile):
+def managed_dependencies(copy, staging_dir, source, deadline, profile):
     config = Path(profile["options"]).absolute()
     operator = Path(profile["operator_secret"]).absolute()
     observed = [recovery_generation(config), recovery_generation(operator)]
@@ -763,9 +764,9 @@ def managed_dependencies(copy, args, source, deadline, profile):
         path = config.parent / options[field]
         observed.append(recovery_generation(path))
         options[field] = str(path)
-    tables = sorted(copy["tables"])
+    tables, ordinary_tables = managed_table_inventory(copy)
     with tempfile.TemporaryDirectory(
-        prefix="retained-managed-", dir=args.staging_dir
+        prefix="retained-managed-", dir=staging_dir
     ) as scratch:
         dependencies = native_report(
             [
@@ -778,9 +779,7 @@ def managed_dependencies(copy, args, source, deadline, profile):
                 operator,
             ],
             deadline - time.monotonic(),
-            request=json.dumps(
-                [options, tables, sorted(copy.get("ordinary_tables", []))]
-            ).encode(),
+            request=json.dumps([options, tables, ordinary_tables]).encode(),
         )
     if not isinstance(dependencies, list) or len(dependencies) != len(tables):
         raise ValueError("incomplete managed dependency report")
@@ -1593,7 +1592,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
     if managed:
         try:
             dependencies, recovery_sources = managed_dependencies(
-                copy, args, source_path, deadline, profile
+                copy, args.staging_dir, source_path, deadline, profile
             )
             observed.extend(recovery_sources)
             if not current_generations(observed):

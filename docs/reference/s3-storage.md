@@ -284,18 +284,24 @@ only for a scope with no retained data versions. Keep writers, replication,
 policy changes, and lifecycle actions that affect the prefix paused while
 collecting evidence and until the retirement decision takes effect.
 [Amazon S3 version listing](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html)
-Use an Antfly CLI that reports the authenticated `payload_format`. This
-check covers the S3 and outer archive wrappers of non-managed archives.
-For an embedded archive containing managed tables, verify the pinned S3
-copy and audit its managed table wrappers using the `managed_afe`
-inventory on the recovered copy.
+Use an Antfly CLI that reports the authenticated `payload_format`. For
+an embedded archive containing managed tables, add `"format": "managed_afe"`,
+`tables` with all managed table names, `ordinary_tables` with any ordinary
+named tables, and `recovery_profile` to that archive's inventory entry.
+The profile comes from an independently trusted JSON file passed as
+`--managed-recovery-profiles`. Each named profile supplies
+`archive_keyring`, `options` and `operator_secret` file paths, absolute
+or relative to the profile file. Run the managed audit with a compatible
+`antfly_embedded` SDK and native library. Supply `--archive-keyring`
+when the inventory includes ordinary AFE entries.
+[Managed archive recovery profiles](backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 
 The audit profile needs permission to inspect bucket encryption and
 versioning and list all versions under the prefix. Run the command in the
 isolated recovery workload with encrypted scratch space. Its ambient
 role needs permissions to read each exact S3 version and decrypt it with
-the historical SSE-KMS and Antfly archive keys. Size scratch for the
-largest archive and any space Antfly needs to verify it.
+the historical SSE-KMS and Antfly archive keys. Size encrypted scratch
+for the largest downloaded archive and its temporary restored database.
 [Amazon S3 versioned object reads](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
 
 ```sh
@@ -310,7 +316,11 @@ python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile au
 Select the keys, archive ciphers, or both that are under review. Use full
 KMS key ARNs and exact Antfly key IDs. The command compares the inventory
 to both S3 version listings and fully authenticates each pinned archive
-in between. It checks the bucket default key separately. Exit 0 means
+in between. For managed archives it cold-opens the restored database,
+verifies the exact table inventory, and checks the table file and field
+wrapping keys and file ciphers alongside the S3 and archive wrappers.
+It checks the bucket default key separately and rejects evidence if the
+inventory or recovery credentials change during the audit. Exit 0 means
 the verified prefix is clear of the selected dependencies, exit 1 means
 at least one dependency remains, and exit 2 means that the evidence is
 incomplete. Keep the JSON report with the retirement record. Continue

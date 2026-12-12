@@ -25,9 +25,19 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
-from verify_retained_backup_keys import ARCHIVE_CIPHERS, unique_fields
+from verify_retained_backup_keys import (
+    ARCHIVE_CIPHERS,
+    PLAIN_AFE_PAYLOADS,
+    current_generations,
+    load_recovery_profiles,
+    managed_dependencies,
+    managed_table_inventory,
+    recovery_generation,
+    unique_fields,
+)
 
 
 class VerificationError(Exception):
@@ -496,13 +506,19 @@ def s3_retirement_inventory(args):
         raise VerificationError("expected a version 1 inventory for the exact S3 scope")
     copies = {}
     for copy in inventory["copies"]:
-        if not isinstance(copy, dict) or set(copy) != {
-            "object_key",
-            "version_id",
-            "size_bytes",
-            "sha256",
-            "kms_key_arn",
-        }:
+        required = {"object_key", "version_id", "size_bytes", "sha256", "kms_key_arn"}
+        if not isinstance(copy, dict) or not required <= copy.keys():
+            raise VerificationError("invalid S3 retirement inventory entry")
+        fmt = copy.get("format", "afe")
+        if fmt == "managed_afe":
+            required |= {"format", "tables", "recovery_profile"}
+            if not required <= copy.keys() <= required | {"ordinary_tables"} or (
+                not isinstance(copy["recovery_profile"], str)
+                or not copy["recovery_profile"].strip()
+            ):
+                raise VerificationError("invalid S3 managed archive inventory entry")
+            managed_table_inventory(copy)
+        elif fmt != "afe" or not copy.keys() <= required | {"format"}:
             raise VerificationError("invalid S3 retirement inventory entry")
         ref = s3_version_ref(args.prefix, copy["object_key"], copy["version_id"])
         if (
@@ -573,9 +589,26 @@ def verify_s3_retirement(audit, recover, args):
         raise VerificationError("specify a key or archive cipher to retire")
     if not KMS_KEY_ARN.fullmatch(args.bucket_key_arn):
         raise VerificationError("specify the immutable default bucket KMS key ARN")
+    observed = [recovery_generation(Path(args.inventory).absolute())]
     copies = s3_retirement_inventory(args)
+    profiles = {}
+    if args.managed_recovery_profiles is not None:
+        profiles, profile_generation = load_recovery_profiles(
+            args.managed_recovery_profiles,
+            {"archive_keyring", "options", "operator_secret"},
+        )
+        observed.append(profile_generation)
+    if any(
+        copy.get("format") == "managed_afe" and copy["recovery_profile"] not in profiles
+        for copy in copies.values()
+    ):
+        raise VerificationError("missing S3 managed archive recovery profile")
     scope = ["--bucket", args.bucket, "--expected-bucket-owner", args.bucket_owner]
-    keyring = Path(args.archive_keyring).resolve(strict=True)
+    keyring = None
+    if any(copy.get("format", "afe") == "afe" for copy in copies.values()):
+        if args.archive_keyring is None:
+            raise VerificationError("missing S3 archive keyring for ordinary copies")
+        keyring = Path(args.archive_keyring).resolve(strict=True)
     retiring_keys = set(args.retiring_key)
 
     def snapshot():
@@ -617,13 +650,28 @@ def verify_s3_retirement(audit, recover, args):
                 download=(archive, size),
                 listing_etag=etag,
             )
+            managed = copy.get("format") == "managed_afe"
+            profile = profiles[copy["recovery_profile"]] if managed else None
+            recovery_keyring = profile["archive_keyring"] if managed else keyring
+            observed.append(recovery_generation(recovery_keyring))
+            archive_generation = recovery_generation(archive)
+            deadline = time.monotonic() + args.timeout_seconds
             protection = verify_recovery_archive(
-                antfly, archive, keyring, size, copy["sha256"]
+                antfly, archive, recovery_keyring, size, copy["sha256"]
             )
-            archive.unlink()
-            if protection.get("payload_format") not in ("embedded", "other"):
+            payload = protection.get("payload_format")
+            if managed:
+                if payload != "managed_embedded":
+                    raise VerificationError(
+                        "expected an authenticated managed S3 archive payload"
+                    )
+            elif payload == "managed_embedded":
                 raise VerificationError(
-                    "S3 retirement requires an authenticated non-managed archive payload"
+                    "S3 managed archive requires a managed table inventory"
+                )
+            elif payload not in PLAIN_AFE_PAYLOADS:
+                raise VerificationError(
+                    "S3 retirement requires authenticated archive payload evidence"
                 )
             wrapping_key = protection["wrapping_key_id"]
             cipher = protection["cipher"]
@@ -633,12 +681,47 @@ def verify_s3_retirement(audit, recover, args):
                 or cipher not in ARCHIVE_CIPHERS
             ):
                 raise VerificationError("unrecognized authenticated archive protection")
-            required_keys = sorted(retiring_keys & {wrapping_key, copy["kms_key_arn"]})
-            uses_cipher = cipher in args.retiring_archive_cipher
+            keys = {wrapping_key, copy["kms_key_arn"]}
+            ciphers = {cipher}
+            managed_evidence = {}
+            if managed:
+                try:
+                    dependencies, recovery_sources = managed_dependencies(
+                        copy, work, archive, deadline, profile
+                    )
+                except (
+                    OSError,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                    subprocess.SubprocessError,
+                ):
+                    raise VerificationError(
+                        "could not recover managed S3 archive"
+                    ) from None
+                observed.extend(recovery_sources)
+                for table in dependencies:
+                    keys.update(
+                        (table["file_wrapping_key_id"], table["field_wrapping_key_id"])
+                    )
+                    ciphers.add(table.get("file_cipher"))
+                if args.retiring_archive_cipher and None in ciphers:
+                    raise VerificationError(
+                        "managed S3 table cipher could not be verified"
+                    )
+                managed_evidence["managed_tables"] = dependencies
+            if not current_generations([archive_generation]):
+                raise VerificationError(
+                    "downloaded S3 archive changed during verification"
+                )
+            archive.unlink()
+            required_keys = sorted(retiring_keys & keys)
+            uses_cipher = bool(set(args.retiring_archive_cipher) & ciphers)
             in_use |= bool(required_keys) or uses_cipher
             results.append(
                 {
                     **copy,
+                    **managed_evidence,
                     "wrapping_key_id": wrapping_key,
                     "cipher": cipher,
                     "required_retiring_keys": required_keys,
@@ -649,6 +732,10 @@ def verify_s3_retirement(audit, recover, args):
     if snapshot() != (versions, markers):
         raise VerificationError("S3 version listing changed during verification")
     confirm_recovery_identity(recover, identity)
+    if not current_generations(observed):
+        raise VerificationError(
+            "S3 inventory or recovery credentials changed during verification"
+        )
     return {
         "status": "retirement_dependency" if in_use else "verified_clear",
         "bucket": args.bucket,
@@ -959,10 +1046,11 @@ def main(argv=None):
         "inventory",
         "recovery-role-id",
         "antfly",
-        "archive-keyring",
         "scratch-dir",
     ):
         retirement.add_argument("--" + flag, required=True)
+    retirement.add_argument("--archive-keyring")
+    retirement.add_argument("--managed-recovery-profiles", type=Path)
     retirement.add_argument("--retiring-key", action="append", default=[])
     retirement.add_argument(
         "--retiring-archive-cipher",

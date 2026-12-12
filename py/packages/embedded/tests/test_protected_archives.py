@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from test_file_encryption import write_ring
@@ -341,7 +342,117 @@ def test_managed_named_archive_requires_all_credentials_before_publication(
     assert scratch.read_bytes() == b"no plaintext scratch"
 
 
-def test_packaged_managed_directory_restore_requires_destination_authority(require_native, tmp_path):
+def _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, options, operator, scratch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[4] / "scripts"))
+    import verify_aws_storage_encryption as storage_audit
+
+    key = "vault/mixed.afe"
+    version = "historical+1"
+    etag = '"retained"'
+    kms_key = "arn:aws:kms:us-west-2:123456789012:key/retained"
+    ciphertext = archive.read_bytes()
+    profile_path = archive.parent / "s3-profiles.json"
+    profile_path.write_text(
+        json.dumps(
+            {
+                "historical": {
+                    "archive_keyring": archive_key.name,
+                    "options": options.name,
+                    "operator_secret": operator.name,
+                }
+            }
+        )
+    )
+    inventory_path = archive.parent / "s3-retention.json"
+    copy = dict(
+        object_key=key,
+        version_id=version,
+        size_bytes=len(ciphertext),
+        sha256=hashlib.sha256(ciphertext).hexdigest(),
+        kms_key_arn=kms_key,
+        format="managed_afe",
+        tables=["reports", "vitals"],
+        ordinary_tables=["ordinary"],
+        recovery_profile="historical",
+    )
+    inventory = dict(version=1, bucket="backups", bucket_owner="123456789012", prefix="vault/", copies=[copy])
+    inventory_path.write_text(json.dumps(inventory))
+    args = SimpleNamespace(
+        inventory=inventory_path,
+        managed_recovery_profiles=profile_path,
+        bucket="backups",
+        bucket_owner="123456789012",
+        prefix="vault/",
+        bucket_key_arn=kms_key,
+        timeout_seconds=30,
+        retiring_key=["retained-field"],
+        retiring_archive_cipher=["aes256-gcm"],
+        recovery_role_id="test-role",
+        archive_keyring=None,
+        scratch_dir=scratch,
+        antfly=binary,
+    )
+    monkeypatch.setattr(storage_audit, "verify_bucket_key", lambda *_: None)
+    monkeypatch.setattr(
+        storage_audit, "list_s3_retirement_versions", lambda *_: ({(key, version): (True, len(ciphertext), etag)}, {})
+    )
+    monkeypatch.setattr(storage_audit, "recovery_identity", lambda *_: {"Arn": "recovery"})
+    monkeypatch.setattr(storage_audit, "confirm_recovery_identity", lambda *_: None)
+    downloads = []
+
+    def download(recover, scope, object_key, version_id, kms_key_arn, *, download, listing_etag):
+        assert (object_key, version_id, kms_key_arn, listing_etag) == (key, version, kms_key, etag)
+        path, size = download
+        assert size == len(ciphertext)
+        path.write_bytes(ciphertext)
+        downloads.append(version_id)
+
+    monkeypatch.setattr(storage_audit, "read_s3_version", download)
+
+    def audit(*operation):
+        assert operation[:2] == ("s3api", "get-bucket-versioning")
+        return {"Status": "Enabled"}
+
+    report = storage_audit.verify_s3_retirement(audit, None, args)
+    assert report["status"] == "retirement_dependency"
+    assert downloads == [version]
+    (verified,) = report["copies"]
+    assert verified["cipher"] == "xchacha20-poly1305"
+    assert verified["uses_retiring_archive_cipher"] is True
+    assert verified["required_retiring_keys"] == ["retained-field"]
+    tables = {table["table"]: table for table in verified["managed_tables"]}
+    assert set(tables) == {"reports", "vitals"}
+    assert tables["reports"]["file_cipher"] == "aes256-gcm"
+    assert all(table["field_wrapping_key_id"] == "retained-field" for table in tables.values())
+
+    # Change only the recorded table classification, leaving the S3 object unchanged.
+    inventory_path.write_text(
+        json.dumps(
+            {
+                **inventory,
+                "copies": [
+                    {**copy, "tables": ["reports"], "ordinary_tables": ["ordinary", "vitals"]},
+                ],
+            }
+        )
+    )
+    with pytest.raises(storage_audit.VerificationError, match="could not recover managed S3 archive"):
+        storage_audit.verify_s3_retirement(audit, None, args)
+    assert not list(scratch.iterdir())
+
+    inventory_path.write_text(json.dumps(inventory))
+    recovery_options = options.read_bytes()
+
+    def change_recovery_options(*_):
+        options.write_bytes(recovery_options + b" ")
+
+    monkeypatch.setattr(storage_audit, "confirm_recovery_identity", change_recovery_options)
+    with pytest.raises(storage_audit.VerificationError, match="recovery credentials changed"):
+        storage_audit.verify_s3_retirement(audit, None, args)
+    assert not list(scratch.iterdir())
+
+
+def test_packaged_managed_directory_restore_requires_destination_authority(require_native, tmp_path, monkeypatch):
     binary = Path(
         os.environ.get(
             "ANTFLY_BINARY",
@@ -351,6 +462,7 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
     if not binary.is_file():
         pytest.skip("set ANTFLY_BINARY to run packaged managed directory restore")
 
+    monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", "xchacha20-poly1305")
     source, target = tmp_path / "source", tmp_path / "restored"
     archive, config = tmp_path / "managed.afe", tmp_path / "authority.json"
     archive_key = write_ring(tmp_path / "archive.keys")
@@ -377,7 +489,7 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
     schemas = {
         "reports": {
             "storage_mode": "protected_document",
-            "managed_encryption": {**document_roles, "field": "patient.notes"},
+            "managed_encryption": {**document_roles, "field": "patient.notes", "file_cipher": "aes256-gcm"},
         },
         "vitals": {
             "storage_mode": "protected_relational",
@@ -499,6 +611,7 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
         assert rejected["status"] == "unverified"
         assert rejected["reason"] == "managed_recovery_failed"
     assert not list(scratch.iterdir())
+    _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, config, operator, scratch)
     archive.unlink()
     archive_key.unlink()
     with af.open(
