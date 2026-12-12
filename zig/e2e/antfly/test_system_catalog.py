@@ -53,14 +53,42 @@ def _committed_sql_catalog_receipt(cluster, session, origin, token):
     return result
 
 
-def _restart_cold_metadata_majority(cluster):
-    for process in cluster.metadata_procs:
+def _execute_distributed_sql(cluster, session, origin, statement):
+    def submit_once():
+        response = session.post(
+            origin + "/sql", json={"statement": statement}, timeout=20
+        )
+        if response.status_code == 503:
+            diagnostic = response.json()
+            if (
+                diagnostic.get("code") == "53300"
+                and diagnostic.get("retryable") is True
+                and diagnostic.get("message", "").startswith(
+                    "The relation catalog publication is not ready to authorize "
+                    "this DDL. No schema change was admitted."
+                )
+            ):
+                return None
+        assert response.ok, (
+            f"{statement}: {response.status_code} {response.text}\n"
+            f"{cluster.debug_logs()}"
+        )
+        return response.json()
+
+    result = wait_until(submit_once, timeout_s=30)
+    assert result, (statement, cluster.debug_logs())
+    return result
+
+
+def _restart_cold_majority(cluster, *, metadata):
+    processes = cluster.metadata_procs if metadata else cluster.data_procs
+    for process in processes:
         process.kill()
-    for process in cluster.metadata_procs:
+    for process in processes:
         process.wait(timeout=10)
     with ThreadPoolExecutor(max_workers=2) as pool:
         restarts = [
-            pool.submit(cluster.restart_crashed_node, metadata=True, index=index)
+            pool.submit(cluster.restart_crashed_node, metadata=metadata, index=index)
             for index in (1, 2)
         ]
         for restart in restarts:
@@ -268,7 +296,7 @@ def test_distributed_sql_type_catalog_survives_cold_majority(
 
         original = observe(writer)
         assert original[0][0] != original[1][0]
-        _restart_cold_metadata_majority(cluster)
+        _restart_cold_majority(cluster, metadata=True)
         for origin in cluster.data_api_urls[1:]:
             assert observe(origin) == original
             for token, receipt in receipts.items():
@@ -317,28 +345,7 @@ def test_distributed_sql_role_grants_and_revocation_survive_cold_majority(
             )
 
         def execute(statement):
-            def submit_once():
-                response = sql(admin, statement)
-                if response.status_code == 503:
-                    diagnostic = response.json()
-                    if (
-                        diagnostic.get("code") == "53300"
-                        and diagnostic.get("retryable") is True
-                        and diagnostic.get("message", "").startswith(
-                            "The relation catalog publication is not ready to authorize "
-                            "this DDL. No schema change was admitted."
-                        )
-                    ):
-                        return None
-                assert response.ok, (
-                    f"{statement}: {response.status_code} {response.text}\n"
-                    f"{cluster.debug_logs()}"
-                )
-                return response.json()
-
-            result = wait_until(submit_once, timeout_s=30)
-            assert result, (statement, cluster.debug_logs())
-            return result
+            return _execute_distributed_sql(cluster, admin, origin, statement)
 
         def submit(statement):
             receipt = execute(statement)["catalog_receipt"]
@@ -383,7 +390,7 @@ def test_distributed_sql_role_grants_and_revocation_survive_cold_majority(
         )
         assert_granted()
 
-        _restart_cold_metadata_majority(cluster)
+        _restart_cold_majority(cluster, metadata=True)
         assert_granted()
         for token, receipt in receipts.items():
             assert (
@@ -398,12 +405,161 @@ def test_distributed_sql_role_grants_and_revocation_survive_cold_majority(
 
         token, revocation = submit(f"REVOKE acl_select FROM {username}")
         assert_denied()
-        _restart_cold_metadata_majority(cluster)
+        _restart_cold_majority(cluster, metadata=True)
         assert_denied()
         assert (
             _committed_sql_catalog_receipt(cluster, admin, origin, token) == revocation
         )
         assert cluster.metadata_procs[0].poll() is not None
+
+
+@both_replication_backends
+def test_distributed_sql_native_indexes_survive_cold_majority(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    writer, reader, observer = cluster.data_api_urls
+    table_path = "/tables/sql_index_rows"
+    text_index = "sql_index_title"
+    gin_index = "sql_index_details"
+
+    with requests.Session() as session:
+
+        def sql(origin, statement):
+            return _execute_distributed_sql(cluster, session, origin, statement)
+
+        def ddl(origin, statement):
+            result = sql(origin, statement)
+            token = result["catalog_receipt"]["recovery_token"]
+            return token, _committed_sql_catalog_receipt(
+                cluster, session, origin, token
+            )
+
+        def read_index(origin, name):
+            response = session.get(f"{origin}{table_path}/indexes/{name}", timeout=5)
+            if response.status_code in (404, 409, 503, 504):
+                return None
+            response.raise_for_status()
+            return response.json()
+
+        def wait_for_backfill(origins, name, kind):
+            latest = {}
+
+            def completed():
+                for origin in origins:
+                    details = read_index(origin, name)
+                    if details is None:
+                        continue
+                    assert details["config"]["type"] == kind, details
+                    status = details.get("status") or {}
+                    complete = (status.get("milestones") or {}).get("complete", {})
+                    latest[origin] = {
+                        "complete": complete,
+                        "backfill_state": status.get("backfill_state"),
+                        "target_revision": status.get("target_revision"),
+                        "published_revision": status.get("published_revision"),
+                    }
+                    if complete.get("reached"):
+                        assert not status.get("error"), status
+                        assert not complete.get("blockers"), status
+                        return status
+                return None
+
+            assert wait_until(completed, timeout_s=45), (
+                name,
+                latest,
+                cluster.debug_logs(),
+            )
+
+        def expect_text(origin, word, title):
+            def search():
+                response = session.post(
+                    origin + table_path + "/query",
+                    json={
+                        "full_text_index": text_index,
+                        "full_text_search": {"match": word, "field": "title"},
+                        "fields": ["title"],
+                        "limit": 5,
+                    },
+                    timeout=5,
+                )
+                if response.status_code in (404, 409, 503, 504):
+                    return None
+                response.raise_for_status()
+                hits = response.json()["responses"][0]["hits"]
+                return hits if hits["total"]["value"] else None
+
+            hits = wait_until(search, timeout_s=30)
+            assert hits, cluster.debug_logs()
+            assert hits["total"]["value"] == 1, hits
+            assert [hit["_source"]["title"] for hit in hits["hits"]] == [title], hits
+
+        created = sql(
+            writer,
+            "CREATE TABLE sql_index_rows (id BIGINT PRIMARY KEY, title TEXT, details JSONB)",
+        )
+        cluster.table_ids["sql_index_rows"] = int(created["ddl_receipt"]["table_id"])
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology("sql_index_rows", shard_count=1),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        if cluster.backend == "raft":
+            for group in sorted(topology[1]):
+                cluster.wait_for_group_leader(group)
+        sql(
+            writer,
+            """INSERT INTO sql_index_rows VALUES
+               (1,'amber notebook','{"kind":"paper"}'::jsonb),
+               (2,'green pen','{"kind":"ink"}'::jsonb)""",
+        )
+
+        receipts = dict(
+            ddl(writer, statement)
+            for statement in (
+                f"CREATE INDEX {text_index} ON sql_index_rows USING antfly_full_text (title)",
+                f"CREATE INDEX {gin_index} ON sql_index_rows USING gin (details jsonb_path_ops)",
+            )
+        )
+        for name, kind in ((text_index, "full_text"), (gin_index, "algebraic")):
+            wait_for_backfill((reader, observer, writer), name, kind)
+        expect_text(reader, "notebook", "amber notebook")
+
+        sql(writer, "UPDATE sql_index_rows SET title='amber journal' WHERE id=1")
+        expect_text(reader, "journal", "amber journal")
+
+        _restart_cold_majority(cluster, metadata=True)
+        _restart_cold_majority(cluster, metadata=False)
+        for token, receipt in receipts.items():
+            assert (
+                _committed_sql_catalog_receipt(cluster, session, reader, token)
+                == receipt
+            )
+        for name, kind in ((text_index, "full_text"), (gin_index, "algebraic")):
+            wait_for_backfill((reader, observer), name, kind)
+        expect_text(observer, "journal", "amber journal")
+        result = sql(
+            observer,
+            """SELECT title FROM sql_index_rows WHERE details @> '{"kind":"paper"}'::jsonb""",
+        )
+        assert result["rows"] == [["amber journal"]], result
+
+        for name in (text_index, gin_index):
+            ddl(reader, f"DROP INDEX {name}")
+
+            def removed():
+                response = session.get(
+                    f"{observer}{table_path}/indexes/{name}", timeout=5
+                )
+                if response.status_code == 404:
+                    return True
+                if response.status_code not in (409, 503, 504):
+                    response.raise_for_status()
+                return False
+
+            assert wait_until(removed, timeout_s=30), cluster.debug_logs()
+        assert cluster.metadata_procs[0].poll() is not None
+        assert cluster.data_procs[0].poll() is not None
 
 
 @both_replication_backends

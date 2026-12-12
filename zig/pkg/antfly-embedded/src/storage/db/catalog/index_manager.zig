@@ -39412,10 +39412,26 @@ pub const TextArtifactConsumer = struct {
 
 /// Configurations reconstructible from the local committed document store.
 pub fn isReplicaLocalIndex(alloc: Allocator, config: types.IndexConfig) !bool {
-    if (config.kind != .full_text) return false;
-    const text = try parseTextConfig(alloc, config.config_json);
-    defer text.deinit(alloc);
-    return text.source_artifact_name == null and text.source_artifact_names.len == 0;
+    return switch (config.kind) {
+        .full_text => blk: {
+            const text = try parseTextConfig(alloc, config.config_json);
+            defer text.deinit(alloc);
+            break :blk text.source_artifact_name == null and text.source_artifact_names.len == 0;
+        },
+        .algebraic => blk: {
+            var parsed = try std.json.parseFromSlice(algebraic_mod.index.Config, alloc, config.config_json, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            const algebraic = parsed.value;
+            // A schema-derived path index can be rebuilt from committed rows.
+            // Materializations and adaptive changes have separate ownership.
+            break :blk algebraic.version == 2 and
+                algebraic.table.len != 0 and algebraic.capability_fingerprint.len != 0 and
+                algebraic.joins.len == 0 and algebraic.materializations.len == 0 and
+                algebraic.hll_cardinalities.len == 0 and
+                !algebraic.adaptive.lazy_materialization and !algebraic.adaptive.dematerialization;
+        },
+        else => false,
+    };
 }
 
 fn parseTextConfig(alloc: Allocator, raw: []const u8) !TextConfig {

@@ -2987,6 +2987,27 @@ pub fn callBackupRestore(svc: anytype, alloc: std.mem.Allocator, context: operat
     };
 }
 
+pub fn callSqlNativeIndex(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    return switch (input) {
+        .sql_native_index_mutate => |request| mutateSqlNativeIndex(svc, alloc, context, request),
+        .sql_native_index_prepare => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.sqlNativeIndexPrepare(alloc, svc.metadata_group_id, request);
+        },
+        .sql_native_index_outcome => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.sqlNativeIndexOutcome(alloc, svc.metadata_group_id, request);
+        },
+        else => unreachable,
+    };
+}
+
 pub fn callSqlAuthorization(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
     return switch (input) {
         .sql_authorization_mutate => |request| mutateSqlAuthorization(svc, alloc, context, request),
@@ -3492,21 +3513,10 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             break :blk store.sqlCatalogOutcome(alloc, svc.metadata_group_id, request);
         },
-        .sql_native_index_mutate => |request| mutateSqlNativeIndex(svc, alloc, context, request),
-        .sql_native_index_prepare => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlNativeIndexPrepare(alloc, svc.metadata_group_id, request);
-        },
-        .sql_native_index_outcome => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlNativeIndexOutcome(alloc, svc.metadata_group_id, request);
-        },
+        .sql_native_index_mutate,
+        .sql_native_index_prepare,
+        .sql_native_index_outcome,
+        => callSqlNativeIndex(svc, alloc, context, input),
         .sql_extension_mutate => |request| mutateSqlExtension(svc, alloc, context, request),
         .sql_extension_snapshot => |request| blk: {
             if (!context.setting_admin) return error.Forbidden;
