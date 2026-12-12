@@ -115,15 +115,10 @@ test("a time-series query is filled in, run, and read as charts and tables", asy
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText("shards");
   await content(page).getByRole("radio", { name: "Charts" }).click();
 
-  // The address holds the request. Opening it fills the form in and sends
-  // nothing until the person runs the query.
-  const before = api.asked.length;
+  // The address holds the request, and opening it runs the query again.
   await page.reload();
-  await expect(content(page).getByLabel("Value", { exact: true })).toHaveValue("north");
-  await page.waitForTimeout(400);
-  expect(api.asked).toHaveLength(before);
-  await content(page).getByRole("button", { name: "Run query" }).click();
   await expect(content(page).getByRole("heading", { name: "sensor-a" })).toBeVisible();
+  await expect(content(page).getByLabel("Value", { exact: true })).toHaveValue("north");
   expect(api.errors).toEqual([]);
 });
 
@@ -133,7 +128,6 @@ test("a refused time-series query says so and is run again on retry", async ({ p
   await page.goto(
     "/tables/readings/time-series?timestamp=observed_at&measurement=temperature&interval=5m&start=2026-11-06T12%3A00%3A00Z&end=2026-11-06T12%3A15%3A00Z"
   );
-  await content(page).getByRole("button", { name: "Run query" }).click();
   await expect(content(page).getByText("Unable to run this query")).toBeVisible();
   await expect(
     content(page).getByText(
@@ -153,7 +147,6 @@ test("with the refresh on, a changed field runs the query without the button", a
   await page.goto(
     "/tables/readings/time-series?timestamp=observed_at&measurement=temperature&interval=5m&start=2026-11-06T12%3A00%3A00Z&end=2026-11-06T12%3A15%3A00Z"
   );
-  await content(page).getByRole("button", { name: "Run query" }).click();
   await expect(content(page).getByRole("heading", { name: "sensor-a" })).toBeVisible();
   await content(page).getByLabel("Refresh every 10 seconds").check();
   await expect(content(page).getByRole("button", { name: "Run query" })).toHaveCount(0);
@@ -175,7 +168,6 @@ test("Time series fits a phone", async ({ page }) => {
   await page.goto(
     "/tables/readings/time-series?timestamp=observed_at&measurement=temperature&group=device_id&interval=5m&start=2026-11-06T12%3A00%3A00Z&end=2026-11-06T12%3A15%3A00Z"
   );
-  await content(page).getByRole("button", { name: "Run query" }).click();
   await expect(content(page).getByRole("heading", { name: "sensor-a" })).toBeVisible();
   await content(page).getByRole("button", { name: "Show values of sensor-a" }).click();
   const overflow = await page.evaluate(

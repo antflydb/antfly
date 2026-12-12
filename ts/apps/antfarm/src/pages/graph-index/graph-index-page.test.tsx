@@ -197,7 +197,6 @@ describe("Graph index", () => {
   it("opens what is known about a document chosen in the graph, beside the drawing", async () => {
     graphServer();
     renderConsole(ROUTES, "/tables/papers/graph-index?index=graph_idx&start=alice");
-    fireEvent.click(await ready());
     await screen.findByTestId("force-graph");
     fireEvent.click(screen.getByRole("button", { name: "Node Bob's paper" }));
     expect(screen.getByRole("heading", { name: "Bob's paper" })).toBeTruthy();
@@ -259,10 +258,6 @@ describe("Graph index", () => {
       ROUTES,
       "/tables/papers/graph-index?index=graph_idx&mode=path&start=alice&target=bob&objective=min_weight_sum&depth=4"
     );
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    // A link fills the form in and sends nothing until the person runs it.
-    expect(asked).toEqual([]);
-    fireEvent.click(await ready());
     await screen.findByRole("list", { name: "Edges" });
     expect(asked[0]).toEqual({
       index: "graph_idx",
@@ -300,7 +295,6 @@ describe("Graph index", () => {
   it("says a query reaches no documents", async () => {
     graphServer({ kind: "nodes", nodes: [], stats: { returned_items: 0, truncated: false } });
     renderConsole(ROUTES, "/tables/papers/graph-index?index=graph_idx&start=nobody");
-    fireEvent.click(await ready());
     expect(await screen.findByText("This query reaches no documents.")).toBeTruthy();
     expect(screen.queryByTestId("force-graph")).toBeNull();
   });
@@ -308,7 +302,6 @@ describe("Graph index", () => {
   it("says the server refused a query, and runs it again on retry", async () => {
     const { state, asked } = graphServer(NODES, 400);
     renderConsole(ROUTES, "/tables/papers/graph-index?index=graph_idx&start=alice");
-    fireEvent.click(await ready());
     expect(await screen.findByText("Unable to run this query")).toBeTruthy();
     expect(
       screen.getByText(

@@ -29,6 +29,7 @@ import {
   searchErrorMessage,
   searchKind,
   searchModels,
+  searchOnlyReadsServer,
   searchParamsOfDraft,
   searchPath,
   searchRefusalData,
@@ -203,6 +204,45 @@ describe("the request of the form", () => {
     expect(
       aggregationRows({ a: { type: "terms", field: "f", size: 3, sub_aggregations: {} } })
     ).toBeNull();
+  });
+});
+
+describe("a request that only reads the server", () => {
+  it("is any request the form builds: full-text, semantic and hybrid", () => {
+    const form = (patch: Partial<SearchForm>) =>
+      requestOfForm({ ...emptySearchForm(), ...patch }, CONTEXT).request;
+    expect(searchOnlyReadsServer(form({ query: "river" }))).toBe(true);
+    expect(searchOnlyReadsServer(form({ query: "river", vectorIndexes: ["by_meaning"] }))).toBe(
+      true
+    );
+    expect(
+      searchOnlyReadsServer({
+        full_text_search: { query: "river" },
+        semantic_search: "river",
+        indexes: ["by_meaning"],
+        filter_query: { term: "a", field: "title" },
+        order_by: [{ field: "title", desc: true }],
+        aggregations: {},
+        profile: true,
+        limit: 3,
+      })
+    ).toBe(true);
+  });
+
+  it("is not a request with a generator, an answer, a reranker, an evaluation or a part it does not know", () => {
+    const base = { full_text_search: { query: "river" }, limit: 3 };
+    for (const part of [
+      { generator: { provider: "openai", model: "gpt-4.1" } },
+      { answer: { generator: { provider: "ollama", model: "m" } } },
+      { reranker: { provider: "ollama", model: "mock-rerank" } },
+      { rerank: [{ model: "mock-rerank" }] },
+      { evaluate: { judge: { provider: "openai", model: "m" } } },
+      { embedding_template: "{{query}}" },
+      { foreign_sources: { orders: {} } },
+      { something_new: true },
+    ]) {
+      expect(searchOnlyReadsServer({ ...base, ...part } as never)).toBe(false);
+    }
   });
 });
 

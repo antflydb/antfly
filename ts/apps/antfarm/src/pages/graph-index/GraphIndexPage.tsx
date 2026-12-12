@@ -119,21 +119,17 @@ function GraphIndexWorkbench({
   const view = readGraphView(params);
   const first = indexes[0]?.name ?? "";
 
-  // The address holds the request that was run. It runs only once the person
-  // runs it in this visit: arriving from a link, a reload or the history fills
-  // the form in and sends nothing.
+  // The request in the address is the request that was run.
   const addressKey = graphRequestKey(params);
-  const [submitted, setSubmitted] = useState<string | null>(null);
   // biome-ignore lint/correctness/useExhaustiveDependencies: the request is read again only when its part of the address changes
-  const inAddress = useMemo(() => readGraphForm(params), [addressKey]);
-  const ran = submitted === addressKey ? inAddress : null;
+  const ran = useMemo(() => readGraphForm(params), [addressKey]);
   const ranRequest = useMemo(
     () => (ran ? requestOfForm(ran, indexes).request : null),
     [ran, indexes]
   );
 
   const [form, setForm] = useState<GraphForm>(() => {
-    const held = inAddress ?? defaultGraphForm(first);
+    const held = ran ?? defaultGraphForm(first);
     // An address that names no index, or one the table does not have, gets the first.
     return indexes.some((index) => index.name === held.index) ? held : { ...held, index: first };
   });
@@ -144,8 +140,7 @@ function GraphIndexWorkbench({
   useEffect(() => {
     if (written.current === addressKey) return;
     written.current = addressKey;
-    setSubmitted(null);
-    setForm(inAddress ?? defaultGraphForm(first));
+    setForm(ran ?? defaultGraphForm(first));
   }, [addressKey]);
 
   const query = useGraphQuery(table, ranRequest);
@@ -160,8 +155,6 @@ function GraphIndexWorkbench({
       query.refetch();
       return;
     }
-    setSubmitted(key);
-    if (key === addressKey) return;
     written.current = key;
     navigate(graphHref(table, key, view), { preventScrollReset: true });
   };
