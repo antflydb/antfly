@@ -181,6 +181,27 @@ class CloudTests(unittest.TestCase):
                         if test.mode == "missing-policy"
                         else {"X_Antfly_Catalog_Access": proof}
                     )
+                    if test.mode == "managed-pages":
+                        cursor = self.headers.get("X-Antfly-Catalog-Page")
+                        if cursor not in ("0", "64"):
+                            self.reply(400)
+                            return
+                        self.reply(
+                            200,
+                            {
+                                "responses": [
+                                    {
+                                        "status": 200,
+                                        "live_read": True,
+                                        "hits": {"hits": [] if cursor == "0" else hits},
+                                    }
+                                ]
+                            },
+                            X_Antfly_Catalog_Next="64" if cursor == "0" else "end",
+                            X_Antfly_Subject=subject,
+                            **headers,
+                        )
+                        return
                     self.reply(
                         200,
                         {
@@ -371,6 +392,12 @@ class CloudTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.count(b"Doc retry budget"), count)
+
+    def test_managed_catalog_continues_after_a_filtered_empty_page(self):
+        self.mode = "managed-pages"
+        result = self.run_cli("--source", "manuals", "retry budget")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.catalog_requests), 2)
 
     def test_catalog_snapshot_pagination_uses_current_policy_proof(self):
         self.long_catalog = True

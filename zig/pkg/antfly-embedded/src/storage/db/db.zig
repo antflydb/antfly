@@ -7185,7 +7185,8 @@ pub const DB = struct {
     ) ![]index_manager_mod.IndexManager.ObservedDynamicFieldCapabilitySet {
         if (comptime storage_engine.enabled) return storage_engine.call("observedDynamicFieldCapabilitySetsAlloc", .{ self, alloc, observation });
         try observation.checkActive();
-        if (observation.execution_deadline_ns != null or observation.cancellation != null) {
+        // Status reads may omit optional field evidence while a writer owns the database.
+        if (observation.coverage_read_mode == .cached_only or observation.execution_deadline_ns != null or observation.cancellation != null) {
             if (!self.core.tryLockApplyShared()) return error.StorageReadTemporarilyUnavailable;
         } else {
             lockApplyShared(self);
@@ -65897,7 +65898,14 @@ fn finishDerivedCatchUpSessionAsync(
             ctx.index_manager.abortDenseStreamingReplaySessionByName(index_ref.name);
         }
         catch_up_tracked = false;
-        const lifecycle_completed = try finishDenseCatchUpSessionTrackedAndFinalize(ctx, index_ref.name);
+        const lifecycle_completed = finishDenseCatchUpSessionTrackedAndFinalize(ctx, index_ref.name) catch |err| {
+            if (!@import("derived/catch_up_policy.zig").isRecoverableCoverageReadError(err)) return err;
+            // The failed replay session has already been rolled back. A
+            // transient read in projection finalization cannot make that
+            // cleanup fail or stop the next replay attempt.
+            scheduleNativeProjectionMaintenance(ctx);
+            return .{};
+        };
         if (lifecycle_completed) DB.notifyQueryVisibilityHook(ctx, .publish_blocking);
         return .{};
     }
@@ -124266,6 +124274,49 @@ test "db empty inline dense generation finalizes without scanning primary docume
     try std.testing.expectEqual(@as(u64, 4), checkpoint.generation);
 }
 
+test "db pending producer replay releases the dense session after a transient abort finalization read failure" {
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    const config: types.IndexConfig = .{
+        .name = "dense_idx",
+        .kind = .dense_vector,
+        .config_json = "{\"field\":\"embedding\",\"dims\":3}",
+    };
+    try db.addIndex(config);
+    try db.core.saveProjectionCheckpoint(config.name, .{
+        .applied_sequence = 0,
+        .status = .rebuilding,
+        .generation = 7,
+        .config_hash = types.indexConfigHash(config),
+    });
+
+    const Fault = struct {
+        fn fail(_: *AsyncContext) !void {
+            test_dense_target_after_coverage_capture = null;
+            return error.InputOutput;
+        }
+    };
+    const index_ref: index_manager_mod.ManagedIndexRef = .{ .name = config.name, .kind = .dense_vector };
+    const token = try beginDerivedCatchUpSessionAsync(db.async_context, index_ref);
+    test_dense_target_after_coverage_capture = Fault.fail;
+    defer test_dense_target_after_coverage_capture = null;
+    _ = try finishDerivedCatchUpSessionAsync(db.async_context, index_ref, token, 0, false);
+    try std.testing.expect(test_dense_target_after_coverage_capture == null);
+    try std.testing.expect(!db.hasActiveDenseBulkWork());
+
+    const next_token = try beginDerivedCatchUpSessionAsync(db.async_context, index_ref);
+    try std.testing.expect(next_token.value > token.value);
+    _ = try finishDerivedCatchUpSessionAsync(db.async_context, index_ref, next_token, 0, false);
+    try std.testing.expect(!db.hasActiveDenseBulkWork());
+}
+
 test "db dense target coverage reads one immutable primary commit epoch" {
     const alloc = std.testing.allocator;
     var path_tmp = try TestDirectory.init("db");
@@ -163508,4 +163559,36 @@ test "optional numeric range graph admission preserves legacy indexed predicates
         .index_name = "ft",
         .filter_query_json = conjunction,
     }, &.{"a"}));
+}
+
+test "cached field observation yields to an active storage writer" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("cached-observation-writer");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const Guard = struct {
+        db: *DB,
+        held: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        fn run(g: *@This()) void {
+            g.db.core.lockApplyExclusive();
+            defer g.db.core.unlockApplyExclusive();
+            g.held.set(std.testing.io);
+            // Bound the regression on implementations that block instead of yielding.
+            g.release.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch {};
+        }
+    };
+    var guard = Guard{ .db = &db };
+    const worker = try std.Thread.spawn(.{}, Guard.run, .{&guard});
+    defer {
+        guard.release.set(std.testing.io);
+        worker.join();
+    }
+    guard.held.waitUncancelable(std.testing.io);
+    if (db.observedDynamicFieldCapabilitySetsAlloc(a, .{ .coverage_read_mode = .cached_only })) |sets| {
+        defer a.free(sets);
+        for (sets) |*set| set.deinit(a);
+        return error.ExpectedStorageReadTemporarilyUnavailable;
+    } else |err| try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, err);
 }
