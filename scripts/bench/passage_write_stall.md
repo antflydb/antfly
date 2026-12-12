@@ -2717,3 +2717,58 @@ first probe spent substantial time before submitting its first block.
 Prefer measuring the overlap of ready block offsets before introducing
 a waiting period. These measurements do not establish an end-to-end
 speedup or a reason to delay isolated readers.
+
+#### Live grouping of projection reads
+
+Run the same 4-bit ordered DB benchmark with the projection trace
+disabled. Alternate control, grouped, grouped, control in separate
+processes at each width. Only the grouped runs set
+`ANTFLY_BENCH_PROJECTION_GAP_KIB=64`. This Linux test-only switch
+accepts a maximum gap of 128 KiB. Use the standalone command below to
+check generation matching, the span cap, contention, retry and interleaving.
+
+```sh
+cd zig
+zig test -lc --test-filter 'projection ranges' --dep antfly_platform \
+  -Mroot=pkg/antfly-embedded/src/storage/projection_ranges.zig \
+  -Mantfly_platform=lib/platform/src/root.zig
+```
+
+A sorted probe of 16–128 keys starts with ordinary reads. After a
+synchronous read takes at least 1 ms, the probe uses pinned table
+indexes, key bounds and filters to register candidate block offsets.
+Other probes can claim forward ranges for the same backend, generation,
+run and file. The registry holds at most 16 lists and each caller
+retains at most two lists. A busy or full registry falls back to demand.
+No delay is added to collect callers. Each widened read spans at most
+256 KiB and runs outside the registry lock. Only the requested block
+goes into the existing decode and checksum path. The kernel caches
+the remaining pages. Failed widened reads retry the original range.
+The planner makes no key visibility decisions.
+
+The original prototype retained one table at a time. The trace showed
+7–47 file visits per query across two interleaved tables. With a limit
+of four registrations, the first prototype widened just 27–28 requests
+per wave. Its two waves took 7.108–7.109 s within the control range
+of 7.095–7.199 s. Retaining both tables raised that to 113–115 widened
+requests. The following results use the two-table v0.3.x standalone
+binary with SHA-256
+`bbbcad35731b47f77a26e6ece37ae55091060dff0cb061ff4498a74d96aba02b`.
+
+| Callers | Grouping | Device reads | MB | Wave s | Slowest s | Warm max ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 8 | Off | 2,145–2,162 | 149.93–150.25 | 7.100–7.202 | 6.325–6.335 | 51.9–56.5 |
+| 8 | On | 1,995–2,012 | 154.14–154.23 | 6.619–6.714 | 5.906–5.990 | 52.1–55.6 |
+| 1 | Off | 1,029–1,036 | 138.37 | 3.407–3.614 | 3.407–3.614 | 15.4–29.3 |
+| 1 | On | 1,007–1,012 | 138.96 | 3.313–3.487 | 3.313–3.487 | 16.6–17.1 |
+
+All 72 cold and warm responses matched the scoped checks and the
+independent ordered digests. Every warm wave issued zero device reads
+and the planner widened zero warm requests. Native preparation took
+166–181 s outside the wave. Peak process RSS including preparation
+was 2,856–2,887 MiB for eight-caller controls and approximately
+3,100 MiB with grouping. Single-caller controls reached 3,450 MiB.
+These peaks cannot isolate incremental serving memory. The single
+caller's latency ranges overlap, and these runs exclude active recovery.
+Both cold targets remain open. The experiment leaves production
+defaults unchanged.

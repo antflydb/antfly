@@ -63995,6 +63995,10 @@ fn loadStoredSearchDocumentsMany(
     const get_many_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
     {
         const trace = @import("../projection_trace.zig");
+        const ranges = @import("../projection_ranges.zig");
+        var grouping: if (ranges.supported) ranges.Scope else void = if (ranges.supported) .{} else {};
+        if (ranges.supported) grouping.begin(read_keys);
+        defer if (ranges.supported) grouping.end();
         const previous = trace.begin(read_keys.len);
         defer trace.end(previous);
         try txn.getManySorted(read_keys, read_values);

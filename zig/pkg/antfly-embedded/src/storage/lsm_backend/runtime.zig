@@ -7871,7 +7871,13 @@ fn loadRunTableIndexWithStats(backend: anytype, allocator: Allocator, path: []co
 fn loadRunTableBlockWithStats(backend: anytype, allocator: Allocator, path: []const u8, absolute_offset: u64, len: usize) ![]u8 {
     const start_ns = backend.readStatsNowNs();
     @import("../projection_trace.zig").request("sync", path, absolute_offset, len);
-    const loaded = if (@hasDecl(@TypeOf(backend.*), "readRunRangeAlloc")) backend.readRunRangeAlloc(allocator, path, absolute_offset, len) else backend.storage.?.readFileRangeAlloc(allocator, path, absolute_offset, len);
+    const ranges = @import("../projection_ranges.zig");
+    const loaded = if (!@hasDecl(@TypeOf(backend.*), "readRunRangeAlloc"))
+        backend.storage.?.readFileRangeAlloc(allocator, path, absolute_offset, len)
+    else if (ranges.supported)
+        ranges.read(backend, allocator, path, absolute_offset, len)
+    else
+        backend.readRunRangeAlloc(allocator, path, absolute_offset, len);
     const elapsed_ns = backend.readStatsElapsedNs(start_ns);
     if (loaded) |bytes| backend.recordTableBlockLoad(bytes.len, elapsed_ns) else |_| backend.recordTableBlockLoad(len, elapsed_ns);
     return try loaded;
@@ -8278,6 +8284,7 @@ fn findExactEntryInCachedBlocksWithLifetime(
     lifetime: PointResultLifetime,
 ) !?BlockLocatedEntry {
     try requireTableBlocks(index);
+    @import("../projection_ranges.zig").observe(backend, run, index, namespace.name);
     const block_index = index.findBlockIndex(namespace.name, key) orelse return null;
     const block = index.blocks[block_index];
     if (!block.mayContainKeyByBounds(namespace.name, key)) return null;
@@ -8333,6 +8340,7 @@ fn findExactEntryInBatchBlocks(
     key: []const u8,
 ) !?LocatedTableEntry {
     try requireTableBlocks(index);
+    @import("../projection_ranges.zig").observe(backend, run, index, namespace.name);
     const block_index = index.findBlockIndex(namespace.name, key) orelse return null;
     const block = index.blocks[block_index];
     if (!block.mayContainKeyByBounds(namespace.name, key)) return null;
@@ -9044,6 +9052,7 @@ fn getFromRunWithLocalIndexForBatch(
 ) !?[]const u8 {
     const index = try indexForRunNoCacheMaybeLocked(backend, run, backend_locked);
     try requireTableBlocks(index);
+    @import("../projection_ranges.zig").observe(backend, run, index, namespace.name);
     if (comptime @hasField(@TypeOf(backend.*), "local_reader")) {
         if (batch != null and (!namespace.retainDataBlocks() or !localBlockCacheEnabled(backend))) {
             const bi = index.findBlockIndex(namespace.name, key) orelse return null;
