@@ -3938,6 +3938,16 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         )
         return json.loads(result.stdout)
 
+    def assert_retained_wal(audited, pinned, members):
+        assert audited["sha256"] == pinned["sha256"]
+        assert audited["wrappers"] == pinned["wrappers"]
+        segments = list(members)
+        ciphers = audited["wal_ciphers"]
+        assert ciphers["segments"] == len(segments)
+        assert bool(
+            ciphers["aes256_gcm_records"] + ciphers["xchacha20_poly1305_records"]
+        ) == any(segment.stat().st_size for segment in segments)
+
     selected = verify(
         "verify-raft-cohort-selection",
         selection,
@@ -4026,6 +4036,8 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         generation.rglob("*"),
         b"antfly/raft/retained-physical-generation/v1",
     )
+    physical_wal = verify(*command, "--audit-wal-ciphers", descriptor=descriptor)
+    assert_retained_wal(physical_wal, physical, generation.rglob("*.log"))
 
     unexpected = generation / "snapshots/state-999999-1.snap"
     unexpected.touch(exist_ok=False)
@@ -4061,13 +4073,13 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         scope=None,
         snapshots=[],
     )
-    ordinary_state = verify(
+    ordinary_command = (
         "verify-raft-ordinary-state",
         replica,
         directory_keys,
         "-",
-        descriptor=ordinary_descriptor,
     )
+    ordinary_state = verify(*ordinary_command, descriptor=ordinary_descriptor)
     assert ordinary_state["descriptor"] == ordinary_descriptor
     assert (ordinary_state["files"], ordinary_state["sha256"]) == _retained_tree_pin(
         replica,
@@ -4085,6 +4097,18 @@ def _audit_retained_rotation(cluster, replica, group, target, policy):
         "apply_sentinel": "test",
         "apply_group": "test",
     }
+    ordinary_wal = verify(
+        *ordinary_command, "--audit-wal-ciphers", descriptor=ordinary_descriptor
+    )
+    assert_retained_wal(
+        ordinary_wal,
+        ordinary_state,
+        (
+            segment
+            for tree in ("raft-log", "managed-apply")
+            for segment in (replica / tree).rglob("*.log")
+        ),
+    )
 
     inventory = cluster.root / "rotation-key-audit.json"
     inventory.write_text(

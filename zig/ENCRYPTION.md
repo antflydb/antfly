@@ -3715,6 +3715,13 @@ unverified. A pgwire write used the same managed write ticket throughout
 the final failover and returned the committed result.
 [Retirement runbook](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 
+The stripped macOS arm64 CLI `68e01c452b85` passed the six-process
+wrapping-key rotation drill with the optional WAL cipher audit on the
+stopped ordinary replica and the installed generation. Both scans
+matched their pinned digests and WAL segment inventories. A stripped
+native test counted both AES-256-GCM and XChaCha20-Poly1305 records
+across the main and changefeed lanes and rejected a damaged frame.
+
 The macOS arm64 runner at SHA-256 prefix `95a75f0e88a5` recovered a
 successor from a durable local capture, verified capture retries and
 conflicts, and checked the HTTP route's admin and target validation
