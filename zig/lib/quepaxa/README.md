@@ -449,7 +449,11 @@ Upgraded owners check the five-voter merge capability across their group
 before admission. The merge process test cold-starts three of five data voters
 after cutover, drops the first successful donor-release reply, and verifies
 that the donor is retired and the merged rows remain readable.
-Five-voter replica replacement qualification remains open.
+Five-voter live replacement requires three signed readiness receipts from the
+successor roster. The process test verifies that the drained voter loses work
+authority, checks the sealed predecessor archive, and recovers the activated
+roster on a cold metadata majority. A cold data majority that includes the
+spare recovers the original write receipt and commits a new write.
 The hosted scenario uses the stripped metadata and data
 binaries with `--five-voter-data --quepaxa-data --data-binary zig-out/bin/antfly-data`.
 

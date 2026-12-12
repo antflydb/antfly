@@ -29491,9 +29491,10 @@ pub const DataServer = struct {
                 if (active.plan.predecessor_epoch == 1) layout.root_dir else try local_host.successorReplicaPath(a, layout.root_dir, active.plan.predecessor_epoch)
             else
                 null;
-            const mount = if (successor) |active| mount: {
-                const opened = openActiveQuePaxaReplica(a, host, table_host, options, active, predecessor_path.?, remote, snapshot);
-                break :mount if (opened) |replica| local_host.Host.MountedReplica{ .three = replica } else |err| err;
+            const mount = if (successor) |active| switch (active.plan.successor.len) {
+                3 => openActiveQuePaxaReplica(local_host.Host.Replica, a, host, table_host, options, active, predecessor_path.?, remote, snapshot),
+                5 => openActiveQuePaxaReplica(local_host.Host.FiveVoterReplica, a, host, table_host, host.replicaOptions(local_host.Host.FiveVoterReplica, options), active, predecessor_path.?, remote, snapshot),
+                else => error.WrongReplicaPlacement,
             } else host.openInitialReplica(table_host, options);
             const opened = mount catch |err| switch (err) {
                 error.MissingReplicaLog, error.ApplicationSnapshotRecoveryRequired, error.IncompleteHandoff, error.HandoffUnavailable, error.ApplyBudgetExhausted, error.Timeout, error.DeadlineExceeded, error.UnknownPeer => {
@@ -29523,8 +29524,10 @@ pub const DataServer = struct {
             try host.scheduleFollowing(opened);
             host.publish(id.*, opened, retained_merge);
             if (authority == .linearizable) if (successor) |active| {
-                recoverLocalRetiredHistory(a, host, root, predecessor_path.?, remote, catalog, placement_authority.local_root, active) catch |err|
-                    std.log.warn("QuePaxa cold predecessor archive failed group_id={d} err={s}", .{ id.*, @errorName(err) });
+                switch (opened) {
+                    inline else => |replica| recoverLocalRetiredHistory(@TypeOf(replica.*), a, host, root, predecessor_path.?, remote, catalog, placement_authority.local_root, active) catch |err|
+                        std.log.warn("QuePaxa cold predecessor archive failed group_id={d} err={s}", .{ id.*, @errorName(err) }),
+                }
             };
             self.markStoreStatusDirtyImmediate();
         }
@@ -29539,6 +29542,7 @@ pub const DataServer = struct {
     }
 
     fn recoverLocalRetiredHistory(
+        comptime Replica: type,
         a: std.mem.Allocator,
         host: *@import("quepaxa_shards.zig").Host,
         root: []const u8,
@@ -29553,20 +29557,21 @@ pub const DataServer = struct {
             if (std.meta.eql(old, local)) break;
         } else return;
         const ctx: antfly.public_api.operation.RequestContext = .{ .deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_s };
-        const config = try sealedPredecessorConfig(a, remote, catalog, active, local.node_id, ctx);
-        try host.recoverRetiredHistory(root, source, catalog, config, active.ready);
+        const config = try sealedPredecessorConfig(Replica, a, remote, catalog, active, local.node_id, ctx);
+        try host.recoverRetiredHistory(Replica, root, source, catalog, config, active.ready);
     }
 
     fn sealedPredecessorConfig(
+        comptime Replica: type,
         a: std.mem.Allocator,
         remote: *RemoteMetadataSource,
         catalog: antfly.metadata_api.CatalogIdentity,
         active: @import("../metadata/quepaxa_successor_plan.zig").Serving,
         node: u64,
         ctx: antfly.public_api.operation.RequestContext,
-    ) !@import("quepaxa_shards.zig").Host.Replica.LogConfig {
+    ) !Replica.LogConfig {
         const successor_plan = @import("../metadata/quepaxa_successor_plan.zig");
-        var members: [3]u64 = undefined;
+        var members: [Replica.voter_count]u64 = undefined;
         if (active.plan.predecessor.len != members.len) return error.WrongReplicaPlacement;
         for (&members, active.plan.predecessor) |*member, prior| member.* = prior.node_id;
         const parent = if (active.plan.predecessor_epoch > 1) prior: {
@@ -29594,26 +29599,27 @@ pub const DataServer = struct {
     }
 
     fn openActiveQuePaxaReplica(
+        comptime Replica: type,
         a: std.mem.Allocator,
         host: *@import("quepaxa_shards.zig").Host,
         table_host: *@import("quepaxa_table.zig").TableHost,
-        options: @import("quepaxa_shards.zig").Host.Replica.Options,
+        options: Replica.Options,
         active: @import("../metadata/quepaxa_successor_plan.zig").Serving,
         predecessor_path: []const u8,
         remote: *RemoteMetadataSource,
         snapshot: *const antfly.metadata_api.AdminSnapshot,
-    ) !*@import("quepaxa_shards.zig").Host.Replica {
-        const Replica = @import("quepaxa_shards.zig").Host.Replica;
+    ) !@import("quepaxa_shards.zig").Host.MountedReplica {
+        const tag = if (Replica.voter_count == 3) "three" else "five";
         var successor: Replica.Successor = .{
             .plan = active.plan,
             .cut = .{ .index = active.ready.cut.index, .hash = active.ready.cut.hash },
             .max_replay_entries = 0,
         };
-        if (Replica.openSuccessor(table_host, &host.router, options, successor)) |opened| return opened else |err| switch (err) {
+        if (Replica.openSuccessor(table_host, &host.router, options, successor)) |opened| return @unionInit(@import("quepaxa_shards.zig").Host.MountedReplica, tag, opened) else |err| switch (err) {
             error.MissingReplicaLog, error.IncompleteHandoff, error.ApplyBudgetExhausted => {},
             else => return err,
         }
-        var members: [3]u64 = undefined;
+        var members: [Replica.voter_count]u64 = undefined;
         if (active.plan.successor.len != members.len) return error.WrongReplicaPlacement;
         for (&members, active.plan.successor) |*node, member| node.* = member.node_id;
         var staging = options;
@@ -29656,7 +29662,7 @@ pub const DataServer = struct {
                 .context = successor.context,
             };
             if (Replica.openSuccessor(table_host, &host.router, staging, successor)) |opened| {
-                return opened;
+                return @unionInit(@import("quepaxa_shards.zig").Host.MountedReplica, tag, opened);
             } else |err| switch (err) {
                 error.HandoffUnavailable, error.UnknownPeer, error.IncompleteHandoff => continue,
                 error.DeadlineExceeded => break,
@@ -29668,14 +29674,14 @@ pub const DataServer = struct {
             // Recover a complete local predecessor under the same catalog
             // cut before falling back to the predecessor's remote routes.
             const root = options.admission_root orelse return error.MissingReplicaAdmissionRoot;
-            recoverLocalRetiredHistory(a, host, root, source, remote, options.authority.catalog, receiver, active) catch |err|
+            recoverLocalRetiredHistory(Replica, a, host, root, source, remote, options.authority.catalog, receiver, active) catch |err|
                 std.log.warn("QuePaxa local predecessor recovery deferred group_id={d} err={s}", .{ active.plan.group, @errorName(err) });
         }
         // A retired voter can still donate the exact sealed prefix through
         // its archived route. The active catalog cut remains the admission
         // authority and also supplies the receiver's expected plan digest.
         successor.context = .{ .deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_s };
-        var config = try sealedPredecessorConfig(a, remote, options.authority.catalog, active, receiver.node_id, successor.context);
+        var config = try sealedPredecessorConfig(Replica, a, remote, options.authority.catalog, active, receiver.node_id, successor.context);
         for (active.plan.predecessor) |donor| {
             const local = std.meta.eql(donor, receiver);
             const route = antfly.raft.transport.Routes.quepaxa_peer;
@@ -29701,7 +29707,7 @@ pub const DataServer = struct {
                 .context = successor.context,
             };
             if (Replica.openSuccessor(table_host, &host.router, staging, successor)) |opened| {
-                return opened;
+                return @unionInit(@import("quepaxa_shards.zig").Host.MountedReplica, tag, opened);
             } else |err| switch (err) {
                 error.HandoffUnavailable, error.UnknownPeer, error.IncompleteHandoff => continue,
                 else => if (isRetryableControlPlaneTransportError(err)) continue else return err,
@@ -29721,10 +29727,7 @@ pub const DataServer = struct {
 
     fn executeQuePaxaSuccessor(self: *DataServer, a: std.mem.Allocator, command: SuccessorControl.Command, request: antfly.public_api.operation.RequestContext) ![]u8 {
         const local_host = @import("quepaxa_shards.zig");
-        const Replica = local_host.Host.Replica;
-        const placement = @import("../metadata/initial_placement.zig");
         const successor = @import("../metadata/quepaxa_successor_plan.zig");
-        const local = @import("antfly_local_sources");
         const group = command.group;
         try command.validate(group, command.table);
         try request.ensureActive();
@@ -29778,17 +29781,43 @@ pub const DataServer = struct {
             break :parent prior.cut;
         } else null;
 
+        if (plan.predecessor.len != plan.successor.len) return error.WrongReplicaPlacement;
+        return switch (plan.predecessor.len) {
+            3 => self.executeSuccessorForRoster(local_host.Host.Replica, a, tmp, host, registration, &snapshot, catalog, plan, parent, command, request),
+            5 => self.executeSuccessorForRoster(local_host.Host.FiveVoterReplica, a, tmp, host, registration, &snapshot, catalog, plan, parent, command, request),
+            else => error.WrongReplicaPlacement,
+        };
+    }
+
+    fn executeSuccessorForRoster(
+        self: *DataServer,
+        comptime Replica: type,
+        a: std.mem.Allocator,
+        tmp: std.mem.Allocator,
+        host: *@import("quepaxa_shards.zig").Host,
+        registration: StoreRegistrationConfig,
+        snapshot: *const antfly.metadata_api.AdminSnapshot,
+        catalog: antfly.metadata_api.CatalogIdentity,
+        plan: @import("../metadata/quepaxa_successor_plan.zig").Plan,
+        parent: ?@FieldType(@import("../metadata/quepaxa_successor_plan.zig").ReadyCut, "cut"),
+        command: SuccessorControl.Command,
+        request: antfly.public_api.operation.RequestContext,
+    ) ![]u8 {
+        const local_host = @import("quepaxa_shards.zig");
+        const placement = @import("../metadata/initial_placement.zig");
+        const successor = @import("../metadata/quepaxa_successor_plan.zig");
+        const group = plan.group;
         const root = self.write_source.replica_root_dir;
-        const signer = try local.storage_db_root_signing_identity.load(tmp, host.io, root);
+        const signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(tmp, host.io, root);
         const local_root: placement.Genesis.Member = .{
             .node_id = registration.node_id,
             .store_id = registration.store_id,
             .root_incarnation = signer.root_incarnation,
             .root_public_key = signer.public_key,
         };
-        const predecessor_genesis: placement.Genesis = .{ .group_id = group, .table_id = table.table_id, .members = plan.predecessor };
-        var old_nodes: [3]u64 = undefined;
-        var new_nodes: [3]u64 = undefined;
+        const predecessor_genesis: placement.Genesis = .{ .group_id = group, .table_id = plan.table_id, .members = plan.predecessor };
+        var old_nodes: [Replica.voter_count]u64 = undefined;
+        var new_nodes: [Replica.voter_count]u64 = undefined;
         if (plan.predecessor.len != old_nodes.len or plan.successor.len != new_nodes.len) return error.WrongReplicaPlacement;
         for (&old_nodes, &new_nodes, plan.predecessor, plan.successor) |*old, *new, prior, next| {
             old.* = prior.node_id;
@@ -29807,11 +29836,11 @@ pub const DataServer = struct {
                 return error.WrongReplicaPlacement;
         }
         const retained = for (plan.predecessor) |member| {
-            if (std.meta.eql(member, local_root)) break host.servingReplica(group) orelse return error.TableNotMounted;
+            if (std.meta.eql(member, local_root)) break (host.mountedReplica(group) orelse return error.TableNotMounted).as(Replica) orelse return error.WrongReplicaPlacement;
         } else null;
         if (command.action == .seal) {
             const old = retained orelse return error.WrongReplicaRoot;
-            return std.json.Stringify.valueAlloc(a, try old.sealSuccessor(plan, request), .{});
+            return std.json.Stringify.valueAlloc(a, try old.sealSuccessor(plan, null, request), .{});
         }
 
         const stage = command.action.stage;
@@ -29838,7 +29867,7 @@ pub const DataServer = struct {
             .ordered_membership = true,
             .parent = if (parent) |cut| .{ .index = cut.index, .hash = cut.hash } else null,
         };
-        const peer = host.peerConfig();
+        const peer = host.peerConfigFor(Replica);
         const donor: Replica.HandoffClient = .{
             .group = group,
             .epoch = plan.predecessor_epoch,
@@ -29865,7 +29894,7 @@ pub const DataServer = struct {
             if (seal.disposition != .reconfigure or !membership.matchesVoters(seal.content.bytes(), plan.predecessor_epoch + 1, &new_nodes) or
                 !std.meta.eql(try membership.planDigest(seal.content.bytes(), plan.predecessor_epoch + 1), @as(?[32]u8, ready.plan_digest)))
                 return error.WrongSuccessor;
-            if (!std.meta.eql(ready, try old.sealSuccessor(plan, request))) return error.WrongPredecessorHistory;
+            _ = try old.sealSuccessor(plan, ready, request);
             try old.applySealedCut(ready, request);
         }
         const table_host = try host.bind(registration.node_id, catalog);
@@ -29883,7 +29912,7 @@ pub const DataServer = struct {
                 .catalog = catalog,
                 .local_root = local_root,
                 .assignment = .{
-                    .genesis = .{ .group_id = group, .table_id = table.table_id, .members = plan.successor },
+                    .genesis = .{ .group_id = group, .table_id = plan.table_id, .members = plan.successor },
                     .intent = .{
                         .record = .{ .group_id = group, .local_node_id = local_root.node_id, .replica_id = @intCast(ordinal), .metadata_version = 1, .bootstrap_mode = .quepaxa_genesis },
                         .store_id = local_root.store_id,
@@ -29891,7 +29920,7 @@ pub const DataServer = struct {
                     },
                 },
             },
-            .binding = .{ .table = table.name, .table_id = table.table_id, .metadata_group = catalog.metadata_group_id, .metadata_incarnation = catalog.metadata_incarnation },
+            .binding = .{ .table = command.table, .table_id = plan.table_id, .metadata_group = catalog.metadata_group_id, .metadata_incarnation = catalog.metadata_incarnation },
             .executor = host.executor.executor(),
             .peer = peer,
             .apply = apply,

@@ -78,6 +78,7 @@ pub fn Replica(comptime voters: usize) type {
         pub const FollowerScheduler = Follower.Scheduler;
         pub const HandoffClient = Peer.HandoffClient;
         pub const LogConfig = Log.Config;
+        pub const voter_count = voters;
 
         pub const Options = struct {
             root: []const u8,
@@ -255,7 +256,7 @@ pub fn Replica(comptime voters: usize) type {
 
         /// Called with the host's reconciliation lock held. Repeated calls
         /// recover the same terminal slot after lost replies.
-        pub fn sealSuccessor(self: *Self, plan: successor_plan.Plan, context: operation.RequestContext) !successor_plan.ReadyCut {
+        pub fn sealSuccessor(self: *Self, plan: successor_plan.Plan, known_seal: ?successor_plan.ReadyCut, context: operation.RequestContext) !successor_plan.ReadyCut {
             const cfg = self.log.config;
             if (plan.group != cfg.group or plan.predecessor_epoch != cfg.epoch or plan.application != cfg.application or
                 !std.meta.eql(cfg.incarnation, @as(?[32]u8, plan.metadata_incarnation)) or plan.predecessor.len != voters or plan.successor.len != voters)
@@ -268,10 +269,21 @@ pub fn Replica(comptime voters: usize) type {
             const digest = try plan.digest();
             try context.ensureActive();
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            if (voters == 5 and known_seal == null) {
+                const sealed = sealed: {
+                    try self.peer.mutex.lock(self.peer.io);
+                    defer self.peer.mutex.unlock(self.peer.io);
+                    break :sealed self.log.sealed != null;
+                };
+                // A durable seal keeps its original authorization on retry.
+                if (!sealed) try self.peer.requireDecoderQuorum(table.five_voter_successor_decoder_version);
+            }
             const index = try self.peer.reconfigurePlanned(&members, digest, entropy.interface(), 16);
             try self.peer.mutex.lock(self.peer.io);
             defer self.peer.mutex.unlock(self.peer.io);
-            return successor_plan.ReadyCut.init(plan, .{ .index = index, .hash = try self.log.prefixHash(index) });
+            const ready = try successor_plan.ReadyCut.init(plan, .{ .index = index, .hash = try self.log.prefixHash(index) });
+            if (known_seal) |expected| if (!std.meta.eql(expected, ready)) return error.WrongPredecessorHistory;
+            return ready;
         }
 
         /// Stop local application against the old projection before staging a

@@ -55326,7 +55326,7 @@ pub const RaftApplyStore = struct {
             return (try successor_plan.Plan.decode(a, raw)).value;
         }
 
-        if (!initial_placement.eligible(table, range) or table.desired_replica_count != 3 or
+        if (!initial_placement.eligible(table, range) or !initial_placement.supportsHostedVoterCount(table.desired_replica_count) or
             (try self.loadTableTransitionFenceTxn(txn, metadata_group, table.table_id)).active()) return null;
         const raw_incarnation = (try stagingGet(txn, try metadataIncarnationKeyForGroup(&key, metadata_group))) orelse return null;
         const incarnation = (try decodeMetadataIncarnationRecord(raw_incarnation)).incarnation;
@@ -55341,12 +55341,13 @@ pub const RaftApplyStore = struct {
             if (prior.application != application or !std.meta.eql(prior.metadata_incarnation, incarnation)) return null;
             break :assignment serving.genesis();
         } else genesis.value;
-        if (current.members.len != 3) return null;
+        if (current.members.len != table.desired_replica_count) return null;
 
         var retired: ?usize = null;
         const planner = @import("../placement_planner.zig");
-        var survivor_domains: [2]planner.CandidateDomain = undefined;
-        var survivor_nodes: [2]u64 = undefined;
+        const surviving_count = current.members.len - 1;
+        var survivor_domains: [initial_placement.max_hosted_voters - 1]planner.CandidateDomain = undefined;
+        var survivor_nodes: [initial_placement.max_hosted_voters - 1]u64 = undefined;
         var survivors: usize = 0;
         for (current.members, 0..) |member, index| {
             const node = try self.loadNodeRecordTxn(txn, metadata_group, member.node_id);
@@ -55364,7 +55365,7 @@ pub const RaftApplyStore = struct {
             if (record.node_id != member.node_id or record.replica_root_incarnation != member.root_incarnation or
                 !std.meta.eql(record.replica_root_public_key, member.root_public_key) or
                 record.api_url.len == 0 or record.raft_url.len == 0) return null;
-            if (survivors == survivor_domains.len) return null;
+            if (survivors == surviving_count) return null;
             survivor_nodes[survivors] = member.node_id;
             survivor_domains[survivors] = .{
                 .node_id = member.node_id,
@@ -55374,7 +55375,7 @@ pub const RaftApplyStore = struct {
             survivors += 1;
         }
         const retire_index = retired orelse return null;
-        if (survivors != survivor_domains.len) return null;
+        if (survivors != surviving_count) return null;
 
         // A removed root can register under another node or store ID.
         // Its existing shard projection still belongs to its old epoch.
@@ -55419,8 +55420,8 @@ pub const RaftApplyStore = struct {
             node_id.* = candidate.node_id;
             domain.* = candidate.placementDomain(false);
         }
-        @memcpy(domains[candidates.len..], &survivor_domains);
-        const selected = planner.chooseNextRepairCandidate(ordered, &survivor_nodes, domains, table.placement_role) orelse return null;
+        @memcpy(domains[candidates.len..], survivor_domains[0..survivors]);
+        const selected = planner.chooseNextRepairCandidate(ordered, survivor_nodes[0..survivors], domains, table.placement_role) orelse return null;
         const store_id = for (candidates) |candidate| {
             if (candidate.node_id == selected) break candidate.store_id;
         } else unreachable;

@@ -2703,6 +2703,175 @@ def assert_initial_placement(
         status, body = json_request(survivor + read_path, "GET", timeout=25)
         assert status == 503, (status, body)
 
+    def assert_five_voter_replacement(stores, placed):
+        group = placed[0]["record"]["group_id"]
+        predecessor = placed[0]["peer_node_ids"]
+        retired = ids[-1]
+        spare = retired + 1
+        successor = [spare if voter == retired else voter for voter in predecessor]
+        batch_path = "/db/v1/tables/placed/batch"
+        read_path = "/db/v1/tables/placed/documents/first?consistency=read_index"
+        payload = {"inserts": {"first": {"count": 1}}, "sync_level": "write"}
+        headers = {"Idempotency-Key": f"{group}:before-five-voter-replacement"}
+        status, body = json_request(
+            stores[ids[0]]["api_url"] + batch_path,
+            "POST",
+            payload,
+            headers=headers,
+            timeout=35,
+        )
+        original = json.loads(body)
+        assert status == 201 and original["status"] == "committed", (status, body)
+
+        def snapshot():
+            status, body = request(cluster, node, "POST", admin_route, {})
+            assert status == 200, (status, body)
+            view = json.loads(body)
+            return view, {entry["store_id"]: entry for entry in view["stores"]}
+
+        start_data(spare)
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline:
+            _, stores = snapshot()
+            fresh = stores.get(spare)
+            if (
+                fresh
+                and fresh["live"]
+                and fresh["status_generation"]
+                and fresh["replica_root_incarnation"]
+            ):
+                break
+            assert processes[spare].poll() is None, logs[spare].read_text()
+            time.sleep(0.2)
+        else:
+            raise AssertionError("replacement store failed to register")
+
+        shutdown = f"/internal/v1/nodes/{retired}/shutdown"
+        status, body = request(cluster, node, "PUT", shutdown, {"type": "remove"})
+        assert status == 202, (status, body)
+        ready_query = {
+            "quepaxa_successor_ready_cut": {
+                "group": group,
+                "predecessor_epoch": 1,
+                "active": True,
+            }
+        }
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            ready = catalog_call(cluster, node, ready_query)
+            view, stores = snapshot()
+            current = [
+                intent
+                for intent in view["placement_intents"]
+                if intent["record"]["group_id"] == group
+            ]
+            status, body = request(cluster, node, "GET", shutdown)
+            assert status == 200, (status, body)
+            drained = json.loads(body)
+            if ready is not None and drained["safe_to_terminate"]:
+                assert {intent["record"]["local_node_id"] for intent in current} == set(
+                    successor
+                ), current
+                assert all(
+                    intent["peer_node_ids"] == successor for intent in current
+                ), current
+                break
+            time.sleep(0.2)
+        else:
+            raise AssertionError((ready, current, drained))
+
+        plan = catalog_call(
+            cluster,
+            node,
+            {"quepaxa_successor_plan": {"group": group, "predecessor_epoch": 1}},
+        )
+        assert [member["node_id"] for member in plan["predecessor"]] == predecessor
+        assert [member["node_id"] for member in plan["successor"]] == successor
+
+        old_placement = next(
+            intent["record"]
+            for intent in placed
+            if intent["record"]["local_node_id"] == retired
+        )
+        status, body = json_request(
+            stores[retired]["api_url"]
+            + f"/internal/v1/groups/{group}/quepaxa/work-owner",
+            "POST",
+            {
+                "metadata_group": plan["metadata_group"],
+                "metadata_incarnation": plan["metadata_incarnation"],
+                "table_id": plan["table_id"],
+                "node": retired,
+                "placement_version": old_placement["metadata_version"],
+            },
+            headers={"X-Antfly-Trusted-Principal": service_token(cluster.credentials)},
+        )
+        assert status == 503 and body == b"shard work owner unavailable", (status, body)
+
+        archive_path = f"{group}-1/archive.v1.json"
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            archives = [
+                path
+                for voter in ids
+                for path in (cluster.root / f"data-{voter}").rglob(archive_path)
+            ]
+            if archives:
+                manifest = json.loads(archives[0].read_text())
+                assert manifest["config"]["members"] == predecessor
+                assert manifest["cut"] == ready["cut"]
+                break
+            time.sleep(0.2)
+        else:
+            raise AssertionError(
+                "predecessor voters failed to publish a sealed five-voter archive"
+            )
+
+        metadata_quorum = (node, next(voter for voter in (1, 2, 3) if voter != node))
+        for voter in tuple(cluster.processes):
+            cluster.stop(voter)
+        for voter in metadata_quorum:
+            start_catalog_voter(
+                cluster, voter, "quepaxa", "recover", "quepaxa", five_voter_shards=True
+            )
+        await_ready(cluster, metadata_quorum)
+        for voter in metadata_quorum:
+            assert catalog_call(cluster, voter, ready_query) == ready
+
+        cold = (*ids[2:4], spare)
+        restarted = cold_open_data_majority(stores, cold, read_path)
+        for voter in cold:
+            assert_mixed_document(
+                restarted[voter]["api_url"], "first", 1, False, cold=True
+            )
+        writer = restarted[spare]["api_url"] + batch_path
+        status, body = json_request(
+            writer, "POST", payload, headers=headers, timeout=35
+        )
+        assert status == 201 and json.loads(body) == original, (status, body, original)
+        status, body = json_request(
+            writer,
+            "POST",
+            {"deletes": ["first"], "sync_level": "write"},
+            headers=headers,
+            timeout=35,
+        )
+        assert status == 409 and b"already used" in body, (status, body)
+        status, body = json_request(
+            writer,
+            "POST",
+            {"inserts": {"first": {"count": 2}}, "sync_level": "write"},
+            timeout=35,
+        )
+        assert status == 201 and json.loads(body)["status"] == "committed", (
+            status,
+            body,
+        )
+        for voter in cold:
+            assert_mixed_document(
+                restarted[voter]["api_url"], "first", 2, False, cold=True
+            )
+
     def assert_voter_replacement(snapshot, placed, batch, write_headers, read_path):
         nonlocal node
         split_after_replacement = voter_replacement == "split"
@@ -4222,7 +4391,10 @@ def assert_initial_placement(
                             ):
                                 time.sleep(0.2)
                                 continue
-                            assert_five_voter_data(stores, shard)
+                            if voter_replacement == "automatic":
+                                assert_five_voter_replacement(stores, intents)
+                            else:
+                                assert_five_voter_data(stores, shard)
                             return intents
                         if voter_rejoin:
                             assert_voter_rejoin(stores, next(iter(groups)), 100)
@@ -5608,6 +5780,13 @@ if __name__ == "__main__":
         help="Drain a node and let the metadata worker reserve and complete its replacement",
     )
     qualification.add_argument(
+        "--five-voter-replacement",
+        dest="voter_replacement",
+        action="store_const",
+        const="five-live",
+        help="Drain and replace a five-voter QuePaxa replica, then reopen a cold successor majority",
+    )
+    qualification.add_argument(
         "--cross-shard-voter-replacement",
         dest="voter_replacement",
         action="store_const",
@@ -5895,7 +6074,12 @@ if __name__ == "__main__":
                 read_concurrency=args.mixed_read_concurrency,
                 read_voters=args.mixed_read_voters,
                 voter_rejoin=args.voter_rejoin,
-                voter_replacement=args.voter_replacement,
+                voter_replacement=(
+                    "automatic"
+                    if args.voter_replacement == "five-live"
+                    else args.voter_replacement
+                ),
+                data_voters=5 if args.voter_replacement == "five-live" else 3,
             )
             if args.voter_replacement:
                 print(

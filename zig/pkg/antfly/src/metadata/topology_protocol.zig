@@ -432,6 +432,8 @@ pub const quepaxa_online_merge_work_version: u16 = 281;
 pub const quepaxa_five_voter_restore_version: u16 = 282;
 /// Five-voter split placement and cutover certificates.
 pub const quepaxa_five_voter_split_version: u16 = 283;
+/// A catalog worker can drive five-voter replacement and recover its reservation.
+pub const quepaxa_five_voter_successor_version: u16 = 284;
 pub const current_version: u16 = quepaxa_successor_plan_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;

@@ -101,7 +101,8 @@ pub const transaction_protocol = protocol.batch_nonhistory_producer_protocol_ver
 pub const retirement_protocol = protocol.batch_sql_drop_control_protocol_version;
 // Five-voter replicas can serve immutable online merge artifacts.
 const five_voter_merge_decoder_version: u16 = 83;
-pub const decoder_version = @max(protocol.batch_split_destination_protocol_version, five_voter_merge_decoder_version);
+pub const five_voter_successor_decoder_version: u16 = 84;
+pub const decoder_version = @max(protocol.batch_split_destination_protocol_version, five_voter_successor_decoder_version);
 const restore_protocol = protocol.batch_document_retirement_protocol_version;
 const restore = local.storage_db_restore_staging_contract;
 

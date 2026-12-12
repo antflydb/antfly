@@ -717,6 +717,13 @@ The two remaining voters must catch up and form a quorum for a new write.
 The scenario parks the newly admitted voter's WAL and checks that the same
 bootstrap path cannot recreate it or restore quorum.
 
+Use `--five-voter-replacement` to qualify a live five-voter drain with the same
+stripped binaries. The catalog worker reserves and activates the successor.
+The fixture checks the retired voter's work authority and the sealed archive,
+then reopens a metadata majority and a data majority that includes the spare.
+The data majority must recover the exact original receipt, reject a changed
+payload under the same key, and serve a fresh write.
+
 Use `--compacted-voter-replacement` to stage a fresh voter from an
 authenticated application snapshot with compacted history. The fixture checks
 the snapshot checkpoint and WAL format before activation.

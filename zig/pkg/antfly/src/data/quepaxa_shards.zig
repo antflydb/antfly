@@ -29,7 +29,17 @@ pub fn successorReplicaPath(a: std.mem.Allocator, genesis_path: []const u8, epoc
 
 pub const Host = struct {
     pub const Replica = replica.Replica(3);
-    const FiveVoterReplica = replica.Replica(5);
+    pub const FiveVoterReplica = replica.Replica(5);
+    const HistoryArchive = union(enum) {
+        three: *history.Archive(Replica),
+        five: *history.Archive(FiveVoterReplica),
+
+        fn deinit(self: HistoryArchive, a: std.mem.Allocator) void {
+            switch (self) {
+                inline else => |archive| archive.deinit(a),
+            }
+        }
+    };
 
     pub const MountedReplica = union(enum) {
         three: *Replica,
@@ -39,6 +49,12 @@ pub const Host = struct {
             switch (self) {
                 inline else => |opened| opened.deinit(),
             }
+        }
+
+        pub fn as(self: MountedReplica, comptime R: type) ?*R {
+            return switch (self) {
+                inline else => |opened| if (@TypeOf(opened) == *R) opened else null,
+            };
         }
 
         pub fn placementVersion(self: MountedReplica) u64 {
@@ -78,7 +94,7 @@ pub const Host = struct {
     // Raft return targets also reserve a route before the listener starts.
     groups: std.AutoHashMapUnmanaged(u64, Mount) = .empty,
     next_mount_generation: u64 = 1,
-    history_archives: std.ArrayList(*history.Archive) = .empty,
+    history_archives: std.ArrayList(HistoryArchive) = .empty,
     history_catalog: ?CatalogIdentity = null,
 
     const Mount = struct {
@@ -259,18 +275,11 @@ pub const Host = struct {
         return entry.replica;
     }
 
-    pub fn servingReplica(self: *Host, group: u64) ?*Replica {
-        return switch (self.mountedReplica(group) orelse return null) {
-            .three => |opened| opened,
-            .five => null,
-        };
-    }
-
     pub fn peerConfig(self: *Host) @FieldType(Replica.Options, "peer") {
         return self.peerConfigFor(Replica);
     }
 
-    fn peerConfigFor(self: *Host, comptime R: type) @FieldType(R.Options, "peer") {
+    pub fn peerConfigFor(self: *Host, comptime R: type) @FieldType(R.Options, "peer") {
         return .{
             .key = self.key,
             .peer_resolver = self.endpoints.resolver(),
@@ -280,24 +289,29 @@ pub const Host = struct {
         };
     }
 
+    pub fn replicaOptions(self: *Host, comptime R: type, options: Replica.Options) R.Options {
+        if (R == Replica) return options;
+        return .{
+            .root = options.root,
+            .mode = @fromBackingInt(@intCast(@backingInt(options.mode))),
+            .admission_root = options.admission_root,
+            .authority = options.authority,
+            .binding = options.binding,
+            .executor = options.executor,
+            .peer = self.peerConfigFor(R),
+            .apply = options.apply,
+            .projection = options.projection,
+            .restore_descriptor = options.restore_descriptor,
+            .max_local_batch = options.max_local_batch,
+            .sql_lock_authorizer = options.sql_lock_authorizer,
+            .split_authority = options.split_authority,
+        };
+    }
+
     pub fn openInitialReplica(self: *Host, host: *table.TableHost, options: Replica.Options) !MountedReplica {
         return switch (options.authority.assignment.genesis.members.len) {
             3 => .{ .three = try Replica.open(host, &self.router, options) },
-            5 => .{ .five = try FiveVoterReplica.open(host, &self.router, .{
-                .root = options.root,
-                .mode = @fromBackingInt(@intCast(@backingInt(options.mode))),
-                .admission_root = options.admission_root,
-                .authority = options.authority,
-                .binding = options.binding,
-                .executor = options.executor,
-                .peer = self.peerConfigFor(FiveVoterReplica),
-                .apply = options.apply,
-                .projection = options.projection,
-                .restore_descriptor = options.restore_descriptor,
-                .max_local_batch = options.max_local_batch,
-                .sql_lock_authorizer = options.sql_lock_authorizer,
-                .split_authority = options.split_authority,
-            }) },
+            5 => .{ .five = try FiveVoterReplica.open(host, &self.router, self.replicaOptions(FiveVoterReplica, options)) },
             else => error.WrongReplicaPlacement,
         };
     }
@@ -401,42 +415,54 @@ pub const Host = struct {
     /// read-only history route opens.
     pub fn retireWithHistory(self: *Host, group: u64, root: []const u8, catalog: CatalogIdentity) void {
         const replica_mount = self.takeReplica(group) orelse return;
-        const opened = switch (replica_mount) {
-            .three => |opened| opened,
-            .five => |opened| {
-                opened.deinit();
-                return;
-            },
-        };
+        switch (replica_mount) {
+            inline else => |opened| self.retireReplicaWithHistory(@TypeOf(opened.*), opened, group, root, catalog),
+        }
+    }
+
+    fn retireReplicaWithHistory(self: *Host, comptime R: type, opened: *R, group: u64, root: []const u8, catalog: CatalogIdentity) void {
         var name_buf: [48]u8 = undefined;
         const node = opened.log.config.node;
-        const name = history.publish(self.alloc, self.io, root, &opened.peer, catalog, &name_buf) catch |err| blk: {
+        const name = history.Archive(R).publish(self.alloc, self.io, root, &opened.peer, catalog, &name_buf) catch |err| blk: {
             std.log.warn("QuePaxa history archive publication failed group_id={d} err={s}", .{ group, @errorName(err) });
             break :blk null;
         };
         opened.deinit();
-        if (name) |entry| self.mountHistory(root, entry, node, catalog) catch |err| {
+        if (name) |entry| self.mountHistoryFor(R, root, entry, node, catalog) catch |err| {
             std.log.warn("QuePaxa history archive mount failed group_id={d} err={s}", .{ group, @errorName(err) });
         };
     }
 
     pub fn hasHistory(self: *const Host, group: u64, epoch: u64) bool {
-        for (self.history_archives.items) |archive|
-            if (archive.log.config.group == group and archive.log.config.epoch == epoch) return true;
+        for (self.history_archives.items) |mounted| {
+            switch (mounted) {
+                inline else => |archive| {
+                    if (archive.log.config.group == group and archive.log.config.epoch == epoch) return true;
+                },
+            }
+        }
         return false;
     }
 
-    pub fn recoverRetiredHistory(self: *Host, root: []const u8, source: []const u8, catalog: CatalogIdentity, config: Replica.LogConfig, ready: @import("../metadata/quepaxa_successor_plan.zig").ReadyCut) !void {
+    pub fn recoverRetiredHistory(self: *Host, comptime R: type, root: []const u8, source: []const u8, catalog: CatalogIdentity, config: R.LogConfig, ready: @import("../metadata/quepaxa_successor_plan.zig").ReadyCut) !void {
         if (self.hasHistory(config.group, config.epoch)) return;
         if (ready.group != config.group or ready.predecessor_epoch != config.epoch) return error.WrongPredecessorHistory;
         var name_buf: [48]u8 = undefined;
         const cut: @import("quepaxa").membership.Anchor = .{ .index = ready.cut.index, .hash = ready.cut.hash };
-        const name = (try history.publishRetired(self.alloc, self.io, root, source, catalog, config, cut, ready.plan_digest, self.peerConfig(), self.executor.executor(), &name_buf)) orelse return;
-        try self.mountHistory(root, name, config.node, catalog);
+        const name = (try history.Archive(R).publishRetired(self.alloc, self.io, root, source, catalog, config, cut, ready.plan_digest, self.peerConfigFor(R), self.executor.executor(), &name_buf)) orelse return;
+        try self.mountHistoryFor(R, root, name, config.node, catalog);
     }
 
     fn mountHistory(self: *Host, root: []const u8, name: []const u8, node: u64, catalog: CatalogIdentity) !void {
-        const archive = (try history.open(self.alloc, self.io, root, name, node, catalog, self.peerConfig(), self.executor.executor())) orelse return;
+        switch (try history.voterCount(self.alloc, self.io, root, name, catalog)) {
+            3 => try self.mountHistoryFor(Replica, root, name, node, catalog),
+            5 => try self.mountHistoryFor(FiveVoterReplica, root, name, node, catalog),
+            else => return error.InvalidHistoryArchiveManifest,
+        }
+    }
+
+    fn mountHistoryFor(self: *Host, comptime R: type, root: []const u8, name: []const u8, node: u64, catalog: CatalogIdentity) !void {
+        const archive = (try history.Archive(R).open(self.alloc, self.io, root, name, node, catalog, self.peerConfigFor(R), self.executor.executor())) orelse return;
         errdefer archive.deinit(self.alloc);
         try self.history_archives.ensureUnusedCapacity(self.alloc, 1);
         archive.registration = self.router.mount(&archive.peer) catch |err| switch (err) {
@@ -446,13 +472,14 @@ pub const Host = struct {
             },
             else => return err,
         };
-        self.history_archives.appendAssumeCapacity(archive);
+        const tag = if (R == Replica) "three" else "five";
+        self.history_archives.appendAssumeCapacity(@unionInit(HistoryArchive, tag, archive));
         self.reclaimHistorySource(root, archive) catch |err| {
             std.log.warn("QuePaxa retired WAL reclamation failed name={s} err={s}", .{ name, @errorName(err) });
         };
     }
 
-    fn reclaimHistorySource(self: *Host, root: []const u8, archive: *history.Archive) !void {
+    fn reclaimHistorySource(self: *Host, root: []const u8, archive: anytype) !void {
         const cfg = archive.log.config;
         var layout = try @import("../raft/storage/mod.zig").ReplicaPathLayout.initForLocalNode(self.alloc, root, cfg.group, cfg.node);
         defer layout.deinit(self.alloc);

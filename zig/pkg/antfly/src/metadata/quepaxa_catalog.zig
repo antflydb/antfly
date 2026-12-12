@@ -44,6 +44,7 @@ const owner_key = @import("quepaxa_owner.zig").catalog_key;
 const restore_placement_key = "quepaxa/catalog-restore-placement-v1";
 const restore_cancel_placement_key = "quepaxa/catalog-restore-cancel-placement-v1";
 const successor_decoder_key = "quepaxa/catalog-successor-decoder-v1";
+const successor_five_voter_decoder_key = "quepaxa/catalog-successor-five-voters-v1";
 const split_cutover_decoder_key = "quepaxa/catalog-split-cutover-decoder-v1";
 const split_successor_cutover_decoder_key = "quepaxa/catalog-split-cutover-decoder-v2";
 const online_merge_work_decoder_key = "quepaxa/catalog-online-merge-work-decoder-v1";
@@ -58,6 +59,7 @@ fn splitDecoderKey(source_epoch: ?u64, voters: usize) []const u8 {
 fn reservedJobAuthorityKey(key: []const u8) bool {
     return std.mem.eql(u8, key, owner_key) or std.mem.eql(u8, key, restore_placement_key) or
         std.mem.eql(u8, key, restore_cancel_placement_key) or std.mem.eql(u8, key, successor_decoder_key) or
+        std.mem.eql(u8, key, successor_five_voter_decoder_key) or
         std.mem.eql(u8, key, split_cutover_decoder_key) or
         std.mem.eql(u8, key, split_successor_cutover_decoder_key) or
         std.mem.eql(u8, key, split_five_voter_decoder_key) or
@@ -251,7 +253,7 @@ pub fn Group(comptime Peer: type) type {
                     if (!std.meta.eql(digest, existing)) return error.ConflictingSuccessorPlan;
                     return digest;
                 }
-                const enrolled = self.tryEnrollSuccessorDecoder(cut) catch |err| switch (err) {
+                const enrolled = self.enrollSuccessorForPlan(cut, plan) catch |err| switch (err) {
                     error.PrefixChanged => continue,
                     else => return err,
                 };
@@ -269,10 +271,16 @@ pub fn Group(comptime Peer: type) type {
         /// The planner's caller supplies its ownership-checked catalog cut.
         /// A changed drain, registration, or worker invalidates that cut.
         pub fn reserveRepairAt(self: *Self, cut: ReadCut, plan: successor.Plan) !void {
-            if (try self.tryEnrollSuccessorDecoder(cut)) return error.PrefixChanged;
+            if (try self.enrollSuccessorForPlan(cut, plan)) return error.PrefixChanged;
             if (!try self.decoderCapabilityReady(successor_decoder_key, topology_protocol.quepaxa_successor_quorum_version))
                 return error.ApplicationDecoderUnavailable;
             try self.commitSuccessorAt(cut, plan, try plan.digest());
+        }
+
+        fn enrollSuccessorForPlan(self: *Self, cut: ReadCut, plan: successor.Plan) !bool {
+            if (try self.tryEnrollSuccessorDecoder(cut)) return true;
+            if (plan.predecessor.len != 5) return false;
+            return self.enrollDecoderCapabilityAt(cut, successor_five_voter_decoder_key, topology_protocol.quepaxa_five_voter_successor_version);
         }
 
         fn commitSuccessorAt(self: *Self, cut: ReadCut, plan: successor.Plan, digest: [32]u8) !void {
@@ -725,6 +733,12 @@ pub fn Group(comptime Peer: type) type {
                 if (prefix == null) return error.WrongCatalogCut;
                 const parsed = try successor.Plan.decode(self.peer.alloc, command.reserve_quepaxa_successor);
                 defer parsed.deinit();
+                if (parsed.value.predecessor.len == 5 or parsed.value.successor.len == 5) {
+                    if (parsed.value.predecessor.len != parsed.value.successor.len) return error.InvalidSuccessorPlan;
+                    const version = topology_protocol.quepaxa_five_voter_successor_version;
+                    if (!try self.decoderCapabilityReady(successor_five_voter_decoder_key, version)) return error.ApplicationDecoderUnavailable;
+                    try self.peer.requireDecoderQuorum(version);
+                }
                 try self.requireSuccessorDecoder(if (parsed.value.predecessor_epoch > 1)
                     topology_protocol.quepaxa_successor_lineage_version
                 else
