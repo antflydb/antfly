@@ -228,6 +228,7 @@ class OwnerLinkFault:
         self.merge_progress = deque(maxlen=32)
         self.merge_work_discoveries = deque(maxlen=64)
         self.merge_admission_responses = deque(maxlen=32)
+        self.merge_admission_facts = deque(maxlen=32)
         self.previous_data_nodes = set()
         self.owner_timings = {}
         self.status_delay_s = 0.0
@@ -302,6 +303,23 @@ class OwnerLinkFault:
                 and "admission" in operation
             ):
                 self.merge_admission_responses.append((path, response.status_code))
+                if response.status_code == 200:
+                    try:
+                        value = response.json()
+                        artifact = value.get("artifact_catalog") or {}
+                        self.merge_admission_facts.append(
+                            (
+                                index,
+                                operation["admission"],
+                                value.get("eligible"),
+                                value.get("integrity") is not None,
+                                artifact.get("epoch"),
+                                artifact.get("effect_protocol"),
+                                artifact.get("semantic_digest"),
+                            )
+                        )
+                    except ValueError:
+                        pass
             if (
                 response.status_code == 200
                 and path.endswith("/online-merge-io")
@@ -338,10 +356,21 @@ class OwnerLinkFault:
                     "/txn-resolve",
                     "/batch-routed-v1",
                     "/online-merge-io",
+                    "/quepaxa/online-merge-write",
                 )
             ):
+                detail = response.text[:256]
+                if path.endswith("/quepaxa/online-merge-write"):
+                    artifact_catalog = body.get("_artifact_catalog")
+                    if isinstance(artifact_catalog, dict):
+                        previous = artifact_catalog.get("previous") or {}
+                        binding = artifact_catalog.get("binding") or {}
+                        detail += (
+                            f" (artifact epoch {previous.get('epoch')}"
+                            f" -> {binding.get('epoch')})"
+                        )
                 self.failed_owner_responses.append(
-                    (index, path, response.status_code, response.text[:256])
+                    (index, path, response.status_code, detail)
                 )
             if self.window == "completion_commit_reply":
                 txn = body.get("_transaction", {})
@@ -1285,6 +1314,7 @@ def owner_link_fault(request, monkeypatch):
         finally:
             print(f"restore owner progress: {list(fault.owner_progress)}")
             print(f"online merge progress: {list(fault.merge_progress)}")
+            print(f"recent owner failures: {fault.failed_responses()}")
             print(
                 f"restore owner timings (count/total/max seconds): {fault.owner_timings}"
             )
@@ -2044,6 +2074,7 @@ def test_online_merge_recovers_after_owner_link_outage_and_crash(
         )
 
 
+@backups.both_replication_backends
 @pytest.mark.parametrize(
     "owner_link_fault,crash",
     [("snapshot", "owner"), ("release", "reply_loss"), ("snapshot", "child_owner")],
@@ -2054,6 +2085,8 @@ def test_online_fk_merge_preserves_shadow_claims_and_retained_references(
 ):
     """Actual UNIQUE owners move FK references; neither side is a fake catalog."""
     cluster, fault = faulted_merge_cluster, owner_link_fault
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
     timings = PhaseTimings(f"fk_merge:{fault.window}:{crash}")
     merge_child = crash == "child_owner"
     parent = f"online_fk_parent_{time.time_ns()}"
@@ -2104,7 +2137,9 @@ def test_online_fk_merge_preserves_shadow_claims_and_retained_references(
             owner, session, child, {"num_shards": 3, "schema": child_schema}
         )
         timings.mark("child.create")
-        assert wait_until(lambda: owner.fully_replicated_topology(child), timeout_s=90)
+        assert wait_until(
+            lambda: owner.fully_replicated_topology(child), timeout_s=90
+        ), owner.debug_logs()
         timings.mark("child.replicated_topology")
 
         wait_for_constraint_activation(owner, session, child)
@@ -2117,20 +2152,27 @@ def test_online_fk_merge_preserves_shadow_claims_and_retained_references(
 
     def interrupt(owner, table_id, donor, receiver, table, rows):
         assert wait_until(fault.observed, timeout_s=90, interval_s=0.1), (
-            owner.debug_logs()
+            f"admission={list(fault.merge_admission_facts)} "
+            f"owner_failures={fault.failed_responses()}\n{owner.debug_logs()}"
         )
         timings.mark("fault.wait_snapshot_blocked")
-        leader = owner.metadata_stable_leader_id(timeout_s=30)
-        assert leader is not None, owner.debug_logs()
-        state = owner.metadata_snapshot(leader - 1)
-        transition = next(
-            value
-            for value in state["merge_transitions"]
-            if int(value["donor_group_id"]) == donor
-            and int(value["receiver_group_id"]) == receiver
-        )
-        online = transition["online"]
-        assert online is not None and online["phase"] not in ("complete", "cancelled")
+
+        def active_transition():
+            for state in owner.metadata_snapshots(request_timeout_s=3):
+                if state is None:
+                    continue
+                for value in state["merge_transitions"]:
+                    if (
+                        int(value["donor_group_id"]) == donor
+                        and int(value["receiver_group_id"]) == receiver
+                    ):
+                        online = value["online"]
+                        if online and online["phase"] not in ("complete", "cancelled"):
+                            return online
+            return None
+
+        online = wait_until(active_transition, timeout_s=30)
+        assert online is not None, owner.debug_logs()
         if fault.window == "release":
             fault.heal_with_lost_reply()
             assert fault.reply_dropped.wait(30), owner.debug_logs()
@@ -2157,19 +2199,22 @@ def test_online_fk_merge_preserves_shadow_claims_and_retained_references(
                 )
             children.update(references)
             timings.mark("fault.retained_tail_inserts")
-            removed = session.post(
-                f"{owner.data_api_urls[0]}/tables/{table}/batch",
-                json={"deletes": [deleted_parent], "sync_level": "write"},
-                timeout=30,
+            backups._batch_cluster_docs_when_writable(
+                owner, session, table, deletes=(deleted_parent,)
             )
-            assert removed.status_code in (200, 201, 202), removed.text
             rows.pop(deleted_parent)
             children.pop(deleted_child)
         timings.mark("fault.retained_cascade_delete")
-        # Kill the current donor leader only after the source has retained
+        # Kill the current donor worker only after the source has retained
         # inserts, replacement, cascading deletes and companion reference effects.
-        status = owner.wait_for_group_leader(donor, timeout_s=30)
-        index = int(status["leader_store_id"]) - 4
+        if owner.backend == "quepaxa":
+            fault.clear_observed()
+            targets = wait_until(fault.observed, timeout_s=30)
+            assert targets and len(targets) == 1, owner.debug_logs()
+            index = next(iter(targets))
+        else:
+            status = owner.wait_for_group_leader(donor, timeout_s=30)
+            index = int(status["leader_store_id"]) - 4
         assert 0 <= index < len(owner.data_procs)
         timings.mark("fault.discover_donor_leader")
         owner.data_procs[index].kill()

@@ -14725,9 +14725,9 @@ pub const DataServer = struct {
             .live_merge;
         const reads_donor_status = request.operation == .revoke or (request.operation == .status and request.operation.status == .donor);
         const cut = try mounted.observeOnlineMerge(alloc, table, token, context, reads_donor_status or request.operation == .admission, null, access);
-        if (rewrite) {
-            // A public child or replacement retains its bootstrap identity.
-            // Only a fresh serving route permits that replica to be a donor.
+        if (rewrite or (access == .live_merge and cut.requires_live_route)) {
+            // A published child or replacement retains its bootstrap identity.
+            // Confirm its live route before granting access to the physical owner.
             const catalog = antfly.public_api.table_catalog;
             const metadata_source = self.write_source.catalog;
             var budget = metadata_source.budget(context.deadline_ns);
@@ -14735,7 +14735,10 @@ pub const DataServer = struct {
             budget.cancellation = context.cancellation;
             var routing = (try catalog.captureTableRouting(alloc, metadata_source, table, budget, true)) orelse return error.OnlineSourceScopeChanged;
             defer routing.deinit(alloc);
-            const identity = request.scope.fence.namespace;
+            const identity = if (group == request.scope.fence.owner_group_id)
+                request.scope.fence.namespace
+            else
+                request.scope.receiver_namespace;
             if (routing.table_id != identity.table_id or routing.snapshot.value.metadata_group_id != assignment.placement.metadata_group or
                 !std.meta.eql(routing.snapshot.value.metadata_incarnation, @as(?[32]u8, assignment.placement.metadata_incarnation))) return error.OnlineSourceScopeChanged;
             for (routing.ranges) |range| {

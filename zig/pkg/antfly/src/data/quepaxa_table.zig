@@ -80,6 +80,7 @@ pub const OnlineReadAccess = enum { live_merge, retained_merge, rewrite_source }
 
 pub const MergeReadCut = struct {
     configuration: u64,
+    requires_live_route: bool = false,
     ordinary_source: ?projection_wire.AppliedMergeSourceState = null,
     split_active: bool = false,
     receiver_active: bool = false,
@@ -997,10 +998,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             try context.ensureActive();
             if ((access != .retained_merge and !self.publicServing()) or self.binding.native_first or
                 !std.mem.eql(u8, table_name, self.binding.table)) return error.OnlineSourceScopeChanged;
-            // Rewrite reads on generation-bound replicas require the live
-            // catalog route at the private receiver. The binding remains
-            // part of the replica identity even after publication.
-            if (access != .rewrite_source and (self.binding.fk_reservation != null or self.binding.restore_binding != null))
+            if (access != .rewrite_source and self.binding.restore_binding != null)
                 return error.OnlineSourceScopeChanged;
             var quorum = self.workWait(context.cancellation);
             quorum.clock.deadline_ns = @min(quorum.clock.deadline_ns.?, quorum.clock.deadlineFrom(.{
@@ -1026,7 +1024,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     const mount = capture.work.mount;
                     const current = try mount.requireLocalWork(capture.work);
                     if (!capture.token.equals(current)) return error.ShardWorkChanged;
-                    capture.cut = .{ .configuration = current.configuration };
+                    capture.cut = .{
+                        .configuration = current.configuration,
+                        .requires_live_route = mount.binding.fk_reservation != null,
+                    };
                     if (!capture.inspect) return;
                     const projection = mount.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                     const group = current.group;
@@ -1080,7 +1081,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const group = self.peer.log.config.group;
             const state = merge.state;
             const transition = merge.placement.retained_merge orelse return error.OnlineSourceScopeChanged;
-            if (self.binding.native_first or self.binding.fk_reservation != null or self.binding.restore_binding != null or
+            if (self.binding.native_first or self.binding.restore_binding != null or
                 !std.mem.eql(u8, table_name, self.binding.table) or merge.placement.node != self.peer.log.config.node or
                 group != state.scope.fence.owner_group_id or transition != state.scope.fence.transition_id or
                 state.phase != .release or merge.cancel) return error.OnlineSourceScopeChanged;
@@ -1749,7 +1750,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.UnsupportedTableCommand;
                 switch (private.*) {
                     .merge => |merge| {
-                        if (self.split_authority == null or self.binding.fk_reservation != null or self.binding.restore_binding != null)
+                        if (self.split_authority == null or self.binding.restore_binding != null)
                             return error.UnsupportedTableCommand;
                         try merge_write.validate(req, merge.state, group);
                     },
