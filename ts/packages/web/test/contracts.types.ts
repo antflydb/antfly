@@ -1,10 +1,11 @@
-import {
+import type {
+  ClassificationTask,
   Inference,
-  type InferenceRequest,
-  type LayaRequestV2,
-  type InferenceState,
-  type ClassificationTask,
+  InferenceRequest,
+  InferenceState,
+  LayaRequestV2,
 } from "../src/index.js";
+
 async function contracts(client: Inference) {
   const v1 = await client.run({
     schema_version: 1,
@@ -63,7 +64,8 @@ async function contracts(client: Inference) {
 }
 void contracts;
 
-import type { LayaQuestion, DecisionRequest } from "../src/inference.js";
+import type { DecisionRequest, LayaQuestion } from "../src/inference.js";
+
 async function publicTasks(inference: Inference, request: DecisionRequest) {
   const result = await inference.decide(request);
   const inputTokens: number = result.value.usage.input_tokens;
@@ -121,6 +123,9 @@ async function transcriptionResult(inference: Inference) {
   const text: string = result.value.text;
   await inference.transcribe({ audio: new ArrayBuffer(8) });
   await inference.transcribe({ audio: new Uint8Array(8) });
+  await inference.transcribe({ audio: new Uint8Array(8), prompt: "Glossary: Antfly, GLiNER." });
+  // @ts-expect-error A prompt is text, not a list of terms.
+  inference.transcribe({ audio: new Uint8Array(8), prompt: ["Antfly"] });
   // @ts-expect-error Audio is binary, not text or an inference JSON request.
   inference.transcribe({ audio: "a transcript" });
   // @ts-expect-error Transcription has no extraction outputs.

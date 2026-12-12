@@ -6770,10 +6770,13 @@ fn tryRunLiveWholeModelExecutorGenerate(
     const use_sample_decode = use_runtime_token_decode and runtime_caps.supports_sample_decode and !use_greedy_decode;
     const prefer_prefill_greedy_token = prefillGreedyTokenEnabled() and use_greedy_decode;
     const allow_swa_ring = kv_capacity_policy == .split_swa_ring;
+    // Larger requests can grow their backing incrementally. The automatic
+    // reservation is bounded by the largest qualified F16 resident request.
+    const requested_capacity = std.math.add(usize, prompt_ids.len, configured_max_tokens) catch 0;
     const kv_backing_capacity_hint = if (long_prefill_enabled and @import("util/a4b_feature_flags.zig").resident_decode_request and
         !allow_swa_ring and prompt_ids.len > prefill_chunk_size and
-        platform.env.getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_RESERVE_KV"))
-        std.math.add(usize, prompt_ids.len, configured_max_tokens) catch 0
+        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREFILL_RESERVE_KV", requested_capacity <= 3750 + 512))
+        requested_capacity
     else
         0;
     const graph_stats_before_generate = graph_mod.executor_stats.snapshot();

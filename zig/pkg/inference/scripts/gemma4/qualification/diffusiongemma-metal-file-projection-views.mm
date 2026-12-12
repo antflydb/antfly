@@ -166,10 +166,14 @@ static bool checkBatch(id<MTLDevice> device, FILE *file, size_t width, size_t co
     setenv("ANTFLY_DIFFUSIONGEMMA_METAL_ASYNC_EXPERT_VECTORS", "1", 1);
     offsets[0] = prefix;
     const size_t lastRow = y.length - columns * sizeof(float);
-    if (!antfly_bf16_file_projection_batch_f32_views((__bridge void *)x, prefix,
-          (__bridge void *)y, lastRow, fd, offsets, counts, 8, width, columns)) return false;
-    const auto *bytes = static_cast<const uint8_t *>(y.contents);
-    for (size_t i = 0; i < y.length; ++i) if (bytes[i] != 0x55) return false;
+    for (const char *shared : {"0", "1"}) {
+      setenv("ANTFLY_INFERENCE_METAL_SHARE_BF16_FILE_COMMAND", shared, 1);
+      if (!antfly_bf16_file_projection_batch_f32_views((__bridge void *)x, prefix,
+            (__bridge void *)y, lastRow, fd, offsets, counts, 8, width, columns)) return false;
+      const auto *bytes = static_cast<const uint8_t *>(y.contents);
+      for (size_t i = 0; i < y.length; ++i) if (bytes[i] != 0x55) return false;
+    }
+    unsetenv("ANTFLY_INFERENCE_METAL_SHARE_BF16_FILE_COMMAND");
   }
   return true;
 }
@@ -197,6 +201,14 @@ int main(int argc, const char **argv) {
           checkBatch(device, file, 704, 2816, BatchComparison::deferred, true);
       fclose(file);
       return ok ? 0 : 5;
+    }
+    if (argc == 2 && (!std::strcmp(argv[1], "--mapped-runs") || !std::strcmp(argv[1], "--shared-command"))) {
+      const char *option = !std::strcmp(argv[1], "--mapped-runs") ?
+          "ANTFLY_INFERENCE_METAL_MAP_BF16_FILE_RUNS" : "ANTFLY_INFERENCE_METAL_SHARE_BF16_FILE_COMMAND";
+      setenv(option, "1", 1);
+      const bool ok = checkBatch(device, file, 2816, 1408) && checkBatch(device, file, 704, 2816);
+      fclose(file);
+      return ok ? 0 : 6;
     }
     if (argc == 2 && !std::strcmp(argv[1], "--batch")) {
       std::puts("kind,width,columns,rotation,batched,milliseconds,exact_output_words");

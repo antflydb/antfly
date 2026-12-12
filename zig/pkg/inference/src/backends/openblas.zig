@@ -67,7 +67,10 @@ pub fn available() bool {
         mutex.lockUncancelable(io);
         defer mutex.unlock(io);
         if (!initialized.load(.monotonic)) {
-            const policy = env("ANTFLY_INFERENCE_BLAS") orelse "auto";
+            // Native kernels are the default: they match or beat OpenBLAS on
+            // the shapes inference runs, and OpenBLAS's spinning threads
+            // compete with storage and query work (cpu-gemm-vs-openblas.md).
+            const policy = env("ANTFLY_INFERENCE_BLAS") orelse "off";
             const required = std.mem.eql(u8, policy, "openblas");
             if (!std.mem.eql(u8, policy, "off")) {
                 if (!required and !std.mem.eql(u8, policy, "auto"))

@@ -22,18 +22,19 @@ class QueryRequestForeignSources:
     This enables joining Antfly search results with structured relational data (customer records,
     product catalogs, etc.) without ingesting that data into Antfly.
 
-    **Supported operations on foreign tables:** filter_query, filter_prefix, field selection,
+    **Supported operations on foreign tables:** `query` (membership; also the v0.4 `filter_query` alias), filter_prefix,
+    field selection,
     order_by, limit/offset, joins (including nested joins and joins between two foreign tables),
     and the `stats`, `terms`, `count`, `sum`, `avg`, `min`, and `max` aggregations, which run as
     SQL in PostgreSQL. Other aggregation types and sub-aggregations return 422.
-    **Not supported when the foreign table drives the query:** full_text_search, semantic_search,
-    graph_queries, reranker, search_after.
+    **Not supported when the foreign table drives the query:** `retrievers` and the other ranking
+    stages (`fusion`, `rerank`), `graph`, search_after.
 
     **Example - Join Antfly products with Postgres customers:**
     ```json
     {
       "table": "products",
-      "full_text_search": {"query": "category:electronics"},
+      "query": {"term": {"field": "category", "value": "electronics"}},
       "join": {
         "right_table": "pg_customers",
         "on": {"left_field": "customer_id", "right_field": "id"}

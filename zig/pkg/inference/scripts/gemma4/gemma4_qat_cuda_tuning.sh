@@ -116,7 +116,7 @@ gemma4_qat_cuda_tuning_env() {
       ;;
   esac
   case "$hybrid_bf16" in
-    1|true|on|yes) hybrid_bf16_enabled=1 ;;
+    1|true|on|yes|tc-shapes) hybrid_bf16_enabled=1 ;;
     0|false|off|no) ;;
     *)
       echo "invalid hybrid BF16 prefill value: $hybrid_bf16" >&2

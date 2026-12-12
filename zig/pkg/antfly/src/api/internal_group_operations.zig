@@ -82,6 +82,8 @@ pub const Error = @import("external_transaction_errors.zig").Error || @import("s
     PreDecisionDeadlineExceeded,
     TransactionPreDecisionOutcomeUnknown,
     RaftBatchWriteOutcomeUnknown,
+    IdentifiedBatchUnsupported,
+    RequestConflict,
     OnlineMergeArtifactCatalogUncoordinated,
     DecisionConflict,
     DecisionNotProposed,
@@ -589,6 +591,10 @@ pub const Operations = struct {
         input: db_mod.types.BatchRequest,
         forwarding: internal_batch_forwarding.Context,
     ) Error!batch_api.BatchResult {
+        if (request.batch_identity) |identity| {
+            if (identity.group != group_id or identity.id == 0 or request.catalog_route_fence_json.len == 0 or
+                input.sync_level != .write or !input.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
+        }
         if (input.transaction) |txn| if (txn == .resolve and txn.resolve.dag_source_acceptances.len != 0) {
             if (!request.internal_dag_source_resolution or request.catalog_route_fence_json.len == 0 or
                 txn.resolve.external_decision_owner == null or txn.resolve.status != .committed or txn.resolve.commit_version == 0)
@@ -635,6 +641,8 @@ pub const Operations = struct {
                 (input.transaction == null or input.transaction.? != .resolve)) return error.InvalidArgument;
             if (parsed_fence.?.value.route.group_id != group_id) return error.InvalidArgument;
             if (request.internal_dag_source_resolution and parsed_fence.?.value.route.execution != .raft) return error.InvalidArgument;
+            if (request.batch_identity != null and (parsed_fence.?.value.route.execution != .raft or
+                parsed_fence.?.value.protocol == metadata_api.CatalogRouteFence.decision_protocol)) return error.InvalidArgument;
             parsed_fence.?.value.admission_deadline_ns = request.deadline_ns;
             parsed_fence.?.value.admission_deadline_io = request.deadline_io;
             parsed_fence.?.value.admission_cancellation = request.cancellation;
@@ -763,6 +771,8 @@ pub const Operations = struct {
             // not an internal defect or a proven conflict.
             error.StorageReadTemporarilyUnavailable => return error.Unavailable,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
+            error.IdentifiedBatchUnsupported => return error.IdentifiedBatchUnsupported,
+            error.RequestConflict => return error.RequestConflict,
             error.RaftBatchWriteOutcomeUnknown => return error.RaftBatchWriteOutcomeUnknown,
             error.EnrichmentWaitCanceled => return error.EnrichmentWaitCanceled,
             error.EnrichmentWaitTimeout => return error.EnrichmentWaitTimeout,
@@ -1521,7 +1531,7 @@ pub const Operations = struct {
         return adapter.fetchMedianKey(alloc, group_id) catch |err| switch (err) {
             error.UnknownGroup => error.NotFound,
             error.UnsupportedOperation => error.Unsupported,
-            else => error.Internal,
+            else => mapCommonReadError(err) orelse error.Internal,
         };
     }
 

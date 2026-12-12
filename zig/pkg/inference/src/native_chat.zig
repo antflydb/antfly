@@ -38,6 +38,9 @@ const tokenizer_mod = @import("inference_tokenizer");
 const ops = @import("ops/ops.zig");
 
 const Qwen4 = @import("architectures/qwen4_session.zig");
+const InklingCuda = @import("architectures/inkling2_session.zig");
+const InklingMetal = @import("architectures/inkling2_session_metal.zig");
+const InklingOptions = @import("architectures/inkling2_chat.zig").ChatOptions;
 const print = std.debug.print;
 
 const default_max_tokens: i32 = 512;
@@ -47,9 +50,48 @@ const hard_max_context: usize = 32768;
 /// default of five minutes assumes server request churn, not a REPL.
 const context_slack_tokens: usize = 64;
 
+const EffortModel = enum { unknown, qwen4, inkling2 };
+
+const ChatEffort = union(enum) {
+    name: []const u8,
+    number: f64,
+
+    fn parse(input: []const u8) !ChatEffort {
+        // /set reads from a reusable line buffer. Keep only canonical names.
+        if (std.meta.stringToEnum(Qwen4.Effort, input)) |name| return .{ .name = @tagName(name) };
+        if (InklingOptions.named_efforts.getIndex(input)) |index| return .{ .name = InklingOptions.named_efforts.keys()[index] };
+        const number = std.fmt.parseFloat(f64, input) catch return error.InvalidParamValue;
+        _ = InklingOptions.parseEffort(.{ .float = number }) catch return error.InvalidParamValue;
+        return .{ .number = number };
+    }
+
+    fn wire(self: ChatEffort) std.json.Value {
+        return switch (self) {
+            .name => |name| .{ .string = name },
+            .number => |n| .{ .float = n },
+        };
+    }
+
+    fn validate(self: ChatEffort, model: EffortModel) !void {
+        switch (model) {
+            .qwen4 => _ = try Qwen4.Effort.resolve(self.wire(), null),
+            .inkling2 => _ = try InklingOptions.parseEffort(self.wire()),
+            .unknown => {},
+        }
+    }
+
+    pub fn format(self: ChatEffort, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self) {
+            .name => |name| try writer.writeAll(name),
+            .number => |n| try writer.print("{d}", .{n}),
+        }
+    }
+};
+
 const Options = struct {
     model: []const u8,
-    reasoning_effort: ?Qwen4.Effort = null,
+    reasoning_effort: ?ChatEffort = null,
+    cache_dtype: ?[]const u8 = null,
     backend: native_backend_choice.Choice = .auto,
     max_tokens: i32 = default_max_tokens,
     max_context: usize = 0,
@@ -69,7 +111,9 @@ const Options = struct {
 
 /// Sampling parameters the REPL can mutate via `/set`.
 const ChatParams = struct {
-    reasoning_effort: ?Qwen4.Effort = null,
+    effort_model: EffortModel = .unknown,
+    reasoning_effort: ?ChatEffort = null,
+    cache_dtype: ?[]const u8 = null,
     max_tokens: i32,
     temperature: f32,
     top_p: f32,
@@ -79,6 +123,7 @@ const ChatParams = struct {
     fn fromOptions(opts: Options, default_temperature: f32) ChatParams {
         return .{
             .reasoning_effort = opts.reasoning_effort,
+            .cache_dtype = opts.cache_dtype,
             .max_tokens = opts.max_tokens,
             .temperature = opts.temperature orelse default_temperature,
             .top_p = opts.top_p,
@@ -127,7 +172,9 @@ fn classifyReplLine(line: []const u8) ReplLine {
 
 fn applySet(params: *ChatParams, param: []const u8, value: []const u8) !void {
     if (std.mem.eql(u8, param, "reasoning-effort") or std.mem.eql(u8, param, "reasoning_effort")) {
-        params.reasoning_effort = std.meta.stringToEnum(Qwen4.Effort, value) orelse return error.InvalidParamValue;
+        const level = try ChatEffort.parse(value);
+        try level.validate(params.effort_model);
+        params.reasoning_effort = level;
     } else if (std.mem.eql(u8, param, "temperature")) {
         const parsed = try std.fmt.parseFloat(f32, value);
         if (!std.math.isFinite(parsed) or parsed < 0 or parsed > 2) return error.InvalidParamValue;
@@ -554,44 +601,73 @@ fn streamLocalTurn(io: std.Io, ansi: bool, history: *ChatHistory, printer: *Stre
     try history.appendAssistant(result.text, result.reasoning_text);
 }
 
-const Qwen4ChatSession = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    model: *model_manager_mod.LoadedModel,
-    resident: *Qwen4.Runtime,
-    max_context: usize,
+fn runResidentChat(comptime Pipeline: type, allocator: std.mem.Allocator, io: std.Io, opts: Options, model: *model_manager_mod.LoadedModel, resident: anytype, context_limit: usize) !void {
+    const is_qwen4 = Pipeline == Qwen4.Pipeline;
+    if (!is_qwen4 and opts.cache_dtype != null) return error.UnsupportedCacheDType;
+    const Runner = struct {
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        model: *model_manager_mod.LoadedModel,
+        resident: @TypeOf(resident),
+        max_context: usize,
 
-    fn runTurn(self: *@This(), history: *ChatHistory, params: ChatParams) !void {
-        const output: usize = @intCast(params.max_tokens);
-        if (output > self.max_context) return error.InferenceInputTokensExceeded;
-        const config: generation.GenerationConfig = .{
-            .max_tokens = params.max_tokens,
-            .temperature = params.temperature,
-            .repetition_penalty = params.repetition_penalty,
-            .reasoning_effort = if (params.reasoning_effort) |level| .{ .string = @tagName(level) } else null,
-        };
-        var messages = std.ArrayListUnmanaged(generation.Message).empty;
-        defer messages.deinit(self.allocator);
-        var pipeline = while (true) {
-            try history.collectVisible(self.allocator, &messages);
-            break Qwen4.Pipeline.init(self.allocator, self.resident, self.model.session, self.model.getTokenizer(), .{}, messages.items, config, self.max_context - output + 1) catch |err| {
-                if (err != error.InferenceInputTokensExceeded) return err;
-                const drop = history.nextTrimDrop() orelse return err;
-                try history.trimOldest(drop);
-                continue;
+        fn runTurn(self: *@This(), history: *ChatHistory, params: ChatParams) !void {
+            const output: usize = @intCast(params.max_tokens);
+            if (output > self.max_context) return error.InferenceInputTokensExceeded;
+            const config: generation.GenerationConfig = .{
+                .max_tokens = params.max_tokens,
+                .temperature = params.temperature,
+                .repetition_penalty = params.repetition_penalty,
+                .top_k = params.top_k,
+                .top_p = params.top_p,
+                .cache_dtype = params.cache_dtype,
+                .reasoning_effort = if (params.reasoning_effort) |level| level.wire() else null,
             };
-        };
-        defer pipeline.deinit();
-        var printer = StreamPrinter{ .io = self.io };
-        pipeline.continue_ctx = @ptrCast(&printer);
-        pipeline.continue_fn = StreamPrinter.shouldContinue;
-        try streamLocalTurn(self.io, supportsAnsi(self.io), history, &printer, &pipeline, messages.items, config);
-    }
+            var messages = std.ArrayListUnmanaged(generation.Message).empty;
+            defer messages.deinit(self.allocator);
+            var pipeline = while (true) {
+                try history.collectVisible(self.allocator, &messages);
+                break Pipeline.init(self.allocator, self.resident, self.model.session, self.model.getTokenizer(), .{}, messages.items, config, self.max_context - output + 1) catch |err| {
+                    if (err != error.InferenceInputTokensExceeded) return err;
+                    const drop = history.nextTrimDrop() orelse return err;
+                    try history.trimOldest(drop);
+                    continue;
+                };
+            };
+            defer pipeline.deinit();
+            var printer = StreamPrinter{ .io = self.io };
+            pipeline.continue_ctx = @ptrCast(&printer);
+            pipeline.continue_fn = StreamPrinter.shouldContinue;
+            try streamLocalTurn(self.io, supportsAnsi(self.io), history, &printer, &pipeline, messages.items, config);
+        }
 
-    fn showInfo(self: *@This(), params: ChatParams) void {
-        print("Qwen4 CUDA, context {d}, reasoning effort {s}, max tokens {d}\n", .{ self.max_context, @tagName(params.reasoning_effort orelse .off), params.max_tokens });
-    }
-};
+        fn showInfo(self: *@This(), params: ChatParams) void {
+            const default_effort = ChatEffort{ .name = if (is_qwen4) "off" else "none" };
+            print("{s} {s}, context {d}", .{
+                if (is_qwen4) "Qwen4" else "Inkling 2 Mini",
+                if (self.model.session.backend() == .cuda) "CUDA" else "Metal",
+                self.max_context,
+            });
+            if (is_qwen4) print(", KV {s}", .{params.cache_dtype orelse "f16"});
+            print(", reasoning effort {f}, max tokens {d}\n", .{ params.reasoning_effort orelse default_effort, params.max_tokens });
+        }
+    };
+    var session = Runner{
+        .allocator = allocator,
+        .io = io,
+        .model = model,
+        .resident = resident,
+        .max_context = @min(if (opts.max_context != 0) opts.max_context else if (is_qwen4) hard_max_context else default_max_context, context_limit),
+    };
+    var history = try ChatHistory.init(allocator, opts.system);
+    defer history.deinit();
+    var params = ChatParams.fromOptions(opts, 0);
+    params.effort_model = if (is_qwen4) .qwen4 else .inkling2;
+    if (params.reasoning_effort) |level| try level.validate(params.effort_model);
+    installSigintHandler();
+    session.showInfo(params);
+    return runRepl(allocator, io, &history, &params, &session);
+}
 
 const StreamPrinter = struct {
     io: std.Io,
@@ -682,22 +758,18 @@ fn runLocalChat(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
 
     if (comptime build_options.enable_cuda) {
         if (Qwen4.Runtime.fromSession(model.session)) |resident| {
-            var session = Qwen4ChatSession{
-                .allocator = allocator,
-                .io = io,
-                .model = model,
-                .resident = resident,
-                .max_context = @min(if (opts.max_context == 0) hard_max_context else opts.max_context, @import("architectures/qwen4_graph.zig").max_ctx),
-            };
-            var history = try ChatHistory.init(allocator, opts.system);
-            defer history.deinit();
-            var params = ChatParams.fromOptions(opts, 0);
-            installSigintHandler();
-            session.showInfo(params);
-            return runRepl(allocator, io, &history, &params, &session);
+            const core = @import("architectures/qwen4_graph.zig");
+            const limit: usize = if (std.mem.eql(u8, opts.cache_dtype orelse "", "fp8")) core.fp8_max_ctx else core.max_ctx;
+            return runResidentChat(Qwen4.Pipeline, allocator, io, opts, model, resident, limit);
         }
+        if (InklingCuda.Runtime.fromSession(model.session)) |resident|
+            return runResidentChat(InklingCuda.Pipeline, allocator, io, opts, model, resident, resident.model.text.model_max_length);
     }
-
+    if (comptime build_options.enable_metal) {
+        if (InklingMetal.Runtime.fromSession(model.session)) |resident|
+            return runResidentChat(InklingMetal.ServingPipeline, allocator, io, opts, model, resident, resident.model.text.model_max_length);
+    }
+    if (opts.cache_dtype != null) return error.UnsupportedCacheDType;
     const gpt_config = session_factory.getGptConfig(model.session) orelse {
         print("{s} is not a generative model\n", .{model_dir});
         return error.InvalidModelForGeneration;
@@ -1042,7 +1114,7 @@ const ServerChatSession = struct {
     }
 
     fn showInfo(self: *ServerChatSession, params: ChatParams) void {
-        if (params.reasoning_effort) |level| print("reasoning effort: {s}\n", .{@tagName(level)});
+        if (params.reasoning_effort) |level| print("reasoning effort: {f}\n", .{level});
         print("server: {s}\n", .{self.url});
         print("model: {s}\n", .{self.model_name});
         print("backend: {s}  context: {d}\n", .{
@@ -1084,7 +1156,8 @@ fn makeServerGenerateRequest(
         .top_k = params.top_k,
         .repetition_penalty = params.repetition_penalty,
         .backend = serverBackendOverride(backend),
-        .reasoning_effort = if (params.reasoning_effort) |level| .{ .string = @tagName(level) } else null,
+        .cache_dtype = params.cache_dtype,
+        .reasoning_effort = if (params.reasoning_effort) |level| level.wire() else null,
         .stream = true,
     };
 }
@@ -1118,7 +1191,7 @@ fn runServerChat(allocator: std.mem.Allocator, io: std.Io, opts: Options, server
 
     var history = try ChatHistory.init(allocator, opts.system);
     defer history.deinit();
-    var params = ChatParams.fromOptions(opts, if (opts.reasoning_effort != null) 0 else 0.7);
+    var params = ChatParams.fromOptions(opts, if (opts.reasoning_effort != null or opts.cache_dtype != null) 0 else 0.7);
 
     print("chatting with {s} via {s}. Type /help for commands, /bye to exit.\n", .{ model_name, server_url });
     installSigintHandler();
@@ -1148,6 +1221,10 @@ fn parseArgs(args: []const []const u8) !Options {
             if (i >= args.len) return error.MissingMaxTokens;
             opts.max_tokens = try std.fmt.parseInt(i32, args[i], 10);
             if (opts.max_tokens < 1) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--cache-dtype")) {
+            i += 1;
+            if (i >= args.len or !(std.mem.eql(u8, args[i], "fp8") or std.mem.eql(u8, args[i], "f16"))) return error.InvalidArguments;
+            opts.cache_dtype = args[i];
         } else if (std.mem.eql(u8, arg, "--max-context")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -1156,7 +1233,7 @@ fn parseArgs(args: []const []const u8) !Options {
         } else if (std.mem.eql(u8, arg, "--reasoning-effort")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
-            opts.reasoning_effort = std.meta.stringToEnum(Qwen4.Effort, args[i]) orelse return error.InvalidArguments;
+            opts.reasoning_effort = ChatEffort.parse(args[i]) catch return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--temperature")) {
             i += 1;
             if (i >= args.len) return error.MissingTemperature;
@@ -1225,8 +1302,10 @@ fn printUsage() void {
         \\  --max-tokens <n>          per-turn response limit (default: 512)
         \\  --max-context <n>         context window budget in tokens
         \\                            (default: min(model context, 8192))
-        \\  --reasoning-effort <level>  Qwen4 thinking (off, low, high, xhigh)
-        \\  --temperature <float>     sampling temperature (Qwen4 local or explicit effort: 0; otherwise 0.7)
+        \\  --cache-dtype <f16|fp8>    Qwen4 CUDA KV storage (default f16)
+        \\  --reasoning-effort <level>  Qwen4: off, low, high, xhigh
+        \\                            Inkling 2: none, minimal, low, medium, high, xhigh, max or 0..0.99
+        \\  --temperature <float>     sampling temperature (local Qwen4/Inkling, explicit effort or cache dtype: 0; otherwise 0.7)
         \\  --top-p <float>           nucleus sampling (default: 0.95)
         \\  --top-k <n>               top-k sampling (default: 64)
         \\  --repetition-penalty <f>  repetition penalty (default: 1.0)
@@ -1278,8 +1357,16 @@ test "applySet validates parameters and values" {
     try applySet(&params, "temperature", "0.2");
     try std.testing.expectApproxEqAbs(@as(f32, 0.2), params.temperature, 0.0001);
     try applySet(&params, "reasoning-effort", "low");
-    try std.testing.expectEqual(Qwen4.Effort.low, params.reasoning_effort.?);
-    try std.testing.expectError(error.InvalidParamValue, applySet(&params, "reasoning-effort", "medium"));
+    try std.testing.expectEqualStrings("low", params.reasoning_effort.?.name);
+    params.effort_model = .qwen4;
+    try std.testing.expectError(error.InvalidQwen4Effort, applySet(&params, "reasoning-effort", "medium"));
+    params.effort_model = .inkling2;
+    try applySet(&params, "reasoning-effort", "medium");
+    try std.testing.expectEqualStrings("medium", params.reasoning_effort.?.wire().string);
+    try applySet(&params, "reasoning-effort", "0.35");
+    try std.testing.expectEqual(@as(f64, 0.35), params.reasoning_effort.?.wire().float);
+    try std.testing.expectError(error.InvalidParamValue, applySet(&params, "reasoning-effort", "1"));
+    try std.testing.expectError(error.InvalidInkling2Effort, applySet(&params, "reasoning-effort", "off"));
     try applySet(&params, "top-p", "0.9");
     try std.testing.expectApproxEqAbs(@as(f32, 0.9), params.top_p, 0.0001);
     try applySet(&params, "top_k", "40");
@@ -1384,6 +1471,9 @@ test "parseArgs parses model, flags, and rejects unknown options" {
     try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "gemma4-e2b", "--top-p", "inf" }));
     try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "gemma4-e2b", "--top-k", "-1" }));
     try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "gemma4-e2b", "--repetition-penalty", "nan" }));
+    const fp8 = try parseArgs(&.{ "qwen/model", "--cache-dtype", "fp8" });
+    try std.testing.expectEqualStrings("fp8", fp8.cache_dtype.?);
+    try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "qwen/model", "--cache-dtype", "bad" }));
     try std.testing.expectError(error.HelpRequested, parseArgs(&.{"--help"}));
 }
 
@@ -1425,6 +1515,18 @@ test "server request carries backend and sampling options" {
     try std.testing.expect(request.prompt_cache_key == null);
     try std.testing.expectEqual(@as(?i64, 37), request.max_tokens);
     try std.testing.expectEqual(@as(?i64, 12), request.top_k);
+}
+
+test "chat forwards Qwen4 cache precision with named effort and Inkling numeric effort" {
+    const qwen = try parseArgs(&.{ "qwen/model", "--cache-dtype", "fp8", "--reasoning-effort", "high" });
+    const qwen_request = makeServerGenerateRequest(qwen.model, &.{}, ChatParams.fromOptions(qwen, 0), .cuda);
+    try std.testing.expectEqualStrings("fp8", qwen_request.cache_dtype.?);
+    try std.testing.expectEqualStrings("high", qwen_request.reasoning_effort.?.string);
+
+    const inkling = try parseArgs(&.{ "inkling/model", "--reasoning-effort", "0.35" });
+    const inkling_request = makeServerGenerateRequest(inkling.model, &.{}, ChatParams.fromOptions(inkling, 0), .cuda);
+    try std.testing.expect(inkling_request.cache_dtype == null);
+    try std.testing.expectEqual(@as(f64, 0.35), inkling_request.reasoning_effort.?.float);
 }
 
 test "server request cancellation interrupts a blocked response" {

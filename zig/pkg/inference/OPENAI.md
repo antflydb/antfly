@@ -99,6 +99,22 @@ For some ONNX generation paths, prompt token accounting may be approximate or un
 
 Tool-call parsing and streaming are supported through antfly-inference-zig's existing tool parser integration. When a model emits tool calls, antfly-inference-zig maps them into OpenAI-style `tool_calls` structures in both full responses and streaming deltas.
 
+### Resident CUDA KV compaction
+
+Qwen4 and Inkling 2 Mini use exact KV by default. Set
+`ANTFLY_INFERENCE_RESIDENT_ATTENTION_MATCH=auto` when starting the worker to
+enable guarded per-head fitting with FP8 and exact fallbacks. Setting the same
+variable to `snapkv` enables experimental per-head eviction and shorter native
+decode reads. Automatic fitting checks the prompt tail, and SnapKV evicts
+without an attention-error check. For exact generation on that worker, pass
+`"kv_cache":{"mode":"exact_hybrid"}` on a scalar `/ai/v1/generate` request.
+The same environment setting applies to local CUDA chat for either model.
+On the native Qwen4 GB10 worker, pass `"cache_dtype":"fp8"` to `/ai/v1/generate`
+for a retain-all E4M3 cache with the checkpoint's learned sparse indexer and
+a 32,768-position limit. Local chat accepts `--cache-dtype fp8`.
+See the model limits, memory comparisons and reproduction commands in the
+[resident CUDA qualification](../../../docs/design/inference/native-kv-compaction.md#resident-cuda-compaction-for-qwen4-and-inkling-2-mini).
+
 ### Portable native KV checkpoints
 
 Native KV checkpoints preserve numerical attention state for Gemma 4 E4B Q4_0.

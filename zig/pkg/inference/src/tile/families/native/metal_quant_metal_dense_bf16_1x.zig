@@ -21,5 +21,6 @@ const metal_phases = @import("metal_phases.zig");
 pub const source_0 = program.metal(program.render(metal_phases.dense_row, .{
     .scalar_name = "antfly_apply_linear_bf16_1x",
     .reduce_name = "antfly_apply_linear_bf16_1x_reduce",
+    .specialization = "",
     .weight_type = "ushort",
 }));

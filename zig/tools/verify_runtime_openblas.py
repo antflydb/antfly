@@ -115,23 +115,28 @@ def main():
         run([args.zig, "test", root / "pkg/inference/build/blas.zig", *cache])
         objects = []
         if arch == "x86_64":
-            obj = out / "avx2.o"
-            run(
-                [
-                    args.zig,
-                    "build-obj",
-                    root / "lib/linalg/src/x86_avx2.zig",
-                    "-target",
-                    f"{arch}-linux-gnu",
-                    "-mcpu=baseline+avx+avx2+fma+f16c",
-                    "-O",
-                    "fast",
-                    "-fPIC",
-                    f"-femit-bin={obj}",
-                    *cache,
-                ]
-            )
-            objects.append(obj)
+            # linalg dispatch references both x86 kernel objects.
+            for name, features in (
+                ("avx2", "+avx+avx2+fma+f16c"),
+                ("avx512", "+avx+avx2+fma+f16c+avx512f+avx512bw+avx512dq+avx512vl"),
+            ):
+                obj = out / f"{name}.o"
+                run(
+                    [
+                        args.zig,
+                        "build-obj",
+                        root / f"lib/linalg/src/x86_{name}.zig",
+                        "-target",
+                        f"{arch}-linux-gnu",
+                        f"-mcpu=baseline{features}",
+                        "-O",
+                        "fast",
+                        "-fPIC",
+                        f"-femit-bin={obj}",
+                        *cache,
+                    ]
+                )
+                objects.append(obj)
         for abi, enabled in (("gnu", True), ("gnu", False), ("musl", True)):
             active = enabled and abi == "gnu"
             (out / "options.zig").write_text(
@@ -172,6 +177,8 @@ def main():
                 ]
             )
             scenarios = [
+                # Unset policy keeps native kernels even with a good library.
+                ("good", None, None, False, 0),
                 ("good", "auto", None, active, 2),
                 ("good", "off", None, False, 0),
                 ("good", "auto", "1", active, 1),
@@ -190,12 +197,14 @@ def main():
                 env = dict(
                     os.environ,
                     ANTFLY_OPENBLAS_LIBRARY=str(libs.get(name, out / "absent.so")),
-                    ANTFLY_INFERENCE_BLAS=policy,
                     ANTFLY_INFERENCE_CPU_THREADS="2",
                     EXPECT_BLAS=str(expected).lower(),
                     EXPECT_THREADS=str(count),
                 )
                 env.pop("OPENBLAS_NUM_THREADS", None)
+                env.pop("ANTFLY_INFERENCE_BLAS", None)
+                if policy is not None:
+                    env["ANTFLY_INFERENCE_BLAS"] = policy
                 if threads is not None:
                     env["OPENBLAS_NUM_THREADS"] = threads
                 result = run([binary], env)
@@ -224,7 +233,9 @@ def main():
 
         # Existing link-time BLAS must not initialize a second runtime library.
         (out / "options.zig").write_text(
-            "pub const enable_system_blas = true;\npub const enable_runtime_openblas = true;\n"
+            "pub const enable_metal = false;\n"
+            "pub const enable_system_blas = true;\n"
+            "pub const enable_runtime_openblas = true;\n"
         )
         linked = out / "linked.o"
         run([args.cc, "-c", "-fPIC", out / "fixture.c", "-o", linked])
@@ -242,17 +253,20 @@ def main():
                 "-O",
                 "safe",
                 "--dep",
-                "native",
-                "--dep",
-                "inference_linalg",
-                f"-Mroot={out / 'probe.zig'}",
-                "--dep",
                 "build_options",
                 "--dep",
                 "inference_linalg",
-                f"-Mnative={root / 'pkg/inference/src/backends/native.zig'}",
+                "--dep",
+                "antfly_platform",
+                f"-Mroot={root / 'pkg/inference/src/openblas_probe_test.zig'}",
                 f"-Mbuild_options={out / 'options.zig'}",
+                "--dep",
+                "antfly_tile",
                 f"-Minference_linalg={root / 'lib/linalg/src/mod.zig'}",
+                f"-Mantfly_tile={root / 'lib/tile/src/mod.zig'}",
+                f"-Mantfly_platform={root / 'lib/platform/src/root.zig'}",
+                "--test-filter",
+                "OpenBLAS probe:",
                 "--test-no-exec",
                 f"-femit-bin={binary}",
                 *cache,

@@ -109,7 +109,13 @@ pub fn applyHitPostProcessing(
     var hit_req = req;
     if (req.evaluation_graph) hit_req.evaluation_limit = 0;
     var stages = req.rerank_order.present(hit_req, &stage_buf);
-    if (stages.len > 0 and stages[0] == .graph_metric and req.rerank_order.graphMetricInRetrieval(hit_req)) stages = stages[1..];
+    var window_buf: [3]u32 = undefined;
+    var windows = req.rerank_order.windows(hit_req, &window_buf);
+    const graph_applied = stages.len > 0 and stages[0] == .graph_metric and req.rerank_order.graphMetricInRetrieval(hit_req);
+    if (graph_applied) {
+        stages = stages[1..];
+        windows = windows[1..];
+    }
     // Relations aggregations read: the fused window as retrieval returned it,
     // and the candidates `post_filter` and paging narrow.
     const relations = req.relation_aggregation_sources;
@@ -121,9 +127,11 @@ pub fn applyHitPostProcessing(
     var candidate_count = result.hits.len;
     for (stages, 0..) |stage, position| {
         const last = position + 1 == stages.len;
+        // A later stage reranks only the top of its predecessor's output.
+        if (position > 0 or graph_applied) try narrowToStageWindow(alloc, result, windows[position]);
         switch (stage) {
             .model => if (result.hits.len > 0) {
-                candidate_count = try applyReranker(alloc, req, result, meta, runtime_cfg);
+                candidate_count = try applyReranker(alloc, withModelWindow(req, windows[position]), result, meta, runtime_cfg);
             },
             .graph_metric => if (result.hits.len > 0) {
                 try applyGraphMetricStage(alloc, req, result, runtime_cfg);
@@ -145,6 +153,7 @@ pub fn applyHitPostProcessing(
                     .meta = meta,
                     .config = runtime_cfg,
                     .stages = stages[position + 1 ..],
+                    .windows = windows[position + 1 ..],
                 });
             },
         }
@@ -160,13 +169,16 @@ const RemainingHitStages = struct {
     meta: *query_api.QueryResponseMeta,
     config: ManagedReadRuntimeConfig,
     stages: []const db_mod.types.RerankStage,
+    windows: []const u32,
 
     pub fn apply(self: @This(), result: *db_mod.types.SearchResult) !void {
         var count = result.hits.len;
-        for (self.stages) |stage| {
+        for (self.stages, self.windows) |stage, window| {
             if (result.hits.len == 0) break;
+            try narrowToStageWindow(self.alloc, result, window);
+            count = @min(count, result.hits.len);
             switch (stage) {
-                .model => count = try applyReranker(self.alloc, self.req, result, self.meta, self.config),
+                .model => count = try applyReranker(self.alloc, withModelWindow(self.req, window), result, self.meta, self.config),
                 .graph_metric => {
                     try applyGraphMetricStage(self.alloc, self.req, result, self.config);
                     count = result.hits.len;
@@ -178,6 +190,21 @@ const RemainingHitStages = struct {
         try pageSearchHitsAfterScoreTransforms(self.alloc, result, kept, self.req.offset, self.req.limit);
     }
 };
+
+/// A model stage without its own `candidate_count` reranks its whole window.
+fn withModelWindow(req: db_mod.types.SearchRequest, window: u32) db_mod.types.SearchRequest {
+    var staged = req;
+    if (staged.reranker) |*cfg| {
+        if (cfg.candidate_count == null) cfg.candidate_count = @intCast(window);
+    }
+    return staged;
+}
+
+/// Drops the hits past a stage's window; earlier stages ordered them.
+fn narrowToStageWindow(alloc: std.mem.Allocator, result: *db_mod.types.SearchResult, window: u32) !void {
+    if (result.hits.len <= window) return;
+    try pageSearchHitsAfterScoreTransforms(alloc, result, window, 0, window);
+}
 
 /// The graph metric blend at the coordinator: published metric scores for
 /// the current window, blended exactly as retrieval blends them, reordered

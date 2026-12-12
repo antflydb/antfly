@@ -18,6 +18,7 @@
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 #include <dispatch/dispatch.h>
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <unistd.h>
@@ -272,7 +273,7 @@ template<bool PackedWeight = false>
 static int reference_vector(id<MTLBuffer> a, id<MTLBuffer> b, id<MTLBuffer> c,
                             size_t k, size_t n, size_t weightOffset = 0,
                             size_t inputOffset = 0, size_t outputOffset = 0,
-                            id<MTLCommandBuffer> __strong *deferred = nullptr) {
+                            id<MTLCommandBuffer> __strong *deferred = nullptr, id<MTLCommandBuffer> batch = nil) {
   @autoreleasepool {
     @try {
       id<MTLDevice> dev = a.device;
@@ -339,7 +340,7 @@ kernel void bf16_gemv_simd32_vec8(device const float *x [[buffer(0)]],
       if (!queue || queue.device != dev || !a || !b || !c || !k || k % 8 ||
           !n || n > UINT32_MAX / k || pso.threadExecutionWidth != 32)
         return 4;
-      id<MTLCommandBuffer> cb = deferred && *deferred ? *deferred : [queue commandBuffer];
+      id<MTLCommandBuffer> cb = batch ?: (deferred && *deferred ? *deferred : [queue commandBuffer]);
       id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
       if (!cb || !e)
         return 4;
@@ -352,6 +353,7 @@ kernel void bf16_gemv_simd32_vec8(device const float *x [[buffer(0)]],
       [e dispatchThreadgroups:MTLSizeMake((n + 3) / 4, 1, 1)
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
       [e endEncoding];
+      if (batch) return 0;
       if (deferred) {
         *deferred = cb;
         return 0;
@@ -547,20 +549,28 @@ static id<MTLBuffer> mappedBf16Buffer(id<MTLDevice> device, int fd, uint64_t off
   return buffer;
 }
 
+static MPSGraphTensorData *mappedBf16WeightView(id<MTLBuffer> buffer,
+                                                size_t offset, size_t n, size_t k) {
+  if (@available(macOS 15.0, *)) {
+    if (!buffer) return nil;
+    auto desc = [MPSNDArrayDescriptor descriptorWithDataType:MPSDataTypeBFloat16
+                                                       shape:@[ @(n), @(k) ]];
+    @try {
+      auto array = [[MPSNDArray alloc] initWithBuffer:buffer offset:offset descriptor:desc];
+      if (array) return [[MPSGraphTensorData alloc] initWithMPSNDArray:array];
+    } @catch (NSException *) {
+      // A device may require stricter alignment for this matrix view.
+    }
+  }
+  return nil;
+}
+
 static MPSGraphTensorData *mappedBf16Weight(id<MTLDevice> device, int fd,
                                             uint64_t offset, size_t n, size_t k) {
   if (@available(macOS 15.0, *)) {
     size_t prefix = 0;
     id<MTLBuffer> buffer = mappedBf16Buffer(device, fd, offset, n * k * sizeof(uint16_t), &prefix);
-    if (!buffer) return nil;
-    auto desc = [MPSNDArrayDescriptor descriptorWithDataType:MPSDataTypeBFloat16
-                                                       shape:@[ @(n), @(k) ]];
-    @try {
-      auto array = [[MPSNDArray alloc] initWithBuffer:buffer offset:prefix descriptor:desc];
-      if (array) return [[MPSGraphTensorData alloc] initWithMPSNDArray:array];
-    } @catch (NSException *) {
-      // A device may require stricter alignment for this matrix view.
-    }
+    return mappedBf16WeightView(buffer, prefix, n, k);
   }
   return nil;
 }
@@ -610,12 +620,18 @@ static bool qualifiedBf16Option(const char *name) {
   return value ? std::strcmp(value, "1") == 0 : qualified_bf16_defaults;
 }
 
+static id<MTLCommandQueue> bf16MatrixQueue(id<MTLDevice> device) {
+  static id<MTLCommandQueue> queue = [device newCommandQueue];
+  return queue.device == device ? queue : nil;
+}
+
 static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
                             size_t k, size_t n, int fd, uint64_t offset,
                             size_t inputOffset = 0, size_t outputOffset = 0,
                             NSMutableArray<id<MTLCommandBuffer>> *pending = nil,
                             id<MTLBuffer> preloadedWeight = nil,
-                            id<MTLCommandBuffer> __strong *deferredVectors = nullptr) {
+                            id<MTLCommandBuffer> __strong *deferredVectors = nullptr,
+                            id<MTLBuffer> mappedRun = nil, size_t mappedOffset = 0, MPSCommandBuffer *batch = nil) {
   @autoreleasepool {
     @try {
       id<MTLBuffer> x = (__bridge id<MTLBuffer>)input,
@@ -645,10 +661,12 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
         if (floatWeight)
           return reference_vector(x, w, y, k, n);
         const char *mapVector = std::getenv("ANTFLY_DIFFUSIONGEMMA_METAL_MAP_EXPERT_VECTOR");
+        if (mappedRun && mappedOffset % 4 == 0)
+          return reference_vector<true>(x, mappedRun, y, k, n, mappedOffset, inputOffset, outputOffset, nullptr, batch);
         if (!preloadedWeight && mapVector && std::strcmp(mapVector, "1") == 0 && offset % 4 == 0) {
           size_t prefix = 0;
           auto mapped = mappedBf16Buffer(x.device, fd, offset, n * k * sizeof(uint16_t), &prefix);
-          if (mapped) return reference_vector<true>(x, mapped, y, k, n, prefix, inputOffset, outputOffset);
+          if (mapped) return reference_vector<true>(x, mapped, y, k, n, prefix, inputOffset, outputOffset, nullptr, batch);
         }
         auto packed = weightBuffer();
         if (!packed) return 3;
@@ -658,19 +676,19 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
         // Only the batch's preloaded storage can outlive this call. The
         // ordinary per-vector staging buffer remains synchronous.
         int status = reference_vector<true>(x, packed, y, k, n, 0, inputOffset, outputOffset,
-                                            preloadedWeight ? deferredVectors : nullptr);
-        if (!status && reuse) staging.put(packed);
+                                            preloadedWeight ? deferredVectors : nullptr, batch);
+        if (!status && reuse && !batch) staging.put(packed);
         return status;
       }
       id<MTLDevice> device = x.device;
-      static id<MTLCommandQueue> queue = [device newCommandQueue];
+      id<MTLCommandQueue> queue = bf16MatrixQueue(device);
       static auto pack = conversion(device, @"pack_bf16");
       static auto widen = conversion(device, @"widen_bf16");
       auto a = [device newBufferWithLength:m * k * 2
                                    options:MTLResourceStorageModeShared];
-      MPSGraphTensorData *wt = nil;
+      MPSGraphTensorData *wt = mappedRun ? mappedBf16WeightView(mappedRun, mappedOffset, n, k) : nil;
       const char *mapped = std::getenv("ANTFLY_DIFFUSIONGEMMA_METAL_MAP_EXPERT_MATRIX");
-      if (!preloadedWeight && fd >= 0 && mapped && std::strcmp(mapped, "1") == 0)
+      if (!preloadedWeight && !wt && fd >= 0 && mapped && std::strcmp(mapped, "1") == 0)
         wt = mappedBf16Weight(device, fd, offset, n, k);
       auto b = wt ? nil : weightBuffer();
       auto c = [device newBufferWithLength:m * n * 2
@@ -682,9 +700,9 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
           return status;
       }
       const bool requestBoundResult = qualifiedBf16Option("ANTFLY_DIFFUSIONGEMMA_MPS_BOUND_RESULT");
-      const bool bound_result = pending != nil || requestBoundResult;
+      const bool bound_result = batch || pending != nil || requestBoundResult;
       MPSCommandBuffer *command = bound_result
-          ? [MPSCommandBuffer commandBufferFromCommandQueue:queue] : nil;
+          ? (batch ?: [MPSCommandBuffer commandBufferFromCommandQueue:queue]) : nil;
       id<MTLCommandBuffer> prep = bound_result ? command : [queue commandBuffer];
       if (!prep)
         return 4;
@@ -751,6 +769,7 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
                                             rowStrides:nullptr];
       }
       encodeConversion(finish, c, y, m * n, widen, 0, outputOffset);
+      if (batch) return 0;
       [finish commit];
       if (pending) {
         [pending addObject:finish];
@@ -854,13 +873,36 @@ extern "C" int antfly_bf16_file_projection_batch_f32_views(
       !width || !columns || width > SIZE_MAX / columns / sizeof(uint16_t)) return 2;
   @autoreleasepool {
     id<MTLBuffer> source = (__bridge id<MTLBuffer>)input;
-    id<MTLBuffer> weights[8] = {};
+    id<MTLBuffer> destination = (__bridge id<MTLBuffer>)output;
+    if (source.device != destination.device || inputOffset % sizeof(float) ||
+        outputOffset % sizeof(float) || inputOffset > source.length ||
+        outputOffset > destination.length) return 2;
     const size_t matrixBytes = width * columns * sizeof(uint16_t);
+    const size_t rowCapacity = std::min(
+        (source.length - inputOffset) / sizeof(float) / width,
+        (destination.length - outputOffset) / sizeof(float) / columns);
+    // MPSGraph can submit part of a command buffer during encoding. Validate
+    // every view before any projection can write into the destination.
+    size_t totalRows = 0;
+    for (size_t i = 0; i < groups; ++i) {
+      if (!rowCounts[i]) continue;
+      if (rowCounts[i] > rowCapacity - totalRows || fileOffsets[i] > INT64_MAX ||
+          matrixBytes > INT64_MAX - fileOffsets[i]) return 2;
+      totalRows += rowCounts[i];
+    }
+    id<MTLBuffer> weights[8] = {};
     const char *reuseSetting = std::getenv("ANTFLY_INFERENCE_METAL_REUSE_PARALLEL_BF16_STAGING");
     const bool reuse = reuseSetting && std::strcmp(reuseSetting, "1") == 0 && matrixBytes <= (8u << 20);
     if (int status = preloadBf16BatchWeights(source.device, fd, fileOffsets, rowCounts,
                                              groups, matrixBytes, reuse, weights))
       return status;
+    const char *shared = std::getenv("ANTFLY_INFERENCE_METAL_SHARE_BF16_FILE_COMMAND");
+    MPSCommandBuffer *batch = shared && std::strcmp(shared, "1") == 0
+        ? [MPSCommandBuffer commandBufferFromCommandQueue:bf16MatrixQueue(source.device)] : nil;
+    const char *mapping = std::getenv("ANTFLY_INFERENCE_METAL_MAP_BF16_FILE_RUNS");
+    const bool mapRuns = mapping && std::strcmp(mapping, "1") == 0;
+    id<MTLBuffer> runBuffer = nil;
+    size_t runEnd = 0, runOffset = 0;
     auto pending = [NSMutableArray<id<MTLCommandBuffer>> arrayWithCapacity:groups];
     id<MTLCommandBuffer> vectorBatch = nil;
     const char *vectorSetting = std::getenv("ANTFLY_DIFFUSIONGEMMA_METAL_ASYNC_EXPERT_VECTORS");
@@ -869,18 +911,33 @@ extern "C" int antfly_bf16_file_projection_batch_f32_views(
     for (size_t i = 0; i < groups && !status; ++i) {
       const size_t rows = rowCounts[i];
       if (!rows) continue;
-      if (rows > (SIZE_MAX - inputOffset) / sizeof(float) / width ||
-          rows > (SIZE_MAX - outputOffset) / sizeof(float) / columns) {
-        status = 2;
-        break;
+      if (!weights[i] && mapRuns && i >= runEnd) {
+        runEnd = i + 1;
+        while (runEnd < groups && rowCounts[runEnd] != 0 &&
+               fileOffsets[runEnd] >= fileOffsets[runEnd - 1] &&
+               fileOffsets[runEnd] - fileOffsets[runEnd - 1] == matrixBytes)
+          ++runEnd;
+        runBuffer = nil;
+        runOffset = 0;
+        const size_t runCount = runEnd - i;
+        if (runCount > 1 && matrixBytes <= SIZE_MAX / runCount) {
+          runBuffer = mappedBf16Buffer(source.device, fd, fileOffsets[i],
+                                      matrixBytes * runCount, &runOffset);
+        }
       }
       status = deviceBf16Matrix(input, nullptr, output, rows, width, columns, fd,
-                                fileOffsets[i], inputOffset, outputOffset, pending, weights[i], deferredVectors);
+                                fileOffsets[i], inputOffset, outputOffset, pending, weights[i], deferredVectors, weights[i] ? nil : runBuffer, runOffset, batch);
+      if (runBuffer && i + 1 < runEnd) runOffset += matrixBytes;
       inputOffset += rows * width * sizeof(float);
       outputOffset += rows * columns * sizeof(float);
     }
     // Each vector writes its own row span. Matrices read the same input
     // without depending on those results, so both queues can work together.
+    if (batch) {
+      [batch commit];
+      [batch waitUntilCompleted];
+      if (batch.error && !status) status = 6;
+    }
     if (!status && vectorBatch) {
       [vectorBatch commit];
       [pending addObject:vectorBatch];

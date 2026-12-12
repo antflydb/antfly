@@ -18,12 +18,16 @@
 //! recovery; this queue borrows no DB, cache lease, or worker pointer.
 const std = @import("std");
 pub const Namespace = [24]u8;
-pub const Receipt = @import("kernel_owner_abi").ArtifactDispatchReceipt;
+const abi = @import("kernel_owner_abi");
+pub const Receipt = abi.ArtifactDispatchReceipt;
+pub const WorkToken = abi.ArtifactWorkToken;
 
 pub const Port = struct {
     ptr: *anyopaque,
     enqueue_fn: *const fn (*anyopaque, u64, Namespace, []const u8) anyerror!void,
     enqueue_tracked_fn: ?*const fn (*anyopaque, u64, Namespace, []const u8, *Receipt) anyerror!void = null,
+    acquire_work_fn: ?*const fn (*anyopaque, u64) anyerror!?WorkToken = null,
+    enqueue_owned_fn: ?*const fn (*anyopaque, u64, Namespace, []const u8, WorkToken, *Receipt) anyerror!void = null,
     applied_fn: ?*const fn (*anyopaque, u64, *Receipt.Applied) void = null,
 
     pub fn enqueue(self: Port, group_id: u64, namespace: Namespace, command: []const u8) !void {

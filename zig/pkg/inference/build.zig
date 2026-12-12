@@ -2200,6 +2200,14 @@ pub fn build(b: *std.Build) void {
         run.has_side_effects = true;
         b.step("bench-linalg-" ++ entry[0], "Measure portable linalg " ++ entry[0] ++ " kernels").dependOn(&run.step);
     }
+    {
+        const linalg_mod = b.createModule(.{ .root_source_file = b.path(b.fmt("{s}/lib/linalg/src/mod.zig", .{shared_lib_root})), .target = target, .optimize = optimize });
+        linalg_mod.addImport("antfly_tile", runtime_graph.tile_mod);
+        const benchmark = b.addExecutable(.{ .name = "antfly-linalg-blas", .root_module = b.createModule(.{ .root_source_file = b.path(b.fmt("{s}/lib/linalg/blas_benchmark.zig", .{shared_lib_root})), .target = target, .optimize = optimize, .link_libc = true }) });
+        benchmark.root_module.addImport("inference_linalg", linalg_mod);
+        runtime_build.addX86Kernels(b, benchmark.root_module, b.path(b.pathJoin(&.{ shared_lib_root, "lib/linalg" })), target, optimize);
+        b.step("build-linalg-blas", "Build the f32 GEMM comparison against a run-time loaded BLAS").dependOn(&b.addInstallArtifact(benchmark, .{}).step);
+    }
 
     // Tokenizer-only tests
     const tok_tests = b.addTest(.{

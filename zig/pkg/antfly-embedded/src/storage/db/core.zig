@@ -865,6 +865,10 @@ pub const DBCore = struct {
         try range_state_mod.clearSplitDeltaFinalSeq(self.store);
     }
 
+    pub fn loadSplitImportProgress(self: *DBCore, alloc: Allocator, expected: docstore_mod.ByteRange) !?range_state_mod.SplitImportProgress {
+        return range_state_mod.loadSplitImportProgress(alloc, self.store, expected);
+    }
+
     pub fn loadSplitBootstrapMarker(self: *DBCore, alloc: Allocator) !?range_state_mod.SplitBootstrapMarker {
         return try range_state_mod.loadSplitBootstrapMarker(alloc, self.store);
     }

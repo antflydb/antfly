@@ -301,8 +301,8 @@ pub const Owner = struct {
                 // Observe the exact original request. An absent, evicted or
                 // no-longer-current result is unknown, never a fresh retry.
                 const recovered = self.root.server.source.systemCatalog(a, context, .{ .sql_sequence_counter_outcome = request }) catch return error.SqlSequenceOutcomeUnknown;
-                const admission = std.json.parseFromSliceLeaky(sequences.CounterAdmission, a, recovered, .{}) catch return error.SqlSequenceOutcomeUnknown;
-                receipt = if (admission == .applied) admission.applied else return error.SqlSequenceOutcomeUnknown;
+                const outcome = (std.json.parseFromSliceLeaky(?sequences.CounterOutcome, a, recovered, .{}) catch return error.SqlSequenceOutcomeUnknown) orelse return error.SqlSequenceOutcomeUnknown;
+                receipt = outcome.result() catch return error.SqlSequenceOutcomeUnknown;
             }
             _ = sequences.journal.prepare(key, live.definition, receipt.?.state, request.request, receipt) catch return error.SqlSequenceOutcomeUnknown;
             live.counter = receipt.?.state;
@@ -519,7 +519,7 @@ test "SQL sequence allocator borrowed state never claims connection publication"
 
 test "SQL sequence allocator observes the exact lost acknowledgement without replay or forged leases" {
     const Probe = struct {
-        mode: enum { applied, ready, unknown, forged },
+        mode: enum { applied, rejected, missing, forged },
         definition: sequences.sequence.Definition,
         counter: sequences.sequence.State,
         receipt: ?sequences.journal.Receipt = null,
@@ -543,12 +543,12 @@ test "SQL sequence allocator observes the exact lost acknowledgement without rep
                     try std.testing.expectEqualDeep(if (context.sql_command_fence) |fence| @as(?local.storage_pessimistic_lock_authority.CommandFence, fence.*) else null, request.request.command_fence);
                     self.observations += 1;
                     try std.testing.expectEqualDeep(self.receipt.?, (try sequences.journal.prepare(.{ .group = 7, .sequence_id = 9 }, self.definition, self.counter, request.request, self.receipt)).replay);
-                    var outcome: sequences.CounterAdmission = switch (self.mode) {
-                        .applied, .forged => .{ .applied = self.receipt.? },
-                        .ready => .ready,
-                        .unknown => .unknown,
+                    var outcome: ?sequences.CounterOutcome = switch (self.mode) {
+                        .applied, .forged => .{ .success = self.receipt.? },
+                        .rejected => .{ .rejected = .SequenceCounterChanged },
+                        .missing => null,
                     };
-                    if (self.mode == .forged) outcome.applied.lease.?.first -= 1;
+                    if (self.mode == .forged) outcome.?.success.lease.?.first -= 1;
                     break :blk std.json.Stringify.valueAlloc(a, outcome, .{});
                 },
                 else => error.UnexpectedCall,
@@ -557,7 +557,7 @@ test "SQL sequence allocator observes the exact lost acknowledgement without rep
     };
     const a = std.testing.allocator;
     const fence: local.storage_pessimistic_lock_authority.CommandFence = .{ .backend = .{ .incarnation = @splat(1), .id = @splat(2), .fence = 1 }, .command = .{ .sequence = 1, .nonce = @splat(3), .executor = @splat(4) }, .principal = @splat(5), .database = 1, .standalone = false };
-    inline for (.{ .applied, .ready, .unknown, .forged }) |mode| {
+    inline for (.{ .applied, .rejected, .missing, .forged }) |mode| {
         for ([_]bool{ false, true }) |scoped| {
             const definition = try sequences.sequence.Definition.prepare(null, .{ .cache = 4 });
             var probe: Probe = .{ .mode = mode, .definition = definition, .counter = try sequences.sequence.State.init(definition) };

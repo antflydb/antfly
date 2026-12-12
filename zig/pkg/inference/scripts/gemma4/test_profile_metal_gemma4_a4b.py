@@ -128,8 +128,9 @@ class A4BProfileParserTest(unittest.TestCase):
         metal_source = (
             SCRIPT_DIR.parents[1] / "src" / "backends" / "metal_kernels.m"
         ).read_text()
-        zig_source = (
-            SCRIPT_DIR.parents[1] / "src" / "ops" / "metal_compute.zig"
+        ops = SCRIPT_DIR.parents[1] / "src" / "ops"
+        zig_source = (ops / "metal_compute.zig").read_text() + (
+            ops / "metal" / "families" / "gemma4.zig"
         ).read_text()
         self.assertIn('"ANTFLY_METAL_STAGE_TIMING_ROOFLINE": "1"', script_source)
         self.assertIn('"ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE": "1"', script_source)
@@ -156,6 +157,7 @@ class A4BProfileParserTest(unittest.TestCase):
             self.assertIn(reason, metal_source)
         for op in (
             ".token_embedding",
+            ".attention_qkv_linear",
             ".kv_write",
             ".paged_attention",
             ".attention_output_linear",

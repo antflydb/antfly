@@ -910,7 +910,13 @@ pub const ShardedReader = struct {
     index: ShardedIndex,
     readers: std.StringHashMapUnmanaged(*MMapReader),
 
+    options: HeaderOptions,
+
     pub fn initAbsolute(allocator: std.mem.Allocator, index_path: []const u8) !*ShardedReader {
+        return initAbsoluteWithOptions(allocator, index_path, .{});
+    }
+
+    pub fn initAbsoluteWithOptions(allocator: std.mem.Allocator, index_path: []const u8, options: HeaderOptions) !*ShardedReader {
         const self = try allocator.create(ShardedReader);
         errdefer allocator.destroy(self);
 
@@ -923,6 +929,7 @@ pub const ShardedReader = struct {
         self.* = .{
             .allocator = allocator,
             .model_dir = model_dir,
+            .options = options,
             .index = try ShardedIndex.load(allocator, index_bytes),
             .readers = .{},
         };
@@ -956,7 +963,7 @@ pub const ShardedReader = struct {
 
         const reader = try self.allocator.create(MMapReader);
         errdefer self.allocator.destroy(reader);
-        reader.* = try MMapReader.openFileAbsolute(self.allocator, shard_path);
+        reader.* = try MMapReader.openFileAbsoluteWithOptions(self.allocator, shard_path, std.math.maxInt(usize), max_header_size, self.options);
         errdefer reader.deinit();
 
         const key = try self.allocator.dupe(u8, shard_name);

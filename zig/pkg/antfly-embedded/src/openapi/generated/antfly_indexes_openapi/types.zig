@@ -4938,10 +4938,22 @@ pub const EnrichmentContextDocument = struct {
     }
 };
 
-/// A filter (tracked live) or a ranked retrieval (a snapshot). Any ranking clause makes the whole query a public QueryRequest executed by the table's query engine, with `{"$source":"/pointer"}` bindings anywhere; `limit` (at most 1000) is then the member count, and paging (`offset`, `search_after`, `search_before`), `count`, `aggregations`, and a top-N `order_by` are rejected. Distributed tables refuse `semantic_search` (data servers have no query embedder); pass precomputed vectors in `embeddings` instead.
+/// A filter (tracked live) or a ranked retrieval (a snapshot), in the same stage shape as `/query`: `query` decides membership, `retrievers` rank (with `fusion`, `rerank`, `post_filter`, `graph`). Any ranking clause makes the whole query a public QueryRequest executed by the table's query engine, with `{"$source":"/pointer"}` bindings anywhere; `limit` (at most 1000) is then the member count, and paging (`offset`, `search_after`, `search_before`), `count`, `aggregations`, and a top-N `order_by` are rejected. Distributed tables refuse query text embedded at query time (a semantic retriever's `text`, or `semantic_search`; data servers have no query embedder); bind a precomputed vector instead. Omit `index` to select the only eligible embeddings index. `text` with `text_field` and `vector` with `vector_index` are v0.4 aliases for a single text or vector retriever.
 pub const EnrichmentContextQuery = struct {
     /// Table queried; omitted means the enrichment's own table.
     table: ?[]const u8 = null,
+    /// Membership, as `QueryRequest.query`. Alone it is the live filter (the same leaves as `filter_query`, its v0.4 alias; give one or the other); beside a ranking clause it filters the ranked retrieval without scoring.
+    query: ?std.json.ArrayHashMap(std.json.Value) = null,
+    /// Ranking clause: named retrievers (`QueryRequest.retrievers`), e.g. `{"body":{"text":{"query":{"match":{"field":"body","text":{"$source":"/q"}}}}}}` or `{"near":{"semantic":{"index":"emb","vector":{"$source":"/embedding"}}}}`.
+    retrievers: ?std.json.ArrayHashMap(std.json.Value) = null,
+    /// How several retrievers combine (`QueryRequest.fusion`).
+    fusion: ?std.json.ArrayHashMap(std.json.Value) = null,
+    /// Rerank stages (`QueryRequest.rerank`).
+    rerank: ?[]const std.json.ArrayHashMap(std.json.Value) = null,
+    /// Filter on ranked members (`QueryRequest.post_filter`).
+    post_filter: ?std.json.ArrayHashMap(std.json.Value) = null,
+    /// Graph operations in the stage shape (`QueryRequest.graph`); always a snapshot. A live traversal uses `graph_queries`.
+    graph: ?std.json.ArrayHashMap(std.json.Value) = null,
     /// An Antfly `filter_query` (Query shape): `bool` (`must`/`filter`/`should`/`must_not`/`minimum_should_match`, filter-context semantics), `conjuncts`, `disjuncts` (`min`), `match_all`, `match_none`, and leaves. Leaves evaluated by context resolution itself: `term`/`terms` (equality; at the top of the conjunction they form indexed subscriptions, at most one bound `terms` set), `range` (`gt`/`gte`/`lt`/`lte`), `numeric_range`/`term_range` (`min`/`max`/`inclusive_*`), `prefix`, `match` and `match_phrase` (pinned `antfly.context.simple.v1` analyzer: lowercase ASCII words; `operator` and|or), and `similar` (`{vector, threshold, metric: cosine|dot, dims, model}` over a vector stored in a document field). Every other row-decidable leaf (wildcard, regexp, fuzzy, date and IP ranges, geo, bool fields, `exists`, doc ids, `equals`/`contains`/`matches`) is lowered at admission into the storage engine's per-row filter and evaluated per changed row. Values are literals or typed bindings `{"$source":"/json/pointer"}` from the source document (in storage-evaluated leaves, string-valued positions only). Corpus-relative text queries (`query_string`, `multi_match`, analyzer-specific `match`) are rejected in a live filter; express them as a ranking clause (`full_text_search`) instead.
     filter_query: ?std.json.ArrayHashMap(std.json.Value) = null,
     /// Live filters only: top-N by a field (ties by key); `max_documents` is N. Invalidation tracks the current boundary.
@@ -4962,10 +4974,10 @@ pub const EnrichmentContextQuery = struct {
     sql: ?EnrichmentContextSql = null,
     /// Ranked queries: member count.
     limit: ?i64 = null,
-    /// Shorthand ranking clause: query text literal or `{"$source":"/pointer"}`, with `text_field`.
+    /// v0.4 alias for one text retriever: query text literal or `{"$source":"/pointer"}`, matched on `text_field` (every text field when omitted, as `/query`'s `text`).
     text: OpenApiOptionalNullable(std.json.Value) = .absent,
     text_field: ?[]const u8 = null,
-    /// Shorthand ranking clause: `{"$source":"/pointer"}` to a query vector in the dependent row, with `vector_index`.
+    /// v0.4 alias for one semantic retriever: `{"$source":"/pointer"}` to a query vector in the dependent row, searched in `vector_index`.
     vector: ?std.json.ArrayHashMap(std.json.Value) = null,
     vector_index: ?[]const u8 = null,
     k: ?i64 = null,
@@ -4973,6 +4985,12 @@ pub const EnrichmentContextQuery = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "table", "table", true },
+        .{ "query", "query", true },
+        .{ "retrievers", "retrievers", true },
+        .{ "fusion", "fusion", true },
+        .{ "rerank", "rerank", true },
+        .{ "post_filter", "post_filter", true },
+        .{ "graph", "graph", true },
         .{ "filter_query", "filter_query", true },
         .{ "order_by", "order_by", true },
         .{ "full_text_search", "full_text_search", true },
@@ -5005,6 +5023,30 @@ pub const EnrichmentContextQuery = struct {
         try jw.beginObject();
         if (self.table) |value| {
             try jw.objectField("table");
+            try jw.write(value);
+        }
+        if (self.query) |value| {
+            try jw.objectField("query");
+            try jw.write(value);
+        }
+        if (self.retrievers) |value| {
+            try jw.objectField("retrievers");
+            try jw.write(value);
+        }
+        if (self.fusion) |value| {
+            try jw.objectField("fusion");
+            try jw.write(value);
+        }
+        if (self.rerank) |value| {
+            try jw.objectField("rerank");
+            try jw.write(value);
+        }
+        if (self.post_filter) |value| {
+            try jw.objectField("post_filter");
+            try jw.write(value);
+        }
+        if (self.graph) |value| {
+            try jw.objectField("graph");
             try jw.write(value);
         }
         if (self.filter_query) |value| {

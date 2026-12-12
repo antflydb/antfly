@@ -19,6 +19,8 @@
 const std = @import("std");
 const buffer = @import("buffer.zig");
 const CudaContext = @import("context.zig").CudaContext;
+const match = @import("attention_match_pairs.zig");
+const Control = @import("../../execution_control.zig").InferenceExecutionControl;
 const metadata = @import("../../runtime/kv/hybrid_paged.zig");
 const KvStorage = @import("../../runtime/kv/storage.zig");
 
@@ -29,14 +31,12 @@ pub const Layout = metadata.Layout;
 pub const Config = metadata.BankConfig;
 pub const Visit = metadata.Visit;
 
-pub const Planes = struct {
-    key: DeviceBuffer,
-    value: DeviceBuffer,
-};
+pub const Planes = match.Planes;
 
 pub const StagedView = struct {
     planes: Planes,
     range: metadata.StagedRange,
+    position_offset: u32 = 0,
 };
 
 fn view(parent: DeviceBuffer, offset: usize, len: usize) DeviceBuffer {
@@ -49,6 +49,7 @@ const Bank = struct {
     device: DeviceBuffer,
     written: []bool,
     plane_bytes: usize,
+    shared: bool = false,
 
     fn init(allocator: std.mem.Allocator, ctx: *CudaContext, config: Config, group: Group) !Bank {
         const bytes = try config.deviceBytes(group);
@@ -81,7 +82,7 @@ const Bank = struct {
     }
 
     fn planes(self: *const Bank, slot: usize) Planes {
-        const offset = slot * 2 * self.plane_bytes;
+        const offset = if (self.shared) 0 else slot * 2 * self.plane_bytes;
         return .{
             .key = view(self.device, offset, self.plane_bytes),
             .value = view(self.device, offset + self.plane_bytes, self.plane_bytes),
@@ -126,6 +127,7 @@ pub const Cache = struct {
     sliding: Bank,
     row_bytes: usize,
     pending: ?Pending = null,
+    matching: ?match.Cache = null,
 
     pub fn init(self: *Cache, allocator: std.mem.Allocator, ctx: *CudaContext, config: Config) !void {
         const row_bytes = try config.rowBytes();
@@ -173,6 +175,30 @@ pub const Cache = struct {
         self.sequence.deinit();
         self.sliding.deinit(allocator, self.ctx);
         self.full.deinit(allocator, self.ctx);
+        if (self.matching) |*owner| owner.deinit();
+    }
+
+    pub fn compactFullHistory(self: *Cache, control: Control) !void {
+        const owner = if (self.matching) |*m| m else return;
+        // Full pages are private and allocated monotonically. Validate that the
+        // active logical prefix is physically contiguous before consuming it.
+        if (self.pending != null or owner.plan.prefix != self.committedTokens() or
+            owner.plan.planeBytes() != self.full.plane_bytes) return error.InvalidKvShape;
+        const pages = std.math.divCeil(usize, self.committedTokens(), self.sequence.layout.page_tokens) catch unreachable;
+        for (0..pages) |i| if (self.sequence.pageId(.full, i) != @as(u32, @intCast(i))) {
+            owner.deinit();
+            self.matching = null;
+            return;
+        };
+        for (0..self.full.written.len) |i| {
+            try control.check();
+            try owner.fit(@intCast(i), self.full.planes(i));
+        }
+        if (try owner.finish()) {
+            _ = try self.full.device.freeChecked(self.ctx);
+            if (owner.plan.mode != .snapkv) self.full.device = match.region(owner.workspace.ptr, owner.workspace.len);
+            self.full.shared = true;
+        }
     }
 
     pub fn committedTokens(self: *const Cache) usize {
@@ -183,7 +209,10 @@ pub const Cache = struct {
         return .{
             .full_pages = self.full.storage.hostPool().?.liveBlocks(),
             .sliding_pages = self.sliding.storage.hostPool().?.liveBlocks(),
-            .device_bytes = self.full.device.allocation_bytes + self.sliding.device.allocation_bytes,
+            .device_bytes = self.sliding.device.allocation_bytes + if (self.full.shared)
+                self.matching.?.retained_bytes + self.matching.?.workspace.allocation_bytes
+            else
+                self.full.device.allocation_bytes,
         };
     }
 
@@ -192,6 +221,23 @@ pub const Cache = struct {
             .full => &self.full,
             .sliding => &self.sliding,
         };
+    }
+
+    fn selectedHistory(self: *Cache, visit: Visit) ?*match.Cache {
+        if (visit.group == .full and self.full.shared and self.matching.?.plan.mode == .snapkv) return &self.matching.?;
+        return null;
+    }
+
+    fn writeView(self: *Cache, visit: Visit, append: *metadata.Append) !StagedView {
+        var range = try append.stagedRange(visit.group);
+        if (self.selectedHistory(visit)) |owner| {
+            const offset = owner.plan.removed();
+            range.visible_end -= offset;
+            range.page_count = (range.visible_end - 1) / range.page_tokens + 1;
+            range.physical_pages -= offset / range.page_tokens;
+            return .{ .range = range, .planes = owner.snapPlanes(visit.slot), .position_offset = offset };
+        }
+        return .{ .range = range, .planes = self.bank(visit.group).planes(visit.slot) };
     }
 
     pub fn prepareAppend(self: *Cache, rows: usize) !void {
@@ -211,7 +257,16 @@ pub const Cache = struct {
         const end = pending.append.next_tokens;
         const bytes = (end - start) * self.row_bytes;
         try buffer.validateRegions(3, .{ source.key, source.value, selected.device }, .{ bytes, bytes, selected.device.len }, .{ 2, 2, 2 }, 2);
+        if (self.selectedHistory(visit)) |owner| {
+            const dest = owner.snapPlanes(visit.slot);
+            try buffer.validateRegions(4, .{ source.key, source.value, dest.key, dest.value }, .{ bytes, bytes, dest.key.len, dest.value.len }, .{ 2, 2, 2, 2 }, 2);
+        }
         return .{ .pending = pending, .bank = selected, .start = start, .end = end };
+    }
+
+    fn fittedHistory(self: *Cache, visit: Visit) ?*match.Cache {
+        if (visit.group != .full or !self.full.shared or self.matching.?.plan.mode == .snapkv) return null;
+        return &self.matching.?;
     }
 
     /// Sources must stay live until the ordered batch is committed or aborted.
@@ -220,20 +275,30 @@ pub const Cache = struct {
         const write = try self.prepareWrite(visit, source);
         write.pending.submitted = true;
         errdefer write.pending.failed = true;
-        try self.copyRows(write.bank.planes(visit.slot), source, visit.group, write.start, write.end, &write.pending.append, .to_cache);
+        if (self.fittedHistory(visit)) |owner| {
+            try owner.append(visit.slot, source, @intCast(write.start), @intCast(write.end - write.start), 0);
+        } else if (write.bank.shared) {
+            const dest = try self.writeView(visit, &write.pending.append);
+            const offset = (write.start - dest.position_offset) * self.row_bytes;
+            const n = (write.end - write.start) * self.row_bytes;
+            try view(dest.planes.key, offset, n).copyFromDevice(self.ctx, source.key, n);
+            try view(dest.planes.value, offset, n).copyFromDevice(self.ctx, source.value, n);
+        } else try self.copyRows(write.bank.planes(visit.slot), source, visit.group, write.start, write.end, &write.pending.append, .to_cache);
         write.finish(visit.slot);
     }
 
     /// Scatter the entire staged suffix using this group's published page IDs.
     pub fn queueWriteWithPages(self: *Cache, visit: Visit, source: Planes, device_page_ids: DeviceBuffer, program: anytype) !StagedView {
         const write = try self.prepareWrite(visit, source);
-        const destination: StagedView = .{
-            .planes = write.bank.planes(visit.slot),
-            .range = try write.pending.append.stagedRange(visit.group),
-        };
+        const destination = try self.writeView(visit, &write.pending.append);
         write.pending.submitted = true;
         errdefer write.pending.failed = true;
-        try program.appendStaged(self.ctx, destination, device_page_ids, source, write.start, self.row_bytes);
+        if (self.fittedHistory(visit)) |owner| {
+            // Publish the packed suffix first, then expand it with the prefix
+            // into the same dense view used by attention.
+            try owner.append(visit.slot, source, @intCast(write.start), @intCast(write.end - write.start), 0);
+            try owner.expand(visit.slot, @intCast(write.end), 0);
+        } else try program.appendStaged(self.ctx, destination, device_page_ids, source, write.start - destination.position_offset, self.row_bytes);
         write.finish(visit.slot);
         return destination;
     }
@@ -260,6 +325,15 @@ pub const Cache = struct {
     pub fn stagedPageIds(self: *Cache, group: Group, page_ids: []u32) !usize {
         const pending = if (self.pending) |*value| value else return error.KvAppendMissing;
         if (pending.failed) return error.KvAppendFailed;
+        if (self.bank(group).shared) {
+            // Both packed SnapKV and the expanded fitting workspace are dense.
+            // Their row addresses are independent of recycled metadata page IDs.
+            const rows = pending.append.next_tokens - self.matching.?.plan.removed();
+            const count = (rows - 1) / self.sequence.layout.page_tokens + 1;
+            if (page_ids.len < count) return error.KvCapacityTooSmall;
+            for (page_ids[0..count], 0..) |*id, index| id.* = @intCast(index);
+            return count;
+        }
         return pending.append.stagedPageIds(group, page_ids);
     }
 
@@ -271,10 +345,11 @@ pub const Cache = struct {
         if (visit.slot >= selected.written.len) return error.InvalidKvRange;
         if (pending.failed) return error.KvAppendFailed;
         if (!selected.written[visit.slot]) return error.KvVisitNotWritten;
-        return .{
-            .planes = selected.planes(visit.slot),
-            .range = try pending.append.stagedRange(visit.group),
-        };
+        if (self.fittedHistory(visit)) |owner| {
+            errdefer pending.failed = true;
+            try owner.expand(visit.slot, @intCast(pending.append.next_tokens), 0);
+        }
+        return self.writeView(visit, &pending.append);
     }
 
     /// Bounds for capture. The replay kernels derive the live range and
@@ -287,6 +362,7 @@ pub const Cache = struct {
             return error.InvalidKvShape;
         const selected = self.bank(visit.group);
         if (visit.slot >= selected.written.len) return error.InvalidKvRange;
+        if (selected.shared) return error.InvalidKvShape;
         const last = end - 1;
         const start = if (visit.group == .sliding) last -| layout.window_tokens else 0;
         const first_page = start / layout.page_tokens;
@@ -330,6 +406,25 @@ pub const Cache = struct {
         if (visit.slot >= selected.written.len or start < oldest or end > available_end) return error.InvalidKvRange;
         const bytes = rows * self.row_bytes;
         try buffer.validateRegions(4, .{ self.full.device, self.sliding.device, destination.key, destination.value }, .{ self.full.device.len, self.sliding.device.len, bytes, bytes }, .{ 2, 2, 2, 2 }, 2);
+        if (selected.shared) {
+            if (rows == 0) return;
+            const owner = &self.matching.?;
+            var row = start;
+            const src = if (owner.plan.mode == .snapkv) blk: {
+                if (end > match.protected_rows) {
+                    if (start < match.protected_rows + 2 * owner.plan.pairs) return error.InvalidKvRange;
+                    row -= owner.plan.removed();
+                }
+                break :blk owner.snapPlanes(visit.slot);
+            } else blk: {
+                try owner.expand(visit.slot, @intCast(end), 0);
+                break :blk owner.planes();
+            };
+            try buffer.validateRegions(4, .{ src.key, src.value, destination.key, destination.value }, .{ src.key.len, src.value.len, bytes, bytes }, .{ 2, 2, 2, 2 }, 2);
+            try destination.key.copyFromDevice(self.ctx, view(src.key, row * self.row_bytes, bytes), bytes);
+            try destination.value.copyFromDevice(self.ctx, view(src.value, row * self.row_bytes, bytes), bytes);
+            return;
+        }
         try self.copyRows(selected.planes(visit.slot), destination, visit.group, start, end, append, .from_cache);
     }
 

@@ -81,7 +81,7 @@ inference-e2e-models: ## Prefetch the curated inference E2E model set with `antf
 # TLA+ Verification Commands
 # ====================================================================================
 
-.PHONY: generate generated-check tls-compat-check openapi-generate openapi-check mcp-schema-fragments-generate mcp-schema-fragments-check snowball-generate snowball-check sql-grammar-generate sql-grammar-check cabi-header-generate cabi-header-check license-headers license-check tla-tools tla-check tla-list tla-audit tla-clean tla-check-txn tla-check-split tla-check-snap tla-check-lsm tla-trace tla-trace-raft tla-trace-txn
+.PHONY: generate generated-check tls-compat-check openapi-generate openapi-check mcp-schema-fragments-generate mcp-schema-fragments-check snowball-generate snowball-check sql-grammar-generate sql-grammar-check cabi-header-generate cabi-header-check license-headers license-check tla-tools tla-check tla-list tla-audit tla-clean tla-check-txn tla-check-split tla-check-snap tla-check-lsm tla-check-quepaxa-round tla-check-quepaxa-slow-recovery tla-check-quepaxa-read tla-check-quepaxa-owner tla-check-quepaxa-placement tla-check-quepaxa-application tla-check-quepaxa-result tla-check-quepaxa-membership tla-check-quepaxa-split-placement tla-check-quepaxa-raft-handoff tla-check-quepaxa-to-raft tla-trace tla-trace-raft tla-trace-txn
 
 generate: engine-errors-generate openapi-generate snowball-generate sql-grammar-generate cabi-header-generate source-catalog-generate ## Regenerate checked-in generated sources.
 
@@ -196,6 +196,40 @@ ifndef TRACE_FILES
 	$(error TRACE_FILES is required)
 endif
 	@bash ../scripts/tla-check.sh $(TLA_CHECK_OPTS) trace $(TRACE_MODEL) $(TRACE_FILES)
+
+
+tla-check-quepaxa-round: tla-tools
+	@bash ../scripts/tla-check.sh run QuePaxaRound
+
+tla-check-quepaxa-slow-recovery: tla-tools
+	@bash ../scripts/tla-check.sh run QuePaxaSlowRecovery
+
+tla-check-quepaxa-read: tla-tools
+	@bash ../scripts/tla-check.sh run QuePaxaRead
+
+tla-check-quepaxa-owner: tla-tools
+	@bash ../scripts/tla-check.sh run QuePaxaJobOwner
+
+tla-check-quepaxa-placement: tla-tools
+	@bash ../scripts/tla-check.sh run QuePaxaAgentPlacement
+
+tla-check-quepaxa-application: tla-tools
+	@bash ../scripts/tla-check.sh run QuePaxaApplication
+
+tla-check-quepaxa-result: tla-tools
+	@bash ../scripts/tla-check.sh run QuePaxaResult
+
+tla-check-quepaxa-membership: tla-tools
+	@bash ../scripts/tla-check.sh run QuePaxaMembership
+
+tla-check-quepaxa-split-placement: tla-tools
+	@bash ../scripts/tla-check.sh run QuePaxaSplitPlacement
+
+tla-check-quepaxa-raft-handoff: tla-tools
+	@bash ../scripts/tla-check.sh run QuePaxaRaftHandoff
+
+tla-check-quepaxa-to-raft: tla-tools
+	@bash ../scripts/tla-check.sh run QuePaxaToRaft
 
 tla-trace-raft: tla-tools ## Segment and validate live raft traces against Traceetcdraft: TRACE_FILES=...
 ifndef TRACE_FILES

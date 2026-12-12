@@ -25,6 +25,27 @@ from conftest import finish_create_table
 from helpers import PhaseTimings
 
 
+def _instant(value):
+    """One spelling for an instant, whichever side produced it.
+
+    `/sql` renders timestamptz as PostgreSQL text (`2026-11-06 12:00:00+00`),
+    the same text pgwire returns; `/query` buckets and fixtures use RFC 3339.
+    """
+    from datetime import UTC, datetime
+
+    if not isinstance(value, str):
+        return value
+    text = value.replace("Z", "+00:00")
+    if len(text) >= 3 and text[-3] in "+-" and text[-2:].isdigit():
+        text += ":00"
+    head, _, rest = text.partition(".")
+    if rest:
+        digits = len(rest) - len(rest.lstrip("0123456789"))
+        text = f"{head}.{rest[: min(digits, 6)]}{rest[digits:]}"
+    parsed = datetime.fromisoformat(text.replace(" ", "T", 1)).astimezone(UTC)
+    return parsed.isoformat().replace("+00:00", "Z")
+
+
 def _schema():
     return {
         "default_type": "reading",
@@ -174,17 +195,19 @@ def test_time_series_fixed_buckets_and_algebraic_corrections(stateful_api, shard
             "order_by": [{"field": "observed_at", "desc": True}],
             "limit": 1,
             "profile": True,
-            "filter_query": {
-                "conjuncts": [
-                    {"field": "device_id", "equals": "sensor"},
-                    {
-                        "field": "observed_at",
-                        "start": "2026-11-06T12:00:00Z",
-                        "end": "2026-11-06T13:00:00Z",
-                        "inclusive_start": True,
-                        "inclusive_end": False,
-                    },
-                ]
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"field": "device_id", "equals": "sensor"},
+                        {
+                            "field": "observed_at",
+                            "start": "2026-11-06T12:00:00Z",
+                            "end": "2026-11-06T13:00:00Z",
+                            "inclusive_start": True,
+                            "inclusive_end": False,
+                        },
+                    ]
+                }
             },
         }
         result = api.query_table(name, read)
@@ -249,12 +272,18 @@ def test_sorted_time_range_preflight_and_bidirectional_pages(stateful_api, shard
         "order_by": [{"field": "observed_at", "desc": True}],
         "limit": 1,
         "profile": True,
-        "filter_query": {
-            "field": "observed_at",
-            "start": "2026-11-06T12:00:00Z",
-            "end": "2026-11-06T13:00:00Z",
-            "inclusive_start": True,
-            "inclusive_end": False,
+        "query": {
+            "bool": {
+                "filter": [
+                    {
+                        "field": "observed_at",
+                        "start": "2026-11-06T12:00:00Z",
+                        "end": "2026-11-06T13:00:00Z",
+                        "inclusive_start": True,
+                        "inclusive_end": False,
+                    }
+                ]
+            }
         },
     }
 
@@ -493,7 +522,7 @@ def test_sdk_preset_grouped_materializations(stateful_api, shards):
     )
     # Non-aligned source predicates cannot be answered by whole stored buckets.
     unaligned = copy.deepcopy(fixture["query"])
-    unaligned["filter_query"]["conjuncts"][0]["start"] = "2026-11-06T12:00:01Z"
+    unaligned["query"]["bool"]["filter"][0]["start"] = "2026-11-06T12:00:01Z"
     unaligned["aggregations"]["series"]["sub_aggregations"]["points"]["date_bounds"][
         "start"
     ] = "2026-11-06T12:00:01Z"
@@ -505,9 +534,7 @@ def test_sdk_preset_grouped_materializations(stateful_api, shards):
     # Extra unfiltered dimensions can omit source documents, so exact scanning
     # must retain the source time predicate after declining the temporal plan.
     unfiltered = copy.deepcopy(fixture["query"])
-    unfiltered["filter_query"]["conjuncts"] = unfiltered["filter_query"]["conjuncts"][
-        :1
-    ]
+    unfiltered["query"]["bool"]["filter"] = unfiltered["query"]["bool"]["filter"][:1]
     scan, indexed = [run(name, unfiltered) for name in names]
     assert indexed["aggregations"] == scan["aggregations"]
     assert indexed["profile"].get("aggregation_execution") != "materialized_temporal", (
@@ -624,7 +651,7 @@ def test_signed_origin_and_bounded_nesting_rejection(stateful_api):
             "statement": f"SELECT date_bin('5m', observed_at, '1970-01-01T00:02:00Z'::datetime) FROM \"{name}\""
         },
     )
-    assert str(sql["rows"][0][0]).startswith("1969-12-31T23:57:00"), sql
+    assert _instant(sql["rows"][0][0]) == "1969-12-31T23:57:00Z", sql
     nested = copy.deepcopy(histogram)
     nested["sub_aggregations"] = {"nested": histogram}
     rejected = api._request(
@@ -917,10 +944,9 @@ def test_sdk_generated_sql_matches_group_selection_and_measurements(stateful_api
         assert sql_response.status_code == 200, (case["name"], sql, sql_response.text)
         answer = sql_response.json()
         actual = answer["rows"]
-        # SQL datetime output retains nine fraction digits; normalize only keys.
         key_position = len(case["options"]["groupBy"])
         for row in actual:
-            row[key_position] = row[key_position].replace(".000000000Z", "Z")
+            row[key_position] = _instant(row[key_position])
             row[-1] = int(row[-1])  # SQL bigint counts use lossless decimal strings.
         assert actual == expected, (case["name"], actual, expected)
         assert len({tuple(row[:key_position]) for row in actual}) == 2
@@ -995,7 +1021,7 @@ def test_sdk_retention_preset_lifecycle(stateful_api, shards):
     api.batch_write(name, inserts=documents, sync_level="full_index")
     query = copy.deepcopy(fixture["query"])
     query["table"] = name
-    query["filter_query"]["conjuncts"][0].update(
+    query["query"]["bool"]["filter"][0].update(
         start=stamp(start), end=stamp(start + timedelta(minutes=5))
     )
     histogram = query["aggregations"]["series"]["sub_aggregations"]["points"]
@@ -1160,7 +1186,7 @@ def test_sdk_nested_sql_and_json_paths_agree(stateful_api, shards):
     assert response.status_code == 200, response.text
     actual = response.json()["rows"]
     for row in actual:
-        row[2] = row[2].replace(".000000000Z", "Z")
+        row[2] = _instant(row[2])
         row[-1] = int(row[-1])
     assert actual == expected
 
@@ -1250,7 +1276,7 @@ def test_retention_accepts_and_expires_signed_historical_readings(stateful_api, 
         request = copy.deepcopy(fixture["query"])
         request["table"] = name
         bounds = {"start": "1969-12-31T23:55:00Z", "end": "1970-01-01T00:05:00Z"}
-        request["filter_query"]["conjuncts"][0].update(bounds)
+        request["query"]["bool"]["filter"][0].update(bounds)
         request["aggregations"]["series"]["sub_aggregations"]["points"][
             "date_bounds"
         ] = bounds
@@ -1304,17 +1330,19 @@ def test_ordered_series_repeated_first_pages_keep_their_captured_rows(stateful_a
         "limit": 1,
         "profile": True,
         "order_by": [{"field": "observed_at", "desc": True}],
-        "filter_query": {
-            "conjuncts": [
-                {"field": "device_id", "equals": "sensor"},
-                {
-                    "field": "observed_at",
-                    "start": "2026-11-06T12:00:00Z",
-                    "end": "2026-11-06T13:00:00Z",
-                    "inclusive_start": True,
-                    "inclusive_end": False,
-                },
-            ]
+        "query": {
+            "bool": {
+                "filter": [
+                    {"field": "device_id", "equals": "sensor"},
+                    {
+                        "field": "observed_at",
+                        "start": "2026-11-06T12:00:00Z",
+                        "end": "2026-11-06T13:00:00Z",
+                        "inclusive_start": True,
+                        "inclusive_end": False,
+                    },
+                ]
+            }
         },
     }
     heads = []
@@ -1406,4 +1434,15 @@ def test_sdk_sql_output_aliases_are_unique_and_preserve_results(stateful_api):
         names = [column["name"] for column in result["columns"]]
         assert names == case["columns"], (case["name"], result)
         assert len(set(names)) == len(names), (case["name"], result)
-        assert result["rows"] == case["rows"], (case["name"], result)
+        instants = [column["type"] == "datetime" for column in result["columns"]]
+
+        def spelled(rows):
+            return [
+                [
+                    _instant(cell) if instant else cell
+                    for cell, instant in zip(row, instants)
+                ]
+                for row in rows
+            ]
+
+        assert spelled(result["rows"]) == spelled(case["rows"]), (case["name"], result)

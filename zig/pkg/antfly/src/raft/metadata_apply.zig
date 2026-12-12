@@ -17,7 +17,7 @@ const std = @import("std");
 const catalog = @import("storage/catalog.zig");
 const metadata = @import("../metadata/domain.zig");
 const metadata_view = @import("metadata_view.zig");
-const peer_resolver = @import("peer_resolver.zig");
+const peer_resolver = @import("../replication/peer_resolver.zig");
 const runtime_loop = @import("runtime_loop.zig");
 
 pub const AppliedMetadataChange = union(enum) {

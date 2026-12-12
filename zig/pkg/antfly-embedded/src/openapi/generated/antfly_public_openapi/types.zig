@@ -5990,6 +5990,10 @@ pub const GlobalStatefulQueryRequest = struct {
     table: ?[]const u8 = null,
     /// Canonical public query AST. Prefer this field for new clients. Boolean clauses are normalized before planning: - `bool.must` is scoring query input. - `bool.filter` is non-scoring query input. - `bool.must_not` is non-scoring exclusion query input. Filter branches accept the same query variants as `filter_query` and `exclusion_query`. Structured clauses use the native document-value path; text clauses are resolved through the text index before scoring.
     query: ?std.json.Value = null,
+    /// Shorthand for one text retriever named `text` matching every text field: `{"text": "raft snapshots"}` is `{"retrievers": {"text": {"text": {"query": {"match": {"field": "_all", "text": "raft snapshots"}}}}}}`. May not be combined with `retrievers`; with `vector`, the two lists are fused like any two retrievers. To scope a field or name an index, use the `retrievers` form.
+    text: ?[]const u8 = null,
+    /// Shorthand for one semantic retriever named `vector` over the table's only embeddings index of the vector's dimension (400 `semantic_index_required` when none fits, `ambiguous_semantic_index` when several do). May not be combined with `retrievers`; to name the index, use the `retrievers` form.
+    vector: ?[]const f64 = null,
     /// Named ranked sources. Each retriever produces one ranked list; with several, `fusion` combines them. When retrievers are present, `query` decides membership only and never scores. Replaces `full_text_search`, `full_text_index`, `semantic_search`, `embeddings`, `indexes`, `embedding_template`, `search_effort`, `distance_under`, `distance_over` and `graph_metric`, which remain accepted as aliases through v0.4 but may not be combined with `retrievers`. Graph operations reference a retriever's list as `$retrievers.<name>`.
     retrievers: ?std.json.ArrayHashMap(QueryRetriever) = null,
     fusion: ?QueryFusion = null,
@@ -6063,12 +6067,12 @@ pub const GlobalStatefulQueryRequest = struct {
     graph_queries: ?antfly_indexes_openapi.GraphQueries = null,
     /// Optional result pruning configuration to filter low-relevance results. Pruning helps detect "elbows" in score distributions and removes results that are significantly worse than top matches. It runs once on globally merged results, after optional reranking and before the final offset/limit page is selected. Embedded storage queries (Antfly Lite and the C API) reject `pruner`. **Common patterns:** - RAG queries: Use `max_score_gap_percent: 30` to stop at quality drop-offs - Strict matching: Use `min_score_ratio: 0.7` for high-quality results only - Combine both for best results Example: ```json { "min_score_ratio": 0.5, "max_score_gap_percent": 25.0, "min_absolute_score": 0.3 } ```
     pruner: ?antfly_indexes_openapi.Pruner = null,
-    /// Cross-table join configuration for combining results from multiple tables. Joins allow you to enrich query results with data from related tables, similar to SQL JOINs but optimized for distributed execution. **Join Types:** - `inner`: Only return rows that have matches in both tables - `left`: Return all rows from the primary table, with NULL for non-matching right rows - `right`: Return all rows from the joined table, with NULL for non-matching left rows **Join Strategies** (auto-selected based on table sizes): - `broadcast`: Small table broadcast to all shards (best for dimension tables < 10MB) - `index_lookup`: Batch key lookups using indexes (best for selective joins) - `shuffle`: Hash-partition both tables (best for large-large joins) **Example - Enrich orders with customer data:** ```json { "table": "orders", "full_text_search": {"query": "status:pending"}, "join": { "right_table": "customers", "join_type": "inner", "on": { "left_field": "customer_id", "right_field": "id" }, "right_filters": { "filter_query": {"query": "tier:premium"} } }, "fields": ["order_id", "amount", "customers.name", "customers.email"] } ``` **Multi-way joins** (nested): ```json { "table": "orders", "join": { "right_table": "customers", "on": {"left_field": "customer_id", "right_field": "id"}, "nested_join": { "right_table": "addresses", "on": {"left_field": "customers.address_id", "right_field": "id"} } } } ``` **Performance Tips:** - Filter the driving table first to reduce join input size - Put the smaller table on the right side for broadcast joins - Use indexed fields in join conditions for index_lookup strategy - Limit result fields to reduce data transfer
+    /// Cross-table join configuration for combining results from multiple tables. Joins allow you to enrich query results with data from related tables, similar to SQL JOINs but optimized for distributed execution. **Join Types:** - `inner`: Only return rows that have matches in both tables - `left`: Return all rows from the primary table, with NULL for non-matching right rows - `right`: Return all rows from the joined table, with NULL for non-matching left rows **Join Strategies** (auto-selected based on table sizes): - `broadcast`: Small table broadcast to all shards (best for dimension tables < 10MB) - `index_lookup`: Batch key lookups using indexes (best for selective joins) - `shuffle`: Hash-partition both tables (best for large-large joins) **Example - Enrich orders with customer data:** ```json { "table": "orders", "query": {"term": {"field": "status", "value": "pending"}}, "join": { "right_table": "customers", "join_type": "inner", "on": { "left_field": "customer_id", "right_field": "id" }, "right_filters": { "query": {"term": {"field": "tier", "value": "premium"}} } }, "fields": ["order_id", "amount", "customers.name", "customers.email"] } ``` **Multi-way joins** (nested): ```json { "table": "orders", "join": { "right_table": "customers", "on": {"left_field": "customer_id", "right_field": "id"}, "nested_join": { "right_table": "addresses", "on": {"left_field": "customers.address_id", "right_field": "id"} } } } ``` **Performance Tips:** - Filter the driving table first to reduce join input size - Put the smaller table on the right side for broadcast joins - Use indexed fields in join conditions for index_lookup strategy - Limit result fields to reduce data transfer
     join: ?JoinClause = null,
-    /// Map of table name to foreign data source configuration for query-time federated access. When a table name referenced in this query (or in a join's `right_table`) appears as a key here, the query is routed to the external database instead of Antfly shards. This enables joining Antfly search results with structured relational data (customer records, product catalogs, etc.) without ingesting that data into Antfly. **Supported operations on foreign tables:** filter_query, filter_prefix, field selection, order_by, limit/offset, joins (including nested joins and joins between two foreign tables), and the `stats`, `terms`, `count`, `sum`, `avg`, `min`, and `max` aggregations, which run as SQL in PostgreSQL. Other aggregation types and sub-aggregations return 422. **Not supported when the foreign table drives the query:** full_text_search, semantic_search, graph_queries, reranker, search_after. **Example - Join Antfly products with Postgres customers:** ```json { "table": "products", "full_text_search": {"query": "category:electronics"}, "join": { "right_table": "pg_customers", "on": {"left_field": "customer_id", "right_field": "id"} }, "foreign_sources": { "pg_customers": { "type": "postgres", "dsn": "${secret:pg_dsn}", "postgres_table": "customers" } } } ```
+    /// Map of table name to foreign data source configuration for query-time federated access. When a table name referenced in this query (or in a join's `right_table`) appears as a key here, the query is routed to the external database instead of Antfly shards. This enables joining Antfly search results with structured relational data (customer records, product catalogs, etc.) without ingesting that data into Antfly. **Supported operations on foreign tables:** `query` (membership; also the v0.4 `filter_query` alias), filter_prefix, field selection, order_by, limit/offset, joins (including nested joins and joins between two foreign tables), and the `stats`, `terms`, `count`, `sum`, `avg`, `min`, and `max` aggregations, which run as SQL in PostgreSQL. Other aggregation types and sub-aggregations return 422. **Not supported when the foreign table drives the query:** `retrievers` and the other ranking stages (`fusion`, `rerank`), `graph`, search_after. **Example - Join Antfly products with Postgres customers:** ```json { "table": "products", "query": {"term": {"field": "category", "value": "electronics"}}, "join": { "right_table": "pg_customers", "on": {"left_field": "customer_id", "right_field": "id"} }, "foreign_sources": { "pg_customers": { "type": "postgres", "dsn": "${secret:pg_dsn}", "postgres_table": "customers" } } } ```
     foreign_sources: ?std.json.ArrayHashMap(ForeignSource) = null,
     source: ?ComposedQuerySource = null,
-    /// Explicit reciprocal rank scoring across source lists after visibility resolution. Required for score ordering; shared corpus BM25 is not implemented. Constant 60, equal source weights.
+    /// Explicit reciprocal rank scoring across source lists after visibility resolution, with constant 60 and equal source weights. Alias of `fusion.sources` with method rrf, which also takes per-source weights; the two may not be combined. Shared corpus BM25 is not implemented.
     source_ranking: ?[]const u8 = null,
     /// Opaque composed continuation retaining per-leaf native generations or archive publications and accepted WAL cuts for the configured retention period from their creation (default five minutes; maximum one hour). Publication and restart preserve the cut. Authorization, policy, recipe, source and table incarnation changes invalidate it. Leaf search_after/search_before tuples are unsupported.
     source_cursor: ?[]const u8 = null,
@@ -6082,6 +6086,8 @@ pub const GlobalStatefulQueryRequest = struct {
         .{ "table_target", "table_target", true },
         .{ "table", "table", true },
         .{ "query", "query", true },
+        .{ "text", "text", true },
+        .{ "vector", "vector", true },
         .{ "retrievers", "retrievers", true },
         .{ "fusion", "fusion", true },
         .{ "rerank", "rerank", true },
@@ -6163,6 +6169,14 @@ pub const GlobalStatefulQueryRequest = struct {
         }
         if (self.query) |value| {
             try jw.objectField("query");
+            try jw.write(value);
+        }
+        if (self.text) |value| {
+            try jw.objectField("text");
+            try jw.write(value);
+        }
+        if (self.vector) |value| {
+            try jw.objectField("vector");
             try jw.write(value);
         }
         if (self.retrievers) |value| {
@@ -8045,7 +8059,9 @@ pub const JoinCondition = struct {
 
 /// Filters to apply to a table before joining.
 pub const JoinFilters = struct {
-    /// Antfly query to filter rows before joining.
+    /// Structured query deciding which right-table rows join, in the same form as `QueryRequest.query`. It filters without scoring; `bool.must_not` clauses are not supported here.
+    query: ?std.json.Value = null,
+    /// Antfly query to filter rows before joining. Prefer `query`.
     filter_query: ?RawQuery = null,
     /// Key prefix filter for the table, as literal key text.
     filter_prefix: ?[]const u8 = null,
@@ -8054,6 +8070,7 @@ pub const JoinFilters = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "query", "query", true },
         .{ "filter_query", "filter_query", true },
         .{ "filter_prefix", "filter_prefix", true },
         .{ "limit", "limit", true },
@@ -8069,6 +8086,10 @@ pub const JoinFilters = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.query) |value| {
+            try jw.objectField("query");
+            try jw.write(value);
+        }
         if (self.filter_query) |value| {
             try jw.objectField("filter_query");
             try jw.write(value);
@@ -9858,6 +9879,8 @@ pub const QueryDependencyError = struct {
     message: []const u8,
     /// The index the request named that the table does not declare (`index_not_found` only).
     index: ?[]const u8 = null,
+    /// The indexes a retriever without `index` could use (`ambiguous_semantic_index` and `ambiguous_text_index`); name one.
+    candidates: ?[]const []const u8 = null,
     retryable: bool,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -9865,6 +9888,7 @@ pub const QueryDependencyError = struct {
         .{ "code", "code", false },
         .{ "message", "message", false },
         .{ "index", "index", true },
+        .{ "candidates", "candidates", true },
         .{ "retryable", "retryable", false },
     };
 
@@ -9884,6 +9908,10 @@ pub const QueryDependencyError = struct {
         try jw.write(self.message);
         if (self.index) |value| {
             try jw.objectField("index");
+            try jw.write(value);
+        }
+        if (self.candidates) |value| {
+            try jw.objectField("candidates");
             try jw.write(value);
         }
         try jw.objectField("retryable");
@@ -10083,6 +10111,7 @@ pub const QueryFusion = struct {
     window_size: ?i64 = null,
     /// Weights keyed by retriever name; unspecified retrievers weigh 1.0.
     weights: ?std.json.ArrayHashMap(f64) = null,
+    sources: ?QuerySourceFusion = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -10090,6 +10119,7 @@ pub const QueryFusion = struct {
         .{ "k", "k", true },
         .{ "window_size", "window_size", true },
         .{ "weights", "weights", true },
+        .{ "sources", "sources", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -10119,6 +10149,10 @@ pub const QueryFusion = struct {
         }
         if (self.weights) |value| {
             try jw.objectField("weights");
+            try jw.write(value);
+        }
+        if (self.sources) |value| {
+            try jw.objectField("sources");
             try jw.write(value);
         }
         try jw.endObject();
@@ -10590,6 +10624,10 @@ pub const QueryRequest = struct {
     table: ?[]const u8 = null,
     /// Canonical public query AST. Prefer this field for new clients. Boolean clauses are normalized before planning: - `bool.must` is scoring query input. - `bool.filter` is non-scoring query input. - `bool.must_not` is non-scoring exclusion query input. Filter branches accept the same query variants as `filter_query` and `exclusion_query`. Structured clauses use the native document-value path; text clauses are resolved through the text index before scoring.
     query: ?std.json.Value = null,
+    /// Shorthand for one text retriever named `text` matching every text field: `{"text": "raft snapshots"}` is `{"retrievers": {"text": {"text": {"query": {"match": {"field": "_all", "text": "raft snapshots"}}}}}}`. May not be combined with `retrievers`; with `vector`, the two lists are fused like any two retrievers. To scope a field or name an index, use the `retrievers` form.
+    text: ?[]const u8 = null,
+    /// Shorthand for one semantic retriever named `vector` over the table's only embeddings index of the vector's dimension (400 `semantic_index_required` when none fits, `ambiguous_semantic_index` when several do). May not be combined with `retrievers`; to name the index, use the `retrievers` form.
+    vector: ?[]const f64 = null,
     /// Named ranked sources. Each retriever produces one ranked list; with several, `fusion` combines them. When retrievers are present, `query` decides membership only and never scores. Replaces `full_text_search`, `full_text_index`, `semantic_search`, `embeddings`, `indexes`, `embedding_template`, `search_effort`, `distance_under`, `distance_over` and `graph_metric`, which remain accepted as aliases through v0.4 but may not be combined with `retrievers`. Graph operations reference a retriever's list as `$retrievers.<name>`.
     retrievers: ?std.json.ArrayHashMap(QueryRetriever) = null,
     fusion: ?QueryFusion = null,
@@ -10663,9 +10701,9 @@ pub const QueryRequest = struct {
     graph_queries: ?antfly_indexes_openapi.GraphQueries = null,
     /// Optional result pruning configuration to filter low-relevance results. Pruning helps detect "elbows" in score distributions and removes results that are significantly worse than top matches. It runs once on globally merged results, after optional reranking and before the final offset/limit page is selected. Embedded storage queries (Antfly Lite and the C API) reject `pruner`. **Common patterns:** - RAG queries: Use `max_score_gap_percent: 30` to stop at quality drop-offs - Strict matching: Use `min_score_ratio: 0.7` for high-quality results only - Combine both for best results Example: ```json { "min_score_ratio": 0.5, "max_score_gap_percent": 25.0, "min_absolute_score": 0.3 } ```
     pruner: ?antfly_indexes_openapi.Pruner = null,
-    /// Cross-table join configuration for combining results from multiple tables. Joins allow you to enrich query results with data from related tables, similar to SQL JOINs but optimized for distributed execution. **Join Types:** - `inner`: Only return rows that have matches in both tables - `left`: Return all rows from the primary table, with NULL for non-matching right rows - `right`: Return all rows from the joined table, with NULL for non-matching left rows **Join Strategies** (auto-selected based on table sizes): - `broadcast`: Small table broadcast to all shards (best for dimension tables < 10MB) - `index_lookup`: Batch key lookups using indexes (best for selective joins) - `shuffle`: Hash-partition both tables (best for large-large joins) **Example - Enrich orders with customer data:** ```json { "table": "orders", "full_text_search": {"query": "status:pending"}, "join": { "right_table": "customers", "join_type": "inner", "on": { "left_field": "customer_id", "right_field": "id" }, "right_filters": { "filter_query": {"query": "tier:premium"} } }, "fields": ["order_id", "amount", "customers.name", "customers.email"] } ``` **Multi-way joins** (nested): ```json { "table": "orders", "join": { "right_table": "customers", "on": {"left_field": "customer_id", "right_field": "id"}, "nested_join": { "right_table": "addresses", "on": {"left_field": "customers.address_id", "right_field": "id"} } } } ``` **Performance Tips:** - Filter the driving table first to reduce join input size - Put the smaller table on the right side for broadcast joins - Use indexed fields in join conditions for index_lookup strategy - Limit result fields to reduce data transfer
+    /// Cross-table join configuration for combining results from multiple tables. Joins allow you to enrich query results with data from related tables, similar to SQL JOINs but optimized for distributed execution. **Join Types:** - `inner`: Only return rows that have matches in both tables - `left`: Return all rows from the primary table, with NULL for non-matching right rows - `right`: Return all rows from the joined table, with NULL for non-matching left rows **Join Strategies** (auto-selected based on table sizes): - `broadcast`: Small table broadcast to all shards (best for dimension tables < 10MB) - `index_lookup`: Batch key lookups using indexes (best for selective joins) - `shuffle`: Hash-partition both tables (best for large-large joins) **Example - Enrich orders with customer data:** ```json { "table": "orders", "query": {"term": {"field": "status", "value": "pending"}}, "join": { "right_table": "customers", "join_type": "inner", "on": { "left_field": "customer_id", "right_field": "id" }, "right_filters": { "query": {"term": {"field": "tier", "value": "premium"}} } }, "fields": ["order_id", "amount", "customers.name", "customers.email"] } ``` **Multi-way joins** (nested): ```json { "table": "orders", "join": { "right_table": "customers", "on": {"left_field": "customer_id", "right_field": "id"}, "nested_join": { "right_table": "addresses", "on": {"left_field": "customers.address_id", "right_field": "id"} } } } ``` **Performance Tips:** - Filter the driving table first to reduce join input size - Put the smaller table on the right side for broadcast joins - Use indexed fields in join conditions for index_lookup strategy - Limit result fields to reduce data transfer
     join: ?JoinClause = null,
-    /// Map of table name to foreign data source configuration for query-time federated access. When a table name referenced in this query (or in a join's `right_table`) appears as a key here, the query is routed to the external database instead of Antfly shards. This enables joining Antfly search results with structured relational data (customer records, product catalogs, etc.) without ingesting that data into Antfly. **Supported operations on foreign tables:** filter_query, filter_prefix, field selection, order_by, limit/offset, joins (including nested joins and joins between two foreign tables), and the `stats`, `terms`, `count`, `sum`, `avg`, `min`, and `max` aggregations, which run as SQL in PostgreSQL. Other aggregation types and sub-aggregations return 422. **Not supported when the foreign table drives the query:** full_text_search, semantic_search, graph_queries, reranker, search_after. **Example - Join Antfly products with Postgres customers:** ```json { "table": "products", "full_text_search": {"query": "category:electronics"}, "join": { "right_table": "pg_customers", "on": {"left_field": "customer_id", "right_field": "id"} }, "foreign_sources": { "pg_customers": { "type": "postgres", "dsn": "${secret:pg_dsn}", "postgres_table": "customers" } } } ```
+    /// Map of table name to foreign data source configuration for query-time federated access. When a table name referenced in this query (or in a join's `right_table`) appears as a key here, the query is routed to the external database instead of Antfly shards. This enables joining Antfly search results with structured relational data (customer records, product catalogs, etc.) without ingesting that data into Antfly. **Supported operations on foreign tables:** `query` (membership; also the v0.4 `filter_query` alias), filter_prefix, field selection, order_by, limit/offset, joins (including nested joins and joins between two foreign tables), and the `stats`, `terms`, `count`, `sum`, `avg`, `min`, and `max` aggregations, which run as SQL in PostgreSQL. Other aggregation types and sub-aggregations return 422. **Not supported when the foreign table drives the query:** `retrievers` and the other ranking stages (`fusion`, `rerank`), `graph`, search_after. **Example - Join Antfly products with Postgres customers:** ```json { "table": "products", "query": {"term": {"field": "category", "value": "electronics"}}, "join": { "right_table": "pg_customers", "on": {"left_field": "customer_id", "right_field": "id"} }, "foreign_sources": { "pg_customers": { "type": "postgres", "dsn": "${secret:pg_dsn}", "postgres_table": "customers" } } } ```
     foreign_sources: ?std.json.ArrayHashMap(ForeignSource) = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -10677,6 +10715,8 @@ pub const QueryRequest = struct {
         .{ "table_target", "table_target", true },
         .{ "table", "table", true },
         .{ "query", "query", true },
+        .{ "text", "text", true },
+        .{ "vector", "vector", true },
         .{ "retrievers", "retrievers", true },
         .{ "fusion", "fusion", true },
         .{ "rerank", "rerank", true },
@@ -10755,6 +10795,14 @@ pub const QueryRequest = struct {
         }
         if (self.query) |value| {
             try jw.objectField("query");
+            try jw.write(value);
+        }
+        if (self.text) |value| {
+            try jw.objectField("text");
+            try jw.write(value);
+        }
+        if (self.vector) |value| {
+            try jw.objectField("vector");
             try jw.write(value);
         }
         if (self.retrievers) |value| {
@@ -10942,7 +10990,7 @@ pub const QueryRequest = struct {
     }
 };
 
-/// Exactly one of `graph_metric`, `model` or `evaluate`.
+/// Exactly one of `graph_metric`, `model` or `evaluate`. Stages run in list order and each one's `candidate_count` is its window: the first stage's window is the retrieval window, and each later stage reranks the top `candidate_count` of the previous stage's output, dropping the rest. A first stage without `candidate_count` covers what the stages after it need (a model before `evaluate` orders every evaluated candidate); a later one reranks everything its predecessor kept. A later stage whose `candidate_count` exceeds its predecessor's window is rejected, so a cascade such as `[{"evaluate": {"candidate_count": 100, ...}}, {"model": {"candidate_count": 20}}]` is always explicit.
 pub const QueryRerankStage = struct {
     graph_metric: ?antfly_indexes_openapi.GraphMetricRerank = null,
     model: ?antfly_reranking_openapi.RerankerConfig = null,
@@ -11256,7 +11304,7 @@ pub const QueryRetriever = struct {
     text: ?TextRetriever = null,
     semantic: ?SemanticRetriever = null,
     graph_metric: ?antfly_indexes_openapi.GraphMetricQuery = null,
-    /// Ranked traversal: GraphTraversal fields plus `index`. `start` must be `{"result_ref": "$retrievers.<name>", "limit": n}` naming another retriever, including another traversal (cycles are rejected). Each reached node scores 1 / (1 + path distance), the hop count for unweighted traversals, and the list fuses with the others. Nodes keep the request's `query` membership filter; nodes in other tables are dropped. On a multi-shard table the coordinator runs it across every shard from the global list and fuses once.
+    /// Ranked traversal: GraphTraversal fields plus `index`. `start` must be `{"result_ref": "$retrievers.<name>", "limit": n}` naming another retriever, including another traversal (cycles are rejected). `score` orders the list, which then fuses with the others: `path_cost` (the default, 1 / (1 + path distance), the hop count for unweighted traversals), `inverse_depth` (1 / (1 + hops)), or `{"expression": ...}`, a pure computed value over `_traverse.depth`, `_traverse.path_cost`, `_traverse.edge_weight` (the edge that reached the node) and `_traverse.seed_score` (the score of the start node it came from), for example `{"expression": {"divide": [{"field": "_traverse.seed_score"}, {"add": [{"literal": 1}, {"field": "_traverse.depth"}]}]}}`. `edge_weight` and `seed_score` need `include_paths: true` and are null without it; an expression that yields null scores 0. Nodes keep the request's `query` membership filter; nodes in other tables are dropped. On a multi-shard table the coordinator runs it across every shard from the global list and fuses once.
     traverse: ?std.json.Value = null,
     /// Structured predicate that restricts this retriever's list only, on top of `query`. Text and semantic retrievers accept it; graph metric and traverse retrievers reject it. Clauses that need a text index (`match`, `query_string`) are rejected.
     filter: ?std.json.Value = null,
@@ -11335,6 +11383,40 @@ pub const QueryScoreDetails = struct {
     }
 };
 
+/// Global queries over composed `source` lists only. Each source table fuses its own retrievers with the rest of `fusion` and keeps its own ranking, because a retriever names that table's index and its scores mean nothing to another table. This stage then interleaves the per-source lists by reciprocal rank, weight / (60 + rank), where rank counts visible hits in that source. Replaces `source_ranking: "rrf"` (equal weights), which may not be combined with it.
+pub const QuerySourceFusion = struct {
+    method: ?[]const u8 = null,
+    /// Weights keyed by source table; unlisted sources weigh 1.
+    weights: ?std.json.ArrayHashMap(f64) = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "method", "method", true },
+        .{ "weights", "weights", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.method) |value| {
+            try jw.objectField("method");
+            try jw.write(value);
+        }
+        if (self.weights) |value| {
+            try jw.objectField("weights");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// A transient query dependency or read-availability failure that is safe to retry.
 pub const QueryTemporarilyUnavailableError = struct {
     /// Stable machine-readable retry classification.
@@ -11357,8 +11439,8 @@ pub const QueryUnprocessableError = union(enum) {
     reranker_candidate_limit_exceeded_error: *RerankerCandidateLimitExceededError,
     graph_anchor_filter_requires_index_error: *GraphAnchorFilterRequiresIndexError,
     unsupported_query_error: *UnsupportedQueryError,
-    query_filter_error: *QueryFilterError,
     query_dependency_error: *QueryDependencyError,
+    query_filter_error: *QueryFilterError,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
         const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
@@ -11532,6 +11614,15 @@ pub const QueryUnprocessableError = union(enum) {
             if (try parseStructuralVariant(UnsupportedQueryError, allocator, source, options)) |parsed| return .{ .unsupported_query_error = parsed };
         }
         if (objectHasAnyKey(source.object, &.{
+            "code",
+            "message",
+            "index",
+            "candidates",
+            "retryable",
+        })) {
+            if (try parseStructuralVariant(QueryDependencyError, allocator, source, options)) |parsed| return .{ .query_dependency_error = parsed };
+        }
+        if (objectHasAnyKey(source.object, &.{
             "status",
             "error",
             "message",
@@ -11539,14 +11630,6 @@ pub const QueryUnprocessableError = union(enum) {
             "retryable",
         })) {
             if (try parseStructuralVariant(QueryFilterError, allocator, source, options)) |parsed| return .{ .query_filter_error = parsed };
-        }
-        if (objectHasAnyKey(source.object, &.{
-            "code",
-            "message",
-            "index",
-            "retryable",
-        })) {
-            if (try parseStructuralVariant(QueryDependencyError, allocator, source, options)) |parsed| return .{ .query_dependency_error = parsed };
         }
         return error.UnexpectedToken;
     }
@@ -11564,8 +11647,8 @@ pub const QueryUnprocessableError = union(enum) {
             .reranker_candidate_limit_exceeded_error => |v| try jw.write(v.*),
             .graph_anchor_filter_requires_index_error => |v| try jw.write(v.*),
             .unsupported_query_error => |v| try jw.write(v.*),
-            .query_filter_error => |v| try jw.write(v.*),
             .query_dependency_error => |v| try jw.write(v.*),
+            .query_filter_error => |v| try jw.write(v.*),
         }
     }
 };
@@ -12809,7 +12892,7 @@ pub const ResearchAgentRequest = struct {
     context_management: ?AgentContextManagement = null,
     /// The research question.
     query: []const u8,
-    /// Authorized table scopes, as for the retrieval agent. `filter_query` and `exclusion_query` are mandatory predicates for every researcher. May be empty when web search is enabled.
+    /// Authorized table scopes, as for the retrieval agent. A query's `query` filter and exclusion clauses (or the v0.4 `filter_query` and `exclusion_query` aliases) are mandatory predicates for every researcher. May be empty when web search is enabled.
     queries: []const QueryRequest,
     /// Optional conversational context.
     messages: ?[]const antfly_generating_openapi.ChatMessage = null,
@@ -14594,7 +14677,7 @@ pub const RetrievalAgentRequest = struct {
     context_management: ?AgentContextManagement = null,
     /// User's natural language query
     query: []const u8,
-    /// Queries to execute. Each query carries its own table via the QueryRequest table field. In pipeline mode (max_internal_iterations=0), these are executed directly. In agentic mode, these declare which table and indexes are available. `filter_query` and `exclusion_query` are mandatory table predicates for retrieval-agent execution. Predicates declared by any query for a table are conjoined (or unioned for exclusions) and applied to every initial query, generated refinement, probe, aggregation, graph/tree traversal, root scan, and follow-up for that table. They cannot be weakened by generated operations.
+    /// Queries to execute. Each query carries its own table via the QueryRequest table field. In pipeline mode (max_internal_iterations=0), these are executed directly. In agentic mode, these declare which table and indexes are available. Queries use the same stage shape as `/query` (`text`, `vector`, or one `retrievers` list; the agent refines one ranked list per query, so put fused lists in separate queries). `query` decides membership: its `bool.filter` and `bool.must_not` clauses (and the v0.4 `filter_query` and `exclusion_query` aliases) are mandatory table predicates for retrieval-agent execution. Predicates declared by any query for a table are conjoined (or unioned for exclusions) and applied to every initial query, generated refinement, probe, aggregation, graph/tree traversal, root scan, and follow-up for that table. They cannot be weakened by generated operations.
     queries: []const QueryRequest,
     /// Optional conversational context for the current turn. Decisions remain the authoritative continuation input for bounded agent interactions.
     messages: ?[]const antfly_generating_openapi.ChatMessage = null,
@@ -16391,7 +16474,7 @@ pub const SQLRequest = struct {
     }
 };
 
-/// Ordinal result rows with corresponding logical column metadata. SQL NULL is JSON null; sql_nulls distinguishes it from a JSON column containing the JSON literal null. Integer-typed values are exact decimal strings; datetime values are strings. Objects and arrays in JSON columns remain JSON. Array-typed columns contain SQLArrayValue envelopes, with their element descriptor in the corresponding SQLColumn. They are not JSON columns.
+/// Ordinal result rows with corresponding logical column metadata. SQL NULL is JSON null; sql_nulls distinguishes it from a JSON column containing the JSON literal null. Integer-typed values are exact decimal strings; datetime values are strings in PostgreSQL ISO output, the same text pgwire returns (timestamptz as `2026-11-06 12:00:00+00` in UTC, with up to six fraction digits when present). Document properties declared as timestamps (an `x-antfly-field` type of `date`, `datetime` or `timestamp`, or `format: date-time`) are timestamptz columns. Objects and arrays in JSON columns remain JSON. Array-typed columns contain SQLArrayValue envelopes, with their element descriptor in the corresponding SQLColumn. They are not JSON columns.
 pub const SQLResponse = struct {
     notices: ?[]const SQLNotice = null,
     /// Concrete graph index names selected from the statement catalog cut.
@@ -17387,7 +17470,8 @@ pub const SeedPlanResponse = struct {
 
 /// Exactly one of `text` or `vector`. Every semantic retriever in a request shares one query text and the same template, effort and distance bounds.
 pub const SemanticRetriever = struct {
-    index: []const u8,
+    /// Embedding index to search. When omitted, Antfly binds the table's only eligible embeddings index: for `text`, a non-external index with an `embedder`, dense before sparse; for `vector`, an index whose `dimension` matches the vector. No eligible index is 400 `semantic_index_required`; several are 400 `ambiguous_semantic_index` listing `candidates`. Antfly never guesses between indexes and never falls back to full-text scoring. Embedded Lite binds the same way.
+    index: ?[]const u8 = null,
     /// Query text embedded with the index's embedder.
     text: ?[]const u8 = null,
     /// Precomputed query vector.
@@ -17405,7 +17489,7 @@ pub const SemanticRetriever = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
-        .{ "index", "index", false },
+        .{ "index", "index", true },
         .{ "text", "text", true },
         .{ "vector", "vector", true },
         .{ "k", "k", true },
@@ -17425,8 +17509,10 @@ pub const SemanticRetriever = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
-        try jw.objectField("index");
-        try jw.write(self.index);
+        if (self.index) |value| {
+            try jw.objectField("index");
+            try jw.write(value);
+        }
         if (self.text) |value| {
             try jw.objectField("text");
             try jw.write(value);

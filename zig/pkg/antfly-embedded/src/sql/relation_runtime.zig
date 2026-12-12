@@ -102,8 +102,7 @@ pub fn bindSearchScans(a: Allocator, input_scans: []const catalog.StatementScan,
                 {
                     const aliases = @import("../api/index_aliases.zig");
                     const root = try std.json.parseFromSliceLeaky(std.json.Value, a, scan.table.index_catalog_json, .{});
-                    var body = try std.json.parseFromSliceLeaky(std.json.Value, a, request.string, .{});
-                    try aliases.bindQuery(a, root, &body);
+                    const body = try aliases.parseBoundQuery(a, root, request.string);
                     search.request_text = try std.json.Stringify.valueAlloc(a, body, .{});
                 }
                 if (expression.limit) |input| {

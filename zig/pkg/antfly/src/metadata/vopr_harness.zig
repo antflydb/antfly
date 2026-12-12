@@ -52,7 +52,7 @@ const raft_reconciler = @import("../raft/reconciler.zig");
 const read_gate = @import("../raft/read_gate.zig");
 const raft_shard_ops = @import("../raft/shard_ops.zig");
 const raft_state_machine = @import("../raft/state_machine/mod.zig");
-const peer_resolver = @import("../raft/peer_resolver.zig");
+const peer_resolver = @import("../replication/peer_resolver.zig");
 const raft_vopr = @import("../raft/vopr_harness.zig");
 const raft_transport = @import("../raft/transport/mod.zig");
 const transition_runtime = @import("../raft/transition_runtime.zig");
@@ -3494,8 +3494,10 @@ const TestDescriptorFactory = struct {
                 .storage = store.storage(),
             },
             .bootstrap = switch (record.bootstrap_mode) {
+                .quepaxa_genesis => unreachable,
                 .empty => .empty,
                 .persisted => .persisted,
+                .native_raft_return => return error.ReplicaAdmissionRejected,
                 .fetch_snapshot => .persisted,
             },
         };
@@ -4594,7 +4596,7 @@ pub const MetadataHttpClusterVopr = struct {
     metadata_proposal_in_flight: usize = 0,
     metadata_leader_recovery_in_flight: std.atomic.Value(bool) = .init(false),
     /// Scheduler yields stepAll spent waiting for another task's serialized
-    /// network drain (see awaitForeignDrain).
+    /// network drain (see waitForSerializedDrain).
     foreign_drain_waits: u64 = 0,
     metadata_proposal_post_apply_failure: ?anyerror = null,
     next_reallocation_request_id: u128 = 1,
@@ -4891,28 +4893,21 @@ pub const MetadataHttpClusterVopr = struct {
         return self.backend_runtimes[index].ptr();
     }
 
-    /// A round is deliver -> step -> tick. When another scheduler task owns
-    /// the serialized drain (its wire delivery is suspended), stepping now
-    /// would tick every replica's election clock while no message can be
-    /// delivered; many tasks driving rounds concurrently then expire every
-    /// election timeout before votes or heartbeats land. Yield to the owner
-    /// first. Bounded so a nested drain owned by this same task cannot wait
-    /// on itself.
-    fn awaitForeignDrain(self: *MetadataHttpClusterVopr) !void {
-        if (!self.virtual_network.serializedDrainBusy()) return;
-        const io = self.backendRuntime(0).io() orelse return;
-        var yields: usize = 0;
-        while (self.virtual_network.serializedDrainBusy() and yields < 4096) : (yields += 1) {
+    /// Give a suspended wire delivery time to complete before advancing
+    /// elections. Skip the round if a nested call would wait on itself.
+    fn waitForSerializedDrain(self: *MetadataHttpClusterVopr) !bool {
+        if (!self.virtual_network.serializedDrainBusy()) return true;
+        const io = self.backendRuntime(0).io() orelse return false;
+        for (0..4096) |_| {
             self.foreign_drain_waits +|= 1;
-            // The owner's wire delivery needs simulated time to pass
-            // (VoprIo socket latency); a nanosecond yield only burns
-            // scheduler transitions.
             try io.sleep(.fromMilliseconds(1), .awake);
+            if (!self.virtual_network.serializedDrainBusy()) return true;
         }
+        return false;
     }
 
     pub fn stepAll(self: *MetadataHttpClusterVopr) anyerror!void {
-        try self.awaitForeignDrain();
+        if (!try self.waitForSerializedDrain()) return;
         self.scheduler_gate.lock();
         defer self.scheduler_gate.unlock();
         for (self.cluster.node_live) |live| if (!live) return error.SimulationNodeUnavailable;
@@ -4948,7 +4943,7 @@ pub const MetadataHttpClusterVopr = struct {
     }
 
     pub fn stepAllExcept(self: *MetadataHttpClusterVopr, stalled_index: usize) anyerror!void {
-        try self.awaitForeignDrain();
+        if (!try self.waitForSerializedDrain()) return;
         self.scheduler_gate.lock();
         defer self.scheduler_gate.unlock();
         std.debug.assert(stalled_index < self.cluster.nodes.len);
@@ -6952,33 +6947,19 @@ pub const MetadataAdminVoprSource = struct {
         };
     }
 
-    /// Public lookups fence on the table's privacy policy version. Production
-    /// serves this from the catalog projection reader
-    /// (`CatalogProjectionReader.privacyPolicyBinding`); derive the same
-    /// binding from the authoritative replica's catalog projection. Without
-    /// it the metadata route answers 503 and every DataServer lookup fails.
     fn privacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, request: api_operation.RequestContext) !metadata_api.PrivacyPolicyBinding {
         try request.ensureActive();
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        const target = try authoritativePublicApiRoutingNode(self.node, .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io }, null);
-        var snapshot = try target.catalogRoutingSnapshotWithClock(request.deadline_ns, request.deadline_io);
-        defer target.freeCatalogRoutingSnapshot(&snapshot);
-        var version: [64]u8 = @splat(0);
-        for (snapshot.tables) |table| {
-            if (!std.mem.eql(u8, table.name, table_name)) continue;
-            version = @import("antfly_local_sources").privacy_catalog.policyBinding(self.node.cluster.alloc, table.indexes_json) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => return error.InvalidPrivacyCatalog,
-            };
-            break;
-        }
-        try request.ensureActive();
-        return .{
-            .metadata_group_id = snapshot.metadata_group_id,
-            .metadata_incarnation = snapshot.metadata_incarnation,
-            .catalog_revision = snapshot.catalog_revision,
-            .policy_version = version,
+        const budget: api_table_catalog.RoutingBudget = .{
+            .deadline_ns = request.deadline_ns,
+            .io = request.deadline_io,
+            .cancellation = request.cancellation,
         };
+        const target = try authoritativePublicApiRoutingNode(self.node, budget, null);
+        target.cluster.scheduler_gate.lock();
+        defer target.cluster.scheduler_gate.unlock();
+        const store = target.sim().runtime.svc.host.owned_metadata_store orelse return error.MissingMetadataStore;
+        return store.capturePrivacyPolicyBinding(target.cluster.alloc, target.cluster.metadata_group_id, table_name, budget);
     }
 
     fn systemCatalog(ptr: *anyopaque, alloc: std.mem.Allocator, context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
@@ -6992,11 +6973,7 @@ pub const MetadataAdminVoprSource = struct {
             .setting_snapshot => |scope| try store.sqlSettingSnapshotJson(alloc, group_id, scope),
             .policy_definition_read => |request| try store.policyDefinitionRead(alloc, group_id, request),
             .policy_snapshot => |request| try store.sqlPolicySnapshotJson(alloc, group_id, request.table_id, request.principal, request.database, request.roles),
-            // Public lookups on logically bound tables read this stamp for
-            // their row-policy proof. Mirror the production gate in
-            // system_catalog/operations.zig policyPublicationStatusJson.
-            // Rejecting it as UnsupportedOperation surfaces as HTTP 503,
-            // which clients retry as NotLeader until the request deadline.
+            // Public lookups use this stamp for the row-policy proof.
             .policy_publication_status => |table_id| blk: {
                 if (!context.row_policy_install_authority or table_id == 0) return error.Forbidden;
                 break :blk try store.sqlPolicyPublicationStatusJson(alloc, group_id, table_id);
@@ -7011,6 +6988,7 @@ pub const MetadataAdminVoprSource = struct {
             .restore_coordinator_receipt,
             .restore_coordinator_apply,
             .restore_coordinator_ack,
+            .restore_worker_apply,
             .backup_cohort_read,
             .backup_cohort_first,
             .backup_cohort_write,
@@ -7020,6 +6998,14 @@ pub const MetadataAdminVoprSource = struct {
             .sql_snapshot_cohort,
             .scope_retirement_prepare,
             .store_report_basis,
+            .quepaxa_replica_admission,
+            .native_raft_return_cutover,
+            .reserve_quepaxa_successor,
+            .quepaxa_successor_plan,
+            .record_quepaxa_successor_readiness,
+            .quepaxa_successor_ready_cut,
+            .quepaxa_replacement_candidate,
+            .activate_quepaxa_successor,
             .sql_relation_boot_read,
             .sql_relation_lifetime_page,
             .sql_relation_boot_submit,

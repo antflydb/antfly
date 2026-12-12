@@ -1,0 +1,12 @@
+{"pair": 1, "variant": "raft", "shards": 3, "inserts_per_s": 909.26, "updates_per_s": 875.71, "verified_rows": 288}
+{"pair": 1, "variant": "previous", "shards": 3, "inserts_per_s": 653.57, "updates_per_s": 618.67, "verified_rows": 288}
+{"pair": 1, "variant": "candidate", "shards": 3, "inserts_per_s": 621.27, "updates_per_s": 599.99, "verified_rows": 288}
+{"pair": 2, "variant": "candidate", "shards": 3, "inserts_per_s": 614.72, "updates_per_s": 640.16, "verified_rows": 288}
+{"pair": 2, "variant": "previous", "shards": 3, "inserts_per_s": 660.62, "updates_per_s": 638.94, "verified_rows": 288}
+{"pair": 2, "variant": "raft", "shards": 3, "inserts_per_s": 986.97, "updates_per_s": 943.72, "verified_rows": 288}
+{"pair": 3, "variant": "raft", "shards": 3, "inserts_per_s": 943.24, "updates_per_s": 879.57, "verified_rows": 288}
+{"pair": 3, "variant": "previous", "shards": 3, "inserts_per_s": 646.83, "updates_per_s": 601.48, "verified_rows": 288}
+{"pair": 3, "variant": "candidate", "shards": 3, "inserts_per_s": 661.33, "updates_per_s": 632.22, "verified_rows": 288}
+{"pair": 4, "variant": "candidate", "shards": 3, "inserts_per_s": 728.8, "updates_per_s": 668.36, "verified_rows": 288}
+{"pair": 4, "variant": "previous", "shards": 3, "inserts_per_s": 688.67, "updates_per_s": 629.92, "verified_rows": 288}
+{"pair": 4, "variant": "raft", "shards": 3, "inserts_per_s": 429.83, "updates_per_s": 857.22, "verified_rows": 288}

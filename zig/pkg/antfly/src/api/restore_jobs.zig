@@ -259,6 +259,14 @@ pub const OpenedStore = struct {
     }
 };
 
+pub const ExecutionGuard = struct {
+    ptr: *anyopaque,
+    is_current: *const fn (*anyopaque, u64) bool,
+    /// Backends with destination-side ownership fencing capture the token for
+    /// the scheduled generation before admitting side effects.
+    capture: ?*const fn (*anyopaque, u64) anyerror!@import("antfly_local_sources").api_operation.GroupWorkToken = null,
+};
+
 pub const ReplicatedPersistence = extern struct {
     version: u32 = abi_version,
     _reserved: u32 = 0,
@@ -268,6 +276,18 @@ pub const ReplicatedPersistence = extern struct {
     job_state: @import("../metadata/job_state.zig").Persistence = .disabled(),
 
     pub const abi_version: u32 = 6;
+    pub const work_authority_version: u32 = 7;
+    const Authority = @import("../metadata/job_state.zig").GroupWorkAuthority;
+
+    pub fn supportedVersion(version: u32) bool {
+        return version == abi_version or version == work_authority_version;
+    }
+
+    pub fn workAuthority(self: ReplicatedPersistence) !?Authority {
+        if (self.version == abi_version) return null;
+        if (self.version != work_authority_version or !self.job_state.valid()) return error.UnsupportedVersion;
+        return .{ .ptr = self.ptr, .methods = self.vtable.work_authority orelse return error.UnsupportedVersion };
+    }
 
     pub const OwnedRow = struct { key: []u8, value: []u8 };
     pub const AbiRow = extern struct {
@@ -325,8 +345,11 @@ pub const ReplicatedPersistence = extern struct {
             key_count: usize,
             leadership_term: u64,
         ) callconv(.c) runtime_error_abi.Status,
+        // Tail present only for version 7 providers.
+        work_authority: ?*const Authority.Methods = null,
     };
     pub const LocalVTable = struct {
+        work_authority: ?Authority.Local = null,
         job_state: ?@import("../metadata/job_state.zig").Persistence.Local = null,
         create_with_staging: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, key: []const u8, value: []const u8, plan_json: []const u8, leadership_term: u64) anyerror![]u8 = null,
         delete_matching: ?*const fn (ptr: *anyopaque, key: []const u8, value_hash: []const u8, leadership_term: u64) anyerror!bool = null,
@@ -344,7 +367,7 @@ pub const ReplicatedPersistence = extern struct {
     };
 
     pub fn fromLocal(ptr: *anyopaque, comptime local: LocalVTable) ReplicatedPersistence {
-        return .{ .ptr = ptr, .vtable = &LocalAdapter(local).vtable, .job_state = if (local.job_state) |state| @import("../metadata/job_state.zig").Persistence.fromLocal(ptr, state) else .disabled() };
+        return .{ .version = if (local.work_authority != null) work_authority_version else abi_version, .ptr = ptr, .vtable = &LocalAdapter(local).vtable, .job_state = if (local.job_state) |state| @import("../metadata/job_state.zig").Persistence.fromLocal(ptr, state) else .disabled() };
     }
 
     fn LocalAdapter(comptime local: LocalVTable) type {
@@ -352,6 +375,7 @@ pub const ReplicatedPersistence = extern struct {
             const Self = @This();
 
             const vtable: VTable = .{
+                .work_authority = if (local.work_authority) |methods| Authority.adapt(methods) else null,
                 .create_with_staging = Self.createWithStaging,
                 .delete_matching = Self.deleteMatching,
                 .create = Self.create,
@@ -573,7 +597,7 @@ pub const ReplicatedPersistence = extern struct {
     }
 
     fn validateVersion(self: ReplicatedPersistence) !void {
-        if (self.version != abi_version) return error.UnsupportedVersion;
+        if (!supportedVersion(self.version)) return error.UnsupportedVersion;
     }
 
     pub fn freeRows(alloc: std.mem.Allocator, rows: []OwnedRow) void {
@@ -3916,8 +3940,14 @@ test "restore jobs compound staging persistence transports plan separately and f
     defer alloc.free(row);
     try std.testing.expectEqualStrings("job-value", row);
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    try std.testing.expectEqual(ReplicatedPersistence.abi_version, persistence.version);
+    var legacy = persistence;
+    // A v6 provider has no authority method at the end of its vtable.
+    legacy.vtable = undefined;
+    try std.testing.expectEqual(null, try legacy.workAuthority());
     var old = persistence;
     old.version = 4;
+    try std.testing.expectError(error.UnsupportedVersion, old.workAuthority());
     try std.testing.expectError(error.UnsupportedVersion, old.createWithStaging(alloc, "job-key", "job-value", plan, 7));
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
 }

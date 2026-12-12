@@ -25,16 +25,36 @@ export function answerRetrieval(
   if (mode === "planned" && options.maxInternalIterations === 0) {
     throw new Error("Planned answer retrieval requires a positive tool budget.");
   }
+  // A canonical query makes the agent scope executable. Keep planned-mode
+  // predicates on the scope so the agent still builds its first search.
+  const membership =
+    options.filterQuery || options.exclusionQuery
+      ? {
+          bool: {
+            ...(options.filterQuery ? { filter: [options.filterQuery] } : {}),
+            ...(options.exclusionQuery ? { must_not: [options.exclusionQuery] } : {}),
+          },
+        }
+      : undefined;
+  const retrievers =
+    mode === "semantic" && indexes
+      ? Object.fromEntries(
+          indexes.map((index) => [
+            index.replaceAll("%", "%25").replaceAll(".", "%2E"),
+            { semantic: { index, text } },
+          ])
+        )
+      : undefined;
   return {
     queries: [
       {
         table,
-        semantic_search: mode === "semantic" ? text : undefined,
-        indexes,
+        ...(retrievers ? { retrievers } : { indexes }),
         fields: options.fields,
         limit: options.limit ?? 10,
-        filter_query: options.filterQuery,
-        exclusion_query: options.exclusionQuery,
+        ...(mode === "planned"
+          ? { filter_query: options.filterQuery, exclusion_query: options.exclusionQuery }
+          : { query: membership }),
       },
     ],
     max_internal_iterations: options.maxInternalIterations ?? (mode === "planned" ? 8 : undefined),

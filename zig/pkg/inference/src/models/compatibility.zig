@@ -195,8 +195,9 @@ fn assessWithRuntimeFacts(
     }
 
     if (man.isQwen4()) {
-        if (man.model_type != .generator or !man.usesGgufWeights() or !@import("build_options").enable_cuda or !std.mem.eql(u8, architecture, "qwen4exp"))
-            return makeIncompatible(architecture, .unsupported_backend, "Qwen4 text generation requires the qualified GB10 CUDA GGUF");
+        const supported = if (man.usesGgufWeights()) std.mem.eql(u8, architecture, "qwen4exp") else std.mem.eql(u8, architecture, "qwen4_moe") and @import("../architectures/qwen4_nvfp4.zig").matchesRelease(man.allocator, man);
+        if (man.model_type != .generator or !@import("build_options").enable_cuda or !supported)
+            return makeIncompatible(architecture, .unsupported_backend, "Qwen4 text generation requires the qualified Q4_K_M GGUF or sharded ModelOpt NVFP4 checkpoint on GB10");
         return makeCompatible(architecture, "Qwen4 native CUDA text generation");
     }
 
@@ -262,6 +263,9 @@ fn assessWithRuntimeFacts(
     // hybrid decoder. Keep generic Qwen3.5 and unsupported GGUF routes gated.
     if (man.isLightOnOcr3() and (man.safetensors_path != null or man.safetensors_index_path != null) and !man.usesGgufWeights())
         return makeCompatible(architecture, "LightOnOCR-3 integrated safetensors OCR runtime");
+
+    if (man.isLightOnOcr3() and man.usesGgufWeights() and man.gguf_projector_path != null and std.mem.eql(u8, architecture, "qwen35"))
+        return makeCompatible(architecture, "LightOnOCR-3 decoder with external vision projector");
 
     if (man.model_type == .generator)
         return assessGenerator(architecture, expert_count, qualified_gemma4_a4b);
@@ -894,7 +898,7 @@ test "known unsafe local site models stay blocked even with unknown opt in" {
     try std.testing.expect(!rebel_result.allowed(true));
 }
 
-test "LightOnOCR3 compatibility enables only the explicit safetensors reader profile" {
+test "LightOnOCR3 compatibility checks the reader profile and external GGUF projector" {
     const allocator = std.testing.allocator;
     var man = manifest_mod.ModelManifest{
         .allocator = allocator,
@@ -916,6 +920,9 @@ test "LightOnOCR3 compatibility enables only the explicit safetensors reader pro
     try std.testing.expectEqual(Level.compatible, assess(&man, "qwen3_5").level);
     allocator.free(man.safetensors_index_path.?);
     man.safetensors_index_path = null;
-    man.gguf_path = try allocator.dupe(u8, "unsupported.gguf");
+    man.gguf_path = try allocator.dupe(u8, "model.gguf");
+    try std.testing.expect(assess(&man, "qwen35").level != .compatible);
+    man.gguf_projector_path = try allocator.dupe(u8, "mmproj.gguf");
+    try std.testing.expectEqual(Level.compatible, assess(&man, "qwen35").level);
     try std.testing.expectEqual(Level.incompatible, assess(&man, "qwen3_5").level);
 }

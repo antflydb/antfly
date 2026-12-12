@@ -322,7 +322,7 @@ Most are resolved into `ResourceManager` fields in `resource_manager.zig`.
 | `ANTFLY_EXPERIMENT_VECTOR_READ_ADAPTIVE` | Probe-then-widen vector-read workers per batch; 0 disables and 1 enables across read types | mapped float32 exact batches | qualification override |
 | `ANTFLY_EXPERIMENT_VECTOR_READ_PROFILE` | Export exact-read batch, helper and timing counters | off | diagnostic |
 | `ANTFLY_EXPERIMENT_UNIFIED_VECTOR_FETCH` | Resolve member bindings and missing metadata in one bounded rerank wave before one native payload batch | off | experiment |
-| `ANTFLY_EXPERIMENT_QUERY_SNAPSHOT` | Capture catalog, identity, primary metadata, ANN and source generations at one sequence, then release the apply fence | off | experiment |
+| `ANTFLY_EXPERIMENT_QUERY_SNAPSHOT` | Capture catalog, identity, primary metadata, ANN and source generations at one sequence, then release the apply fence | on for eligible document-scoped requests | 0 disables all snapshot reads; 1 also enables unfiltered requests |
 | `ANTFLY_EXPERIMENT_QUERY_SNAPSHOT_NATIVE_ONLY` | With the snapshot flag, skip the full primary metadata snapshot and use a short sequence probe | off | experiment |
 | `ANTFLY_EXPERIMENT_CONFIGURED_BULK_BUILD` | Let empty-index bulk ingestion honor the persisted `bulk_build_algo` | off | experiment |
 | `ANTFLY_EXPERIMENT_AGGREGATE_ADMISSION` | CPU-count aggregate slot pool shared by query drivers and optional read helpers | off | experiment |

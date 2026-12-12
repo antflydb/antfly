@@ -44,8 +44,14 @@ pub fn dequantizeQ4_0ToBf16() bool {
     );
 }
 
+/// Limit mirrors to shapes supported by the packed BF16 tensor-core path.
+pub fn tensorCoreShapeMirrorsOnly() bool {
+    const value = platform.env.getenv("ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL") orelse return false;
+    return std.mem.eql(u8, value, "tc-shapes");
+}
+
 pub fn retainQ4_0Bf16Mirror() bool {
-    return platform.env.getenvBoolDefault(
+    return tensorCoreShapeMirrorsOnly() or platform.env.getenvBoolDefault(
         "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL",
         false,
     );

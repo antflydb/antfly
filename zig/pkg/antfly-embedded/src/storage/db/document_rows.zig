@@ -327,7 +327,7 @@ pub const Implementation = struct {
                             .is_not_null => !cell.sql_null,
                             else => blk: {
                                 if (cell.sql_null or rhs == .null) break :blk false;
-                                const order = try scalar.compare(cell.value, rhs);
+                                const order = try compareCondition(temporary, session.condition_projection, condition.column, cell, rhs);
                                 break :blk switch (condition.op) {
                                     .eq => order == .eq,
                                     .ne => order != .eq,
@@ -357,7 +357,7 @@ pub const Implementation = struct {
                     break :blk result;
                 } else null;
                 ctx.bytes += charge;
-                try ctx.rows.append(ctx.owned, .{ .id = projected.id, .version = projected.version, .schema_version = session.table.schema_version, .value = projected.value, .sql_nulls = projected.sql_nulls, .expected_content_digest = digest, .document = if (session.include_document) try Source.typed_json.clone(ctx.owned, root) else null });
+                try ctx.rows.append(ctx.owned, .{ .id = projected.id, .version = projected.version, .schema_version = session.table.schema_version, .value = projected.value, .typed_cells = projected.typed_cells, .sql_nulls = projected.sql_nulls, .expected_content_digest = digest, .document = if (session.include_document) try Source.typed_json.clone(ctx.owned, root) else null });
                 return .@"continue";
             }
         };
@@ -422,3 +422,15 @@ pub const Implementation = struct {
         return .{ .arena = arena, .rows = owned_result_rows, .after = owned_result_after };
     }
 };
+
+/// Typed columns (timestamps, exact numerics, arrays, ranges) carry native
+/// cells rather than JSON, so their pushed-down literal is decoded under the
+/// same column declaration before comparing. Plain columns keep JSON order.
+fn compareCondition(alloc: std.mem.Allocator, projection: document.Projection, name: []const u8, cell: catalog.Row.Cell, rhs: std.json.Value) !std.math.Order {
+    if (cell.value != .null) return scalar.compare(cell.value, rhs);
+    const column = for (projection.columns) |column| {
+        if (std.mem.eql(u8, column.name, name)) break column;
+    } else return error.InvalidSqlBackendResponse;
+    const literal = try document.declaredCell(alloc, column, .{ .value = rhs, .sql_null = false });
+    return scalar.compareDatums(cell, literal);
+}

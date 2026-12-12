@@ -1740,9 +1740,17 @@ test "durable enrichment scoped retry persists incremental records and migrates 
     const Guard = struct {
         pub fn validate(_: @This(), _: anytype) !void {}
     };
-    const old =
-        \\{"version":1,"scanned_sequence":100,"tickets":[{"document":"ZG9j","sequence":2,"source_digest":null,"deadline_ms":3601000,"revision":1,"budgets":[{"fingerprint":17,"logical_fingerprint":7,"failures":2,"waits":3,"deadline_ms":3601000,"revision":1}]}]}
-    ;
+    // Seed the released single-value ESR2 format before migrating to rows.
+    var snapshot = scoped_retries.State{ .scanned_sequence = 100 };
+    defer snapshot.deinit(a);
+    try snapshot.park(a, .{ .doc_key = "doc", .sequence = 2 }, 3_601_000, .{
+        .fingerprint = 17,
+        .logical_fingerprint = 7,
+        .failures = 2,
+        .waits = 3,
+    }, null);
+    const old = try snapshot.encode(a);
+    defer a.free(old);
     try saveScopedRetries(store, old);
     var migrated = try loadScopedRetries(a, store);
     defer migrated.deinit(a);

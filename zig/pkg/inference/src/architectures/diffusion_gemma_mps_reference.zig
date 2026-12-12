@@ -93,6 +93,7 @@ pub const Provider = struct {
     resident_calls: usize = 0,
     file_matrix_calls: usize = 0,
     file_vector_calls: usize = 0,
+    file_projector_calls: usize = 0,
     file_view_calls: usize = 0,
     file_projection_batches: usize = 0,
     staged_calls: usize = 0,
@@ -171,6 +172,7 @@ pub const Provider = struct {
             if (self.file_projection_batches > 0) std.debug.print("reference file projection batches={d}\n", .{self.file_projection_batches});
             if (self.resident_bf16_weight_calls > 0) std.debug.print("reference resident BF16 vision projections={d}\n", .{self.resident_bf16_weight_calls});
             if (self.file_view_calls > 0) std.debug.print("reference file projection views={d}\n", .{self.file_view_calls});
+            if (self.file_projector_calls > 0) std.debug.print("reference file projector matrices={d}\n", .{self.file_projector_calls});
             std.debug.print("reference linear resident={d} staged={d} RMS resident={d} staged={d}\n", .{ self.resident_calls, self.staged_calls, self.norms_direct, self.norms_staged });
         }
         if (self.lib) |*lib| lib.close();
@@ -249,6 +251,16 @@ pub fn linearFile(cb: *const ops.ComputeBackend, input: CT, fd: std.posix.fd_t, 
     if (result != null) {
         if (rows == 1) session.?.file_vector_calls += 1 else session.?.file_matrix_calls += 1;
     }
+    return result;
+}
+
+/// Pass a canonical BF16 projector matrix directly to the MPS matrix path.
+pub fn linearProjectorFile(cb: *const ops.ComputeBackend, input: CT, fd: std.posix.fd_t, offset: u64, rows: usize, width: usize, columns: usize) !?CT {
+    if (comptime !supports_mps) return null;
+    if (cb.kind() != .metal or !active() or rows < 2 or session.?.lib != null) return null;
+    const run = session.?.file_matrix orelse return null;
+    const result = try runDeviceMatrix(cb, input, .{ .file = .{ .fd = fd, .offset = offset, .run = run } }, rows, width, columns);
+    if (result != null) session.?.file_projector_calls += 1;
     return result;
 }
 

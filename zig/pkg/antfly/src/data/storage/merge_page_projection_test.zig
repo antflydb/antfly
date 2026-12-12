@@ -442,6 +442,8 @@ test "data raft merge pages cleanup verifies pending put delete overlay and exac
     begin.page_source = pin;
     begin.page_receiver_namespace = namespace;
     const context: types.MergeReplicationContext = .{ .transition_id = 500, .donor_group_id = 501, .receiver_group_id = group, .identity_namespace = namespace, .copy_attempt = begin.copy_attempt };
+    var prior_copy = context;
+    prior_copy.copy_attempt = .{};
     for (0..3) |trial| {
         var request: types.BatchRequest = .{ .merge_replication = context, .merge_page = .{ .source = pin, .sequence = 1, .phase = .cleanup, .exhausted = true, .digest = @splat(0) } };
         if (trial == 1) {
@@ -459,10 +461,12 @@ test "data raft merge pages cleanup verifies pending put delete overlay and exac
             .{ .set_range = .{ .start = @constCast("m"), .end = @constCast("z") } },
             .{ .put = .{ .key = @constCast("m"), .value = @constCast("base") } },
             .{ .merge_receiver_checkpoint = .{ .checkpoint = accept } },
+            .{ .merge_copy_fence = prior_copy },
             .{ .put = .{ .key = @constCast("b"), .value = @constCast("deleted-before-cleanup") } },
             .{ .put = .{ .key = @constCast("c"), .value = @constCast("pending-source-row") } },
             .{ .put = .{ .key = @constCast("d"), .value = @constCast("pending-source-row") } },
             .{ .delete = @constCast("b") },
+            .{ .merge_copy_fence = null },
             .{ .merge_receiver_checkpoint = .{ .checkpoint = begin } },
             .{ .merge_page_fence = encoded },
             .{ .delete = @constCast("c") },

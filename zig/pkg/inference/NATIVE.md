@@ -77,7 +77,7 @@ Build policy (shared by the root and standalone inference builds):
 
 | Option | Behavior |
 | --- | --- |
-| `-Dblas=auto` (default) | Keep macOS Accelerate linkage; prefer optional runtime OpenBLAS on Linux x86-64 and Arm64 GNU; use native kernels elsewhere. An explicit `-Dblas-root` selects link-time BLAS, preserving existing behavior. |
+| `-Dblas=auto` (default) | Keep macOS Accelerate linkage; permit optional runtime OpenBLAS on Linux x86-64 and Arm64 GNU when `ANTFLY_INFERENCE_BLAS` asks for it; use native kernels otherwise. An explicit `-Dblas-root` selects link-time BLAS, preserving existing behavior. |
 | `-Dblas=linked` | Require link-time system BLAS: Accelerate on macOS, OpenBLAS elsewhere. Requires a native build with libc. |
 | `-Dblas=off` | Disable both link-time BLAS and runtime loading; use native kernels. |
 
@@ -92,9 +92,16 @@ with `-Dblas`: the build rejects that ambiguous configuration.
 
 Runtime controls for optional loading (read once on first native matrix operation):
 
-- `ANTFLY_INFERENCE_BLAS=auto` (default): prefer compatible OpenBLAS, otherwise
-  use the native kernels. `off` disables runtime loading; `openblas` requires
-  it and fails explicitly if unavailable.
+- `ANTFLY_INFERENCE_BLAS=off` (default): use the native kernels and never load
+  OpenBLAS. They match or beat OpenBLAS on the shapes inference runs, and
+  OpenBLAS keeps its threads spinning between calls, taking cores from storage
+  and query work; see `docs/design/inference/cpu-gemm-vs-openblas.md`. `auto`
+  prefers compatible OpenBLAS and otherwise uses the native kernels;
+  `openblas` requires it and fails explicitly if unavailable.
+- `ANTFLY_INFERENCE_SPIN_US` sets how long native GEMM workers spin for the
+  next kernel before parking (default 100). Waking a parked thread costs
+  30-160 us on virtualized hosts, as much as a single-row GEMM. `0` disables
+  the spinning workers and dispatches through the caller's runtime instead.
 - `ANTFLY_OPENBLAS_LIBRARY=/absolute/path/libopenblas.so.0` selects a custom
   library. Otherwise the system loader searches for `libopenblas.so.0`.
 - `OPENBLAS_NUM_THREADS` requests the BLAS thread count. The default is two,

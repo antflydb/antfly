@@ -1,0 +1,1031 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! One mounted fixed-configuration replica. Local application and inbound
+//! recorder mutations share a serialization boundary. Outbound socket work
+//! runs after releasing it, including when a peer calls back concurrently.
+const std = @import("std");
+const http = @import("antfly_local_sources").common_http_http_common;
+const replicated = @import("../common/replicated_write.zig");
+const route = @import("router.zig").peer_route;
+const raft_handoff = @import("../replication/handoff.zig");
+const return_export = @import("../replication/return_export.zig");
+
+pub fn Peer(comptime Log: type) type {
+    const Wire = Log.PeerProtocol;
+    const n = Log.voter_count;
+    return struct {
+        const Self = @This();
+        const Received = struct {
+            voter: usize,
+            response: http.HttpResponse,
+            message: Wire.Message,
+        };
+        pub const HandoffClient = @import("handoff_client.zig").Client(Log);
+        pub const Config = struct {
+            // Dedicated cluster peer key, supplied through the host's secret
+            // configuration. All members are trusted under the crash model.
+            key: [32]u8,
+            // Full RPC URI per voter, in the persisted membership order.
+            endpoints: [n][]const u8 = @splat(""),
+            /// When supplied, resolve every remote RPC through the live host
+            /// view. Membership and frame authentication come from the WAL.
+            peer_resolver: ?@import("../replication/peer_resolver.zig").PeerResolver = null,
+            max_frame_bytes: usize,
+            request_timeout_ms: u32,
+            max_prefix_entries_per_vote: usize = 32,
+            /// Maximum application command version this binary can decode.
+            decoder_version: u16 = 0,
+        };
+        io: std.Io,
+        alloc: std.mem.Allocator,
+        log: *Log,
+        config: Config,
+        transport: http.RequestExecutor,
+        mutex: std.Io.Mutex = .init,
+        transport_mutex: std.Io.Mutex = .init,
+
+        pub fn executor(self: *Self) http.RequestExecutor {
+            return .{ .ptr = self, .vtable = &.{ .execute = execute, .supports_concurrent_requests = supportsConcurrent } };
+        }
+
+        fn supportsConcurrent(_: *const anyopaque) bool {
+            return true;
+        }
+        fn execute(ptr: *anyopaque, a: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            if (!std.mem.eql(u8, req.uri, route)) return .{ .status = 404 };
+            if (req.method != .POST) return .{ .status = 405 };
+            const body = self.handle(a, req.body) catch |err| switch (err) {
+                error.UnauthenticatedPeer, error.UnknownVoter => return .{ .status = 403 },
+                error.FrameTooLarge => return .{ .status = 413 },
+                error.InvalidFrame, error.InvalidRequest, error.PayloadDigestMismatch, error.UnsupportedPeerProtocol, error.UnexpectedPeerMessage => return .{ .status = 400 },
+                error.ParentNotSealed, error.ParentHistoryRequired, error.SnapshotRequired, error.IncompleteHandoff, error.ConfigurationSealed, error.WrongSuccessor, error.HistoricalSlot, error.MissingCommittedPrefix, error.WrongSlot, error.ConflictingDecision, error.WrongRecipient => return .{ .status = 409 },
+                error.RecoveryRequired => return .{ .status = 503 },
+                else => return err,
+            };
+            return .{ .status = 200, .body = body, .owner_allocator = a };
+        }
+
+        fn handle(self: *Self, a: std.mem.Allocator, bytes: []const u8) ![]u8 {
+            const receiver = Wire.transferReceiver(bytes);
+            var key = if (receiver) |node| self.log.config.handoffKey(self.config.key, node) else self.log.config.peerKey(self.config.key);
+            var inherited = false;
+            const req = Wire.decode(&key, self.config.max_frame_bytes, bytes) catch |err| fallback: {
+                if (err != error.UnauthenticatedPeer) return err;
+                const node = receiver orelse return err;
+                if (std.mem.indexOfScalar(u64, &self.log.config.members, node) == null) return error.UnknownVoter;
+                key = self.log.config.inheritedHistoryKey(self.config.key, node);
+                const frame = try Wire.decode(&key, self.config.max_frame_bytes, bytes);
+                inherited = true;
+                break :fallback frame;
+            };
+            if (!req.message.isRequest()) return error.UnexpectedPeerMessage;
+            if (req.to != self.log.config.node) return error.WrongRecipient;
+            if (receiver == null and std.mem.indexOfScalar(u64, &self.log.config.members, req.from) == null) return error.UnknownVoter;
+            if (!std.meta.eql(req.slot, try self.log.slot(req.slot.index))) return error.WrongSlot;
+            var owned: ?Log.Content = null;
+            defer if (owned) |c| c.deinit(a);
+            const message: Wire.Message = blk: {
+                try self.mutex.lock(self.io);
+                defer self.mutex.unlock(self.io);
+                if (receiver) |node| {
+                    if (!inherited) try self.log.authorizeHandoff(a, node);
+                }
+                switch (req.message) {
+                    .handoff_info => {
+                        const h = if (inherited) try self.log.inheritedHistory() else try self.log.handoffInfo(a);
+                        break :blk .{ .history_bound = .{ .index = h.anchor.index, .hash = h.anchor.hash, .application = h.application, .incarnation = h.incarnation, .snapshot_base = h.snapshot_base } };
+                    },
+                    .history_lookup => {
+                        const upper = if (inherited) (try self.log.inheritedHistory()).anchor.index else self.log.committed;
+                        if (req.slot.index > upper) return error.WrongSlot;
+                        const e = (try self.log.next(a, req.slot.index - 1)).?;
+                        owned = e.content;
+                        break :blk .{ .history_entry = .{ .epoch = e.slot.configuration, .content = .{ .value = e.value, .request = e.content.request, .bytes = e.content.bytes() } } };
+                    },
+                    .record => |r| {
+                        const protection = self.io.swapCancelProtection(.blocked);
+                        defer _ = self.io.swapCancelProtection(protection);
+                        const reply = self.log.recordWithPredecessor(req.from, r.req, r.content, r.predecessor) catch |err| switch (err) {
+                            error.MissingPredecessorPayload => break :blk .{ .prefix_needed = req.slot.index - 1 },
+                            error.MissingPayload => break :blk .missing,
+                            error.MissingCommittedPrefix => break :blk .{ .prefix_needed = self.log.committed + 1 },
+                            else => return err,
+                        };
+                        break :blk .{ .vote = reply };
+                    },
+                    .learn => |c| {
+                        const protection = self.io.swapCancelProtection(.blocked);
+                        defer _ = self.io.swapCancelProtection(protection);
+                        try self.log.catchUp(req.from, req.slot, c.value, c.request, c.bytes);
+                        break :blk .ack;
+                    },
+                    .read_probe => break :blk .{ .read_bound = try self.log.readUpperBound() },
+                    .decoder_probe => {
+                        _ = try self.log.readUpperBound();
+                        if (self.log.sealed != null) return error.ConfigurationSealed;
+                        break :blk .{ .decoder_version = self.config.decoder_version };
+                    },
+                    .successor_plan_probe => {
+                        _ = try self.log.readUpperBound();
+                        break :blk .ack;
+                    },
+                    .fetch, .lookup, .candidate => {
+                        const decided = if (req.message == .fetch) null else try self.log.decision(req.slot);
+                        const value = switch (req.message) {
+                            .fetch => |value| value,
+                            .lookup => decided orelse break :blk .undecided,
+                            .candidate => decided orelse (try self.log.recordedValue(req.slot)) orelse break :blk .undecided,
+                            else => unreachable,
+                        };
+                        owned = self.log.fetch(a, value) catch |err| switch (err) {
+                            error.MissingPayload => if (req.message == .fetch) break :blk .missing else return err,
+                            else => return err,
+                        };
+                        const c: Wire.Content = .{ .value = value, .request = owned.?.request, .bytes = owned.?.bytes() };
+                        break :blk if (decided != null) .{ .learned = c } else .{ .content = c };
+                    },
+                    else => return error.UnexpectedPeerMessage,
+                }
+            };
+            return Wire.encode(a, &key, self.config.max_frame_bytes, .{
+                .from = req.to,
+                .to = req.from,
+                .slot = req.slot,
+                .correlation = try Wire.tag(bytes),
+                .message = message,
+            });
+        }
+
+        fn send(self: *Self, request: http.HttpRequest) !http.HttpResponse {
+            if (self.transport.supportsConcurrentRequests()) return self.transport.execute(self.alloc, request);
+            try self.transport_mutex.lock(self.io);
+            defer self.transport_mutex.unlock(self.io);
+            return self.transport.execute(self.alloc, request);
+        }
+
+        fn call(self: *Self, voter: usize, slot: Log.SlotId, message: Wire.Message) !Received {
+            if (voter >= n) return error.UnknownVoter;
+            const frame: Wire.Frame = .{ .from = self.log.config.node, .to = self.log.config.members[voter], .slot = slot, .message = message };
+            const key = self.log.config.peerKey(self.config.key);
+            const bytes = try Wire.encode(self.alloc, &key, self.config.max_frame_bytes, frame);
+            defer self.alloc.free(bytes);
+            var response: http.HttpResponse = if (voter == self.log.local)
+                .{ .status = 200, .body = try self.handle(self.alloc, bytes) }
+            else remote: {
+                const resolved = if (self.config.peer_resolver) |resolver| try resolver.resolveHttpUri(self.alloc, slot.group, frame.to, route) else null;
+                defer if (resolved) |uri| self.alloc.free(uri);
+                const uri = resolved orelse self.config.endpoints[voter];
+                if (uri.len == 0) return error.UnknownPeer;
+                break :remote try self.send(.{
+                    .method = .POST,
+                    .uri = uri,
+                    .body = bytes,
+                    .content_type = "application/octet-stream",
+                    .max_response_bytes = self.config.max_frame_bytes,
+                    .timeout_ms = self.config.request_timeout_ms,
+                });
+            };
+            errdefer response.deinit(self.alloc);
+            if (response.status != 200) {
+                if (message == .record and message.record.predecessor != null and
+                    (response.status == 400 or response.status == 413)) return error.LegacyRecordRequired;
+                return error.PeerRequestFailed;
+            }
+            const reply = try Wire.decode(&key, self.config.max_frame_bytes, response.body);
+            try Wire.verifyResponse(frame, try Wire.tag(bytes), reply);
+            return .{ .voter = voter, .response = response, .message = reply.message };
+        }
+
+        fn localContent(self: *Self, value: u256) !Log.Content {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            return self.log.fetch(self.alloc, value);
+        }
+
+        /// A cold replica knows a quorum has touched a slot, but it may not
+        /// know which voter still holds the bytes. Race authenticated replies
+        /// so a silent voter cannot hold up repair from a responsive one.
+        fn firstRemoteContent(self: *Self, slot: Log.SlotId, request: Wire.Message) !?Received {
+            std.debug.assert(request == .fetch or request == .candidate);
+            const Event = union(enum) { reply: anyerror!Received };
+            var events: [n]Event = undefined;
+            var sel = std.Io.Select(Event).init(self.io, &events);
+            defer while (sel.cancel()) |event| {
+                var unused = event.reply catch continue;
+                unused.response.deinit(self.alloc);
+            };
+            for (0..n) |voter| {
+                if (voter != self.log.local) try sel.concurrent(.reply, call, .{ self, voter, slot, request });
+            }
+            for (1..n) |_| {
+                var got = (try sel.await()).reply catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled => return err,
+                    else => continue,
+                };
+                if (got.message == .content or got.message == .learned) return got;
+                got.response.deinit(self.alloc);
+            }
+            return null;
+        }
+
+        // Joining a canceled quorum read may interrupt an RPC or a lock wait.
+        // Once a local WAL mutation starts, finish its durability boundary
+        // before observing cancellation. A half-written vote poisons the WAL.
+        fn lockForMutation(self: *Self) !std.Io.CancelProtection {
+            try self.io.checkCancel();
+            try self.mutex.lock(self.io);
+            return self.io.swapCancelProtection(.blocked);
+        }
+
+        fn unlockAfterMutation(self: *Self, previous: std.Io.CancelProtection) void {
+            self.mutex.unlock(self.io);
+            _ = self.io.swapCancelProtection(previous);
+        }
+
+        fn ensureContent(self: *Self, slot: Log.SlotId, value: u256) !void {
+            var got = (try self.firstRemoteContent(slot, .{ .fetch = value })) orelse return error.PayloadUnavailable;
+            defer got.response.deinit(self.alloc);
+            const c = got.message.content;
+            const protection = try self.lockForMutation();
+            defer self.unlockAfterMutation(protection);
+            try self.log.retain(value, c.request, c.bytes);
+        }
+
+        pub const Start = union(enum) { committed: u64, proposal: Log.Proposal };
+
+        pub fn start(self: *Self, request_id: u128, bytes: []const u8) !Start {
+            return self.startAfter(null, request_id, bytes, false);
+        }
+
+        /// Validate local admission before retaining payload or contacting a voter.
+        pub fn validateProposalSize(self: *const Self, bytes: usize) !void {
+            if (self.config.max_frame_bytes < @max(Wire.vote_frame_size, Wire.record_with_content_overhead) or bytes > self.config.max_frame_bytes - Wire.record_with_content_overhead)
+                return error.FrameTooLarge;
+        }
+
+        fn startAfter(self: *Self, prefix: ?u64, request_id: u128, bytes: []const u8, control: bool) !Start {
+            try self.validateProposalSize(bytes.len);
+            const value = if (control) Log.sealDigest(bytes) else Log.digest(request_id, bytes);
+            const protection = try self.lockForMutation();
+            defer self.unlockAfterMutation(protection);
+            return self.startLocked(prefix, request_id, bytes, control, value);
+        }
+
+        fn startLocked(self: *Self, prefix: ?u64, request_id: u128, bytes: []const u8, control: bool, value: u256) !Start {
+            if (control) if (self.log.sealed) |cut| {
+                if ((try self.log.decision(try self.log.slot(cut))).? != value) return error.WrongSuccessor;
+                if (prefix) |expected| if (cut - 1 != expected) return error.PrefixChanged;
+                return .{ .committed = cut };
+            };
+            if (!control) {
+                if (try self.log.receipt(request_id, value)) |index| {
+                    if (prefix) |expected| if (index - 1 != expected) return error.PrefixChanged;
+                    return .{ .committed = index };
+                }
+            }
+            if (prefix) |expected| if (self.log.committed != expected) return error.PrefixChanged;
+            if (self.log.sealed != null) return error.ConfigurationSealed;
+            const index = try std.math.add(u64, self.log.committed, 1);
+            return .{ .proposal = try self.log.proposeWithPayload(index, value, request_id, bytes) };
+        }
+
+        /// Each request belongs to one recorder and may be dispatched
+        /// concurrently by the host. Slow-path messages carry only the vote
+        /// unless the recorder explicitly asks for missing content.
+        pub fn vote(self: *Self, voter: usize, req: Log.Request) !Log.Reply {
+            const content = try self.initialContent(req.step, req.proposal.value);
+            defer if (content) |c| c.deinit(self.alloc);
+            return self.voteWithContent(voter, req, content, null);
+        }
+
+        fn initialContent(self: *Self, step: u64, value: u256) !?Log.Content {
+            if (step != 4) return null;
+            return self.localContent(value) catch |err| switch (err) {
+                error.MissingPayload => null,
+                else => return err,
+            };
+        }
+
+        fn voteWithContent(self: *Self, voter: usize, req: Log.Request, initial: ?Log.Content, predecessor: ?u256) !Log.Reply {
+            var hint = predecessor;
+            var fetched: ?Log.Content = null;
+            defer if (fetched) |c| c.deinit(self.alloc);
+            var remaining = self.config.max_prefix_entries_per_vote;
+            while (true) {
+                const value = req.proposal.value;
+                const content = initial orelse fetched;
+                const record: Wire.Record = .{
+                    .req = req,
+                    .content = if (content) |c| .{ .value = value, .request = c.request, .bytes = c.bytes() } else null,
+                    .predecessor = hint,
+                };
+                hint = null;
+                var got = self.call(voter, req.slot, .{ .record = record }) catch |err| switch (err) {
+                    error.LegacyRecordRequired, error.FrameTooLarge => {
+                        if (record.predecessor == null) return err;
+                        continue;
+                    },
+                    else => return err,
+                };
+                defer got.response.deinit(self.alloc);
+                if (got.message == .vote) return got.message.vote;
+                if (got.message == .prefix_needed) {
+                    if (remaining == 0) return error.MissingCommittedPrefix;
+                    remaining -= 1;
+                    try self.announce(voter, got.message.prefix_needed);
+                    continue;
+                }
+                if (content != null) return error.UnexpectedPeerMessage;
+                fetched = self.localContent(value) catch |err| switch (err) {
+                    error.MissingPayload => blk: {
+                        try self.ensureContent(req.slot, value);
+                        break :blk try self.localContent(value);
+                    },
+                    else => return err,
+                };
+            }
+        }
+
+        pub fn accept(self: *Self, p: *Log.Proposal, voter: usize, reply: Log.Reply) !Log.Action {
+            if (voter >= n) return error.UnknownVoter;
+            {
+                const protection = try self.lockForMutation();
+                defer self.unlockAfterMutation(protection);
+                if (self.log.receive(p, self.log.config.members[voter], reply)) |result| return result else |err| {
+                    if (err != error.MissingPayload) return err;
+                }
+            }
+            try self.ensureContent(p.slot, p.decided.?);
+            const protection = try self.lockForMutation();
+            defer self.unlockAfterMutation(protection);
+            return self.log.receive(p, self.log.config.members[voter], reply);
+        }
+
+        const VoteResult = struct { voter: usize, reply: anyerror!Log.Reply };
+        fn remoteVote(self: *Self, voter: usize, req: Log.Request, content: ?Log.Content, predecessor: ?u256) VoteResult {
+            return .{ .voter = voter, .reply = self.voteWithContent(voter, req, content, predecessor) };
+        }
+
+        fn predecessorDecision(self: *Self, slot: Log.SlotId) !?u256 {
+            if (!self.log.config.ordered_membership or slot.index <= 1 or self.config.max_prefix_entries_per_vote == 0) return null;
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            if (slot.index - 1 > self.log.committed) return null;
+            var predecessor = slot;
+            predecessor.index -= 1;
+            return self.log.decision(predecessor) catch |err| switch (err) {
+                error.HistoricalSlot => null,
+                else => return err,
+            };
+        }
+
+        /// Dispatch remote votes concurrently. All replies are correlated
+        /// with their original requests; pending RPCs are cancelled and joined
+        /// when a quorum advances the step. Keep local WAL I/O on the caller.
+        pub fn round(self: *Self, p: *Log.Proposal, random: std.Random) !Log.Action {
+            const Event = union(enum) { vote: VoteResult };
+            // All first-step requests carry the same value, including when
+            // their recorder priorities differ. Join every RPC before freeing
+            // the shared, verified WAL frame.
+            const content = try self.initialContent(p.step, p.proposal.value);
+            defer if (content) |c| c.deinit(self.alloc);
+            const predecessor = try self.predecessorDecision(p.slot);
+            var buffer: [n]Event = undefined;
+            var sel = std.Io.Select(Event).init(self.io, &buffer);
+            defer sel.cancelDiscard();
+            for (0..n) |peer| {
+                if (peer == self.log.local) continue;
+                const req = try p.request(peer, random);
+                try sel.concurrent(.vote, remoteVote, .{ self, peer, req, content, predecessor });
+            }
+            const local = self.log.local;
+            // The local recorder already has custody of the verified frame.
+            const local_reply = try self.voteWithContent(local, try p.request(local, random), null, null);
+            const action = try self.accept(p, local, local_reply);
+            if (action != .wait) return action;
+            for (1..n) |_| {
+                const result = (try sel.await()).vote;
+                const reply = result.reply catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled => return err,
+                    else => continue,
+                };
+                const next = try self.accept(p, result.voter, reply);
+                if (next != .wait) return next;
+            }
+            return error.QuorumUnavailable;
+        }
+
+        /// Progress the contiguous frontier, helping any already-bound slot
+        /// to completion before trying this request again. A bounded attempt
+        /// may be retried using the same request ID and bytes.
+        pub fn submit(self: *Self, request_id: u128, bytes: []const u8, random: std.Random, step_budget: usize) !u64 {
+            return self.submitValue(request_id, bytes, random, step_budget, false);
+        }
+
+        /// Bind the mounted projection and per-call work limits. A proposer
+        /// can lose its attempted slot, so it returns an accepted index only
+        /// once the exact command has a decision. Application is independent.
+        pub fn Writer(comptime Sink: type) type {
+            return struct {
+                peer: *Self,
+                sink: *Sink,
+                max_rounds: usize,
+                max_entries: usize,
+
+                pub fn write(self: *@This(), comptime guarantee: replicated.Guarantee, command: replicated.Command) !replicated.Receipt(guarantee) {
+                    if (guarantee == .result) {
+                        if (comptime !@hasDecl(Sink, "commandResult")) return error.ApplicationResultsUnavailable;
+                        if (!self.sink.supportsCommandResults()) return error.ApplicationResultsUnavailable;
+                    }
+                    const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+                    const index = try self.peer.submit(command.request_id, command.bytes, entropy.interface(), self.max_rounds);
+                    switch (guarantee) {
+                        .accepted => return .{ .accepted_index = index },
+                        .committed => return .{ .committed_index = index },
+                        .applied, .result => try self.peer.applyThrough(index, self.sink, self.max_entries),
+                    }
+                    if (guarantee == .applied) return .{ .applied_index = index };
+                    return self.peer.commandResult(index, command.request_id, command.bytes, self.sink);
+                }
+            };
+        }
+
+        /// Decide the old epoch's final slot. A retry with the winning ordered
+        /// membership returns the original cut, including after a restart.
+        pub fn reconfigure(self: *Self, members: []const u64, random: std.Random, step_budget: usize) !u64 {
+            if (!self.log.config.ordered_membership) return error.FixedConfiguration;
+            const bytes = try Log.encodeSuccessor(self.alloc, try std.math.add(u64, self.log.config.epoch, 1), members);
+            defer self.alloc.free(bytes);
+            return self.submitValue(0, bytes, random, step_budget, true);
+        }
+
+        /// The caller passes the digest of a committed catalog plan. A
+        /// surviving quorum must understand the plan-bearing terminal record.
+        pub fn reconfigurePlanned(self: *Self, members: []const u64, plan: [32]u8, random: std.Random, step_budget: usize) !u64 {
+            if (!self.log.config.ordered_membership) return error.FixedConfiguration;
+            const bytes = try Log.encodePlannedSuccessor(self.alloc, try std.math.add(u64, self.log.config.epoch, 1), members, plan);
+            defer self.alloc.free(bytes);
+            try self.validateProposalSize(bytes.len);
+            {
+                const protection = try self.lockForMutation();
+                defer self.unlockAfterMutation(protection);
+                if (self.log.sealed) |cut| {
+                    if ((try self.log.decision(try self.log.slot(cut))).? != Log.sealDigest(bytes)) return error.WrongSuccessor;
+                    return cut;
+                }
+            }
+            var capable: usize = 1;
+            for (0..n) |voter| {
+                if (capable > n / 2) break;
+                if (voter == self.log.local) continue;
+                var nonce: [32]u8 = undefined;
+                try self.io.randomSecure(&nonce);
+                var got = self.call(voter, try self.log.slot(1), .{ .successor_plan_probe = nonce }) catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => return err,
+                    else => continue,
+                };
+                got.response.deinit(self.alloc);
+                capable += 1;
+            }
+            if (capable <= n / 2) return error.SuccessorPlanQuorumUnavailable;
+            return self.submitValue(0, bytes, random, step_budget, true);
+        }
+
+        fn submitValue(self: *Self, request_id: u128, bytes: []const u8, random: std.Random, step_budget: usize, control: bool) !u64 {
+            var steps: usize = 0;
+            while (true) {
+                var p = switch (try self.startAfter(null, request_id, bytes, control)) {
+                    .committed => |index| return index,
+                    .proposal => |p| p,
+                };
+                while (steps < step_budget) {
+                    steps += 1;
+                    if (try self.round(&p, random) == .decide) break;
+                } else return error.ProposalBudgetExhausted;
+            }
+        }
+
+        /// Propose only at prefix + 1. A caller that authorized a command
+        /// against that prefix must repeat its check if another command wins.
+        pub fn submitAfter(self: *Self, prefix: u64, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize) !u64 {
+            return self.submitValueAfter(prefix, request_id, bytes, random, max_rounds, false);
+        }
+
+        /// Seal only the prefix covered by the host's authorized return plan.
+        /// A competing command advances the prefix and invalidates that plan.
+        pub fn sealForRaft(self: *Self, plan: Log.RaftReturn, random: std.Random, max_rounds: usize) !u64 {
+            if (!self.log.config.ordered_membership) return error.FixedConfiguration;
+            const bytes = try plan.encode(try std.math.add(u64, self.log.config.epoch, 1));
+            return self.submitValueAfter(plan.cut - 1, 0, &bytes, random, max_rounds, true);
+        }
+
+        pub fn approvedRaftReturnCut(self: *Self, cut: u64, digest: [32]u8) !?u64 {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.log.sealed == null) {
+                if (cut == 0 or self.log.committed != cut - 1) return error.PrefixChanged;
+                return null;
+            }
+            const terminal = try self.log.raftReturn(self.alloc);
+            if (terminal.cut != cut or !std.mem.eql(u8, &terminal.plan_digest, &digest)) return error.WrongSuccessor;
+            return terminal.cut;
+        }
+
+        /// The approved roster, application, incarnation and prefix must
+        /// still match while admitting the terminal decision.
+        pub fn sealApprovedRaftReturn(self: *Self, plan: raft_handoff.ReturnPlan, digest: [32]u8, random: std.Random, max_rounds: usize) !u64 {
+            if (!std.mem.eql(u8, &digest, &try plan.digest())) return error.ConflictingHandoff;
+            const bytes = try (Log.RaftReturn{ .cut = plan.cut, .plan_digest = digest }).encode(try std.math.add(u64, plan.source_epoch, 1));
+            try self.validateProposalSize(bytes.len);
+            const value = Log.sealDigest(&bytes);
+            const started = blk: {
+                const protection = try self.lockForMutation();
+                defer self.unlockAfterMutation(protection);
+                const cfg = self.log.config;
+                const incarnation = cfg.incarnation orelse return error.ConflictingHandoff;
+                if (!cfg.ordered_membership or cfg.group != plan.source_group or cfg.epoch != plan.source_epoch or
+                    cfg.application != plan.source_application or !std.mem.eql(u8, &incarnation, &plan.source_incarnation) or
+                    !std.mem.eql(u64, &cfg.members, plan.source_voters))
+                    return error.ConflictingHandoff;
+                const prefix = plan.cut - 1;
+                if ((self.log.sealed == null and self.log.committed != prefix) or
+                    (self.log.sealed != null and self.log.sealed.? != plan.cut)) return error.PrefixChanged;
+                if (!std.mem.eql(u8, &try self.log.prefixHash(prefix), &plan.prefix_hash)) return error.ConflictingHandoff;
+                break :blk try self.startLocked(prefix, 0, &bytes, true, value);
+            };
+            return self.finishAfter(started, value, random, max_rounds);
+        }
+
+        pub fn draftRaftReturn(self: *Self, application: anytype, destination: return_export.Destination, limits: return_export.Limits) !return_export.Draft {
+            const capture = blk: {
+                try self.mutex.lock(self.io);
+                defer self.mutex.unlock(self.io);
+                break :blk try return_export.pin(self.alloc, self.log, application, destination, limits.entries);
+            };
+            return capture.materialize(limits.snapshot_bytes);
+        }
+
+        /// Verify the sealed log, application image and local receipts under
+        /// the same lock as ordered application.
+        pub fn attestRaftReturn(self: *Self, plan: raft_handoff.ReturnPlan, application: anytype, snapshot: []const u8, rows: []const raft_handoff.ReplayReceipt, key: [32]u8) !raft_handoff.Receipt {
+            return self.attestRaftReturnImage(plan, application, .{ .bytes = snapshot }, rows, key);
+        }
+
+        pub fn attestRaftReturnImage(self: *Self, plan: raft_handoff.ReturnPlan, application: anytype, snapshot: @import("../replication/return_image.zig").Image, rows: []const raft_handoff.ReplayReceipt, key: [32]u8) !raft_handoff.Receipt {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            return plan.attestImage(self.alloc, self.log, application, snapshot, rows, key);
+        }
+
+        pub fn attestApprovedRaftReturnImage(self: *Self, plan: raft_handoff.ReturnPlan, application: anytype, rows: []const raft_handoff.ReplayReceipt, key: [32]u8) !raft_handoff.Receipt {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            return plan.attestApprovedImage(self.alloc, self.log, application, rows, key);
+        }
+
+        pub fn attestRaftReturnWitness(self: *Self, plan: raft_handoff.ReturnPlan, application: anytype, rows: []const raft_handoff.ReplayReceipt, key: [32]u8) !raft_handoff.Receipt {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            return plan.attestWitness(self.alloc, self.log, application, rows, key);
+        }
+
+        fn submitValueAfter(self: *Self, prefix: u64, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, control: bool) !u64 {
+            const expected = if (control) Log.sealDigest(bytes) else Log.digest(request_id, bytes);
+            return self.finishAfter(try self.startAfter(prefix, request_id, bytes, control), expected, random, max_rounds);
+        }
+
+        fn finishAfter(self: *Self, started: Start, expected: u256, random: std.Random, max_rounds: usize) !u64 {
+            var proposal = switch (started) {
+                .committed => |index| return index,
+                .proposal => |p| p,
+            };
+            for (0..max_rounds) |_| switch (try self.round(&proposal, random)) {
+                .decide => |value| {
+                    if (value != expected) return error.PrefixChanged;
+                    return proposal.slot.index;
+                },
+                else => {},
+            };
+            return error.ProposalBudgetExhausted;
+        }
+
+        /// Acknowledge the exact request after its effects are durable in the
+        /// local sink. Retrying after a lost commit or apply response uses the
+        /// original receipt and resumes at the sink's own durable cursor.
+        pub fn submitApplied(self: *Self, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !u64 {
+            const index = try self.submit(request_id, bytes, random, max_rounds);
+            try self.applyThrough(index, sink, max_entries);
+            return index;
+        }
+
+        /// An applied command can have a deterministic semantic rejection.
+        /// Return that original result on every retry, including after reopen.
+        pub fn submitResult(self: *Self, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !u64 {
+            const index = try self.submit(request_id, bytes, random, max_rounds);
+            return self.applicationResult(index, request_id, bytes, sink, max_entries);
+        }
+
+        /// Bind a local effect to the prefix that authorized it and wait for
+        /// its durable semantic outcome before returning to the recovery worker.
+        pub fn submitResultAfter(self: *Self, prefix: u64, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !u64 {
+            const index = try self.submitAfter(prefix, request_id, bytes, random, max_rounds);
+            return self.applicationResult(index, request_id, bytes, sink, max_entries);
+        }
+
+        /// Read the journal for an exact, locally completed command under the
+        /// same lock used to publish and validate the application checkpoint.
+        pub fn commandResult(self: *Self, index: u64, request_id: u128, bytes: []const u8, sink: anytype) !replicated.CommandResult {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            return sink.commandResult(self.log.config.group, index, Log.digest(request_id, bytes), try self.log.prefixHash(index));
+        }
+
+        fn applicationResult(self: *Self, index: u64, request_id: u128, bytes: []const u8, sink: anytype, max_entries: usize) !u64 {
+            try self.applyThrough(index, sink, max_entries);
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            try sink.checkResult(self.log.config.group, index, Log.digest(request_id, bytes), try self.log.prefixHash(index));
+            return index;
+        }
+
+        pub fn applyThrough(self: *Self, index: u64, sink: anytype, max_entries: usize) !void {
+            var remaining = max_entries;
+            while (true) switch (try self.advanceApplication(sink, index, &remaining)) {
+                .ready => return,
+                .advanced => continue,
+                .missing => return error.MissingCommittedPrefix,
+                .limit => return error.ApplyBudgetExhausted,
+            };
+        }
+
+        pub const CommittedRequest = struct { index: u64, content: Log.Content };
+
+        /// Read the original admitted bytes from the local durable prefix.
+        /// Callers requiring current authority must first recover a quorum cut.
+        pub fn committedRequest(self: *Self, alloc: std.mem.Allocator, request_id: u128) !?CommittedRequest {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            const original = (try self.log.committedRequest(request_id)) orelse return null;
+            return .{ .index = original.index, .content = try self.log.fetch(alloc, original.value) };
+        }
+
+        /// Disseminate a durable decision. Peers that miss this notification
+        /// can recover the same entry with catchUp.
+        pub fn announce(self: *Self, voter: usize, index: u64) !void {
+            const slot = try self.log.slot(index);
+            const value = blk: {
+                try self.mutex.lock(self.io);
+                defer self.mutex.unlock(self.io);
+                break :blk (try self.log.decision(slot)) orelse return error.UndecidedSlot;
+            };
+            const c = try self.localContent(value);
+            defer c.deinit(self.alloc);
+            var got = try self.call(voter, slot, .{ .learn = .{ .value = value, .request = c.request, .bytes = c.bytes() } });
+            defer got.response.deinit(self.alloc);
+        }
+
+        /// Repair one missing slot from a peer. Serving the next client
+        /// receipt may require repeating this for an earlier undecided gap.
+        pub fn catchUp(self: *Self, from: usize, index: u64) !bool {
+            const slot = try self.log.slot(index);
+            var got = try self.call(from, slot, .lookup);
+            defer got.response.deinit(self.alloc);
+            if (got.message == .undecided) return false;
+            const c = got.message.learned;
+            const protection = try self.lockForMutation();
+            defer self.unlockAfterMutation(protection);
+            try self.log.catchUp(self.log.config.members[from], slot, c.value, c.request, c.bytes);
+            return true;
+        }
+
+        pub const FollowStatus = enum { idle, more, unavailable, sealed };
+
+        /// Pull decided entries from one voter and apply the local contiguous
+        /// prefix. Each fetched or applied entry consumes one unit of budget.
+        /// The local voter only drains application work, including when all
+        /// remote links are down. An undecided vote needs normal quorum repair.
+        pub fn followOnce(self: *Self, voter: usize, sink: anytype, budget: usize) !FollowStatus {
+            return self.followUntil(voter, sink, budget, null);
+        }
+
+        pub fn followUntil(self: *Self, voter: usize, sink: anytype, budget: usize, stopped: ?*const std.atomic.Value(bool)) !FollowStatus {
+            if (voter >= n) return error.UnknownVoter;
+            if (budget == 0) return error.InvalidFollowBudget;
+            const Sink = @typeInfo(@TypeOf(sink)).pointer.child;
+            var remaining = budget;
+            while (remaining > 0) {
+                if (stopped) |flag| {
+                    if (flag.load(.acquire)) return error.Canceled;
+                }
+                const slot = blk: {
+                    try self.mutex.lock(self.io);
+                    defer self.mutex.unlock(self.io);
+                    // Preserve the pre-seal application image while the
+                    // terminal Raft return remains durable in the WAL.
+                    const target = if (self.log.raftReturnCut()) |cut| cut - 1 else self.log.committed;
+                    const progress = self.advanceApplicationLocked(sink, target, &remaining) catch |err| {
+                        // The sink has kept its durable cursor at the previous
+                        // entry. Retry the same slot when owner admission opens.
+                        if (@hasDecl(Sink, "isApplyRetryable") and sink.isApplyRetryable(err)) return .unavailable;
+                        return err;
+                    };
+                    switch (progress) {
+                        .advanced => continue,
+                        .ready => {},
+                        .missing, .limit => unreachable,
+                    }
+                    if (self.log.sealed != null) return .sealed;
+                    if (voter == self.log.local) return .idle;
+                    break :blk try self.log.slot(try std.math.add(u64, self.log.committed, 1));
+                };
+                var got = self.call(voter, slot, .lookup) catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => return err,
+                    else => return .unavailable,
+                };
+                defer got.response.deinit(self.alloc);
+                if (got.message == .undecided) return .idle;
+                const c = got.message.learned;
+                const protection = try self.lockForMutation();
+                defer self.unlockAfterMutation(protection);
+                try self.log.catchUp(self.log.config.members[voter], slot, c.value, c.request, c.bytes);
+                remaining -= 1;
+            }
+            return .more;
+        }
+
+        fn probe(self: *Self, voter: usize, nonce: [32]u8) anyerror!u64 {
+            var got = try self.call(voter, try self.log.slot(1), .{ .read_probe = nonce });
+            defer got.response.deinit(self.alloc);
+            return got.message.read_bound;
+        }
+
+        /// Query one member using the normal authenticated read probe. Its
+        /// response is a liveness hint, never a quorum proof.
+        pub fn probeVoter(self: *Self, node: u64) !u64 {
+            const voter = std.mem.indexOfScalar(u64, &self.log.config.members, node) orelse return error.UnknownVoter;
+            var nonce: [32]u8 = undefined;
+            try self.io.randomSecure(&nonce);
+            return self.probe(voter, nonce);
+        }
+
+        fn decoderReady(self: *Self, voter: usize, required: u16) !bool {
+            var nonce: [32]u8 = undefined;
+            try self.io.randomSecure(&nonce);
+            var got = self.call(voter, try self.log.slot(1), .{ .decoder_probe = nonce }) catch |err| switch (err) {
+                error.Canceled, error.OutOfMemory => return err,
+                else => return false,
+            };
+            defer got.response.deinit(self.alloc);
+            return got.message.decoder_version >= required;
+        }
+
+        /// Capability activation needs the entire protected membership.
+        /// Callers still have to commit the activation in this configuration.
+        /// An older binary, an unavailable member or a sealed log fails closed.
+        pub fn requireDecoderVersion(self: *Self, required: u16) !void {
+            if (required == 0 or self.config.decoder_version < required) return error.ApplicationDecoderUnavailable;
+            for (0..n) |voter| {
+                if (!try self.decoderReady(voter, required)) return error.ApplicationDecoderUnavailable;
+            }
+        }
+
+        /// A capability already activated by all voters can keep operating
+        /// with a majority that still advertises the required decoder.
+        pub fn requireDecoderQuorum(self: *Self, required: u16) !void {
+            if (required == 0 or self.config.decoder_version < required) return error.ApplicationDecoderUnavailable;
+            const Event = union(enum) { ready: anyerror!bool };
+            var events: [n]Event = undefined;
+            var selected = std.Io.Select(Event).init(self.io, &events);
+            defer selected.cancelDiscard();
+            for (0..n) |voter| {
+                if (voter != self.log.local)
+                    try selected.concurrent(.ready, decoderReady, .{ self, voter, required });
+            }
+            if (!try self.decoderReady(self.log.local, required)) return error.ApplicationDecoderUnavailable;
+            var ready: usize = 1;
+            for (1..n) |_| {
+                if (ready > n / 2) return;
+                if (try (try selected.await()).ready) ready += 1;
+            }
+            if (ready <= n / 2) return error.ApplicationDecoderUnavailable;
+        }
+
+        fn readQuorum(self: *Self) !u64 {
+            return self.readQuorumWithLocal(null);
+        }
+
+        fn readQuorumWithLocal(self: *Self, local_bound: ?u64) !u64 {
+            var nonce: [32]u8 = undefined;
+            try self.io.randomSecure(&nonce);
+            const Event = union(enum) { bound: anyerror!u64 };
+            var events: [n]Event = undefined;
+            var sel = std.Io.Select(Event).init(self.io, &events);
+            defer sel.cancelDiscard();
+            for (0..n) |voter| {
+                if (voter != self.log.local) try sel.concurrent(.bound, probe, .{ self, voter, nonce });
+            }
+            var upper = local_bound orelse try self.probe(self.log.local, nonce);
+            var replies: usize = 1;
+            for (1..n) |_| {
+                if (replies > n / 2) break;
+                const bound = (try sel.await()).bound catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled => return err,
+                    else => continue,
+                };
+                upper = @max(upper, bound);
+                replies += 1;
+            }
+            if (replies <= n / 2) return error.QuorumUnavailable;
+            return upper;
+        }
+
+        pub const FrozenPrefix = struct {
+            index: u64,
+            hash: [32]u8,
+        };
+
+        /// Called while storage publication is frozen. Never wait for an apply
+        /// task that can in turn be waiting for that storage fence.
+        pub fn captureFrozenPrefix(self: *Self, sink: anytype) !FrozenPrefix {
+            if (!self.mutex.tryLock()) return error.ReadUnavailable;
+            defer self.mutex.unlock(self.io);
+            const upper = try self.log.readUpperBound();
+            const applied = try sink.appliedIndex(self.log.config.group);
+            if (self.log.sealed != null or applied != self.log.committed or upper != applied)
+                return error.ReadUnavailable;
+            return .{ .index = applied, .hash = try self.log.prefixHash(applied) };
+        }
+
+        /// A frozen statement cannot repair or apply anything while it holds
+        /// its storage fences. Sample the local bound without waiting, then
+        /// obtain fresh authenticated bounds from a majority's other voters.
+        pub fn validateFrozenPrefix(self: *Self, sink: anytype, expected: FrozenPrefix) !u64 {
+            const before = try self.captureFrozenPrefix(sink);
+            if (!std.meta.eql(before, expected)) return error.ReadUnavailable;
+            const upper = try self.readQuorumWithLocal(before.index);
+            if (upper > expected.index) return error.ReadUnavailable;
+            if (!std.meta.eql(try self.captureFrozenPrefix(sink), expected)) return error.ReadUnavailable;
+            return upper;
+        }
+
+        /// A retained snapshot no longer freezes the owner. Complete a fresh
+        /// read quorum, then check the historical hash in the applied history.
+        pub fn validateRetainedPrefix(self: *Self, sink: anytype, expected: FrozenPrefix, random: std.Random, max_entries: usize, max_rounds: usize) !void {
+            const Capture = struct {
+                log: *Log,
+                expected: FrozenPrefix,
+
+                pub fn open(capture: *@This(), applied: u64) !void {
+                    if (applied < capture.expected.index) return error.ReadUnavailable;
+                    const hash = capture.log.prefixHash(capture.expected.index) catch |err| switch (err) {
+                        error.SnapshotRequired => return error.SqlRelationOwnerChanged,
+                        else => return err,
+                    };
+                    if (!std.mem.eql(u8, &hash, &capture.expected.hash)) return error.SqlRelationOwnerChanged;
+                }
+            };
+            var capture: Capture = .{ .log = self.log, .expected = expected };
+            _ = try self.readSnapshot(sink, random, max_entries, max_rounds, &capture);
+        }
+
+        fn recoverReadSlot(self: *Self, slot: Log.SlotId, random: std.Random, rounds: *usize) !void {
+            var got = try self.call(self.log.local, slot, .candidate);
+            if (got.message == .undecided) {
+                got.response.deinit(self.alloc);
+                got = (try self.firstRemoteContent(slot, .candidate)) orelse return error.ReadSlotUnavailable;
+            }
+            defer got.response.deinit(self.alloc);
+            var proposal = blk: {
+                const protection = try self.lockForMutation();
+                defer self.unlockAfterMutation(protection);
+                if (got.message == .learned) {
+                    const c = got.message.learned;
+                    return self.log.catchUp(self.log.config.members[got.voter], slot, c.value, c.request, c.bytes);
+                }
+                const c = got.message.content;
+                try self.log.retain(c.value, c.request, c.bytes);
+                break :blk try self.log.propose(slot.index, c.value);
+            };
+            while (rounds.* > 0) {
+                rounds.* -= 1;
+                if (try self.round(&proposal, random) == .decide) return;
+            }
+            return error.ProposalBudgetExhausted;
+        }
+
+        /// For this fixed group, a majority intersects the recorder quorum of
+        /// every decision preceding the read. Each fresh probe reports the
+        /// highest durable vote, even if its decision was never announced.
+        /// Open the application's consistent snapshot after this call. A
+        /// returned index is a lower bound for that read, never a lease.
+        /// The preferred voter can try this predecessor for a conditional
+        /// write. Backup proposers repair the prefix through a read quorum.
+        /// A successful submitAfter still needs the next slot's quorum, which excludes an
+        /// intervening decision. This observation grants no read authority.
+        pub fn locallyAppliedPredecessor(self: *Self, sink: anytype) !?u64 {
+            if (self.log.config.node != self.log.config.members[0]) return null;
+            if (!self.mutex.tryLock()) return null;
+            defer self.mutex.unlock(self.io);
+            const upper = try self.log.readUpperBound();
+            const committed = self.log.committed;
+            if (self.log.sealed != null) return error.ConfigurationSealed;
+            if (committed == 0 or upper != committed) return null;
+            const applied = try sink.appliedIndex(self.log.config.group);
+            if (applied > committed) return error.AppliedIndexAheadOfLog;
+            return if (applied == committed) committed else null;
+        }
+
+        pub fn readBarrier(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize) !u64 {
+            return self.readPrefix(sink, random, max_entries, max_rounds, null);
+        }
+
+        /// Capture a local view of multiple apply destinations at one cursor.
+        /// capture.open(index) must copy the result or pin independent storage
+        /// snapshots before returning. It runs under the replica mutex and
+        /// must not reenter this peer. A failed capture does not yield a view.
+        pub fn readSnapshot(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype) !u64 {
+            if (@TypeOf(capture) == @TypeOf(null)) @compileError("readSnapshot requires a capture object");
+            return self.readPrefix(sink, random, max_entries, max_rounds, capture);
+        }
+
+        fn readPrefix(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype) !u64 {
+            const upper = try self.readQuorum();
+            var entries = max_entries;
+            var rounds = max_rounds;
+            while (true) {
+                const progress = blk: {
+                    try self.io.checkCancel();
+                    try self.mutex.lock(self.io);
+                    defer self.mutex.unlock(self.io);
+                    // An apply attempt after the probes may already have
+                    // written one destination before failing. Finish any such
+                    // local entry before opening a cross-store view.
+                    const target = if (@TypeOf(capture) == @TypeOf(null)) upper else @max(upper, self.log.committed);
+                    if (self.log.raftReturnCut() != null) return error.ConfigurationSealed;
+                    const progress = try self.advanceApplicationLocked(sink, target, &entries);
+                    if (progress == .ready) {
+                        if (self.log.sealed != null) return error.ConfigurationSealed;
+                        if (@TypeOf(capture) != @TypeOf(null)) try capture.open(progress.ready);
+                        return progress.ready;
+                    }
+                    break :blk progress;
+                };
+                switch (progress) {
+                    .ready => unreachable,
+                    .advanced => continue,
+                    .missing => |slot| try self.recoverReadSlot(slot, random, &rounds),
+                    .limit => return error.ReadApplyBudgetExhausted,
+                }
+            }
+        }
+
+        const ApplyProgress = union(enum) { ready: u64, advanced, missing: Log.SlotId, limit };
+
+        // Yield the replica lock between entries. Both write acknowledgments
+        // and read barriers require a sink which durably advances its cursor.
+        fn advanceApplication(self: *Self, sink: anytype, target: u64, remaining: *usize) !ApplyProgress {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            return self.advanceApplicationLocked(sink, target, remaining);
+        }
+
+        fn advanceApplicationLocked(self: *Self, sink: anytype, target: u64, remaining: *usize) !ApplyProgress {
+            _ = try self.log.readUpperBound();
+            const group = self.log.config.group;
+            const cursor = try sink.appliedIndex(group);
+            if (cursor > self.log.committed) return error.AppliedIndexAheadOfLog;
+            if (cursor >= target) return .{ .ready = cursor };
+            if (remaining.* == 0) return .limit;
+            const next = try self.log.slot(cursor + 1);
+            if (cursor == self.log.committed) return .{ .missing = next };
+            // The projection, native effects and completion receipt form one
+            // recoverable apply attempt. Cancellation resumes between entries.
+            const protection = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(protection);
+            if (!try self.log.applyOne(self.alloc, sink)) return error.MissingReadyEntry;
+            if (try sink.appliedIndex(group) != next.index) return error.InvalidAppliedIndex;
+            remaining.* -= 1;
+            return .advanced;
+        }
+
+        pub fn applyOne(self: *Self, sink: anytype) !bool {
+            const protection = try self.lockForMutation();
+            defer self.unlockAfterMutation(protection);
+            return self.log.applyOne(self.alloc, sink);
+        }
+    };
+}

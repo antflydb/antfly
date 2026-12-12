@@ -396,6 +396,9 @@ pub const Forward = struct {
             .eps = text.rms_norm_eps,
         };
         try self.normalization.runPair(ctx, query_norm[0], query_norm[1], replay_position);
+        if (r.visit.group == .full) if (r.cache_owner.matching) |*owner| {
+            if (position < owner.plan.prefix) try owner.observe(r.visit.slot, position, rows, r.workspace.get(.q_norm));
+        };
         for ([_]struct { Temp, Temp, Weight, Weight, DeviceBuffer, DeviceBuffer, DeviceBuffer, f32 }{
             .{ .k, .k_norm, .k_taps, .k_dynamic, r.input.k, r.old_history.key, r.next_history.key, text.qk_l2_clip_threshold },
             .{ .v, .v_norm, .v_taps, .v_dynamic, r.input.v, r.old_history.value, r.next_history.value, 0 },
@@ -416,11 +419,13 @@ pub const Forward = struct {
                 .output_scale = if (layer.local) 1.0 / @sqrt(@as(f32, 5.0)) else 1.0 / 3.0,
             }, op[7], text.rms_norm_eps);
         }
-        const fuse_relative = r.training_capture == null and r.use_native_prefill and replay == null and (layer.local or rows >= 512) and text.rel_extent != 0 and
+        const probe_bias = r.visit.group == .full and r.cache_owner.matching != null and r.cache_owner.matching.?.probesBias(r.visit.slot);
+        const fuse_relative = !probe_bias and r.training_capture == null and r.use_native_prefill and replay == null and (layer.local or rows >= 512) and text.rel_extent != 0 and
             text.d_rel == relative.relative_width and
             self.attention.supportsRelativeProjection(ctx, rows, text.num_attention_heads, text.num_key_value_heads);
         if (!fuse_relative)
             try blas.matmulBf16WeightBf16Out(ctx, r.workspace.get(.rel_logits), r.workspace.get(.r_norm), layer.get(.relative_basis), r.blas_space, @as(usize, rows) * text.num_attention_heads, text.d_rel, text.rel_extent);
+        if (probe_bias) try r.cache_owner.matching.?.observeBias(r.visit.slot, position, rows, r.workspace.get(.rel_logits), projected[@backingInt(Temp.sink)]);
         const staged: cache.Planes = .{ .key = r.workspace.get(.k_norm), .value = r.workspace.get(.v_norm) };
         const decode_append = rows == 1 and position >= text.sliding_window_size and
             ctx.info.compute_major == 12 and ctx.info.compute_minor == 1;
@@ -449,7 +454,7 @@ pub const Forward = struct {
         } else try self.attention.run(ctx, .{
             .geometry = .{
                 .rows = rows,
-                .start = position,
+                .start = position - binding.position_offset,
                 .q_heads = text.num_attention_heads,
                 .kv_heads = text.num_key_value_heads,
                 .window = if (layer.local) text.sliding_window_size else 0,

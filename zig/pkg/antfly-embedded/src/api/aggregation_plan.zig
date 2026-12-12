@@ -326,10 +326,14 @@ pub fn collectAggregationFullResult(
 pub noinline fn collectFullResult(
     alloc: std.mem.Allocator,
     original: types.SearchRequest,
-    full_req: types.SearchRequest,
+    full_req_in: types.SearchRequest,
     searcher: SearchCapability,
     operation: []const u8,
 ) !types.SearchResult {
+    // The rerun feeds only these aggregations: a storage owner may answer it
+    // from typed doc-value columns rather than loading every stored document.
+    var full_req = full_req_in;
+    if (full_req.doc_value_aggregations_json.len == 0) full_req.doc_value_aggregations_json = original.aggregations_json;
     const budget = aggregationFullResultBudget();
     switch (try aggregationDomainPlan(original, full_req, budget)) {
         .unchanged => {

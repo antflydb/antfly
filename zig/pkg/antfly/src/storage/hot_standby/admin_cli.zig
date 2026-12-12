@@ -23,19 +23,19 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const admin = @import("admin.zig");
-const fencing = @import("fencing.zig");
+const fencing = @import("../../replication/hot_standby/fencing.zig");
 const owner_job_gate = @import("owner_job_gate.zig");
 const operator = @import("operator.zig");
-const primary_mod = @import("primary.zig");
-const read_gate = @import("read_gate.zig");
-const rejoin = @import("rejoin.zig");
-const replication_api = @import("replication_api.zig");
+const primary_mod = @import("../../replication/hot_standby/primary.zig");
+const read_gate = @import("../../replication/hot_standby/read_gate.zig");
+const rejoin = @import("../../replication/hot_standby/rejoin.zig");
+const replication_api = @import("../../replication/hot_standby/replication_api.zig");
 const replication_record = @import("antfly_local_sources").storage_db_replication_record;
 const slot_store = @import("slot_store.zig");
-const standby_mod = @import("standby.zig");
+const standby_mod = @import("../../replication/hot_standby/standby.zig");
 const status = @import("status.zig");
 const validation = @import("validation.zig");
-const write_gate = @import("write_gate.zig");
+const write_gate = @import("../../replication/hot_standby/write_gate.zig");
 
 pub const OutputFormat = enum {
     json,

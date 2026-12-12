@@ -39,6 +39,7 @@ const http_common = @import("../raft/transport/http_common.zig");
 pub const remaining_ms_header = "X-Antfly-Raft-Batch-Remaining-Ms";
 pub const forwards_remaining_header = "X-Antfly-Raft-Batch-Forwards-Remaining";
 pub const campaign_allowed_header = "X-Antfly-Raft-Batch-Campaign-Allowed";
+pub const request_id_header = "X-Antfly-Raft-Request-Id";
 pub const outcome_header = "X-Antfly-Raft-Batch-Outcome";
 pub const outcome_not_proposed_v1 = "not-proposed-v1";
 /// Exact internal rejection: the destination was reachable, but validation,

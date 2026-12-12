@@ -203,12 +203,8 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
         const phase_start = beginOpenPhase(BackendType, backend, .ensuring_dirs);
         defer finishOpenPhase(BackendType, backend, .ensuring_dirs, phase_start);
         try repository_mod.ensureOpenDirsWithStorage(backend.storage.?, backend.root_dir.?);
-        // A durable file or manifest below a newly-created root cannot make
-        // the root's own parent entry survive a crash. Publish that structural
-        // boundary once, before any transaction can report full durability.
-        // Existing-manifest opens skip this path and pay no startup fsync.
-        if (backend.options.backend.durability == .full) {
-            try backend.storage.?.syncParentAbsolute(backend.root_dir.?);
+        if (!options.read_only and (options.durability == .full or backend.commitProvidesDurability())) {
+            try backend.syncRootParents();
         }
         if (debug_open) std.log.info("lsm backend open ensured dirs root={s}", .{backend.root_dir.?});
     }
@@ -222,6 +218,9 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
             defer finishOpenPhase(BackendType, backend, .replaying_wal, phase_start);
             try backend.replayWalIntoMutable();
             recordOpenReplayComplete(BackendType, backend);
+            if (platform.env.getenvBool("ANTFLY_DB_OPEN_PROFILE")) {
+                std.log.info("lsm_open_stage root={s} phase=wal_replay_complete at_ns={d}", .{ backend.root_dir.?, platform.time.monotonicNs() });
+            }
             if (debug_open) {
                 std.log.info(
                     "lsm backend open wal replay done root={s} mutable_entries={d} immutable_memtables={d}",

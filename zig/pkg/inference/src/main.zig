@@ -284,16 +284,12 @@ pub fn main(init: std.process.Init) !void {
     if (try platform.inference_process_supervisor.runIfNeeded(init, 1, &worker_lifetime)) return;
     const allocator = platform.allocator.processAllocator(std.heap.smp_allocator);
 
+    // Keep every argument: commands such as `transcribe` take file lists.
     var args_iter = std.process.Args.Iterator.init(init.minimal.args);
-    var args_buf: [64][]const u8 = undefined;
-    var args_len: usize = 0;
-    while (args_iter.next()) |arg| {
-        if (args_len < args_buf.len) {
-            args_buf[args_len] = arg;
-            args_len += 1;
-        }
-    }
-    const args = args_buf[0..args_len];
+    var args_list: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer args_list.deinit(allocator);
+    while (args_iter.next()) |arg| try args_list.append(allocator, arg);
+    const args = args_list.items;
 
     if (args.len < 2) {
         printUsage("antfly-inference-dev");

@@ -99,9 +99,10 @@ it; other installations retain native fallback when it is absent. See
 [`NATIVE.md`](../../NATIVE.md) for installation, thread limits, and opt-outs.
 Set `ANTFLY_INFERENCE_BLAS=off` when comparing the native kernel routes below.
 
-`ANTFLY_INFERENCE_X86_KERNEL=auto|portable|avx2` selects a diagnostic route on
-Linux x86. The default is `auto`; unsupported forced AVX2 rejects before entering
-an optional-instruction kernel. `ANTFLY_INFERENCE_CPU_THREADS=1..8` caps native
+`ANTFLY_INFERENCE_X86_KERNEL=auto|portable|avx2|avx512` selects a diagnostic
+route on Linux x86. The default is `auto` (AVX-512 where available, else AVX2);
+an unsupported forced level rejects before entering an optional-instruction
+kernel. `ANTFLY_INFERENCE_CPU_THREADS=1..8` caps native
 math workers, additionally bounded by affinity and whole-core cgroup quota.
 Both settings are read once per process. Restart after changing them or moving
 a process to a different CPU quota. These settings do not retune macOS kernels.

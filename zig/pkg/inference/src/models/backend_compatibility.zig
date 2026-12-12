@@ -54,7 +54,7 @@ pub fn artifactCandidateForBackend(
     backend: backends.BackendType,
 ) ?ArtifactCandidateKind {
     if (man.isDiffusionGemmaGguf() and backend != .metal and backend != .cuda) return null;
-    if (man.isQwen4() and (backend != .cuda or !man.usesGgufWeights())) return null;
+    if (man.isQwen4() and (backend != .cuda or !man.hasQwen4CudaWeights())) return null;
     if (man.isInkling2() and backend != .metal and (backend != .cuda or man.usesGgufWeights())) return null;
     if (backend == .wasm) return if (man.onnx_path != null) .onnx else null;
     if (man.nativeWeightArtifactKind()) |artifact| {
@@ -119,6 +119,7 @@ pub const ProjectorDecoderFamily = enum {
     gemma3,
     gemma4,
     qwen3vl,
+    qwen35,
     inkling2,
     unsupported,
 };
@@ -134,6 +135,7 @@ pub const ProjectorDecoderContract = struct {
 pub fn projectorDecoderFamilyForArchitecture(architecture: []const u8) ProjectorDecoderFamily {
     if (std.mem.eql(u8, architecture, "diffusion-gemma") or std.mem.eql(u8, architecture, "diffusion_gemma")) return .diffusion_gemma;
     if (std.mem.eql(u8, architecture, "inkling2_loop")) return .inkling2;
+    if (std.mem.eql(u8, architecture, "qwen35")) return .qwen35;
     if (std.mem.eql(u8, architecture, "gemma3")) return .gemma3;
     if (std.mem.eql(u8, architecture, "qwen3_vl") or
         std.mem.eql(u8, architecture, "qwen3vl")) return .qwen3vl;
@@ -151,7 +153,7 @@ pub fn projectorMatchesDecoder(
 ) bool {
     return switch (projector) {
         .antfly_gemma3 => decoder.family == .gemma3,
-        .clip_qwen3vl_image => decoder.family == .qwen3vl,
+        .clip_qwen3vl_image => decoder.family == .qwen3vl or decoder.family == .qwen35,
         .clip_inkling2v_image => decoder.family == .inkling2,
         .clip_gemma4_image => decoder.family == .gemma4 or decoder.family == .diffusion_gemma,
         .clip_gemma4_audio,
@@ -213,7 +215,7 @@ pub fn validateGgufCompanionForBackend(
                 .message = "a projector GGUF does not declare a supported projector format",
             };
         }
-        const contract = projector_format_mod.inspectFileContract(&file) catch {
+        const contract = (if (projector_decoder.family == .qwen35) projector_format_mod.inspectQwen35ClipContract(&file, null) else projector_format_mod.inspectFileContract(&file)) catch {
             return .{
                 .level = .incompatible,
                 .code = .artifact_unreadable,
@@ -481,6 +483,14 @@ pub fn compatibilitySummaryForBackend(
 
 fn compatibilitySummaryForBackendWithControl(allocator: std.mem.Allocator, model_dir: []const u8, man: *const manifest_mod.ModelManifest, backend: backends.BackendType, control: InferenceExecutionControl) !?CompatibilitySummary {
     try control.check();
+    if (man.native_arch_hint == .parakeet) {
+        const supported = @import("../execution/parakeet_session.zig").supportsBackend(backend);
+        const artifact = man.nativeWeightArtifactKind();
+        return if (supported and (artifact == .gguf or artifact == .safetensors))
+            .{ .level = .compatible, .code = .compatible, .message = "Parakeet checkpoint route" }
+        else
+            .{ .level = .incompatible, .code = if (supported) .artifact_unreadable else .unsupported_backend, .message = "Parakeet requires a supported backend and a single-file checkpoint" };
+    }
     const candidate = artifactCandidateForBackend(man.*, backend) orelse return null;
 
     // Split GGUF Qwen3-VL promotions are Metal-only. The official integrated
@@ -519,16 +529,20 @@ fn compatibilitySummaryForBackendWithControl(allocator: std.mem.Allocator, model
     defer inspection.deinit(allocator);
     const assessment = model_compatibility.assessInspection(&candidate_manifest, inspection);
     if (assessment.level == .incompatible) return summaryFromAssessment(assessment);
+    if (candidate == .gguf and man.isLightOnOcr3() and backend != .native)
+        return .{ .level = .incompatible, .code = .unsupported_backend, .message = "LightOnOCR-3 GGUF requires the native CPU backend" };
     if (man.isQwen4()) {
         const qwen = @import("../architectures/qwen4_graph.zig");
-        if (backend != .cuda or candidate != .gguf or manifestRequiresInput(man, "image") or manifestRequiresInput(man, "audio") or manifestRequiresInput(man, "video"))
-            return .{ .level = .incompatible, .code = .unsupported_backend, .message = "Qwen4 CUDA supports text generation from GGUF on GB10" };
-        var mapped = try c_file.MmapRegion.init(allocator, man.gguf_path.?);
-        mapped.preserveFileCacheOnDeinit();
-        defer mapped.deinit();
-        if (!qwen.matchesRelease(mapped.data.len, mapped.data[0..@min(qwen.header_bytes, mapped.data.len)]))
-            return .{ .level = .incompatible, .code = .artifact_unreadable, .message = "Qwen4 CUDA requires the qualified Qwen4-35B-A3B Q4_K_M checkpoint" };
-        return summaryFromAssessment(assessment);
+        if (backend != .cuda or manifestRequiresInput(man, "image") or manifestRequiresInput(man, "audio") or manifestRequiresInput(man, "video"))
+            return .{ .level = .incompatible, .code = .unsupported_backend, .message = "Qwen4 CUDA supports text generation on GB10" };
+        if (candidate == .gguf) {
+            var mapped = try c_file.MmapRegion.init(allocator, man.gguf_path.?);
+            mapped.preserveFileCacheOnDeinit();
+            defer mapped.deinit();
+            if (!qwen.matchesRelease(mapped.data.len, mapped.data[0..@min(qwen.header_bytes, mapped.data.len)]))
+                return .{ .level = .incompatible, .code = .artifact_unreadable, .message = "Qwen4 CUDA requires the qualified Qwen4-35B-A3B Q4_K_M checkpoint" };
+            return summaryFromAssessment(assessment);
+        }
     }
     if (candidate == .gguf and man.isInkling2()) {
         const requires_image = manifestRequiresInput(man, "image");
@@ -628,7 +642,7 @@ fn compatibilitySummaryForBackendWithControl(allocator: std.mem.Allocator, model
             man.safetensors_path,
             man.safetensors_index_path,
             control,
-            if (man.isInkling2()) @import("../architectures/inkling2_checkpoint.zig").header_options else .{},
+            if (man.isInkling2() or man.isQwen4()) .{ .allow_e4m3fn = true } else .{},
         ) catch |err| {
             if (err == error.OutOfMemory or err == error.Timeout or err == error.Canceled or err == error.Cancelled) return err;
             return .{

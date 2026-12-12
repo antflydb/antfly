@@ -1,0 +1,424 @@
+{
+  "model": "Gemma 4 26B-A4B Q4_0",
+  "host": "Glowworm, GB10",
+  "scope": "29 raw prompt IDs, greedy generation, F16 KV, no graph or capacity environment overrides in the package comparisons. File cache warmed before each process. Native generated the frozen IDs naturally. Pinned replayed those IDs. Fresh includes process startup and exit.",
+  "package_runs": {
+    "16": [
+      {
+        "arm": "default",
+        "binary_sha256": "d06cd0b61457537ca66b82faf7b42ee36f4853062dea74731f272dc3613e97be",
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "frozen_prefix": 16,
+        "decode_ms": 195,
+        "prefill_ms": 135,
+        "fresh_s": 2.6512388517148793
+      },
+      {
+        "arm": "pinned",
+        "fresh_s": 3.214746231213212,
+        "decode_ms": 201.25,
+        "prefill_ms": 214.63,
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+      },
+      {
+        "arm": "pinned",
+        "fresh_s": 3.447285797446966,
+        "decode_ms": 201.1,
+        "prefill_ms": 212.25,
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+      },
+      {
+        "arm": "default",
+        "binary_sha256": "d06cd0b61457537ca66b82faf7b42ee36f4853062dea74731f272dc3613e97be",
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "frozen_prefix": 16,
+        "decode_ms": 214,
+        "prefill_ms": 116,
+        "fresh_s": 2.557805552147329
+      },
+      {
+        "arm": "default",
+        "binary_sha256": "d06cd0b61457537ca66b82faf7b42ee36f4853062dea74731f272dc3613e97be",
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "frozen_prefix": 16,
+        "decode_ms": 192,
+        "prefill_ms": 132,
+        "fresh_s": 2.6023220880888402
+      },
+      {
+        "arm": "pinned",
+        "fresh_s": 3.2150943698361516,
+        "decode_ms": 221.52,
+        "prefill_ms": 216.23,
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+      }
+    ],
+    "128": [
+      {
+        "arm": "default",
+        "binary_sha256": "d06cd0b61457537ca66b82faf7b42ee36f4853062dea74731f272dc3613e97be",
+        "output_sha256": "73dec9dae12966cba9de9fc2d5b91fb94672146f206d15a137bd53c531fd6975",
+        "frozen_prefix": 128,
+        "decode_ms": 1605,
+        "prefill_ms": 116,
+        "fresh_s": 3.9923722818493843
+      },
+      {
+        "arm": "pinned",
+        "fresh_s": 4.626425675116479,
+        "decode_ms": 1624.19,
+        "prefill_ms": 255.17,
+        "output_sha256": "73dec9dae12966cba9de9fc2d5b91fb94672146f206d15a137bd53c531fd6975",
+        "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+      },
+      {
+        "arm": "pinned",
+        "fresh_s": 4.856088255997747,
+        "decode_ms": 1598.24,
+        "prefill_ms": 256.5,
+        "output_sha256": "73dec9dae12966cba9de9fc2d5b91fb94672146f206d15a137bd53c531fd6975",
+        "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+      },
+      {
+        "arm": "default",
+        "binary_sha256": "d06cd0b61457537ca66b82faf7b42ee36f4853062dea74731f272dc3613e97be",
+        "output_sha256": "73dec9dae12966cba9de9fc2d5b91fb94672146f206d15a137bd53c531fd6975",
+        "frozen_prefix": 128,
+        "decode_ms": 1595,
+        "prefill_ms": 117,
+        "fresh_s": 3.8288119472563267
+      },
+      {
+        "arm": "default",
+        "binary_sha256": "d06cd0b61457537ca66b82faf7b42ee36f4853062dea74731f272dc3613e97be",
+        "output_sha256": "73dec9dae12966cba9de9fc2d5b91fb94672146f206d15a137bd53c531fd6975",
+        "frozen_prefix": 128,
+        "decode_ms": 1598,
+        "prefill_ms": 116,
+        "fresh_s": 3.822799155022949
+      },
+      {
+        "arm": "pinned",
+        "fresh_s": 4.769554980099201,
+        "decode_ms": 1589.38,
+        "prefill_ms": 220.89,
+        "output_sha256": "73dec9dae12966cba9de9fc2d5b91fb94672146f206d15a137bd53c531fd6975",
+        "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+      }
+    ],
+    "512": [
+      {
+        "arm": "default",
+        "binary_sha256": "d06cd0b61457537ca66b82faf7b42ee36f4853062dea74731f272dc3613e97be",
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "frozen_prefix": 512,
+        "decode_ms": 6465,
+        "prefill_ms": 116,
+        "fresh_s": 8.8328088959679
+      },
+      {
+        "arm": "pinned",
+        "fresh_s": 9.40815552789718,
+        "decode_ms": 6355.8,
+        "prefill_ms": 250.35,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+      }
+    ]
+  },
+  "graph_replays": {
+    "16": 12,
+    "128": 124,
+    "512": 508
+  },
+  "vector_attention_screen": {
+    "16": [
+      {
+        "arm": "vector",
+        "binary_sha256": "d06cd0b61457537ca66b82faf7b42ee36f4853062dea74731f272dc3613e97be",
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "frozen_prefix": 16,
+        "decode_ms": 193,
+        "prefill_ms": 115,
+        "fresh_s": 2.483943753875792
+      },
+      {
+        "arm": "default",
+        "binary_sha256": "d06cd0b61457537ca66b82faf7b42ee36f4853062dea74731f272dc3613e97be",
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "frozen_prefix": 16,
+        "decode_ms": 193,
+        "prefill_ms": 116,
+        "fresh_s": 2.563266463112086
+      },
+      {
+        "arm": "default",
+        "binary_sha256": "d06cd0b61457537ca66b82faf7b42ee36f4853062dea74731f272dc3613e97be",
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "frozen_prefix": 16,
+        "decode_ms": 193,
+        "prefill_ms": 116,
+        "fresh_s": 2.4154475829564035
+      },
+      {
+        "arm": "vector",
+        "binary_sha256": "d06cd0b61457537ca66b82faf7b42ee36f4853062dea74731f272dc3613e97be",
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "frozen_prefix": 16,
+        "decode_ms": 194,
+        "prefill_ms": 117,
+        "fresh_s": 2.550810103304684
+      }
+    ],
+    "128": [
+      {
+        "arm": "vector",
+        "binary_sha256": "d06cd0b61457537ca66b82faf7b42ee36f4853062dea74731f272dc3613e97be",
+        "output_sha256": "73dec9dae12966cba9de9fc2d5b91fb94672146f206d15a137bd53c531fd6975",
+        "frozen_prefix": 128,
+        "decode_ms": 1567,
+        "prefill_ms": 117,
+        "fresh_s": 3.8281791522167623
+      },
+      {
+        "arm": "default",
+        "binary_sha256": "d06cd0b61457537ca66b82faf7b42ee36f4853062dea74731f272dc3613e97be",
+        "output_sha256": "73dec9dae12966cba9de9fc2d5b91fb94672146f206d15a137bd53c531fd6975",
+        "frozen_prefix": 128,
+        "decode_ms": 1597,
+        "prefill_ms": 118,
+        "fresh_s": 3.9023797209374607
+      },
+      {
+        "arm": "default",
+        "binary_sha256": "d06cd0b61457537ca66b82faf7b42ee36f4853062dea74731f272dc3613e97be",
+        "output_sha256": "73dec9dae12966cba9de9fc2d5b91fb94672146f206d15a137bd53c531fd6975",
+        "frozen_prefix": 128,
+        "decode_ms": 1603,
+        "prefill_ms": 115,
+        "fresh_s": 3.8831865340471268
+      },
+      {
+        "arm": "vector",
+        "binary_sha256": "d06cd0b61457537ca66b82faf7b42ee36f4853062dea74731f272dc3613e97be",
+        "output_sha256": "73dec9dae12966cba9de9fc2d5b91fb94672146f206d15a137bd53c531fd6975",
+        "frozen_prefix": 128,
+        "decode_ms": 1570,
+        "prefill_ms": 117,
+        "fresh_s": 3.840669955126941
+      }
+    ]
+  },
+  "screen_scope": "The vector arm substitutes the score grid and four-column ordered value consumer through a dispatch observer using the same binary and its own kernel exports. At 128 outputs each vector process intercepted 100 local scores, 20 global scores and 120 value dispatches, including capture. A graph replay reuses these recorded launches.",
+  "final_package_runs": {
+    "16": [
+      {
+        "arm": "default",
+        "binary_sha256": "acc36f76d6c692bfb87db19f7adb3c0fbd99a1e5cfc3fc9aae4b18d75e06c388",
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "frozen_prefix": 16,
+        "decode_ms": 194,
+        "prefill_ms": 115,
+        "fresh_s": 2.4648803430609405
+      },
+      {
+        "arm": "pinned",
+        "fresh_s": 3.3499856502749026,
+        "decode_ms": 202.89,
+        "prefill_ms": 244.51,
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+      },
+      {
+        "arm": "pinned",
+        "fresh_s": 3.049475909676403,
+        "decode_ms": 201.46,
+        "prefill_ms": 228.47,
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+      },
+      {
+        "arm": "default",
+        "binary_sha256": "acc36f76d6c692bfb87db19f7adb3c0fbd99a1e5cfc3fc9aae4b18d75e06c388",
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "frozen_prefix": 16,
+        "decode_ms": 195,
+        "prefill_ms": 117,
+        "fresh_s": 2.4051164402626455
+      },
+      {
+        "arm": "default",
+        "binary_sha256": "acc36f76d6c692bfb87db19f7adb3c0fbd99a1e5cfc3fc9aae4b18d75e06c388",
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "frozen_prefix": 16,
+        "decode_ms": 194,
+        "prefill_ms": 117,
+        "fresh_s": 2.4642758490517735
+      },
+      {
+        "arm": "pinned",
+        "fresh_s": 3.335175298154354,
+        "decode_ms": 203.73,
+        "prefill_ms": 211.54,
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+      },
+      {
+        "arm": "pinned",
+        "fresh_s": 3.328860024921596,
+        "decode_ms": 201.05,
+        "prefill_ms": 213.13,
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+      },
+      {
+        "arm": "default",
+        "binary_sha256": "acc36f76d6c692bfb87db19f7adb3c0fbd99a1e5cfc3fc9aae4b18d75e06c388",
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "frozen_prefix": 16,
+        "decode_ms": 201,
+        "prefill_ms": 115,
+        "fresh_s": 2.532119798939675
+      },
+      {
+        "arm": "default",
+        "binary_sha256": "acc36f76d6c692bfb87db19f7adb3c0fbd99a1e5cfc3fc9aae4b18d75e06c388",
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "frozen_prefix": 16,
+        "decode_ms": 195,
+        "prefill_ms": 116,
+        "fresh_s": 2.588403561152518
+      },
+      {
+        "arm": "pinned",
+        "fresh_s": 3.03831984102726,
+        "decode_ms": 201.73,
+        "prefill_ms": 216.82,
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+      }
+    ],
+    "128": [
+      {
+        "arm": "default",
+        "binary_sha256": "acc36f76d6c692bfb87db19f7adb3c0fbd99a1e5cfc3fc9aae4b18d75e06c388",
+        "output_sha256": "73dec9dae12966cba9de9fc2d5b91fb94672146f206d15a137bd53c531fd6975",
+        "frozen_prefix": 128,
+        "decode_ms": 1579,
+        "prefill_ms": 117,
+        "fresh_s": 3.9748413139022887
+      },
+      {
+        "arm": "pinned",
+        "fresh_s": 4.49937728792429,
+        "decode_ms": 1584.34,
+        "prefill_ms": 247.92,
+        "output_sha256": "73dec9dae12966cba9de9fc2d5b91fb94672146f206d15a137bd53c531fd6975",
+        "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+      },
+      {
+        "arm": "pinned",
+        "fresh_s": 4.800984902307391,
+        "decode_ms": 1585.44,
+        "prefill_ms": 246.88,
+        "output_sha256": "73dec9dae12966cba9de9fc2d5b91fb94672146f206d15a137bd53c531fd6975",
+        "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+      },
+      {
+        "arm": "default",
+        "binary_sha256": "acc36f76d6c692bfb87db19f7adb3c0fbd99a1e5cfc3fc9aae4b18d75e06c388",
+        "output_sha256": "73dec9dae12966cba9de9fc2d5b91fb94672146f206d15a137bd53c531fd6975",
+        "frozen_prefix": 128,
+        "decode_ms": 1580,
+        "prefill_ms": 117,
+        "fresh_s": 3.848554720170796
+      },
+      {
+        "arm": "default",
+        "binary_sha256": "acc36f76d6c692bfb87db19f7adb3c0fbd99a1e5cfc3fc9aae4b18d75e06c388",
+        "output_sha256": "73dec9dae12966cba9de9fc2d5b91fb94672146f206d15a137bd53c531fd6975",
+        "frozen_prefix": 128,
+        "decode_ms": 1573,
+        "prefill_ms": 116,
+        "fresh_s": 3.8251580027863383
+      },
+      {
+        "arm": "pinned",
+        "fresh_s": 4.4913742379285395,
+        "decode_ms": 1585.67,
+        "prefill_ms": 239.0,
+        "output_sha256": "73dec9dae12966cba9de9fc2d5b91fb94672146f206d15a137bd53c531fd6975",
+        "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+      },
+      {
+        "arm": "pinned",
+        "fresh_s": 4.863760728389025,
+        "decode_ms": 1583.5,
+        "prefill_ms": 260.02,
+        "output_sha256": "73dec9dae12966cba9de9fc2d5b91fb94672146f206d15a137bd53c531fd6975",
+        "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+      },
+      {
+        "arm": "default",
+        "binary_sha256": "acc36f76d6c692bfb87db19f7adb3c0fbd99a1e5cfc3fc9aae4b18d75e06c388",
+        "output_sha256": "73dec9dae12966cba9de9fc2d5b91fb94672146f206d15a137bd53c531fd6975",
+        "frozen_prefix": 128,
+        "decode_ms": 1586,
+        "prefill_ms": 124,
+        "fresh_s": 4.012682595755905
+      },
+      {
+        "arm": "default",
+        "binary_sha256": "acc36f76d6c692bfb87db19f7adb3c0fbd99a1e5cfc3fc9aae4b18d75e06c388",
+        "output_sha256": "73dec9dae12966cba9de9fc2d5b91fb94672146f206d15a137bd53c531fd6975",
+        "frozen_prefix": 128,
+        "decode_ms": 1570,
+        "prefill_ms": 117,
+        "fresh_s": 3.9627438550814986
+      },
+      {
+        "arm": "pinned",
+        "fresh_s": 4.499027349986136,
+        "decode_ms": 1583.74,
+        "prefill_ms": 260.51,
+        "output_sha256": "73dec9dae12966cba9de9fc2d5b91fb94672146f206d15a137bd53c531fd6975",
+        "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
+      }
+    ]
+  },
+  "residency_29_512": {
+    "scope": "One screen on the final package. The large arms explicitly reserve 31 GiB for the A4B profile and 544 KV positions for CUDA graph replay. The packed arm also requests packed dense mirrors, pageable expert planes and both routed Q4 prefill planes. All three native runs generated every frozen ID.",
+    "runs": [
+      {
+        "arm": "default",
+        "frozen_prefix": 512,
+        "decode_ms": 6474,
+        "prefill_ms": 117,
+        "fresh_s": 8.848015264142305
+      },
+      {
+        "arm": "large",
+        "frozen_prefix": 512,
+        "decode_ms": 6474,
+        "prefill_ms": 117,
+        "fresh_s": 8.751739630009979
+      },
+      {
+        "arm": "large-packed",
+        "frozen_prefix": 512,
+        "decode_ms": 6470,
+        "prefill_ms": 117,
+        "fresh_s": 9.167154042981565
+      },
+      {
+        "arm": "pinned",
+        "fresh_s": 9.316485147923231,
+        "decode_ms": 6359.84,
+        "prefill_ms": 215.72
+      }
+    ]
+  }
+}

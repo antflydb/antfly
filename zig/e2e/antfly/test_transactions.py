@@ -21,6 +21,7 @@ import json
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import time
 from urllib.parse import quote
 
@@ -28,12 +29,20 @@ import pytest
 import requests
 
 from helpers import wait_until
+from test_backup_restore import (
+    _create_cluster_table_when_admitted,
+    both_replication_backends,
+    three_by_three_backup_cluster as _cluster_fixture,
+)
 
 
 # Transaction commits can return while durable propagation and recovery continue.
 # Keep each test on a fresh runtime so that deferred work cannot cross a fixture
 # cleanup boundary and stall the next table lifecycle operation.
 pytestmark = pytest.mark.fresh_antfly_process
+
+
+three_by_three_backup_cluster = _cluster_fixture
 
 
 NUM_SHARDS = 4
@@ -519,8 +528,57 @@ def test_occ_conflict_detection(stateful_api):
 
 def test_occ_cross_table_read_modify_write(stateful_api):
     table_a, table_b = _create_tables(stateful_api, "occ_cross_table")
+    _assert_occ_cross_table_commit(stateful_api, table_a, table_b)
 
-    seeded = stateful_api.batch_write(
+
+@both_replication_backends
+@pytest.mark.parametrize(
+    "sync_level, frontend_only",
+    [(None, False), ("write", False), ("write", True)],
+    ids=["default", "write", "write-remote"],
+)
+def test_replicated_occ_cross_table_commit(
+    three_by_three_backup_cluster, monkeypatch, request, sync_level, frontend_only
+):
+    cluster = three_by_three_backup_cluster
+    monkeypatch.setenv("ANTFLY_STATEFUL_URL", cluster.data_urls[0])
+    monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "/db/v1")
+    api = request.getfixturevalue("stateful_api")
+    suffix = time.time_ns()
+    tables = (f"replicated_occ_{suffix}_users", f"replicated_occ_{suffix}_orders")
+    shard_groups = set()
+    for table in tables:
+        _create_cluster_table_when_admitted(cluster, api.s, table, {"num_shards": 1})
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+            interval_s=0.5,
+        )
+        assert topology is not None, cluster.debug_logs()
+        shard_groups.update(topology[1])
+    assert len(shard_groups) == 2, f"Expected separate groups for {tables}"
+    frontend = (
+        cluster.additional_data_frontend()
+        if frontend_only
+        else nullcontext((api.url, None, None))
+    )
+    with frontend as (url, path, _):
+        txn_api = type(api)(api.s, url, None) if frontend_only else api
+        try:
+            _assert_occ_cross_table_commit(
+                txn_api, *tables, sync_level=sync_level, seed_api=api
+            )
+        except (AssertionError, requests.RequestException) as exc:
+            frontend_log = path.read_text()[-20_000:] if path else ""
+            raise AssertionError(
+                f"{exc}\n{frontend_log}\n{cluster.debug_logs()}"
+            ) from exc
+
+
+def _assert_occ_cross_table_commit(
+    stateful_api, table_a, table_b, *, sync_level=None, seed_api=None
+):
+    seeded = (seed_api or stateful_api).batch_write(
         table_a,
         inserts={"user:1": {"name": "Alice", "order_count": 0}},
         sync_level="write",
@@ -545,17 +603,30 @@ def test_occ_cross_table_read_modify_write(stateful_api):
                 },
                 "sync_level": "write",
             },
-        }
+        },
+        sync_level=sync_level,
     )
     assert_committed_response(status, result)
     assert result["tables"][table_a]["inserted"] == 1
     assert result["tables"][table_b]["inserted"] == 1
 
-    updated_user = stateful_api.lookup_key(table_a, "user:1")
-    assert updated_user["order_count"] == 1
+    def lookup_committed_rows():
+        return (
+            stateful_api.lookup_key(table_a, "user:1"),
+            stateful_api.lookup_key(table_b, "order:100"),
+        )
 
-    order = stateful_api.lookup_key(table_b, "order:100")
-    assert order["item"] == "widget"
+    assert wait_until(
+        lookup_committed_rows,
+        timeout_s=15,
+        interval_s=0.2,
+        retry_not_found=True,
+        ready_when=lambda rows: (
+            rows is not None
+            and rows[0]["order_count"] == 1
+            and rows[1]["item"] == "widget"
+        ),
+    ), f"Committed rows did not become visible after HTTP {status}: {result}"
 
 
 def test_occ_transform_commit(stateful_api):

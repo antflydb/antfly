@@ -41,12 +41,12 @@ import {
   type OrdinaryPaths,
 } from "./memory.js";
 import type { components, paths } from "./public-api.js";
+import { RequestAdmission } from "./request-admission.js";
 import {
   sqlCatalogObjectKinds,
   sqlCatalogOperationKinds,
   sqlCatalogOperationStates,
 } from "./sql-catalog-contract.generated.js";
-import { RequestAdmission } from "./request-admission.js";
 import { parseSSEFrames } from "./sse.js";
 import type {
   AntflyAuth,

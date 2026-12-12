@@ -19,6 +19,13 @@ const runtime_build = @import("runtime.zig");
 
 pub fn addCommands(ctx: Context, install_default: bool) *std.Build.Step.Compile {
     const b = ctx.b;
+    if (ctx.backend.enable_cuda) {
+        const qualification = b.createModule(.{ .root_source_file = ctx.path("src/qualify_resident_decode.zig"), .target = ctx.target, .optimize = ctx.optimize, .link_libc = true });
+        var imports = ctx.graph.inference_internal_mod.import_table.iterator();
+        while (imports.next()) |entry| qualification.addImport(entry.key_ptr.*, entry.value_ptr.*);
+        const runner = b.addExecutable(.{ .name = "qualify-resident-decode", .root_module = qualification });
+        ctx.step("qualify-resident-decode-build", "Build the CUDA resident decode benchmark and query-trace collector").dependOn(&b.addInstallArtifact(runner, .{}).step);
+    }
     const exe = runtime_build.addStandaloneExecutable(b, ctx.graph, ctx.target, ctx.optimize, ctx.paths.inference_root, ctx.backend.link_libc, .{ .strip = ctx.strip, .enable_metal = ctx.backend.enable_metal, .enable_cuda = ctx.backend.enable_cuda, .enable_pjrt = ctx.backend.enable_pjrt });
     const install_exe = b.addInstallArtifact(exe, .{
         .dest_sub_path = "antfly-inference-dev",

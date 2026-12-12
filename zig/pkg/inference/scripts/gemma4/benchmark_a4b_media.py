@@ -410,6 +410,11 @@ def main():
         action="store_true",
         help="Run only the 24-frame resident CUDA fixture, with a 2560-position KV cache and four-frame projection",
     )
+    parser.add_argument(
+        "--gb10-bf16-video",
+        action="store_true",
+        help="Use BF16 prefill mirrors, Q16 flash and 896-row chunks on the resident GB10 video fixture",
+    )
     long_video_modes.add_argument(
         "--metal-24-frame-video",
         action="store_true",
@@ -439,7 +444,7 @@ def main():
     parser.add_argument(
         "--prefill-chunk-size",
         type=int,
-        help="Native prefill chunk size for the 24-frame comparison (default: 2048)",
+        help="Native prefill chunk size for the 24-frame comparison (default: 896 with --gb10-bf16-video, otherwise 2048)",
     )
     parser.add_argument("--backend-mb", type=int)
     parser.add_argument("--combined-mb", type=int)
@@ -473,6 +478,12 @@ def main():
         help="Stream the native answer and time delivery of the first rendered token on either pipe",
     )
     args = parser.parse_args()
+    if args.gb10_bf16_video:
+        if not args.gb10_24_frame_video:
+            parser.error("--gb10-bf16-video requires --gb10-24-frame-video")
+        if args.prefill_chunk_size is None:
+            args.prefill_chunk_size = 896
+        args.split_decode = True
     if args.split_decode and not args.gb10_24_frame_video:
         parser.error("--split-decode requires --gb10-24-frame-video")
     long_video = args.gb10_24_frame_video or args.metal_24_frame_video
@@ -521,6 +532,12 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, ANTFLY_INFERENCE_JSON_TOKEN_IDS="1")
     native_env = {**env, **LONG_VIDEO_CUDA_ENV} if args.gb10_24_frame_video else env
+    if args.gb10_bf16_video:
+        profile = Path(__file__).with_name("gemma4_a4b_qat_gb10_video24.env")
+        for line in profile.read_text().splitlines():
+            if line.startswith("export "):
+                key, value = line.removeprefix("export ").split("=", 1)
+                native_env[key] = value
     if args.split_decode:
         native_env.update(
             ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK="0",
@@ -543,6 +560,14 @@ def main():
     if args.resume:
         for line in path.read_text().splitlines():
             record = json.loads(line)
+            if (
+                record["engine"] == "antfly"
+                and record["case"].startswith("video-")
+                and record.get("bf16_video_profile", False) != args.gb10_bf16_video
+            ):
+                raise ValueError(
+                    f"{record['case']} resumed with a different video weight profile"
+                )
             if record["case"] in completed:
                 raise ValueError(f"duplicate receipt for {record['case']}")
             completed[record["case"]] = record
@@ -564,6 +589,9 @@ def main():
                             if engine == "antfly":
                                 if args.gb10_24_frame_video:
                                     video_settings["split_decode"] = args.split_decode
+                                    video_settings["bf16_video_profile"] = (
+                                        args.gb10_bf16_video
+                                    )
                                 video_settings["video_reuse_setting"] = native_env.get(
                                     reuse_setting
                                 )

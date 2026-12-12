@@ -532,7 +532,7 @@ extern "C" __global__ void antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8(ANTF
 extern "C" __global__ void antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b(ANTFLY_CUDA_Q8_QUANT_ARGMAX_PARAMS) {
     (void)suppress_token_ids;
     if (rows != 1u || in_dim != 2816u || out_dim == 0u || (out_dim & 7u) != 0u ||
-        suppress_count != 0u || blockDim.x != 192u) return;
+        suppress_count != 0u || (blockDim.x != 192u && blockDim.x != 768u)) return;
     const unsigned int cols = 8u;
     const unsigned int row_blocks = 11u;
     const unsigned int global_tile = blockIdx.x;
@@ -540,12 +540,9 @@ extern "C" __global__ void antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b(
     if (col_tile >= out_dim) return;
     const unsigned int tid = threadIdx.x;
     const unsigned int lane = tid & 31u;
-    const unsigned int warp = tid >> 5u;
+    const unsigned int local = tid % 192u;
+    const unsigned int warp = local >> 5u;
     __shared__ float warp_partial[8][6];
-    float acc[8];
-#pragma unroll
-    for (unsigned int c = 0u; c < cols; ++c) acc[c] = 0.0f;
-
     // A GB10 launch can stage eight consecutive Q6_K rows with coalesced loads.
     // Other launches read the same tile directly from device memory.
     constexpr unsigned int tile_bytes = 8u * 11u * 210u;
@@ -563,36 +560,48 @@ extern "C" __global__ void antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b(
         tile_weights = staged_weights;
     }
 
-    if (tid < 176u) {
-        const unsigned int block = tid >> 4u;
-        const unsigned int sub = tid & 15u;
-        const unsigned int q8_sub_block = sub >> 1u;
-        const unsigned int q8_lane_base = (sub & 1u) * 16u;
-        const unsigned char* q8_bp = input_q8_1 + (block * 8u + q8_sub_block) * 36u;
-        const float q8_d = antfly_half_to_float(((const unsigned short*)q8_bp)[0]);
-        const signed char* q8_values = (const signed char*)(q8_bp + 4u);
-        const int q8_pack0 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 0u);
-        const int q8_pack1 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 4u);
-        const int q8_pack2 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 8u);
-        const int q8_pack3 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 12u);
+    // Each six-warp group retains the same reduction tree for its columns.
+    auto project_columns = [&](auto& acc) {
+        constexpr unsigned int group_cols = sizeof(acc) / sizeof(float);
+        const unsigned int first_col = (tid / 192u) * group_cols;
+        if (local < 176u) {
+            const unsigned int block = local >> 4u;
+            const unsigned int sub = local & 15u;
+            const unsigned int q8_sub_block = sub >> 1u;
+            const unsigned int q8_lane_base = (sub & 1u) * 16u;
+            const unsigned char* q8_bp = input_q8_1 + (block * 8u + q8_sub_block) * 36u;
+            const float q8_d = antfly_half_to_float(((const unsigned short*)q8_bp)[0]);
+            const signed char* q8_values = (const signed char*)(q8_bp + 4u);
+            const int q8_pack0 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 0u);
+            const int q8_pack1 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 4u);
+            const int q8_pack2 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 8u);
+            const int q8_pack3 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 12u);
 #pragma unroll
-        for (unsigned int c = 0u; c < cols; ++c) {
-            const unsigned char* bp = tile_weights + ((size_t)c * row_blocks + block) * 210u;
-            const int sumi = antfly_q6k_q8_1_dot16_exact_2816(
-                bp,
-                sub,
-                q8_pack0,
-                q8_pack1,
-                q8_pack2,
-                q8_pack3
-            );
-            acc[c] = (q8_d * antfly_q6k_sub_scale_f32(bp, sub)) * (float)sumi;
+            for (unsigned int c = 0u; c < group_cols; ++c) {
+                const unsigned char* bp = tile_weights + ((size_t)(first_col + c) * row_blocks + block) * 210u;
+                const int sumi = antfly_q6k_q8_1_dot16_exact_2816(
+                    bp,
+                    sub,
+                    q8_pack0,
+                    q8_pack1,
+                    q8_pack2,
+                    q8_pack3
+                );
+                acc[c] = (q8_d * antfly_q6k_sub_scale_f32(bp, sub)) * (float)sumi;
+            }
         }
-    }
 #pragma unroll
-    for (unsigned int c = 0u; c < cols; ++c) {
-        const float sum = antfly_device_warp_reduce_sum(acc[c]);
-        if (lane == 0u) warp_partial[c][warp] = sum;
+        for (unsigned int c = 0u; c < group_cols; ++c) {
+            const float sum = antfly_device_warp_reduce_sum(acc[c]);
+            if (lane == 0u) warp_partial[first_col + c][warp] = sum;
+        }
+    };
+    if (blockDim.x == 768u) {
+        float acc[2] = {};
+        project_columns(acc);
+    } else {
+        float acc[8] = {};
+        project_columns(acc);
     }
     __syncthreads();
     if (tid != 0u) return;

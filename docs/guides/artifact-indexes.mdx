@@ -548,6 +548,29 @@ Use live document lookups or supported filters when changes should trigger
 rebuilds. Ranked search, SQL, and Cypher context sources use snapshots and
 report `unverified`. Refresh those on a schedule or on demand.
 
+A ranked context source is written exactly like a `/query` request, with
+`{"$source": "/pointer"}` bindings from the dependent row. This one gives each
+ticket the three help articles closest to its subject, restricted to published
+articles:
+
+```json
+"context_sources": {
+  "articles": {
+    "query": {
+      "table": "help_articles",
+      "retrievers": {
+        "subject": {"text": {"query": {"match": {"field": "title", "text": {"$source": "/subject"}}}}}
+      },
+      "query": {"bool": {"filter": [{"term": {"field": "status", "value": "published"}}]}},
+      "limit": 3
+    },
+    "fields": ["title", "url"]
+  }
+}
+```
+
+`query` alone, without a ranking clause, is the live membership filter.
+
 ## Next Steps
 
 - [Build a Knowledge Graph from Your Docs](/docs/guides/knowledge-graph): an extractor-fed graph index with entity resolution, end to end

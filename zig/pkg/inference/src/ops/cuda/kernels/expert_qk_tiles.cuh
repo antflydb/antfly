@@ -124,14 +124,23 @@ __device__ void grouped(const BlockTile<Q6> *w, const signed char *x,
                         const int *members, const int *counts,
                         const int *groups, int k, int n, int separated,
                         int split, int member_stride) {
-  int group_id = blockIdx.y;
+  int group_id = blockIdx.y, output_tile = blockIdx.x;
+  // A full 256-row packet has 512 group slots. Neighboring blocks process
+  // successive routed groups at the same output tile, reusing expert weights
+  // while each group keeps its original members and reduction order.
+  if (member_stride == 256 && gridDim.y == 512) {
+    constexpr int group_tile = 128;
+    int local = (group_id % group_tile) * gridDim.x + output_tile;
+    output_tile = local / group_tile;
+    group_id = (group_id / group_tile) * group_tile + local % group_tile;
+  }
   if (group_id >= groups[0])
     return;
   int desc = groups[group_id + 1], ex = desc & 255, start = (desc >> 8) * 8,
       nt = counts[ex];
   int l = threadIdx.x % 32, r = l / 4, j = l % 4, warp = threadIdx.x / 32,
       nw = blockDim.x / 32;
-  int tile = blockIdx.x * (nw / split) + warp / split;
+  int tile = output_tile * (nw / split) + warp / split;
   int slot = start + r < nt ? members[ex * member_stride + start + r] : 0,
       input = separated ? slot : (slot / 8);
   int d0 = __shfl_sync(~0u, slot, j * 8),

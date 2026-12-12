@@ -63,7 +63,7 @@ pub const Shortlist = struct {
     }
 };
 
-const PackedPointers = extern struct {
+pub const PackedPointers = extern struct {
     low: u64,
     high: u64,
     tiles: u64,
@@ -97,7 +97,7 @@ pub const Packed = struct {
         return std.mem.alignForward(usize, elements + elements / 2 + elements / tile_values * 4, 16);
     }
 
-    fn pointers(self: Packed, first_row: u32) PackedPointers {
+    pub fn pointers(self: Packed, first_row: u32) PackedPointers {
         const elements = @as(usize, self.k) * self.n;
         const offset = @as(usize, self.k) * first_row;
         const base = self.storage.ptr;
@@ -127,6 +127,7 @@ fn supported(ctx: *Context) bool {
 }
 
 pub const Module = struct {
+    pub const Entry = Program.Entry;
     program: Program = .{},
 
     pub fn deinit(self: *Module, ctx: *Context) void {
@@ -204,7 +205,7 @@ pub const Module = struct {
     /// Repack immutable row-major BF16 weights. The source remains available
     /// to cuBLAS and other customers of the raw layout.
     pub fn tryPack(self: *Module, ctx: *Context, raw: DeviceBuffer, k: u32, n: u32, result: Result) !Packed {
-        if (!supported(ctx) or (k != 2304 and k != 3072) or n < 1024) return .{};
+        if (!supported(ctx) or (k != 2304 and k != 3072 and !(k == 2048 and result == .f32)) or n < 1024) return .{};
         var lanes: u32 = if (result == .f32) 32 else if (k == 2304) 8 else 16;
         if (n % (32 / lanes) != 0) return .{};
         const elements = @as(usize, k) * n;
@@ -222,7 +223,7 @@ pub const Module = struct {
         try count.copyFromHost(ctx, host.constBytes());
         var pointers = [_]u64{ raw.ptr, count.ptr };
         var count_args = [_]?*anyopaque{ &pointers[0], &tiles, &pointers[1] };
-        try self.program.launch(ctx, .count_spills, blocks, 1, threads, &count_args);
+        try self.program.launch(ctx, if (k == 2048) .count_adaptive_spills else .count_spills, blocks, 1, threads, &count_args);
         try count.copyToHost(ctx, host.bytes());
         try ctx.synchronize();
         var spill_count = std.mem.readInt(u32, host.constBytes()[0..4], .little);
@@ -245,7 +246,7 @@ pub const Module = struct {
         var encoded = matrix.pointers(0);
         var row_vectors = k / 8;
         var pack_args = [_]?*anyopaque{ &pointers[0], &encoded, &tiles, &pointers[1], &spill_count, &row_vectors, &lanes };
-        try self.program.launch(ctx, .pack, blocks, 1, threads, &pack_args);
+        try self.program.launch(ctx, if (k == 2048) .pack_adaptive else .pack, blocks, 1, threads, &pack_args);
         try count.copyToHost(ctx, host.bytes());
         try ctx.synchronize();
         if (std.mem.readInt(u32, host.constBytes()[0..4], .little) != spill_count) return error.InvalidCudaState;

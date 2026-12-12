@@ -13,20 +13,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Storage and operational adapters for hot standby.
+const protocol = @import("../../replication/hot_standby/mod.zig");
+
 pub const replication_record = @import("antfly_local_sources").storage_db_replication_record;
 pub const metadata_effects = @import("metadata_effects.zig");
 pub const metadata_effect_chunks = @import("metadata_effect_chunks.zig");
 pub const metadata_effect_probe = @import("metadata_effect_probe.zig");
-pub const replay_floor = @import("replay_floor.zig");
+pub const replay_floor = protocol.replay_floor;
 pub const restore_owner_contract = @import("restore_owner_contract.zig");
 pub const restore_owner_registry = @import("restore_owner_registry.zig");
 pub const restore_terminal_ledger = @import("restore_terminal_ledger.zig");
 pub const replication_log = @import("replication_log.zig");
 pub const slot_store = @import("slot_store.zig");
-pub const standby = @import("standby.zig");
-pub const primary = @import("primary.zig");
-pub const session = @import("session.zig");
-pub const sync_wait = @import("sync_wait.zig");
+pub const standby = protocol.standby;
+pub const primary = protocol.primary;
+pub const session = protocol.session;
+pub const sync_wait = protocol.sync_wait;
 pub const db_commit = @import("db_commit.zig");
 pub const backup_manifest = @import("backup_manifest.zig");
 pub const seed_artifact = @import("seed_artifact.zig");
@@ -42,12 +45,12 @@ pub const mutation_barrier = @import("antfly_runtime_abi").mutation_barrier;
 pub const mutation_inventory = @import("mutation_inventory.zig");
 pub const bootstrap = @import("bootstrap.zig");
 pub const status = @import("status.zig");
-pub const replication_api = @import("replication_api.zig");
-pub const fencing = @import("fencing.zig");
-pub const rejoin = @import("rejoin.zig");
-pub const commit_gate = @import("commit_gate.zig");
-pub const read_gate = @import("read_gate.zig");
-pub const write_gate = @import("write_gate.zig");
+pub const replication_api = protocol.replication_api;
+pub const fencing = protocol.fencing;
+pub const rejoin = protocol.rejoin;
+pub const commit_gate = protocol.commit_gate;
+pub const read_gate = protocol.read_gate;
+pub const write_gate = protocol.write_gate;
 pub const public_gate_state = @import("public_gate_state.zig");
 pub const kubernetes_lease_watchdog = @import("kubernetes_lease_watchdog.zig");
 pub const owner_job_gate = @import("owner_job_gate.zig");

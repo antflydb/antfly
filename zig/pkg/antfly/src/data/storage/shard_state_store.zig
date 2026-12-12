@@ -22,6 +22,7 @@ const internal_keys = @import("antfly_local_sources").storage_internal_keys;
 const range_state = @import("antfly_local_sources").storage_db_range_state;
 const db_types = @import("antfly_local_sources").storage_db_types;
 const merge_state = @import("antfly_local_sources").storage_db_merge_state;
+const merge_rows = @import("merge_row_admission.zig");
 const shard_mod = @import("antfly_local_sources").storage_shard;
 
 pub const AppliedDataKV = struct {
@@ -110,6 +111,7 @@ pub const SplitTransition = struct {
     attempt_epoch: u64,
     new_shard_id: u64,
     split_key: []u8,
+    allow_unprepared: bool = false,
 };
 
 pub const MergeSourceTransition = struct {
@@ -1169,6 +1171,9 @@ fn validateGroupStateSnapshotEntryBounds(
     var spool_seen_manifest = false;
     var spool_assembly: ?@import("antfly_local_sources").storage_db_merge_page_contract.Assembly = null;
     var protocol_version: u16 = 0;
+    var return_manifest: ?return_receipts.Manifest = null;
+    var receipt_stream = return_receipts.Stream.init();
+    var prior_raft_receipt: ?[]const u8 = null;
     var controls = controls_iterator;
     while (try controls.next()) |control| {
         try validateGroupControlEntry(alloc, group_id, control);
@@ -1185,9 +1190,12 @@ fn validateGroupStateSnapshotEntryBounds(
             .online_topology => 8,
             .delta => 9,
             .merge_spool_slot, .merge_spool_manifest => 10,
+            .return_manifest => 11,
+            .return_receipt => 12,
+            .return_raft_receipt => 13,
         };
         if (previous_control_order) |previous| {
-            if (control_order < previous or (control_order == previous and control_order != 9 and control_order != 10))
+            if (control_order < previous or (control_order == previous and control_order != 9 and control_order != 10 and control_order != 12 and control_order != 13))
                 return error.InvalidGroupStateSnapshot;
         }
         previous_control_order = control_order;
@@ -1197,6 +1205,21 @@ fn validateGroupStateSnapshotEntryBounds(
             .delta_sequence => sequence = std.mem.readInt(u64, control.value[0..8], .little),
             .acknowledgement => acknowledgement_entry = control,
             .terminal => terminal_entry = control,
+            .return_manifest => return_manifest = try return_receipts.Manifest.decode(control.value),
+            .return_receipt => try receipt_stream.add(
+                (return_manifest orelse return error.InvalidGroupStateSnapshot).cut,
+                control.key,
+                control.value,
+            ),
+            .return_raft_receipt => {
+                const manifest = return_manifest orelse return error.InvalidGroupStateSnapshot;
+                if (manifest.native_floor == null) return error.InvalidGroupStateSnapshot;
+                if (prior_raft_receipt) |key| {
+                    if (std.mem.order(u8, key, control.key) != .lt) return error.InvalidGroupStateSnapshot;
+                }
+                _ = try return_receipts.decodeRaftRecord(control.key, control.value, manifest.cut, std.math.maxInt(u64));
+                prior_raft_receipt = control.key;
+            },
             .merge_source => {},
             .merge_receiver => {},
             .online_topology => if (protocol_version < data_raft_protocol.batch_native_snapshot_protocol_version) return error.InvalidGroupStateSnapshot,
@@ -1226,6 +1249,7 @@ fn validateGroupStateSnapshotEntryBounds(
         }
     }
 
+    if (return_manifest) |manifest| try receipt_stream.validate(manifest);
     const source_sequence = sequence orelse 0;
     if (spool_count != (spool_manifest orelse 0)) return error.InvalidGroupStateSnapshot;
     if ((spool_count != 0 or spool_assembly != null) and protocol_version < data_raft_protocol.batch_merge_chunk_protocol_version) return error.InvalidGroupStateSnapshot;
@@ -1312,6 +1336,8 @@ fn validateGroupStateSnapshotEntryBounds(
     }
 }
 
+const return_receipts = @import("raft_return_receipts.zig");
+
 const GroupControlKind = union(enum) {
     raft_batch_protocol,
     split_state,
@@ -1324,10 +1350,16 @@ const GroupControlKind = union(enum) {
     online_topology,
     merge_spool_slot: u32,
     merge_spool_manifest,
+    return_manifest,
+    return_receipt,
+    return_raft_receipt,
     delta: u64,
 };
 
 fn groupControlKind(group_id: u64, key: []const u8) ?GroupControlKind {
+    if (std.mem.eql(u8, key, return_receipts.manifest_key)) return .return_manifest;
+    if (key.len == @sizeOf(return_receipts.Key) and std.mem.startsWith(u8, key, return_receipts.receipt_prefix)) return .return_receipt;
+    if (key.len == @sizeOf(return_receipts.RaftKey) and std.mem.startsWith(u8, key, return_receipts.raft_receipt_prefix)) return .return_raft_receipt;
     var buf: [160]u8 = undefined;
     const protocol_key = std.fmt.bufPrint(&buf, "\x00\x00__metadata__:data_group_raft_batch_protocol:{d}", .{group_id}) catch return null;
     if (std.mem.eql(u8, protocol_key, key)) return .raft_batch_protocol;
@@ -1361,6 +1393,7 @@ fn groupControlKind(group_id: u64, key: []const u8) ?GroupControlKind {
 fn validateGroupControlEntry(alloc: std.mem.Allocator, group_id: u64, entry: AppliedDataKV) !void {
     const kind = groupControlKind(group_id, entry.key) orelse return error.InvalidGroupStateSnapshot;
     switch (kind) {
+        .return_manifest, .return_receipt, .return_raft_receipt => {}, // The snapshot validator checks the set together.
         .online_topology => {
             const reservation = @import("online_topology_arbitration.zig").Reservation.decode(entry.value) catch return error.InvalidGroupStateSnapshot;
             if (reservation.scope.fence.owner_group_id != group_id) return error.InvalidGroupStateSnapshot;
@@ -1577,6 +1610,15 @@ fn visitGroupControlsTxn(
     const spool_prefix = try groupMergeChunkKey(alloc, group_id, "");
     defer alloc.free(spool_prefix);
     try visitGroupControlPrefixTxn(txn, spool_prefix, cancelled, sink);
+    const manifest: ?[]const u8 = txn.get(return_receipts.manifest_key) catch |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+    if (manifest) |bytes| {
+        try sink.append(.{ .key = return_receipts.manifest_key, .value = bytes });
+    }
+    try visitGroupControlPrefixTxn(txn, return_receipts.receipt_prefix, cancelled, sink);
+    try visitGroupControlPrefixTxn(txn, return_receipts.raft_receipt_prefix, cancelled, sink);
 }
 
 fn visitGroupControlPrefixTxn(
@@ -1588,7 +1630,7 @@ fn visitGroupControlPrefixTxn(
     if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
     var cursor = try txn.openCursor();
     defer cursor.close();
-    // Both control families end in ':' and have a fixed, bounded metadata
+    // These control families end in ':' and have a fixed, bounded metadata
     // prefix. Bound the cursor so it never decodes an adjacent family's value.
     var upper_buf: [128]u8 = undefined;
     std.debug.assert(prefix.len > 0 and prefix.len <= upper_buf.len and prefix[prefix.len - 1] == ':');
@@ -1605,6 +1647,79 @@ fn visitGroupControlPrefixTxn(
         if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
         entry = try cursor.next();
     }
+}
+
+/// A replacement snapshot may add results, but it must carry every receipt
+/// already retained by this replica. Both streams are in request-ID order.
+pub fn verifyRetainedRaftReceipts(store: *docstore.DocStore, snapshot: GroupStateSnapshotStream) !void {
+    const Compare = struct {
+        controls: GroupStateSnapshotStream.Iterator,
+
+        fn append(self: *@This(), retained: AppliedDataKV) !void {
+            while (try self.controls.next()) |incoming| {
+                if (!std.mem.startsWith(u8, incoming.key, return_receipts.raft_receipt_prefix)) continue;
+                switch (std.mem.order(u8, incoming.key, retained.key)) {
+                    .lt => continue,
+                    .gt => return error.ConflictingHandoff,
+                    .eq => {
+                        if (!std.mem.eql(u8, incoming.value, retained.value)) return error.ConflictingHandoff;
+                        return;
+                    },
+                }
+            }
+            return error.ConflictingHandoff;
+        }
+    };
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    var compare: Compare = .{ .controls = snapshot.controls() };
+    try visitGroupControlPrefixTxn(&txn, return_receipts.raft_receipt_prefix, null, &compare);
+}
+
+pub fn verifyRaftReceiptJournal(store: *docstore.DocStore, manifest: return_receipts.Manifest, through: u64) !void {
+    const Check = struct {
+        txn: *docstore.DocStore.Txn,
+        manifest: return_receipts.Manifest,
+        through: u64,
+
+        fn append(self: *@This(), entry: AppliedDataKV) !void {
+            if (self.manifest.native_floor == null) return error.ConflictingHandoff;
+            _ = try return_receipts.decodeRaftRecord(entry.key, entry.value, self.manifest.cut, self.through);
+            const id = std.mem.readInt(u128, entry.key[return_receipts.raft_receipt_prefix.len..][0..16], .big);
+            _ = self.txn.get(&return_receipts.keyFor(id)) catch |err| switch (err) {
+                error.NotFound => return,
+                else => return err,
+            };
+            return error.ConflictingHandoff;
+        }
+    };
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    var check: Check = .{ .txn = &txn, .manifest = manifest, .through = through };
+    try visitGroupControlPrefixTxn(&txn, return_receipts.raft_receipt_prefix, null, &check);
+}
+
+pub fn verifyReturnedReceiptSet(store: *docstore.DocStore, group_cut: u64, plan: [32]u8) !return_receipts.Manifest {
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    const encoded = txn.get(return_receipts.manifest_key) catch |err| switch (err) {
+        error.NotFound => return error.MissingHandoffOrigin,
+        else => return err,
+    };
+    const manifest = try return_receipts.Manifest.decode(encoded);
+    if (manifest.cut != group_cut or !std.mem.eql(u8, &manifest.plan, &plan)) return error.ConflictingHandoff;
+    const ReceiptCheck = struct {
+        cut: u64,
+        stream: return_receipts.Stream,
+
+        fn append(self: *@This(), entry: AppliedDataKV) !void {
+            try self.stream.add(self.cut, entry.key, entry.value);
+        }
+    };
+    var check: ReceiptCheck = .{ .cut = group_cut, .stream = return_receipts.Stream.init() };
+    try visitGroupControlPrefixTxn(&txn, return_receipts.receipt_prefix, null, &check);
+    try check.stream.validate(manifest);
+    return manifest;
 }
 
 fn groupStateInRange(
@@ -2776,7 +2891,7 @@ pub fn appendOperationEffects(
     defer if (split_state) |state| freeSplitState(alloc, state);
     var needs_split_ack = false;
     for (operations) |op| switch (op) {
-        .acknowledge_split => needs_split_ack = true,
+        .acknowledge_split, .finalize_split => needs_split_ack = true,
         else => {},
     };
     var split_acknowledgement = if (needs_split_ack)
@@ -2809,7 +2924,7 @@ pub fn appendOperationEffects(
     defer if (merge_receiver_state) |*state| state.deinit(alloc);
     var needs_raft_batch_protocol = false;
     for (operations) |op| switch (op) {
-        .set_raft_batch_protocol, .require_source_pin_protocol, .require_raft_batch_protocol, .require_batch_protocol, .merge_source_transition, .merge_receiver_checkpoint, .merge_copy_fence, .merge_page_fence => needs_raft_batch_protocol = true,
+        .start_split, .finalize_split, .set_raft_batch_protocol, .require_source_pin_protocol, .require_raft_batch_protocol, .require_batch_protocol, .merge_source_transition, .merge_receiver_checkpoint, .merge_copy_fence, .merge_page_fence => needs_raft_batch_protocol = true,
         else => {},
     };
     var raft_batch_protocol_version: u16 = if (needs_raft_batch_protocol)
@@ -2844,12 +2959,18 @@ pub fn appendOperationEffects(
     }
 
     var merge_copy_allowed = true;
+    var topology_index: ?u64 = null;
+    var scoped_merge_copy = false;
     var topology_rejected = false;
     for (operations) |op| {
         if (topology_rejected and op != .topology_guard and op != .topology_end) continue;
         switch (op) {
-            .topology_end => topology_rejected = false,
+            .topology_end => {
+                topology_rejected = false;
+                topology_index = null;
+            },
             .topology_guard => |guard| {
+                topology_index = guard.index;
                 topology_rejected = false;
                 const ordinary_active = split_state != null or
                     (merge_source_state != null and merge_source_state.?.phase != .rolled_back) or
@@ -2857,12 +2978,7 @@ pub fn appendOperationEffects(
                 const before = online_reservation;
                 if (try arbitration.decide(&online_reservation, guard, ordinary_active)) |rejection| {
                     topology_rejected = true;
-                    var rejection_buf: [176]u8 = undefined;
-                    const owned_key = try alloc.dupe(u8, try arbitration.rejectionKey(&rejection_buf, group_id, guard.index));
-                    errdefer alloc.free(owned_key);
-                    const owned_value = try alloc.dupe(u8, &.{@backingInt(rejection)});
-                    errdefer alloc.free(owned_value);
-                    try writes.append(alloc, .{ .key = owned_key, .value = owned_value });
+                    try appendTopologyRejection(alloc, group_id, guard.index, rejection, writes);
                 } else if (!std.meta.eql(before, online_reservation)) {
                     var online_key_buf: [160]u8 = undefined;
                     const key = try arbitration.reservationKey(&online_key_buf, group_id);
@@ -2882,6 +2998,7 @@ pub fn appendOperationEffects(
             },
             .require_batch_protocol => |minimum| if (minimum == 0 or minimum > data_raft_protocol.batch_protocol_version or raft_batch_protocol_version < minimum) return error.UnsupportedBatchProtocolVersion,
             .merge_page_fence => |encoded| {
+                scoped_merge_copy = true;
                 var parsed = try std.json.parseFromSlice(db_types.BatchRequest, alloc, encoded, .{});
                 defer parsed.deinit();
                 const request = parsed.value;
@@ -2924,6 +3041,7 @@ pub fn appendOperationEffects(
                 }
             },
             .merge_copy_fence => |replication| {
+                scoped_merge_copy = replication != null;
                 if (replication) |context| {
                     if (context.copy_attempt.donor_term != 0 and
                         raft_batch_protocol_version < data_raft_protocol.batch_merge_copy_attempt_protocol_version)
@@ -2956,6 +3074,8 @@ pub fn appendOperationEffects(
                     .started_at = 0,
                     .original_range_end = state.original_range_end,
                 } else null;
+                if (!scoped_merge_copy) if (merge_rows.receivingRange(merge_receiver_state)) |base|
+                    try merge_rows.requireKey(base, put.key);
                 try shard_mod.validateSplitAwareOwnership(byte_range, shard_split_state, put.key);
                 const state_key = try groupDocumentStoreKeyAlloc(alloc, group_id, put.key);
                 errdefer alloc.free(state_key);
@@ -2984,6 +3104,8 @@ pub fn appendOperationEffects(
                     .started_at = 0,
                     .original_range_end = state.original_range_end,
                 } else null;
+                if (!scoped_merge_copy) if (merge_rows.receivingRange(merge_receiver_state)) |base|
+                    try merge_rows.requireKey(base, key_to_delete);
                 try shard_mod.validateSplitAwareOwnership(byte_range, shard_split_state, key_to_delete);
                 const state_key = try groupDocumentStoreKeyAlloc(alloc, group_id, key_to_delete);
                 errdefer alloc.free(state_key);
@@ -3118,6 +3240,7 @@ pub fn appendOperationEffects(
                 errdefer alloc.free(split_delta_seq_key);
                 removeOwnedWriteByKey(alloc, writes, split_delta_seq_key);
                 removeDeleteByKey(alloc, deletes, split_delta_seq_key);
+                if (raft_batch_protocol_version >= data_raft_protocol.batch_split_finalize_ack_protocol_version) source_delta_sequence = 0;
                 var zero_seq: [8]u8 = undefined;
                 std.mem.writeInt(u64, &zero_seq, 0, .little);
                 const zero_seq_value = try alloc.dupe(u8, &zero_seq);
@@ -3171,7 +3294,22 @@ pub fn appendOperationEffects(
                     .original_range_end = state.original_range_end,
                 } else null;
                 try shard_mod.validateFinalizeSplit(shard_split_state);
-                try appendFinalizeSplitDeletes(store, alloc, group_id, split_state.?, deletes);
+                // Replay pre-barrier entries with their original semantics. After
+                // activation all replicas consume the same refusal receipt,
+                // including the native document-store apply delegate.
+                if (raft_batch_protocol_version >= data_raft_protocol.batch_split_finalize_ack_protocol_version) {
+                    const caught_up = if (split_acknowledgement) |ack|
+                        ack.transition_id == finalize.transition_id and ack.attempt_epoch == finalize.attempt_epoch and
+                            ack.destination_group_id == finalize.new_shard_id and ack.delta_sequence == source_delta_sequence
+                    else
+                        false;
+                    if (!caught_up or delta_writes.items.len != 0 or delta_deletes.items.len != 0) {
+                        try appendTopologyRejection(alloc, group_id, topology_index orelse return error.SplitInProgress, .busy, writes);
+                        topology_rejected = true;
+                        continue;
+                    }
+                }
+                try appendFinalizeSplitDeletes(store, alloc, group_id, split_state.?, writes, deletes, raft_batch_protocol_version >= data_raft_protocol.batch_split_finalize_ack_protocol_version);
                 try appendSplitDeltaClears(store, alloc, group_id, deletes);
                 const split_state_key = try groupSplitStateKeyAlloc(alloc, group_id);
                 defer alloc.free(split_state_key);
@@ -3209,6 +3347,20 @@ pub fn appendOperationEffects(
                         if (terminal.outcome != .rolled_back) return error.ConflictingSplitTransition;
                         continue;
                     }
+                }
+                const terminal: AppliedSplitTerminal = .{
+                    .transition_id = rollback.transition_id,
+                    .attempt_epoch = rollback.attempt_epoch,
+                    .destination_group_id = rollback.new_shard_id,
+                    .split_key = rollback.split_key,
+                    .outcome = .rolled_back,
+                };
+                if (rollback.allow_unprepared and (split_state == null or split_state.?.phase == .none)) {
+                    if (rollback.transition_id == 0 or rollback.new_shard_id == 0 or rollback.new_shard_id == group_id or rollback.split_key.len == 0)
+                        return error.InvalidSplitState;
+                    try shard_mod.validatePrepareSplit(byte_range, null, rollback.split_key);
+                    try appendSplitTerminal(alloc, group_id, terminal, &split_terminal, writes, deletes);
+                    continue;
                 }
                 if (split_state) |state| try validateSplitIdentity(state, rollback.transition_id, rollback.attempt_epoch, rollback.new_shard_id, rollback.split_key);
                 const shard_split_state: ?shard_mod.SplitState = if (split_state) |state| .{
@@ -3250,20 +3402,7 @@ pub fn appendOperationEffects(
                 removeDeleteByKey(alloc, deletes, acknowledgement_key);
                 try deletes.append(alloc, try alloc.dupe(u8, acknowledgement_key));
                 split_acknowledgement = null;
-                try appendSplitTerminal(
-                    alloc,
-                    group_id,
-                    .{
-                        .transition_id = rollback.transition_id,
-                        .attempt_epoch = rollback.attempt_epoch,
-                        .destination_group_id = rollback.new_shard_id,
-                        .split_key = rollback.split_key,
-                        .outcome = .rolled_back,
-                    },
-                    &split_terminal,
-                    writes,
-                    deletes,
-                );
+                try appendSplitTerminal(alloc, group_id, terminal, &split_terminal, writes, deletes);
                 topology_trace.emitOnce("split.apply", .{ .group = group_id, .op = "rollback", .tid = rollback.transition_id, .epoch = rollback.attempt_epoch, .seq = source_delta_sequence });
                 freeSplitState(alloc, split_state.?);
                 split_state = null;
@@ -3870,9 +4009,9 @@ fn stripAnyGroupDocumentPrefixAlloc(alloc: std.mem.Allocator, logical_key: []con
     return try alloc.dupe(u8, logical_key[sep + 1 ..]);
 }
 
-const group_snapshot_magic = @import("../../raft/native_snapshot_delegate.zig").snapshot_magic;
+const group_snapshot_magic = @import("../../replication/native_snapshot_delegate.zig").snapshot_magic;
 const group_snapshot_version: u8 = 3;
-const group_native_snapshot_version = @import("../../raft/native_snapshot_delegate.zig").native_version;
+const group_native_snapshot_version = @import("../../replication/native_snapshot_delegate.zig").native_version;
 
 pub fn encodeGroupStateSnapshot(
     alloc: std.mem.Allocator,
@@ -4042,30 +4181,51 @@ test "split state codecs preserve multi-kibibyte boundaries" {
     try std.testing.expectEqualSlices(u8, split_key, terminal.split_key);
 }
 
+fn appendTopologyRejection(alloc: std.mem.Allocator, group_id: u64, index: u64, rejection: @import("online_topology_arbitration.zig").Rejection, writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair)) !void {
+    const arbitration = @import("online_topology_arbitration.zig");
+    var rejection_buf: [176]u8 = undefined;
+    const owned_key = try alloc.dupe(u8, try arbitration.rejectionKey(&rejection_buf, group_id, index));
+    errdefer alloc.free(owned_key);
+    const owned_value = try alloc.dupe(u8, &.{@backingInt(rejection)});
+    errdefer alloc.free(owned_value);
+    try writes.append(alloc, .{ .key = owned_key, .value = owned_value });
+}
+
 fn appendFinalizeSplitDeletes(
     store: *docstore.DocStore,
     alloc: std.mem.Allocator,
     group_id: u64,
     split_state: AppliedSplitState,
+    writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair),
     deletes: *std.ArrayListUnmanaged([]u8),
+    reclaim_staged: bool,
 ) !void {
     const lower = try groupDocumentLowerBoundAlloc(alloc, group_id, split_state.split_key);
     defer alloc.free(lower);
-    const upper = try groupDocumentUpperBoundAlloc(alloc, group_id, split_state.original_range_end);
-    defer if (upper) |bound| alloc.free(bound);
+    const upper = (try groupDocumentUpperBoundAlloc(alloc, group_id, split_state.original_range_end)) orelse blk: {
+        const prefix = try groupDocumentPrefixAlloc(alloc, group_id);
+        defer alloc.free(prefix);
+        break :blk (try internal_keys.documentRangeUpperAlloc(alloc, prefix)) orelse return error.InvalidAppliedDataRange;
+    };
+    defer alloc.free(upper);
 
-    const to_delete = try store.scanRange(alloc, lower, if (upper) |bound| bound else "");
-    defer {
-        for (to_delete) |kv| {
-            alloc.free(kv.key);
-            alloc.free(kv.value);
+    // Earlier entries in this Ready may have staged rows absent from the store.
+    var i: usize = 0;
+    while (reclaim_staged and i < writes.items.len) {
+        const key = writes.items[i].key;
+        if (std.mem.order(u8, key, lower) == .lt or std.mem.order(u8, key, upper) != .lt) {
+            i += 1;
+            continue;
         }
-        alloc.free(to_delete);
+        const removed = writes.swapRemove(i);
+        alloc.free(removed.key);
+        alloc.free(removed.value);
     }
 
-    for (to_delete) |kv| {
-        try deletes.append(alloc, try alloc.dupe(u8, kv.key));
-    }
+    const keys = try store.scanRangeKeys(alloc, lower, upper);
+    defer alloc.free(keys);
+    errdefer for (keys) |key| alloc.free(key);
+    try deletes.appendSlice(alloc, keys);
 }
 
 fn appendSplitDeltaClears(
@@ -4076,21 +4236,16 @@ fn appendSplitDeltaClears(
 ) !void {
     const prefix = try groupSplitDeltaPrefixAlloc(alloc, group_id);
     defer alloc.free(prefix);
-    const deltas = try store.scanPrefix(alloc, prefix);
-    defer {
-        for (deltas) |kv| {
-            alloc.free(kv.key);
-            alloc.free(kv.value);
-        }
-        alloc.free(deltas);
-    }
-    for (deltas) |kv| {
-        try deletes.append(alloc, try alloc.dupe(u8, kv.key));
+    {
+        const keys = try store.scanPrefixKeysPage(alloc, prefix, null, std.math.maxInt(usize));
+        defer alloc.free(keys);
+        errdefer for (keys) |key| alloc.free(key);
+        try deletes.appendSlice(alloc, keys);
     }
 
     const seq_key = try groupSplitDeltaSeqKeyAlloc(alloc, group_id);
-    defer alloc.free(seq_key);
-    try deletes.append(alloc, try alloc.dupe(u8, seq_key));
+    errdefer alloc.free(seq_key);
+    try deletes.append(alloc, seq_key);
 }
 
 test "data raft history control protocol guard follows ordered activation without row effects" {

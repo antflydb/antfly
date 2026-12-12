@@ -18,7 +18,7 @@ const raft_engine = @import("raft_engine");
 const catalog = @import("storage/catalog.zig");
 const host_mod = @import("host.zig");
 const lifecycle_trace = host_mod.lifecycle_trace;
-const peer_resolver = @import("peer_resolver.zig");
+const peer_resolver = @import("../replication/peer_resolver.zig");
 
 pub const PlacementIntent = struct {
     record: catalog.ReplicaRecord,

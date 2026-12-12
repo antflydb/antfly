@@ -94,6 +94,14 @@ comptime {
 }
 
 pub const MetalNativeProvider = if (build_options.enable_metal) struct {
+    pub const ProjectorSlotKey = struct {
+        weight: u64,
+        bias: u64,
+        in_dim: usize,
+        out_dim: usize,
+        dense_mirror: bool,
+    };
+    pub const ProjectorSlot = struct { slot: usize, declaration: u64 };
     pub const image_coefficient_budget: usize = 16 * 1024 * 1024;
     raw_provider: ?*RawMetalProvider,
     raw_decode_runtime: ?*RawMetalDecodeRuntime,
@@ -103,6 +111,9 @@ pub const MetalNativeProvider = if (build_options.enable_metal) struct {
     /// their names and raw slots, never a request tensor or allocator. The
     /// admission pointer belongs to the same drained model WeightStore.
     embeddinggemma2_linear_cache: std.StringHashMapUnmanaged(EmbeddingGemma2LinearCacheEntry) = .empty,
+    /// Session projector slots use the model load lease and the exclusive
+    /// provider operation. Only immutable source identities enter this map.
+    projector_linear_slots: std.AutoHashMapUnmanaged(ProjectorSlotKey, ProjectorSlot) = .empty,
     embeddinggemma2_constant_cache: std.StringHashMapUnmanaged(PreparedConstant) = .empty,
     embeddinggemma2_constant_bytes: usize = 0,
     embeddinggemma2_linear_cache_bytes: usize = 0,
@@ -823,6 +834,7 @@ pub const MetalNativeProvider = if (build_options.enable_metal) struct {
         self.deberta_relative_embedding_cache.deinit();
         for (&self.deberta_relative_projection_cache) |*entry| entry.deinit();
         for (0..decoder_runtime_linear_slot_capacity) |slot| metal_runtime.releaseRawLinearSlot(self, slot);
+        self.projector_linear_slots.deinit(std.heap.c_allocator);
         var constants = self.embeddinggemma2_constant_cache.iterator();
         while (constants.next()) |entry| {
             entry.value_ptr.tensor.deinit();

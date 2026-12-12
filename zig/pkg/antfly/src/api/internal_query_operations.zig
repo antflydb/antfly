@@ -280,6 +280,19 @@ pub fn planSemanticQuery(
     embedding_template: ?[]const u8,
     limit: u32,
 ) !db_mod.types.DenseKnnQuery {
+    return (try planSemanticQueryKind(false, planning, alloc, table_name, index_name, semantic_search, embedding_template, limit)).dense;
+}
+
+pub fn planSemanticQueryKind(
+    allow_sparse: bool,
+    planning: QueryPlanningContext,
+    alloc: std.mem.Allocator,
+    table_name: []const u8,
+    index_name: []const u8,
+    semantic_search: []const u8,
+    embedding_template: ?[]const u8,
+    limit: u32,
+) !query_contract.SemanticQuery {
     if (semantic_search.len > max_query_embedding_input_bytes) return error.QueryEmbeddingInputTooLarge;
     if (embedding_template) |value| {
         if (value.len > max_query_embedding_template_bytes) return error.QueryEmbeddingInputTooLarge;
@@ -310,30 +323,38 @@ pub fn planSemanticQuery(
     });
     defer runtime.deinit();
 
+    if (allow_sparse and runtime.isSparseQueryIndex(index_name)) {
+        _ = db_mod.enrichment_types.interactive_embed_inflight.fetchAdd(1, .monotonic);
+        defer _ = db_mod.enrichment_types.interactive_embed_inflight.fetchSub(1, .monotonic);
+        const embedding = try runtime.embedSparseQuery(alloc, index_name, semantic_search, embedding_template, embedding_deadline_ns, planning.query_cancellation, planning.request_id, planning.retry_not_before_ns);
+        return .{ .sparse = .{ .indices = embedding.indices, .values = embedding.values, .k = limit } };
+    }
     return .{
-        .vector = computeManagedQueryVector(&runtime, alloc, index_name, semantic_search, embedding_template, .{
-            .storage = if (planning.query_embedding_cache) |cache|
-                if (planning.query_embedding_budget) |budget| .{ .cache = cache, .budget = budget } else null
-            else
-                null,
-            .domain = planning.query_embedding_security_domain,
-            .scope = planning.query_embedding_security_scope,
-            .deadline_ns = embedding_deadline_ns,
-            .cancellation = planning.query_cancellation,
-            .request_id = planning.request_id,
-            .retry_not_before_ns = planning.retry_not_before_ns,
-        }) catch |err| {
-            if (planning.distinguish_missing_index and err == error.EmbeddingIndexNotFound) {
-                // A declared vector index without a query embedder retains its
-                // dependency error. Only an absent catalog name is a 404.
-                if (try @import("indexes.zig").lookupSingleIndexConfig(alloc, indexes_json, index_name)) |found| {
-                    var config = found;
-                    config.deinit();
-                } else return error.QueryIndexNotFound;
-            }
-            return err;
+        .dense = .{
+            .vector = computeManagedQueryVector(&runtime, alloc, index_name, semantic_search, embedding_template, .{
+                .storage = if (planning.query_embedding_cache) |cache|
+                    if (planning.query_embedding_budget) |budget| .{ .cache = cache, .budget = budget } else null
+                else
+                    null,
+                .domain = planning.query_embedding_security_domain,
+                .scope = planning.query_embedding_security_scope,
+                .deadline_ns = embedding_deadline_ns,
+                .cancellation = planning.query_cancellation,
+                .request_id = planning.request_id,
+                .retry_not_before_ns = planning.retry_not_before_ns,
+            }) catch |err| {
+                if (planning.distinguish_missing_index and err == error.EmbeddingIndexNotFound) {
+                    // A declared vector index without a query embedder retains its
+                    // dependency error. Only an absent catalog name is a 404.
+                    if (try @import("indexes.zig").lookupSingleIndexConfig(alloc, indexes_json, index_name)) |found| {
+                        var config = found;
+                        config.deinit();
+                    } else return error.QueryIndexNotFound;
+                }
+                return err;
+            },
+            .k = limit,
         },
-        .k = limit,
     };
 }
 
@@ -409,7 +430,12 @@ test "semantic query planning reuses equivalent embeddings across tables and iso
         }
 
         fn embedSparse(_: *anyopaque, inner_alloc: std.mem.Allocator, _: []const u8, _: []const []const u8) ![]db_embedder.SparseEmbedding {
-            return try inner_alloc.alloc(db_embedder.SparseEmbedding, 0);
+            const batch = try inner_alloc.alloc(db_embedder.SparseEmbedding, 1);
+            errdefer inner_alloc.free(batch);
+            const indices = try inner_alloc.dupe(u32, &.{17});
+            errdefer inner_alloc.free(indices);
+            batch[0] = .{ .indices = indices, .values = try inner_alloc.dupe(f32, &.{0.75}) };
+            return batch;
         }
     };
 
@@ -427,6 +453,15 @@ test "semantic query planning reuses equivalent embeddings across tables and iso
         .query_embedding_security_domain = .principal,
         .query_embedding_security_scope = "alice",
     };
+
+    var sparse = base;
+    sparse.indexes_json =
+        \\{"lex":{"type":"embeddings","field":"body","sparse":true,"embedder":{"provider":"antfly","model":"antflydb/test-sparse"}}}
+    ;
+    const sparse_query = try planSemanticQueryKind(true, sparse, alloc, "docs_a", "lex", "query", null, 5);
+    defer sparse_query.deinit(alloc);
+    try std.testing.expectEqualSlices(u32, &.{17}, sparse_query.sparse.indices);
+    try std.testing.expectEqualSlices(f32, &.{0.75}, sparse_query.sparse.values);
 
     const first = try planSemanticQuery(base, alloc, "docs_a", "semantic_idx", "same query", null, 5);
     defer alloc.free(first.vector);

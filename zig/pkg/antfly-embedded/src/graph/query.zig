@@ -502,6 +502,9 @@ pub const GraphQuery = struct {
     order_by: []const GraphMetricOrder = &.{},
     where_metric: []const GraphMetricFilter = &.{},
     include_metric_status: bool = false,
+    /// In-process only: a `traverse` retriever's score for each reached node.
+    /// Unset, a reached node's hit score is its path distance.
+    retriever_score: ?RetrieverScore = null,
 
     pub fn documentRetrievalQuery(self: @This()) @This() {
         var retrieval = self;
@@ -510,6 +513,24 @@ pub const GraphQuery = struct {
             retrieval.include_all_fields = true;
         }
         return retrieval;
+    }
+};
+
+pub const RetrieverScore = struct {
+    ctx: *const anyopaque,
+    score: *const fn (ctx: *const anyopaque, node: GraphResultNode) anyerror!f64,
+
+    /// In-process only: never on a wire.
+    pub fn jsonStringify(_: @This(), jw: anytype) !void {
+        try jw.write(null);
+    }
+
+    pub fn jsonParse(_: std.mem.Allocator, _: anytype, _: std.json.ParseOptions) !@This() {
+        return error.UnexpectedToken;
+    }
+
+    pub fn jsonParseFromValue(_: std.mem.Allocator, _: std.json.Value, _: std.json.ParseOptions) !@This() {
+        return error.UnexpectedToken;
     }
 };
 

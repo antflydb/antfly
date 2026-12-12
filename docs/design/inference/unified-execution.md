@@ -947,6 +947,15 @@ without the grouped copy capability use their per-column path.
 
 ### Inkling 2 Mini CUDA integration
 
+Start chat with `--reasoning-effort medium` or use `/set reasoning-effort 0.35` to change the next turn.
+Inkling accepts any number from 0 through 0.99 and the presets `none` (0), `minimal` (0.1),
+`low` (0.2), `medium` (0.7), `high` (0.9), and `xhigh` or `max` (0.99).
+The checkpoint template defaults to high. Antfly retains its existing default of none when both
+`reasoning_effort` and `chat_template_kwargs.enable_thinking` are omitted.
+
+HTTP clients pass the name or JSON number in `reasoning_effort`, including on each batch item.
+Pass an earlier assistant message's `reasoning_content` alongside its `content` to replay both channels.
+
 The released safetensors text and single-image routes use the shared model
 session and admission controller. Request state and concurrent workspace are
 admitted together. The same cold decoder layout supplies the allocation sizes

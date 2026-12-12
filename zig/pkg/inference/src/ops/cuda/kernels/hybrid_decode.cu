@@ -15,6 +15,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include "quantize_bf16_nvfp4.cuh"
 #include <math.h>
 #include <stdint.h>
 using u8 = unsigned char;
@@ -79,16 +80,35 @@ extern "C" __global__ void embed(const u8 *w, const int *tokens, const int *pos,
   for (int h = 0; h < 4; ++h)
     y[(r * 4 + h) * 2048 + i] = val;
 }
+extern "C" __global__ void embed_bf16(const __nv_bfloat16 *w, const int *tokens,
+                                      const int *pos, float *y) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+  const float value = __bfloat162float(w[size_t(tokens[*pos + r]) * 2048 + i]);
+  for (int h = 0; h < 4; ++h)
+    y[(r * 4 + h) * 2048 + i] = value;
+}
+__device__ inline uint64_t ngram_row(const int *ids, const int *pos,
+                                     const uint64_t *cfg) {
+  const int h = blockIdx.x, at = *pos + blockIdx.y;
+  const int p = at > 0 ? ids[at - 1] : 248044;
+  const int pp = at > 1 && p != 248044 ? ids[at - 2] : 248044;
+  uint64_t mix = uint64_t(ids[at]) * cfg[0] ^ (uint64_t(p) * cfg[1]);
+  if (h >= 8) mix ^= uint64_t(pp) * cfg[2];
+  return mix % cfg[19 + h] + cfg[3 + h];
+}
+extern "C" __global__ void ple_lookup_e4m3(const u8 *w, const int *ids,
+                                           const int *pos, const uint64_t *cfg,
+                                           float *y, const float *scale) {
+  const uint64_t row = ngram_row(ids, pos, cfg);
+  const int col = threadIdx.x;
+  y[(blockIdx.y * 16 + blockIdx.x) * 128 + col] =
+      antfly_nvfp4::e4m3(w[row * 128 + col]) * *scale;
+}
 extern "C" __global__ void ple_lookup(const u8 *w, const int *ids,
                                       const int *pos, const uint64_t *cfg,
                                       float *y) {
-  int h = blockIdx.x, r = blockIdx.y, col = threadIdx.x, at = *pos + r,
-      cur = ids[at], p = (at > 0 ? ids[at - 1] : 248044),
-      pp = (at > 1 && p != 248044 ? ids[at - 2] : 248044);
-  uint64_t mix = uint64_t(cur) * cfg[0] ^ (uint64_t(p) * cfg[1]);
-  if (h >= 8)
-    mix ^= uint64_t(pp) * cfg[2];
-  uint64_t row = mix % cfg[19 + h] + cfg[3 + h];
+  const int h = blockIdx.x, r = blockIdx.y, col = threadIdx.x;
+  const uint64_t row = ngram_row(ids, pos, cfg);
   auto b = w + (row * 4 + col / 32) * 22;
   int z = col % 32;
   unsigned hi = word2(b + 2);
@@ -231,13 +251,24 @@ extern "C" __global__ void swiglu_pack_q8(const float *g, const float *u,
   int i = blockIdx.y * 512 + blockIdx.x * blockDim.x + threadIdx.x;
   quantize_warp(prefill_swiglu(g[i], u[i]), i, y, scale, sums);
 }
-extern "C" __global__ void combine(const float *e, const float *w,
+extern "C" __global__ void swiglu_bf16(const __nv_bfloat16 *g, const __nv_bfloat16 *u, __nv_bfloat16 *y) {
+  const size_t i = size_t(blockIdx.y) * 512 + blockIdx.x * blockDim.x + threadIdx.x;
+  y[i] = __float2bfloat16_rn(prefill_swiglu(__bfloat162float(g[i]), __bfloat162float(u[i])));
+}
+template<typename T>
+__device__ void combine_rows(const T *e, const float *w,
                                    const float *g, float *y) {
   int i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
   float sum = y[r * 2048 + i] * sigmoid(g[r]);
   for (int j = 0; j < 8; ++j)
-    sum += e[(r * 8 + j) * 2048 + i] * w[r * 8 + j];
+    sum += float(e[(r * 8 + j) * 2048 + i]) * w[r * 8 + j];
   y[r * 2048 + i] = sum;
+}
+extern "C" __global__ void combine(const float *e, const float *w, const float *g, float *y) {
+  combine_rows(e, w, g, y);
+}
+extern "C" __global__ void combine_routed_bf16(const __nv_bfloat16 *e, const float *w, const float *g, float *y) {
+  combine_rows(e, w, g, y);
 }
 extern "C" __global__ void ple_gate(const float *k, const float *q,
                                     const float *v, float *y) {
@@ -266,19 +297,49 @@ extern "C" __global__ void ple_conv(float *res, const float *g, const float *x,
     res[r * 8192 + i] += g[r * 8192 + i] + v * sigmoid(v);
   }
 }
+// A channel owns its four history elements. Publish the current element
+// before the dot so the final tap sees the new input on ring wraparound.
+__device__ inline float depthwise4_silu_step(const float *input, const float *w,
+                                             float *history, int pos, int channel) {
+  history[(pos % 4) * 8192 + channel] = input[channel];
+  float sum = 0;
+#pragma unroll
+  for (int tap = 0; tap < 4; ++tap) {
+    const int t = pos - 3 + tap;
+    if (t >= 0) sum += w[channel * 4 + tap] * history[(t % 4) * 8192 + channel];
+  }
+  return sum * sigmoid(sum);
+}
+
 extern "C" __global__ void conv(const float *qkv, const float *w, float *hist,
                                 float *y, const int *pos, int rows) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
-  for (int r = 0; r < rows; ++r) {
-    int at = *pos + r;
-    hist[(at % 4) * 8192 + i] = qkv[r * 12288 + i];
-    float a = 0;
-    for (int j = 0; j < 4; ++j) {
-      int t = at - 3 + j;
-      if (t >= 0)
-        a += w[i * 4 + j] * hist[(t % 4) * 8192 + i];
+  // The first three rows can read the old ring. Give their CTA sole
+  // ownership of both that history and its final update. All other CTAs
+  // read only this chunk, so no grid-wide history barrier is necessary.
+  if (gridDim.y > 1) {
+    const int base = *pos;
+    const int first = blockIdx.y ? int(blockIdx.y) + 2 : 0;
+    const int limit = blockIdx.y ? first + 1 : 3;
+    for (int r = first; r < limit; ++r) {
+      float a = 0;
+      for (int j = 0; j < 4; ++j) {
+        const int t = r - 3 + j;
+        if (t >= 0)
+          a += w[i * 4 + j] * qkv[t * 12288 + i];
+        else if (base + t >= 0)
+          a += w[i * 4 + j] * hist[((base + t) % 4) * 8192 + i];
+      }
+      y[r * 8192 + i] = a * sigmoid(a);
     }
-    y[r * 8192 + i] = a * sigmoid(a);
+    if (blockIdx.y == 0) {
+      for (int r = rows - 4; r < rows; ++r)
+        hist[((base + r) % 4) * 8192 + i] = qkv[r * 12288 + i];
+    }
+    return;
+  }
+  for (int r = 0; r < rows; ++r) {
+    y[r * 8192 + i] = depthwise4_silu_step(qkv + r * 12288, w, hist, *pos + r, i);
   }
 }
 extern "C" __global__ void l2(float *y) {
@@ -286,6 +347,23 @@ extern "C" __global__ void l2(float *y) {
   float *p = y + r * 8192 + h * 128;
   float v = p[i];
   p[i] = v * rsqrtf(block_sum(v * v) + 1e-6f);
+}
+template <typename T>
+__device__ inline T *request_pointer(int row, T *p0, T *p1, T *p2, T *p3) {
+  return row < 2 ? (row == 0 ? p0 : p1) : (row == 2 ? p2 : p3);
+}
+// Independent histories and positions, packed QKV activations. One CTA owns
+// a 128-channel head, so it can apply the scalar L2 reduction to Q and K.
+extern "C" __global__ void depthwise4_silu_l2_rows(
+    const float *qkv, const float *w, float *out,
+    float *h0, float *h1, float *h2, float *h3,
+    const int *p0, const int *p1, const int *p2, const int *p3) {
+  const int row = blockIdx.y, head = blockIdx.x, channel = head * 128 + threadIdx.x;
+  float *history = request_pointer(row, h0, h1, h2, h3);
+  const int pos = *request_pointer(row, p0, p1, p2, p3);
+  float v = depthwise4_silu_step(qkv + row * 12288, w, history, pos, channel);
+  if (head < 32) v *= rsqrtf(block_sum(v * v) + 1e-6f);
+  out[row * 8192 + channel] = v;
 }
 __device__ inline float2 recurrent_gates(const float *ba, const float *a,
                                          const float *dt, int row, int head) {
@@ -296,8 +374,9 @@ __device__ inline float2 recurrent_gates(const float *ba, const float *a,
 template <bool prefill>
 __device__ void recurrent(const float *in, const float *ba, const float *a,
                           const float *dt, float *state, float *out, int rows) {
-  // Each warp owns one value column, with four keys per lane.
-  int h = blockIdx.y, col = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32,
+  // Prefill shares a query, key and gate pair across four value columns.
+  constexpr int columns = prefill ? 4 : 1;
+  int h = blockIdx.y, col = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * columns,
       l = threadIdx.x % 32;
   // Stage one gate pair per prompt row. All value columns of
   // this head consume the same gates during the serial state update.
@@ -307,47 +386,68 @@ __device__ void recurrent(const float *in, const float *ba, const float *a,
       cached_gates[r] = recurrent_gates(ba, a, dt, r, h);
     __syncthreads();
   }
-  float m[4];
+  float m[columns][4];
   float *p = state + (h * 128 + col) * 128 + l;
 #pragma unroll
-  for (int j = 0; j < 4; ++j)
-    m[j] = p[j * 32];
+  for (int c = 0; c < columns; ++c)
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      m[c][j] = p[c * 128 + j * 32];
+  constexpr int unroll = prefill ? 4 : 1;
+#pragma unroll unroll
   for (int r = 0; r < rows; ++r) {
-    const float *q = in + r * 8192 + (h % 16) * 128, *k = q + 2048;
-    float2 gate;
-    if constexpr (prefill)
-      gate = cached_gates[r];
-    else
-      gate = recurrent_gates(ba, a, dt, r, h);
-    float d = gate.x, b = gate.y;
-    float pred = 0, score = 0;
+    const float *q = in + r * 8192 + (h % 16) * 128;
+    const float2 gate = prefill ? cached_gates[r] : recurrent_gates(ba, a, dt, r, h);
+    float query[4], key[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      m[j] *= d;
-      pred += m[j] * k[l + j * 32];
+      query[j] = q[l + j * 32];
+      key[j] = q[2048 + l + j * 32];
     }
-    float delta = (in[r * 8192 + 4096 + h * 128 + col] - warp_sum(pred)) * b;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      m[j] += k[l + j * 32] * delta;
-      score += m[j] * q[l + j * 32];
+    for (int c = 0; c < columns; ++c) {
+      float pred = 0, score = 0;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        m[c][j] *= gate.x;
+        pred += m[c][j] * key[j];
+      }
+      float delta = (in[r * 8192 + 4096 + h * 128 + col + c] - warp_sum(pred)) * gate.y;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        m[c][j] += key[j] * delta;
+        score += m[c][j] * query[j];
+      }
+      score = warp_sum(score);
+      if (!l)
+        out[r * 4096 + h * 128 + col + c] = score * rsqrtf(128.f);
     }
-    score = warp_sum(score);
-    if (!l)
-      out[r * 4096 + h * 128 + col] = score * rsqrtf(128.f);
   }
 #pragma unroll
-  for (int j = 0; j < 4; ++j)
-    p[j * 32] = m[j];
+  for (int c = 0; c < columns; ++c)
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      p[c * 128 + j * 32] = m[c][j];
 }
 extern "C" __global__ void recur(const float *in, const float *ba,
                                  const float *a, const float *dt, float *state,
                                  float *out, int rows) {
   recurrent<false>(in, ba, a, dt, state, out, rows);
 }
+extern "C" __global__ void gated_delta_recurrent_rows(
+    const float *in, const float *ba, const float *a, const float *dt,
+    float *out, float *s0, float *s1, float *s2, float *s3) {
+  const int row = blockIdx.z;
+  recurrent<false>(in + row * 8192, ba + row * 64, a, dt,
+                   request_pointer(row, s0, s1, s2, s3), out + row * 4096, 1);
+}
 extern "C" __global__ void recur_prefill(const float *in, const float *ba,
                                          const float *a, const float *dt,
                                          float *state, float *out, int rows) {
+  // Older callers launch one warp per value column. Each active warp now
+  // owns four columns, so surplus whole blocks have no state to update.
+  if (blockIdx.x * (blockDim.x / 32) >= 128 / 4)
+    return;
   recurrent<true>(in, ba, a, dt, state, out, rows);
 }
 extern "C" __global__ void gdngate(float *out, const float *qkvz,
@@ -527,6 +627,71 @@ extern "C" __global__ void finish(const float *vals, const int *ix, int *pos,
     tokens[*pos] = force ? reference[*pos] : id;
   }
 }
+// Each block owns one wide output or eight narrow outputs. Reuse each
+// aligned BF16 load across independent input vectors. Keep the single-vector
+// FMA and warp reduction order for each result.
+template <int Rows, int Width, bool Wide>
+__device__ void dense_bf16_shared_rows(const __nv_bfloat16 *w, const float *x,
+                                       float *y, int n, int pitch) {
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int tile = blockIdx.y * gridDim.x + blockIdx.x;
+  const int channel = Wide ? tile : tile * 8 + warp;
+  if (channel >= n)
+    return;
+  float sums[Rows] = {};
+  const int first = Wide ? threadIdx.x : lane, step = Wide ? blockDim.x : 32;
+  for (int i = first * 8; i < Width; i += step * 8) {
+    uint4 packed = *reinterpret_cast<const uint4 *>(w + size_t(channel) * Width + i);
+    const auto *weights = reinterpret_cast<const __nv_bfloat16 *>(&packed);
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+      const float4 *input = reinterpret_cast<const float4 *>(x + r * pitch + i);
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        float4 v = input[h];
+        sums[r] = fmaf(__bfloat162float(weights[h * 4]), v.x, sums[r]);
+        sums[r] = fmaf(__bfloat162float(weights[h * 4 + 1]), v.y, sums[r]);
+        sums[r] = fmaf(__bfloat162float(weights[h * 4 + 2]), v.z, sums[r]);
+        sums[r] = fmaf(__bfloat162float(weights[h * 4 + 3]), v.w, sums[r]);
+      }
+    }
+  }
+  __shared__ float partial[Rows][8];
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+    sums[r] = warp_sum(sums[r]);
+    if (!lane) {
+      if (Wide) partial[r][warp] = sums[r];
+      else y[r * n + channel] = sums[r];
+    }
+  }
+  if (Wide) {
+    __syncthreads();
+    if (!warp) {
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+        float sum = warp_sum(lane < 8 ? partial[r][lane] : 0.f);
+        if (!lane) y[r * n + channel] = sum;
+      }
+    }
+  }
+}
+template <int Rows>
+__device__ void dense_bf16_decode_width(const __nv_bfloat16 *w, const float *x,
+                                        float *y, int k, int n, int pitch, bool wide) {
+  if (wide && k == 8192) dense_bf16_shared_rows<Rows, 8192, true>(w, x, y, n, pitch);
+  else if (wide && k == 4096) dense_bf16_shared_rows<Rows, 4096, true>(w, x, y, n, pitch);
+  else if (wide && k == 2048) dense_bf16_shared_rows<Rows, 2048, true>(w, x, y, n, pitch);
+  else dense_bf16_shared_rows<Rows, 256, false>(w, x, y, n, pitch);
+}
+// Separate entrypoints keep scalar register allocation independent of the
+// extra accumulators and shared memory required by the multi-row schedule.
+extern "C" __global__ void bf16_f32_shared_rows(const __nv_bfloat16 *w,
+    const float *x, float *y, int k, int n, int pitch, int wide) {
+  if (gridDim.y == 2) dense_bf16_decode_width<2>(w, x, y, k, n, pitch, wide);
+  else if (gridDim.y == 3) dense_bf16_decode_width<3>(w, x, y, k, n, pitch, wide);
+  else dense_bf16_decode_width<4>(w, x, y, k, n, pitch, wide);
+}
 // Single-vector BF16 projection. Contiguous 16-byte loads cover 256
 // columns/warp.
 extern "C" __global__ void dense_vector(const __nv_bfloat16 *w, const float *x,
@@ -624,7 +789,7 @@ __device__ void flatdot(const u8 *w, const signed char *x, const float *dx,
                         const float *sums, float *y, const int *ids, int k,
                         int n, int experts, int separated, int blocks,
                         int split, int lane_override = -1) {
-  int warp = threadIdx.x / 32, l = threadIdx.x % 32, r = blockIdx.y,
+  int warp = threadIdx.x / 32, l = threadIdx.x % 32, r = lane_override < 0 ? blockIdx.y : 0,
       e = lane_override < 0 ? blockIdx.z : lane_override;
   int row = blockIdx.x * ((blockDim.x / 32) >> split) + (warp >> split);
   if (row >= n)
@@ -681,12 +846,113 @@ __device__ void flatdot(const u8 *w, const signed char *x, const float *dx,
   const u8 *w, const signed char *x, const float *d, const float *s, float *y, \
       const int *ids, int k, int n, int experts, int separated, int blocks,    \
       int split
-extern "C" __global__ void flat4(FLAT_ARGS) {
-  flatdot<false>(w, x, d, s, y, ids, k, n, experts, separated, blocks, split);
+// A 16-lane group carries both halves of the scalar warp. Fold its first XOR
+// in registers after accumulating all K tiles, keeping each scalar FMA and
+// partial sum in order. Routed and dense outputs share the same weight layout.
+template <int Rows, bool Q6, int Width, int Splits, int Lanes = 16>
+__device__ __forceinline__ void quantized_rows(
+    const u8 *w, const signed char *x, const float *d, const float *s, float *y,
+    int blocks, int n, int weight_row, int channel,
+    const int (&inputs)[Rows], const int (&outputs)[Rows]) {
+  constexpr int words_per_block = Q6 ? 48 : 32;
+  const int lane = threadIdx.x % Lanes, group = threadIdx.x / Lanes;
+  const int split = group % Splits;
+  const auto *words = reinterpret_cast<const unsigned *>(w);
+  const auto *factors = words + size_t(blocks) * words_per_block;
+  const auto *meta = reinterpret_cast<const unsigned short *>(factors + blocks);
+  float sums[Rows][32 / Lanes] = {};
+#pragma unroll
+  for (int tile = split; tile < Width / 256; tile += Splits) {
+    const int block = weight_row * (Width / 256) + tile;
+    const auto *packed = words + size_t(block) * words_per_block;
+    const unsigned factor = factors[block];
+    const float scale = __half2float(__ushort_as_half(factor));
+    const float minimum = __half2float(__ushort_as_half(factor >> 16));
+#pragma unroll
+    for (int i = 0; i < 32 / Lanes; ++i) {
+      const int logical = lane + i * Lanes, column = (logical % 8) * 4;
+      const int first = Q6 ? (logical / 16) * 4 + (logical / 8) % 2 : (logical / 8) * 2;
+      const unsigned low = packed[logical];
+      const unsigned high = Q6 ? packed[32 + (logical / 16) * 8 + logical % 8] >> (2 * (first % 4)) : 0;
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const int part = first + half * (Q6 ? 2 : 1);
+        unsigned codes = (low >> (4 * half)) & 0x0f0f0f0f;
+        if (Q6) codes = __vsub4(codes | (((high >> (4 * half)) & 0x03030303) << 4), 0x20202020);
+        const unsigned sub = meta[block * 8 + part];
+        const int level = Q6 ? (signed char)(sub >> (8 * (column / 16))) : (sub & 255);
+#pragma unroll
+        for (int row = 0; row < Rows; ++row) {
+          const int offset = inputs[row] * Width + tile * 256 + part * 32;
+          const int vector = *reinterpret_cast<const int *>(x + offset + column);
+          sums[row][i] += d[offset / 32] * scale * level * __dp4a(int(codes), vector, 0);
+          if (!Q6 && !column) sums[row][i] -= s[offset / 32] * minimum * (sub >> 8);
+        }
+      }
+    }
+  }
+  __shared__ float partial[Rows][256 / Lanes];
+#pragma unroll
+  for (int row = 0; row < Rows; ++row) {
+    float sum = sums[row][0];
+    if constexpr (Lanes == 16) sum += sums[row][1];
+#pragma unroll
+    for (int stride = Lanes / 2; stride; stride >>= 1) sum += __shfl_xor_sync(~0u, sum, stride);
+    if constexpr (Splits * Lanes == 32) {
+      // Both down-projection partials are in the same warp.
+      const float second = __shfl_sync(~0u, sum, Lanes);
+      if (!split && !lane) y[outputs[row] * n + channel] = sum + second;
+    } else if (!lane) partial[row][group] = sum;
+  }
+  if constexpr (Splits * Lanes > 32) {
+    __syncthreads();
+    if (!lane && !split && channel < n) {
+#pragma unroll
+      for (int row = 0; row < Rows; ++row) {
+        float sum = partial[row][group];
+#pragma unroll
+        for (int t = 1; t < Splits; ++t) sum += partial[row][group + t];
+        y[outputs[row] * n + channel] = sum;
+      }
+    }
+  }
 }
+template <int Rows, bool Q6, int Width, int Lanes = 16>
+__device__ void flat_shared_rows(FLAT_ARGS) {
+  const int tile = blockIdx.y * gridDim.x + blockIdx.x;
+  const int channel = tile * (blockDim.x / (8 * Lanes)) + threadIdx.x / (8 * Lanes);
+  int rows[Rows];
+#pragma unroll
+  for (int row = 0; row < Rows; ++row) rows[row] = row;
+  // Tail groups still participate in the block barrier.
+  quantized_rows<Rows, Q6, Width, 8, Lanes>(w, x, d, s, y, blocks, n,
+      min(channel, n - 1), channel, rows, rows);
+}
+#define FLAT_VALUES w, x, d, s, y, ids, k, n, experts, separated, blocks, split
+template <int Rows, bool Q6> __device__ void flat_decode_width(FLAT_ARGS) {
+  if (k == 2048) flat_shared_rows<Rows, Q6, 2048>(FLAT_VALUES);
+  else flat_shared_rows<Rows, Q6, 4096>(FLAT_VALUES);
+}
+template <bool Q6> __device__ void flat_decode_rows(FLAT_ARGS) {
+  if (gridDim.y == 2) return flat_decode_width<2, Q6>(FLAT_VALUES);
+  if (gridDim.y == 3) return flat_decode_width<3, Q6>(FLAT_VALUES);
+  return flat_decode_width<4, Q6>(FLAT_VALUES);
+}
+extern "C" __global__ void q4k_q8_shared_rows(FLAT_ARGS) { flat_decode_rows<false>(FLAT_VALUES); }
+extern "C" __global__ void q6k_q8_shared_rows(FLAT_ARGS) { flat_decode_rows<true>(FLAT_VALUES); }
+extern "C" __global__ void flat4(FLAT_ARGS) { flatdot<false>(FLAT_VALUES); }
 extern "C" __global__ void flat6(FLAT_ARGS) {
-  flatdot<true>(w, x, d, s, y, ids, k, n, experts, separated, blocks, split);
+  // Preserve the compact 2048-wide Q6 head ABI used by the original runner.
+  if (k == 2048 && experts == 1 && !separated && split == 3 && blockDim.x == 256 &&
+      gridDim.y >= 2 && gridDim.y <= 4 && gridDim.x < n &&
+      gridDim.x == (n + gridDim.y - 1) / gridDim.y) {
+    if (gridDim.y == 2) return flat_shared_rows<2, true, 2048, 32>(FLAT_VALUES);
+    if (gridDim.y == 3) return flat_shared_rows<3, true, 2048, 32>(FLAT_VALUES);
+    return flat_shared_rows<4, true, 2048, 32>(FLAT_VALUES);
+  }
+  flatdot<true>(FLAT_VALUES);
 }
+#undef FLAT_VALUES
 extern "C" __global__ void router_proj(const float *w, const float *shared,
                                        const float *x, float *y, float *gate) {
   int row = blockIdx.x, r = blockIdx.y;
@@ -708,17 +974,83 @@ extern "C" __global__ void router_proj(const float *w, const float *shared,
       y[r * 256 + row] = sum;
   }
 }
-extern "C" __global__ void gates(const u8 *wg, const u8 *wu, const u8 *sg,
-                                 const u8 *su, const signed char *x,
-                                 const float *d, const float *s, float *g,
-                                 float *u, const int *ids) {
-  int role = blockIdx.z, slot = role % 9;
-  bool shared = slot == 8, up = role >= 9;
-  const u8 *w = shared ? (up ? su : sg) : (up ? wu : wg);
-  float *y = (up ? u : g) + (shared ? 4096 : 0);
-  flatdot<false>(w, x, d, s, y, ids, 2048, 512, shared ? 1 : 8, 0,
-                 4096 * (shared ? 1 : 256), 3, shared ? 0 : slot);
+#define GATE_UP_ARGS \
+  const u8 *wg, const u8 *wu, const u8 *sg, const u8 *su, const signed char *x, \
+  const float *d, const float *s, float *g, float *u, const int *ids
+// Eight distinct top-k slots per request. Store the consuming (row, slot)
+// pairs in four bytes so a block can unpack one expert for all of its users.
+// The header stores the row and group counts. The shared expert comes last.
+extern "C" __global__ void group_decode_routes(const int *ids, uint2 *groups, int rows) {
+  const int lane = threadIdx.x, count = rows * 8;
+  const int expert = lane < count ? ids[lane] : -1;
+  const unsigned peers = __match_any_sync(~0u, expert);
+  const unsigned below = (1u << lane) - 1;
+  const bool leader = lane < count && (__popc(peers & below) % 4 == 0);
+  const unsigned leaders = __ballot_sync(~0u, leader);
+  if (leader) {
+    unsigned jobs = 0, remaining = peers & ~below;
+    for (int shift = 0; remaining && shift < 32; shift += 8) {
+      const int member = __ffs(remaining) - 1;
+      jobs |= unsigned(1 + (member / 8) * 9 + member % 8) << shift;
+      remaining &= remaining - 1;
+    }
+    groups[1 + __popc(leaders & below)] = make_uint2(expert, jobs);
+  }
+  if (!lane) {
+    const int count_with_shared = __popc(leaders) + 1;
+    groups[0] = make_uint2(rows, count_with_shared);
+    unsigned jobs = 0;
+    for (int r = 0; r < rows; ++r) jobs |= unsigned((r + 1) * 9) << (8 * r);
+    groups[count_with_shared] = make_uint2(256, jobs);
+  }
 }
+template <int Rows, bool Q6, int Width>
+__device__ void routed_rows(const u8 *w, const signed char *x, const float *d,
+                            const float *s, float *y, uint2 group, int rows) {
+  constexpr int splits = Width / 256, channels = Width == 2048 ? 512 : 2048;
+  const int channel = blockIdx.x * (blockDim.x / (16 * splits)) + threadIdx.x / (16 * splits);
+  const bool shared = group.x == 256;
+  int inputs[Rows], outputs[Rows];
+#pragma unroll
+  for (int i = 0; i < Rows; ++i) {
+    const int job = int((group.y >> (8 * i)) & 255) - 1;
+    inputs[i] = Width == 2048 ? job / 9 : job;
+    outputs[i] = Width == 2048 ? job : (shared ? rows * 8 + job / 9 : (job / 9) * 8 + job % 9);
+  }
+  quantized_rows<Rows, Q6, Width, splits>(w, x, d, s, y, shared ? 4096 : 256 * 4096,
+      channels, (shared ? 0 : group.x * channels) + channel, channel, inputs, outputs);
+}
+template <bool Q6, int Width>
+__device__ void project_group(const u8 *expert, const u8 *shared, const signed char *x,
+                              const float *d, const float *s, float *y, const uint2 *groups) {
+  const uint2 header = groups[0];
+  // A fixed graph launch can serve any routing pattern. Reuse blocks for
+  // additional experts instead of launching a grid for 32 distinct choices.
+  for (unsigned index = blockIdx.y + 1; index <= header.y; index += gridDim.y) {
+    const uint2 group = groups[index];
+    const u8 *w = group.x == 256 ? shared : expert;
+    if (!(group.y >> 8)) routed_rows<1, Q6, Width>(w, x, d, s, y, group, header.x);
+    else if (!(group.y >> 16)) routed_rows<2, Q6, Width>(w, x, d, s, y, group, header.x);
+    else if (!(group.y >> 24)) routed_rows<3, Q6, Width>(w, x, d, s, y, group, header.x);
+    else routed_rows<4, Q6, Width>(w, x, d, s, y, group, header.x);
+    // Finish reading split-K partials before the next expert reuses them.
+    if constexpr (Width == 2048) __syncthreads();
+  }
+}
+extern "C" __global__ void gates(GATE_UP_ARGS) {
+  const int role = blockIdx.z, slot = role % 9;
+  const bool shared = slot == 8, up = role >= 9;
+  const u8 *w = shared ? (up ? su : sg) : (up ? wu : wg);
+  flatdot<false>(w, x, d, s, (up ? u : g) + (shared ? 4096 : 0), ids, 2048,
+                 512, shared ? 1 : 8, 0, 4096 * (shared ? 1 : 256), 3, shared ? 0 : slot);
+}
+extern "C" __global__ void q4k_q8_expert_gate_up_rows(
+    const u8 *wg, const u8 *wu, const u8 *sg, const u8 *su, const signed char *x,
+    const float *d, const float *s, float *g, float *u, const uint2 *groups) {
+  const bool up = blockIdx.z != 0;
+  project_group<false, 2048>(up ? wu : wg, up ? su : sg, x, d, s, up ? u : g, groups);
+}
+#undef GATE_UP_ARGS
 extern "C" __global__ void swiglu_quant(const float *g, const float *u,
                                         signed char *y, float *dx,
                                         float *sums) {
@@ -736,8 +1068,8 @@ template <bool Q6>
 __device__ void down_nine(const u8 *expert, const u8 *shared,
                           const signed char *x, const float *d, const float *s,
                           float *y, const int *ids) {
-  int slot = blockIdx.z;
-  bool sh = slot == 8;
+  const int slot = blockIdx.z;
+  const bool sh = slot == 8;
   flatdot<Q6>(sh ? shared : expert, x + (sh ? 4096 : 0), d + (sh ? 128 : 0),
               s + (sh ? 128 : 0), y + (sh ? 16384 : 0), ids, 512, 2048,
               sh ? 1 : 8, 1, 4096 * (sh ? 1 : 256), 1, sh ? 0 : slot);
@@ -750,6 +1082,16 @@ extern "C" __global__ void down4(NINE_ARGS) {
 }
 extern "C" __global__ void down6(NINE_ARGS) {
   down_nine<true>(ex, sh, x, d, s, y, ids);
+}
+extern "C" __global__ void q4k_q8_expert_down_rows(
+    const u8 *ex, const u8 *sh, const signed char *x, const float *d,
+    const float *s, float *y, const uint2 *groups) {
+  project_group<false, 512>(ex, sh, x, d, s, y, groups);
+}
+extern "C" __global__ void q6k_q8_expert_down_rows(
+    const u8 *ex, const u8 *sh, const signed char *x, const float *d,
+    const float *s, float *y, const uint2 *groups) {
+  project_group<true, 512>(ex, sh, x, d, s, y, groups);
 }
 extern "C" __global__ void conv_prefill(const float *x, const float *w,
                                         float *hist, float *y, int rows) {
@@ -764,3 +1106,5 @@ extern "C" __global__ void conv_prefill(const float *x, const float *w,
   if (r + 4 >= rows)
     hist[(r % 4) * 8192 + i] = x[r * 12288 + i];
 }
+
+#include "retained_fp8.cuh"

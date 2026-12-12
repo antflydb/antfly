@@ -227,6 +227,14 @@ silently selecting one policy. Neither is a production default. Candidate
 runs must pass backend/combined admission, exact prompt-ID and semantic gates,
 and separate prefill/decode measurements before promotion.
 
+For selective hybrid residency, set
+`ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL=tc-shapes`.
+This limits optional Q4 mirrors to matrices whose input width is divisible
+by 256 and whose output width is divisible by 16. To retain Q8_1 activation
+arithmetic on the remaining matrices, leave on-demand BF16 vendor expansion
+(`ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL`) disabled. On Gemma 4 A4B
+this keeps the 2,112-wide shared down projection on its quantized path.
+
 Six typed GQA prefill candidates are accepted for explicit experiments:
 `tiled-f16-exact`, `required-tiled-f16-exact`, `tiled-f16-warp`, and
 `required-tiled-f16-warp`, plus the SM89-only `flash-f16-sm89` and

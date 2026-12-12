@@ -606,6 +606,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         "capi fact edge cleanup releases the owned array exactly once",
         "capi search rejects stale identity generation before readable lease hook",
         "capi search json returns stamped identity generation",
+        "capi Lite binds an unnamed semantic index like the server",
         "packed dense response exposes public ids not doc ordinals",
         "dense response identity generation footer",
         "capi aggregate hits rejects stale identity generation before aggregation materialization",

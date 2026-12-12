@@ -162,21 +162,6 @@
         "table": "fixture",
         "timeout_ms": 30000,
         "profile": true,
-        "filter_query": {
-          "conjuncts": [
-            {
-              "field": "observed_at",
-              "start": "2026-11-06T12:00:00Z",
-              "end": "2026-11-06T12:20:00Z",
-              "inclusive_start": true,
-              "inclusive_end": false
-            },
-            {
-              "field": "region",
-              "equals": "west"
-            }
-          ]
-        },
         "limit": 0,
         "aggregations": {
           "series": {
@@ -224,6 +209,23 @@
                 }
               }
             }
+          }
+        },
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "field": "observed_at",
+                "start": "2026-11-06T12:00:00Z",
+                "end": "2026-11-06T12:20:00Z",
+                "inclusive_start": true,
+                "inclusive_end": false
+              },
+              {
+                "field": "region",
+                "equals": "west"
+              }
+            ]
           }
         }
       },
@@ -285,21 +287,6 @@
         "table": "fixture",
         "timeout_ms": 30000,
         "profile": true,
-        "filter_query": {
-          "conjuncts": [
-            {
-              "field": "observed_at",
-              "start": "2026-11-06T12:00:00Z",
-              "end": "2026-11-06T12:20:00Z",
-              "inclusive_start": true,
-              "inclusive_end": false
-            },
-            {
-              "field": "region",
-              "equals": "west"
-            }
-          ]
-        },
         "limit": 0,
         "aggregations": {
           "series": {
@@ -348,6 +335,23 @@
                 }
               }
             }
+          }
+        },
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "field": "observed_at",
+                "start": "2026-11-06T12:00:00Z",
+                "end": "2026-11-06T12:20:00Z",
+                "inclusive_start": true,
+                "inclusive_end": false
+              },
+              {
+                "field": "region",
+                "equals": "west"
+              }
+            ]
           }
         }
       },
@@ -409,21 +413,6 @@
         "table": "fixture",
         "timeout_ms": 30000,
         "profile": true,
-        "filter_query": {
-          "conjuncts": [
-            {
-              "field": "observed_at",
-              "start": "2026-11-06T12:00:00Z",
-              "end": "2026-11-06T12:20:00Z",
-              "inclusive_start": true,
-              "inclusive_end": false
-            },
-            {
-              "field": "region",
-              "equals": "west"
-            }
-          ]
-        },
         "limit": 0,
         "aggregations": {
           "series": {
@@ -472,6 +461,23 @@
                 }
               }
             }
+          }
+        },
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "field": "observed_at",
+                "start": "2026-11-06T12:00:00Z",
+                "end": "2026-11-06T12:20:00Z",
+                "inclusive_start": true,
+                "inclusive_end": false
+              },
+              {
+                "field": "region",
+                "equals": "west"
+              }
+            ]
           }
         }
       },
@@ -532,21 +538,6 @@
         "table": "fixture",
         "timeout_ms": 30000,
         "profile": true,
-        "filter_query": {
-          "conjuncts": [
-            {
-              "field": "observed_at",
-              "start": "2026-11-06T12:00:00Z",
-              "end": "2026-11-06T12:20:00Z",
-              "inclusive_start": true,
-              "inclusive_end": false
-            },
-            {
-              "field": "region",
-              "equals": "west"
-            }
-          ]
-        },
         "limit": 0,
         "aggregations": {
           "series": {
@@ -594,6 +585,23 @@
                 }
               }
             }
+          }
+        },
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "field": "observed_at",
+                "start": "2026-11-06T12:00:00Z",
+                "end": "2026-11-06T12:20:00Z",
+                "inclusive_start": true,
+                "inclusive_end": false
+              },
+              {
+                "field": "region",
+                "equals": "west"
+              }
+            ]
           }
         }
       },
@@ -653,21 +661,6 @@
         "table": "fixture",
         "timeout_ms": 30000,
         "profile": true,
-        "filter_query": {
-          "conjuncts": [
-            {
-              "field": "observed_at",
-              "start": "1969-12-31T23:40:00Z",
-              "end": "1970-01-01T00:00:00Z",
-              "inclusive_start": true,
-              "inclusive_end": false
-            },
-            {
-              "field": "region",
-              "equals": "west"
-            }
-          ]
-        },
         "limit": 0,
         "aggregations": {
           "series": {
@@ -715,6 +708,23 @@
                 }
               }
             }
+          }
+        },
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "field": "observed_at",
+                "start": "1969-12-31T23:40:00Z",
+                "end": "1970-01-01T00:00:00Z",
+                "inclusive_start": true,
+                "inclusive_end": false
+              },
+              {
+                "field": "region",
+                "equals": "west"
+              }
+            ]
           }
         }
       },
@@ -775,21 +785,6 @@
         "table": "fixture",
         "timeout_ms": 30000,
         "profile": true,
-        "filter_query": {
-          "conjuncts": [
-            {
-              "field": "observed_at",
-              "start": "1969-12-31T23:40:00Z",
-              "end": "1970-01-01T00:00:00Z",
-              "inclusive_start": true,
-              "inclusive_end": false
-            },
-            {
-              "field": "region",
-              "equals": "west"
-            }
-          ]
-        },
         "limit": 0,
         "aggregations": {
           "series": {
@@ -837,6 +832,23 @@
                 }
               }
             }
+          }
+        },
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "field": "observed_at",
+                "start": "1969-12-31T23:40:00Z",
+                "end": "1970-01-01T00:00:00Z",
+                "inclusive_start": true,
+                "inclusive_end": false
+              },
+              {
+                "field": "region",
+                "equals": "west"
+              }
+            ]
           }
         }
       },
@@ -897,21 +909,6 @@
         "table": "fixture",
         "timeout_ms": 30000,
         "profile": true,
-        "filter_query": {
-          "conjuncts": [
-            {
-              "field": "observed_at",
-              "start": "2026-11-06T12:00:00Z",
-              "end": "2026-11-06T12:20:00Z",
-              "inclusive_start": true,
-              "inclusive_end": false
-            },
-            {
-              "field": "region",
-              "equals": "zero"
-            }
-          ]
-        },
         "limit": 0,
         "aggregations": {
           "series": {
@@ -959,6 +956,23 @@
                 }
               }
             }
+          }
+        },
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "field": "observed_at",
+                "start": "2026-11-06T12:00:00Z",
+                "end": "2026-11-06T12:20:00Z",
+                "inclusive_start": true,
+                "inclusive_end": false
+              },
+              {
+                "field": "region",
+                "equals": "zero"
+              }
+            ]
           }
         }
       },
@@ -1018,17 +1032,6 @@
         "table": "fixture",
         "timeout_ms": 30000,
         "profile": true,
-        "filter_query": {
-          "conjuncts": [
-            {
-              "field": "observed_at",
-              "start": "2026-11-06T12:00:00Z",
-              "end": "2026-11-06T12:20:00Z",
-              "inclusive_start": true,
-              "inclusive_end": false
-            }
-          ]
-        },
         "limit": 0,
         "aggregations": {
           "series": {
@@ -1077,6 +1080,19 @@
                 }
               }
             }
+          }
+        },
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "field": "observed_at",
+                "start": "2026-11-06T12:00:00Z",
+                "end": "2026-11-06T12:20:00Z",
+                "inclusive_start": true,
+                "inclusive_end": false
+              }
+            ]
           }
         }
       },

@@ -17,6 +17,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const platform = @import("antfly_platform");
 const platform_time = @import("antfly_platform").time;
+const stall = @import("write_stall_trace.zig");
 const AtomicU64 = platform.atomic.Value(u64);
 
 /// Writer-preferring service fence. Shared acquisition is intentionally not
@@ -56,6 +57,30 @@ pub const ApplyRwLock = struct {
     exclusive_contended_calls: AtomicU64 = .init(0),
     exclusive_wait_ns: AtomicU64 = .init(0),
     exclusive_max_wait_ns: AtomicU64 = .init(0),
+
+    // Only the database apply fence opts in; other users of this lock do
+    // not generate events. Holder fields belong to the exclusive owner.
+    trace_id: u64 = 0,
+    trace_holder: u64 = 0,
+    trace_batch: ?u64 = null,
+
+    fn traceQueued(self: *@This(), caller: usize) u64 {
+        if (self.trace_id == 0) return 0;
+        const id = stall.currentBatch() orelse stall.nextId();
+        std.log.info("antfly_stall_apply event=queued lock={d} op={d} batch={?d} operation={s} caller=0x{x} readers={d} at_ns={d}", .{
+            self.trace_id, id, stall.currentBatch(), stall.currentActivity(), caller, self.state.load(.acquire) & ~writer_bit, platform_time.monotonicNs(),
+        });
+        return id;
+    }
+
+    fn traceAcquired(self: *@This(), id: u64) void {
+        if (self.trace_id == 0) return;
+        self.trace_holder = id;
+        self.trace_batch = stall.currentBatch();
+        std.log.info("antfly_stall_apply event=acquired lock={d} op={d} batch={?d} operation={s} at_ns={d}", .{
+            self.trace_id, id, stall.currentBatch(), stall.currentActivity(), platform_time.monotonicNs(),
+        });
+    }
 
     fn signal(self: *@This()) void {
         // Pair with beginWait's registration/recheck. Sequential consistency
@@ -212,16 +237,20 @@ pub const ApplyRwLock = struct {
     }
 
     pub fn lockExclusiveIo(self: *@This(), io: std.Io, cancellation: anytype) (std.Io.Cancelable || error{Cancelled})!void {
-        return self.lockExclusiveWithIo(self.io orelse io, cancellation, null, false);
+        return self.lockExclusiveWithIo(self.io orelse io, cancellation, null, false, @returnAddress());
     }
 
     /// A deadline belongs to the bound owner's clock (or the fallback Io). Expiration releases writer
     /// intent and reader admission just like cancellation, returning Timeout.
     pub fn lockExclusiveDeadlineIo(self: *@This(), io: std.Io, deadline: std.Io.Clock.Timestamp) (std.Io.Cancelable || error{Timeout})!void {
-        return self.lockExclusiveWithIo(self.io orelse io, null, @as(?std.Io.Clock.Timestamp, deadline), false);
+        return self.lockExclusiveWithIo(self.io orelse io, null, @as(?std.Io.Clock.Timestamp, deadline), false, @returnAddress());
     }
 
-    fn lockExclusiveWithIo(self: *@This(), io: std.Io, cancellation: anytype, deadline: anytype, comptime uncancelable: bool) !void {
+    fn lockExclusiveWithIo(self: *@This(), io: std.Io, cancellation: anytype, deadline: anytype, comptime uncancelable: bool, caller: usize) !void {
+        const trace = self.traceQueued(caller);
+        errdefer if (self.trace_id != 0) {
+            std.log.info("antfly_stall_apply event=abandoned lock={d} op={d} batch={?d} at_ns={d}", .{ self.trace_id, trace, stall.currentBatch(), platform_time.monotonicNs() });
+        };
         const started_ns = ioMonotonicNs(io);
         _ = self.exclusive_lock_calls.fetchAdd(1, .monotonic);
         _ = self.exclusive_waiters.fetchAdd(1, .acq_rel);
@@ -262,6 +291,7 @@ pub const ApplyRwLock = struct {
             _ = self.exclusive_contended_calls.fetchAdd(1, .monotonic);
             noteWait(self, .exclusive, ioMonotonicNs(io) -| started_ns);
         }
+        self.traceAcquired(trace);
     }
 
     /// Retain an existing shared lease without re-entering reader admission.
@@ -286,14 +316,20 @@ pub const ApplyRwLock = struct {
             self.signal();
             return false;
         }
+        if (self.trace_id != 0) self.traceAcquired(self.traceQueued(@returnAddress()));
         return true;
     }
 
     pub fn lockExclusive(self: *@This()) void {
+        self.lockExclusiveFrom(@returnAddress());
+    }
+
+    pub fn lockExclusiveFrom(self: *@This(), caller: usize) void {
         if (self.io) |io| {
-            self.lockExclusiveWithIo(io, null, null, true) catch unreachable;
+            self.lockExclusiveWithIo(io, null, null, true, caller) catch unreachable;
             return;
         }
+        const trace = self.traceQueued(caller);
         const started_ns = monotonicNs();
         _ = self.exclusive_lock_calls.fetchAdd(1, .monotonic);
         _ = self.exclusive_waiters.fetchAdd(1, .acq_rel);
@@ -317,9 +353,13 @@ pub const ApplyRwLock = struct {
             _ = self.exclusive_contended_calls.fetchAdd(1, .monotonic);
             noteWait(self, .exclusive, monotonicNs() -| started_ns);
         }
+        self.traceAcquired(trace);
     }
 
     pub fn unlockExclusive(self: *@This()) void {
+        if (self.trace_id != 0) std.log.info("antfly_stall_apply event=released lock={d} op={d} batch={?d} at_ns={d}", .{
+            self.trace_id, self.trace_holder, self.trace_batch, platform_time.monotonicNs(),
+        });
         const previous = self.state.swap(0, .release);
         std.debug.assert(previous == writer_bit);
         self.writer_gate.unlock();

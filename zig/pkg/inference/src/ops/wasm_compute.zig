@@ -1097,7 +1097,8 @@ pub const WasmCompute = struct {
         var count: usize = 1;
         for (shape, 0..) |dim, i| {
             if (dim <= 0) return error.UnsupportedShape;
-            count = try std.math.mul(usize, count, @intCast(dim));
+            const size = std.math.cast(usize, dim) orelse return error.UnsupportedShape;
+            count = try std.math.mul(usize, count, size);
             dims[shape.len - i - 1] = @intCast(dim);
         }
         const qtype = tensor_types.TensorType{ .known = kind };
@@ -3321,15 +3322,27 @@ pub const WasmCompute = struct {
         const weight_data = weight_view.data;
         const bias_data = bias_view.data;
 
-        const out_h = (height + 2 * padding_h - kernel_h) / stride_h + 1;
-        const out_w = (width + 2 * padding_w - kernel_w) / stride_w + 1;
-        const output = try self.allocator.alloc(f32, batch * out_channels * out_h * out_w);
+        const geometry = ops.kernel_descriptor.kernel_geometry;
+        const out_h = geometry.convolutionOutput(height, kernel_h, stride_h, padding_h) catch return error.InvalidInputShape;
+        const out_w = geometry.convolutionOutput(width, kernel_w, stride_w, padding_w) catch return error.InvalidInputShape;
+        const input_plane = try std.math.mul(usize, height, width);
+        const output_plane = try std.math.mul(usize, out_h, out_w);
+        const kernel_plane = try std.math.mul(usize, kernel_h, kernel_w);
+        const input_count = try std.math.mul(usize, try std.math.mul(usize, batch, in_channels), input_plane);
+        const weight_count = try std.math.mul(usize, try std.math.mul(usize, out_channels, in_channels / groups), kernel_plane);
+        const output_count = try std.math.mul(usize, try std.math.mul(usize, batch, out_channels), output_plane);
+        if (input_data.len != input_count or weight_data.len != weight_count or bias_data.len != out_channels) return error.InvalidInputShape;
+        const result = try self.allocator.create(WasmBuf);
+        errdefer self.allocator.destroy(result);
+        const output = try self.allocator.alloc(f32, output_count);
+        errdefer self.allocator.free(output);
+        result.* = .{ .data = output, .len = output.len, .owned = true, .allocator = self.allocator };
 
         if (groups == 1) {
             // im2col + matmul path
             const rows = out_h * out_w;
             const k_dim = in_channels * kernel_h * kernel_w;
-            const cols = try self.allocator.alloc(f32, rows * k_dim);
+            const cols = try self.allocator.alloc(f32, try std.math.mul(usize, rows, k_dim));
             defer self.allocator.free(cols);
 
             for (0..batch) |b| {
@@ -3400,7 +3413,7 @@ pub const WasmCompute = struct {
                 }
             }
             @memcpy(output, transposed);
-            return fromBuf(WasmBuf.fromSlice(self.allocator, output, true));
+            return fromBuf(result);
         }
 
         if (groups == in_channels and groups == out_channels) {
@@ -3434,7 +3447,7 @@ pub const WasmCompute = struct {
                     }
                 }
             }
-            return fromBuf(WasmBuf.fromSlice(self.allocator, output, true));
+            return fromBuf(result);
         }
 
         // General grouped convolution: im2col per group + matmul
@@ -3442,7 +3455,7 @@ pub const WasmCompute = struct {
         const out_per_group = out_channels / groups;
         const rows = out_h * out_w;
         const k_dim = in_per_group * kernel_h * kernel_w;
-        const cols = try self.allocator.alloc(f32, rows * k_dim);
+        const cols = try self.allocator.alloc(f32, try std.math.mul(usize, rows, k_dim));
         defer self.allocator.free(cols);
         const group_out = try self.allocator.alloc(f32, rows * out_per_group);
         defer self.allocator.free(group_out);
@@ -3494,7 +3507,7 @@ pub const WasmCompute = struct {
             }
         }
 
-        return fromBuf(WasmBuf.fromSlice(self.allocator, output, true));
+        return fromBuf(result);
     }
 
     // --- RoPE (Rotary Position Embeddings) ---
@@ -5699,6 +5712,27 @@ pub const WasmCompute = struct {
 test {
     _ = @import("wasm_compute_test.zig");
     _ = @import("wasm_integration_test.zig");
+}
+
+test "wasm compute conv2d releases partially allocated output on failure" {
+    const Exercise = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var compute = WasmCompute.init(allocator);
+            const cb = compute.computeBackend();
+            defer cb.deinit();
+            var input_data = [_]f32{ 1, 2, 3, 4 };
+            var weight_data = [_]f32{2};
+            var bias_data = [_]f32{1};
+            var input = WasmBuf{ .data = &input_data, .len = input_data.len, .owned = false, .allocator = allocator };
+            var weight = WasmBuf{ .data = &weight_data, .len = weight_data.len, .owned = false, .allocator = allocator };
+            var bias = WasmBuf{ .data = &bias_data, .len = bias_data.len, .owned = false, .allocator = allocator };
+            try std.testing.expectError(error.InvalidInputShape, cb.conv2d(fromBuf(&input), fromBuf(&weight), fromBuf(&bias), 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1));
+            const output = try cb.conv2d(fromBuf(&input), fromBuf(&weight), fromBuf(&bias), 1, 1, 1, 2, 2, 1, 1, 1, 1, 0, 0, 1);
+            defer cb.free(output);
+            try std.testing.expectEqualSlices(f32, &.{ 3, 5, 7, 9 }, toBuf(output).data);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Exercise.run, .{});
 }
 
 test "wasm_compute: acquired weights preserve independent identity and shared residency" {

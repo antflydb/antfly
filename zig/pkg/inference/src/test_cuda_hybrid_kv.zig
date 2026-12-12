@@ -15,11 +15,13 @@
 
 const std = @import("std");
 const kv = @import("ops/cuda/hybrid_paged_kv.zig");
+const matching = @import("ops/cuda/attention_match_pairs.zig");
 const relative = @import("ops/cuda/paged_relative_attention.zig");
 const buffer = @import("ops/cuda/buffer.zig");
 const CudaContext = @import("ops/cuda/context.zig").CudaContext;
 
 test {
+    _ = matching;
     _ = @import("runtime/kv/hybrid_paged.zig");
     _ = @import("runtime/kv/storage_runtime.zig");
     _ = @import("runtime/kv/writable_blocks.zig");
@@ -81,8 +83,11 @@ fn fill(dst: []u8, start: usize, rows: usize, visit: usize, salt: usize) void {
             const position = start + row;
             const base: u16 = @truncate(position * 193 + visit * 4999 + operand * 2131 + salt);
             const high: u16 = @truncate(position * 1237 + visit * 743 + operand * 3569 + salt * 97);
-            for (words[row * row_values ..][0..row_values], 0..) |*value, column|
-                value.* = (base +% @as(u16, @intCast(column)) *% 11) ^ (if (column % 2 == 1) high else 0);
+            for (words[row * row_values ..][0..row_values], 0..) |*value, column| {
+                const bits = (base +% @as(u16, @intCast(column)) *% 11) ^ (if (column % 2 == 1) high else 0);
+                // Finite BF16 inputs for the held-out fitting check.
+                value.* = (bits & 0x83ff) | 0x3c00;
+            }
         }
     }
 }
@@ -241,4 +246,76 @@ test "CUDA hybrid paged KV verifies BF16 payload and abort across 48 visits at 3
     try cache.deinit();
     open = false;
     try std.testing.expectEqual(2 * workspace_bytes, ctx.device_allocations.physical_live);
+}
+
+test "CUDA hybrid paged KV retries a multi-page append after SnapKV eviction" {
+    try retryCompactedAppend(.snapkv);
+}
+
+test "CUDA hybrid paged KV retries a two-page append after pair fitting" {
+    try retryCompactedAppend(.pairs);
+}
+
+fn retryCompactedAppend(mode: matching.Mode) !void {
+    var ctx = try CudaContext.initDefault();
+    defer ctx.deinit();
+    const prefix = 2048;
+    var shape = config;
+    shape.layout.max_tokens = prefix + 64;
+    var cache: kv.Cache = undefined;
+    try cache.init(std.testing.allocator, &ctx, shape);
+    defer cache.deinit() catch @panic("unable to drain compact KV");
+    var source = try Scratch.init(&ctx);
+    defer source.deinit(&ctx);
+    var readback = try Scratch.init(&ctx);
+    defer readback.deinit(&ctx);
+    var program: relative.Module = .{};
+    defer program.deinit(&ctx);
+    defer ctx.synchronize() catch @panic("unable to drain append");
+    while (cache.committedTokens() < prefix) {
+        try stage(&cache, &ctx, &source, &readback, &program, 256, 0);
+        try cache.commit();
+    }
+    var plan = matching.Plan.init(.relative_bf16_d128, prefix, shape.layout.max_tokens, shape.layout.window_tokens).?;
+    plan.mode = mode;
+    cache.matching = try matching.Cache.init(&ctx, plan);
+    const queries = try source.device.borrowRange(0, 24 * 24 * 128 * 2);
+    @memset(source.host.bytes()[0..queries.len], 0);
+    try queries.copyFromHost(&ctx, source.host.constBytes()[0..queries.len]);
+    for (0..shape.full_slots) |slot| try cache.matching.?.observe(@intCast(slot), prefix - 24, 24, queries);
+    const before = cache.usage().device_bytes;
+    try cache.compactFullHistory(.{});
+    try std.testing.expect(cache.matching.?.active);
+    try std.testing.expect(cache.usage().device_bytes < before);
+    try verify(&cache, &ctx, &readback, &source, 0, 16, .full);
+    if (mode == .snapkv) try std.testing.expectError(error.InvalidKvRange, cache.queueRead(.{ .group = .full, .slot = 0 }, 16, 1, readback.planes(0, row_bytes)));
+    try verify(&cache, &ctx, &readback, &source, prefix - 64, 64, null);
+    try stage(&cache, &ctx, &source, &readback, &program, 32, 7);
+    const staged = try cache.stagedBinding(.{ .group = .full, .slot = 0 });
+    try std.testing.expectEqual(plan.removed(), staged.position_offset);
+    try std.testing.expectEqual(prefix + 32 - plan.removed(), staged.range.visible_end);
+    try cache.abortSubmitted();
+    try std.testing.expectEqual(prefix, cache.committedTokens());
+    try stage(&cache, &ctx, &source, &readback, &program, 32, 0);
+    var ids: [(prefix + 32) / config.layout.page_tokens]u32 = undefined;
+    const pages = try cache.stagedPageIds(.full, &ids);
+    try std.testing.expectEqual((prefix + 32 - plan.removed()) / config.layout.page_tokens, pages);
+    for (ids[0..pages], 0..) |id, logical| try std.testing.expectEqual(logical, id);
+    try cache.commit();
+    try verify(&cache, &ctx, &readback, &source, prefix - 16, 48, null);
+    try stage(&cache, &ctx, &source, &readback, &program, 1, 0);
+    // The direct append route writes the persistent bank. Consumers must see
+    // the new row through the staged attention binding before commit.
+    const first_full_visit = 5;
+    const binding = try cache.stagedBinding(visits[first_full_visit]);
+    const offset = (prefix + 32 - binding.position_offset) * row_bytes;
+    const staged_planes = readback.planes(0, row_bytes);
+    try staged_planes.key.copyFromDevice(&ctx, try binding.planes.key.borrowRange(offset, row_bytes), row_bytes);
+    try staged_planes.value.copyFromDevice(&ctx, try binding.planes.value.borrowRange(offset, row_bytes), row_bytes);
+    try readback.device.copyToHost(&ctx, readback.host.bytes()[0 .. 2 * row_bytes]);
+    try ctx.synchronize();
+    const expected = source.host.constBytes()[first_full_visit * 2 * row_bytes ..][0 .. 2 * row_bytes];
+    try std.testing.expectEqualSlices(u8, expected, readback.host.constBytes()[0 .. 2 * row_bytes]);
+    try cache.commit();
+    try verify(&cache, &ctx, &readback, &source, prefix + 32, 1, null);
 }

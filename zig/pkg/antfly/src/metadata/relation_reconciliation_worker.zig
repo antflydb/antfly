@@ -277,6 +277,32 @@ pub fn coverageMigration(work: r.Work, group: u64, activation: protocol.Activati
     return nextIntentWithCoverage(work, group, false, .constraint_names);
 }
 
+pub const Plan = union(enum) { idle, scanning, command: control.Command };
+
+/// Select one bounded intent for a host with durable decoder activation.
+pub fn plan(store: anytype, work: r.Work, group: u64, activation: protocol.Activation, prefer_gc: bool, now_ns: u64) !Plan {
+    var occupancy = activation;
+    occupancy.version = protocol.constraint_occupancy_version;
+    if (try coverageMigration(work, group, occupancy)) |migration| {
+        try store.cancelRelationPublicationProof(group);
+        return .{ .command = migration };
+    }
+    if (!(prefer_gc and work.garbage != null)) {
+        if (work.current) |state| {
+            if (state.epoch.eql(work.epoch.?) and state.phase == .ready and state.failure == .none and
+                (work.root == null or !work.root.?.eql(r.Generation.of(&state))))
+            {
+                const proof = (try store.stepRelationPublicationProof(state, now_ns)) orelse return .scanning;
+                var publication = activation;
+                publication.version = control.publicationVersion(proof.state.coverage);
+                return .{ .command = .{ .publish = .{ .state = proof.state, .prior = proof.root, .activation = publication } } };
+            }
+        }
+    }
+    try store.cancelRelationPublicationProof(group);
+    return if (try nextIntent(work, group, prefer_gc)) |command| .{ .command = command } else .idle;
+}
+
 pub const Worker = struct {
     lane: std.Io.Mutex = .init,
     next_round_at_ns: u64 = 0,
