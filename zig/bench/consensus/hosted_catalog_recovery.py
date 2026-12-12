@@ -2888,7 +2888,7 @@ def assert_initial_placement(
 
     metadata_seed = 2 if sql_drop in SCOPE_RETIREMENT else node
 
-    def start_data(node_id):
+    def start_data(node_id, *, compact_group=None):
         home = cluster.root / f"data-{node_id}"
         home.mkdir(exist_ok=True)
         logs[node_id] = (
@@ -2930,6 +2930,8 @@ def assert_initial_placement(
             )
         if quepaxa_data:
             args.append("--quepaxa-data")
+        if compact_group is not None:
+            args.extend(("--quepaxa-compact-group", str(compact_group)))
         if data_config is not None:
             args.extend(("--config", str(data_config)))
         environment = {**os.environ, **cluster.credentials}
@@ -3561,6 +3563,82 @@ def assert_initial_placement(
             assert_mixed_document(
                 restarted[voter]["api_url"], "first", 2, False, cold=True
             )
+
+    def assert_mounted_compaction(stores, group, read_path):
+        local, witness, stopped = 100, 101, 102
+        home = cluster.root / f"data-{local}"
+        batch_path = "/db/v1/tables/placed/batch"
+        headers = {
+            "Content-Type": "application/json",
+            "Idempotency-Key": f"{group}:after-wal-stage",
+        }
+        increment = {
+            "transforms": [
+                {
+                    "key": "first",
+                    "operations": [{"op": "$inc", "path": "count", "value": 1}],
+                }
+            ],
+            "sync_level": "write",
+        }
+
+        def selectors():
+            return [
+                p
+                for p in home.rglob("quepaxa-voter-wal.v1")
+                if f"group-{group}" in p.parts
+            ]
+
+        def await_log(message):
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                log = logs[local].read_text()
+                if message in log:
+                    return log
+                if processes[local].poll() is not None:
+                    break
+                time.sleep(0.1)
+            raise AssertionError(f"Data process did not report {message}")
+
+        for voter in (stopped, local):
+            processes[voter].kill()
+            processes[voter].wait(timeout=15)
+        start_data(local, compact_group=group)
+        restarted = await_data_restarts(stores, (local,), read_path)
+        await_log(
+            f"QuePaxa compaction deferred group_id={group} err=ApplicationDecoderUnavailable"
+        )
+        assert selectors() == []
+        status, body = json_request(
+            restarted[local]["api_url"] + batch_path, "POST", increment, headers=headers
+        )
+        assert status == 201 and json.loads(body)["status"] == "committed", (
+            status,
+            body,
+        )
+
+        start_data(stopped)
+        restarted = await_data_restarts(restarted, (stopped,))
+        log = await_log(f"QuePaxa compaction reopened group_id={group} cutover_ms=")
+        (selector,) = selectors()
+        generation = selector.read_bytes()
+        assert generation[:4] in (b"QWG1", b"QWG3"), generation
+        line = next(
+            line
+            for line in log.splitlines()
+            if f"QuePaxa compaction reopened group_id={group} cutover_ms=" in line
+        )
+        print(line, flush=True)
+
+        recovered = cold_open_data_majority(restarted, (local, witness), read_path, 2)
+        status, body = json_request(
+            recovered[local]["api_url"] + batch_path, "POST", increment, headers=headers
+        )
+        assert status == 201 and json.loads(body)["status"] == "committed", (
+            status,
+            body,
+        )
+        await_data_restarts(restarted, (witness,), read_path, 2)
 
     def assert_voter_replacement(snapshot, placed, batch, write_headers, read_path):
         nonlocal node
@@ -5229,9 +5307,14 @@ def assert_initial_placement(
                             body,
                         )
                         if voter_replacement:
-                            assert_voter_replacement(
-                                last, intents, batch, write_headers, read_path
-                            )
+                            if voter_replacement == "mounted-compaction":
+                                assert_mounted_compaction(
+                                    stores, next(iter(groups)), read_path
+                                )
+                            else:
+                                assert_voter_replacement(
+                                    last, intents, batch, write_headers, read_path
+                                )
                             return intents
                         if mixed_keys:
                             restarted = recover_mixed_rows(
@@ -6771,6 +6854,13 @@ if __name__ == "__main__":
         help="Seal and replace a QuePaxa voter across hosted catalog and data processes",
     )
     qualification.add_argument(
+        "--mounted-compaction",
+        dest="voter_replacement",
+        action="store_const",
+        const="mounted-compaction",
+        help="Compact a serving data voter and qualify the remaining-quorum gate",
+    )
+    qualification.add_argument(
         "--compacted-voter-replacement",
         dest="voter_replacement",
         action="store_const",
@@ -7219,7 +7309,11 @@ if __name__ == "__main__":
                 if args.replacement_previous_data_binary
                 else None,
             )
-            if args.voter_replacement:
+            if args.voter_replacement == "mounted-compaction":
+                print(
+                    "Compaction deferred without a surviving quorum and a cold quorum preserved the write made during staging."
+                )
+            elif args.voter_replacement:
                 print(
                     "A cold successor quorum recovered the original receipt and committed a new write."
                 )

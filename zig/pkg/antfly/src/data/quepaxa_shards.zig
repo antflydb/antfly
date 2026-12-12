@@ -109,6 +109,43 @@ pub const Host = struct {
     snapshot_repair: ?SnapshotRepair = null,
     snapshot_tasks: std.Io.Group = .init,
 
+    compaction_requested: ?u64 = null,
+    compaction: ?CompactionJob = null,
+    compaction_tasks: std.Io.Group = .init,
+    compaction_retry_at: i96 = 0,
+
+    const CompactionStage = union(enum) {
+        three: *Replica.MountedCompaction,
+        five: *FiveVoterReplica.MountedCompaction,
+
+        fn deinit(self: CompactionStage) void {
+            switch (self) {
+                inline else => |stage| stage.deinit(),
+            }
+        }
+    };
+
+    const CompactionJob = struct {
+        group: u64,
+        source: MountedReplica,
+        ready: std.atomic.Value(bool) = .init(false),
+        result: anyerror!?CompactionStage = null,
+
+        fn prepare(self: *CompactionJob) void {
+            self.result = switch (self.source) {
+                .three => |opened| stage: {
+                    const prepared = opened.captureMountedCompaction() catch |err| break :stage err;
+                    break :stage .{ .three = prepared };
+                },
+                .five => |opened| stage: {
+                    const prepared = opened.captureMountedCompaction() catch |err| break :stage err;
+                    break :stage .{ .five = prepared };
+                },
+            };
+            self.ready.store(true, .release);
+        }
+    };
+
     pub const SnapshotRepairTarget = struct {
         group: u64,
         placement_version: u64,
@@ -434,6 +471,54 @@ pub const Host = struct {
         self.snapshot_repair = null;
     }
 
+    /// Reconciliation polls this slot. A live staging job keeps its source
+    /// mounted and can complete without an authoritative catalog fetch.
+    pub fn compactionNeedsReconciliation(self: *const Host, group: u64) bool {
+        if (self.compaction_requested != @as(?u64, group)) return false;
+        if (std.Io.Clock.now(.awake, self.io).nanoseconds < self.compaction_retry_at) return false;
+        return if (self.compaction) |*job| job.ready.load(.acquire) else true;
+    }
+
+    /// Stage while serving, then attempt publication under current
+    /// admission. A failed quorum probe leaves the source and stage intact.
+    pub fn reconcileCompaction(self: *Host, group: u64, authority: replica.PlacementAuthority) !?i96 {
+        if (!self.compactionNeedsReconciliation(group)) return null;
+        errdefer self.compaction_retry_at = std.Io.Clock.now(.awake, self.io).nanoseconds +| std.time.ns_per_s;
+        if (self.compaction) |*job| {
+            const staged = job.result catch |err| {
+                self.drainCompaction();
+                return err;
+            } orelse unreachable;
+            switch (staged) {
+                inline else => |stage| try stage.source.requireCompactionQuorum(),
+            }
+            // From here, ordinary startup settles an ambiguous publication
+            // and reopens the voter. Consume the request before detaching it.
+            job.result = null;
+            self.drainCompaction();
+            self.compaction_requested = null;
+            const started = std.Io.Clock.now(.awake, self.io).nanoseconds;
+            switch (staged) {
+                .three => |stage| try self.publishMountedCompaction(Replica, stage, authority),
+                .five => |stage| try self.publishMountedCompaction(FiveVoterReplica, stage, authority),
+            }
+            return started;
+        }
+        const mounted = self.mountedReplica(group) orelse return null;
+        self.compaction = .{ .group = group, .source = mounted };
+        errdefer self.compaction = null;
+        try self.compaction_tasks.concurrent(self.io, CompactionJob.prepare, .{&self.compaction.?});
+        return null;
+    }
+
+    /// Join before deinitializing the borrowed source replica.
+    pub fn drainCompaction(self: *Host) void {
+        const job = if (self.compaction) |*job| job else return;
+        self.compaction_tasks.cancel(self.io);
+        if (job.result catch null) |stage| stage.deinit();
+        self.compaction = null;
+    }
+
     /// Consumes the private stage. The caller holds reconciliation ownership
     /// and supplies fresh placement admission for the mounted source.
     pub fn publishMountedCompaction(self: *Host, comptime R: type, stage: *R.MountedCompaction, authority: replica.PlacementAuthority) !void {
@@ -508,6 +593,7 @@ pub const Host = struct {
     }
 
     pub fn retainMerge(self: *Host, group: u64, transition: u64) void {
+        if (self.compaction) |*job| if (job.group == group) self.drainCompaction();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const entry = self.groups.getPtr(group).?;
@@ -537,6 +623,7 @@ pub const Host = struct {
     }
 
     fn takeReplica(self: *Host, group: u64) ?MountedReplica {
+        if (self.compaction) |*job| if (job.group == group) self.drainCompaction();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const entry = self.groups.getPtr(group) orelse return null;
@@ -667,6 +754,7 @@ pub const Host = struct {
 
     /// Call after stopping reconciliation and draining the listeners.
     pub fn deinit(self: *Host) void {
+        self.drainCompaction();
         self.drainSnapshotRepair();
         var entries = self.groups.iterator();
         while (entries.next()) |entry| {

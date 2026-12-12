@@ -772,6 +772,7 @@ const IndexRepairRoutingIndex = struct {
 
 const CliConfig = struct {
     quepaxa_data: bool = false,
+    quepaxa_compact_group: ?u64 = null,
     raft_return_authorizations: ?[]const u8 = null,
     stage_raft_return: ?[]const u8 = null,
     config_path: ?[]const u8 = null,
@@ -5037,6 +5038,7 @@ pub const DataServerConfig = struct {
     raft_bind_port: u16 = 0,
     enable_data_raft: bool = true,
     quepaxa_peer_key: ?[32]u8 = null,
+    quepaxa_compact_group: ?u64 = null,
     native_raft_returns: []const antfly.raft.return_admission.NativeAuthorization = &.{},
     data_raft_state_backend: antfly.raft.ReplicaStateBackend = .wal,
     replica_root_dir: []const u8,
@@ -13116,6 +13118,7 @@ pub const DataServer = struct {
         defer native_shutdown_arena.deinit();
         self.quiesceBackgroundWorkWithDeadline(deadline);
         if (self.quepaxa_shards) |host| {
+            host.drainCompaction();
             host.drainSnapshotRepair();
             const groups = try host.mountedGroups(native_shutdown_arena.allocator());
             for (groups) |group| host.retire(group);
@@ -29506,7 +29509,8 @@ pub const DataServer = struct {
             if (replica.placementVersion() != intent.record.metadata_version or host.retainedMerge(id) != retained.get(id)) break true;
             if (!replica.publicServing() and findRangeByGroupId(snapshot.ranges, id) != null) break true;
             if (replica.publicServing() and retained.get(id) == null and
-                findRangeByGroupId(snapshot.ranges, id) != null and replica.hasSnapshotHint()) break true;
+                findRangeByGroupId(snapshot.ranges, id) != null and
+                (replica.hasSnapshotHint() or host.compactionNeedsReconciliation(id))) break true;
         } else false;
         if (changed and authority == .observation) return error.MetadataReconciliationRequiresAuthority;
         const table_host = host.bind(registration.node_id, catalog) catch |err| {
@@ -29545,12 +29549,14 @@ pub const DataServer = struct {
             const id = entry.key_ptr;
             try host.remember(id.*);
             if (host.snapshotRepairRunning(id.*)) continue;
-            const existing = host.mountedReplica(id.*);
+            var existing = host.mountedReplica(id.*);
             const public_range = findRangeByGroupId(snapshot.ranges, id.*);
             const needs_snapshot = existing != null and existing.?.publicServing() and existing.?.hasSnapshotHint() and
                 public_range != null and retained.get(id.*) == null;
+            const needs_compaction = !needs_snapshot and existing != null and existing.?.publicServing() and
+                public_range != null and retained.get(id.*) == null and host.compactionNeedsReconciliation(id.*);
             if (existing) |replica| {
-                if (replica.publicServing() and !needs_snapshot) continue;
+                if (replica.publicServing() and !needs_snapshot and !needs_compaction) continue;
             }
             if (existing != null and public_range == null) continue;
             const observed = entry.value_ptr.*;
@@ -29592,6 +29598,15 @@ pub const DataServer = struct {
                 },
             };
             try placement_authority.requireLocalRoot(registration.node_id);
+            var compaction_started: ?i96 = null;
+            if (needs_compaction) {
+                compaction_started = host.reconcileCompaction(id.*, placement_authority) catch |err| blk: {
+                    std.log.warn("QuePaxa compaction deferred group_id={d} err={s}", .{ id.*, @errorName(err) });
+                    break :blk null;
+                };
+                existing = host.mountedReplica(id.*);
+                if (existing != null) continue;
+            }
             var private_activity: ?antfly.public_api.ProvisionedTableWriteSource.GroupRefreshActivity = null;
             defer if (private_activity) |*activity| activity.deinit();
             var restore_descriptor: ?antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor = null;
@@ -29738,6 +29753,10 @@ pub const DataServer = struct {
             }
             try host.scheduleFollowing(opened);
             host.publish(id.*, opened, retained_merge);
+            if (compaction_started) |started| {
+                const elapsed = std.Io.Clock.now(.awake, host.io).nanoseconds - started;
+                std.log.info("QuePaxa compaction reopened group_id={d} cutover_ms={d}", .{ id.*, @divTrunc(elapsed, std.time.ns_per_ms) });
+            }
             if (authority == .linearizable) if (successor) |active| {
                 switch (opened) {
                     inline else => |replica| recoverLocalRetiredHistory(@TypeOf(replica.*), a, host, root, predecessor_path.?, remote, catalog, placement_authority.local_root, active) catch |err|
@@ -35474,6 +35493,7 @@ pub const DataServer = struct {
             apply_sm.deinit();
             alloc.destroy(apply_sm);
         };
+        if (cfg.quepaxa_compact_group != null and cfg.quepaxa_peer_key == null) return error.InvalidConfig;
         const quepaxa_shards = if (cfg.quepaxa_peer_key) |key| blk: {
             if (!cfg.enable_data_raft or cfg.store_registration == null) return error.StoreRegistrationRequired;
             // Quorum and follower tasks must have independent capacity from
@@ -35485,6 +35505,7 @@ pub const DataServer = struct {
                 runtime.raftOutboundIo() orelse return error.BackendRuntimeUnavailable;
             const host = try @import("quepaxa_shards.zig").Host.init(alloc, io, key);
             errdefer host.deinit();
+            host.compaction_requested = cfg.quepaxa_compact_group;
             for (cfg.native_raft_returns) |authorized| try host.remember(authorized.plan.target_group);
             break :blk host;
         } else null;
@@ -43738,6 +43759,7 @@ pub fn runFromIterator(
         .raft_bind_host = cli.raft_bind_host orelse "127.0.0.1",
         .raft_bind_port = cli.raft_bind_port orelse 0,
         .quepaxa_peer_key = if (cli.quepaxa_data) quepaxa_peer_key else null,
+        .quepaxa_compact_group = cli.quepaxa_compact_group,
         .data_raft_listener_external = cli.stage_raft_return != null,
         .native_raft_returns = if (return_authorizations) |owned| owned.entries else &.{},
         .replica_root_dir = resolved.replica_root_dir,
@@ -44066,6 +44088,13 @@ fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConf
             cfg.quepaxa_data = true;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--quepaxa-compact-group")) {
+            if (cfg.quepaxa_compact_group != null) return error.InvalidArguments;
+            const group = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
+            if (group == 0) return error.InvalidArguments;
+            cfg.quepaxa_compact_group = group;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--store-role")) {
             cfg.store_role = args.next() orelse return error.InvalidArguments;
             continue;
@@ -44114,6 +44143,8 @@ fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConf
     }
     if (cfg.stage_raft_return != null and
         (cfg.raft_return_authorizations == null or cfg.node_id == null or cfg.store_id == null))
+        return error.InvalidArguments;
+    if (cfg.quepaxa_compact_group != null and (!cfg.quepaxa_data or cfg.stage_raft_return != null))
         return error.InvalidArguments;
     return cfg;
 }
@@ -44391,6 +44422,7 @@ fn printUsage(argv0: []const u8) void {
         \\  --node-id <id>                 Register this split data process as metadata node <id>
         \\  --store-id <id>                Register this split data process as metadata store <id>
         \\  --quepaxa-data                 Serve assigned QuePaxa table replicas
+        \\  --quepaxa-compact-group ID     Compact one local QuePaxa voter when its peers can form a quorum
         \\  --raft-return-authorizations <path>  Read approved native Raft return plans
         \\  --stage-raft-return <dir>      Stage the signed return offline and exit
         \\  --store-role <role>            Registered store role (default: data)

@@ -862,6 +862,14 @@ the remaining voter does not acknowledge an identified increment. Restoring
 the original WAL lets a quorum finish the same increment exactly once. Either
 survivor can replay its receipt after both restart.
 
+Use `--mounted-compaction` with the same binaries to exercise
+`--quepaxa-compact-group` on a serving data voter. The scenario stops a peer,
+checks that the local voter defers cutover and still accepts an identified
+increment, then starts the peer and waits for compaction to finish. It
+cold-starts a data majority and retries the increment to verify the original
+receipt and exact-once application. On three local three-voter runs with a
+small shard, the server reported 10 ms from drain through reopen each time.
+
 Use `--five-voter-replacement` to qualify a live five-voter drain with the same
 stripped binaries. The catalog worker reserves and activates the successor.
 The fixture checks the retired voter's work authority and the sealed archive,

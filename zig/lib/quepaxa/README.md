@@ -180,7 +180,14 @@ The data host can stage a replacement while the voter serves and consume
 the stage under fresh placement admission. Cutover drains the source routes,
 copies the tail and current checkpoint, and durably selects the replacement
 generation. Normal startup verifies the generation before reopening the
-voter. Periodic scheduling of compaction is still open.
+voter.
+
+Start one data server with `--quepaxa-data --quepaxa-compact-group ID` to
+request one compaction for its local voter in group `ID`. The request waits
+for a mounted public placement and a quorum of the other voters before
+cutover. Apply the flag to one voter at a time. The server logs the time from
+drain to reopen as `cutover_ms`. Remove the flag before the next restart if
+the request has completed. Periodic scheduling of compaction is still open.
 
 ## Peer transport and application
 
