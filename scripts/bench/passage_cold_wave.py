@@ -149,6 +149,61 @@ def load_db_plan(path, input_receipt):
     return json.loads(raw)
 
 
+def projection_image(lines, width):
+    """Validate the paired cold and warm image events on the 4 KiB-page VM."""
+    markers = [line for line in lines if line.startswith("passage_image_")]
+    proofs = [line for line in lines if line.startswith("passage_presence_proof")]
+    if not markers and not proofs:
+        return None
+    if len(markers) != 4:
+        raise ValueError("incomplete projection image receipt")
+    build = re.fullmatch(
+        r"passage_image_build mode=(use|control) count=(\d+) size=(\d+) ns=(\d+) reads=(\d+) bytes=(\d+)",
+        markers[0],
+    )
+    eviction = re.fullmatch(r"passage_image_evicted pages=(\d+)", markers[1])
+    if not build or not eviction:
+        raise ValueError("invalid projection image preparation")
+    count, size, ns, reads, volume = map(int, build.groups()[1:])
+    if (
+        not 0 < count <= 1 << 20
+        or not 4 * (count + 1) < size <= 128 << 20
+        or int(eviction[1]) != (size + 4095) // 4096
+        or ns == 0
+    ):
+        raise ValueError("invalid projection image size or eviction")
+    used = build[1] == "use"
+    if proofs and proofs != [
+        f"passage_presence_proof rows={width * 100 if used else 0} warm={phase}"
+        for phase in ("false", "true")
+    ]:
+        raise ValueError("incomplete projection membership proof")
+    load = None
+    for phase, line in zip(("false", "true"), markers[2:]):
+        hit = re.fullmatch(
+            r"passage_image_hit rows=(\d+) first_load_ns=(\d+) warm=(false|true)", line
+        )
+        if (
+            not hit
+            or hit[3] != phase
+            or int(hit[1]) != (100 * width if used else 0)
+            or (int(hit[2]) > 0) != used
+            or (load is not None and load != int(hit[2]))
+        ):
+            raise ValueError("projection image served the wrong wave or loaded twice")
+        load = int(hit[2])
+    return dict(
+        mode=build[1],
+        rows=count,
+        size=size,
+        build_ns=ns,
+        build_reads=reads,
+        build_bytes=volume,
+        first_load_ns=load,
+        presence_proof=bool(proofs),
+    )
+
+
 def db_wave(path, plan, width, *, warm=False, precision=None):
     """Read a Zig DB receipt whose successful test checked the source digest."""
     # Zig writes its progress prefix without a newline before the first event.
@@ -205,6 +260,9 @@ def db_wave(path, plan, width, *, warm=False, precision=None):
             raise ValueError(f"{path}: expected one {phase=} {tag}")
         return rows[0]
 
+    image = projection_image(lines, width)
+    if image is not None and (not primary_pages or precision is None):
+        raise ValueError("projection image requires cold primary and precision checks")
     resident = {}
     samples = [line for line in lines if line.startswith("passage_resident ")]
     for line in samples:
@@ -392,6 +450,7 @@ def db_wave(path, plan, width, *, warm=False, precision=None):
             physical_reads=reads,
             physical_bytes=size,
             peak_rss_kib=peak,
+            **(dict(projection_image=image) if image else {}),
             **(dict(resident_kib=resident) if resident else {}),
             primary_pages_evicted_by_fixture=primary_pages,
             alias_preparation=preparation if not warm else None,
