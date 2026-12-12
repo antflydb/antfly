@@ -619,8 +619,17 @@ const REQUEST_PARAMS = [
   "order",
   "aggregations",
   "trace",
-  "request",
+  "mode",
 ];
+
+/** The parameter that says a request was written as JSON. The JSON itself is never in the address. */
+const MODE_PARAM = "mode";
+
+/**
+ * Parameters an older address held a request's JSON in. They are not read,
+ * and are taken out of the address.
+ */
+export const SEARCH_OLD_PARAMS = ["request"];
 
 /** The result's own views, as the address names them. The first is the default, and "Raw" follows them. */
 export const SEARCH_VIEWS = [
@@ -637,12 +646,14 @@ export function readSearchView(params: URLSearchParams): SearchView {
   return view === "table" ? "table" : "list";
 }
 
-/** The parameters that hold a request. A request that was run always names `q` or `request`. */
+/**
+ * The parameters that hold a request. A request that was run always names `q`,
+ * or `mode=json` for one written as JSON, whose JSON stays on the page.
+ */
 export function searchParamsOfDraft(draft: SearchDraft): URLSearchParams {
   const params = new URLSearchParams();
   if (draft.mode === "json") {
-    const parsed = parseTableQueryRequest(draft.json);
-    params.set("request", parsed ? JSON.stringify(parsed) : draft.json);
+    params.set(MODE_PARAM, "json");
     return params;
   }
   const { form } = draft;
@@ -673,16 +684,22 @@ function parseJson(text: string | null): unknown {
   }
 }
 
+/** True when the address names a request written as JSON. */
+export function namesJsonRequest(params: URLSearchParams): boolean {
+  return params.get(MODE_PARAM) === "json";
+}
+
 /**
  * The request an address holds, or null for an address that holds none: the
- * page as it is before the first run.
+ * page as it is before the first run. An address that names a request written
+ * as JSON takes it from `json`, the JSON that was run on the page, and is
+ * null without it.
  */
-export function readSearchDraft(params: URLSearchParams): SearchDraft | null {
-  const request = params.get("request");
-  if (request !== null) {
-    const parsed = parseTableQueryRequest(request);
-    return { mode: "json", json: parsed ? requestJson(parsed) : request };
-  }
+export function readSearchDraft(
+  params: URLSearchParams,
+  json: string | null = null
+): SearchDraft | null {
+  if (namesJsonRequest(params)) return json === null ? null : { mode: "json", json };
   if (!params.has("q")) return null;
   const order = params.getAll("order").map((entry) => {
     const at = entry.lastIndexOf(":");

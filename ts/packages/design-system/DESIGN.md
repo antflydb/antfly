@@ -303,14 +303,18 @@ its result looks like and which controls its request uses are its own.
   When the request can still be filled in and partly used, the notice stands above a
   working request. Only when nothing on the page can work does the notice take the place
   of the request and the result.
-- The address holds the experiment: the request that was run and the chosen view, so a
-  link restores it. A workbench may also keep input that was not sent in the browser
-  between visits. That is a draft. It has no name, no list and no address. A draft
-  belongs to one person on one server, and is kept in the browser's storage only when
-  the console knows who that person is. When it does not, as when the page that loads
-  the console signs people in and does not say who, the draft lasts as long as the page,
-  and nothing is read from or written to the browser's storage. The same holds for
-  anything else a console keeps in the browser for a person.
+- The address holds the choices of the experiment, so a link can be shared: the
+  operation, the model, the connection, the index, the sample by its name, structured
+  settings, a short query or question, and the chosen view. It never holds a text the
+  person wrote or pasted, or any part of one: a JSON body, a document or a passage, an
+  uploaded file, a free-form prompt, or any field that can hold a credential. An older
+  address that holds one opens the page as if it did not, and loses it.
+- A workbench may keep input in the browser between visits. That is a draft. It has no
+  name, no list and no address. A draft belongs to one person on one server, and is kept
+  in the browser's storage only when the console knows who that person is. When it does
+  not, as when the page that loads the console signs people in and does not say who, the
+  draft lasts as long as the page, and nothing is read from or written to the browser's
+  storage. The same holds for anything else a console keeps in the browser for a person.
 - A workbench creates no nouns. Anything a person keeps is a noun with its own pages. A
   workbench may link to the thing it runs against, and may show it beside the request
   (the items of an eval set) with the action that edits it, which opens that noun's own

@@ -219,12 +219,25 @@ test("a request is edited as JSON and taken back into the form", async ({ page }
   await content(page).getByRole("button", { name: "Run search" }).click();
   await expect(results(page).getByRole("listitem")).toHaveCount(1);
   expect(api.searches.at(-1)).toEqual({ limit: 1, search_effort: 0.5 });
-  await expect(page).toHaveURL(/request=/);
+  // The address names a JSON request and never holds its JSON.
+  await expect(page).toHaveURL(/mode=json/);
+  expect(new URL(page.url()).searchParams.has("request")).toBe(false);
+  expect(page.url()).not.toContain("search_effort");
 
   await editor.fill('{"full_text_search": {"query": "hill"}, "limit": 3}');
   await content(page).getByRole("switch", { name: "Edit as JSON" }).click();
   await expect(content(page).getByLabel("Query", { exact: true })).toHaveValue("hill");
   await expect(content(page).getByLabel("Limit")).toHaveValue("3");
+  expect(api.errors).toEqual([]);
+});
+
+test("an older address that holds a request's JSON is opened, ignored and taken out", async ({
+  page,
+}) => {
+  const api = await install(page);
+  await page.goto("/tables/docs/search?request=%7B%22limit%22%3A1%7D");
+  await expect(page).not.toHaveURL(/request=/);
+  expect(api.searches).toEqual([]);
   expect(api.errors).toEqual([]);
 });
 

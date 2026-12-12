@@ -1,3 +1,4 @@
+import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
 import { installPlaygroundApi } from "./playground-api";
 import { content } from "./tables-api";
@@ -12,6 +13,17 @@ const rerankers = [
   { name: "mock-rerank-second", inputs: ["text"] },
 ];
 
+/** Fills in the query and the documents, a document to each field. */
+async function fillRequest(page: Page, query: string, documents: string[]) {
+  await content(page).getByRole("textbox", { name: "Query" }).fill(query);
+  for (const [at, text] of documents.entries()) {
+    if (at > 0) await content(page).getByRole("button", { name: "Add document" }).click();
+    await content(page)
+      .getByRole("textbox", { name: `Document ${at + 1}` })
+      .fill(text);
+  }
+}
+
 function scoreInReverse(body: Record<string, unknown>) {
   const documents = body.documents as string[];
   return {
@@ -20,7 +32,9 @@ function scoreInReverse(body: Record<string, unknown>) {
   };
 }
 
-test("Rerank scores the sample against its query and keeps it in the address", async ({ page }) => {
+test("Rerank scores the sample against its query and keeps its choices in the address", async ({
+  page,
+}) => {
   const api = await installPlaygroundApi(page, {
     models: { rerankers },
     operations: { rerank: (body, route) => route.fulfill({ json: scoreInReverse(body) }) },
@@ -41,6 +55,9 @@ test("Rerank scores the sample against its query and keeps it in the address", a
   expect(api.sent[0]?.body.documents).toHaveLength(6);
   await expect(page).toHaveURL(/model=mock-rerank/);
   await expect(page).toHaveURL(/connection=local-inference/);
+  // The documents stay in the form and its draft, never in the address.
+  expect(new URL(page.url()).searchParams.has("doc")).toBe(false);
+  expect(page.url()).not.toContain("chlorophyll");
   await expect(content(page).getByText("mock-rerank").first()).toBeVisible();
 
   // Raw shows the request and the response; the address keeps the view.
@@ -48,10 +65,12 @@ test("Rerank scores the sample against its query and keeps it in the address", a
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText('"score"');
   await expect(page).toHaveURL(/view=raw/);
 
-  // Opening the address again runs the request again.
+  // Opening the address again shows the request from the draft, and it runs when asked.
   await page.reload();
+  await expect(content(page).getByRole("textbox", { name: "Query" })).not.toHaveValue("");
+  await expect(content(page).getByRole("textbox", { name: "Document 6" })).not.toHaveValue("");
+  await content(page).getByRole("button", { name: "Rerank documents" }).click();
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText('"score"');
-  // React's development checks may send it twice; the built console sends it once.
   expect(api.sent.length).toBeGreaterThan(1);
   await content(page).getByRole("radio", { name: "Table" }).click();
   await expect(content(page).getByRole("button", { name: "Copy documents" })).toBeVisible();
@@ -75,7 +94,9 @@ test("Rerank keeps the last result under a failure and shows the server's messag
           : route.fulfill({ json: scoreInReverse(body) }),
     },
   });
-  await page.goto("/playground/rerank?q=plants&doc=leaves&doc=roots&model=mock-rerank");
+  await page.goto("/playground/rerank?model=mock-rerank");
+  await fillRequest(page, "plants", ["leaves", "roots"]);
+  await content(page).getByRole("button", { name: "Rerank documents" }).click();
   const table = content(page).getByRole("table", { name: "Documents in the model's order" });
   await expect(table.getByRole("row")).toHaveCount(3);
 
@@ -106,7 +127,9 @@ test("Rerank retries a busy model once without a word to the person", async ({ p
       },
     },
   });
-  await page.goto("/playground/rerank?q=plants&doc=leaves&doc=roots&model=mock-rerank");
+  await page.goto("/playground/rerank?model=mock-rerank");
+  await fillRequest(page, "plants", ["leaves", "roots"]);
+  await content(page).getByRole("button", { name: "Rerank documents" }).click();
   await expect(
     content(page).getByRole("table", { name: "Documents in the model's order" }).getByRole("row")
   ).toHaveCount(3);
@@ -120,7 +143,9 @@ test("Rerank runs on the connection and model the address names", async ({ page 
     lab: { rerankers: [{ name: "lab-rerank", inputs: ["text"] }] },
     operations: { rerank: (body, route) => route.fulfill({ json: scoreInReverse(body) }) },
   });
-  await page.goto("/playground/rerank?model=lab-rerank&connection=lab&q=plants&doc=leaves");
+  await page.goto("/playground/rerank?model=lab-rerank&connection=lab");
+  await fillRequest(page, "plants", ["leaves"]);
+  await content(page).getByRole("button", { name: "Rerank documents" }).click();
   await expect(
     content(page).getByRole("table", { name: "Documents in the model's order" }).getByRole("row")
   ).toHaveCount(2);
@@ -134,6 +159,23 @@ test("Rerank runs on the connection and model the address names", async ({ page 
   await expect(
     content(page).getByRole("table", { name: "Documents in the model's order" })
   ).toHaveCount(0);
+  expect(api.errors).toEqual([]);
+});
+
+test("Rerank opens an older address that holds documents, ignores them, and takes them out", async ({
+  page,
+}) => {
+  const api = await installPlaygroundApi(page, {
+    models: { rerankers },
+    operations: { rerank: (body, route) => route.fulfill({ json: scoreInReverse(body) }) },
+  });
+  await page.goto(
+    "/playground/rerank?q=plants&doc=secret-leaves&doc-length=9999&model=mock-rerank"
+  );
+  await expect(page).not.toHaveURL(/doc=/);
+  await expect(page).toHaveURL(/q=plants/);
+  await expect(content(page).getByRole("textbox", { name: "Document 1" })).toHaveValue("");
+  expect(api.sent).toEqual([]);
   expect(api.errors).toEqual([]);
 });
 

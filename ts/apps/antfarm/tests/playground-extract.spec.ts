@@ -62,7 +62,7 @@ function answer(body: Body) {
   };
 }
 
-test("Extract marks the entities of a sample, filters them without a run, and keeps them in the address", async ({
+test("Extract marks the entities of a sample, filters them without a run, and keeps its choices in the address", async ({
   page,
 }) => {
   const api = await installPlaygroundApi(page, {
@@ -90,6 +90,10 @@ test("Extract marks the entities of a sample, filters them without a run, and ke
   });
   await expect(page).toHaveURL(/model=mock-extractor/);
   await expect(page).toHaveURL(/connection=local-inference/);
+  await expect(page).toHaveURL(/label=product/);
+  // The text stays in the form and its draft, never in the address.
+  expect(new URL(page.url()).searchParams.has("text")).toBe(false);
+  expect(page.url()).not.toContain("Cupertino");
 
   // The lowest confidence filters what is shown, and nothing is sent.
   const lowest = content(page).getByRole("spinbutton", { name: "Lowest confidence shown" });
@@ -112,8 +116,10 @@ test("Extract marks the entities of a sample, filters them without a run, and ke
   await content(page).getByRole("radio", { name: "Raw" }).click();
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText('"label"');
 
-  // Opening the address again runs the request again.
+  // Opening the address again shows the text from the draft, and it runs when asked.
   await page.reload();
+  await expect(content(page).getByRole("textbox", { name: "Text" })).toHaveValue(/Cupertino/);
+  await content(page).getByRole("button", { name: "Extract entities" }).click();
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText('"label"');
   expect(api.sent.length).toBeGreaterThan(1);
 
@@ -177,7 +183,9 @@ test("Extract keeps the last result under a failure and shows the server's messa
           : route.fulfill({ json: answer(body) }),
     },
   });
-  await page.goto("/playground/extract?text=Alice+met+Bob&label=person&model=mock-extractor");
+  await page.goto("/playground/extract?label=person&model=mock-extractor");
+  await content(page).getByRole("textbox", { name: "Text" }).fill("Alice met Bob");
+  await content(page).getByRole("button", { name: "Extract entities" }).click();
   const table = content(page).getByRole("table", { name: "Entities found" });
   await expect(table.getByRole("row")).toHaveCount(2);
 
@@ -210,7 +218,9 @@ test("Extract retries a busy model once without a word to the person", async ({ 
       },
     },
   });
-  await page.goto("/playground/extract?text=Alice+met+Bob&label=person&model=mock-extractor");
+  await page.goto("/playground/extract?label=person&model=mock-extractor");
+  await content(page).getByRole("textbox", { name: "Text" }).fill("Alice met Bob");
+  await content(page).getByRole("button", { name: "Extract entities" }).click();
   await expect(
     content(page).getByRole("table", { name: "Entities found" }).getByRole("row")
   ).toHaveCount(2);
@@ -224,7 +234,9 @@ test("Extract runs on the connection and model the address names", async ({ page
     lab: { extractors: [{ name: "lab-extractor", inputs: ["text"] }] },
     operations: { extract: (body, route) => route.fulfill({ json: answer(body) }) },
   });
-  await page.goto("/playground/extract?model=lab-extractor&connection=lab&text=Alice&label=person");
+  await page.goto("/playground/extract?model=lab-extractor&connection=lab&label=person");
+  await content(page).getByRole("textbox", { name: "Text" }).fill("Alice");
+  await content(page).getByRole("button", { name: "Extract entities" }).click();
   await expect(
     content(page).getByRole("table", { name: "Entities found" }).getByRole("row")
   ).toHaveCount(2);
@@ -236,6 +248,21 @@ test("Extract runs on the connection and model the address names", async ({ page
   await content(page).getByRole("combobox", { name: "Connection" }).click();
   await page.getByRole("option", { name: "Local inference" }).click();
   await expect(content(page).getByRole("table", { name: "Entities found" })).toHaveCount(0);
+  expect(api.errors).toEqual([]);
+});
+
+test("Extract opens an older address that holds the text, ignores it, and takes it out", async ({
+  page,
+}) => {
+  const api = await installPlaygroundApi(page, {
+    models: { extractors },
+    operations: { extract: (body, route) => route.fulfill({ json: answer(body) }) },
+  });
+  await page.goto("/playground/extract?text=Secret+Alice&label=person&model=mock-extractor");
+  await expect(page).not.toHaveURL(/text=/);
+  await expect(page).toHaveURL(/label=person/);
+  await expect(content(page).getByRole("textbox", { name: "Text" })).toHaveValue("");
+  expect(api.sent).toEqual([]);
   expect(api.errors).toEqual([]);
 });
 

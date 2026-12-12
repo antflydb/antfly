@@ -27,10 +27,27 @@ function leanAway(body: Record<string, unknown>, route: Route) {
   });
 }
 
+/** Fills in the query and the documents, a document to each field. */
+async function fillRequest(
+  page: Parameters<typeof content>[0],
+  query: string,
+  documents: string[]
+) {
+  await content(page).getByRole("textbox", { name: "Query" }).fill(query);
+  for (const [at, text] of documents.entries()) {
+    if (at > 0) await content(page).getByRole("button", { name: "Add document" }).click();
+    await content(page)
+      .getByRole("textbox", { name: `Document ${at + 1}` })
+      .fill(text);
+  }
+}
+
 const table = (page: Parameters<typeof content>[0]) =>
   content(page).getByRole("table", { name: "Documents by similarity to the query" });
 
-test("Embed ranks the sample by similarity and keeps it in the address", async ({ page }) => {
+test("Embed ranks the sample by similarity and keeps its choices in the address", async ({
+  page,
+}) => {
   const api = await installPlaygroundApi(page, {
     models: { embedders },
     operations: { embed: leanAway },
@@ -50,6 +67,9 @@ test("Embed ranks the sample by similarity and keeps it in the address", async (
   expect(api.sent[0]?.body.input).toHaveLength(7);
   await expect(page).toHaveURL(/model=mock-embed/);
   await expect(page).toHaveURL(/connection=local-inference/);
+  // The documents stay in the form and its draft, never in the address.
+  expect(new URL(page.url()).searchParams.has("doc")).toBe(false);
+  expect(page.url()).not.toContain("chlorophyll");
   await expect(content(page).getByRole("definition").filter({ hasText: /^3$/ })).toBeVisible();
 
   // The vectors, as sparklines that say what they draw, shown and hidden.
@@ -67,8 +87,11 @@ test("Embed ranks the sample by similarity and keeps it in the address", async (
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText('"embedding"');
   await expect(page).toHaveURL(/view=raw/);
 
-  // Opening the address again runs the request again.
+  // Opening the address again shows the request from the draft, and it runs when asked.
   await page.reload();
+  await expect(content(page).getByRole("textbox", { name: "Query" })).not.toHaveValue("");
+  await expect(content(page).getByRole("textbox", { name: "Document 6" })).not.toHaveValue("");
+  await content(page).getByRole("button", { name: "Embed documents" }).click();
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText('"embedding"');
   expect(api.sent.length).toBeGreaterThan(1);
   await content(page).getByRole("radio", { name: "Table" }).click();
@@ -93,7 +116,9 @@ test("Embed keeps the last result under a failure and shows the server's message
           : leanAway(body, route),
     },
   });
-  await page.goto("/playground/embed?q=plants&doc=leaves&doc=roots&model=mock-embed");
+  await page.goto("/playground/embed?model=mock-embed");
+  await fillRequest(page, "plants", ["leaves", "roots"]);
+  await content(page).getByRole("button", { name: "Embed documents" }).click();
   await expect(table(page).getByRole("row")).toHaveCount(3);
 
   state.fail = true;
@@ -113,7 +138,9 @@ test("Embed runs on the connection and model the address names", async ({ page }
     lab: { embedders: [{ name: "lab-embed", inputs: ["text"] }] },
     operations: { embed: leanAway },
   });
-  await page.goto("/playground/embed?model=lab-embed&connection=lab&q=plants&doc=leaves");
+  await page.goto("/playground/embed?model=lab-embed&connection=lab");
+  await fillRequest(page, "plants", ["leaves"]);
+  await content(page).getByRole("button", { name: "Embed documents" }).click();
   await expect(table(page).getByRole("row")).toHaveCount(2);
   expect(api.sent.map((sent) => [sent.connection, sent.body.model])).toEqual([
     ["lab", "lab-embed"],
@@ -123,6 +150,21 @@ test("Embed runs on the connection and model the address names", async ({ page }
   await content(page).getByRole("combobox", { name: "Connection" }).click();
   await page.getByRole("option", { name: "Local inference" }).click();
   await expect(table(page)).toHaveCount(0);
+  expect(api.errors).toEqual([]);
+});
+
+test("Embed opens an older address that holds documents, ignores them, and takes them out", async ({
+  page,
+}) => {
+  const api = await installPlaygroundApi(page, {
+    models: { embedders },
+    operations: { embed: leanAway },
+  });
+  await page.goto("/playground/embed?q=plants&doc=secret-leaves&doc-length=9999&model=mock-embed");
+  await expect(page).not.toHaveURL(/doc=/);
+  await expect(page).toHaveURL(/q=plants/);
+  await expect(content(page).getByRole("textbox", { name: "Document 1" })).toHaveValue("");
+  expect(api.sent).toEqual([]);
   expect(api.errors).toEqual([]);
 });
 

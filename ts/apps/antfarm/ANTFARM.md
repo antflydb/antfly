@@ -33,7 +33,10 @@ command palette all read. Every address is spelled in `src/lib/routes.ts`, with 
 addresses that lead elsewhere.
 
 A page keeps what it shows in its address: filters, sort, page, the chosen view, and a
-workbench's whole request. Loading or sharing the address shows the same page.
+workbench's choices: its operation, model, connection, sample, settings and a short query.
+Loading or sharing the address shows the same page. An address never holds a typed text, a
+document, a request written as JSON or anything uploaded; those stay in the form and its
+draft, and an address that holds one is opened without it and rewritten in place.
 
 ## Data
 

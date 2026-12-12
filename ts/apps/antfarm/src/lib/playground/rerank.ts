@@ -11,10 +11,8 @@ import { scoreShare } from "@/lib/explorers";
 import {
   MODEL_PARAM,
   type ModelRun,
-  readAddressTexts,
   type ToolFailureWords,
   timedRun,
-  writeAddressTexts,
 } from "@/lib/model-playground";
 import { PLAYGROUND } from "@/lib/routes";
 
@@ -89,43 +87,31 @@ export function rerankRequest(form: RerankForm): {
 
 // The address.
 
+/** Parameters an older address held the documents in. They are not read, and are taken out of the address. */
+export const RERANK_OLD_PARAMS = ["doc", "doc-length"];
+
+/** The address of a request: the query. The documents stay in the form and its draft. */
 export function rerankParams(form: RerankForm): URLSearchParams {
   const params = new URLSearchParams();
   params.set("q", form.query);
-  writeAddressTexts(
-    params,
-    "rerank",
-    "doc",
-    form.documents.map((document) => document.text).filter((text) => text.trim())
-  );
   return params;
 }
 
 /**
- * The request an address holds, or null when it holds none. An address whose
- * documents this browser does not hold whole is loaded into the form and is
- * not run.
+ * The request an address holds, with the documents of `held`, or null when it
+ * holds none. Without a form held it is null: the address alone is not a
+ * request. A held form with no documents gives the query to fill in the rest.
  */
-export function readRerankForm(params: URLSearchParams): RerankForm | null {
+export function readRerankForm(
+  params: URLSearchParams,
+  held: RerankForm | null
+): RerankForm | null {
   const query = params.get("q");
-  const { texts, whole } = readAddressTexts(params, "rerank", "doc");
-  if (!query || texts.length === 0 || !whole) return null;
+  if (!query || !held) return null;
   return {
     model: params.get(MODEL_PARAM) ?? "",
     query,
-    documents: texts.map((text) => rerankDocument(text)),
-  };
-}
-
-/** The form an address holds whose documents are only partly in it, to be checked and run again. */
-export function readPartialRerankForm(params: URLSearchParams): RerankForm | null {
-  const query = params.get("q");
-  const { texts, whole } = readAddressTexts(params, "rerank", "doc");
-  if (!query || whole) return null;
-  return {
-    model: params.get(MODEL_PARAM) ?? "",
-    query,
-    documents: texts.map((text) => rerankDocument(text)),
+    documents: held.documents,
   };
 }
 

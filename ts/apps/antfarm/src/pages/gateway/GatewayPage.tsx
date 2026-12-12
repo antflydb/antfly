@@ -16,22 +16,25 @@ import { useAddressForm } from "@/hooks/use-address-form";
 import { useAudioAddress, useGatewayCatalog, useGatewayRun } from "@/hooks/use-gateway";
 import { readView } from "@/lib/explorers";
 import {
+  DECISION_BATCH,
+  DECISION_IMAGE,
   decides,
   decidesImages,
-  decisionBatchSample,
-  decisionImageSample,
   defaultGatewayForm,
   formatBytes,
   GATEWAY_BEFORE,
   GATEWAY_DESCRIPTION,
   GATEWAY_EMPTY,
   GATEWAY_OFF,
+  GATEWAY_OLD_PARAMS,
   GATEWAY_OPERATIONS,
   GATEWAY_PATH,
   GATEWAY_SAMPLE_LINES,
   GATEWAY_VIEWS,
   type GatewayForm,
   type GatewayResponse,
+  gatewayDecisionSample,
+  gatewayDraft,
   gatewayEdited,
   gatewayErrorMessage,
   gatewayFailureData,
@@ -45,7 +48,7 @@ import {
   gatewaySummary,
   readGatewayForm,
 } from "@/lib/gateway";
-import { formatToolTime, MODEL_PARAM } from "@/lib/model-playground";
+import { clearDraft, formatToolTime, keepDraft, MODEL_PARAM } from "@/lib/model-playground";
 import { MODELS_PATH } from "@/lib/routes";
 
 const RUN = "Run request";
@@ -87,12 +90,20 @@ export function GatewayPage() {
   const [params] = useSearchParams();
   const address = useAddressForm<GatewayForm>({
     path: GATEWAY_PATH,
-    read: readGatewayForm,
+    read: (addressParams, held) => readGatewayForm(addressParams, held, models),
     write: gatewayAddress,
-    // A model the address names, such as one the Models page opens here, starts the form.
-    initial: () => defaultGatewayForm(params.get(MODEL_PARAM) ?? "", models),
+    // The draft kept for the model the address names starts the form. Without
+    // one, a model the address names, such as one the Models page opens here,
+    // starts it.
+    initial: () =>
+      gatewayDraft(params) ?? defaultGatewayForm(params.get(MODEL_PARAM) ?? "", models),
+    strip: GATEWAY_OLD_PARAMS,
   });
   const { form, setForm } = address;
+  // The request is kept as a draft in this browser, never in the address.
+  useEffect(() => {
+    keepDraft("gateway", form);
+  }, [form]);
   const selected = models.find((entry) => entry.id === form.model);
 
   // The list of models chooses the operation and the sample of a model the
@@ -122,7 +133,9 @@ export function GatewayPage() {
     const input = { operation: form.operation, body: current.body, model: form.model.trim() };
     const next = gatewayAddress(form);
     mine.current = next.toString();
-    if (address.submit(() => gateway.run(input), next)) gateway.run(input);
+    // The address takes the request's choices, and the request is sent from here.
+    address.submit(() => undefined, next);
+    gateway.run(input);
   };
 
   const chooseModel = useCallback(
@@ -142,23 +155,15 @@ export function GatewayPage() {
     if (decides(selected)) {
       if (decidesImages(selected)) {
         list.push({
-          name: "decisions with an image",
+          name: DECISION_IMAGE,
           description: "A question about a one-pixel image.",
-          onSelect: () =>
-            setForm((held) => ({
-              ...gatewayEdited(held, decisionImageSample()),
-              operation: "decisions",
-            })),
+          onSelect: () => setForm((held) => gatewayDecisionSample(held, DECISION_IMAGE, selected)),
         });
       }
       list.push({
-        name: "decisions in a batch",
+        name: DECISION_BATCH,
         description: "One question asked of two inputs, answered in order.",
-        onSelect: () =>
-          setForm((held) => ({
-            ...gatewayEdited(held, decisionBatchSample(selected)),
-            operation: "decisions",
-          })),
+        onSelect: () => setForm((held) => gatewayDecisionSample(held, DECISION_BATCH, selected)),
       });
     }
     return list;
@@ -185,6 +190,7 @@ export function GatewayPage() {
               onSelect: () => {
                 clear();
                 mine.current = "";
+                clearDraft("gateway");
                 address.reset();
                 // The reset form names no model, though the address it leaves did.
                 setForm(defaultGatewayForm("", models));

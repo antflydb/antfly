@@ -240,6 +240,9 @@ test("the chunking explorer finds documents, chunks the ones picked, and chunks 
   await expect(content(page).getByText("34 characters, about 9 tokens.")).toBeVisible();
   await text.press("ControlOrMeta+Enter");
   await expect(page).toHaveURL(/source=text/);
+  // The typed text stays in the form and its draft, never in the address.
+  expect(new URL(page.url()).searchParams.has("text")).toBe(false);
+  expect(page.url()).not.toContain("Bees");
   await content(page).getByRole("radio", { name: "Text", exact: true }).click();
   await expect(content(page).getByRole("list", { name: "Chunks of the text" })).toBeVisible();
   expect(api.inference.at(-1)?.body).toMatchObject({ input: "Ants build nests. Bees make honey." });

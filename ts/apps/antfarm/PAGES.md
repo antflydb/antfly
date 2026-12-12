@@ -544,8 +544,10 @@ them.
   The line beside the button says what running does with the request as it is: "This
   runs a semantic search on the documents the filters match."
 - **Address:** the request that was run: `q`, `index`, `text-index`, `fields`, `filter`,
-  `limit`, `offset`, `order`, `aggregations` and `trace`, or `request` for one written as
-  JSON; and the view (`view`). An address that holds a request runs it.
+  `limit`, `offset`, `order`, `aggregations` and `trace`, or `mode=json` for one written
+  as JSON, whose JSON is never held; and the view (`view`). An address that holds a
+  request of the form runs it. An address with `mode=json` opens the JSON editor and runs
+  nothing until "Run search". An older address that holds `request` opens without it.
 - **Result:** the facts of the run (Documents, as "10 of 41", the model that embedded the
   query of a semantic search, and the time), then the aggregations, the documents and
   the trace, one under another. Views: List, Table, Raw (the request as it is sent and
@@ -858,9 +860,12 @@ found", with the way back to Eval sets.
   retries the chunking. Typed text: "Chunk text". The text of a document is its text
   fields, or the whole document as JSON. Each text is chunked by one request.
 - **Address:** the request that was run: `q`, `index` and `documents`, or `key`, or
-  `source=text` and `text`; `model`, `target`, `overlap`, `separator`, `threshold` and
-  `chunks`; `step=chunk` and a `pick` for each document once documents were chunked; and
-  the view (`view`). An address that holds a request runs it.
+  `source=text`; `model`, `target`, `overlap`, `separator`, `threshold` and `chunks`;
+  `step=chunk` and a `pick` for each document once documents were chunked; and the view
+  (`view`). An address that holds a request of documents runs it. Typed text is never
+  held: it stays in the form and its draft, and an address with `source=text` loads the
+  settings and runs the text when asked. An older address that holds `text` opens without
+  it.
 - **Result bar:** Chunks, Model, Time, and Documents or the size of the text; "Copy
   chunks" copies the chunks of each text as JSON.
 - **Result:** after "Find documents", the documents found, each with its size. After a
@@ -1043,8 +1048,10 @@ address (`connection`), and the first connection that lists models is shown with
   a line on the chosen one's availability), Operation (chosen from the model's task until
   the person chooses one), the JSON request (the operation's sample until it is edited).
   `?model=` opens a model, as the Models page's "Open in Inference gateway" does. The
-  address keeps the operation and the request that was run, and opening it fills the form
-  without sending the request.
+  address keeps the operation (`op`), the model and the sample the request came from
+  (`sample`), and opening it fills the form without sending the request. The JSON request
+  is never held: an edited request stays in the form and its draft, and an older address
+  that holds `body` opens without it.
 - **Run:** "Run request".
 - **Result:** the response as a code block, shown as it arrives, or an audio player.
   Facts: model, time, request ID, size. At most 2 MiB of text and 64 MiB of audio.
@@ -1059,7 +1066,10 @@ address (`connection`), and the first connection that lists models is shown with
 
 Seven pages, each its own sidebar item. A playground page tries a model on text, documents,
 images or audio a person enters, and reads no table. A table's explorers try a model on
-that table's documents. The model and connection are kept in the address.
+that table's documents. The model, the connection, the settings and a query are kept in
+the address; a text, a document, a prompt, an image and audio never are. They stay in the
+form and its draft, so an address opened again loads the settings and runs the request
+when asked. An older address that holds a text, a document or a prompt opens without it.
 Extract keeps the lowest confidence shown (`lowest`) and Embed whether the vectors are shown
 (`vectors=hidden`) in the address beside the view, without a run.
 
