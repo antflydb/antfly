@@ -1531,6 +1531,14 @@ pub const RaftApplyStore = struct {
         );
     }
 
+    pub fn nextActiveSplitTransition(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, after: u64) !?metadata.SplitTransitionRecord {
+        return try self.projectionWithAllocator(?metadata.SplitTransitionRecord, alloc, .{ .kind = .next_active_split_transition, .group_id = group, .arg0 = after });
+    }
+
+    pub fn listShardPlacementIntents(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, shard: u64) ![]raft_reconciler.PlacementIntent {
+        return try self.projectionWithAllocator([]raft_reconciler.PlacementIntent, alloc, .{ .kind = .shard_placement_intents, .group_id = group, .arg0 = shard });
+    }
+
     pub fn listSplitTransitions(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) ![]metadata.SplitTransitionRecord {
         return try self.projectionWithAllocator([]metadata.SplitTransitionRecord, alloc, .{ .kind = .split_transitions, .group_id = group_id });
     }

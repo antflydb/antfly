@@ -594,6 +594,8 @@ pub const MetadataProjectionKind = enum(u32) {
     schema_validation_preflight = 82,
     verify_query_catalog_indexes = 83,
     catalog_table_definition = 84,
+    next_active_split_transition = 85,
+    shard_placement_intents = 86,
 };
 
 pub const MetadataHABindRequest = extern struct {

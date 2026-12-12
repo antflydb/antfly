@@ -3232,6 +3232,18 @@ pub fn metadataApplyStoreProjection(
                 break :blk storageOwnerStatusFromError(err);
             break :blk metadataProjectionJson(alloc, out_json, value);
         },
+        .next_active_split_transition => blk: {
+            const value = handle.store.nextActiveSplitTransition(alloc, request.group_id, request.arg0) catch |err|
+                break :blk storageOwnerStatusFromError(err);
+            defer if (value) |record| metadata_table_manager.freeSplitTransitionRecord(alloc, record);
+            break :blk metadataProjectionJson(alloc, out_json, value);
+        },
+        .shard_placement_intents => blk: {
+            const value = handle.store.listShardPlacementIntents(alloc, request.group_id, request.arg0) catch |err|
+                break :blk storageOwnerStatusFromError(err);
+            defer handle.store.freePlacementIntents(alloc, value);
+            break :blk metadataProjectionJson(alloc, out_json, value);
+        },
         .split_transitions => blk: {
             const value = handle.store.listSplitTransitions(alloc, request.group_id) catch |err|
                 break :blk storageOwnerStatusFromError(err);
