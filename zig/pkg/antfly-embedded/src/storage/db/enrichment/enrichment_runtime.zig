@@ -9120,7 +9120,7 @@ fn mediaPassInputDigest(runtime: *EnrichmentRuntime, request: enrichment_types.G
     boundary.required = true;
     boundary.execute = true;
     boundary.language = null;
-    boundary.diarize = false;
+    boundary.diarization = null;
     boundary.top_k = 5;
     const plan_config = try std.json.Stringify.valueAlloc(a, .{ .source_field = request.source_field, .source_template = request.source_template, .boundary = boundary, .policy = config.policy, .text = config.text, .audio = config.audio, .provider = config.provider, .api_url = config.api_url }, .{ .emit_null_optional_fields = false });
     hash.update(plan_config);
@@ -29474,6 +29474,7 @@ fn runtimeGeneratedTextSpansAlloc(alloc: Allocator, object: std.json.ObjectMap, 
             .end_ms = @intFromFloat(end_ms),
             .words = words,
             .speaker = runtimeGeneratedTextJsonStringField(item.object, "speaker"),
+            .speakers = try runtimeGeneratedTextJsonStringArrayFieldAlloc(scratch, item.object, "speakers"),
         };
         count += 1;
     }
@@ -29818,6 +29819,20 @@ fn parseRuntimeReaderRegionsAlloc(
 fn runtimeGeneratedTextJsonStringField(object: std.json.ObjectMap, field: []const u8) ?[]const u8 {
     const value = object.get(field) orelse return null;
     return if (value == .string) value.string else null;
+}
+
+/// Every speaker label of a `speakers` array field, for overlapping speech.
+fn runtimeGeneratedTextJsonStringArrayFieldAlloc(alloc: Allocator, object: std.json.ObjectMap, field: []const u8) ![]const []const u8 {
+    const value = object.get(field) orelse return &.{};
+    if (value != .array or value.array.items.len == 0) return &.{};
+    const out = try alloc.alloc([]const u8, value.array.items.len);
+    var count: usize = 0;
+    for (value.array.items) |item| {
+        if (item != .string) continue;
+        out[count] = item.string;
+        count += 1;
+    }
+    return out[0..count];
 }
 
 fn runtimeGeneratedTextJsonFloatField(object: std.json.ObjectMap, field: []const u8) ?f64 {
@@ -32514,7 +32529,7 @@ fn publishOrderedUnitChunksGenerationWithAllocator(runtime: *EnrichmentRuntime, 
             try chunkTextWithProviderForEnrichment(runtime, alloc, unit.text, config.chunker_json, runtime.config.chunk_provider)
         else
             try chunker_mod.chunkText(alloc, unit.text, config.chunk_size, config.chunk_overlap);
-        if (seeded_unit_chunks == null) document_extraction_mod.applyTranscriptTiming(unit, desired);
+        if (seeded_unit_chunks == null) try document_extraction_mod.applyTranscriptTiming(alloc, unit, desired);
     }
     const count = @max(input.previous.count, desired.len);
     if (count >= ordered_publication.max_mutations) return error.ResourceBudgetExceeded;
@@ -32557,7 +32572,7 @@ fn appendRuntimeDocumentUnitChunkWrites(
             try chunker_mod.chunkText(working_alloc, unit.text, entry.chunk_size, entry.chunk_overlap);
         defer chunker_mod.freeChunks(working_alloc, chunks);
         if (chunks.len == 0) continue;
-        if (seeded_unit_chunks == null) document_extraction_mod.applyTranscriptTiming(unit, chunks);
+        if (seeded_unit_chunks == null) try document_extraction_mod.applyTranscriptTiming(working_alloc, unit, chunks);
 
         const include_default_full_text = entry.full_text_index or
             try chunking_types_mod.parseHasFullTextIndexFromSlice(working_alloc, entry.chunker_json);
@@ -43743,7 +43758,7 @@ fn enrichmentConfigLessThan(_: void, lhs: types.EnrichmentConfig, rhs: types.Enr
     return std.mem.lessThan(u8, lhs.name, rhs.name);
 }
 
-fn enrichmentCatalogConfigHash(alloc: Allocator, index_manager: *const index_manager_mod.IndexManager) !u64 {
+fn enrichmentCatalogConfigHash(alloc: Allocator, index_manager: *index_manager_mod.IndexManager) !u64 {
     const configs = try index_manager.listEnrichmentsPublic(alloc);
     defer types.freeEnrichmentConfigs(alloc, configs);
     std.mem.sort(types.EnrichmentConfig, configs, {}, enrichmentConfigLessThan);
@@ -57467,10 +57482,10 @@ test "model aware media diarized repair receipts reuse source identities and det
     defer arena.deinit();
     const alloc = arena.allocator();
     const O = @import("inference_chunker").outputs;
-    const target = O.Target{ .name = "speech", .kind = .transcribe, .model = "whisper", .diarize = true };
+    const target = O.Target{ .name = "speech", .kind = .transcribe, .model = "whisper", .diarization = .{} };
     const primary: [64]u8 = @splat('a');
     const speaker: [64]u8 = @splat('b');
-    var receipt = O.Result{ .name = "speech", .kind = .transcribe, .model = "whisper", .required = true, .model_identity = &primary, .model_revision = &primary, .speaker_model_revision = &speaker, .recipe_id = "", .status = .complete, .speaker_scope = .source, .start_ns = 0, .end_ns = 1, .spans = &.{.{ .text = "hello", .start_ns = 0, .end_ns = 1, .speaker_index = 0 }} };
+    var receipt = O.Result{ .name = "speech", .kind = .transcribe, .model = "whisper", .required = true, .model_identity = &primary, .model_revision = &primary, .speaker_model_revision = &speaker, .recipe_id = "", .status = .complete, .start_ns = 0, .end_ns = 1, .spans = &.{.{ .text = "hello", .start_ns = 0, .end_ns = 1, .speaker = .{ .index = 0 } }} };
     const recipe = try target.receiptRecipeIdentity(alloc, receipt);
     receipt.recipe_id = &recipe;
     var metadata = @import("inference_chunker").types.ModelMetadata{ .descriptor = .{ .ordinal = 0, .input_tokens = 0, .coordinates = .{ .kind = .audio, .start_ns = 0, .end_ns = 1 } }, .inference_id = "plan:0", .source_fingerprint = "source", .source_version = "v1", .plan_id = "plan", .model = "whisper", .model_identity = &primary, .task_type = "TRANSCRIBE", .dimensions = 0, .policy = .{}, .outputs_json = try std.json.Stringify.valueAlloc(alloc, &[_]O.Result{receipt}, .{ .emit_null_optional_fields = false }) };
@@ -57480,9 +57495,10 @@ test "model aware media diarized repair receipts reuse source identities and det
     deployed.speaker_model_revision = &next_speaker;
     try std.testing.expect((try mediaRepairDecision(alloc, target, &metadata, deployed)).needed);
     var configured = target;
-    configured.diarization = .{ .similarity_threshold = 0.7 };
+    configured.diarization = .{ .max_speakers = 4 };
     try std.testing.expect((try mediaRepairDecision(alloc, configured, &metadata, receipt)).needed);
-    // Legacy local labels cannot satisfy a request for the new source scope.
+    // A receipt with no speaker-model revision at all cannot satisfy a
+    // request for diarization.
     var legacy = receipt;
     legacy.speaker_model_revision = null;
     const legacy_recipe = try target.recipeIdentity(alloc, legacy.model_identity, legacy.model_revision);

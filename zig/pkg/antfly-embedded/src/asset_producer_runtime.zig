@@ -1339,10 +1339,7 @@ pub const Runtime = struct {
                 break :blk .base64_payload;
             },
             .transcriber => blk: {
-                var parsed = try std.json.parseFromSlice(transcribing.Config, alloc, requests[0].config_json, .{
-                    .allocate = .alloc_always,
-                    .ignore_unknown_fields = true,
-                });
+                var parsed = try parseTranscriberConfigAlloc(alloc, requests[0].config_json);
                 defer parsed.deinit();
                 var resolved = if (parsed.value.model != null and (try inference_config.InferenceModelReference.parse(parsed.value.model.?)) != null)
                     try self.resolveTranscriberConfig(alloc, parsed.value)
@@ -1568,10 +1565,7 @@ pub const Runtime = struct {
                     local.read_images_with_context != null;
             },
             .transcriber => blk: {
-                var parsed = try std.json.parseFromSlice(transcribing.Config, alloc, request.config_json, .{
-                    .allocate = .alloc_always,
-                    .ignore_unknown_fields = true,
-                });
+                var parsed = try parseTranscriberConfigAlloc(alloc, request.config_json);
                 defer parsed.deinit();
                 const cfg = self.routedTranscriberConfig(parsed.value);
                 if (cfg.provider == .apple) break :blk false;
@@ -1772,7 +1766,7 @@ pub const Runtime = struct {
                 break :blk try self.readerCapabilities(alloc, cfg.value);
             },
             .transcriber => blk: {
-                var cfg = try std.json.parseFromSlice(transcribing.Config, alloc, requests[0].config_json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+                var cfg = try parseTranscriberConfigAlloc(alloc, requests[0].config_json);
                 defer cfg.deinit();
                 break :blk try self.transcriberCapabilities(alloc, cfg.value);
             },
@@ -3579,10 +3573,7 @@ pub const Runtime = struct {
             if (!std.mem.eql(u8, request.config_json, requests[0].config_json)) return error.BatchIncompatible;
         }
 
-        var cfg_parsed = try std.json.parseFromSlice(transcribing.Config, alloc, requests[0].config_json, .{
-            .allocate = .alloc_always,
-            .ignore_unknown_fields = true,
-        });
+        var cfg_parsed = try parseTranscriberConfigAlloc(alloc, requests[0].config_json);
         defer cfg_parsed.deinit();
         // Transport features are route-leased runtime facts, never trusted
         // from durable user configuration.
@@ -3617,7 +3608,7 @@ pub const Runtime = struct {
                 .url = inline_audio orelse request.source_text,
                 .language = cfg_parsed.value.language_code,
                 .timestamps = cfg_parsed.value.timestamps orelse true,
-                .diarization = cfg_parsed.value.diarization orelse false,
+                .diarization = transcribing.configDiarization(cfg_parsed.value),
             };
             var result = if (local.transcribe_audio_with_context) |transcribe_audio|
                 try managed_embedder.AntflyProviderBoundary.call(
@@ -5045,10 +5036,7 @@ pub const Runtime = struct {
     }
 
     fn transcribe(self: *Runtime, alloc: Allocator, request: asset_producer.Request) ![]u8 {
-        var cfg_parsed = try std.json.parseFromSlice(transcribing.Config, alloc, request.config_json, .{
-            .allocate = .alloc_always,
-            .ignore_unknown_fields = true,
-        });
+        var cfg_parsed = try parseTranscriberConfigAlloc(alloc, request.config_json);
         defer cfg_parsed.deinit();
         cfg_parsed.value.framed_attachments = false;
         cfg_parsed.value = self.routedTranscriberConfig(cfg_parsed.value);
@@ -5083,7 +5071,7 @@ pub const Runtime = struct {
                 .url = inline_audio orelse request.source_text,
                 .language = cfg_parsed.value.language_code,
                 .timestamps = cfg_parsed.value.timestamps orelse true,
-                .diarization = cfg_parsed.value.diarization orelse false,
+                .diarization = transcribing.configDiarization(cfg_parsed.value),
             };
             var result = if (local.transcribe_audio_with_context) |transcribe_audio|
                 try managed_embedder.AntflyProviderBoundary.call(
@@ -5159,7 +5147,7 @@ pub const Runtime = struct {
             .{
                 .url = request.source_text,
                 .timestamps = cfg_parsed.value.timestamps orelse true,
-                .diarization = cfg_parsed.value.diarization orelse false,
+                .diarization = transcribing.configDiarization(cfg_parsed.value),
             },
             .{
                 .credential_manager = self.googleCredentialManager(),
@@ -5649,6 +5637,11 @@ fn isLocalReaderProvider(provider: readers.Provider, url: ?[]const u8) bool {
 
 fn isLocalTranscriberProvider(provider: transcribing.Provider, url: ?[]const u8) bool {
     return provider == .antfly and url == null;
+}
+
+/// A transcriber's `transcribing.Config` from its stored producer JSON.
+fn parseTranscriberConfigAlloc(alloc: Allocator, config_json: []const u8) !std.json.Parsed(transcribing.Config) {
+    return std.json.parseFromSlice(transcribing.Config, alloc, config_json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
 }
 
 // Local callbacks retain their URL contract. Adapt caller-owned recordings at

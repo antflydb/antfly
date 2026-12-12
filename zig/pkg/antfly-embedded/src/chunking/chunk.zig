@@ -73,10 +73,14 @@ pub const Chunk = struct {
     end_offset: ?u32 = null,
     start_time_ms: ?f32 = null,
     end_time_ms: ?f32 = null,
-    /// Which speaker this chunk's audio belongs to, when the transcript was
-    /// diarized and the chunk does not straddle a turn. Stored as the index
-    /// the unit's transcript spans carry; the document field is its label.
+    /// The dominant speaker of this chunk, when the transcript was diarized
+    /// and exactly one person spoke in it. Stored as the index the unit's
+    /// transcript spans carry; the document field is its label.
     speaker_index: ?u8 = null,
+    /// Compact mask for the eight local speakers.
+    speakers: u8 = 0,
+    /// Owned when ordering matters or a provider uses indices beyond seven.
+    speaker_order: []const u8 = &.{},
     /// Owned exact phrase clocks and parent media selectors for transcript chunks.
     media_spans_json: ?[]const u8 = null,
     frame_index: ?u32 = null,
@@ -84,6 +88,7 @@ pub const Chunk = struct {
     metadata: ?*@import("inference_chunker").types.ModelMetadata = null,
 
     pub fn deinit(self: *Chunk, alloc: Allocator) void {
+        alloc.free(self.speaker_order);
         if (self.media_spans_json) |json| alloc.free(json);
         if (self.metadata) |metadata| metadata.deinit(alloc);
         if (self.text) |text| alloc.free(text);
@@ -255,6 +260,9 @@ pub fn appendArtifactFieldsWithProvenance(
         const label = std.fmt.bufPrint(&label_buf, "SPEAKER_{d:0>2}", .{index}) catch unreachable;
         try obj.put(alloc, try alloc.dupe(u8, "_speaker"), .{ .string = try alloc.dupe(u8, label) });
     }
+    if (chunk.speakers != 0 or chunk.speaker_order.len != 0) {
+        try obj.put(alloc, try alloc.dupe(u8, "_speakers"), .{ .array = try speakerLabelsJsonArray(alloc, chunk.speakers, chunk.speaker_order) });
+    }
     if (chunk.media_spans_json) |json| {
         var parsed_media = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
         defer parsed_media.deinit();
@@ -357,6 +365,9 @@ fn appendProvenanceFields(
         var label_buf: [16]u8 = undefined;
         const label = std.fmt.bufPrint(&label_buf, "SPEAKER_{d:0>2}", .{index}) catch unreachable;
         try putString(alloc, &provenance, "speaker", label);
+    }
+    if (chunk.speakers != 0 or chunk.speaker_order.len != 0) {
+        try provenance.put(alloc, try alloc.dupe(u8, "speakers"), .{ .array = try speakerLabelsJsonArray(alloc, chunk.speakers, chunk.speaker_order) });
     }
     try putString(alloc, &provenance, "source_field", source_field);
     try putString(alloc, &provenance, "offset_basis", switch (options.scope) {
@@ -530,6 +541,24 @@ fn putOwnedValue(alloc: Allocator, object: *std.json.ObjectMap, key: []const u8,
     const owned_key = try alloc.dupe(u8, key);
     errdefer alloc.free(owned_key);
     try object.put(alloc, owned_key, value);
+}
+
+fn speakerLabelsJsonArray(alloc: Allocator, bits: u256, order: []const u8) !std.json.Array {
+    var array = std.json.Array.init(alloc);
+    errdefer {
+        for (array.items) |item| freeJsonValue(alloc, item);
+        array.deinit();
+    }
+    var remaining = bits;
+    const count = if (order.len > 0) order.len else @popCount(bits);
+    try array.ensureTotalCapacity(count);
+    for (0..count) |i| {
+        const index: u8 = if (order.len > 0) order[i] else @intCast(@ctz(remaining));
+        if (order.len == 0) remaining &= remaining - 1;
+        const label = try std.fmt.allocPrint(alloc, "SPEAKER_{d:0>2}", .{index});
+        array.appendAssumeCapacity(.{ .string = label });
+    }
+    return array;
 }
 
 fn jsonFloatArrayAlloc(alloc: Allocator, values: []const f64) !std.json.Array {
@@ -964,6 +993,10 @@ pub fn appendTranscriptSpans(alloc: Allocator, object: *std.json.ObjectMap, span
             const label = std.fmt.bufPrint(&label_buf, "SPEAKER_{d:0>2}", .{speaker}) catch unreachable;
             try putString(alloc, &item, "speaker", label);
         }
+        const mask = if (comptime @hasDecl(@TypeOf(span), "speakerBits")) span.speakerBits() else span.speakers;
+        if (mask != 0) {
+            try item.put(alloc, try alloc.dupe(u8, "speakers"), .{ .array = try speakerLabelsJsonArray(alloc, mask, &.{}) });
+        }
         try selected.append(.{ .object = item });
     }
     const key = try alloc.dupe(u8, "transcript_spans");
@@ -976,7 +1009,7 @@ test "transcript chunk public provenance retains bounded timing and speakers" {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const Span = struct { char_start: u32, char_end: u32, start_ms: u64, end_ms: u64, speaker_index: ?u8 = null };
+    const Span = struct { char_start: u32, char_end: u32, start_ms: u64, end_ms: u64, speaker_index: ?u8 = null, speakers: u8 = 0 };
     const spans = [_]Span{
         .{ .char_start = 0, .char_end = 5, .start_ms = 100, .end_ms = 500, .speaker_index = 0 },
         .{ .char_start = 6, .char_end = 12, .start_ms = 600, .end_ms = 900, .speaker_index = 1 },
@@ -1003,7 +1036,7 @@ test "transcript chunk public provenance releases partial span allocations" {
             var object = std.json.ObjectMap.empty;
             defer freeJsonValue(alloc, .{ .object = object });
             try putOwnedValue(alloc, &object, "provenance", .{ .object = std.json.ObjectMap.empty });
-            const Span = struct { char_start: u32, char_end: u32, start_ms: u64, end_ms: u64, speaker_index: ?u8 = null };
+            const Span = struct { char_start: u32, char_end: u32, start_ms: u64, end_ms: u64, speaker_index: ?u8 = null, speakers: u8 = 0 };
             const spans = [_]Span{.{ .char_start = 0, .char_end = 5, .start_ms = 100, .end_ms = 500, .speaker_index = 0 }};
             try appendTranscriptSpans(alloc, &object, &spans, .{ .chunk_id = 0, .start_offset = 0, .end_offset = 5 });
         }

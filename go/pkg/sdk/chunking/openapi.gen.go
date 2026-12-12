@@ -201,21 +201,6 @@ func (e ChunkOutputResultKind) Valid() bool {
 	}
 }
 
-// Defines values for ChunkOutputResultSpeakerScope.
-const (
-	ChunkOutputResultSpeakerScopeSource ChunkOutputResultSpeakerScope = "source"
-)
-
-// Valid indicates whether the value is a known member of the ChunkOutputResultSpeakerScope enum.
-func (e ChunkOutputResultSpeakerScope) Valid() bool {
-	switch e {
-	case ChunkOutputResultSpeakerScopeSource:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for ChunkOutputResultStatus.
 const (
 	ChunkOutputResultStatusComplete ChunkOutputResultStatus = "complete"
@@ -365,13 +350,16 @@ type ChunkCoordinates struct {
 	// SelectedPictures Ordered selectors in the immutable source index, including repeated cadence selections.
 	SelectedPictures []int64 `json:"selected_pictures,omitempty,omitzero"`
 
-	// SpeakerIndex Source-scoped speaker of a chunk made with audio_speaker_turns; omitted for unassigned intervals.
-	SpeakerIndex *int  `json:"speaker_index,omitempty"`
-	StartByte    int64 `json:"start_byte,omitempty,omitzero"`
-	StartNs      int64 `json:"start_ns,omitempty,omitzero"`
-	StartSample  int64 `json:"start_sample,omitempty,omitzero"`
-	StartTick    int64 `json:"start_tick,omitempty,omitzero"`
-	Timescale    int64 `json:"timescale,omitempty,omitzero"`
+	// Speaker The one source-scoped speaker heard in a chunk made with audio_speaker_turns; omitted when nobody or several people spoke.
+	Speaker string `json:"speaker,omitempty,omitzero"`
+
+	// Speakers Every speaker heard in a chunk made with audio_speaker_turns, ordered by speaking time.
+	Speakers    []string `json:"speakers,omitempty,omitzero"`
+	StartByte   int64    `json:"start_byte,omitempty,omitzero"`
+	StartNs     int64    `json:"start_ns,omitempty,omitzero"`
+	StartSample int64    `json:"start_sample,omitempty,omitzero"`
+	StartTick   int64    `json:"start_tick,omitempty,omitzero"`
+	Timescale   int64    `json:"timescale,omitempty,omitzero"`
 }
 
 // ChunkCoordinatesKind defines model for ChunkCoordinates.Kind.
@@ -389,20 +377,6 @@ type ChunkDescriptor struct {
 	Id          string `json:"id"`
 	InputTokens int    `json:"input_tokens"`
 	Ordinal     int64  `json:"ordinal"`
-}
-
-// ChunkDiarizationConfig Source-wide online speaker clustering on a fixed 1.5 s grid with 3 s embedding windows. Identities are stable within a source and recipe. Silence and ambiguous voices remain unassigned. Analysis advances incrementally; admitted cached timelines and durable centroid/sample-position checkpoints are shared across matching outputs and continuations. Missing checkpoints reconstruct the required prefix deterministically.
-type ChunkDiarizationConfig struct {
-	AmbiguityMargin float32 `json:"ambiguity_margin,omitempty,omitzero"`
-	MaxSpeakers     int     `json:"max_speakers,omitempty,omitzero"`
-	MinRms          float32 `json:"min_rms,omitempty,omitzero"`
-
-	// Model Speaker ONNX registry reference; defaults to 3D-Speaker CAM++. For kind=diarize the target model selects the speaker model.
-	Model string `json:"model,omitempty,omitzero"`
-
-	// ModelIdentity Optional SHA-256 pin of the speaker ONNX file, including when paired with a transcription model.
-	ModelIdentity       string  `json:"model_identity,omitempty,omitzero"`
-	SimilarityThreshold float32 `json:"similarity_threshold,omitempty,omitzero"`
 }
 
 // ChunkEmbeddingContext defines model for ChunkEmbeddingContext.
@@ -593,17 +567,17 @@ type ChunkOutputResult struct {
 	Required bool                  `json:"required"`
 	Spans    []ChunkTranscriptSpan `json:"spans,omitempty,omitzero"`
 
-	// SpeakerModelRevision SHA-256 of the speaker ONNX bytes used for this output. Included in recipe identity for diarization and paired transcription or embedding boundaries.
+	// SpeakerModelRevision SHA-256 revision of the diarization model used for this output. Included in recipe identity for diarization and paired transcription or embedding boundaries.
 	SpeakerModelRevision string `json:"speaker_model_revision,omitempty,omitzero"`
 
-	// SpeakerScope Speaker indices are shared across all windows of this source and diarization recipe.
-	SpeakerScope ChunkOutputResultSpeakerScope `json:"speaker_scope,omitempty,omitzero"`
+	// SpeakerSpans Speech of each speaker in this window for kind=diarize, ordered by start then speaker. Spans may overlap; silence has no span. No transcript is required.
+	SpeakerSpans []ChunkSpeakerSpan `json:"speaker_spans,omitempty,omitzero"`
 
-	// SpeakerSpans Timed voice annotations for kind=diarize, including unassigned intervals. No transcript is required.
-	SpeakerSpans []ChunkSpeakerSpan      `json:"speaker_spans,omitempty,omitzero"`
-	StartNs      int64                   `json:"start_ns,omitempty,omitzero"`
-	Status       ChunkOutputResultStatus `json:"status"`
-	SubIndex     int                     `json:"sub_index"`
+	// SpeakersSaturated Every speaker slot of the diarizer has been used in this source so far; the recording may hold more voices than it can separate.
+	SpeakersSaturated bool                    `json:"speakers_saturated,omitempty,omitzero"`
+	StartNs           int64                   `json:"start_ns,omitempty,omitzero"`
+	Status            ChunkOutputResultStatus `json:"status"`
+	SubIndex          int                     `json:"sub_index"`
 
 	// Terminal True when the configured repair budget is exhausted.
 	Terminal bool `json:"terminal,omitempty,omitzero"`
@@ -612,20 +586,14 @@ type ChunkOutputResult struct {
 // ChunkOutputResultKind defines model for ChunkOutputResult.Kind.
 type ChunkOutputResultKind string
 
-// ChunkOutputResultSpeakerScope Speaker indices are shared across all windows of this source and diarization recipe.
-type ChunkOutputResultSpeakerScope string
-
 // ChunkOutputResultStatus defines model for ChunkOutputResult.Status.
 type ChunkOutputResultStatus string
 
 // ChunkOutputTarget defines model for ChunkOutputTarget.
 type ChunkOutputTarget struct {
-	// Diarization Source-wide online speaker clustering on a fixed 1.5 s grid with 3 s embedding windows. Identities are stable within a source and recipe. Silence and ambiguous voices remain unassigned. Analysis advances incrementally; admitted cached timelines and durable centroid/sample-position checkpoints are shared across matching outputs and continuations. Missing checkpoints reconstruct the required prefix deterministically.
-	Diarization ChunkDiarizationConfig `json:"diarization,omitempty,omitzero"`
-
-	// Diarize Convenience option on transcription outputs; enables source-wide diarization with the default speaker model.
-	Diarize    bool `json:"diarize,omitempty,omitzero"`
-	Dimensions int  `json:"dimensions,omitempty,omitzero"`
+	// Diarization Speaker diarization with a local end-to-end diarizer (default nvidia/Nemotron-3-Diarization). Its presence enables diarization; an empty object uses the defaults. Speakers are numbered SPEAKER_00, SPEAKER_01, ... in order of first appearance and are stable for the whole source. Overlapping speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged labels and speakers_saturated=true.
+	Diarization *DiarizationConfig `json:"diarization,omitempty"`
+	Dimensions  int                `json:"dimensions,omitempty,omitzero"`
 
 	// Execute False retains this model as a planning boundary while skipping its inference; used for independent output repairs.
 	Execute       bool                  `json:"execute,omitempty,omitzero"`
@@ -677,23 +645,38 @@ type ChunkSourceReferenceType string
 // ChunkSourceReferenceVersionKind Defaults to strong_etag. S3 version IDs require S3 sources; file_sha256 requires a local file URI.
 type ChunkSourceReferenceVersionKind string
 
-// ChunkSpeakerSpan defines model for ChunkSpeakerSpan.
+// ChunkSpeakerSpan One continuous stretch of one speaker's speech. Spans of different speakers may overlap.
 type ChunkSpeakerSpan struct {
 	EndNs int64 `json:"end_ns"`
 
-	// SpeakerIndex Source-scoped voice index in order of first appearance; absent for silence or ambiguous audio.
-	SpeakerIndex *int  `json:"speaker_index,omitempty"`
-	StartNs      int64 `json:"start_ns"`
+	// Speaker Source-scoped speaker in order of first appearance.
+	Speaker string `json:"speaker"`
+	StartNs int64  `json:"start_ns"`
 }
 
 // ChunkTranscriptSpan defines model for ChunkTranscriptSpan.
 type ChunkTranscriptSpan struct {
 	EndNs int64 `json:"end_ns"`
 
-	// SpeakerIndex Source-scoped when the output carries speaker_scope=source. Older receipts without that marker use sub-window-local numbering.
-	SpeakerIndex *int   `json:"speaker_index,omitempty"`
-	StartNs      int64  `json:"start_ns"`
-	Text         string `json:"text"`
+	// Speaker Dominant source-scoped speaker of the phrase; absent when no speaker was established.
+	Speaker string `json:"speaker,omitempty,omitzero"`
+
+	// Speakers Every speaker heard during the phrase, more than one for overlapping speech.
+	Speakers []string `json:"speakers,omitempty,omitzero"`
+	StartNs  int64    `json:"start_ns"`
+	Text     string   `json:"text"`
+}
+
+// DiarizationConfig Speaker diarization with a local end-to-end diarizer (default nvidia/Nemotron-3-Diarization). Its presence enables diarization; an empty object uses the defaults. Speakers are numbered SPEAKER_00, SPEAKER_01, ... in order of first appearance and are stable for the whole source. Overlapping speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged labels and speakers_saturated=true.
+type DiarizationConfig struct {
+	// MaxSpeakers Upper bound on distinct speakers. Defaults to the model's limit (8). Speech of further voices is attributed to the existing speakers.
+	MaxSpeakers int `json:"max_speakers,omitempty,omitzero"`
+
+	// Model Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization. For kind=diarize outputs the target model selects the diarizer.
+	Model string `json:"model,omitempty,omitzero"`
+
+	// ModelIdentity Optional SHA-256 pin of the diarization model revision.
+	ModelIdentity string `json:"model_identity,omitempty,omitzero"`
 }
 
 // InferenceAudioChunkConfig Audio chunking configuration for inference, including VAD options.
@@ -795,7 +778,7 @@ type MediaChunkPolicy struct {
 	// AudioSilenceMilli Absolute normalized PCM amplitude threshold in thousandths.
 	AudioSilenceMilli *int `json:"audio_silence_milli,omitempty"`
 
-	// AudioSpeakerTurns Split audio chunks at detected speaker transitions, additionally respecting the boundary model limits. Requires a diarization-enabled boundary target, zero overlap_ns and zero audio_pause_ns. The boundary diarization recipe participates in plan identity. Analysis runs even with execute=false because these boundaries depend on audio inference.
+	// AudioSpeakerTurns Close chunks at detected speaker transitions, within the boundary model's minimum and maximum window lengths. Applies to audio and to video windows (diarizing the soundtrack); silence between turns is not a transition. Requires a diarization-enabled boundary target, zero overlap_ns and zero audio_pause_ns. The boundary diarization recipe participates in plan identity. Analysis runs even with execute=false because these boundaries depend on audio inference.
 	AudioSpeakerTurns bool `json:"audio_speaker_turns,omitempty,omitzero"`
 	MaxFrames         int  `json:"max_frames,omitempty,omitzero"`
 
@@ -1118,119 +1101,121 @@ func (t *InferenceChunkRequest_Input) UnmarshalJSON(b []byte) error {
 // const string: with thousands of chunks the chained `+` fold is several
 // times slower for the Go compiler than parsing a slice literal.
 var swaggerSpec = []string{
-	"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",
+	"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",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

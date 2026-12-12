@@ -330,55 +330,37 @@ components:
           minimum: 1
         language:
           type: string
-        diarize:
-          type: boolean
-          default: false
-          description: Convenience option on transcription outputs; enables source-wide diarization with the default speaker model.
         diarization:
-          description: Speaker settings for diarize or transcribe outputs; also accepted on the selected audio embedding boundary with audio_speaker_turns=true.
-          $ref: '#/components/schemas/ChunkDiarizationConfig'
+          x-go-type-skip-optional-pointer: false
+          description: Speaker diarization for transcribe outputs, and settings for diarize outputs; also accepted on the selected audio embedding boundary with audio_speaker_turns=true. Present (even empty) enables diarization on a transcribe output.
+          $ref: '#/components/schemas/DiarizationConfig'
         top_k:
           type: integer
           minimum: 1
           maximum: 128
           default: 5
-    ChunkDiarizationConfig:
+    DiarizationConfig:
       type: object
-      description: Source-wide online speaker clustering on a fixed 1.5 s grid with 3 s embedding windows. Identities are stable within a source and recipe. Silence and ambiguous voices remain unassigned. Analysis advances incrementally; admitted cached timelines and durable centroid/sample-position checkpoints are shared across matching outputs and continuations. Missing checkpoints reconstruct the required prefix deterministically.
+      additionalProperties: false
+      description: Speaker diarization with a local end-to-end diarizer (default nvidia/Nemotron-3-Diarization). Its presence enables diarization; an empty object uses the defaults. Speakers are numbered SPEAKER_00, SPEAKER_01, ... in order of first appearance and are stable for the whole source. Overlapping speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged labels and speakers_saturated=true.
       properties:
         model:
           type: string
-          description: Speaker ONNX registry reference; defaults to 3D-Speaker CAM++. For kind=diarize the target model selects the speaker model.
+          minLength: 1
+          description: Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization. For kind=diarize outputs the target model selects the diarizer.
         model_identity:
           type: string
           pattern: '^[0-9a-f]{64}$'
-          description: Optional SHA-256 pin of the speaker ONNX file, including when paired with a transcription model.
-        similarity_threshold:
-          type: number
-          format: float
-          minimum: 0
-          maximum: 1
-          default: 0.45
-        ambiguity_margin:
-          type: number
-          format: float
-          minimum: 0
-          maximum: 1
-          default: 0.03
-        min_rms:
-          type: number
-          format: float
-          minimum: 0
-          maximum: 1
-          default: 0.01
+          description: Optional SHA-256 pin of the diarization model revision.
         max_speakers:
           type: integer
           minimum: 1
-          maximum: 64
-          default: 64
+          maximum: 8
+          description: Upper bound on distinct speakers. Defaults to the model's limit (8). Speech of further voices is attributed to the existing speakers.
     ChunkSpeakerSpan:
       type: object
-      required: [start_ns, end_ns]
+      required: [start_ns, end_ns, speaker]
+      description: One continuous stretch of one speaker's speech. Spans of different speakers may overlap.
       properties:
         start_ns:
           type: integer
@@ -386,11 +368,10 @@ components:
         end_ns:
           type: integer
           format: int64
-        speaker_index:
-          type: integer
-          x-go-type-skip-optional-pointer: false
-          minimum: 0
-          description: Source-scoped voice index in order of first appearance; absent for silence or ambiguous audio.
+        speaker:
+          type: string
+          pattern: '^SPEAKER_[0-9]{2}$'
+          description: Source-scoped speaker in order of first appearance.
     ChunkTranscriptSpan:
       type: object
       required: [text, start_ns, end_ns]
@@ -403,11 +384,17 @@ components:
         end_ns:
           type: integer
           format: int64
-        speaker_index:
-          type: integer
-          x-go-type-skip-optional-pointer: false
-          minimum: 0
-          description: Source-scoped when the output carries speaker_scope=source. Older receipts without that marker use sub-window-local numbering.
+        speaker:
+          type: string
+          pattern: '^SPEAKER_[0-9]{2}$'
+          description: Dominant source-scoped speaker of the phrase; absent when no speaker was established.
+        speakers:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            pattern: '^SPEAKER_[0-9]{2}$'
+          description: Every speaker heard during the phrase, more than one for overlapping speech.
     ChunkOutputLabel:
       type: object
       required: [label, score]
@@ -424,16 +411,15 @@ components:
         speaker_model_revision:
           type: string
           pattern: '^[0-9a-f]{64}$'
-          description: SHA-256 of the speaker ONNX bytes used for this output. Included in recipe identity for diarization and paired transcription or embedding boundaries.
-        speaker_scope:
-          type: string
-          enum: [source]
-          description: Speaker indices are shared across all windows of this source and diarization recipe.
+          description: SHA-256 revision of the diarization model used for this output. Included in recipe identity for diarization and paired transcription or embedding boundaries.
         speaker_spans:
           type: array
           items:
             $ref: '#/components/schemas/ChunkSpeakerSpan'
-          description: Timed voice annotations for kind=diarize, including unassigned intervals. No transcript is required.
+          description: Speech of each speaker in this window for kind=diarize, ordered by start then speaker. Spans may overlap; silence has no span. No transcript is required.
+        speakers_saturated:
+          type: boolean
+          description: Every speaker slot of the diarizer has been used in this source so far; the recording may hold more voices than it can separate.
         name:
           type: string
         kind:
@@ -592,7 +578,7 @@ components:
         audio_speaker_turns:
           type: boolean
           default: false
-          description: Split audio chunks at detected speaker transitions, additionally respecting the boundary model limits. Requires a diarization-enabled boundary target, zero overlap_ns and zero audio_pause_ns. The boundary diarization recipe participates in plan identity. Analysis runs even with execute=false because these boundaries depend on audio inference.
+          description: Close chunks at detected speaker transitions, within the boundary model's minimum and maximum window lengths. Applies to audio and to video windows (diarizing the soundtrack); silence between turns is not a transition. Requires a diarization-enabled boundary target, zero overlap_ns and zero audio_pause_ns. The boundary diarization recipe participates in plan identity. Analysis runs even with execute=false because these boundaries depend on audio inference.
         audio_pause_ns:
           type: integer
           format: int64
@@ -616,11 +602,17 @@ components:
       required: [kind]
       description: Original-source coordinates; time intervals are half-open integer nanoseconds and text spans are UTF-8 byte offsets.
       properties:
-        speaker_index:
-          type: integer
-          x-go-type-skip-optional-pointer: false
-          minimum: 0
-          description: Source-scoped speaker of a chunk made with audio_speaker_turns; omitted for unassigned intervals.
+        speaker:
+          type: string
+          pattern: '^SPEAKER_[0-9]{2}$'
+          description: The one source-scoped speaker heard in a chunk made with audio_speaker_turns; omitted when nobody or several people spoke.
+        speakers:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            pattern: '^SPEAKER_[0-9]{2}$'
+          description: Every speaker heard in a chunk made with audio_speaker_turns, ordered by speaking time.
         kind:
           type: string
           enum: [text, pdf, image, gif, audio, video]

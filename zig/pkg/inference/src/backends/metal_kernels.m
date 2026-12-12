@@ -21105,24 +21105,25 @@ static NSString *antfly_metal_shader_source(void) {
            // tile-codegen:begin convolution.direct.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_conv1d_f32(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_conv1d_f32_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.batch * p.out_channels * p.out_time * 1u;\n"
-           "    if (gid >= total) return;\n"
+           "    if (gid >= total || p.groups == 0u) return;\n"
            "    uint ox = gid % 1u;\n"
            "    uint tmp = gid / 1u;\n"
            "    uint oy = tmp % p.out_time;\n"
            "    tmp /= p.out_time;\n"
            "    uint oc = tmp % p.out_channels;\n"
            "    uint b = tmp / p.out_channels;\n"
-           "    uint in_per_group = p.in_channels / 1u;\n"
-           "    uint group = 0u;\n"
+           "    uint in_per_group = p.in_channels / p.groups;\n"
+           "    uint out_per_group = p.out_channels / p.groups;\n"
+           "    uint group = oc / out_per_group;\n"
            "\n"
            "    float acc = p.has_bias != 0u ? bias[oc] : 0.0f;\n"
            "    for (uint ig = 0; ig < in_per_group; ++ig) {\n"
            "        uint ic = group * in_per_group + ig;\n"
            "        for (uint ky = 0; ky < p.kernel_size; ++ky) {\n"
-           "            int iy = (int)(oy * p.stride + ky) - (int)p.padding;\n"
+           "            int iy = (int)(oy * p.stride + ky * p.dilation) - (int)p.padding;\n"
            "            if (iy < 0 || (uint)iy >= p.time_steps) continue;\n"
            "            for (uint kx = 0; kx < 1u; ++kx) {\n"
-           "                int ix = (int)(ox * 1u + kx) - (int)0u;\n"
+           "                int ix = (int)(ox * 1u + kx * 1u) - (int)0u;\n"
            "                if (ix < 0 || (uint)ix >= 1u) continue;\n"
            "                uint x_idx = ((b * p.in_channels + ic) * p.time_steps + (uint)iy) * 1u + (uint)ix;\n"
            "                uint w_idx = (((oc * in_per_group + ig) * p.kernel_size + ky) * 1u) + kx;\n"
@@ -21232,10 +21233,10 @@ static NSString *antfly_metal_shader_source(void) {
            "    for (uint ig = 0; ig < in_per_group; ++ig) {\n"
            "        uint ic = group * in_per_group + ig;\n"
            "        for (uint ky = 0; ky < p.kernel_h; ++ky) {\n"
-           "            int iy = (int)(oy * p.stride_h + ky) - (int)p.padding_h;\n"
+           "            int iy = (int)(oy * p.stride_h + ky * p.dilation_h) - (int)p.padding_h;\n"
            "            if (iy < 0 || (uint)iy >= p.height) continue;\n"
            "            for (uint kx = 0; kx < p.kernel_w; ++kx) {\n"
-           "                int ix = (int)(ox * p.stride_w + kx) - (int)p.padding_w;\n"
+           "                int ix = (int)(ox * p.stride_w + kx * p.dilation_w) - (int)p.padding_w;\n"
            "                if (ix < 0 || (uint)ix >= p.width) continue;\n"
            "                uint x_idx = ((b * p.in_channels + ic) * p.height + (uint)iy) * p.width + (uint)ix;\n"
            "                uint w_idx = (((oc * in_per_group + ig) * p.kernel_h + ky) * p.kernel_w) + kx;\n"
@@ -66411,6 +66412,8 @@ int antfly_metal_decode_runtime_conv1d_f32_device(
     size_t kernel_size,
     size_t stride,
     size_t padding,
+    size_t dilation,
+    size_t groups,
     size_t out_time,
     uint32_t has_bias,
     void *output_handle,
@@ -66419,16 +66422,18 @@ int antfly_metal_decode_runtime_conv1d_f32_device(
     if (runtime == NULL || input_handle == NULL || weight_handle == NULL || output_handle == NULL) return -1;
     if (runtime->conv1d_f32_pipeline == nil) return -2;
     if (has_bias != 0u && bias_handle == NULL) return -3;
-    if (batch == 0 || in_channels == 0 || out_channels == 0 || time_steps == 0 || kernel_size == 0 || stride == 0 || out_time == 0) return -4;
-    if (batch > UINT32_MAX || in_channels > UINT32_MAX || out_channels > UINT32_MAX || time_steps > UINT32_MAX || kernel_size > UINT32_MAX || stride > UINT32_MAX || padding > UINT32_MAX || out_time > UINT32_MAX) return -5;
-    if (batch > SIZE_MAX / in_channels || batch * in_channels > SIZE_MAX / time_steps || out_channels > SIZE_MAX / in_channels || out_channels * in_channels > SIZE_MAX / kernel_size || batch > SIZE_MAX / out_channels || batch * out_channels > SIZE_MAX / out_time) return -6;
+    if (batch == 0 || in_channels == 0 || out_channels == 0 || time_steps == 0 || kernel_size == 0 || stride == 0 || dilation == 0 || groups == 0 || out_time == 0) return -4;
+    if (in_channels % groups != 0 || out_channels % groups != 0) return -4;
+    if (batch > UINT32_MAX || in_channels > UINT32_MAX || out_channels > UINT32_MAX || time_steps > UINT32_MAX || kernel_size > UINT32_MAX || stride > UINT32_MAX || padding > UINT32_MAX || dilation > UINT32_MAX || groups > UINT32_MAX || out_time > UINT32_MAX) return -5;
+    const size_t ic_per_group = in_channels / groups;
+    if (batch > SIZE_MAX / in_channels || batch * in_channels > SIZE_MAX / time_steps || out_channels > SIZE_MAX / ic_per_group || out_channels * ic_per_group > SIZE_MAX / kernel_size || batch > SIZE_MAX / out_channels || batch * out_channels > SIZE_MAX / out_time) return -6;
     @autoreleasepool {
         id<MTLBuffer> input_buffer = (__bridge id<MTLBuffer>)input_handle;
         id<MTLBuffer> weight_buffer = (__bridge id<MTLBuffer>)weight_handle;
         id<MTLBuffer> bias_buffer = bias_handle == NULL ? nil : (__bridge id<MTLBuffer>)bias_handle;
         id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
         const size_t input_bytes = batch * in_channels * time_steps * sizeof(float);
-        const size_t weight_bytes = out_channels * in_channels * kernel_size * sizeof(float);
+        const size_t weight_bytes = out_channels * ic_per_group * kernel_size * sizeof(float);
         const size_t total = batch * out_channels * out_time;
         if (total > UINT32_MAX) return -7;
         if (input_offset + input_bytes > input_buffer.length || weight_offset + weight_bytes > weight_buffer.length || output_offset + total * sizeof(float) > output_buffer.length) return -8;
@@ -66436,7 +66441,7 @@ int antfly_metal_decode_runtime_conv1d_f32_device(
         antfly_metal_conv1d_f32_params params = {
             .batch = (uint32_t)batch, .in_channels = (uint32_t)in_channels, .out_channels = (uint32_t)out_channels, .time_steps = (uint32_t)time_steps,
             .kernel_size = (uint32_t)kernel_size, .stride = (uint32_t)stride, .padding = (uint32_t)padding, .out_time = (uint32_t)out_time,
-            .has_bias = has_bias, .reserved0 = 0, .reserved1 = 0, .reserved2 = 0,
+            .has_bias = has_bias, .dilation = (uint32_t)dilation, .groups = (uint32_t)groups, .reserved2 = 0,
         };
         bool frame_owned = true;
         id<MTLCommandBuffer> command_buffer = antfly_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
@@ -66529,6 +66534,8 @@ int antfly_metal_decode_runtime_conv2d_f32_device(
     size_t padding_h,
     size_t padding_w,
     size_t groups,
+    size_t dilation_h,
+    size_t dilation_w,
     size_t out_h,
     size_t out_w,
     uint32_t has_bias,
@@ -66538,9 +66545,9 @@ int antfly_metal_decode_runtime_conv2d_f32_device(
     if (runtime == NULL || input_handle == NULL || weight_handle == NULL || output_handle == NULL) return -1;
     if (runtime->conv2d_f32_pipeline == nil) return -2;
     if (has_bias != 0u && bias_handle == NULL) return -3;
-    if (batch == 0 || in_channels == 0 || out_channels == 0 || height == 0 || width == 0 || kernel_h == 0 || kernel_w == 0 || stride_h == 0 || stride_w == 0 || groups == 0 || out_h == 0 || out_w == 0) return -4;
+    if (batch == 0 || in_channels == 0 || out_channels == 0 || height == 0 || width == 0 || kernel_h == 0 || kernel_w == 0 || stride_h == 0 || stride_w == 0 || groups == 0 || dilation_h == 0 || dilation_w == 0 || out_h == 0 || out_w == 0) return -4;
     if (in_channels % groups != 0 || out_channels % groups != 0) return -5;
-    if (batch > UINT32_MAX || in_channels > UINT32_MAX || out_channels > UINT32_MAX || height > UINT32_MAX || width > UINT32_MAX || kernel_h > UINT32_MAX || kernel_w > UINT32_MAX || stride_h > UINT32_MAX || stride_w > UINT32_MAX || padding_h > UINT32_MAX || padding_w > UINT32_MAX || groups > UINT32_MAX || out_h > UINT32_MAX || out_w > UINT32_MAX) return -6;
+    if (batch > UINT32_MAX || in_channels > UINT32_MAX || out_channels > UINT32_MAX || height > UINT32_MAX || width > UINT32_MAX || kernel_h > UINT32_MAX || kernel_w > UINT32_MAX || stride_h > UINT32_MAX || stride_w > UINT32_MAX || padding_h > UINT32_MAX || padding_w > UINT32_MAX || groups > UINT32_MAX || dilation_h > UINT32_MAX || dilation_w > UINT32_MAX || out_h > UINT32_MAX || out_w > UINT32_MAX) return -6;
     const size_t ic_per_group = in_channels / groups;
     if (batch > SIZE_MAX / in_channels || batch * in_channels > SIZE_MAX / height || batch * in_channels * height > SIZE_MAX / width) return -7;
     if (out_channels > SIZE_MAX / ic_per_group || out_channels * ic_per_group > SIZE_MAX / kernel_h || out_channels * ic_per_group * kernel_h > SIZE_MAX / kernel_w) return -8;
@@ -66559,14 +66566,14 @@ int antfly_metal_decode_runtime_conv2d_f32_device(
         antfly_metal_conv2d_f32_params params = {
             .batch = (uint32_t)batch, .in_channels = (uint32_t)in_channels, .out_channels = (uint32_t)out_channels, .height = (uint32_t)height, .width = (uint32_t)width,
             .kernel_h = (uint32_t)kernel_h, .kernel_w = (uint32_t)kernel_w, .stride_h = (uint32_t)stride_h, .stride_w = (uint32_t)stride_w, .padding_h = (uint32_t)padding_h, .padding_w = (uint32_t)padding_w,
-            .groups = (uint32_t)groups, .out_h = (uint32_t)out_h, .out_w = (uint32_t)out_w, .has_bias = has_bias, .reserved0 = 0,
+            .groups = (uint32_t)groups, .out_h = (uint32_t)out_h, .out_w = (uint32_t)out_w, .has_bias = has_bias, .dilation_h = (uint32_t)dilation_h, .dilation_w = (uint32_t)dilation_w,
         };
         bool frame_owned = true;
         id<MTLCommandBuffer> command_buffer = antfly_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
         if (command_buffer == nil) return -13;
         id<MTLComputeCommandEncoder> encoder = antfly_metal_tracked_compute_command_encoder(command_buffer);
         if (encoder == nil) return -14;
-        const bool tiled = runtime->audio_conv_tiled_pipeline != nil && in_channels >= 16 && in_channels <= UINT32_MAX/9 && groups==1 && kernel_h==3 && kernel_w==3 && stride_h==2 && stride_w==2 && padding_h==1 && padding_w==1 && height<=INT32_MAX-2 && width<=INT32_MAX-2 && !antfly_metal_env_flag_enabled(getenv("ANTFLY_EMBEDDINGGEMMA2_METAL_DIRECT_CONV"));
+        const bool tiled = runtime->audio_conv_tiled_pipeline != nil && in_channels >= 16 && in_channels <= UINT32_MAX/9 && groups==1 && kernel_h==3 && kernel_w==3 && stride_h==2 && stride_w==2 && padding_h==1 && padding_w==1 && dilation_h==1 && dilation_w==1 && height<=INT32_MAX-2 && width<=INT32_MAX-2 && !antfly_metal_env_flag_enabled(getenv("ANTFLY_EMBEDDINGGEMMA2_METAL_DIRECT_CONV"));
         const bool matrix = tiled && runtime->audio_conv_matrix_pipeline != nil && runtime->audio_conv_matrix_pipeline.threadExecutionWidth==32 && runtime->audio_conv_matrix_pipeline.maxTotalThreadsPerThreadgroup>=128 && !antfly_metal_env_flag_enabled(getenv("ANTFLY_EMBEDDINGGEMMA2_METAL_TILED_CONV"));
         antfly_metal_set_compute_pipeline(encoder, (matrix ? runtime->audio_conv_matrix_pipeline : tiled ? runtime->audio_conv_tiled_pipeline : runtime->conv2d_f32_pipeline));
         antfly_metal_bind_four_buffers(encoder, input_buffer, input_offset, weight_buffer, weight_offset, bias_buffer, bias_offset, output_buffer, output_offset, &params, sizeof(params));

@@ -277,7 +277,7 @@
         imports.gpu_matmul_transb(cols2, weight2, proj2, 6, 2, 9);
         imports.gpu_add_broadcast(proj2, bias2, biased2, 12, 12, 2);
         imports.gpu_gelu(biased2, act2, 12);
-        imports.gpu_modern_op(act2, 0, transposed, 12, 5, 2, 3, 0, 0, 0);
+        runCopy(gpu, act2, transposed, 0, [2, 2, 3], [6, 1, 2]);
         if ((globalThis.__antflyInferenceDownloadCount ?? 0) !== downloadsBefore) throw new Error('convolution stem downloaded an intermediate');
         const first = geluReference(conv1dReference(input, w1, b1, 2, 2, 3, 5, 1, false));
         const expected = geluReference(conv1dReference(first, w2, b2, 2, 3, 2, 5, 2, true));
@@ -295,6 +295,179 @@
       imports.gpu_download(id, scratchPtr, len * Float32Array.BYTES_PER_ELEMENT);
       await gpu.flush();
       return readF32(scratchPtr, len);
+    }
+
+    function relativeAttentionReference(qU, qV, k, v, r, frames, heads, dim, scale) {
+      const stride = heads * dim;
+      const result = new Array(frames * stride);
+      for (let query = 0; query < frames; query++) {
+        for (let head = 0; head < heads; head++) {
+          const scores = new Float64Array(frames);
+          const qBase = query * stride + head * dim;
+          let maximum = -Infinity;
+          for (let key = 0; key < frames; key++) {
+            let content = 0, position = 0;
+            const kBase = key * stride + head * dim;
+            const rBase = (frames - 1 + key - query) * stride + head * dim;
+            for (let d = 0; d < dim; d++) {
+              content += qU[qBase + d] * k[kBase + d];
+              position += qV[qBase + d] * r[rBase + d];
+            }
+            scores[key] = content * scale + position * scale;
+            maximum = Math.max(maximum, scores[key]);
+          }
+          let sum = 0;
+          for (let key = 0; key < frames; key++) {
+            scores[key] = Math.exp(scores[key] - maximum);
+            sum += scores[key];
+          }
+          for (let d = 0; d < dim; d++) {
+            let value = 0;
+            for (let key = 0; key < frames; key++) value += scores[key] * v[key * stride + head * dim + d];
+            result[qBase + d] = value / sum;
+          }
+        }
+      }
+      return result;
+    }
+
+    async function runParakeetRelativeAttention(gpu, imports) {
+      for (const [frames, heads, dim, worker] of [
+        [1, 2, 64, false], [3, 2, 128, true], [17, 3, 128, false],
+        [35, 2, 64, true],
+      ]) {
+        const ids = [];
+        try {
+          const size = frames * heads * dim;
+          const qU = Float32Array.from({ length: size }, (_, i) => ((i * 13 + 5) % 37 - 18) / 16);
+          const qV = Float32Array.from({ length: size }, (_, i) => ((i * 7 + 3) % 43 - 21) / 32);
+          const k = Float32Array.from({ length: size }, (_, i) => ((i * 17 + 1) % 47 - 23) / 16);
+          const v = Float32Array.from({ length: size }, (_, i) => ((i * 5 + 9) % 53 - 26) / 32);
+          const r = Float32Array.from({ length: (2 * frames - 1) * heads * dim }, (_, i) =>
+            ((i * 19 + 11) % 59 - 29) / 16 + Math.floor(i / (heads * dim)) / 32);
+          for (const values of [qU, qV, k, v, r]) ids.push(await uploadF32(gpu, imports, values));
+          const out = gpu.createBuffer(size * 4);
+          ids.push(out);
+          const scale = Math.fround(0.37);
+          if (worker) {
+            await gpu.handleWorkerCommand({
+              cmd: 'relative_attention', qContent: ids[0], qPosition: ids[1], k: ids[2],
+              v: ids[3], positions: ids[4], out, seqLen: frames, heads, headDim: dim, scale,
+            }, new SharedArrayBuffer(64));
+          } else {
+            imports.gpu_relative_attention(...ids, frames, heads, dim, scale);
+          }
+          expectClose(`relative attention T${frames}/H${heads}/D${dim}${worker ? ' worker' : ''}`,
+            await downloadF32(gpu, imports, out, size),
+            relativeAttentionReference(qU, qV, k, v, r, frames, heads, dim, scale));
+        } finally {
+          for (const id of ids) gpu.freeBuffer(id);
+        }
+      }
+    }
+
+    function conv2dNchwReference(input, weight, bias, p) {
+      const { batch, inChannels, outChannels, height, width, kernelH, kernelW,
+        strideH, strideW, padH, padW, groups, outH, outW } = p;
+      const result = new Array(batch * outChannels * outH * outW);
+      const inGroup = inChannels / groups, outGroup = outChannels / groups;
+      for (let b = 0; b < batch; b++) for (let oc = 0; oc < outChannels; oc++) {
+        for (let oy = 0; oy < outH; oy++) for (let ox = 0; ox < outW; ox++) {
+          let sum = 0;
+          for (let ic = 0; ic < inGroup; ic++) {
+            const channel = Math.floor(oc / outGroup) * inGroup + ic;
+            for (let ky = 0; ky < kernelH; ky++) for (let kx = 0; kx < kernelW; kx++) {
+              const iy = oy * strideH + ky - padH, ix = ox * strideW + kx - padW;
+              if (iy >= 0 && iy < height && ix >= 0 && ix < width) {
+                sum += input[((b * inChannels + channel) * height + iy) * width + ix]
+                  * weight[((oc * inGroup + ic) * kernelH + ky) * kernelW + kx];
+              }
+            }
+          }
+          result[((b * outChannels + oc) * outH + oy) * outW + ox] = sum + (bias ? bias[oc] : 0);
+        }
+      }
+      return result;
+    }
+
+    async function runParakeetConv2d(gpu, imports) {
+      // First stem layer, ragged regular/grouped tiles, spatial and temporal
+      // depthwise, and pointwise K/channel tails all retain NCHW storage.
+      const cases = [
+        ['first layer', 1, 1, 256, 9, 11, 3, 3, 2, 2, 1, 1, 1, true, false],
+        ['regular', 2, 3, 5, 5, 7, 3, 2, 2, 1, 1, 0, 1, true, true],
+        ['grouped', 2, 6, 10, 7, 5, 3, 3, 2, 1, 1, 2, 2, false, false],
+        ['depthwise', 2, 5, 5, 5, 7, 3, 3, 2, 1, 1, 1, 5, true, true],
+        ['temporal depthwise', 1, 1024, 1024, 17, 1, 9, 1, 1, 1, 4, 0, 1024, false, false],
+        ['pointwise', 2, 19, 21, 3, 5, 1, 1, 1, 1, 0, 0, 1, true, true],
+      ];
+      for (const [name, batch, inChannels, outChannels, height, width, kernelH,
+        kernelW, strideH, strideW, padH, padW, groups, hasBias, worker] of cases) {
+        const ids = [];
+        try {
+          const outH = Math.floor((height + 2 * padH - kernelH) / strideH) + 1;
+          const outW = Math.floor((width + 2 * padW - kernelW) / strideW) + 1;
+          const p = { batch, inChannels, outChannels, height, width, kernelH, kernelW,
+            strideH, strideW, padH, padW, groups, outH, outW };
+          const input = Float32Array.from({ length: batch * inChannels * height * width }, (_, i) => ((i * 7 + 3) % 37 - 18) / 16);
+          const weight = Float32Array.from({ length: outChannels * (inChannels / groups) * kernelH * kernelW }, (_, i) => ((i * 13 + 9) % 43 - 21) / 32);
+          const bias = hasBias ? Float32Array.from({ length: outChannels }, (_, i) => (i % 11 - 5) / 16) : null;
+          const x = await uploadF32(gpu, imports, input); ids.push(x);
+          const w = await uploadF32(gpu, imports, weight); ids.push(w);
+          // The generated convolution always adds a bias; zeros stand in for none.
+          const biasId = await uploadF32(gpu, imports, bias ?? new Float32Array(outChannels)); ids.push(biasId);
+          const size = batch * outChannels * outH * outW;
+          const out = gpu.createBuffer(size * 4); ids.push(out);
+          const params = [batch, inChannels, outChannels, groups, height, width, outH, outW, kernelH, kernelW, strideH, strideW, padH, padW, 0, 0];
+          const grid = [Math.ceil(size / 256), 1, 1];
+          if (worker) {
+            await gpu.handleWorkerCommand({ type: 'gpu', cmd: 'kernel', name: 'tile_conv2d', buffers: [x, w, biasId, out], params, groups: grid },
+              new SharedArrayBuffer(64));
+          } else {
+            gpu._runKernel('tile_conv2d', [x, w, biasId, out], Uint32Array.from(params), grid);
+          }
+          expectClose(`NCHW convolution ${name}${worker ? ' worker' : ''}`,
+            await downloadF32(gpu, imports, out, size), conv2dNchwReference(input, weight, bias, p));
+        } finally {
+          for (const id of ids) gpu.freeBuffer(id);
+        }
+      }
+    }
+
+    async function runParakeetElementwise(gpu, imports) {
+      const ids = [];
+      try {
+        const dim = 7, rows = 3;
+        const values = Float32Array.from({ length: rows * dim * 2 }, (_, i) => ((i * 7) % 29 - 14) / 4);
+        const input = await uploadF32(gpu, imports, values); ids.push(input);
+        const out = gpu.createBuffer(values.length * 4); ids.push(out);
+        gpu._runKernel('tile_glu_rows', [input, out], Uint32Array.from([rows, dim, 0, 0]), [1, 1, 1]);
+        const glu = Array.from({ length: rows * dim }, (_, i) => {
+          const source = Math.floor(i / dim) * 2 * dim + i % dim;
+          return values[source] * (1 / (1 + Math.exp(-values[source + dim])));
+        });
+        expectClose('GLU distinct row gates', await downloadF32(gpu, imports, out, glu.length), glu);
+        gpu._runKernel('tile_silu', [input, out], Uint32Array.from([values.length, 1, 0, 0]), [1, 1, 1]);
+        expectClose('SiLU', await downloadF32(gpu, imports, out, values.length),
+          Array.from(values, x => x / (1 + Math.exp(-x))));
+        gpu._runKernel('tile_scale', [input, out], Uint32Array.from([values.length, 1, f32Bits(0.5), 0]), [1, 1, 1]);
+        expectClose('scalar multiply', await downloadF32(gpu, imports, out, values.length),
+          Array.from(values, x => x * 0.5));
+        const batch = 2, channels = 3, time = 5, width = 2;
+        const source = Float32Array.from({ length: batch * channels * time * width }, (_, i) => i - 17);
+        const transposeInput = await uploadF32(gpu, imports, source); ids.push(transposeInput);
+        const transposeOut = gpu.createBuffer(source.length * 4); ids.push(transposeOut);
+        runCopy(gpu, transposeInput, transposeOut, 0, [batch, time, channels, width], [channels * time * width, width, time * width, 1]);
+        const expected = [];
+        for (let b = 0; b < batch; b++) for (let t = 0; t < time; t++) {
+          for (let c = 0; c < channels; c++) for (let w = 0; w < width; w++) {
+            expected.push(source[((b * channels + c) * time + t) * width + w]);
+          }
+        }
+        expectClose('NCHW to NTCW transpose', await downloadF32(gpu, imports, transposeOut, expected.length), expected, 0);
+      } finally {
+        for (const id of ids) gpu.freeBuffer(id);
+      }
     }
 
     async function runAttention(gpu, imports, name) {
@@ -496,53 +669,34 @@
       gpu.freeBuffer(outId);
     }
 
-    async function runSoftmax(gpu, imports, name, fnName, input, rows, dim, expected) {
+    // Generated row kernel: one workgroup per row.
+    async function runRows(gpu, imports, kernel, input, rows, dim, expected) {
       const inputId = await uploadF32(gpu, imports, input);
       const outId = gpu.createBuffer(expected.length * Float32Array.BYTES_PER_ELEMENT);
-      imports[fnName](inputId, outId, rows, dim);
-      expectClose(name, await downloadF32(gpu, imports, outId, expected.length), expected);
+      gpu._runKernel(kernel, [inputId, outId], [rows, dim, 0, 0], [rows, 1, 1]);
+      expectClose(kernel, await downloadF32(gpu, imports, outId, expected.length), expected);
       gpu.freeBuffer(inputId);
       gpu.freeBuffer(outId);
     }
 
-    async function runReduce(gpu, imports, name, fnName, input, rows, dim, expected) {
-      const inputId = await uploadF32(gpu, imports, input);
-      const outId = gpu.createBuffer(expected.length * Float32Array.BYTES_PER_ELEMENT);
-      imports[fnName](inputId, outId, rows, dim);
-      expectClose(name, await downloadF32(gpu, imports, outId, expected.length), expected);
-      gpu.freeBuffer(inputId);
-      gpu.freeBuffer(outId);
+    // Generated strided copy: out[i] = x[offset + sum(index_axis * stride_axis)]
+    // over the output shape (rank up to 6, leading axes padded with 1).
+    function runCopy(gpu, inputId, outId, offset, shape, strides) {
+      const pad = (values, fill) => [...Array(6 - values.length).fill(fill), ...values, 0, 0];
+      const len = shape.reduce((a, b) => a * b, 1);
+      gpu._runKernel('tile_copy', [inputId, outId], [len, offset, 0, 0, ...pad(shape, 1), ...pad(strides, 0)], [Math.ceil(len / 256), 1, 1]);
     }
 
-    async function runGeneralReduce(gpu, imports, name, fnName, input, expected, params) {
+    // Reductions over non-trailing axes: permute the reduced axes last with
+    // the generated copy, then reduce rows (as kernelReduce does).
+    async function runPermutedReduce(gpu, imports, kernel, input, shape, strides, rows, dim, expected) {
       const inputId = await uploadF32(gpu, imports, input);
+      const permutedId = gpu.createBuffer(input.length * Float32Array.BYTES_PER_ELEMENT);
       const outId = gpu.createBuffer(expected.length * Float32Array.BYTES_PER_ELEMENT);
-      const ptrBase = 8192;
-      writeU32(ptrBase, params.inputShape);
-      writeU32(ptrBase + 32, params.outShape);
-      writeU32(ptrBase + 64, params.reduced);
-      writeU32(ptrBase + 96, params.inStrides);
-      writeU32(ptrBase + 128, params.outStrides);
-      writeU32(ptrBase + 160, params.keptAxes);
-      writeU32(ptrBase + 192, params.reducedAxes);
-      imports[fnName](
-        inputId,
-        outId,
-        expected.length,
-        params.reduceCount,
-        params.inRank,
-        params.outRank,
-        ptrBase,
-        ptrBase + 32,
-        ptrBase + 64,
-        ptrBase + 96,
-        ptrBase + 128,
-        ptrBase + 160,
-        ptrBase + 192,
-      );
-      expectClose(name, await downloadF32(gpu, imports, outId, expected.length), expected);
-      gpu.freeBuffer(inputId);
-      gpu.freeBuffer(outId);
+      runCopy(gpu, inputId, permutedId, 0, shape, strides);
+      gpu._runKernel(kernel, [permutedId, outId], [rows, dim, 0, 0], [rows, 1, 1]);
+      expectClose(`${kernel} permuted`, await downloadF32(gpu, imports, outId, expected.length), expected);
+      for (const id of [inputId, permutedId, outId]) gpu.freeBuffer(id);
     }
 
     async function runBroadcast(gpu, imports) {
@@ -557,14 +711,8 @@
       ];
       const inputId = await uploadF32(gpu, imports, input);
       const outId = gpu.createBuffer(expected.length * Float32Array.BYTES_PER_ELEMENT);
-      const ptrBase = 4096;
-      writeU32(ptrBase, [2, 3, 4, 1, 1, 1, 1, 1]);
-      writeU32(ptrBase + 32, [1, 1, 4, 1, 1, 1, 1, 1]);
-      writeU32(ptrBase + 64, [0, 1, 2, 0, 0, 0, 0, 0]);
-      writeU32(ptrBase + 96, [12, 4, 1, 1, 1, 1, 1, 1]);
-      writeU32(ptrBase + 128, [4, 4, 1, 1, 1, 1, 1, 1]);
-      imports.gpu_broadcast_in_dim(inputId, outId, expected.length, 3, 3, ptrBase, ptrBase + 32, ptrBase + 64, ptrBase + 96, ptrBase + 128);
-      expectClose('broadcast_in_dim', await downloadF32(gpu, imports, outId, expected.length), expected);
+      runCopy(gpu, inputId, outId, 0, [2, 3, 4], [0, 0, 1]);
+      expectClose('broadcast copy', await downloadF32(gpu, imports, outId, expected.length), expected);
       gpu.freeBuffer(inputId);
       gpu.freeBuffer(outId);
     }
@@ -613,7 +761,7 @@
       imports.gpu_gelu(normId, geluId, len);
       imports.gpu_matmul_transb(geluId, projWeightId, projId, rows, hidden, hidden);
       imports.gpu_add(projId, xId, residId, len);
-      imports.gpu_softmax(residId, softmaxId, rows, hidden);
+      gpu._runKernel('tile_softmax', [residId, softmaxId], [rows, hidden, 0, 0], [rows, 1, 1]);
       imports.gpu_matmul_transb(softmaxId, outWeightId, outId, rows, hidden, hidden);
       if ((globalThis.__antflyInferenceDownloadCount ?? 0) !== downloadsBefore) {
         throw new Error('resident transformer block downloaded before final output');
@@ -702,42 +850,22 @@
         await runUnary(gpu, imports, 'erf', 'gpu_erf', [-1, -0.5, 0.5, 1], [-0.8427006897, -0.5205000163, 0.5205000163, 0.8427006897], 2e-4);
 
         const softmaxInput = [1, 2, 3, 4, -1, 0, 1, 2];
-        await runSoftmax(gpu, imports, 'softmax', 'gpu_softmax', softmaxInput, 2, 4, softmaxReference(softmaxInput, 2, 4));
-        await runSoftmax(gpu, imports, 'log_softmax', 'gpu_log_softmax', softmaxInput, 2, 4, logSoftmaxReference(softmaxInput, 2, 4));
-        await runReduce(gpu, imports, 'reduce_sum_last_dim', 'gpu_reduce_sum_last_dim', softmaxInput, 2, 4, [10, 2]);
-        await runReduce(gpu, imports, 'reduce_max_last_dim', 'gpu_reduce_max_last_dim', softmaxInput, 2, 4, [4, 2]);
-        await runReduce(gpu, imports, 'reduce_mean_last_dim', 'gpu_reduce_mean_last_dim', softmaxInput, 2, 4, [2.5, 0.5]);
+        await runRows(gpu, imports, 'tile_softmax', softmaxInput, 2, 4, softmaxReference(softmaxInput, 2, 4));
+        await runRows(gpu, imports, 'tile_log_softmax', softmaxInput, 2, 4, logSoftmaxReference(softmaxInput, 2, 4));
+        await runRows(gpu, imports, 'tile_row_sum', softmaxInput, 2, 4, [10, 2]);
+        await runRows(gpu, imports, 'tile_row_max', softmaxInput, 2, 4, [4, 2]);
+        await runRows(gpu, imports, 'tile_row_mean', softmaxInput, 2, 4, [2.5, 0.5]);
         const reduceInput3d = Array.from({ length: 24 }, (_, i) => i + 1);
-        const reduceAxis1Params = {
-          reduceCount: 3,
-          inRank: 3,
-          outRank: 2,
-          inputShape: [2, 3, 4, 1, 1, 1, 1, 1],
-          outShape: [2, 4, 1, 1, 1, 1, 1, 1],
-          reduced: [0, 1, 0, 0, 0, 0, 0, 0],
-          inStrides: [12, 4, 1, 1, 1, 1, 1, 1],
-          outStrides: [4, 1, 1, 1, 1, 1, 1, 1],
-          keptAxes: [0, 2, 0, 0, 0, 0, 0, 0],
-          reducedAxes: [1, 0, 0, 0, 0, 0, 0, 0],
-        };
-        await runGeneralReduce(gpu, imports, 'reduce_sum_axis1', 'gpu_reduce_sum', reduceInput3d, [15, 18, 21, 24, 51, 54, 57, 60], reduceAxis1Params);
-        await runGeneralReduce(gpu, imports, 'reduce_max_axis1', 'gpu_reduce_max', reduceInput3d, [9, 10, 11, 12, 21, 22, 23, 24], reduceAxis1Params);
-        const reduceAxes02Params = {
-          reduceCount: 8,
-          inRank: 3,
-          outRank: 1,
-          inputShape: [2, 3, 4, 1, 1, 1, 1, 1],
-          outShape: [3, 1, 1, 1, 1, 1, 1, 1],
-          reduced: [1, 0, 1, 0, 0, 0, 0, 0],
-          inStrides: [12, 4, 1, 1, 1, 1, 1, 1],
-          outStrides: [1, 1, 1, 1, 1, 1, 1, 1],
-          keptAxes: [1, 0, 0, 0, 0, 0, 0, 0],
-          reducedAxes: [0, 2, 0, 0, 0, 0, 0, 0],
-        };
-        await runGeneralReduce(gpu, imports, 'reduce_mean_axes02', 'gpu_reduce_mean', reduceInput3d, [8.5, 12.5, 16.5], reduceAxes02Params);
+        // [2, 3, 4] reduced over axis 1 and over axes 0 and 2.
+        await runPermutedReduce(gpu, imports, 'tile_row_sum', reduceInput3d, [2, 4, 3], [12, 1, 4], 8, 3, [15, 18, 21, 24, 51, 54, 57, 60]);
+        await runPermutedReduce(gpu, imports, 'tile_row_max', reduceInput3d, [2, 4, 3], [12, 1, 4], 8, 3, [9, 10, 11, 12, 21, 22, 23, 24]);
+        await runPermutedReduce(gpu, imports, 'tile_row_mean', reduceInput3d, [3, 2, 4], [4, 12, 1], 3, 8, [8.5, 12.5, 16.5]);
         await runBroadcast(gpu, imports);
         await runResidentTransformerBlock(gpu, imports);
         await runConvolutionStem(gpu, imports);
+        await runParakeetRelativeAttention(gpu, imports);
+        await runParakeetConv2d(gpu, imports);
+        await runParakeetElementwise(gpu, imports);
 
         log('RESULT: PASS');
         document.body.dataset.result = 'PASS';

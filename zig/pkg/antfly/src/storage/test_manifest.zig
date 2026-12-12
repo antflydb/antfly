@@ -729,6 +729,7 @@ test {
     _ = @import("antfly_local_sources").storage_row_heap_scope;
     _ = @import("antfly_local_sources").storage_transaction_decision_owner;
     _ = @import("antfly_local_sources").storage_db_enrichment_media_output;
+    _ = @import("antfly_local_sources").storage_db_enrichment_speaker_times;
 }
 
 test {

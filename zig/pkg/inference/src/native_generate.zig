@@ -10376,7 +10376,7 @@ test "native generate admits target draft transients beside residency and shrink
         var chunk = try memory.reserveGptGenerationAtLargestChunk(&budget, &components, 256, 1, 256);
         try std.testing.expectEqual(@as(usize, 256), chunk);
         {
-            var lease = try acquireCliGenerationResources(&manager, session, session, &components, limits, 256, 1, &chunk, &budget, media_bytes);
+            var lease = try acquireCliGenerationResources(&manager, session, session, &components, limits, 256, 1, &chunk, &budget, .{ .host_scratch_bytes = media_bytes });
             defer lease.release();
             try std.testing.expectEqual(@as(usize, 32), chunk);
             try std.testing.expectEqual(media_bytes + 2 * small.scratchTotalBytes(), budget.scratchTotalBytes());
@@ -10386,7 +10386,7 @@ test "native generate admits target draft transients beside residency and shrink
         var extra = try manager.admitHostPreflight(small.hostTotalBytes());
         defer extra.release();
         const before = manager.currentAdmissionAmounts();
-        try std.testing.expectError(error.ResourceTemporarilyUnavailable, acquireCliGenerationResources(&manager, session, session, &components, limits, 256, 1, &chunk, &budget, media_bytes));
+        try std.testing.expectError(error.ResourceTemporarilyUnavailable, acquireCliGenerationResources(&manager, session, session, &components, limits, 256, 1, &chunk, &budget, .{ .host_scratch_bytes = media_bytes }));
         try std.testing.expectEqualDeep(before, manager.currentAdmissionAmounts());
     }
 }

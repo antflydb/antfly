@@ -36,6 +36,12 @@ pub const max_ttl_seconds: u32 = 3600;
 
 const ns_per_s: u64 = std.time.ns_per_s;
 
+/// Live speaker labelling owned by a session; opaque to the registry.
+pub const Speakers = struct {
+    context: *anyopaque,
+    destroy: *const fn (context: *anyopaque) void,
+};
+
 pub const CreateParams = struct {
     id: [id_len]u8,
     model: []const u8,
@@ -43,6 +49,8 @@ pub const CreateParams = struct {
     parakeet_revision: ?[32]u8 = null,
     streaming: streaming.Config = .{},
     ttl_seconds: u32 = default_ttl_seconds,
+    /// Owned by the entry from a successful create on.
+    speakers: ?Speakers = null,
     now_wall_s: i64,
     now_mono_ns: u64,
     /// Io used to wake event streams of entries retired during the sweep.
@@ -90,6 +98,7 @@ pub const Entry = struct {
     /// destroyed by whoever drops the last reference.
     watchers: u32 = 0,
     closed: bool = false,
+    speakers: ?Speakers = null,
 
     pub fn expiresAt(self: *const Entry) i64 {
         const idle_base_s: i64 = @intCast((self.last_used_mono_ns -| self.created_mono_ns) / ns_per_s);
@@ -116,6 +125,7 @@ pub const Entry = struct {
     }
 
     fn destroy(self: *Entry, allocator: std.mem.Allocator) void {
+        if (self.speakers) |speakers| speakers.destroy(speakers.context);
         self.session.deinit();
         for (self.pending.items) |*event| event.deinit(allocator);
         self.pending.deinit(allocator);
@@ -181,6 +191,7 @@ pub const Registry = struct {
             .language = language,
             .prompt = prompt,
             .parakeet_revision = params.parakeet_revision,
+            .speakers = params.speakers,
             .session = session,
             .ttl_ns = @as(u64, params.ttl_seconds) * ns_per_s,
             .created_wall_s = params.now_wall_s,
@@ -276,6 +287,16 @@ pub const Registry = struct {
         entry.published_stats = stats;
         entry.in_use = false;
         entry.last_used_mono_ns = now_mono_ns;
+    }
+
+    /// Retire a busy session without making it available to another
+    /// append in between. The caller gives up its acquisition.
+    pub fn discard(self: *Registry, entry: *Entry, io: std.Io) void {
+        self.lock();
+        defer self.mutex.unlock();
+        std.debug.assert(entry.in_use);
+        _ = self.entries.remove(&entry.id);
+        self.retireLocked(entry, io);
     }
 
     pub fn remove(self: *Registry, id: []const u8, io: std.Io) error{ SessionNotFound, SessionBusy }!void {
@@ -727,4 +748,18 @@ test "registry keeps a watched entry alive until the last watcher leaves" {
     try std.testing.expect(!(try registry.drain(watched, &drained)).alive);
     registry.unwatch(watched);
     try std.testing.expectEqual(@as(usize, 0), registry.closed.items.len);
+}
+
+test "transcription session with a failed diarization step retires while watched" {
+    const a = std.testing.allocator;
+    var registry = Registry.init(a);
+    defer registry.deinit();
+    var created = try registry.create(a, .{ .id = testId(7), .model = "m", .now_wall_s = 0, .now_mono_ns = 0, .io = std.testing.io });
+    defer created.deinit(a);
+    const watched = try registry.watch(&created.id);
+    defer registry.unwatch(watched);
+    const entry = try registry.acquire(&created.id, 0, std.testing.io);
+    registry.discard(entry, std.testing.io);
+    try std.testing.expect(watched.closed);
+    try std.testing.expectError(error.SessionNotFound, registry.acquire(&created.id, 0, std.testing.io));
 }

@@ -749,6 +749,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "streamed full text projection reuses analyzed text across OCR proof revisions",
         "artifact seed extractor evidence is declared for row and envelope imports",
         "db artifact seed stores extractor provenance as user declared without inference",
+        "db artifact seeds accept extracted units with pages, transcripts and unit-scoped chunks",
         "document reader provenance marker is installed only for the v10 catalog floor",
         "partial OCR recovery keeps the producer of retained text",
         "whole OCR recovery attributes the accepted bytes of each crop",
