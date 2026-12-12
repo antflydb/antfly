@@ -1503,9 +1503,19 @@ pub const Store = struct {
         const reclaim_end = if (profile_open) time.monotonicNs() else 0;
         try result.configureLocationCache();
         try result.configureDirectory();
-        if (profile_open) std.log.info("source_vector_open_profile blocks={} receipt={} block_open_ns={} inventory_ns={} reclaim_ns={} directory_ns={}", .{
-            result.opened.readers.len, has_receipt, blocks_end -| start, inventory_end -| blocks_end, reclaim_end -| inventory_end, time.monotonicNs() -| reclaim_end,
-        });
+        if (profile_open) {
+            const directory_end = time.monotonicNs();
+            var compact_blocks: usize = 0;
+            var compact_bytes: u64 = 0;
+            for (result.opened.readers) |reader| {
+                if (reader.compact.len == 0) continue;
+                compact_blocks += 1;
+                compact_bytes += reader.compact.len;
+            }
+            std.log.info("source_vector_open_profile blocks={} receipt={} block_open_ns={} inventory_ns={} reclaim_ns={} directory_ns={} compact_blocks={} compact_bytes={}", .{
+                result.opened.readers.len, has_receipt, blocks_end -| start, inventory_end -| blocks_end, reclaim_end -| inventory_end, directory_end -| reclaim_end, compact_blocks, compact_bytes,
+            });
+        }
         return result;
     }
 
