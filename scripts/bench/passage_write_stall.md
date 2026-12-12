@@ -2131,3 +2131,37 @@ and reject a claimed treatment effect if no advice was issued. Compare
 cold and warm ordered results with the frozen 4-bit reference and scoped
 exhaustive overlap. Include preparation time, wave and slowest-caller
 latency, bytes and peak RSS. These switches are test-only.
+
+### Selective verification of mapped v5 text segments
+
+`ANTFLY_EXPERIMENT_MAPPED_TEXT_PAGES=1` opts newly opened local file
+mappings into page verification. Segment metadata and the page-checksum
+directory are checked on open. Ordinal lookups and cursors, scoped inverted
+readers and scoped typed values verify the 64 KiB pages they access,
+including partial pages and pages shared across sections. A query can
+therefore detect corruption in neighboring bytes on its page. A distant
+untouched page is outside the guarantee for that query.
+
+The reader owns one validation byte per page and eight independent
+checksum gates. Concurrent users of the same immutable generation share
+successful and failed checks. Validation uses the process-wide mapped
+read-ahead budget. Unrestricted section access retains the section CRC.
+V4 falls back to whole sections. Native and remote capabilities retain
+their own validation paths. No on-disk conversion is required.
+
+For an explicit integrity scan, pin a v5 mapped reader and call
+`SegmentReader.checkMappedIntegrity(allocator)`. This reopens metadata,
+checks every payload page with fresh validation state and checks the
+section CRCs. Call it outside the timed request path. The scan has no
+background schedule and does not repair or replace a damaged file.
+
+Run the `mapped v5` Zig tests for corrupt touched and untouched pages,
+the full scan, generation isolation and v4 fallback. In the frozen DB
+fixture keep `ANTFLY_BENCH_TEXT_CRC_HINTS=1` fixed in both arms, leave
+posting grouping off, and toggle only the mapped page experiment. The
+`passage_text_pages` counter reports successful entries into the checksum
+hash routine, including attempts on corrupt pages. Require nonzero cold
+activity, no revalidation in an identical warm wave, and compare ordered
+results, device requests, bytes and memory. Count metadata/open I/O
+separately. The selective path may cost more when an access touches
+nearly every page of many small sections.
