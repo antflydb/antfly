@@ -8835,7 +8835,8 @@ test "retained split matrix native lookup benchmark" {
     defer source.deinit();
     refs.external_payloads = &source;
     const prefetch_mode = if (std.c.getenv("ANTFLY_BENCH_SPLIT_PREFETCH")) |raw| std.mem.span(raw) else "";
-    const series = std.mem.eql(u8, prefetch_mode, "series");
+    const share_series = std.mem.eql(u8, prefetch_mode, "share_series");
+    const series = share_series or std.mem.eql(u8, prefetch_mode, "series");
     const wide_only = std.mem.eql(u8, prefetch_mode, "wide");
     const adaptive = series or wide_only or std.mem.eql(u8, prefetch_mode, "adaptive");
     const prefetch = std.mem.eql(u8, prefetch_mode, "1");
@@ -8878,12 +8879,48 @@ test "retained split matrix native lookup benchmark" {
     const locations = if (payload_only) try alloc.alloc(LocatedValue, rows.len) else null;
     defer if (locations) |values| alloc.free(values);
     if (locations) |values| {
+        var wal_rows: usize = 0;
         for (rows, values) |row, *location| {
             const found = try refs.locateHashed(row.key, vector_block.keyHash(row.key), refs.store.covered_source_sequence, null);
             if (found != .vector) return error.MissingOracleMember;
-            if (found.vector != .block) return error.ExpectedMappedFixture;
+            if (found.vector == .wal) {
+                if (row.load == 0) return error.ExpectedMappedFixture;
+                wal_rows += 1;
+            }
             location.* = found.vector;
         }
+        std.debug.print("split_locations mapped={d} wal={d}\n", .{ values.len - wal_rows, wal_rows });
+    }
+    // Isolate the best case for sharing within this captured workload.
+    // Never use oracle hashes to authorize a redirect. Compare the actual
+    // immutable payloads before eviction and retain each matrix destination.
+    const shared_slots = if (share_series) try alloc.alloc(usize, rows.len) else null;
+    defer if (shared_slots) |slots| alloc.free(slots);
+    if (shared_slots) |slots| {
+        const values = locations.?;
+        const before = try bench.Device.baseline() orelse return error.MissingBenchmarkDevice;
+        const started = readWindowClock({});
+        var unique: std.AutoHashMapUnmanaged([32]u8, usize) = .empty;
+        defer unique.deinit(alloc);
+        try unique.ensureTotalCapacity(alloc, @intCast(rows.len));
+        for ([_]bool{ true, false }) |wal_first| {
+            for (values, 0..) |location, slot| {
+                if ((location == .wal) != wal_first) continue;
+                const value = try refs.viewExact(location);
+                if (value.dims != 768 or value.bytes.len != 768 * 4) return error.InvalidVectorDimensions;
+                var digest: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(value.bytes, &digest, .{});
+                const item = unique.getOrPutAssumeCapacity(digest);
+                if (item.found_existing) {
+                    const previous = try refs.viewExact(values[item.value_ptr.*]);
+                    if (!std.mem.eql(u8, value.bytes, previous.bytes)) return error.InvalidPlan;
+                } else item.value_ptr.* = slot;
+                slots[slot] = item.value_ptr.*;
+            }
+        }
+        const elapsed = readWindowClock({}) - started;
+        const after = try bench.Device.sample() orelse return error.MissingBenchmarkDevice;
+        std.debug.print("split_share unique={d} prepare_ns={d} reads={d} bytes={d}\n", .{ unique.count(), elapsed, after.reads - before.reads, after.bytes - before.bytes });
     }
     var waves: [2]bench.SplitWave = undefined;
     const matrix = try alloc.alloc([768]f32, rows.len);
@@ -8905,7 +8942,9 @@ test "retained split matrix native lookup benchmark" {
     const trials: usize = if (series) 8 else 2;
     for (0..trials) |iteration| {
         const wave = iteration % 2;
-        const wide = if (series) iteration >= 2 and iteration < 6 else wide_only;
+        const candidate = iteration >= 2 and iteration < 6;
+        const wide = if (series) !share_series and candidate else wide_only;
+        const sharing = share_series and candidate;
         if (wave == 0) {
             pages = 0;
             for ([_]*Opened{ &refs, &source }) |opened| {
@@ -8946,7 +8985,7 @@ test "retained split matrix native lookup benchmark" {
                 const locating = readWindowClock({});
                 for (work[begin..][0..count], reads[0..count]) |w, *r| {
                     if (locations) |values| {
-                        r.* = .{ .located = values[w.slot], .slot = w.slot };
+                        r.* = .{ .located = values[if (sharing) shared_slots.?[w.slot] else w.slot], .slot = w.slot };
                         continue;
                     }
                     const found = try refs.locateHashed(rows[w.slot].key, w.hash, refs.store.covered_source_sequence, null);
@@ -8993,7 +9032,7 @@ test "retained split matrix native lookup benchmark" {
             _ = try std.fmt.hexToBytes(&expected, row.sha256);
             try std.testing.expectEqualSlices(u8, &expected, &actual);
         }
-        std.debug.print("split_plan loads={d} wide={}\n", .{ loads.len, wide });
+        std.debug.print("split_plan loads={d} wide={} sharing={}\n", .{ loads.len, wide, sharing });
         std.debug.print("retained_split locations_ready={} source_directory={} random_payload={} prefetch={} adaptive={} adaptive_windows={d} wave={d} pages={d} members={d} elapsed_ns={d} location_ns={d} payload_ns={d}\n", .{ payload_only, hinted, sparse_payload, prefetch, adaptive, advised_windows, wave, pages, rows.len, elapsed, location_ns, payload_ns });
         if (before) |first| {
             const last = after orelse return error.MissingBenchmarkDevice;

@@ -14,6 +14,10 @@
 # limitations under the License.
 
 import hashlib
+import struct
+import tempfile
+import zlib
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 import passage_split_capture as oracle
@@ -55,3 +59,38 @@ class SplitCaptureTest(unittest.TestCase):
             with patch.object(oracle, "muts", side_effect=deleted):
                 with self.assertRaises(ValueError):
                     oracle.resolve(None, plan)
+
+    def test_complete_wal_beyond_manifest_and_uncommitted_tail(self):
+        def frame(kind, body=b""):
+            buf = bytearray(64) + body
+            buf[16] = kind
+            if body:
+                struct.pack_into(">II", buf, 56, 1, 768)
+            struct.pack_into(
+                ">IHHII", buf, 0, 0x41465657, 1, 64, len(buf), zlib.crc32(buf[16:])
+            )
+            return buf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            manifest = bytearray(84)
+            manifest[:8] = manifest[-8:] = b"AFVBMAN\0"
+            struct.pack_into(">H", manifest, 8, 6)
+            struct.pack_into(">QQ", manifest, 28, 6, 0)
+            struct.pack_into(">I", manifest, 72, zlib.crc32(manifest[:-12]))
+            (base / "CURRENT").write_bytes(manifest)
+            wal = base / "wal-6.afvw"
+            put = frame(4, b"k\0\0\0" + bytes(32))
+            wal.write_bytes(put + frame(255))
+
+            def records():
+                return list(oracle.muts(base, Path("."), 2, lambda _: True))
+
+            self.assertEqual(records()[0][2], bytes(32))
+            wal.write_bytes(put)
+            with self.assertRaises(AssertionError):
+                records()
+            put[-1] ^= 1
+            wal.write_bytes(put + frame(255))
+            with self.assertRaises(AssertionError):
+                records()
