@@ -1,0 +1,362 @@
+{
+  "packages": {
+    "root": "@antfly/design-system",
+    "console": "@antfly/design-system/console"
+  },
+  "rows": [
+    {
+      "id": "field",
+      "need": "A labelled field",
+      "components": ["FormField"],
+      "from": "console",
+      "use": "Give it `label`, and optionally `description` and `error`. Its child is the control.",
+      "avoid": "Not for a checkbox or a switch, whose label sits beside it: use `Label`."
+    },
+    {
+      "id": "inline-label",
+      "need": "A label beside a checkbox, a radio item or a switch",
+      "components": ["Label"],
+      "from": "root",
+      "use": "Tie it to the control with `htmlFor`.",
+      "avoid": "Not for a label over a control: use `FormField`."
+    },
+    {
+      "id": "text-input",
+      "need": "A text or number input",
+      "components": ["Input", "Textarea"],
+      "from": "root",
+      "use": "`Input` for one line, with `type=\"number\"` for a number. `Textarea` for several lines.",
+      "avoid": "Not for a secret, and not for a value chosen from a known set."
+    },
+    {
+      "id": "secret-input",
+      "need": "A password or secret input",
+      "components": ["HiddenValueField"],
+      "from": "console",
+      "use": "The value is hidden as it is typed, with a labelled checkbox to show it.",
+      "avoid": "Not for a secret that is shown once after it is made: use `SecretRevealDialog`."
+    },
+    {
+      "id": "choose-few",
+      "need": "Choosing one of a few",
+      "components": ["RadioGroup", "RadioGroupItem", "ToggleGroup", "ToggleGroupItem"],
+      "from": "root",
+      "use": "`RadioGroup` in a form. `ToggleGroup` with `type=\"single\"` for a view switch.",
+      "avoid": "Not past about five choices: use `Select`."
+    },
+    {
+      "id": "choose-many",
+      "need": "Choosing one of many",
+      "components": ["Select", "SelectTrigger", "SelectValue", "SelectContent", "SelectItem"],
+      "from": "root",
+      "use": "The trigger takes the field's `id` from `FormField`.",
+      "avoid": "Not for two or three choices that fit on a line: use `RadioGroup`."
+    },
+    {
+      "id": "choose-several",
+      "need": "Choosing several",
+      "components": ["Checkbox", "MultiSelect", "StepChecklist"],
+      "from": "root",
+      "also": {
+        "StepChecklist": "console"
+      },
+      "use": "`Checkbox` rows for a short list, `MultiSelect` for a long one, `StepChecklist` in a create step.",
+      "avoid": "Not for one yes or no setting: use `Switch`."
+    },
+    {
+      "id": "switch",
+      "need": "A switch",
+      "components": ["Switch"],
+      "from": "root",
+      "use": "For a setting that is on or off and takes effect as a value of the form.",
+      "avoid": "Not for an action that runs at once: use `Button`."
+    },
+    {
+      "id": "slider",
+      "need": "A slider",
+      "components": ["Slider"],
+      "from": "root",
+      "use": "For a number in a known range where the position matters more than the digits.",
+      "avoid": "Not for a number a person needs to type exactly: use `Input` with `type=\"number\"`."
+    },
+    {
+      "id": "button",
+      "need": "A button",
+      "components": ["Button"],
+      "from": "root",
+      "use": "Pick a `variant` and a `size`. An icon button takes an `aria-label`.",
+      "avoid": "Not for moving to another address: use a link."
+    },
+    {
+      "id": "link-button",
+      "need": "A link styled as a button",
+      "components": ["Button", "ConsoleLink"],
+      "from": "root",
+      "also": {
+        "ConsoleLink": "console"
+      },
+      "use": "`<Button asChild>` around a `ConsoleLink`, so it is a link to a browser and a button to the eye.",
+      "avoid": "Not for something that changes data: that is a `Button`."
+    },
+    {
+      "id": "menu",
+      "need": "A menu of actions",
+      "components": [
+        "DropdownMenu",
+        "DropdownMenuTrigger",
+        "DropdownMenuContent",
+        "DropdownMenuItem"
+      ],
+      "from": "root",
+      "use": "A page template draws its own menu from `menu` actions. Use this for a menu inside a section.",
+      "avoid": "Not for a single action: use a plain `Button` with its own name."
+    },
+    {
+      "id": "records-table",
+      "need": "A table of records",
+      "components": ["RecordsTable"],
+      "from": "console",
+      "use": "Rows that have no page of their own: requests, events, permissions. `Table` and its parts from `@antfly/design-system` are for a small table of values inside a result.",
+      "avoid": "Not for rows that open a page: use `LinkTable`."
+    },
+    {
+      "id": "link-table",
+      "need": "A table of links",
+      "components": ["LinkTable"],
+      "from": "console",
+      "use": "One row per object, and the whole row opens the object's page.",
+      "avoid": "Not for rows with nothing behind them: use `RecordsTable`."
+    },
+    {
+      "id": "code-copy",
+      "need": "Code or JSON with a copy button",
+      "components": ["CodeValue"],
+      "from": "console",
+      "use": "Any text a person reads as data: a plan, a filter, a document, a server's message.",
+      "avoid": "Not for a short identifier in a line of facts: use `CopyValue`."
+    },
+    {
+      "id": "code",
+      "need": "Code or JSON without a copy button",
+      "components": ["CodeBlock", "CodeBlockContent", "HighlightedCodeBlock"],
+      "from": "root",
+      "use": "`CodeBlock` with `CodeBlockContent` for plain text, `HighlightedCodeBlock` for syntax colors.",
+      "avoid": "Not for a value a person will paste somewhere: use `CodeValue`."
+    },
+    {
+      "id": "copy-value",
+      "need": "An inline copyable value",
+      "components": ["CopyValue"],
+      "from": "console",
+      "use": "An ID, an address, a name or a version, shown in its line with a copy control.",
+      "avoid": "Not for more than one line of text: use `CodeValue`."
+    },
+    {
+      "id": "status",
+      "need": "A status",
+      "components": ["StatusLabel", "StatusDot"],
+      "from": "console",
+      "also": {
+        "StatusDot": "root"
+      },
+      "use": "`StatusLabel` is the dot with its word. `StatusDot` alone is for a legend or a tight row that names the status elsewhere.",
+      "avoid": "Not for a category that is not a state: write it as plain text."
+    },
+    {
+      "id": "fact",
+      "need": "A count or a fact",
+      "components": ["Facts", "Fact"],
+      "from": "console",
+      "use": "On a detail page. A workbench result takes its count and facts as `ran`.",
+      "avoid": "Not for a list of objects: use a table."
+    },
+    {
+      "id": "notice",
+      "need": "A notice",
+      "components": ["Alert", "AlertTitle", "AlertDescription", "DetailAlert", "Unavailable"],
+      "from": "root",
+      "also": {
+        "DetailAlert": "console",
+        "Unavailable": "console"
+      },
+      "use": "`DetailAlert` is the one alert of a detail page. `Unavailable` is the line beside a disabled control saying who can use it.",
+      "avoid": "Not for something that just happened because of a click: use a toast."
+    },
+    {
+      "id": "error-retry",
+      "need": "An error with a retry",
+      "components": ["PageError"],
+      "from": "console",
+      "use": "In place of the content that failed. A workbench result takes the same as `error`.",
+      "avoid": "Not for a field's own mistake: give `FormField` an `error`."
+    },
+    {
+      "id": "confirmation",
+      "need": "A confirmation",
+      "components": ["ConfirmDialog"],
+      "from": "console",
+      "use": "Before an action that cannot be undone. It names the object and what is lost.",
+      "avoid": "Not for an action that can be undone or repeated safely."
+    },
+    {
+      "id": "collapsible",
+      "need": "A collapsible group",
+      "components": ["Collapsible", "CollapsibleTrigger", "CollapsibleContent"],
+      "from": "root",
+      "use": "The trigger is a `Button` through `asChild`. `Accordion` is for several groups of which one is open.",
+      "avoid": "Not for hiding what most people need: show it."
+    },
+    {
+      "id": "chat-turn",
+      "need": "A chat turn",
+      "components": ["Message", "MessageContent"],
+      "from": "root",
+      "use": "`WorkbenchPage` with the `conversation` layout draws turns from its `turns`.",
+      "avoid": "Not for a log of events: use `Activity` or `Log`."
+    },
+    {
+      "id": "chat-scroll",
+      "need": "A scroll region that follows new content",
+      "components": [
+        "MessageScroller",
+        "MessageScrollerProvider",
+        "MessageScrollerViewport",
+        "MessageScrollerContent",
+        "MessageScrollerItem"
+      ],
+      "from": "root",
+      "use": "It stays at the end while content arrives and stops following when a person scrolls up.",
+      "avoid": "Not for a region that only scrolls: use `ScrollArea`."
+    },
+    {
+      "id": "highlighted-text",
+      "need": "Highlighted spans in a text",
+      "components": ["HighlightedText"],
+      "from": "console",
+      "use": "Give it `text`, `spans` as character offsets, and `noun`. Labelled spans get a legend.",
+      "avoid": "Not for syntax colors in code: use `HighlightedCodeBlock`."
+    },
+    {
+      "id": "chart",
+      "need": "A chart",
+      "components": ["Charts", "Chart"],
+      "from": "console",
+      "use": "Series over time on a detail page, with the values as a table. `ChartContainer` from `@antfly/design-system` frames a chart drawn with Recharts.",
+      "avoid": "Not for one number: use a fact."
+    },
+    {
+      "id": "progress",
+      "need": "A progress or score bar",
+      "components": ["Progress"],
+      "from": "root",
+      "use": "`value` is 0 to 100. Give it an `aria-label` and show the number beside it.",
+      "avoid": "Not for work of unknown length: use `Spinner`."
+    },
+    {
+      "id": "skeleton",
+      "need": "A skeleton",
+      "components": ["Skeleton", "PageSkeleton", "TableSkeleton"],
+      "from": "root",
+      "also": {
+        "PageSkeleton": "console",
+        "TableSkeleton": "console"
+      },
+      "use": "Each page type has its own (`ListPageSkeleton` and the rest) in `@antfly/design-system/console`.",
+      "avoid": "Not for a request a person started with a button: show the button as working."
+    },
+    {
+      "id": "empty",
+      "need": "An empty state",
+      "components": ["ListEmpty", "EmptyState"],
+      "from": "console",
+      "also": {
+        "EmptyState": "root"
+      },
+      "use": "`ListEmpty` inside a list or a section, with the one action that fills it. `EmptyState` for a whole region.",
+      "avoid": "Not for a filter that matched nothing: say so in a line and offer to clear the filter."
+    },
+    {
+      "id": "toast",
+      "need": "A toast",
+      "components": ["toast", "Toaster"],
+      "from": "root",
+      "use": "Call `toast` after an action succeeds. `Toaster` is mounted once by the shell.",
+      "avoid": "Not for an error a person must act on: show it where the action was."
+    }
+  ],
+  "noPrimitive": [
+    {
+      "need": "A field that searches a long list as a person types (a combobox)",
+      "meanwhile": "Use `Select` for a list that fits, or compose `Popover` with `Command` in the design system and export it."
+    },
+    {
+      "need": "A legend swatch in a color computed from data",
+      "meanwhile": "Pass the color as a CSS custom property and paint with a class that reads it. `StatusDot` covers the five status colors only."
+    },
+    {
+      "need": "A drawn bar whose length is a share of a total, outside a chart",
+      "meanwhile": "`Progress` covers one value from 0 to 100. Segmented or stacked bars set a computed width in `style`."
+    }
+  ],
+  "rules": [
+    {
+      "id": "raw-element",
+      "fails": "A raw `input`, `textarea`, `select`, `button`, `label`, `table`, `thead`, `tbody`, `tfoot`, `tr`, `td`, `th`, `pre`, `details`, `summary`, `dialog`, `progress` or `meter`, written as a JSX tag, made with `React.createElement` or `createElement`, held in a name used as a tag (`const Tag = \"button\"` then `<Tag>`, or a prop default such as `{ as: Tag = \"button\" }`), or given to an `as` prop (`as=\"button\"`).",
+      "allows": "Every other element, including all SVG drawing elements. `document.createElement` is not read.",
+      "elements": {
+        "input": ["text-input", "field", "slider", "secret-input"],
+        "textarea": ["text-input", "field"],
+        "select": ["choose-many"],
+        "button": ["button"],
+        "label": ["field", "inline-label"],
+        "table": ["records-table", "link-table"],
+        "thead": ["records-table", "link-table"],
+        "tbody": ["records-table", "link-table"],
+        "tfoot": ["records-table", "link-table"],
+        "tr": ["records-table", "link-table"],
+        "td": ["records-table", "link-table"],
+        "th": ["records-table", "link-table"],
+        "pre": ["code-copy", "code"],
+        "details": ["collapsible"],
+        "summary": ["collapsible"],
+        "dialog": ["confirmation"],
+        "progress": ["progress"],
+        "meter": ["progress"]
+      }
+    },
+    {
+      "id": "field-wrapper",
+      "fails": "An element whose direct children are a `Label` or a `FieldLabel` and a control (`Input`, `Textarea`, `Select`, `Slider`, `MultiSelect`, `RadioGroup` or `ToggleGroup`). The control may be written out, chosen by a condition, or drawn by a function the element calls: a field built by hand. A component imported under another name (`Label as L`) or read from a namespace import (`DS.Label`) counts as itself.",
+      "allows": "A `Label` beside a `Checkbox`, a `RadioGroupItem` or a `Switch`, and a `Label` whose control is not its sibling.",
+      "rows": ["field"]
+    },
+    {
+      "id": "control-name",
+      "fails": "A control of the design system (`Input`, `Textarea`, `SelectTrigger`, `Checkbox`, `Switch`, `Slider`, `RadioGroup`, `MultiSelectTrigger`, `InputGroupInput`, `InputGroupTextarea`) that the file shows has no accessible name: it has no `aria-label` or `aria-labelledby`, no `Label`, `FieldLabel` or `label` is around it, and either it has no `id` or no `htmlFor` in the file matches its fixed `id`. A `FieldLabel` or a `Label` with no `htmlFor` beside it names nothing, and the message says so. `FormField` names its child when its `htmlFor` matches the child's `id`, or when the child is a function that spreads the props it is given.",
+      "allows": "A control the file cannot decide: props spread on it, an `id` computed at run time, a computed `htmlFor` anywhere in the file, a control given as a prop or as the direct child of a component outside the design system, a control inside `FormControl`, and a control that is the whole of what a function returns, which its caller labels. A control imported from outside the design system, and `type=\"hidden\"`, are not read.",
+      "advice": "Give the control an accessible name: put it in `FormField` with `htmlFor` set to its `id` (or as a function child that spreads the props it is given), tie a `Label` to it with `htmlFor`, or give it an `aria-label`.",
+      "rows": ["field", "inline-label"]
+    },
+    {
+      "id": "inline-style",
+      "fails": "An object written in a `style` prop that sets a color (`color`, `background`, `backgroundColor`, `backgroundImage`, `border` and its sides, any `border…Color`, `outline`, `outlineColor`, `fill`, `stroke`, `caretColor`, `accentColor`, `textDecorationColor`, `boxShadow`), or that gives a size or position (`width`, `height`, their `min` and `max` forms, `fontSize`, `padding`, `margin`, `gap`, `top`, `right`, `bottom`, `left`, `inset` and their sides, `borderWidth`, `borderRadius`, `flexBasis`) a number other than 0 or a text with a `px` length.",
+      "allows": "Keys that start with `--`. A size or position whose value is computed (a name, a call, arithmetic, a template with a substitution) or is not in pixels (`\"40%\"`, `\"2rem\"`, 0). Every key not listed, so `transform`, `translate`, `opacity`, `gridTemplateColumns` and `display` pass. A `style` prop given a name instead of an object is not read.",
+      "advice": "Use a utility class on a theme token. Pass a computed color through a CSS custom property (`style={{ \"--swatch\": color }}` with `bg-(--swatch)`).",
+      "sizeAdvice": "Use a spacing or size utility class (`w-64`, `h-9`, `gap-2`), or pass a size computed from data.",
+      "rows": []
+    },
+    {
+      "id": "color-literal",
+      "fails": "A color written in any text of the code: `rgb(`, `rgba(`, `hsl(`, `hsla(`, `oklch(` or `oklab(`; a Tailwind palette utility (`bg-red-500`, `text-green-600/50`, `dark:border-zinc-800`) or a `white` or `black` utility (`text-white`, `bg-black/50`); a CSS named color inside a Tailwind arbitrary value (`bg-[red]`, `shadow-[0_0_0_1px_black]`), or as the whole value of a color attribute of a lower-case element (`fill=\"red\"`, `stroke=\"black\"`, `stopColor=\"white\"`). A hex color (`#fff`, `#1a2b3c`) fails where the text shows it is a color: the whole text is the hex; the text is a CSS value of lengths, a few keywords and colors (`\"1px solid #e5e7eb\"`); the hex is inside a Tailwind arbitrary value (`bg-[#fff]`); it follows a CSS property that takes a color (`color: #fff`, `--accent: #fff`); or it is an argument of a CSS function that takes colors (`linear-gradient(#fff, #000)`).",
+      "allows": "Theme token utilities (`bg-muted`, `text-destructive`, `border-border`), `var(--…)`, and a color function whose first argument is `var(--…)`. A `#` with hex digits in other text, such as an issue number in a sentence (`\"see #123\"`, `\"fixes #abc\"`), is not a color. `transparent` and `currentColor` are not named colors. Import paths are not read.",
+      "advice": "Use a theme token: a utility such as `bg-muted`, `text-muted-foreground`, `text-destructive` or `border-border`, or a variable such as `var(--chart-1)`.",
+      "rows": ["status"]
+    },
+    {
+      "id": "clickable-without-role",
+      "fails": "A `div` or a `span` with `onClick` and no `role`.",
+      "allows": "A `div` or `span` that states its `role`, and every other element.",
+      "rows": ["button", "link-button"]
+    }
+  ]
+}

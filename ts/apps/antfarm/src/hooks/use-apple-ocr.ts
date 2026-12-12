@@ -1,37 +1,38 @@
-import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useApiConfig } from "@/hooks/use-api-config";
-import { fetchInferenceJson } from "@/lib/utils";
+import { useLocalInferenceConnection } from "@/hooks/use-api-connection";
+import { apiRequest } from "@/lib/api-request";
 
-export const APPLE_OCR_READER = "apple-vision-ocr";
+/** The connection every server has: its own inference server. */
+const LOCAL_INFERENCE = "local-inference";
 
-/** Availability belongs to the selected server, never the browser's OS. */
-export function useAppleOcr() {
-  const { inferenceApiUrl, inferenceConnectionId } = useApiConfig();
-  const localConnection = inferenceConnectionId === "local-inference";
-  const endpoint = `${inferenceApiUrl}/ai/v1/_antfarm/readers`;
-  const identity = `${inferenceConnectionId}:${endpoint}`;
-  const [state, setState] = useState({ identity: "", available: false, loading: true });
-  useEffect(() => {
-    // Connection proxies do not expose the private Apple OCR routes.
-    if (!localConnection) {
-      setState({ identity, available: false, loading: false });
-      return;
-    }
-    const controller = new AbortController();
-    setState({ identity, available: false, loading: true });
-    void fetchInferenceJson<{ apple_ocr?: { available: boolean } }>(endpoint, {
-      signal: controller.signal,
-    })
-      .then((result) => {
-        if (!controller.signal.aborted)
-          setState({ identity, available: result.apple_ocr?.available === true, loading: false });
-      })
-      .catch(() => {
-        // Older or non-Apple servers continue to offer their normal models.
-        if (!controller.signal.aborted) setState({ identity, available: false, loading: false });
-      });
-    return () => controller.abort();
-  }, [endpoint, identity, localConnection]);
-  if (!localConnection) return { available: false, loading: false };
-  return state.identity === identity ? state : { available: false, loading: true };
+/**
+ * Whether the inference server of this instance offers Apple Vision OCR. It
+ * is the server's answer, never the browser's platform, and it is asked only
+ * while the model playground runs on that server's own connection: another connection
+ * does not pass its readers on. A server that does not answer offers none.
+ */
+export function useAppleOcr(): { available: boolean; loading: boolean } {
+  const { inferenceConnectionId } = useApiConfig();
+  const inference = useLocalInferenceConnection();
+  const local = inferenceConnectionId === LOCAL_INFERENCE;
+  const query = useQuery({
+    queryKey: [inference.apiUrl, "playground", "read", "readers"] as const,
+    queryFn: ({ signal }) =>
+      apiRequest<{ apple_ocr?: { available?: boolean } }>(
+        inference,
+        "GET",
+        "/_antfarm/readers",
+        undefined,
+        signal
+      ),
+    enabled: local,
+    retry: false,
+    staleTime: 60_000,
+  });
+  if (!local) return { available: false, loading: false };
+  return {
+    available: query.data?.apple_ocr?.available === true,
+    loading: query.isPending && !query.isError,
+  };
 }

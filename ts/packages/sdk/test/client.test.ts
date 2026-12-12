@@ -1115,6 +1115,288 @@ describe("AntflyClient", () => {
   });
 
   describe("error handling", () => {
+    describe("refusals keep their HTTP status", () => {
+      const refusal = (status: number) => ({
+        data: undefined,
+        error: { error: "refused" },
+        response: new Response(null, { status }),
+      });
+      const cases: Array<{
+        name: string;
+        mock: typeof mockGet;
+        status: number;
+        call: () => Promise<unknown>;
+      }> = [
+        { name: "tables.list", mock: mockGet, status: 403, call: () => client.tables.list() },
+        { name: "tables.drop", mock: mockDelete, status: 404, call: () => client.tables.drop("t") },
+        {
+          name: "tables.replaceSchema",
+          mock: mockPut,
+          status: 400,
+          call: () => client.tables.replaceSchema("t", {} as TableSchema),
+        },
+        { name: "indexes.list", mock: mockGet, status: 403, call: () => client.indexes.list("t") },
+        {
+          name: "indexes.drop",
+          mock: mockDelete,
+          status: 404,
+          call: () => client.indexes.drop("t", "i"),
+        },
+        {
+          name: "tables.artifacts.listEnrichments",
+          mock: mockGet,
+          status: 403,
+          call: () => client.tables.artifacts.listEnrichments("t"),
+        },
+        {
+          name: "tables.artifacts.putEnrichment",
+          mock: mockPut,
+          status: 400,
+          call: () => client.tables.artifacts.putEnrichment("t", "a", {} as never),
+        },
+        {
+          name: "tables.artifacts.deleteEnrichment",
+          mock: mockDelete,
+          status: 404,
+          call: () => client.tables.artifacts.deleteEnrichment("t", "a"),
+        },
+        {
+          name: "tables.artifacts.list",
+          mock: mockGet,
+          status: 403,
+          call: () => client.tables.artifacts.list("t", "k"),
+        },
+        {
+          name: "tables.artifacts.get",
+          mock: mockGet,
+          status: 404,
+          call: () => client.tables.artifacts.get("t", "k", "a"),
+        },
+        {
+          name: "tables.artifacts.reprocessDocument",
+          mock: mockPost,
+          status: 404,
+          call: () => client.tables.artifacts.reprocessDocument("t", "k", "a"),
+        },
+        {
+          name: "tables.artifacts.reprocessRange",
+          mock: mockPost,
+          status: 400,
+          call: () => client.tables.artifacts.reprocessRange("t", "a"),
+        },
+        {
+          name: "tables.artifacts.startReprocessJob",
+          mock: mockPost,
+          status: 503,
+          call: () => client.tables.artifacts.startReprocessJob("t", "a"),
+        },
+        {
+          name: "tables.artifacts.getReprocessJob",
+          mock: mockGet,
+          status: 404,
+          call: () => client.tables.artifacts.getReprocessJob("t", "a", "7"),
+        },
+        {
+          name: "tables.artifacts.advanceReprocessJob",
+          mock: mockPost,
+          status: 409,
+          call: () => client.tables.artifacts.advanceReprocessJob("t", "a", "7"),
+        },
+        {
+          name: "tables.artifacts.cancelReprocessJob",
+          mock: mockPost,
+          status: 404,
+          call: () => client.tables.artifacts.cancelReprocessJob("t", "a", "7"),
+        },
+      ];
+
+      for (const { name, mock, status, call } of cases) {
+        it(`${name} throws AntflyHTTPError with the response status`, async () => {
+          mock.mockResolvedValueOnce(refusal(status));
+          await expect(call()).rejects.toMatchObject({
+            name: "AntflyHTTPError",
+            status,
+            body: { error: "refused" },
+          });
+        });
+      }
+
+      for (const { name, mock, status, call } of cases) {
+        it(`${name} keeps the status of a refusal that has no body`, async () => {
+          mock.mockResolvedValueOnce({
+            data: undefined,
+            error: undefined,
+            response: new Response(null, { status }),
+          });
+          await expect(call()).rejects.toMatchObject({ name: "AntflyHTTPError", status });
+        });
+      }
+
+      for (const { name, mock, status, call } of cases) {
+        it(`${name} keeps the retry delay and an unknown mutation outcome`, async () => {
+          mock.mockResolvedValueOnce({
+            data: undefined,
+            error: { error: "refused" },
+            response: new Response(null, {
+              status,
+              headers: { "Retry-After": "5", "X-Antfly-Raft-Mutation-Outcome": "unknown-v1" },
+            }),
+          });
+          await expect(call()).rejects.toMatchObject({
+            name: "AntflyHTTPError",
+            status,
+            retryAfterSeconds: 5,
+            mutationOutcome: "unknown",
+          });
+          expect(mock).toHaveBeenCalledTimes(1);
+        });
+      }
+
+      const mutations: Array<{
+        name: string;
+        mock: typeof mockGet;
+        call: () => Promise<unknown>;
+      }> = [
+        {
+          name: "tables.create",
+          mock: mockPost,
+          call: () => client.tables.create("t"),
+        },
+        {
+          name: "tables.restore",
+          mock: mockPost,
+          call: () => client.tables.restore("t", { location: "s3://b/k" } as never),
+        },
+        {
+          name: "indexes.create",
+          mock: mockPost,
+          call: () => client.indexes.create("t", "i", { type: "embeddings", dimension: 512 }),
+        },
+      ];
+      for (const { name, mock, call } of mutations) {
+        it(`${name} keeps the retry delay and an unknown mutation outcome`, async () => {
+          mock.mockResolvedValueOnce({
+            data: undefined,
+            error: { error: "refused" },
+            response: new Response(null, {
+              status: 409,
+              headers: { "Retry-After": "5", "X-Antfly-Raft-Mutation-Outcome": "unknown-v1" },
+            }),
+          });
+          await expect(call()).rejects.toMatchObject({
+            name: "AntflyHTTPError",
+            status: 409,
+            retryAfterSeconds: 5,
+            mutationOutcome: "unknown",
+          });
+        });
+      }
+    });
+
+    describe("a refused query keeps its HTTP status", () => {
+      const refused = (status: number) => ({
+        data: undefined,
+        error: { error: "unknown field" },
+        response: new Response(null, { status, headers: { "Retry-After": "3" } }),
+      });
+      const cases: Array<{ name: string; message: string; call: () => Promise<unknown> }> = [
+        {
+          name: "query",
+          message: "Query failed: unknown field",
+          call: () => client.query({ table: "docs", limit: 1 }),
+        },
+        {
+          name: "tables.query",
+          message: "Table query failed: unknown field",
+          call: () => client.tables.query("docs", { limit: 1 }),
+        },
+        {
+          name: "multiquery",
+          message: "Multi-query failed: unknown field",
+          call: () => client.multiquery([{ table: "docs", limit: 1 }]),
+        },
+        {
+          name: "tables.multiquery",
+          message: "Table multi-query failed: unknown field",
+          call: () => client.tables.multiquery("docs", [{ limit: 1 }]),
+        },
+        {
+          name: "queryBuilderAgent",
+          message: "Query builder agent failed: unknown field",
+          call: () => client.queryBuilderAgent({ intent: "rivers" }),
+        },
+      ];
+      for (const { name, message, call } of cases) {
+        it(`${name} throws AntflyHTTPError with the status, the body and the same message`, async () => {
+          mockPost.mockResolvedValueOnce(refused(400));
+          await expect(call()).rejects.toMatchObject({
+            name: "AntflyHTTPError",
+            message,
+            status: 400,
+            body: { error: "unknown field" },
+            retryAfterSeconds: 3,
+          });
+        });
+      }
+
+      it("stays a plain error when no response came with the failure", async () => {
+        mockPost.mockResolvedValueOnce({ data: undefined, error: { error: "lost" } });
+        const failure = await client.query({ table: "docs" }).catch((error: unknown) => error);
+        expect(failure).toBeInstanceOf(Error);
+        expect((failure as Error).name).toBe("Error");
+      });
+    });
+
+    describe("abort signals", () => {
+      const answered = () => ({ data: {}, error: undefined, response: new Response(null) });
+
+      it("the artifact look-ups pass the signal they are given to the request", async () => {
+        const { signal } = new AbortController();
+        const calls: Array<() => Promise<unknown>> = [
+          () => client.tables.artifacts.listEnrichments("t", { signal }),
+          () => client.tables.artifacts.list("t", "k", "summary", { signal }),
+          () => client.tables.artifacts.get("t", "k", "a", "raw", { signal }),
+          () => client.tables.artifacts.getReprocessJob("t", "a", "7", { signal }),
+        ];
+        for (const call of calls) {
+          mockGet.mockResolvedValueOnce(answered());
+          await call();
+          expect(mockGet.mock.lastCall?.[1]).toMatchObject({ signal });
+        }
+      });
+
+      it("the artifact look-ups send no signal when none is given", async () => {
+        mockGet.mockResolvedValueOnce(answered());
+        await client.tables.artifacts.list("t", "k");
+        expect(mockGet.mock.lastCall?.[1]).not.toHaveProperty("signal");
+        expect(mockGet.mock.lastCall?.[1]).toMatchObject({
+          params: { path: { tableName: "t", key: "k" }, query: { detail: "summary" } },
+        });
+      });
+
+      it("queryBuilderAgent passes its signal to the request", async () => {
+        const { signal } = new AbortController();
+        mockPost.mockResolvedValueOnce({ ...answered(), data: { query: {} } });
+        await client.queryBuilderAgent({ intent: "rivers" }, { signal });
+        expect(mockPost.mock.lastCall?.[1]).toMatchObject({ signal });
+      });
+
+      it("an aborted look-up rejects with the abort", async () => {
+        const controller = new AbortController();
+        mockGet.mockImplementationOnce(
+          (_path: string, init: { signal: AbortSignal }) =>
+            new Promise((_resolve, reject) => {
+              init.signal.addEventListener("abort", () => reject(init.signal.reason));
+            })
+        );
+        const pending = client.tables.artifacts.list("t", "k", "summary", {
+          signal: controller.signal,
+        });
+        controller.abort();
+        await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      });
+    });
+
     it("should throw error when query fails", async () => {
       const mockError = {
         error: "Table not found",

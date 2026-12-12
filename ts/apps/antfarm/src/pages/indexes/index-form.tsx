@@ -1,0 +1,1158 @@
+import {
+  Alert,
+  AlertDescription,
+  Button,
+  FormControl,
+  FormField,
+  FormItem,
+  FormLabel,
+  FormMessage,
+  Input,
+  RadioGroup,
+  RadioGroupItem,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  Switch,
+  Textarea,
+} from "@antfly/design-system";
+import { RepeatingGroup } from "@antfly/design-system/console";
+import {
+  artifactEmbeddingIndexConfig,
+  artifactFullTextIndexConfig,
+  type GeneratorConfig,
+  graphIndexSources,
+  type IndexConfig,
+} from "@antfly/sdk";
+import type React from "react";
+import { useEffect } from "react";
+import { useFieldArray, useFormContext } from "react-hook-form";
+import { z } from "zod";
+import { Combobox } from "@/components/Combobox";
+import IndexForm from "@/components/IndexForm";
+import { indexEmbedderConfigFromForm } from "@/lib/create-index";
+
+/**
+ * The form Create index fills in: its values, the rules they follow, the
+ * fields of each step, and the index configuration the values make.
+ */
+
+export const indexFormSchema = z
+  .object({
+    name: z.string().trim().min(1, "Index name is required."),
+    indexType: z.enum(["embeddings", "full_text", "graph"]),
+    dimension: z.number().optional(),
+    field: z.string().optional(),
+    template: z.string().optional(),
+    sourceType: z.enum(["field", "template", "artifacts"]),
+    artifactSources: z
+      .array(
+        z.object({
+          artifact: z.string(),
+          sourceArtifact: z.string().optional(),
+          field: z.string().optional(),
+        })
+      )
+      .max(64, "At most 64 artifact sources are allowed."),
+    fullTextSourceType: z.enum(["document", "field", "artifacts"]),
+    fullTextField: z.string().optional(),
+    fullTextArtifacts: z
+      .array(z.object({ artifact: z.string(), field: z.string().optional() }))
+      .max(64),
+    graphSourceType: z.enum(["artifacts", "document_fields"]),
+    graphEdgeTypes: z
+      .array(
+        z.object({
+          name: z.string(),
+          field: z.string().optional(),
+          topology: z.enum(["graph", "tree"]),
+          allowSelfLoops: z.boolean(),
+        })
+      )
+      .max(64),
+    graphSources: z
+      .array(
+        z.object({
+          artifact: z.string(),
+          path: z.string().optional(),
+          format: z.enum(["extraction_relation", "extraction_graph"]),
+          mentionEdgeType: z.string().optional(),
+          nodeModel: z.enum(["document", "external"]),
+          targetNode: z.string().optional(),
+          edgeType: z.string().optional(),
+          edgeWeight: z.string().optional(),
+          edgeMetadata: z.string().optional(),
+          contextFields: z.string().optional(),
+        })
+      )
+      .max(64),
+    embedder: z.object({
+      provider: z.enum([
+        "antfly",
+        "ollama",
+        "gemini",
+        "vertex",
+        "openai",
+        "openrouter",
+        "bedrock",
+        "cohere",
+        "mock",
+      ]),
+      model: z.string().trim(),
+      api_key: z.string().optional(),
+      url: z.string().optional(),
+      aws_access_key_id: z.string().optional(),
+      aws_secret_access_key: z.string().optional(),
+      region: z.string().optional(),
+    }),
+    chunker: z
+      .object({
+        provider: z.enum(["antfly", "mock"]),
+        strategy: z.enum(["hugot", "fixed"]),
+        api_url: z.string().optional(),
+        target_tokens: z.number().optional(),
+        overlap_tokens: z.number().optional(),
+        separator: z.string().optional(),
+        max_chunks: z.number().optional(),
+        threshold: z.number().optional(),
+      })
+      .optional(),
+  })
+  .superRefine((data, context) => {
+    if (data.indexType === "full_text") {
+      if (data.fullTextSourceType === "field" && !data.fullTextField?.trim()) {
+        context.addIssue({
+          code: "custom",
+          path: ["fullTextField"],
+          message: "Field is required.",
+        });
+      }
+      if (data.fullTextSourceType === "artifacts") {
+        validateNamedSources(data.fullTextArtifacts, "fullTextArtifacts", context);
+        data.fullTextArtifacts.forEach((source, index) => {
+          if (source.field !== undefined && source.field.length > 0 && !source.field.trim()) {
+            context.addIssue({
+              code: "custom",
+              path: ["fullTextArtifacts", index, "field"],
+              message: "Artifact field must not be blank.",
+            });
+          }
+        });
+      }
+      return;
+    }
+    if (data.indexType === "graph") {
+      if (data.graphSourceType === "document_fields") {
+        validateGraphEdgeTypes(data.graphEdgeTypes, context);
+      } else {
+        validateNamedSources(data.graphSources, "graphSources", context);
+        data.graphSources.forEach((source, index) => {
+          const fields = splitContextFields(source.contextFields);
+          if (new Set(fields).size !== fields.length) {
+            context.addIssue({
+              code: "custom",
+              path: ["graphSources", index, "contextFields"],
+              message: "Context fields must be unique.",
+            });
+          }
+          if (source.edgeMetadata?.trim()) {
+            try {
+              const value: unknown = JSON.parse(source.edgeMetadata);
+              if (!value || typeof value !== "object" || Array.isArray(value)) {
+                throw new Error("not an object");
+              }
+            } catch {
+              context.addIssue({
+                code: "custom",
+                path: ["graphSources", index, "edgeMetadata"],
+                message: "Edge metadata must be a JSON object.",
+              });
+            }
+          }
+        });
+      }
+      return;
+    }
+    if (!data.embedder.model.trim()) {
+      context.addIssue({
+        code: "custom",
+        path: ["embedder", "model"],
+        message: "Model is required.",
+      });
+    }
+    if (data.sourceType === "field" && !data.field?.trim()) {
+      context.addIssue({ code: "custom", path: ["field"], message: "Field is required." });
+    }
+    if (data.sourceType === "template" && !data.template?.trim()) {
+      context.addIssue({ code: "custom", path: ["template"], message: "Template is required." });
+    }
+    if (data.sourceType !== "artifacts") return;
+    if (data.artifactSources.length === 0) {
+      context.addIssue({
+        code: "custom",
+        path: ["artifactSources"],
+        message: "At least one artifact source is required.",
+      });
+    }
+    const seen = new Set<string>();
+    data.artifactSources.forEach((source, index) => {
+      const artifact = source.artifact.trim();
+      if (!artifact) {
+        context.addIssue({
+          code: "custom",
+          path: ["artifactSources", index, "artifact"],
+          message: "Artifact name is required.",
+        });
+      } else if (seen.has(artifact)) {
+        context.addIssue({
+          code: "custom",
+          path: ["artifactSources", index, "artifact"],
+          message: "Artifact names must be unique.",
+        });
+      }
+      seen.add(artifact);
+      if (!source.field?.trim()) {
+        context.addIssue({
+          code: "custom",
+          path: ["artifactSources", index, "field"],
+          message: "Embedding input field is required.",
+        });
+      }
+    });
+  });
+
+export type IndexFormData = z.infer<typeof indexFormSchema>;
+type GraphSourceFormData = IndexFormData["graphSources"][number];
+type GraphEdgeTypeFormData = IndexFormData["graphEdgeTypes"][number];
+
+function splitContextFields(value: string | undefined): string[] {
+  return (value ?? "")
+    .split(",")
+    .map((field) => field.trim())
+    .filter(Boolean);
+}
+
+function validateNamedSources(
+  sources: Array<{ artifact: string }>,
+  path: "fullTextArtifacts" | "graphSources",
+  context: z.RefinementCtx
+): void {
+  if (sources.length === 0) {
+    context.addIssue({
+      code: "custom",
+      path: [path],
+      message: "At least one artifact source is required.",
+    });
+    return;
+  }
+  const seen = new Set<string>();
+  sources.forEach((source, index) => {
+    const artifact = source.artifact.trim();
+    if (!artifact) {
+      context.addIssue({
+        code: "custom",
+        path: [path, index, "artifact"],
+        message: "Artifact name is required.",
+      });
+    } else if (seen.has(artifact)) {
+      context.addIssue({
+        code: "custom",
+        path: [path, index, "artifact"],
+        message: "Artifact names must be unique.",
+      });
+    }
+    seen.add(artifact);
+  });
+}
+
+function validateGraphEdgeTypes(
+  edgeTypes: GraphEdgeTypeFormData[],
+  context: z.RefinementCtx
+): void {
+  if (edgeTypes.length === 0) {
+    context.addIssue({
+      code: "custom",
+      path: ["graphEdgeTypes"],
+      message: "At least one edge type is required.",
+    });
+    return;
+  }
+  const seen = new Set<string>();
+  edgeTypes.forEach((edgeType, index) => {
+    const name = edgeType.name.trim();
+    if (!name) {
+      context.addIssue({
+        code: "custom",
+        path: ["graphEdgeTypes", index, "name"],
+        message: "Edge type name is required.",
+      });
+    } else if (seen.has(name)) {
+      context.addIssue({
+        code: "custom",
+        path: ["graphEdgeTypes", index, "name"],
+        message: "Edge type names must be unique.",
+      });
+    }
+    seen.add(name);
+  });
+}
+
+export function buildGraphEdgeTypeConfig(edgeType: GraphEdgeTypeFormData) {
+  const field = edgeType.field?.trim();
+  return {
+    name: edgeType.name.trim(),
+    ...(field ? { field } : {}),
+    topology: edgeType.topology,
+    allow_self_loops: edgeType.allowSelfLoops,
+  };
+}
+
+export function buildGraphSourceConfig(source: GraphSourceFormData) {
+  const targetNode = source.targetNode?.trim();
+  const edgeType = source.edgeType?.trim();
+  const edgeWeight = source.edgeWeight?.trim();
+  const numericWeight = edgeWeight ? Number(edgeWeight) : Number.NaN;
+  let edgeMetadata: Record<string, unknown> | undefined;
+  if (source.edgeMetadata?.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(source.edgeMetadata);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        edgeMetadata = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Live form previews must remain renderable while the user is typing;
+      // schema validation blocks submission until the JSON object is valid.
+    }
+  }
+  const contextFields = splitContextFields(source.contextFields);
+  return {
+    artifact: source.artifact.trim(),
+    ...(source.path?.trim() ? { path: source.path.trim() } : {}),
+    format: source.format,
+    ...(source.mentionEdgeType?.trim() ? { mention_edge_type: source.mentionEdgeType.trim() } : {}),
+    ...(source.nodeModel === "external" || targetNode
+      ? {
+          nodes: {
+            model: source.nodeModel,
+            ...(targetNode ? { target: targetNode } : {}),
+          },
+        }
+      : {}),
+    ...(edgeType || edgeWeight || edgeMetadata
+      ? {
+          edge: {
+            ...(edgeType ? { type: edgeType } : {}),
+            ...(edgeWeight
+              ? { weight: Number.isFinite(numericWeight) ? numericWeight : edgeWeight }
+              : {}),
+            ...(edgeMetadata ? { metadata: edgeMetadata } : {}),
+          },
+        }
+      : {}),
+    ...(contextFields.length > 0 ? { context: { doc_fields: contextFields } } : {}),
+  };
+}
+
+/** The most sources or edge types one index is built from. */
+const MAX_SOURCES = 64;
+
+/** The index's type: what kind of search it answers. */
+const IndexTypeField: React.FC = () => {
+  const { control } = useFormContext<IndexFormData>();
+  return (
+    <FormField
+      control={control}
+      name="indexType"
+      render={({ field }) => (
+        <FormItem>
+          <FormLabel>Index type</FormLabel>
+          <FormControl>
+            <RadioGroup onValueChange={field.onChange} value={field.value} className="flex gap-4">
+              {(["embeddings", "full_text", "graph"] as const).map((value) => (
+                <FormItem key={value} className="flex items-center gap-2 space-y-0">
+                  <FormControl>
+                    <RadioGroupItem value={value} />
+                  </FormControl>
+                  <FormLabel className="font-normal">
+                    {value === "embeddings"
+                      ? "Vector"
+                      : value === "full_text"
+                        ? "Full-text"
+                        : "Graph"}
+                  </FormLabel>
+                </FormItem>
+              ))}
+            </RadioGroup>
+          </FormControl>
+        </FormItem>
+      )}
+    />
+  );
+};
+
+/** The index's name. */
+const IndexNameField: React.FC = () => {
+  const { control } = useFormContext<IndexFormData>();
+  return (
+    <FormField
+      control={control}
+      name="name"
+      render={({ field }) => (
+        <FormItem>
+          <FormLabel>Index name</FormLabel>
+          <FormControl>
+            <Input placeholder="document_search" {...field} />
+          </FormControl>
+          <FormMessage />
+        </FormItem>
+      )}
+    />
+  );
+};
+
+interface IndexSourceFieldsProps {
+  schemaFields: string[];
+  /** Undefined while it is not known whether this server builds indexes from artifacts. */
+  artifactSourcesSupported: boolean | undefined;
+}
+
+/**
+ * The fields of one step of Create index: the index's type, its name, what it
+ * is built from, or, for a vector index, the model it embeds with.
+ */
+export const IndexFormFields: React.FC<
+  IndexSourceFieldsProps & { part: "type" | "name" | "source" | "model" }
+> = ({ part, ...source }) => {
+  if (part === "type") return <IndexTypeField />;
+  if (part === "name") return <IndexNameField />;
+  if (part === "model") {
+    return <IndexForm part="model" schemaFields={source.schemaFields} showName={false} />;
+  }
+  return <IndexSourceFields {...source} />;
+};
+
+/** What the index is built from: a field, a template, the whole document or artifacts. */
+const IndexSourceFields: React.FC<IndexSourceFieldsProps> = ({
+  schemaFields,
+  artifactSourcesSupported,
+}) => {
+  const { control, setValue, watch } = useFormContext<IndexFormData>();
+  const indexType = watch("indexType");
+  const sourceType = watch("sourceType");
+  const fullTextSourceType = watch("fullTextSourceType");
+  const graphSourceType = watch("graphSourceType");
+  const fullTextArtifacts = useFieldArray({ control, name: "fullTextArtifacts" });
+  const graphSources = useFieldArray({ control, name: "graphSources" });
+  const graphEdgeTypes = useFieldArray({ control, name: "graphEdgeTypes" });
+
+  useEffect(() => {
+    // Only a definitive negative capability response may rewrite user input.
+    // Loading and transient discovery failures are not evidence that the
+    // deployment lacks artifact-backed indexes.
+    if (artifactSourcesSupported !== false) return;
+    if (sourceType === "artifacts") setValue("sourceType", "field", { shouldValidate: true });
+    if (fullTextSourceType === "artifacts") {
+      setValue("fullTextSourceType", "field", { shouldValidate: true });
+    }
+    if (graphSourceType === "artifacts") {
+      setValue("graphSourceType", "document_fields", { shouldValidate: true });
+    }
+  }, [artifactSourcesSupported, fullTextSourceType, graphSourceType, setValue, sourceType]);
+
+  return (
+    <div className="space-y-4">
+      {indexType === "embeddings" ? (
+        <IndexForm
+          part="source"
+          schemaFields={schemaFields}
+          showName={false}
+          allowArtifactSources={artifactSourcesSupported === true}
+        />
+      ) : indexType === "full_text" ? (
+        <div className="space-y-3">
+          <FormField
+            control={control}
+            name="fullTextSourceType"
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>Text source</FormLabel>
+                <FormControl>
+                  <RadioGroup
+                    onValueChange={field.onChange}
+                    value={field.value}
+                    className="flex gap-4"
+                  >
+                    <FormItem className="flex items-center gap-2 space-y-0">
+                      <FormControl>
+                        <RadioGroupItem value="field" />
+                      </FormControl>
+                      <FormLabel className="font-normal">Document field</FormLabel>
+                    </FormItem>
+                    <FormItem className="flex items-center gap-2 space-y-0">
+                      <FormControl>
+                        <RadioGroupItem value="document" />
+                      </FormControl>
+                      <FormLabel className="font-normal">Whole document</FormLabel>
+                    </FormItem>
+                    {artifactSourcesSupported && (
+                      <FormItem className="flex items-center gap-2 space-y-0">
+                        <FormControl>
+                          <RadioGroupItem value="artifacts" />
+                        </FormControl>
+                        <FormLabel className="font-normal">Artifact streams</FormLabel>
+                      </FormItem>
+                    )}
+                  </RadioGroup>
+                </FormControl>
+              </FormItem>
+            )}
+          />
+          {fullTextSourceType === "field" ? (
+            <FormField
+              control={control}
+              name="fullTextField"
+              render={({ field }) => (
+                <FormItem>
+                  <FormLabel>Field</FormLabel>
+                  <FormControl>
+                    <Combobox
+                      options={schemaFields.map((value) => ({ value, label: value }))}
+                      value={field.value}
+                      onChange={field.onChange}
+                      placeholder="Select or enter field"
+                      allowCustomValue
+                    />
+                  </FormControl>
+                  <FormMessage />
+                </FormItem>
+              )}
+            />
+          ) : fullTextSourceType === "artifacts" ? (
+            <div className="space-y-2">
+              <p className="text-xs text-muted-foreground">
+                Each chunk or textual asset is indexed as an independent member.
+              </p>
+              <FormField
+                control={control}
+                name="fullTextField"
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>Artifact content field (optional)</FormLabel>
+                    <FormControl>
+                      <Input placeholder="text" {...field} />
+                    </FormControl>
+                    <p className="text-xs text-muted-foreground">
+                      Sources without their own field inherit this value.
+                    </p>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+              <RepeatingGroup
+                label="Artifact sources"
+                noun="artifact source"
+                items={fullTextArtifacts.fields}
+                itemKey={(source) => source.id}
+                min={1}
+                max={MAX_SOURCES}
+                onAdd={() => fullTextArtifacts.append({ artifact: "", field: "" })}
+                onRemove={(index) => fullTextArtifacts.remove(index)}
+              >
+                {(_source, index) => (
+                  <>
+                    <FormField
+                      control={control}
+                      name={`fullTextArtifacts.${index}.artifact`}
+                      render={({ field }) => (
+                        <FormItem className="flex-1">
+                          <FormLabel>Artifact</FormLabel>
+                          <FormControl>
+                            <Input placeholder="document_chunks_v1" {...field} />
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    <FormField
+                      control={control}
+                      name={`fullTextArtifacts.${index}.field`}
+                      render={({ field }) => (
+                        <FormItem className="flex-1">
+                          <FormLabel>Content field (optional)</FormLabel>
+                          <FormControl>
+                            <Input placeholder="Inherit shared field" {...field} />
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                  </>
+                )}
+              </RepeatingGroup>
+            </div>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              Index the complete stored document using Antfly&apos;s default document text
+              projection.
+            </p>
+          )}
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {artifactSourcesSupported === true ? (
+            <FormField
+              control={control}
+              name="graphSourceType"
+              render={({ field }) => (
+                <FormItem>
+                  <FormLabel>Graph source</FormLabel>
+                  <FormControl>
+                    <RadioGroup
+                      onValueChange={field.onChange}
+                      value={field.value}
+                      className="flex gap-4"
+                    >
+                      <FormItem className="flex items-center gap-2 space-y-0">
+                        <FormControl>
+                          <RadioGroupItem value="document_fields" />
+                        </FormControl>
+                        <FormLabel className="font-normal">Document fields</FormLabel>
+                      </FormItem>
+                      <FormItem className="flex items-center gap-2 space-y-0">
+                        <FormControl>
+                          <RadioGroupItem value="artifacts" />
+                        </FormControl>
+                        <FormLabel className="font-normal">Artifact streams</FormLabel>
+                      </FormItem>
+                    </RadioGroup>
+                  </FormControl>
+                </FormItem>
+              )}
+            />
+          ) : artifactSourcesSupported === false ? (
+            <Alert>
+              <AlertDescription>
+                This deployment supports graph indexes over document fields. Artifact-backed graph
+                sources are unavailable.
+              </AlertDescription>
+            </Alert>
+          ) : null}
+
+          {graphSourceType === "document_fields" ? (
+            <div className="space-y-3">
+              <p className="text-xs text-muted-foreground">
+                Each edge type reads target document IDs from its field. Leave the field empty to
+                use explicit <code>_edges</code> entries with the matching type.
+              </p>
+              <RepeatingGroup
+                label="Edge types"
+                noun="edge type"
+                items={graphEdgeTypes.fields}
+                itemKey={(edgeType) => edgeType.id}
+                min={1}
+                max={MAX_SOURCES}
+                onAdd={() =>
+                  graphEdgeTypes.append({
+                    name: "",
+                    field: "",
+                    topology: "graph",
+                    allowSelfLoops: true,
+                  })
+                }
+                onRemove={(index) => graphEdgeTypes.remove(index)}
+              >
+                {(_edgeType, index) => (
+                  <div className="grid basis-full gap-3 border-l border-border pl-4 sm:grid-cols-2">
+                    <FormField
+                      control={control}
+                      name={`graphEdgeTypes.${index}.name`}
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>Edge type</FormLabel>
+                          <FormControl>
+                            <Input placeholder="related" {...field} />
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    <FormField
+                      control={control}
+                      name={`graphEdgeTypes.${index}.field`}
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>Target ID field (optional)</FormLabel>
+                          <FormControl>
+                            <Combobox
+                              options={schemaFields.map((value) => ({ value, label: value }))}
+                              value={field.value}
+                              onChange={field.onChange}
+                              placeholder="Select or enter field"
+                              allowCustomValue
+                            />
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    <FormField
+                      control={control}
+                      name={`graphEdgeTypes.${index}.topology`}
+                      render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>Topology</FormLabel>
+                          <Select value={field.value} onValueChange={field.onChange}>
+                            <FormControl>
+                              <SelectTrigger>
+                                <SelectValue />
+                              </SelectTrigger>
+                            </FormControl>
+                            <SelectContent>
+                              <SelectItem value="graph">Graph</SelectItem>
+                              <SelectItem value="tree">Tree</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </FormItem>
+                      )}
+                    />
+                    <FormField
+                      control={control}
+                      name={`graphEdgeTypes.${index}.allowSelfLoops`}
+                      render={({ field }) => (
+                        <FormItem className="flex items-center justify-between rounded-md border px-3 py-2">
+                          <FormLabel className="font-normal">Allow self-loops</FormLabel>
+                          <FormControl>
+                            <Switch checked={field.value} onCheckedChange={field.onChange} />
+                          </FormControl>
+                        </FormItem>
+                      )}
+                    />
+                  </div>
+                )}
+              </RepeatingGroup>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <p className="text-xs text-muted-foreground">
+                Sources are evaluated in order; earlier sources win when multiple artifacts produce
+                the same edge identity.
+              </p>
+              <RepeatingGroup
+                label="Graph sources"
+                noun="graph source"
+                items={graphSources.fields}
+                itemKey={(source) => source.id}
+                min={1}
+                max={MAX_SOURCES}
+                onAdd={() =>
+                  graphSources.append({
+                    artifact: "",
+                    path: "",
+                    format: "extraction_relation",
+                    mentionEdgeType: "",
+                    nodeModel: "document",
+                    targetNode: "",
+                    edgeType: "",
+                    edgeWeight: "",
+                    edgeMetadata: "",
+                    contextFields: "",
+                  })
+                }
+                onRemove={(index) => graphSources.remove(index)}
+              >
+                {(_source, index) => (
+                  <div className="basis-full space-y-2 border-l border-border pl-4">
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      <FormField
+                        control={control}
+                        name={`graphSources.${index}.artifact`}
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>Artifact</FormLabel>
+                            <FormControl>
+                              <Input placeholder="relations_v1" {...field} />
+                            </FormControl>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+                      <FormField
+                        control={control}
+                        name={`graphSources.${index}.path`}
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>JSON path</FormLabel>
+                            <FormControl>
+                              <Input placeholder="$.relations[*]" {...field} />
+                            </FormControl>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+                      <FormField
+                        control={control}
+                        name={`graphSources.${index}.format`}
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>Format</FormLabel>
+                            <Select value={field.value} onValueChange={field.onChange}>
+                              <FormControl>
+                                <SelectTrigger>
+                                  <SelectValue />
+                                </SelectTrigger>
+                              </FormControl>
+                              <SelectContent>
+                                <SelectItem value="extraction_relation">
+                                  Extraction relation
+                                </SelectItem>
+                                <SelectItem value="extraction_graph">Extraction graph</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </FormItem>
+                        )}
+                      />
+                      <FormField
+                        control={control}
+                        name={`graphSources.${index}.nodeModel`}
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>Node model</FormLabel>
+                            <Select value={field.value} onValueChange={field.onChange}>
+                              <FormControl>
+                                <SelectTrigger>
+                                  <SelectValue />
+                                </SelectTrigger>
+                              </FormControl>
+                              <SelectContent>
+                                <SelectItem value="document">Document</SelectItem>
+                                <SelectItem value="external">External</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </FormItem>
+                        )}
+                      />
+                      <FormField
+                        control={control}
+                        name={`graphSources.${index}.mentionEdgeType`}
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>Mention edge type</FormLabel>
+                            <FormControl>
+                              <Input placeholder="mentions" {...field} />
+                            </FormControl>
+                          </FormItem>
+                        )}
+                      />
+                      <FormField
+                        control={control}
+                        name={`graphSources.${index}.targetNode`}
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>Target node template</FormLabel>
+                            <FormControl>
+                              <Input placeholder="{{ _item.target.text }}" {...field} />
+                            </FormControl>
+                          </FormItem>
+                        )}
+                      />
+                      <FormField
+                        control={control}
+                        name={`graphSources.${index}.edgeType`}
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>Edge type template</FormLabel>
+                            <FormControl>
+                              <Input placeholder="{{ _item.predicate }}" {...field} />
+                            </FormControl>
+                          </FormItem>
+                        )}
+                      />
+                      <FormField
+                        control={control}
+                        name={`graphSources.${index}.edgeWeight`}
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>Edge weight</FormLabel>
+                            <FormControl>
+                              <Input placeholder="1.0 or {{ _item.confidence }}" {...field} />
+                            </FormControl>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+                      <FormField
+                        control={control}
+                        name={`graphSources.${index}.edgeMetadata`}
+                        render={({ field }) => (
+                          <FormItem className="sm:col-span-2">
+                            <FormLabel>Edge metadata JSON</FormLabel>
+                            <FormControl>
+                              <Textarea
+                                className="min-h-20 font-mono text-xs"
+                                placeholder={'{"evidence":"{{ _item.evidence }}"}'}
+                                {...field}
+                              />
+                            </FormControl>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+                      <FormField
+                        control={control}
+                        name={`graphSources.${index}.contextFields`}
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel>Context fields</FormLabel>
+                            <FormControl>
+                              <Input placeholder="title, body" {...field} />
+                            </FormControl>
+                            <FormMessage />
+                          </FormItem>
+                        )}
+                      />
+                    </div>
+                    {graphSources.fields.length > 1 && (
+                      <div className="flex flex-wrap gap-2">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          disabled={index === 0}
+                          aria-label={`Move graph source ${index + 1} earlier`}
+                          onClick={() => graphSources.move(index, index - 1)}
+                        >
+                          Move earlier
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          disabled={index === graphSources.fields.length - 1}
+                          aria-label={`Move graph source ${index + 1} later`}
+                          onClick={() => graphSources.move(index, index + 1)}
+                        >
+                          Move later
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </RepeatingGroup>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
+/** What the form holds before anything is filled in. */
+export function indexFormDefaults(artifactSourcesAvailable: boolean): IndexFormData {
+  return {
+    name: "",
+    indexType: "embeddings",
+    sourceType: "field",
+    field: "",
+    template: "",
+    artifactSources: [{ artifact: "", sourceArtifact: "", field: "text" }],
+    fullTextSourceType: "field",
+    fullTextField: "",
+    fullTextArtifacts: [{ artifact: "", field: "" }],
+    graphSourceType: artifactSourcesAvailable ? "artifacts" : "document_fields",
+    graphEdgeTypes: [
+      {
+        name: "",
+        field: "",
+        topology: "graph",
+        allowSelfLoops: true,
+      },
+    ],
+    graphSources: [
+      {
+        artifact: "",
+        path: "$.relations[*]",
+        format: "extraction_relation",
+        mentionEdgeType: "",
+        nodeModel: "document",
+        targetNode: "",
+        edgeType: "",
+        edgeWeight: "",
+        edgeMetadata: "",
+        contextFields: "",
+      },
+    ],
+    dimension: 0,
+    embedder: {
+      provider: "ollama",
+      model: "",
+    },
+    chunker: undefined,
+  };
+}
+
+type Draft = {
+  [Key in keyof IndexFormData]?: IndexFormData[Key] extends Array<infer Item>
+    ? Array<Partial<Item> | undefined>
+    : IndexFormData[Key] extends object
+      ? Partial<IndexFormData[Key]>
+      : IndexFormData[Key];
+};
+
+/**
+ * The index configuration a form being filled in makes so far, for showing it
+ * as JSON. Rows without a name are left out.
+ */
+export function draftIndexConfig(data: Draft): IndexConfig {
+  let indexConfig: IndexConfig;
+  if (data.indexType === "full_text") {
+    indexConfig = {
+      name: data.name || "",
+      type: "full_text",
+      ...(data.fullTextSourceType === "artifacts"
+        ? {
+            sources: (data.fullTextArtifacts ?? [])
+              .filter((source) => source?.artifact)
+              .map((source) => ({
+                artifact: source?.artifact || "",
+                ...(source?.field?.trim() ? { field: source.field.trim() } : {}),
+              })),
+            ...(data.fullTextField?.trim() ? { field: data.fullTextField.trim() } : {}),
+          }
+        : data.fullTextSourceType === "field"
+          ? { field: data.fullTextField || "" }
+          : {}),
+    } as IndexConfig;
+  } else if (data.indexType === "graph") {
+    indexConfig =
+      data.graphSourceType === "document_fields"
+        ? ({
+            name: data.name || "",
+            type: "graph",
+            edge_types: (data.graphEdgeTypes ?? [])
+              .filter((edgeType) => edgeType?.name)
+              .map((edgeType) =>
+                buildGraphEdgeTypeConfig({
+                  name: edgeType?.name ?? "",
+                  field: edgeType?.field,
+                  topology: edgeType?.topology ?? "graph",
+                  allowSelfLoops: edgeType?.allowSelfLoops ?? true,
+                })
+              ),
+          } as IndexConfig)
+        : ({
+            name: data.name || "",
+            type: "graph",
+            sources: (data.graphSources ?? [])
+              .filter((source) => source?.artifact)
+              .map((source) =>
+                buildGraphSourceConfig({
+                  artifact: source?.artifact || "",
+                  path: source?.path,
+                  format: source?.format ?? "extraction_relation",
+                  mentionEdgeType: source?.mentionEdgeType,
+                  nodeModel: source?.nodeModel ?? "document",
+                  targetNode: source?.targetNode,
+                  edgeType: source?.edgeType,
+                  edgeWeight: source?.edgeWeight,
+                  edgeMetadata: source?.edgeMetadata,
+                  contextFields: source?.contextFields,
+                })
+              ),
+          } as IndexConfig);
+  } else {
+    const sourceType = data.sourceType ?? "field";
+    const artifactSources = data.artifactSources ?? [];
+    indexConfig =
+      sourceType === "artifacts"
+        ? ({
+            name: data.name || "",
+            type: "embeddings",
+            dimension: data.dimension || undefined,
+            sources: artifactSources
+              .filter((source) => source?.artifact)
+              .map((source) => ({ artifact: source?.artifact || "" })),
+            enrichments: artifactSources
+              .filter((source) => source?.artifact)
+              .map((source) => ({
+                name: source?.artifact || "",
+                kind: "embedding" as const,
+                field: source?.field || "text",
+                ...(source?.sourceArtifact ? { source_artifact_name: source.sourceArtifact } : {}),
+                ...(data.dimension ? { expected_dims: data.dimension } : {}),
+              })),
+            embedder: data.embedder as GeneratorConfig,
+          } as IndexConfig)
+        : ({
+            name: data.name || "",
+            type: "embeddings",
+            dimension: data.dimension || 0,
+            field: sourceType === "field" ? data.field : undefined,
+            template: sourceType === "template" ? data.template : undefined,
+            embedder: data.embedder as GeneratorConfig,
+            chunker: data.chunker || undefined,
+          } as IndexConfig);
+  }
+  return indexConfig;
+}
+
+/** The index configuration a finished form makes, as the API takes it. */
+export function indexConfigFromForm(data: IndexFormData): IndexConfig {
+  let indexConfig: IndexConfig;
+  if (data.indexType === "full_text") {
+    indexConfig =
+      data.fullTextSourceType === "artifacts"
+        ? ({
+            ...artifactFullTextIndexConfig(data.name, {
+              sources: data.fullTextArtifacts.map((source) => ({
+                artifact: source.artifact.trim(),
+                ...(source.field?.trim() ? { field: source.field.trim() } : {}),
+              })),
+              ...(data.fullTextField?.trim() ? { field: data.fullTextField.trim() } : {}),
+            }),
+          } as IndexConfig)
+        : ({
+            name: data.name,
+            type: "full_text",
+            ...(data.fullTextSourceType === "field" ? { field: data.fullTextField?.trim() } : {}),
+          } as IndexConfig);
+  } else if (data.indexType === "graph") {
+    indexConfig =
+      data.graphSourceType === "document_fields"
+        ? ({
+            name: data.name,
+            type: "graph",
+            edge_types: data.graphEdgeTypes.map(buildGraphEdgeTypeConfig),
+          } as IndexConfig)
+        : ({
+            name: data.name,
+            type: "graph",
+            sources: graphIndexSources(...data.graphSources.map(buildGraphSourceConfig)),
+          } as IndexConfig);
+  } else {
+    const embedderConfig = indexEmbedderConfigFromForm(data.embedder);
+
+    indexConfig =
+      data.sourceType === "artifacts"
+        ? artifactEmbeddingIndexConfig(data.name, {
+            sources: data.artifactSources.map((source) => ({
+              artifact: source.artifact.trim(),
+              ...(source.sourceArtifact?.trim()
+                ? { sourceArtifact: source.sourceArtifact.trim() }
+                : {}),
+              field: source.field?.trim() || "text",
+            })),
+            embedder: embedderConfig,
+            ...(data.dimension ? { dimension: data.dimension } : {}),
+          })
+        : ({
+            name: data.name,
+            type: "embeddings" as const,
+            dimension: data.dimension || 0,
+            field: data.sourceType === "field" ? data.field : undefined,
+            template: data.sourceType === "template" ? data.template : undefined,
+            embedder: embedderConfig,
+            chunker: data.chunker || undefined,
+          } as IndexConfig);
+  }
+  return indexConfig;
+}
