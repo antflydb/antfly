@@ -5964,13 +5964,13 @@ operations. Its verification commands supply machine-readable evidence
 for the operator to advance a rollout and for Colony to retire a key.
 
 The Kubernetes operator in Colony turns encryption policy into cluster
-configuration.
-It selects storage classes, mounts key references, schedules backup and restore
-drills, and coordinates migration or rotation one voter at a time. Quorum
-health and successful Antfly verification gate the next voter. Use a stable
-restore idempotency key across Kubernetes Job retries and retain the Antfly
-job ID. The operator can report a key wait as a recoverable condition and
-continue observing that job after access is restored.
+configuration. Its rollout responsibilities are to select approved storage
+classes, mount key references, run isolated restore drills and coordinate
+migration or rotation one voter at a time. Quorum health and successful Antfly
+verification gate the next voter. Use a stable restore idempotency key across
+Kubernetes Job retries and retain the Antfly job ID. The operator can report a
+key wait as a recoverable condition and continue observing that job after
+access is restored.
 
 Colony's operator already resolves backup and restore storage through
 named server connections and selects each PVC's StorageClass. Wire the
@@ -5993,8 +5993,11 @@ native bundle with unclassified files can still prove a known dependency. A scan
 the copy unverified while those files remain unclassified.
 [Native primary retirement evidence](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 Use the provisioned volume and snapshot identities to check the effective
-KMS policy. A StorageClass change for an existing cluster requires
-replacement storage and a verified recovery.
+KMS policy. The Colony CRD declares `ebsEncrypted` and `ebsKmsKeyId` and
+validates their combination. The PVC controller selects a StorageClass, so
+deployment acceptance checks the class configuration and the encryption and
+key reported for the bound volume. A StorageClass change for an existing
+cluster requires replacement storage and a verified recovery.
 [Operator backup and restore](https://github.com/antflydb/colony/blob/main/go/pkg/operator/docs/operations/backup-restore.md) ·
 [Operator storage](https://github.com/antflydb/colony/blob/main/go/pkg/operator/docs/operations/storage.md)
 
@@ -6006,10 +6009,24 @@ provider and proxy connections. Before retiring a key, reconcile Antfly's
 live and retained key dependencies, the operator's voter recovery results,
 and Colony's cloud copies and recovery permissions.
 
+For hosted tenant backups on GCS, Colony's JobsAF owns scheduling and
+retention. Pulumi provisions the bucket, and JobsAF grants access to the
+tenant's managed folder through Workload Identity. The operator's backup
+CRD remains an entry point for operator-managed clusters. Use one scheduler
+per installation. The hosted path retains native objects and a downloadable
+ZIP, and GCS soft deletion can retain them beyond application expiration.
+Record both copies, including retained object generations, in the recovery
+inventory. The ZIP packages native objects. If the deployment promises
+confidentiality after download, require Antfly archive encryption for the
+downloadable payload and demonstrate a restore independently of the bucket.
+[Colony managed backup lifecycle](https://github.com/antflydb/colony/blob/336e380b2/docs/cloud/managed-backup-gcs.md)
+
 The retirement evidence command binds local, EBS, AWS Backup and S3 audit
 reports to an independently maintained inventory and audit window. It
 preserves known dependencies when another scope is unverified and
-requires the source-vault audit for restore-access views.
+requires the source-vault audit for restore-access views. Apply the same
+inventory requirement to GCS generations and soft-deleted copies when the
+hosted path uses GCS. That provider needs its own retirement evidence.
 [Retirement evidence reconciliation](../docs/reference/s3-storage.md#reconciling-retirement-evidence-across-storage-scopes)
 
 | Deployment gate | Evidence required |
