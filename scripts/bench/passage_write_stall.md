@@ -2374,3 +2374,86 @@ versus 5.408 and 5.817 s for independent callers at equal byte counts.
 These timings cover only the synthetic plane with simultaneous starts.
 The shared eager pass needed 318 reads. Separating the refinement plane
 alone offers little benefit for these broad queries.
+
+#### How much can a filter skip?
+
+The eight frozen queries admitted 153,801 of 1,628,734 row visits.
+Together they admitted 122,495 distinct positions out of 212,159.
+Per-query work and the shared device footprint diverge sharply.
+
+| Rows per group | Row visits avoided | Distinct rows avoided | Share of distinct rows |
+| ---: | ---: | ---: | ---: |
+| 16 | 363,638 | 856 | 0.40% |
+| 32 | 133,046 | 232 | 0.11% |
+| 64 | 31,076 | 40 | 0.02% |
+| 128 | 18,404 | 40 | 0.02% |
+| Whole leaf | 2,016 | 0 | 0% |
+
+All 1,263 visited leaves had a match for at least one caller. Even
+selecting individual eligible positions touched every 4 KiB sign-code
+block in the compact replay. Every group size cost 78 reads and
+20,369,408 bytes, equal to reading the entire sign plane.
+
+The compact ordinal and offset model needed 10 reads and 2,547,712
+bytes. Pinning that column cost 10 reads at load and saved 10 on the
+first query wave. Pinning the sign plane cost 78 reads and 223–225 ms
+at load. Both pinned columns took zero reads during serving and returned
+to their original counts after eviction. These are independent synthetic
+replays. The sign replay does not rescore or change refinement decisions.
+
+In separate DB runs, a 64 MiB budget charged 5,447,680 bytes initially
+for centroids and navigation, rising to 67.03–67.04 MB after serving.
+The two waves took 10.90–11.38 s and 3,254–3,299 reads versus
+10.42–11.12 s and 3,142–3,334 reads on their unpinned controls. Both
+pinned runs saved about 5 MB of device traffic. Neither demonstrated
+a repeatable latency benefit. Their opens took 30.1–32.7 s.
+
+#### Scheduled database results
+
+These are two trials per configuration on the same 4-vCPU, 8-GiB
+Linux VM at 300 read IOPS. The standalone DB binary used the v0.3.x
+test code from `200531d0e9` (binary SHA-256
+`c8eccd5caf5ca86be35c9fe0e4d95e3f20c42844d31fac0ca4a8b90d1b7510da`).
+The eight arrivals spanned about four seconds. All 192 cold and warm
+responses matched both frozen 4-bit references on ordered IDs, page
+projections and overlap with the scoped exhaustive results. Every warm
+wave took zero device reads.
+
+| Preparation and use | Posting reads | Cold reads | Cold MB | Wave s | Slowest request s | Warm max ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| None extra | Default | 3,196–3,404 | 146.9–147.3 | 10.61–11.30 | 10.52–11.22 | 65–70 |
+| None extra | Ordered | 2,159–2,161 | 150.9–151.9 | 7.200–7.204 | 6.41–7.02 | 65.7–66.3 |
+| Prepare only | Default | 2,277–2,323 | 122.0 | 7.55–8.94 | 7.55–8.65 | 67–69 |
+| Prepare and use | Default | 2,363–2,401 | 122.0 | 7.86–7.96 | 7.55–7.75 | 53–56 |
+| Prepare only | Ordered | 1,367–1,369 | 127.5–127.9 | 4.54–4.56 | 3.75–3.83 | 64–72 |
+| Prepare and use | Ordered | 1,345–1,370 | 126.9–127.1 | 4.48–4.54 | 3.45–3.53 | 52–56 |
+
+Three separate four-run sequences alternated controls and experiments
+in ABBA order. The first compared ordinary and ordered reads. The second
+compared preparation alone with combined reuse and ordering. The third
+compared preparation plus ordering with preparation plus reuse.
+Use the filter and projection controls together as described above.
+Only reuse trials served all 800 projections per wave from the cover.
+
+All trials shared the native rebuild, payload sharing, vector directory
+priming and bounded text CRC hints. Wave times exclude opening the DB
+(29.9–30.1 s) and preparing the native generation (169.8–181.2 s).
+Process peak RSS including setup was 3.03–3.66 GiB. Extra preparation
+resolved six predicates (2.07 MB) and loaded page projections for
+290,936 keys (21.23 MB payload). It cost 440 reads and 1.55–3.16 s
+per prepared trial and warmed data even when reuse was disabled.
+
+Charging that extra work to the combined waves gives 1,785 and 1,810
+reads and 6.04 and 6.11 s. Reuse reduced warm maxima, but cold read
+counts overlapped the prepared, reuse-disabled controls. Ordering was
+the repeatable cold improvement without knowing future predicates.
+It traded a few additional MB for fewer operations. The five-second
+target remains open without extra preparation. These trials exercised
+a frozen, read-only shard without live recovery or HTTP.
+
+A separate replay with SHA-256 plan checks validated all 16 configurations
+per strategy. The selective 64 KiB wave needed 319 shared reads in 1.018 s
+and 1,521 independent reads in 5.012 s, both at 82,509,824 bytes. The
+sparse control needed two shared reads at every size with the same bytes
+as independent reads at that size. Larger blocks still amplified sparse
+traffic from 12 KiB at 4 KiB to 512 KiB at 256 KiB.
