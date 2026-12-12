@@ -1185,13 +1185,9 @@ A repeat through the build target verified another 10,368 documents. Median matc
 
 #### Predecessor digest with the vote
 
-A proposer in an ordered epoch attaches the digest of its durable predecessor to the next vote request. A follower one slot behind can learn the predecessor and record its vote in that request when it already holds the predecessor bytes. Followers missing content or earlier slots use the same bounded repair stream. Peers that reject the extension receive the legacy vote encoding.
+A proposer in an ordered epoch attaches the digest of its durable predecessor to the next vote request. A follower one slot behind can learn the predecessor and record its vote in that request when it already holds the predecessor bytes. Followers missing content or earlier slots use the same bounded repair stream. When the frame limit prevents sending the hint, the proposer retries the vote without it.
 
-The loopback trace observed 64 missing-predecessor responses on 32 native writes before this change. With the digest attached, all 64 follower votes completed on the first request. The mixed-version process test used the old executable as the only available remote voter, recovered the acknowledged updates on a cold majority, and then issued another update through the old proposer.
-
-```sh
-python3 bench/consensus/process_recovery.py /path/to/quepaxa-test-replica --previous-binary /path/to/previous/quepaxa-test-replica
-```
+The loopback trace observed 64 missing-predecessor responses on 32 native writes before this change. With the digest attached, all 64 follower votes completed on the first request. A development-only mixed-build trial also recovered the acknowledged updates on a cold majority with one earlier executable.
 
 Six interleaved trials per workload compared the predecessor digest with the paired-WAL build and the same fixed-shard Raft fixture. The cold majorities verified all 15,552 documents across 36 trials. The table reports median rows per second. [Per-trial results and executable digests](results/native-rows-predecessor-digest-macos-arm64.jsonl)
 

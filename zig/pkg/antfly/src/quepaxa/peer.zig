@@ -551,13 +551,8 @@ pub fn Peer(comptime Log: type) type {
                 });
             };
             errdefer response.deinit(self.alloc);
-            if (response.status != 200) {
-                if (message == .record and message.record.predecessor != null and
-                    (response.status == 400 or response.status == 413)) return error.LegacyRecordRequired;
-                if ((message == .lookup_range or message == .candidate_range) and (response.status == 400 or response.status == 413))
-                    return error.LegacyLookupRequired;
-                return error.PeerRequestFailed;
-            }
+            if (response.status == 413) return error.FrameTooLarge;
+            if (response.status != 200) return error.PeerRequestFailed;
             const reply = try Wire.decode(&key, self.config.max_frame_bytes, response.body);
             try Wire.verifyResponse(frame, try Wire.tag(bytes), reply);
             return .{ .voter = voter, .response = response, .message = reply.message };
@@ -571,7 +566,7 @@ pub fn Peer(comptime Log: type) type {
 
         fn remoteContent(self: *Self, voter: usize, slot: Log.SlotId, request: Wire.Message) !Received {
             return self.call(voter, slot, request) catch |err| switch (err) {
-                error.LegacyLookupRequired, error.FrameTooLarge => if (request == .candidate_range)
+                error.FrameTooLarge => if (request == .candidate_range)
                     self.call(voter, slot, .candidate)
                 else
                     err,
@@ -698,7 +693,7 @@ pub fn Peer(comptime Log: type) type {
                 };
                 hint = null;
                 var got = self.call(voter, req.slot, .{ .record = record }) catch |err| switch (err) {
-                    error.LegacyRecordRequired, error.FrameTooLarge => {
+                    error.FrameTooLarge => {
                         if (record.predecessor == null) return err;
                         continue;
                     },
@@ -1137,12 +1132,12 @@ pub fn Peer(comptime Log: type) type {
             };
         }
 
-        fn fetchFollow(self: *Self, voter: usize, slot: Log.SlotId, remaining: usize, legacy: *bool) !Received {
-            if (remaining > 1 and !legacy.*) {
+        fn fetchFollow(self: *Self, voter: usize, slot: Log.SlotId, remaining: usize) !Received {
+            if (remaining > 1) {
                 // Reserve budget to apply the fetched entries as well.
                 const request: Wire.Message = .{ .lookup_range = self.rangeRequest(remaining / 2 + remaining % 2) };
                 if (self.call(voter, slot, request)) |reply| return reply else |err| switch (err) {
-                    error.LegacyLookupRequired, error.FrameTooLarge => legacy.* = true,
+                    error.FrameTooLarge => {},
                     else => return err,
                 }
             }
@@ -1164,7 +1159,6 @@ pub fn Peer(comptime Log: type) type {
             if (budget == 0) return error.InvalidFollowBudget;
             const Sink = @typeInfo(@TypeOf(sink)).pointer.child;
             var remaining = budget;
-            var legacy_lookup = false;
             var batch: ?LearnedBatch = null;
             defer if (batch) |*pending| pending.response.deinit(self.alloc);
             while (remaining > 0) {
@@ -1204,7 +1198,7 @@ pub fn Peer(comptime Log: type) type {
                 var single: ?http.HttpResponse = null;
                 defer if (single) |*response| response.deinit(self.alloc);
                 if (content == null) {
-                    var got = self.fetchFollow(voter, slot, remaining, &legacy_lookup) catch |err| switch (err) {
+                    var got = self.fetchFollow(voter, slot, remaining) catch |err| switch (err) {
                         error.Canceled, error.OutOfMemory => return err,
                         else => return .unavailable,
                     };
@@ -1383,7 +1377,6 @@ pub fn Peer(comptime Log: type) type {
         const ReadRepair = struct {
             rounds: usize,
             batch: ?LearnedBatch = null,
-            legacy: bool = false,
         };
 
         fn learnReadEntry(self: *Self, slot: Log.SlotId, voter: usize, content: Wire.Content) !void {
@@ -1402,9 +1395,8 @@ pub fn Peer(comptime Log: type) type {
             var got = try self.call(self.log.local, slot, .candidate);
             if (got.message == .undecided) {
                 got.response.deinit(self.alloc);
-                const request: Wire.Message = if (limit > 1 and !repair.legacy) .{ .candidate_range = self.rangeRequest(limit) } else .candidate;
+                const request: Wire.Message = if (limit > 1) .{ .candidate_range = self.rangeRequest(limit) } else .candidate;
                 got = (try self.firstRemoteContent(slot, request)) orelse return error.ReadSlotUnavailable;
-                if (request == .candidate_range and got.message == .learned) repair.legacy = true;
             }
             if (got.message == .learned_range) {
                 repair.batch = .init(got, slot.index);

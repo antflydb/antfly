@@ -293,15 +293,15 @@ test "QuePaxa HTTP retransmits a conditional proposal after losing its vote repl
     try std.testing.expectEqual(Log.digest(5, "conditional update"), (try proposer.log.decision(try proposer.log.slot(1))).?);
 }
 
-test "QuePaxa HTTP records the next vote with its predecessor and falls back for older peers" {
+test "QuePaxa HTTP sends a predecessor hint with the next vote and retries without it on frame limits" {
     const Wire = Log.PeerProtocol;
     const Http = @import("antfly").raft.transport.http_common;
     const Trace = struct {
         inner: Http.RequestExecutor,
         key: [32]u8,
-        reject_hint: bool = false,
+        limit_hint: bool = false,
         hinted: usize = 0,
-        legacy: usize = 0,
+        unhinted: usize = 0,
         learns: usize = 0,
 
         fn exchange(ptr: *anyopaque, alloc: std.mem.Allocator, req: Http.HttpRequest) !Http.HttpResponse {
@@ -311,9 +311,9 @@ test "QuePaxa HTTP records the next vote with its predecessor and falls back for
             if (frame.to == members[1]) switch (frame.message) {
                 .record => |r| if (r.predecessor != null) {
                     self.hinted += 1;
-                    if (self.reject_hint) return .{ .status = 400 };
+                    if (self.limit_hint) return .{ .status = 413 };
                 } else {
-                    self.legacy += 1;
+                    self.unhinted += 1;
                 },
                 .learn => self.learns += 1,
                 else => {},
@@ -338,13 +338,13 @@ test "QuePaxa HTTP records the next vote with its predecessor and falls back for
     try std.testing.expectEqual(2, try preferred.submit(12, "update", rng.random(), 8));
     try std.testing.expectEqual(1, cluster.logs[1].committed);
     try std.testing.expectEqual(1, trace.hinted);
-    try std.testing.expectEqual(1, trace.legacy);
+    try std.testing.expectEqual(1, trace.unhinted);
     try std.testing.expectEqual(0, trace.learns);
 
-    trace.reject_hint = true;
+    trace.limit_hint = true;
     try std.testing.expectEqual(3, try preferred.submit(13, "another update", rng.random(), 8));
     try std.testing.expectEqual(2, trace.hinted);
-    try std.testing.expectEqual(3, trace.legacy);
+    try std.testing.expectEqual(3, trace.unhinted);
     try std.testing.expectEqual(1, trace.learns);
     cluster.stop(1);
     try cluster.recover(1);
@@ -558,7 +558,7 @@ test "QuePaxa HTTP follower resumes the same slot after apply admission is defer
     try std.testing.expectEqual(@as(u64, 2), sink.index);
 }
 
-test "QuePaxa HTTP follower batches cold catch-up within the response budget and falls back for older peers" {
+test "QuePaxa HTTP follower batches cold catch-up within the response budget and rejects invalid range requests" {
     try exerciseColdCatchUp(.follow);
 }
 
@@ -575,7 +575,7 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
     const Trace = struct {
         inner: Http.RequestExecutor,
         key: [32]u8,
-        legacy: bool,
+        range_error: ?u16 = null,
         online: bool = true,
         ranges: usize = 0,
         single: usize = 0,
@@ -587,7 +587,10 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             switch (frame.message) {
                 .lookup_range, .candidate_range => {
                     self.ranges += 1;
-                    if (self.legacy) return .{ .status = 400 };
+                    if (self.range_error) |status| {
+                        self.range_error = null;
+                        return .{ .status = status };
+                    }
                 },
                 .lookup, .candidate => self.single += 1,
                 .read_probe => {},
@@ -619,12 +622,25 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
     for (1..6) |index| try std.testing.expectEqual(@as(u64, index), try donor.submit(index, "payload", rng.random(), 64));
 
     const cfg: FollowerLog.Config = .{ .node = members[2], .group = group_id, .epoch = 1, .members = members, .ordered_membership = true, .application = 48 };
-    for ([_]enum { modern, limited, legacy }{ .modern, .limited, .legacy }) |mode| {
+    const Mode = enum { full, limited, oversized, invalid };
+    const modes: []const Mode = if (operation == .follow)
+        &.{ .full, .limited, .oversized, .invalid }
+    else
+        &.{ .full, .limited, .oversized };
+    for (modes) |mode| {
         var wal = qp.testing.MemoryWal{ .allocator = a };
         defer wal.deinit();
         var log = try FollowerLog.create(a, &wal, cfg);
         defer log.deinit();
-        var trace: Trace = .{ .inner = cluster.http.executor(), .key = cfg.peerKey(donor.config.key), .legacy = mode == .legacy };
+        var trace: Trace = .{
+            .inner = cluster.http.executor(),
+            .key = cfg.peerKey(donor.config.key),
+            .range_error = switch (mode) {
+                .oversized => 413,
+                .invalid => 400,
+                else => null,
+            },
+        };
         var follower: Follower = .{
             .alloc = a,
             .io = std.testing.io,
@@ -641,6 +657,13 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             },
         };
         var sink: Sink = .{};
+        if (mode == .invalid) {
+            try std.testing.expectEqual(.unavailable, try follower.followOnce(0, &sink, 12));
+            try std.testing.expectEqual(1, trace.ranges);
+            try std.testing.expectEqual(0, trace.single);
+            try std.testing.expectEqual(0, sink.index);
+            continue;
+        }
         switch (operation) {
             .follow => try std.testing.expectEqual(.idle, try follower.followOnce(0, &sink, 12)),
             .strong_read => {
@@ -652,14 +675,16 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
         try std.testing.expectEqual(5, sink.index);
         try std.testing.expectEqual(try donor.log.prefixHash(5), try log.prefixHash(5));
         const ranges: usize = switch (mode) {
-            .modern => if (operation == .follow) 2 else 1,
+            .full => if (operation == .follow) 2 else 1,
             .limited => if (operation == .follow) 4 else 2,
-            .legacy => 1,
+            .oversized => if (operation == .follow) 3 else 2,
+            .invalid => unreachable,
         };
         const singles: usize = switch (mode) {
-            .modern => 0,
+            .full => 0,
             .limited => if (operation == .follow) 0 else 1,
-            .legacy => if (operation == .follow) 6 else 5,
+            .oversized => 1,
+            .invalid => unreachable,
         };
         try std.testing.expectEqual(ranges, trace.ranges);
         try std.testing.expectEqual(singles, trace.single);
