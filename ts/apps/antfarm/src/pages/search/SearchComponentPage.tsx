@@ -683,10 +683,13 @@ function SearchComponent({ table, indexes }: { table: Table; indexes: SearchInde
   const view = readComponentView(params);
   const fields = useMemo(() => schemaFields(table), [table]);
 
-  // The component in the address is the component that was built.
+  // The component in the address is the component that was built. It is shown
+  // only once the person builds it in this visit: arriving from a link, a
+  // reload or the history fills the form in, and the preview sends nothing.
   const held = params.get("component") ?? "";
   // biome-ignore lint/correctness/useExhaustiveDependencies: the component is read again only when its part of the address changes
   const built = useMemo(() => readComponentForm(params), [held]);
+  const [shown, setShown] = useState<string | null>(null);
   const [form, setForm] = useState<ComponentForm>(() => built ?? emptyComponentForm());
   // Arriving at another component, by a link or the back button, shows it in the form.
   const written = useRef(held);
@@ -694,20 +697,25 @@ function SearchComponent({ table, indexes }: { table: Table; indexes: SearchInde
   useEffect(() => {
     if (written.current === held) return;
     written.current = held;
+    setShown(null);
     setForm(built ?? emptyComponentForm());
   }, [held]);
 
   const needs = componentProblem(form);
   // The component is given the address of the API whole, so the code works outside this console.
   const at = { url: new URL(connection.apiUrl, window.location.origin).href, table: table.name };
-  const spec = built && !componentProblem(built) ? componentSpec(built, at) : null;
+  const spec =
+    built && shown === held && !componentProblem(built) ? componentSpec(built, at) : null;
   const code = spec ? componentCode(spec) : null;
+  // Raw reads the component the form holds, before it is built.
+  const drafted = needs ? null : componentSpec(form, at);
   const typed = useRef("");
 
   // The form runs as it is filled in, after a pause: the address takes each component the form can build.
   const build = () => {
     if (needs) return;
     const param = componentParam(form);
+    setShown(param);
     if (param === held) return;
     written.current = param;
     navigate(searchComponentPath(table.name, form, view), {
@@ -718,6 +726,7 @@ function SearchComponent({ table, indexes }: { table: Table; indexes: SearchInde
 
   const reset = () => {
     typed.current = "";
+    setShown(null);
     setForm(emptyComponentForm());
     written.current = "";
     navigate(searchComponentPath(table.name), { preventScrollReset: true });
@@ -770,7 +779,7 @@ function SearchComponent({ table, indexes }: { table: Table; indexes: SearchInde
               value === "code" || value === "raw" ? value : "preview"
             ),
         }}
-        raw={{ request: spec ? JSON.stringify(spec, null, 2) : null }}
+        raw={{ request: drafted ? JSON.stringify(drafted, null, 2) : null }}
         copy={code ? { label: "Copy code", value: code } : undefined}
       >
         {spec && code ? (

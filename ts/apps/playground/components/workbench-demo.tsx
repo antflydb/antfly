@@ -158,6 +158,8 @@ function BesideDemo() {
         onSelect: () => setText(sample.text),
       }))}
       reset={{ label: "Reset request", onSelect: reset }}
+      // The page runs once the person types, loads a sample or moves the size.
+      // Opening the page runs nothing, whatever the form holds.
       run={{
         on: "typing",
         request,

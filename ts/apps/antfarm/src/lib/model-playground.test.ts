@@ -3,8 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiRequestError } from "./api-request";
 import { draftKey } from "./drafts";
 import {
+  boundDraft,
   busyWait,
+  clearBoundDraft,
   clearDraft,
+  keepBoundDraft,
   keepDraft,
   modelsTaking,
   noModelSentence,
@@ -133,6 +136,44 @@ describe("drafts", () => {
     expect(readDraft("rerank")).toBe(null);
     localStorage.setItem(draftKey("playground.rerank.draft"), "{");
     expect(readDraft("rerank")).toBe(null);
+  });
+
+  it("keeps a draft for each connection, so one does not replace another", () => {
+    keepBoundDraft("rerank", "local-inference", { model: "mock-rerank", query: "mine" });
+    keepBoundDraft("rerank", "other-inference", { model: "other-rerank", query: "theirs" });
+    expect(boundDraft("rerank", "local-inference", "")).toEqual({
+      model: "mock-rerank",
+      query: "mine",
+    });
+    clearBoundDraft("rerank", "other-inference");
+    expect(boundDraft("rerank", "other-inference", "")).toBe(null);
+    expect(boundDraft("rerank", "local-inference", "")).not.toBe(null);
+  });
+
+  it("gives a draft back for the same connection and model", () => {
+    keepBoundDraft("rerank", "local-inference", { model: "mock-rerank", query: "q" });
+    expect(boundDraft("rerank", "local-inference", "mock-rerank")).toEqual({
+      model: "mock-rerank",
+      query: "q",
+    });
+    expect(boundDraft("rerank", "local-inference", "")).toEqual({
+      model: "mock-rerank",
+      query: "q",
+    });
+  });
+
+  it("does not give a draft entered for another connection or another model", () => {
+    keepBoundDraft("rerank", "local-inference", { model: "mock-rerank", query: "q" });
+    expect(boundDraft("rerank", "other-inference", "")).toBe(null);
+    expect(boundDraft("rerank", "other-inference", "mock-rerank")).toBe(null);
+    expect(boundDraft("rerank", "local-inference", "other-rerank")).toBe(null);
+    expect(boundDraft("embed", "local-inference", "")).toBe(null);
+  });
+
+  it("does not give a draft kept for no connection", () => {
+    keepDraft("rerank", { model: "mock-rerank", query: "q" });
+    expect(boundDraft("rerank", "local-inference", "mock-rerank")).toBe(null);
+    expect(boundDraft("rerank", "", "")).toBe(null);
   });
 });
 

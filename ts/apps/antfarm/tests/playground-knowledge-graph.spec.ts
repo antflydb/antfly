@@ -129,9 +129,13 @@ test("Knowledge graph builds the sample, draws it, and keeps its choices in the 
   expect(again.options.resolver.track_provenance).toBe(false);
   await expect(page).toHaveURL(/provenance=no/);
 
-  // Opening the address again shows the text from the draft, and it runs when asked.
+  // Opening the address again shows the text from the draft kept for this
+  // connection and model, and sends nothing until the person runs it.
+  const asked = api.sent.length;
   await page.reload();
   await expect(content(page).getByRole("textbox", { name: "Text" })).toHaveValue(/Hawthorne/);
+  await page.waitForTimeout(400);
+  expect(api.sent).toHaveLength(asked);
   await content(page).getByRole("button", { name: "Build graph" }).click();
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText('"works_at"');
   await content(page).getByRole("radio", { name: "Graph" }).click();

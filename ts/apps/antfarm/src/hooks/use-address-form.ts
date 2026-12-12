@@ -61,9 +61,11 @@ export function useAddressForm<Form>({
   }, [params, shownNames]);
   const [submitted, setSubmitted] = useState<Submitted<Form> | null>(null);
   const live = submitted !== null && submitted.key === addressKey;
+  // A request runs only once the person runs it in this visit. Arriving from
+  // a link, a reload or the history fills the form in and sends nothing.
   // biome-ignore lint/correctness/useExhaustiveDependencies: the request is read again only when its part of the address, or the form that was run, changes
   const ran = useMemo(
-    () => (live ? read(params, submitted.form) : read(params, null)),
+    () => (live ? read(params, submitted.form) : null),
     [addressKey, live, submitted]
   );
   const [form, setForm] = useState<Form>(() => read(params, initial()) ?? initial());
@@ -110,7 +112,7 @@ export function useAddressForm<Form>({
     params,
     form,
     setForm,
-    /** The request that was run, or null when there is none to show. */
+    /** The request the person ran in this visit, or null when there is none to show. */
     ran,
     /**
      * Runs what the form holds: the address takes the request's choices, and

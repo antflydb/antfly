@@ -86,19 +86,23 @@ function Search({ context }: { context: SearchContext }) {
   const navigate = useNavigate();
   const view = readSearchView(params);
 
-  // The request in the address is the request that was run. A request
-  // written as JSON is named in the address, and its JSON is held here: the
-  // JSON this visit ran under that address.
+  // The address holds the request that was run. A request written as JSON is
+  // named in the address, and its JSON is held here: the JSON this visit ran
+  // under that address. A request runs only once the person runs it in this
+  // visit: arriving from a link, a reload or the history fills the form in
+  // and sends nothing.
   const addressKey = searchRequestKey(params);
-  const [ranJson, setRanJson] = useState<{ key: string; json: string } | null>(null);
-  const heldJson = ranJson && ranJson.key === addressKey ? ranJson.json : null;
+  const [submitted, setSubmitted] = useState<{ key: string; json: string | null } | null>(null);
+  const live = submitted !== null && submitted.key === addressKey;
+  const heldJson = live ? submitted.json : null;
   // biome-ignore lint/correctness/useExhaustiveDependencies: the request is read again only when its part of the address, or the JSON run, changes
-  const ran = useMemo(() => {
+  const inAddress = useMemo(() => {
     const held = readSearchDraft(params, heldJson);
     return held?.mode === "form"
       ? { ...held, form: withLiveIndexes(held.form, context.indexes) }
       : held;
   }, [addressKey, heldJson, context.indexes]);
+  const ran = live ? inAddress : null;
   const ranRequest = useMemo(() => {
     if (!ran) return null;
     const { request, needs } = requestOfDraft(ran, context);
@@ -109,7 +113,7 @@ function Search({ context }: { context: SearchContext }) {
   // JSON editor with the request on the page, and runs nothing until the
   // person runs it.
   const shownDraft = (shown: SearchDraft | null): SearchDraft => {
-    if (ran) return ran;
+    if (inAddress) return inAddress;
     if (!namesJsonRequest(params)) return { mode: "form", form: emptySearchForm() };
     if (shown?.mode === "json") return shown;
     const form = shown?.form ?? emptySearchForm();
@@ -124,6 +128,9 @@ function Search({ context }: { context: SearchContext }) {
   useEffect(() => {
     if (written.current === addressKey) return;
     written.current = addressKey;
+    setSubmitted(null);
+    // The result of another request does not stand under this one.
+    setHeld(null);
     setDraft(shownDraft);
     setRefused(null);
   }, [addressKey]);
@@ -169,14 +176,17 @@ function Search({ context }: { context: SearchContext }) {
     if (needs || !request) return;
     const key = searchRequestKey(searchParamsOfDraft(next));
     // JSON runs from here: the address only names it.
-    if (next.mode === "json") setRanJson({ key, json: next.json });
+    setSubmitted({ key, json: next.mode === "json" ? next.json : null });
     const same =
-      next.mode === "form" ? ran !== null : JSON.stringify(request) === JSON.stringify(ranRequest);
+      live &&
+      (next.mode === "form"
+        ? ran !== null
+        : JSON.stringify(request) === JSON.stringify(ranRequest));
     if (key === addressKey && same) {
       search.refetch();
       return;
     }
-    // Other JSON under the same address runs as it is given.
+    // A request under the same address runs once it is submitted.
     if (key === addressKey) return;
     written.current = key;
     navigate(searchPath(table, next, view), { preventScrollReset: true });
@@ -204,7 +214,7 @@ function Search({ context }: { context: SearchContext }) {
   };
 
   const reset = () => {
-    setRanJson(null);
+    setSubmitted(null);
     setDraft({ mode: "form", form: emptySearchForm() });
     setRefused(null);
     setHeld(null);

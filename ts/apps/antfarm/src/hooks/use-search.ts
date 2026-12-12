@@ -43,6 +43,9 @@ export function useSearch(
     enabled: table !== "" && request !== null,
     // A search answers once. It is asked again when the person runs it again.
     staleTime: Number.POSITIVE_INFINITY,
+    // A result no page shows is let go, so a request the person runs again
+    // after the history returns to it is asked again.
+    gcTime: 0,
     retry: false,
   });
   return {

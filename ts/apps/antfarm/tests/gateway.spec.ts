@@ -79,11 +79,15 @@ test("Inference gateway runs a model the address names and keeps its choices in 
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText('"embedding"');
   await expect(page).toHaveURL(/view=raw/);
 
-  // Opening the address again fills the form and sends nothing.
+  // Opening the address again fills the form and sends nothing until the person runs it.
   await page.reload();
   await expect(content(page).getByRole("combobox", { name: "Operation" })).toHaveText("embeddings");
   await expect(content(page).getByRole("group", { name: "Request" })).toContainText("Hello world");
+  await page.waitForTimeout(400);
   expect(api.sent).toHaveLength(1);
+  await content(page).getByRole("button", { name: "Run request" }).click();
+  await expect(content(page).getByRole("group", { name: "Response" })).toContainText('"embedding"');
+  expect(api.sent).toHaveLength(2);
 
   await content(page).getByRole("button", { name: "Reset request" }).click();
   await expect(content(page).getByLabel("Model")).toHaveValue("");

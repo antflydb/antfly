@@ -27,22 +27,27 @@ const DESCRIPTION =
 
 function Artifacts({ table }: { table: string }) {
   const [params, setParams] = useSearchParams();
-  // The key in the address is the request that was run.
+  // The key in the address is the request that was run. It is looked up only
+  // once the person runs it in this visit: arriving from a link, a reload or
+  // the history fills the field in and sends nothing.
   const key = params.get("key") ?? "";
   const view = params.get("view") === "raw" ? "raw" : "table";
   const [draft, setDraft] = useState(key);
+  const [asked, setAsked] = useState<string | null>(null);
   // Arriving at another key, by a link or the back button, shows that key in the field.
   useEffect(() => setDraft(key), [key]);
   const keyId = useId();
-  const looked = useArtifacts(table, key);
+  const looked = useArtifacts(table, asked === key ? key : "");
   const typed = draft.trim();
 
   const run = () => {
     if (!typed) return;
-    if (typed === key) {
+    if (typed === key && asked === key) {
       looked.refetch();
       return;
     }
+    setAsked(typed);
+    if (typed === key) return;
     setParams(
       (held) => {
         const next = new URLSearchParams(held);

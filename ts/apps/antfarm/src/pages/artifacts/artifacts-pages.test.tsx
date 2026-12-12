@@ -232,11 +232,15 @@ describe("Artifacts", () => {
     expect(await screen.findByRole("link", { name: "document_units_v1" })).toBeTruthy();
   });
 
-  it("runs the look-up for the key in the address, and with Ctrl+Enter", async () => {
+  it("fills the key in from the address and looks it up only when run, and with Ctrl+Enter", async () => {
     const { server } = artifactsServer();
     renderConsole(ROUTES, "/tables/docs/artifacts?key=doc%3Aa");
-    await screen.findByRole("link", { name: "document_units_v1" });
+    const run = await screen.findByRole("button", { name: "Look up artifacts" });
     expect((screen.getByLabelText("Document key") as HTMLInputElement).value).toBe("doc:a");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(server.sent("GET", "/db/v1/tables/docs/documents/doc%3Aa/artifacts")).toHaveLength(0);
+    fireEvent.click(run);
+    await screen.findByRole("link", { name: "document_units_v1" });
 
     fireEvent.change(screen.getByLabelText("Document key"), { target: { value: "doc:none" } });
     fireEvent.keyDown(screen.getByLabelText("Document key"), { key: "Enter", ctrlKey: true });
@@ -262,6 +266,7 @@ describe("Artifacts", () => {
       });
     });
     renderConsole(ROUTES, "/tables/docs/artifacts?key=doc%3Aa");
+    fireEvent.click(await screen.findByRole("button", { name: "Look up artifacts" }));
     fireEvent.click(await screen.findByRole("button", { name: "Cancel request" }));
     await waitFor(() => expect(aborted?.aborted).toBe(true));
     // The request stays as it was filled in, and can be run again.
@@ -274,6 +279,7 @@ describe("Artifacts", () => {
     const { state } = artifactsServer();
     state.listStatus = 500;
     renderConsole(ROUTES, "/tables/docs/artifacts?key=doc%3Aa");
+    fireEvent.click(await screen.findByRole("button", { name: "Look up artifacts" }));
     expect(await screen.findByText("Unable to look up artifacts")).toBeTruthy();
     // A server failure says nothing the person can act on, so nothing of it is shown.
     expect(screen.queryByRole("group", { name: "Server response" })).toBeNull();
@@ -286,6 +292,7 @@ describe("Artifacts", () => {
     const { state } = artifactsServer();
     state.listStatus = 400;
     renderConsole(ROUTES, "/tables/docs/artifacts?key=doc%3Aa");
+    fireEvent.click(await screen.findByRole("button", { name: "Look up artifacts" }));
     expect(await screen.findByText("Unable to look up artifacts")).toBeTruthy();
     expect(screen.getByRole("group", { name: "Server response" }).textContent).toContain(
       "invalid artifact detail"

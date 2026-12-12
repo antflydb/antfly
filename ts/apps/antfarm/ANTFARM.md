@@ -34,9 +34,12 @@ addresses that lead elsewhere.
 
 A page keeps what it shows in its address: filters, sort, page, the chosen view, and a
 workbench's choices: its operation, model, connection, sample, settings and a short query.
-Loading or sharing the address shows the same page. An address never holds a typed text, a
-document, a request written as JSON or anything uploaded; those stay in the form and its
-draft, and an address that holds one is opened without it and rewritten in place.
+Loading or sharing the address shows the same page, with the request filled in: nothing is
+sent until the person runs it, and a page that runs as the person types starts once the
+person changes something on it. An address never holds a typed text, a document, a
+request written as JSON or anything uploaded; those stay in the form and its draft, and an
+address that holds one is opened without it and rewritten in place. A playground draft is
+filled back in only for the connection and model it was entered for.
 
 ## Data
 

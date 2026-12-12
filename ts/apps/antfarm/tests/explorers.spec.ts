@@ -111,10 +111,15 @@ test("the embedding explorer ranks the documents nearest a query", async ({ page
   await expect(page).toHaveURL(/view=raw$/);
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText("doc-2");
 
-  // The address holds the request and the view, and opening it runs the search again.
+  // The address holds the request and the view. Opening it fills the form in
+  // and sends nothing until the person runs the search.
   await page.reload();
-  await expect(content(page).getByRole("group", { name: "Response" })).toContainText("doc-2");
   await expect(content(page).getByRole("textbox", { name: "Query" })).toHaveValue("insects");
+  await page.waitForTimeout(400);
+  expect(api.searches).toHaveLength(2);
+  await content(page).getByRole("button", { name: "Run search" }).click();
+  await expect(content(page).getByRole("group", { name: "Response" })).toContainText("doc-2");
+  expect(api.searches).toHaveLength(3);
   await content(page).getByRole("radio", { name: "Table" }).click();
   await expect(content(page).getByRole("button", { name: "Copy documents" })).toBeVisible();
   expect(api.errors).toEqual([]);
@@ -168,8 +173,16 @@ test("the reranking explorer searches, then reranks beside the search order", as
     /q=insects&index=by_meaning&model=mock-rerank&field=body&limit=10&step=rerank$/
   );
 
-  // The address holds both steps, and opening it runs them again.
+  // The address holds both steps. Opening it fills the form in and sends
+  // nothing until the person runs each step.
   await page.reload();
+  await expect(content(page).getByRole("textbox", { name: "Query" })).toHaveValue("insects");
+  await page.waitForTimeout(400);
+  expect(api.searches).toHaveLength(1);
+  expect(api.inference).toHaveLength(1);
+  await content(page).getByRole("button", { name: "Search documents" }).click();
+  await expect(searchOrder.getByRole("listitem")).toHaveCount(3);
+  await rerank.click();
   await expect(
     content(page).getByRole("region", { name: "Reranked order" }).getByRole("listitem")
   ).toHaveCount(3);
@@ -188,6 +201,8 @@ test("the reranking explorer says when the server runs no models for the console
   await page.goto(
     "/tables/docs/explore/reranking?q=insects&model=mock-rerank&limit=10&step=rerank"
   );
+  await content(page).getByRole("button", { name: "Search documents" }).click();
+  await content(page).getByRole("button", { name: "Rerank results" }).click();
   await expect(content(page).getByText("Unable to rerank these results")).toBeVisible();
   await expect(content(page).getByText(/public inference is turned off/)).toBeVisible();
   // Without a vector index the search is a full-text search.

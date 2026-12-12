@@ -97,13 +97,18 @@ function TimeSeries({ table }: { table: Table }) {
   const [params] = useSearchParams();
   const navigate = useNavigate();
 
-  // The request in the address is the request that was run.
+  // The address holds the request that was run. It runs only once the person
+  // runs it in this visit: arriving from a link, a reload or the history fills
+  // the form in and sends nothing.
   const addressKey = timeSeriesRequestKey(params);
+  const [submitted, setSubmitted] = useState<string | null>(null);
+  const live = submitted === addressKey;
   // biome-ignore lint/correctness/useExhaustiveDependencies: the request is read again only when its part of the address changes
-  const ran = useMemo(() => readTimeSeriesForm(params), [addressKey]);
+  const held = useMemo(() => readTimeSeriesForm(params), [addressKey]);
+  const ran = live ? held : null;
   const ranRequest = useMemo(() => (ran ? requestOfForm(name, ran).request : null), [ran, name]);
 
-  const [form, setForm] = useState<TimeSeriesForm>(() => ran ?? defaultTimeSeriesForm());
+  const [form, setForm] = useState<TimeSeriesForm>(() => held ?? defaultTimeSeriesForm());
   const [refresh, setRefresh] = useState(false);
   // Arriving at another request, by a link or the back button, shows that
   // request. The address this page wrote itself holds what is already shown.
@@ -112,7 +117,8 @@ function TimeSeries({ table }: { table: Table }) {
   useEffect(() => {
     if (written.current === addressKey) return;
     written.current = addressKey;
-    setForm(ran ?? defaultTimeSeriesForm());
+    setSubmitted(null);
+    setForm(held ?? defaultTimeSeriesForm());
   }, [addressKey]);
 
   const query = useTimeSeries(name, ranRequest, refresh);
@@ -133,6 +139,8 @@ function TimeSeries({ table }: { table: Table }) {
       query.refetch();
       return;
     }
+    setSubmitted(key);
+    if (key === addressKey) return;
     written.current = key;
     // A run the page starts as the person types replaces the address, so the
     // history holds the requests a person ran and not each pause in typing.

@@ -122,9 +122,17 @@ describe("Time series", () => {
     expect(asked[0]).toMatchObject({ table: "readings", profile: true });
   });
 
-  it("runs the request an address holds, and shows each series as a chart and a table", async () => {
-    seriesServer();
+  it("fills the form from the address and sends nothing until it is run, then shows each series as a chart and a table", async () => {
+    const { asked } = seriesServer();
     renderConsole(ROUTES, ADDRESS);
+    const run = await ready();
+    expect((screen.getByLabelText("Start") as HTMLInputElement).value).toBe("2026-11-06T12:00:00Z");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(asked).toEqual([]);
+    expect(
+      screen.getByText("Run the query to see each series as a chart and as a table.")
+    ).toBeTruthy();
+    fireEvent.click(run);
     const chart = (await screen.findByRole("heading", { name: "sensor" })).closest(
       "section"
     ) as HTMLElement;
@@ -178,6 +186,7 @@ describe("Time series", () => {
     let sent = false;
     const { asked } = seriesServer();
     renderConsole(ROUTES, ADDRESS);
+    fireEvent.click(await ready());
     await screen.findByRole("heading", { name: "sensor" });
     const answered = globalThis.fetch;
     vi.stubGlobal("fetch", (input: Request | string | URL, init?: RequestInit) => {
@@ -248,6 +257,7 @@ describe("Time series", () => {
       });
     });
     renderConsole(ROUTES, ADDRESS);
+    fireEvent.click(await ready());
     fireEvent.click(await screen.findByRole("button", { name: "Cancel request" }));
     await waitFor(() => expect(aborted?.aborted).toBe(true));
     await ready();
@@ -261,6 +271,7 @@ describe("Time series", () => {
       body: { responses: [{ status: 200, aggregations: { series: { buckets: [] } } }] },
     }));
     renderConsole(ROUTES, ADDRESS);
+    fireEvent.click(await ready());
     expect(await screen.findByText("No measurements match this query.")).toBeTruthy();
   });
 
@@ -270,6 +281,7 @@ describe("Time series", () => {
       refuse ? { status: 400, body: { error: "secret detail" } } : (undefined as never)
     );
     renderConsole(ROUTES, ADDRESS);
+    fireEvent.click(await ready());
     expect(await screen.findByText("Unable to run this query")).toBeTruthy();
     expect(
       screen.getByText(
@@ -289,6 +301,7 @@ describe("Time series", () => {
   it("runs the query again every ten seconds while the refresh is on, without hiding the result", async () => {
     const { asked } = seriesServer();
     renderConsole(ROUTES, ADDRESS);
+    fireEvent.click(await ready());
     await screen.findByRole("heading", { name: "sensor" });
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
@@ -313,6 +326,7 @@ describe("Time series", () => {
   it("runs a changed request after a pause while the refresh is on, and on the button once it is off", async () => {
     const { asked } = seriesServer();
     renderConsole(ROUTES, ADDRESS);
+    fireEvent.click(await ready());
     await screen.findByRole("heading", { name: "sensor" });
     fireEvent.click(screen.getByLabelText("Refresh every 10 seconds"));
     fireEvent.change(screen.getByLabelText("Interval"), { target: { value: "1m" } });
