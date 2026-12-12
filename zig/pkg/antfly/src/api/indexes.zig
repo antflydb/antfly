@@ -2273,6 +2273,7 @@ const AggregatedIndexStatus = struct {
     edge_count: u64 = 0,
     node_count: u64 = 0,
     graph_counts_pending: bool = false,
+    graph_relation_drops: index_repair_status.GraphRelationDrops = .{},
     root_node: u64 = 0,
     publication_target_count: u64 = 0,
     publication_target_ready: bool = false,
@@ -2883,6 +2884,7 @@ fn aggregateIndexStatusIndexed(
         aggregate.doc_count += item.doc_count;
         aggregate.term_count += item.term_count;
         aggregate.edge_count += item.edge_count;
+        aggregate.graph_relation_drops.add(item.graph_relation_drops);
         aggregate.graph_counts_pending = aggregate.graph_counts_pending or item.graph_counts_pending;
         aggregate.node_count += item.node_count;
         aggregate.root_node = if (materialization_count == 1) item.root_node else 0;
@@ -4107,6 +4109,13 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
             try out.appendSlice(alloc, if (item.graph_counts_pending) "true" else "false");
             try out.appendSlice(alloc, ",\"total_edges\":");
             try appendIntValue(alloc, out, visible_edge_count);
+            try out.appendSlice(alloc, ",\"dropped_relations\":{\"unmatched\":");
+            try appendIntValue(alloc, out, item.graph_relation_drops.unmatched);
+            try out.appendSlice(alloc, ",\"ambiguous\":");
+            try appendIntValue(alloc, out, item.graph_relation_drops.ambiguous);
+            try out.appendSlice(alloc, ",\"unresolved\":");
+            try appendIntValue(alloc, out, item.graph_relation_drops.unresolved);
+            try out.append(alloc, '}');
         },
     }
     if (index_type == .embeddings) {
@@ -9197,6 +9206,7 @@ fn consumerTests() type {
                 .name = try alloc.dupe(u8, "graph_idx"),
                 .kind = .graph,
                 .edge_count = 12,
+                .graph_relation_drops = .{ .unmatched = 1, .ambiguous = 2, .unresolved = 3 },
                 .node_count = 7,
                 .doc_count = 7,
                 .algebraic_graph_traversal_attempt_count = 3,
@@ -9237,6 +9247,7 @@ fn consumerTests() type {
             const encoded = (try encodeSingleIndex(alloc, &snapshot, "docs", "graph_idx", &local_status)).?;
             defer alloc.free(encoded);
             try std.testing.expect(std.mem.indexOf(u8, encoded, "\"total_edges\":12") != null);
+            try std.testing.expect(std.mem.indexOf(u8, encoded, "\"dropped_relations\":{\"unmatched\":1,\"ambiguous\":2,\"unresolved\":3}") != null);
             try std.testing.expect(std.mem.indexOf(u8, encoded, "\"algebraic_graph\":{\"traversal\":{\"attempted\":3,\"proven\":2,\"rejected\":1,\"fallback\":4,\"result_nodes\":9}}") != null);
         }
 

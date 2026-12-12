@@ -3535,6 +3535,10 @@ pub const IndexManager = struct {
     }
 
     pub const GraphIndex = struct {
+        // Operational counters for the lifetime of this open index. A render
+        // publishes one delta per artifact, never one atomic per relation.
+        relation_drops: types.GraphRelationDrops = .{},
+
         read_owner: ?*GraphReadOwner = null,
         /// Volatile source refresh frontier for enrichment adjacency. Protected
         /// by apply_mutex; never certifies consumer completion or replay retention.
@@ -3558,6 +3562,20 @@ pub const IndexManager = struct {
         rebuild_root_path: []u8,
         inline_writer: @import("../../commit_participant.zig").WriterViewQueue(graph_mod.GraphIndex.InlineWriterView) = .{},
         index: graph_mod.GraphIndex,
+
+        pub fn recordDrops(self: *GraphIndex, drops: types.GraphRelationDrops) void {
+            inline for (@typeInfo(types.GraphRelationDrops).@"struct".field_names) |field| {
+                const delta = @field(drops, field);
+                if (delta != 0) _ = @atomicRmw(u64, &@field(self.relation_drops, field), .Add, delta, .monotonic);
+            }
+        }
+
+        pub fn relationDrops(self: *const GraphIndex) types.GraphRelationDrops {
+            var result: types.GraphRelationDrops = .{};
+            inline for (@typeInfo(types.GraphRelationDrops).@"struct".field_names) |field|
+                @field(result, field) = @atomicLoad(u64, &@field(self.relation_drops, field), .monotonic);
+            return result;
+        }
 
         pub fn invalidateNeighborSource(self: *@This()) void {
             self.neighbor_source_sequence = 0;
