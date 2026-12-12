@@ -41,6 +41,7 @@ pub const Capture = struct {
     io: std.Io,
     identity: Identity,
     primary: core.PinnedStoreSnapshot,
+    byte_range: @import("antfly_local_sources").storage_byte_range.ByteRange = .{ .start = "", .end = "" },
 
     archive: ?Frozen = null,
 
@@ -65,6 +66,7 @@ pub const Capture = struct {
             archive.release(archive.owner);
         }
         self.primary.deinit();
+        @import("antfly_local_sources").storage_db_range_state.freeRange(self.alloc, self.byte_range);
         self.* = undefined;
     }
 
@@ -546,6 +548,7 @@ test "relational index system native Raft snapshot transfers the frozen archive 
         try archive.core.store.put("snapshot-transfer-fixture", "historical");
         var flushed = try archive.pinTransferablePrimarySnapshot();
         flushed.primary.deinit();
+        @import("antfly_local_sources").storage_db_range_state.freeRange(flushed.alloc, flushed.byte_range);
     }
     input.transaction_rows.?.image = .current;
     scope.source_artifact_digest = try input.digest();

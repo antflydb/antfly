@@ -8787,6 +8787,7 @@ pub fn dataApplyPreparedSnapshotAttachNative(prepared_ptr: ?*anyopaque, capture_
         .group_id = capture.capture.identity.group_id,
         .applied_index = capture.capture.identity.through_index,
         .size = byte_size,
+        .byte_range = capture.capture.byte_range,
         .write = Adapter.write,
         .application_manifest = Adapter.applicationManifest,
         .deinit = Adapter.destroy,

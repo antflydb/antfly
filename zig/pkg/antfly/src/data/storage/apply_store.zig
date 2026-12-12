@@ -1938,6 +1938,7 @@ pub const ApplyStore = struct {
         group_id: u64,
         applied_index: u64,
         size: u64,
+        byte_range: AppliedDataRange,
         write: *const fn (*anyopaque, *std.Io.Writer, *const std.atomic.Value(bool)) anyerror!void,
         /// Allocator-owned bounded provenance for the stream just written;
         /// arguments are its actual offset and total file size. The callback
@@ -2015,7 +2016,7 @@ pub const ApplyStore = struct {
                 var buffer: [64 * 1024]u8 = undefined;
                 var writer = file.writer(io, &buffer);
                 if (self.native) |native| {
-                    try shard_state_store.writeNativeSnapshotPrefixTxn(&self.txn, alloc, self.group_id, &writer.interface, native.size, &self.cancelled);
+                    try shard_state_store.writeNativeSnapshotPrefixTxn(&self.txn, alloc, self.group_id, &writer.interface, native.size, &self.cancelled, native.byte_range);
                     try writer.interface.flush();
                     const prefix_size = (try file.stat(io)).size;
                     native_offset = prefix_size;
@@ -3644,7 +3645,7 @@ test "data raft online topology arbitration persists exact rejection and scopes 
     defer txn.abort();
     var output = std.Io.Writer.Allocating.init(alloc);
     defer output.deinit();
-    try shard_state_store.writeNativeSnapshotPrefixTxn(&txn, alloc, group, &output.writer, 1, null);
+    try shard_state_store.writeNativeSnapshotPrefixTxn(&txn, alloc, group, &output.writer, 1, null, null);
     try output.writer.writeByte(0);
     const stream = try shard_state_store.GroupStateSnapshotStream.init(output.written());
     try shard_state_store.validateGroupStateSnapshotStream(alloc, group, stream);

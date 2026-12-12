@@ -81,7 +81,7 @@ test "data raft merge pages chunk spool survives snapshot without exposing incom
     defer prepared.destroy();
     var snapshot = std.Io.Writer.Allocating.init(alloc);
     defer snapshot.deinit();
-    try shard.writeNativeSnapshotPrefixTxn(&prepared.txn, alloc, group, &snapshot.writer, 1, null);
+    try shard.writeNativeSnapshotPrefixTxn(&prepared.txn, alloc, group, &snapshot.writer, 1, null, null);
     try snapshot.writer.writeByte(0);
     const primary_path = try std.fmt.allocPrintSentinel(alloc, "{s}/native", .{next_dir.path()}, 0);
     defer alloc.free(primary_path);
@@ -102,7 +102,7 @@ test "data raft merge pages chunk spool survives snapshot without exposing incom
     defer completed_handle.destroy();
     var completed = std.Io.Writer.Allocating.init(alloc);
     defer completed.deinit();
-    try shard.writeNativeSnapshotPrefixTxn(&completed_handle.txn, alloc, group, &completed.writer, 1, null);
+    try shard.writeNativeSnapshotPrefixTxn(&completed_handle.txn, alloc, group, &completed.writer, 1, null, null);
     try std.testing.expect(std.mem.indexOf(u8, completed.written(), "data_group_merge_spool:") == null);
 }
 
@@ -148,7 +148,7 @@ test "data raft merge pages persist atomic cursor through snapshot retry and pro
     defer prepared.destroy();
     var snapshot = std.Io.Writer.Allocating.init(alloc);
     defer snapshot.deinit();
-    try shard.writeNativeSnapshotPrefixTxn(&prepared.txn, alloc, group, &snapshot.writer, 1, null);
+    try shard.writeNativeSnapshotPrefixTxn(&prepared.txn, alloc, group, &snapshot.writer, 1, null, null);
     try snapshot.writer.writeByte(0);
     const primary_path = try std.fmt.allocPrintSentinel(alloc, "{s}/native", .{second_dir.path()}, 0);
     defer alloc.free(primary_path);
@@ -296,7 +296,7 @@ test "data raft merge pages tail requires v12 and resumes fragments through snap
     defer prepared.destroy();
     var snapshot = std.Io.Writer.Allocating.init(alloc);
     defer snapshot.deinit();
-    try shard.writeNativeSnapshotPrefixTxn(&prepared.txn, alloc, group, &snapshot.writer, 1, null);
+    try shard.writeNativeSnapshotPrefixTxn(&prepared.txn, alloc, group, &snapshot.writer, 1, null, null);
     try snapshot.writer.writeByte(0);
     const primary_path = try std.fmt.allocPrintSentinel(alloc, "{s}/native", .{recovered_directory.path()}, 0);
     defer alloc.free(primary_path);

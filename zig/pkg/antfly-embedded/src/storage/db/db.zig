@@ -9781,6 +9781,8 @@ pub const DB = struct {
         var origin: ?native_backup.Origin = null;
         var schema_header: ?@import("relational/schema_change/schema_owner_contract.zig").Header = null;
         var frozen_base: ?@import("relational/rows/frozen_contract.zig").Binding = null;
+        const byte_range = try range_state_mod.loadRange(self.alloc, self.core.store);
+        errdefer range_state_mod.freeRange(self.alloc, byte_range);
         {
             var read = try self.core.store.beginProbeTxn();
             defer read.abort();
@@ -9797,7 +9799,7 @@ pub const DB = struct {
             .logical => return error.UnsupportedSnapshotFormat,
             .lsm => |checkpoint| if (!checkpoint.storage.supportsHostPathGenerationPublication()) return error.UnsupportedSnapshotFormat,
         }
-        return .{ .alloc = self.alloc, .io = self.backend_runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable, .namespace = namespace, .receipt = marker, .primary = primary, .origin = origin, .schema_header = schema_header, .frozen_base = frozen_base };
+        return .{ .alloc = self.alloc, .io = self.backend_runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable, .namespace = namespace, .receipt = marker, .primary = primary, .byte_range = byte_range, .origin = origin, .schema_header = schema_header, .frozen_base = frozen_base };
     }
 
     pub const TransferablePrimarySnapshot = struct {
@@ -9806,6 +9808,7 @@ pub const DB = struct {
         namespace: [24]u8,
         receipt: ?OrderedApplyReceipt,
         primary: db_core.PinnedStoreSnapshot,
+        byte_range: types.ByteRange,
         origin: ?native_backup.Origin = null,
         schema_header: ?@import("relational/schema_change/schema_owner_contract.zig").Header = null,
         frozen_base: ?@import("relational/rows/frozen_contract.zig").Binding = null,
