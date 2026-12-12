@@ -35513,6 +35513,17 @@ pub const IndexManager = struct {
         index_name: []const u8,
         vector_ids: []const u64,
     ) ![]?doc_identity.DocOrdinal {
+        return self.lookupDenseOrdinalsForVectorIdsHintAlloc(alloc, store, index_name, vector_ids, .{});
+    }
+
+    pub fn lookupDenseOrdinalsForVectorIdsHintAlloc(
+        self: *IndexManager,
+        alloc: Allocator,
+        store: anytype,
+        index_name: []const u8,
+        vector_ids: []const u64,
+        hint: @import("filter_ordinals.zig").Hint,
+    ) ![]?doc_identity.DocOrdinal {
         const out = try alloc.alloc(?doc_identity.DocOrdinal, vector_ids.len);
         errdefer alloc.free(out);
         if (vector_ids.len == 0) return out;
@@ -35532,6 +35543,10 @@ pub const IndexManager = struct {
             }
             pos = end;
         }
+        // Hints never authorize visibility. The DB callback still applies
+        // the request generation and live-document checks to every result.
+        if (!complete and !entry.memberBacked() and entry.embedding_names.len == 0)
+            complete = try @import("filter_ordinals.zig").resolve(alloc, &entry.ordinal_vector_ids, hint, vector_ids, out);
         if (complete and reverse_epoch == entry.vector_ordinals.revision()) return out;
         const forward_epoch = entry.ordinal_vector_ids.revision();
         var runtime_store = try initRuntimeStore(self.alloc, store);

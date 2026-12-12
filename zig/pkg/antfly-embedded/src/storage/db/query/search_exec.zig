@@ -434,6 +434,7 @@ pub const DenseSearchExecutor = struct {
         index_name: []const u8,
         vector_ids: []const u64,
         generation: ?u64,
+        hint: DenseOrdinalHint,
     ) anyerror![]?doc_set.DocOrdinal = null,
     resolve_doc_set_doc_ids: ?*const fn (
         ctx: ?*anyopaque,
@@ -1926,7 +1927,9 @@ fn rejectSortedQueryWithUnresolvedStoredFilters(
     }
 }
 
+pub const DenseOrdinalHint = @import("../catalog/filter_ordinals.zig").Hint;
 const NativeDenseConstraints = struct {
+    ordinal_hint: DenseOrdinalHint = .{},
     positive_filter: bool = false,
     filter_ids: []const u64 = &.{},
     filter_ids_owned: bool = false,
@@ -1943,6 +1946,7 @@ const NativeDenseConstraints = struct {
     exclusion_query_json_resolved: bool = false,
 
     pub fn deinit(self: *NativeDenseConstraints, alloc: Allocator) void {
+        if (self.ordinal_hint.ordinals.len > 0) alloc.free(self.ordinal_hint.ordinals);
         if (self.filter_ids_owned and self.filter_ids.len > 0) alloc.free(@constCast(self.filter_ids));
         if (self.exclude_ids_owned and self.exclude_ids.len > 0) alloc.free(@constCast(self.exclude_ids));
         if (self.broad_live_exclude_ids_owned and self.broad_live_exclude_ids.len > 0) alloc.free(@constCast(self.broad_live_exclude_ids));
@@ -15239,6 +15243,10 @@ fn deriveNativeDenseConstraintsAlloc(
         if (doc_constraints.filter_doc_nums.len > 0) {
             const phase_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
             mapped = try denseVectorIdsForDocNumsAlloc(alloc, doc_constraints.filter_doc_nums, executor, index_name);
+            if (!member_backed and doc_constraints.filter_doc_nums_owned and doc_constraints.filter_doc_nums.len <= 65536) {
+                out.ordinal_hint.ordinals = doc_constraints.filter_doc_nums;
+                doc_constraints.filter_doc_nums_owned = false;
+            }
             if (bench_profile) filter_doc_nums_ns += platform_time.monotonicNs() - phase_start_ns;
             mapped_owned = true;
         }
@@ -18838,8 +18846,10 @@ fn searchDenseInternal(
         constraint_req.filter_query_json = "";
         constraint_req.exclusion_query_json = "";
     }
+    const mapping_revision = entry.ordinal_vector_ids.revision();
     var native_constraints = try deriveNativeDenseConstraintsAlloc(alloc, constraint_req, executor, req.index_name orelse entry.config.name, true, chunk_backed);
     defer native_constraints.deinit(alloc);
+    native_constraints.ordinal_hint.revision = mapping_revision;
     var dense_residual = true;
     if (!chunk_backed and !multi_source_members) if (req.native_key_predicate) |predicate| if (predicate.select_dense) |select| {
         if (try select(predicate.ptr, alloc)) |selection| {
@@ -18990,6 +19000,9 @@ fn searchDenseInternal(
                 null,
         };
 
+        const stage_io = vectorindex_mod.hbc_index.passage_io;
+        const parent_stage = stage_io.enter(.search);
+        defer _ = stage_io.enter(parent_stage);
         const hbc_search_start = platform_time.monotonicNs();
         var route_costs = entry.index.denseRouteCostSnapshot();
         const exact_has_residual = hbc_req.key_predicate != null or hbc_req.filter_prefix.len != 0;
@@ -19243,6 +19256,7 @@ fn searchDenseInternal(
             },
             else => return err,
         };
+        _ = stage_io.enter(parent_stage);
         profile.hbc_search_ns += platform_time.monotonicNs() - hbc_search_start;
         defer results.deinit();
 
@@ -19350,10 +19364,12 @@ fn searchDenseInternal(
             stored_data_owned = false;
             source_artifact_ref_owned = false;
         }
+        _ = stage_io.enter(.identity);
         const ordinal_lookup_start = platform_time.monotonicNs();
         // Hydration retains explicit identity requirements and residual
         // predicates; post-processing also consumes the native ID constraints.
-        try lookupDenseHitDocOrdinals(alloc, hydration_req, executor, hit_vector_ids.items, hits.items, if (collect_hbc_profile) profile else null);
+        try lookupDenseHitDocOrdinals(alloc, hydration_req, executor, native_constraints.ordinal_hint, hit_vector_ids.items, hits.items, if (collect_hbc_profile) profile else null);
+        _ = stage_io.enter(parent_stage);
         profile.doc_ordinal_lookup_ns += platform_time.monotonicNs() - ordinal_lookup_start;
 
         const postprocess_start = platform_time.monotonicNs();
@@ -19377,6 +19393,8 @@ fn searchDenseInternal(
             };
             errdefer owned.deinit();
             if (executor.load_projected_documents != null and candidate_postprocess_req.include_stored and !(chunk_backed and group_chunk_parents) and !unresolved_stored_filters) {
+                const projection_stage = stage_io.enter(.projection);
+                defer _ = stage_io.enter(projection_stage);
                 const source_profile = try loadMissingProjectedDenseHitDocuments(alloc, candidate_postprocess_req, executor, owned.hits);
                 profile.load_projected_document_ns +|= source_profile.total_ns;
                 projected_source_profile.requested_count += source_profile.requested_count;
@@ -19429,6 +19447,8 @@ fn searchDenseInternal(
         }
         profile.postprocess_ns += platform_time.monotonicNs() - postprocess_start;
         if (postprocess_req.include_stored and !(chunk_backed and group_chunk_parents)) {
+            const projection_stage = stage_io.enter(.projection);
+            defer _ = stage_io.enter(projection_stage);
             const source_profile = try loadMissingProjectedDenseHitDocuments(alloc, postprocess_req, executor, result.hits);
             profile.load_projected_document_ns += source_profile.total_ns;
             projected_source_profile.requested_count += source_profile.requested_count;
@@ -20864,6 +20884,7 @@ fn lookupDenseHitDocOrdinals(
     alloc: Allocator,
     req: types.SearchRequest,
     executor: DenseSearchExecutor,
+    hint: DenseOrdinalHint,
     vector_ids: []const u64,
     hits: []types.SearchHit,
     profile: ?*DenseSearchProfile,
@@ -20872,7 +20893,7 @@ fn lookupDenseHitDocOrdinals(
     if (executor.lookup_doc_ordinals_for_vector_ids) |lookup_for_vector_ids| {
         if (req.index_name) |index_name| {
             const start_ns = if (profile != null) platform_time.monotonicNs() else 0;
-            const ordinals = try lookup_for_vector_ids(executor.ctx, alloc, index_name, vector_ids, req.identity_read_generation);
+            const ordinals = try lookup_for_vector_ids(executor.ctx, alloc, index_name, vector_ids, req.identity_read_generation, hint);
             if (profile) |p| {
                 p.doc_ordinal_vector_ids += vector_ids.len;
                 p.doc_ordinal_vector_lookup_ns += platform_time.monotonicNs() - start_ns;

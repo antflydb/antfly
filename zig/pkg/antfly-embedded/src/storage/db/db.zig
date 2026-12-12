@@ -48822,13 +48822,15 @@ pub const DB = struct {
         index_name: []const u8,
         vector_ids: []const u64,
         generation: ?u64,
+        hint: db_query_search.DenseOrdinalHint,
     ) anyerror![]?doc_set.DocOrdinal {
         const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-        const ordinals = try self.core.index_manager.lookupDenseOrdinalsForVectorIdsAlloc(
+        const ordinals = try self.core.index_manager.lookupDenseOrdinalsForVectorIdsHintAlloc(
             alloc,
             self.core.store,
             index_name,
             vector_ids,
+            hint,
         );
         errdefer alloc.free(ordinals);
         const all_visible = try self.allDocsVisibleSummaryFast(generation);
@@ -52897,6 +52899,11 @@ pub const DB = struct {
         keys: []const []const u8,
     ) anyerror![]?[]u8 {
         const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+        if (builtin.is_test) if (@import("passage_cover.zig").active) |cover| {
+            if (!req.include_all_fields and !req.defer_stored_projection and req.fields.len == 1 and
+                std.mem.eql(u8, req.fields[0], "page"))
+                return cover.load(self, alloc, keys);
+        };
         return try self.loadProjectedSearchDocumentMany(alloc, req, keys);
     }
 
@@ -70066,12 +70073,12 @@ test "db dense filter hydration only looks up required hit ordinals" {
         lookup_calls: usize = 0,
         seen_generation: ?u64 = null,
 
-        fn lookup(ctx: ?*anyopaque, allocator: Allocator, index_name: []const u8, vector_ids: []const u64, generation: ?u64) anyerror![]?doc_set.DocOrdinal {
+        fn lookup(ctx: ?*anyopaque, allocator: Allocator, index_name: []const u8, vector_ids: []const u64, generation: ?u64, hint: db_query_search.DenseOrdinalHint) anyerror![]?doc_set.DocOrdinal {
             const db: *DB = @ptrCast(@alignCast(ctx.?));
             const self: *@This() = @fieldParentPtr("db", db);
             self.lookup_calls += 1;
             self.seen_generation = generation;
-            return try DB.denseOrdinalsForVectorIdsCallback(ctx, allocator, index_name, vector_ids, generation);
+            return try DB.denseOrdinalsForVectorIdsCallback(ctx, allocator, index_name, vector_ids, generation, hint);
         }
     };
     var path_tmp = try TestDirectory.init("db");
@@ -147604,7 +147611,30 @@ test "filtered passage page projects top 100 with bounded source reads" {
         const last = try Device.baseline() orelse return error.MissingBenchmarkDevice;
         std.debug.print("passage_page_open ns={d} reads={d} bytes={d}\n", .{ open_ns, last.reads - first.reads, last.bytes - first.bytes });
     }
+    const covering = @import("passage_cover.zig");
+    var cover: covering.Cover = .{ .owner = &db };
+    if (platform.env.getenv("ANTFLY_BENCH_PASSAGE_COVER_KEYS")) |key_file| {
+        if (frozen == null or writer or opts.open_mode != .query_readonly) return error.RequiresReadOnlyFrozenLinuxFixture;
+        const start_cover = platform_time.monotonicNs();
+        const arena = plan_arena.allocator();
+        const raw_keys = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, key_file, arena, .limited(64 << 20));
+        const keys = try std.json.parseFromSliceLeaky([]const []const u8, arena, raw_keys, .{});
+        if (keys.len == 0) return error.MissingCoverKey;
+        const before = try Device.baseline();
+        var pos: usize = 0;
+        while (pos < keys.len) : (pos += 256) {
+            const batch = keys[pos..@min(keys.len, pos + 256)];
+            const values = try db.loadProjectedSearchDocumentMany(a, .{ .fields = &.{"page"}, .include_all_fields = false }, batch);
+            defer freeOptionalOwnedBytes(a, values);
+            for (batch, values) |key, value| try cover.add(arena, key, try arena.dupe(u8, value orelse return error.MissingCoverKey));
+        }
+        if (before) |b| {
+            const after = try Device.baseline() orelse return error.MissingBenchmarkDevice;
+            std.debug.print("passage_cover rows={d} payload_bytes={d} ns={d} reads={d} bytes={d}\\n", .{ cover.rows.count(), cover.payload_bytes, platform_time.monotonicNs() - start_cover, after.reads - b.reads, after.bytes - b.bytes });
+        }
+    }
     const Wave = struct {
+        cover: ?*const covering.Cover,
         capture_shortlist: bool,
         release_ns: u64 = 0,
         width: usize,
@@ -147689,6 +147719,11 @@ test "filtered passage page projects top 100 with bounded source reads" {
             vector[1] = 1;
             const waiting = platform_time.monotonicNs();
             if (r.wave.admission) |*gate| gate.waitUncancelable(std.testing.io);
+            covering.active = r.wave.cover;
+            defer covering.active = null;
+            const account_io = r.frozen_query != null and platform.env.getenvBool("ANTFLY_BENCH_PASSAGE_THREAD_IO");
+            if (account_io) try vectorindex_mod.hbc_index.passage_io.begin();
+            defer if (account_io) vectorindex_mod.hbc_index.passage_io.end(r.frozen_query.?.ordinal);
             const started = platform_time.monotonicNs();
             r.queued_ns = started - waiting;
             var result: SearchWithDenseProfileResult = call: {
@@ -147775,7 +147810,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
     const capture = platform.env.getenvBool("ANTFLY_BENCH_CAPTURE_SHORTLIST");
     if (capture and plan == null) return error.RequiresFrozenServingManifest;
     for (0..waves) |repetition| {
-        var wave: Wave = .{ .capture_shortlist = capture and repetition == 0, .width = width, .admission = if (limit < width) .{ .permits = limit } else null };
+        var wave: Wave = .{ .cover = if (cover.rows.count() != 0) &cover else null, .capture_shortlist = capture and repetition == 0, .width = width, .admission = if (limit < width) .{ .permits = limit } else null };
         var readers: [8]Reader = undefined;
         var threads: [8]std.Thread = undefined;
         var spawned: usize = 0;
@@ -163612,15 +163647,16 @@ test "frozen passage RaBitQ rebuild compares scoped top 100" {
     if (builtin.cpu.arch.endian() != .little or payload.len % 3072 != 0) return error.InvalidFixture;
     const items = try a.alloc(hbc_mod.BatchInsertItem, plan.members.len);
     defer a.free(items);
-    for (plan.members, items, 0..) |row, *item, i| {
+    for (plan.members, items, 0..) |*row, *item, i| {
         const off: usize = @intCast(row[1]);
         if (off % 3072 != 0 or off >= payload.len or (i != 0 and row[0] <= plan.members[i - 1][0])) return error.InvalidFixture;
-        item.* = .{ .vector_id = row[0], .metadata = "", .vector = std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(payload[off..][0..3072]))) };
+        item.* = .{ .vector_id = row[0], .metadata = std.mem.asBytes(&row[0]), .vector = std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(payload[off..][0..3072]))) };
     }
     const policy = @import("query/search_exec.zig");
     const effort = policy.resolvedSearchEffort(null);
     var control: [8][100]u64 = undefined;
     var changed: usize = 0;
+    var exercised = true;
     for ([_]u8{ 1, 4 }) |bits| {
         var tmp = try @import("../../common/test_directory.zig").TestDirectory.init("passage-rabitq");
         defer tmp.cleanup();
@@ -163638,7 +163674,29 @@ test "frozen passage RaBitQ rebuild compares scoped top 100" {
             .rerank_policy = .boundary,
         });
         defer idx.close();
-        try idx.bulkBuildWithMetadata(items);
+        // Mirror the external index. Avoid a second, unrelated full-vector
+        // LSM transaction and retain one shared, immutable source for both arms.
+        const SourceVectors = struct {
+            rows: []const hbc_mod.BatchInsertItem,
+            fn load(ctx: *anyopaque, alloc: Allocator, id: u64, metadata: []const u8) ![]f32 {
+                if (!std.mem.eql(u8, metadata, std.mem.asBytes(&id))) return error.InvalidDenseVectorMetadata;
+                const source: *const @This() = @ptrCast(@alignCast(ctx));
+                var lo: usize = 0;
+                var hi = source.rows.len;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    const row = source.rows[mid];
+                    if (row.vector_id == id) return alloc.dupe(f32, row.vector);
+                    if (row.vector_id < id) lo = mid + 1 else hi = mid;
+                }
+                return error.UnknownMember;
+            }
+        };
+        var vectors = SourceVectors{ .rows = items };
+        idx.setExternalVectorLoader(&vectors, SourceVectors.load);
+        try idx.bulkBuildWithMetadataOptions(items, .{ .skip_vector_store = true });
+        try idx.rebuildAllQuantizedForExperiment();
+        try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(1, .{ .flatten = false });
         const width = policy.resolveSearchWidth(100, effort, idx.stats());
         std.debug.print("rabitq_build bits={d} rows={d} width={d} ns={d}\n", .{ bits, items.len, width, platform_time.monotonicNs() - start });
         for (plan.queries, 0..) |*q, i| {
@@ -163648,6 +163706,9 @@ test "frozen passage RaBitQ rebuild compares scoped top 100" {
             var res = try idx.searchProfiledRequest(.{ .query = &q.vector, .filter_ids = q.eligible, .k = 100, .exact_result_scores = true, .load_metadata = false, .search_width = width, .search_effort = effort, .epsilon = policy.resolveSearchEpsilon(effort), .rerank_factor = policy.resolveRerankFactor(effort) });
             defer res.results.deinit();
             const elapsed = platform_time.monotonicNs() - then;
+            const stats = res.profile;
+            std.debug.print("rabitq_path bits={d} exact={d} missing={d} stale={d} candidates={d}\n", .{ bits, stats.exact_vectors_scored, stats.leaf_payload_missing, stats.leaf_payload_stale, stats.approx_candidate_count });
+            if (stats.approx_vectors_scored == 0 or stats.reranked_vectors == 0 or (bits == 4 and stats.ex_refined_vectors == 0)) exercised = false;
             const hits = res.results.getHits();
             if (hits.len != 100) return error.MissingHits;
             var overlap: usize = 0;
@@ -163666,5 +163727,6 @@ test "frozen passage RaBitQ rebuild compares scoped top 100" {
             std.debug.print("rabitq_query bits={d} ordinal={d} eligible={d} scored={d} refined={d} reranked={d} overlap={d} ordered={d} same_as_control={d} ns={d}\n", .{ bits, q.ordinal, q.eligible.len, res.profile.approx_vectors_scored, res.profile.ex_refined_vectors, res.profile.reranked_vectors, overlap, ordered, same, elapsed });
         }
     }
+    if (!exercised) return error.QuantizationNotExercised;
     if (changed != 0) return error.OrderedRankingChanged;
 }

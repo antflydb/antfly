@@ -1798,3 +1798,53 @@ between arms fails the comparison. Identical approximate results can still
 miss exhaustive neighbors. This sequential search isolates candidate selection.
 It cannot establish device reads, projection correctness or scheduled latency.
 Require those separately with the retained DB fixture before changing defaults.
+
+### Diagnose the frozen DB wave
+
+The standalone filtered passage test accepts these independent controls.
+
+* `ANTFLY_BENCH_PASSAGE_THREAD_IO=1` records Linux input sectors converted to
+  bytes and major faults on the request thread. Search includes routing and
+  posting reads, excluding nested reranking. Identity covers result ordinal
+  resolution. Projection covers the two batch hydration paths. Remaining
+  work, including filter preparation, is grouped under other. Worker I/O and
+  kernel readahead can be charged elsewhere. Use the isolated device counter
+  for physical operation counts. These byte counters cannot count commands.
+* `ANTFLY_BENCH_PASSAGE_COVER_KEYS` names a private JSON array of all document
+  keys on a frozen read-only shard. The fixture uses the DB projector to
+  materialize page-only responses once, retaining the same open owner until
+  both waves finish. Missing keys fail the experiment. Report preparation
+  time, memory, reads and bytes separately. Building the cover warms primary
+  files, so compare only to an equivalently prepared control. This experimental
+  in-memory view has no persistence or live invalidation mechanism.
+* `ANTFLY_EXPERIMENT_INTERACTIVE_REPLAY=1` limits unforced dense replay to a
+  single window of at most 1 MiB of source data per turn when the resource
+  manager has active queries. An indivisible record may exceed this budget.
+  This is a work quantum, not an IOPS limit. Forced drains retain their
+  existing policy. Compare catch-up time alongside serving latency.
+
+The forward ordinal hint is request-local. A mapped primary-only filter may
+retain at most 65,536 ordinals. For pages up to 1,024 hits, reverse misses
+can be joined against the forward cache under its mutation epoch. A missing
+mapping or changed epoch falls back to the snapshot lookup. Live-document
+checks still run against the requested identity generation.
+
+#### Retained-shard precision diagnostic
+
+On the 4-vCPU, 8-GiB VM, the eight frozen 768-dimensional requests selected
+25,344–34,722 of 290,936 members each. Both arms used fresh external HBC
+trees and the same verified in-memory source. Preparation includes an
+explicit quantized rebuild and posting publication. One trial per setting
+gave the following totals.
+
+| Bits | Preparation | Exact reranks | Exhaustive top-100 overlap | Same position as exhaustive |
+|---|---:|---:|---:|---:|
+| 1 | 77.6 s | 6,170 | 759/800 | 83/800 |
+| 4 | 138.9 s | 1,157 | 778/800 | 398/800 |
+
+The four-bit path refined 51,044 estimates. Only 130 of 800 positions
+matched the one-bit order. The test ended with `OrderedRankingChanged`.
+These results describe different ANN operating points. They cannot
+establish a ranking-preserving improvement, a cold-device speedup or the
+cost of a normal production rebuild. The membership overlap measures
+agreement with exhaustive cosine neighbors, not OfficeQA answer relevance.
