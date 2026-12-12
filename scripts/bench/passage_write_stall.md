@@ -1163,6 +1163,15 @@ Each range spans four cold waves per arm. Every immediate warm repeat issued zer
 
 For the retained DB comparison, set `ANTFLY_EXPERIMENT_ADJACENT_LEAF_READS=1` on the filtered-passage executable. The Linux experiment plans hints from the selected flat frontier on its pinned immutable base. It skips singleton deltas, already verified leaves, and entries with independent projection checksums. As each planned posting is visited, it can reserve a bounded hint for adjacent selected base entries. Queries retain their original probe order, cancellation checks and integrity checks. The per-request profile reports issued hints and charged bytes as `hbc_native_adjacent_leaf_hints` and `hbc_native_adjacent_leaf_hint_bytes`. These counters measure accepted advice. The cgroup read counters measure device operations. The default policy stays in use unless the experiment is enabled.
 
+To compare cross-query hints, keep the adjacent-leaf experiment on in both arms
+and set `ANTFLY_BENCH_SHARED_POSTING_HINTS=1` only for the pooled arm of the
+filtered-passage benchmark. Each eligible query registers its selected cold base
+leaves with the pinned directory. Outstanding selections retire with the query.
+The benchmark prints `passage_shared_posting_registered` for each registration.
+Check that the pooled trials exercised this path. Compare scheduled cold wave
+time, slowest caller, physical reads and bytes, and every ordered scoped result.
+Use warm and sparse runs as controls.
+
 Use `--qualification-opening` on the eight-caller Zig comparison when checking the historical public opening. Supply the frozen manifest, its input receipt and the independent scoped oracle. This requires the staggered opening ordinals, verified primary eviction, only ordinal zero profiled, and a successful request lasting at least 40 s in each control. Inspect that request's phase evidence separately. Solo and isolated component runs remain diagnostic controls.
 
 ### Same supplied writes on the bounded HTTP and standalone DB paths

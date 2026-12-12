@@ -196,9 +196,8 @@ const Worker = struct {
             }
         }
         const cold_hints = selected.bit_length != 0 and selected.count() != 0;
-        if (cold_hints) {
-            if (w.wave_hints) |hints| hints.register(w.io, selected);
-        }
+        const registration = if (cold_hints and w.wave_hints != null) try w.wave_hints.?.register(a, w.io, selected) else null;
+        defer if (registration) |r| r.retire(w.io);
         for (q.rows, 0..) |r, i| {
             const index = w.reader.resolveIndex(r.leaf) orelse return error.MissingLeaf;
             const view = read: {
@@ -310,10 +309,9 @@ pub fn measure(init: std.process.Init, directory: []const u8, vectors: []const u
     reader.mapped_checksum_reads = true;
     for ([_]bool{ false, true }) |warm| {
         var wave_hints: ?dir.WavePostingHints = if (shared_adjacent)
-            .{ .pending = try std.DynamicBitSetUnmanaged.initEmpty(a, reader.reader.posting_count) }
+            .{}
         else
             null;
-        defer if (wave_hints) |*hints| hints.pending.deinit(a);
         var gate = std.Io.Event.unset;
         var ready = std.atomic.Value(usize).init(0);
         var workers: [8]Worker = undefined;

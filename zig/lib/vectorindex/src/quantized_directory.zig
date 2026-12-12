@@ -1215,6 +1215,7 @@ pub const VerifiedReader = struct {
     projection_offsets: []usize,
     projection_verification: []std.atomic.Value(u8),
     mapped_checksum_reads: bool = false,
+    benchmark_hints: if (@import("builtin").is_test) WavePostingHints else void = if (@import("builtin").is_test) .{} else {},
 
     pub fn init(alloc: Allocator, data: []const u8) !VerifiedReader {
         const reader = try Reader.init(data);
@@ -1387,13 +1388,20 @@ pub const VerifiedReader = struct {
     /// projection plane must never become speculative I/O for a base scan.
     pub fn planAdjacentSpan(self: *const VerifiedReader, selected: *std.DynamicBitSetUnmanaged, index: usize) Span {
         if (index >= selected.bit_length or !selected.isSet(index)) return .{};
+        const span = self.adjacentWithin(index, index -| 255, @min(index +| 255, selected.bit_length - 1), selected);
+        selected.setRangeValue(.{ .start = index - span.before, .end = index + span.after + 1 }, false);
+        return span;
+    }
+
+    fn adjacentWithin(self: *const VerifiedReader, index: usize, left: usize, right: usize, selected: ?*const std.DynamicBitSetUnmanaged) Span {
         const cap = 128 * 1024;
         const entry = self.reader.entryBytes(index) catch return .{};
         var start = @intFromPtr(entry.ptr);
         var end = start + entry.len;
         var first = index;
         var last = index;
-        while (first > 0 and index - first < 255 and selected.isSet(first - 1)) {
+        while (first > left) {
+            if (selected) |bits| if (!bits.isSet(first - 1)) break;
             const prev = self.reader.entryBytes(first - 1) catch break;
             const addr = @intFromPtr(prev.ptr);
             if (addr + prev.len != start or end - std.mem.alignBackward(usize, addr, std.heap.pageSize()) > cap) break;
@@ -1401,13 +1409,13 @@ pub const VerifiedReader = struct {
             first -= 1;
         }
         const aligned = std.mem.alignBackward(usize, start, std.heap.pageSize());
-        while (last + 1 < selected.bit_length and last - index < 255 and selected.isSet(last + 1)) {
+        while (last < right) {
+            if (selected) |bits| if (!bits.isSet(last + 1)) break;
             const next = self.reader.entryBytes(last + 1) catch break;
             if (@intFromPtr(next.ptr) != end or end + next.len - aligned > cap) break;
             end += next.len;
             last += 1;
         }
-        for (first..last + 1) |i| selected.unset(i);
         return .{ .before = @intCast(index - first), .after = @intCast(last - index) };
     }
 
@@ -1446,25 +1454,99 @@ pub const VerifiedReader = struct {
 
 /// Experimental scheduler for benchmarks sharing one pinned immutable reader.
 pub const WavePostingHints = struct {
-    pending: std.DynamicBitSetUnmanaged,
+    first: ?*Registration = null,
     mutex: std.Io.Mutex = .init,
 
-    pub fn register(self: *@This(), io: std.Io, selected: std.DynamicBitSetUnmanaged) void {
+    pub const Registration = struct {
+        planner: *WavePostingHints,
+        next: ?*Registration,
+        remaining: std.DynamicBitSetUnmanaged,
+        alloc: Allocator,
+
+        pub fn retire(self: *Registration, io: std.Io) void {
+            const planner = self.planner;
+            planner.mutex.lockUncancelable(io);
+            var link = &planner.first;
+            while (link.* != self) link = &link.*.?.next;
+            link.* = self.next;
+            planner.mutex.unlock(io);
+            self.remaining.deinit(self.alloc);
+            self.alloc.destroy(self);
+        }
+    };
+
+    /// Own a copy of the caller's selections until completion or cancellation.
+    pub fn register(self: *@This(), alloc: Allocator, io: std.Io, selected: std.DynamicBitSetUnmanaged) !*Registration {
+        const registration = try alloc.create(Registration);
+        errdefer alloc.destroy(registration);
+        const remaining = try selected.clone(alloc);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        self.pending.setUnion(selected);
+        registration.* = .{ .planner = self, .next = self.first, .remaining = remaining, .alloc = alloc };
+        self.first = registration;
+        return registration;
+    }
+
+    fn wanted(self: *const @This(), i: usize) bool {
+        var cursor = self.first;
+        while (cursor) |item| : (cursor = item.next) {
+            if (item.remaining.isSet(i)) return true;
+        }
+        return false;
+    }
+
+    fn available(self: *const @This(), slot: usize, left_limit: usize, right_limit: usize) ?VerifiedReader.Span {
+        if (!self.wanted(slot)) return null;
+        var left = slot;
+        while (left > left_limit and self.wanted(left - 1)) left -= 1;
+        var right = slot;
+        while (right < right_limit and self.wanted(right + 1)) right += 1;
+        return .{ .before = @intCast(slot - left), .after = @intCast(right - slot) };
     }
 
     pub fn advise(self: *@This(), io: std.Io, reader: *const VerifiedReader, slot: usize) @import("mapped_checksum_read.zig").Hint {
         if (!reader.canGroupColdEntry(slot)) return .{};
-        const span = planned: {
+        const bounds = bounds: {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
-            break :planned reader.planAdjacentSpan(&self.pending, slot);
+            break :bounds self.available(slot, slot -| 255, @min(slot + 255, reader.reader.posting_count - 1)) orelse return .{};
         };
-        return reader.adviseAdjacent(slot, span);
+        // Directory navigation can itself fault. Inspect immutable entry offsets outside the lock.
+        const physical = reader.adjacentWithin(slot, slot - bounds.before, slot + bounds.after, null);
+        const claim = claim: {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            const span = self.available(slot, slot - physical.before, slot + physical.after) orelse return .{};
+            var cursor = self.first;
+            while (cursor) |item| : (cursor = item.next) {
+                item.remaining.setRangeValue(.{ .start = slot - span.before, .end = slot + span.after + 1 }, false);
+            }
+            break :claim span;
+        };
+        return reader.adviseAdjacent(slot, claim);
     }
 };
+
+test "retiring overlapping posting selections removes only the departing caller" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var planner: WavePostingHints = .{};
+    var bits = try std.DynamicBitSetUnmanaged.initEmpty(alloc, 5);
+    defer bits.deinit(alloc);
+    bits.set(1);
+    bits.set(2);
+    const first = try planner.register(alloc, io, bits);
+    bits.unset(1);
+    bits.set(3);
+    const second = try planner.register(alloc, io, bits);
+    try std.testing.expectEqual(@as(u8, 1), planner.available(2, 0, 4).?.before);
+    first.retire(io);
+    const span = planner.available(2, 0, 4).?;
+    try std.testing.expectEqual(@as(u8, 0), span.before);
+    try std.testing.expectEqual(@as(u8, 1), span.after);
+    second.retire(io);
+    try std.testing.expect(planner.available(2, 0, 4) == null);
+}
 
 const TestingSink = struct {
     alloc: Allocator,
