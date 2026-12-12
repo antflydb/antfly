@@ -211,6 +211,7 @@ class Server:
         self.splits = 0
         self.seen_counter = False
         self.leaf_splits = 0
+        self.incomplete_split_logs = 0
         self.sequence_floor = None
         self.process = None
 
@@ -263,8 +264,13 @@ class Server:
                                 "blocker": m[3],
                             }
                 elif "antfly_bench_derived_worker_hbc index=build_vec " in line:
-                    fields = dict(re.findall(r"(\w+)=(\d+)", line))
+                    # Concurrent writers can interleave diagnostic lines. Never
+                    # let a partial sample close the child's stdout pipe.
+                    fields = dict(re.findall(r"\b(\w+)=(\d+)(?=\s|$)", line))
                     with self.lock:
+                        if not {"sequence", "split_leaf_calls"} <= fields.keys():
+                            self.incomplete_split_logs += 1
+                            continue
                         if (
                             self.sequence_floor is not None
                             and int(fields["sequence"]) > self.sequence_floor
@@ -791,6 +797,7 @@ def run(args):
             receipt.update(
                 nonroot_splits=server.splits if server.seen_counter else None,
                 measured_leaf_splits=server.leaf_splits,
+                incomplete_split_logs=server.incomplete_split_logs,
             )
         receipt.update(
             write_ms=summary(latencies),
@@ -893,7 +900,7 @@ def run(args):
                     write["trace"] = write_trace(root / "server.log", write["batch"])
             if (root / "server.log").is_file():
                 with (root / "server.log").open() as stream:
-                    receipt["sharing_checkpoints"] = [
+                    checkpoints = [
                         {
                             k: int(v) if v.isdecimal() else v
                             for k, v in re.findall(r"(\w+)=(\w+)", line)
@@ -901,6 +908,16 @@ def run(args):
                         for line in stream
                         if "antfly_bench_source_sharing " in line
                     ]
+                receipt["sharing_checkpoints"] = [
+                    c
+                    for c in checkpoints
+                    if all(
+                        isinstance(c.get(k), int) for k in ("rows", "directory_bytes")
+                    )
+                ]
+                receipt["incomplete_sharing_logs"] = len(checkpoints) - len(
+                    receipt["sharing_checkpoints"]
+                )
             budgets = {
                 metric: limit
                 for metric in LATENCY_METRICS
