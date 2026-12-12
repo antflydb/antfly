@@ -17632,6 +17632,8 @@ pub const IndexManager = struct {
         return algebraic_mod.ir.lexicalAccessPath(entry.config.name, .full_text_postings, identity, true);
     }
 
+    pub threadlocal var test_after_analysis_lock: ?*const fn (*TextIndex) anyerror!void = null;
+
     pub fn planFullTextLexicalAccessPathAlloc(
         self: *IndexManager,
         alloc: Allocator,
@@ -17643,16 +17645,23 @@ pub const IndexManager = struct {
         const entry = self.textIndexEntry(name) orelse return null;
         entry.analysis_mutex.lockShared();
         defer entry.analysis_mutex.unlockShared();
+        if (@import("builtin").is_test) if (test_after_analysis_lock) |hook| try hook(entry);
         const resolved_analyzer = if (analyzer) |explicit| blk: {
             if (!textFieldAnalyzerMatches(entry, field, explicit)) return null;
             break :blk explicit;
         } else textFieldAnalyzerName(entry, field) orelse return null;
-        return try self.planTypedAccessPathAlloc(alloc, .{
+        // The resolved analyzer and its dictionary belong to this lease.
+        // Re-entering the generic planner would take analysis_mutex again
+        // and deadlock if replay queued a writer after the first acquisition.
+        _ = alloc;
+        const identity = algebraic_mod.lexical.DictionaryIdentity.analyzedText(entry.config.name, field, resolved_analyzer);
+        const path = algebraic_mod.ir.lexicalAccessPath(entry.config.name, .full_text_postings, identity, true);
+        return algebraic_mod.ir.selectUniqueAccessPath(&.{path}, .{
             .fragment = fragment,
             .layout = .full_text_postings,
             .output_dims = &.{.doc},
             .owner = entry.config.name,
-            .dictionary = algebraic_mod.lexical.DictionaryIdentity.analyzedText(entry.config.name, field, resolved_analyzer),
+            .dictionary = identity,
         });
     }
 
