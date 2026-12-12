@@ -338,7 +338,8 @@ export class ParakeetSession {
 
   /** Loading again replaces the current model; it is released first so both
    * never share wasm32 memory. Concurrent loads are rejected. */
-  async load(files, precision, progress) {
+  /** `options.plans` runs the encoder through plan execution. */
+  async load(files, precision, progress, options = {}) {
     if (this.loading) throw new Error('Parakeet bundle load in progress');
     this.loading = true;
     try {
@@ -353,6 +354,8 @@ export class ParakeetSession {
       await verifyBundlePins(abi, info, progress);
       const file = info.weights[0];
       const tokenizer = await info.files.get('tokenizer.json').text();
+      // Plans apply to models finalized after the switch.
+      abi.exports.inference_set_plans?.(options.plans ? 1 : 0);
       progress?.({ stage: 'weights', file, loaded: 0, total: info.bytes });
       const model = await loadParakeet({
         abi, config: info.config, processor: info.processor, tokenizer, weights: blobReader(info.files.get(file)),
@@ -369,6 +372,22 @@ export class ParakeetSession {
       }
     } finally {
       this.loading = false;
+    }
+  }
+
+  /** Encoder plan statistics, or null when it runs eagerly. */
+  planStats() {
+    const abi = this.abi;
+    const model = this.bundle?.model;
+    if (!model || !abi.exports.parakeet_plan_stats) return null;
+    const out = abi.alloc(5 * 8);
+    if (!out) throw abi.error('WASM alloc failed');
+    try {
+      if (!abi.exports.parakeet_plan_stats(model.handle, out)) return null;
+      const [forwards, guidedForwards, segments, nodes, divergences] = Array.from(abi.view(Float64Array, out, 5));
+      return { forwards, guidedForwards, segments, nodes, divergences };
+    } finally {
+      abi.free(out, 5 * 8);
     }
   }
 

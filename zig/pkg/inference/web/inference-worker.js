@@ -1326,8 +1326,12 @@ self.onmessage = async (e) => {
       // --- Parakeet worker handlers ---
 
       case 'parakeet-load': {
-        const model = await parakeet.load(e.data.files, e.data.precision, progress => self.postMessage({ type: 'progress', id, ...progress }));
+        const model = await parakeet.load(e.data.files, e.data.precision, progress => self.postMessage({ type: 'progress', id, ...progress }), { plans: !!e.data.plans });
         self.postMessage({ type: 'parakeet-load-done', id, model });
+        break;
+      }
+      case 'parakeet-plan-stats': {
+        self.postMessage({ type: 'parakeet-plan-stats-done', id, stats: parakeet?.planStats() ?? null });
         break;
       }
       case 'parakeet-run': {

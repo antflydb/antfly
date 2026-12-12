@@ -32,6 +32,8 @@ const WeightPool = @import("weight_pool.zig").WeightPool;
 const nemo_names = @import("../models/parakeet_nemo_names.zig");
 const HfTokenizer = @import("inference_hf_tokenizer").HfTokenizer;
 const parakeet_dictionary = @import("../architectures/parakeet_dictionary.zig");
+const plan_mod = @import("../plan/root.zig");
+const ops = @import("../ops/ops.zig");
 
 pub const abi_version: u32 = 2;
 pub const max_models = 4;
@@ -51,6 +53,37 @@ pub const Model = struct {
     weight_bytes: usize = 0,
     finalized: bool = false,
     last: Stats = .{},
+    /// The encoder runs through a plan when the page asked for plans
+    /// (`inference_set_plans`) before `finalize`. A planned forward reads
+    /// its own caches: theirs hold tensors of the plan backend.
+    session: ?plan_mod.Session = null,
+    planned_positions: ?parakeet_arch.PositionCache = null,
+    planned_convolutions: parakeet_arch.ConvolutionCache = .{},
+
+    const Encode = struct {
+        model: *Model,
+        allocator: std.mem.Allocator,
+        features: []const f32,
+        frames: usize,
+
+        pub fn run(f: @This(), cb: *const ops.ComputeBackend) ![]f32 {
+            const model = f.model;
+            const planned = if (model.session) |*session| session.active() != null and cb.ptr == session.forward.ptr else false;
+            if (planned) return parakeet_arch.encodeHidden(cb, f.allocator, model.config, .{ .host = f.features }, f.frames, &model.planned_positions.?, &model.planned_convolutions, null);
+            return parakeet_arch.encodeHidden(cb, f.allocator, model.config, .{ .host = f.features }, f.frames, &model.positions, &model.convolutions, null);
+        }
+
+        pub fn discard(f: @This(), result: []f32) void {
+            f.allocator.free(result);
+        }
+    };
+
+    /// Plan statistics, or null when the encoder runs eagerly.
+    pub fn planStats(self: *const Model) ?plan_mod.Stats {
+        const session = self.session orelse return null;
+        const plan = session.active() orelse return null;
+        return plan.stats;
+    }
 };
 
 /// Size of the last transcription, in the order returned by
@@ -74,7 +107,7 @@ fn findSlot(handle: u32) !*Slot {
     return error.InvalidHandle;
 }
 
-fn get(handle: u32) !*Model {
+pub fn get(handle: u32) !*Model {
     return (try findSlot(handle)).model.?;
 }
 
@@ -149,6 +182,11 @@ pub fn finalize(handle: u32) !void {
             return m.compute.weights.contains(name);
         }
     }.contains);
+    if (plan_mod.requested()) {
+        model.session = plan_mod.Session.init(model.backing, model.compute.computeBackend(), true, null);
+        model.planned_positions = .{ .allocator = model.backing, .max_bytes = model.positions.max_bytes, .warm_frames = model.positions.warm_frames };
+        model.planned_convolutions = .{ .owner_allocator = model.backing };
+    }
     model.finalized = true;
     model.pool.packing = false;
 }
@@ -157,6 +195,13 @@ pub fn unload(handle: u32) void {
     const slot = findSlot(handle) catch return;
     const model = slot.model.?;
     var cb = model.compute.computeBackend();
+    if (model.session) |*session| {
+        if (session.plan != null) {
+            model.planned_convolutions.deinit(&session.forward, model.backing);
+            if (model.planned_positions) |*positions| positions.deinit(&session.forward);
+        }
+        session.deinit();
+    }
     model.convolutions.deinit(&cb, model.backing);
     model.positions.deinit(&cb);
     cb.deinit();
@@ -221,7 +266,19 @@ pub fn transcribeAlloc(allocator: std.mem.Allocator, handle: u32, pcm: []const f
         if (piece.len < features_mod.minChunkSamples(config)) continue;
         var features = try features_mod.compute(allocator, config, piece);
         defer features.deinit(allocator);
-        var transcript = try parakeet_arch.transcribeFeaturesWithOptions(&cb, allocator, config, features.data, features.frames, &model.positions, &model.convolutions, false, if (host_decoder) |*host| host else null, .{ .dictionary_sequences = bias.sequences });
+        const options: parakeet_arch.TranscribeOptions = .{ .dictionary_sequences = bias.sequences };
+        const planned_session: ?*plan_mod.Session = if (model.session) |*session| (if (session.active() != null) session else null) else null;
+        var transcript: parakeet_arch.Transcript = if (planned_session) |session| planned: {
+            // The encoder is one planned forward; the decoder reads its
+            // result on the host decoder (or this backend).
+            try parakeet_arch.warmCaches(&session.forward, allocator, config, features.frames, &model.planned_positions.?, &model.planned_convolutions);
+            const hidden = try session.run(plan_mod.key("parakeet-encoder", &.{features.frames}), Model.Encode, Model.Encode{ .model = model, .allocator = allocator, .features = features.data, .frames = features.frames });
+            defer allocator.free(hidden);
+            const encoder_frames = config.encoderFrames(features.frames);
+            var timing = parakeet_arch.Timing{ .encoder_frames = encoder_frames };
+            const tokens = try parakeet_arch.decodeHidden(if (host_decoder) |*host| host else &cb, allocator, config, hidden, encoder_frames, &timing, options);
+            break :planned .{ .tokens = tokens, .timing = timing };
+        } else try parakeet_arch.transcribeFeaturesWithOptions(&cb, allocator, config, features.data, features.frames, &model.positions, &model.convolutions, false, if (host_decoder) |*host| host else null, options);
         defer transcript.deinit(allocator);
         const ids = try allocator.alloc(u32, transcript.tokens.len);
         defer allocator.free(ids);

@@ -1013,7 +1013,8 @@ export class InferenceWeb {
 
   /** Loading again replaces the current model: requests still waiting on it
    * are cancelled, and if the new load fails no Parakeet model is left loaded. */
-  async loadParakeetBundle(files, onProgress, precision) {
+  /** `options.plans` runs the encoder through plan execution. */
+  async loadParakeetBundle(files, onProgress, precision, options = {}) {
     if (this._parakeetLoading) throw new Error('Parakeet bundle load in progress');
     if (!this._worker) {
       this._getAbi();
@@ -1029,7 +1030,7 @@ export class InferenceWeb {
     try {
       if (worker) {
         const map = files instanceof Map ? files : new Map(Object.entries(files));
-        model = (await this._workerCall('parakeet-load', { files: map, precision }, [], { onProgress })).model;
+        model = (await this._workerCall('parakeet-load', { files: map, precision, plans: !!options.plans }, [], { onProgress })).model;
       } else {
         model = await session.load(files, precision, onProgress);
       }
@@ -1192,6 +1193,12 @@ export class InferenceWeb {
     if (!map.has('config.json') && !gguf) throw new Error('Diarization bundle is missing config.json');
     this._diarizationGeneration = Symbol();
     return this._workerCall('diarization-load', { files: map, plans: !!options.plans }, [], { onProgress }).then(r => r.model);
+  }
+
+  /** Parakeet encoder plan statistics, or null when it runs eagerly. */
+  parakeetPlanStats() {
+    if (!this._worker) return null;
+    return this._workerCall('parakeet-plan-stats').then(r => r.stats);
   }
 
   /** Plan statistics of the loaded diarizer, or null when it runs eagerly. */
