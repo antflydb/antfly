@@ -1057,6 +1057,7 @@ pub fn create(b: *std.Build) ?Artifacts {
         .vopr = vopr_mod,
         .api_bench_standalone = api_bench_standalone,
         .optimize = optimize,
+        .strip = strip,
         .with_tla = with_tla,
         .antfly_imports = antfly_imports,
         .antfly_mod = antfly_mod,

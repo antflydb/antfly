@@ -272,6 +272,68 @@ def exercise(binary, root):
             peer.kill(verify=False)
 
 
+def exercise_five_voters(binary, root):
+    nodes = [Replica(binary, root, index) for index in range(5)]
+    a, b, c, d, e = nodes
+
+    def start(*peers):
+        for peer in peers:
+            peer.start()
+        endpoints = " ".join(peer.url for peer in nodes)
+        for peer in peers:
+            peer.check(endpoints, "configured")
+
+    first = "a" * 4096
+    second = "b" * 4096
+    before_cut = {"first": first, "second": second, "new": "three"}
+    after_cut = {**before_cut, "uncertain": "four"}
+    try:
+        start(*nodes)
+        d.kill()
+        e.kill()
+        a.check(f"write 101 8 put:first={first}", "ok 1")
+        b.check(f"write 102 8 put:second={second}", "ok 2")
+        for peer in (a, b, c):
+            peer.kill()
+
+        # The next majority overlaps the acknowledgement quorum only at c.
+        start(c, d)
+        d.check("read", "error QuorumUnavailable")
+        d.check("write 103 8 put:new=three", "error QuorumUnavailable")
+        start(e)
+        e.check("write 103 8 put:new=three", "ok 3")
+        e.check(f"write 101 0 put:first={first}", "ok 1")
+        e.check("write 101 0 put:first=other", "error RequestConflict")
+        for peer in (c, d, e):
+            peer.state("read", 3, before_cut)
+
+        # Lose the proposer after its decision reaches disk and before it
+        # announces the result. The next cold majority overlaps only at d.
+        c.check("arm decision", "armed")
+        c.check("write 104 8 put:uncertain=four", "cut decision")
+        for peer in (c, d, e):
+            peer.kill()
+        start(a, b, d)
+        b.state("read", 4, after_cut)
+        b.check("write 104 0 put:uncertain=four", "ok 4")
+        b.check("write 104 0 put:uncertain=other", "error RequestConflict")
+
+        start(c, e)
+        for peer in nodes:
+            peer.state("read", 4, after_cut)
+        for peer in nodes:
+            peer.kill()
+        start(*nodes)
+        for peer in nodes:
+            peer.state("inspect", 4, after_cut, applications=0)
+            peer.check("write 104 0 put:uncertain=four", "ok 4")
+    finally:
+        for peer in nodes:
+            peer.kill(verify=False)
+
+    print("Five-voter recovery passed across two cold majority changes.")
+
+
 def exercise_stalled_voter(binary, root):
     directory = root / "stalled"
     directory.mkdir()
@@ -2066,8 +2128,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
     parser.add_argument("--previous-binary", type=Path)
-    parser.add_argument("--native-first-only", action="store_true")
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--native-first-only", action="store_true")
+    scenario.add_argument("--five-voters", action="store_true")
     args = parser.parse_args()
+    if args.five_voters and args.previous_binary:
+        parser.error("--previous-binary requires the three-voter fixture")
     binary = args.binary.resolve()
     if args.previous_binary and args.previous_binary.resolve() == binary:
         parser.error("the previous and candidate executables must differ")
@@ -2075,6 +2141,9 @@ if __name__ == "__main__":
     cache.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="quepaxa-process-", dir=cache) as root:
         directory = Path(root).resolve()
+        if args.five_voters:
+            exercise_five_voters(binary, directory)
+            raise SystemExit(0)
         if args.native_first_only:
             exercise_native_first_cuts(binary, args.previous_binary, directory)
             exercise_local_write_batches(binary, None, directory, native_first=True)

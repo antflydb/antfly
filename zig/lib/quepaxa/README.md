@@ -435,6 +435,17 @@ The rolling WAL compatibility test takes a previous and candidate `quepaxa-test-
 
 The POSIX process test starts three voting processes on loopback with separate WALs and shard projections. The controller sends SIGKILL after an acknowledged write. It also kills replicas after a recorder syncs its vote, after a proposer syncs its decision and after the shard applies the command. The last three cuts occur before the corresponding reply. The controller restarts different majorities from the original directories, checks exact request receipts and verifies rows and cursors. A solo replica must reject a fresh quorum read. A full-cluster restart checks the same six-entry prefix on every member. The isolated preferred proposer then votes alone at slot seven. After a different majority decides that slot, the returning proposer must apply the majority’s command and move its own request to slot eight. Two proposers then receive the same request ID with different bytes. Only one command can succeed, and all three replicas must recover the same receipt and value after another full restart. This exercises process and socket loss on one host. Machine power loss and independent storage devices require separate tests.
 
+The five-voter process test starts separate WAL-backed voters over loopback.
+It acknowledges two 4 KiB payloads on one majority, then SIGKILLs its
+members. Two voters reject a fresh quorum read and write. A third voter
+forms a cold majority that overlaps the first at one voter and recovers
+the original payloads. The controller then kills the next proposer after
+it syncs a decision and before it announces the result. A different cold
+majority recovers that decision and its exact request receipt. All five
+voters converge and retain the same projection after a full cold restart.
+Run `zig build quepaxa-five-voter-process-test -Dstrip=true` to exercise
+this scenario. It also runs under `quepaxa-process-test`.
+
 A stalled-voter regression stops the preferred process with SIGSTOP while its TCP listener remains open. A cold voter must recover two missing entries from the other survivor, return the original write receipt and observe a subsequent write. The controller requires a reply within 30 seconds and gives individual peer RPCs a 120-second timeout. After SIGCONT, the preferred voter must catch up to the same rows.
 
 The cross-shard case runs six voting processes on loopback against two native document stores replicated in independent groups. The coordinator scans one page with Antfly's production replicated transaction recovery worker. It rejects a solo quorum read and requires explicit scheduling ownership. The hosted participant worker resolves the recorded table and group, signs the internal HTTP request, and waits for the participant's durable application result. A co-located route must supply its participant service address and uses the same signed RPC. The coordinator then proposes its acknowledgement conditional on the prefix that authorized the pass. An intervening write leaves the acknowledgement outstanding. A fresh pass can safely repeat the delivery. [Recovery adapter](../../pkg/antfly/src/data/quepaxa_recovery.zig).
