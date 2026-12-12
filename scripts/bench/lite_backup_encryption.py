@@ -281,7 +281,7 @@ def benchmark(args, root):
 
     verify(source, source_credentials)
     samples = []
-    if args.restore_baseline:
+    if args.restore_baseline or args.compare_file_encryption:
         archive = root / "retained.afe"
         credentials = ["--keyring", key]
         subprocess.run(
@@ -300,13 +300,20 @@ def benchmark(args, root):
         )
 
         before = archive_sha256(archive)
-        builds = (
-            ("baseline", [str(args.restore_baseline.resolve()), "lite"]),
-            ("candidate", lite),
-        )
+        if args.restore_baseline:
+            variation = "build"
+            variants = (
+                ("baseline", [str(args.restore_baseline.resolve()), "lite"], True),
+                ("candidate", lite, True),
+            )
+        else:
+            variation = "file_encryption"
+            variants = (("plaintext", lite, False), ("encrypted", lite, True))
         for trial in range(args.repeats):
-            order = builds if trial % 2 == 0 else reversed(builds)
-            for build, cli in order:
+            order = variants if trial % 2 == 0 else reversed(variants)
+            for variant, cli, encrypted in order:
+                file_credentials = destination_credentials if encrypted else []
+                restore_cipher_flags = file_cipher_flags if encrypted else []
                 with tempfile.TemporaryDirectory(dir=root) as folder:
                     destination = Path(folder)
                     restored = destination / "restored.aflite"
@@ -315,7 +322,7 @@ def benchmark(args, root):
                     cost = measure(
                         [
                             *cli,
-                            *destination_credentials,
+                            *file_credentials,
                             "restore",
                             archive,
                             "--out",
@@ -323,17 +330,18 @@ def benchmark(args, root):
                             "--staging-dir",
                             scratch,
                             *credentials,
-                            *file_cipher_flags,
+                            *restore_cipher_flags,
                         ]
                     )
-                    indexed_read = verify_index_reads(restored, destination_credentials)
-                    verify_all_rows(restored, destination_credentials, cli=cli)
-                    verify_index_configuration(
-                        restored, destination_credentials, cli=cli
-                    )
-                    verify_destination_key(restored, cli=cli)
+                    indexed_read = verify_index_reads(restored, file_credentials)
+                    verify_all_rows(restored, file_credentials, cli=cli)
+                    verify_index_configuration(restored, file_credentials, cli=cli)
+                    if encrypted:
+                        verify_destination_key(restored, cli=cli)
+                    if scratch.stat().st_size != 0:
+                        raise ValueError("the reserved staging path was modified")
                     samples.append(
-                        {"trial": trial + 1, "build": build, **cost, **indexed_read}
+                        {"trial": trial + 1, variation: variant, **cost, **indexed_read}
                     )
         if archive_sha256(archive) != before:
             raise ValueError("restore changed the retained archive")
@@ -347,10 +355,12 @@ def benchmark(args, root):
             "default_text_index": not args.without_text_index,
             "samples": samples,
             "median_restore_seconds": {
-                build: statistics.median(
-                    sample["seconds"] for sample in samples if sample["build"] == build
+                variant: statistics.median(
+                    sample["seconds"]
+                    for sample in samples
+                    if sample[variation] == variant
                 )
-                for build, _ in builds
+                for variant, _, _ in variants
             },
         }
 
@@ -584,7 +594,8 @@ def benchmark(args, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
-    parser.add_argument(
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument(
         "--restore-baseline",
         type=Path,
         help="Compare this earlier CLI with --binary on the same encrypted archive",
@@ -595,7 +606,12 @@ def main():
         type=Path,
         help="Parent for a private temporary fixture on the target volume",
     )
-    parser.add_argument(
+    comparison.add_argument(
+        "--compare-file-encryption",
+        action="store_true",
+        help="Restore one encrypted archive into plaintext and encrypted Lite files on the target volume",
+    )
+    comparison.add_argument(
         "--compare-archive-ciphers",
         action="store_true",
         help="Compare AFB and both AFE ciphers with the same protected Lite source and destination",
@@ -641,15 +657,15 @@ def main():
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
     if args.compare_archive_ciphers:
-        if args.rotation or args.restore_baseline or args.cipher:
+        if args.rotation or args.cipher:
             parser.error("--compare-archive-ciphers selects both archive ciphers")
         args.encrypted_files = True
         args.verify_all = True
     if args.rotation and args.inspect:
         parser.error("--inspect applies to portable archives")
-    if args.restore_baseline:
+    if args.restore_baseline or args.compare_file_encryption:
         if args.rotation or args.inspect:
-            parser.error("--restore-baseline measures restore only")
+            parser.error("restore comparisons do not support rotation or inspection")
         args.encrypted_files = True
         args.verify_all = True
     if min(args.rows, args.value_bytes, args.repeats) < 1:

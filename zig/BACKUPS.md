@@ -379,6 +379,21 @@ highest observed for the restore process.
 | XChaCha20-Poly1305 AFE | 5.07 s | 41.05 s | 1.26 s | 140 ms | 81 ms | 620 MiB |
 | AES-256-GCM AFE | 5.15 s | 41.16 s | 1.27 s | 145 ms | 83 ms | 626 MiB |
 
+Use `--compare-file-encryption` to measure the cost of encrypting the
+destination Lite file. Put the work directory on an encrypted volume
+because one destination uses plaintext Lite pages. Both variants
+restore the same authenticated archive from an encrypted source,
+rotate trial order, and use a fresh destination with scratch
+unavailable. The benchmark checks all restored values and requires
+the file key for the encrypted output.
+
+```sh
+PYTHONPATH=py/packages/embedded/src ANTFLY_LIBRARY="$PWD/zig/zig-out/lib/libantfly.dylib" \
+  python3 scripts/bench/lite_backup_encryption.py --binary zig/zig-out/bin/antfly \
+  --work-dir /mnt/encrypted/bench --compare-file-encryption --cipher aes256-gcm \
+  --rows 8192 --value-bytes 2048 --index-searches 128 --repeats 3
+```
+
 Compare restore performance across builds with `--restore-baseline`. The
 candidate exports one encrypted archive. Both builds restore that archive
 in alternating order to fresh encrypted Lite files with an independent
