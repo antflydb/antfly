@@ -644,6 +644,52 @@ whole archive.
   Backup/restore extends into serverless only once that stateful contract's
   remaining gaps (see [Open work](#open-work)) are closed.
 
+#### Clustered portable archive benchmark
+
+`scripts/bench/cluster_portable_backup.py` captures one synthetic backup
+across three shards with three replicas each. It alternates plaintext and
+AES-256-GCM exports from the same retained snapshot. Each sample restores
+into a fresh cluster, checks all document values, and checks that the archive
+digest stays stable. The plaintext restore uses an empty scratch directory.
+The AFE restore receives a regular file as its scratch path so the run verifies
+that the portable reader can restore without a scratch directory.
+
+Run with the Python environment for `zig/e2e/antfly` and a filesystem that
+encrypts the temporary cluster directories, snapshots, and scratch files.
+
+```sh
+zig/e2e/antfly/.venv/bin/python scripts/bench/cluster_portable_backup.py \
+  --binary zig/zig-out/bin/antfly --work-dir /mnt/encrypted/bench \
+  --backend raft --rows 384 --value-bytes 32768 --trials 2
+```
+
+The JSON separates snapshot creation, local archive export, and restore.
+Cluster startup, replica verification, and document validation run outside
+the timed restore. The CLI peak RSS comes from the operating system. The
+server RSS figure sums samples from all six server processes every 250 ms
+and can miss shorter spikes. It may count shared pages in multiple processes.
+
+Two pairs ran on encrypted APFS with the stripped macOS arm64 Debug CLI
+`1b5d7fc63c29`. Raft captured the snapshot in 2.64 seconds. Each shard
+contained 128 documents with 32 KiB of seeded input per document before
+base64 encoding. All four restores verified all 384 values.
+
+| Archive | Bytes | Export median | Restore median (range) | Highest restore CLI RSS | Highest sampled server RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Plaintext bundle | 16,887,392 | 0.45 s | 48.53 s (48.01–49.06 s) | 36.9 MiB | 2,461 MiB |
+| AES-256-GCM AFE | 16,889,103 | 0.92 s | 34.79 s (34.03–35.55 s) | 36.6 MiB | 1,501 MiB |
+
+Restore includes repository preparation and waiting for the cluster to
+publish the table. The encrypted samples started with lower server RSS.
+The two pairs measure complete local recovery under these conditions.
+Isolating cipher costs and qualifying remote storage and larger release
+build workloads require separate runs.
+
+The same package passed one QuePaxa pair using `--backend quepaxa`, with
+36 documents and 16 KiB of seeded input per document. The benchmark waits
+for the metadata restore owner before starting the timer. Both restores
+verified every document across the three shards.
+
 ### Durable Restore Jobs
 
 - Restore creation returns a durable `RestoreJob`; `job_id` is an opaque decimal

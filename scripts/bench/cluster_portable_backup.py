@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Measure paired plaintext and AFE exports and restores of one clustered snapshot."""
+
+import argparse
+import base64
+import json
+import os
+import random
+import subprocess
+import sys
+import tempfile
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+from threading import Event
+
+from lite_backup_encryption import archive_sha256, measure
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "zig/e2e/antfly"))
+
+import requests  # noqa: E402
+from helpers import wait_until  # noqa: E402
+from test_auth import AUTH_BOOTSTRAP_PASSWORD  # noqa: E402
+from test_backup_restore import (  # noqa: E402
+    BACKUP_CONNECTION,
+    ThreeByThreeBackupCluster,
+    _create_cluster_table_when_admitted,
+    _seed_cluster_docs_when_writable,
+)
+from test_encrypted_volume_recovery import keyring  # noqa: E402
+
+
+@contextmanager
+def running_cluster(binary, root, backend):
+    cluster = ThreeByThreeBackupCluster(str(binary), root_parent=root, backend=backend)
+    try:
+        yield cluster
+    except BaseException as exc:
+        exc.add_note(cluster.debug_logs())
+        raise
+    finally:
+        cluster.stop()
+
+
+def coordinator_url(cluster, *, restore=False):
+    if cluster.backend == "quepaxa":
+        if not restore:
+            return cluster.data_urls[0]
+
+        def restore_owner():
+            for public, admin in zip(
+                cluster.metadata_public_urls, cluster.metadata_admin_urls, strict=True
+            ):
+                if requests.get(f"{public}/restore/jobs", timeout=2).status_code == 200:
+                    return admin
+            return None
+
+        url = wait_until(restore_owner, timeout_s=60)
+        assert url, "No QuePaxa restore job owner is ready"
+        return url
+    leader = cluster.metadata_stable_leader_id(timeout_s=60)
+    assert leader is not None, "No stable metadata leader"
+    return cluster.metadata_admin_urls[leader - 1]
+
+
+def measure_cli(binary, *args):
+    env = {
+        **os.environ,
+        "ANTFLY_USERNAME": "admin",
+        "ANTFLY_PASSWORD": AUTH_BOOTSTRAP_PASSWORD,
+    }
+    env.pop("ANTFLY_TOKEN", None)
+    return measure([binary, "--no-agent", *map(str, args)], env=env)
+
+
+@contextmanager
+def sample_server_rss(cluster):
+    pids = ",".join(
+        str(process.pid) for process in cluster.metadata_procs + cluster.data_procs
+    )
+
+    def total_rss():
+        result = subprocess.check_output(["ps", "-o", "rss=", "-p", pids], text=True)
+        return sum(int(kib) for kib in result.split()) * 1024
+
+    baseline = total_rss()
+    rss = {
+        "server_rss_start_bytes": baseline,
+        "server_rss_sampled_peak_bytes": baseline,
+    }
+    done = Event()
+
+    def sample():
+        while not done.wait(0.25):
+            rss["server_rss_sampled_peak_bytes"] = max(
+                rss["server_rss_sampled_peak_bytes"], total_rss()
+            )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(sample)
+        try:
+            yield rss
+        finally:
+            done.set()
+            worker.result()
+            cluster.assert_processes_alive()
+
+
+def run(args, root):
+    source = "source"
+    restored = "restored"
+    random_data = random.Random(1)
+    documents = {
+        f"{'08z'[index % 3]}:row-{index:08x}": {
+            "value": base64.b64encode(random_data.randbytes(args.value_bytes)).decode()
+        }
+        for index in range(args.rows)
+    }
+    repository = root / "snapshot"
+    repository.mkdir()
+    recovery_key = keyring(root / "archive-key.json", "wrapping")
+    staging = root / "scratch-unavailable"
+    staging.write_bytes(b"reserved")
+
+    def replicated(cluster, table):
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=3),
+            timeout_s=120,
+        )
+        assert topology, f"Expected three replicated shards of {table}"
+        return topology
+
+    with (
+        requests.Session() as session,
+        running_cluster(args.binary, root, args.backend) as cluster,
+    ):
+        _create_cluster_table_when_admitted(cluster, session, source, {"num_shards": 3})
+        table_id, groups = replicated(cluster, source)
+        ranges = [
+            item
+            for item in cluster.last_metadata_snapshots[0]["ranges"]
+            if item["table_id"] == table_id
+        ]
+        shard_keys = defaultdict(list)
+        for key in documents:
+            (group,) = (
+                item["group_id"]
+                for item in ranges
+                if item["start_key"] <= key
+                and (item["end_key"] is None or key < item["end_key"])
+            )
+            shard_keys[group].append(key)
+        assert shard_keys.keys() == groups, shard_keys.keys()
+        print(
+            f"Seeding {args.rows} rows on {args.backend}", file=sys.stderr, flush=True
+        )
+        for keys in shard_keys.values():
+            for offset in range(0, len(keys), 16):
+                batch = {key: documents[key] for key in keys[offset : offset + 16]}
+                _seed_cluster_docs_when_writable(
+                    cluster, session, source, batch, timeout_s=120
+                )
+        snapshot = measure_cli(
+            args.binary,
+            "backup",
+            "--table",
+            source,
+            "--backup-id",
+            "paired",
+            "--format",
+            "portable",
+            "--connection",
+            BACKUP_CONNECTION,
+            "--location",
+            repository.as_uri(),
+            "--url",
+            coordinator_url(cluster),
+        )
+
+    samples = {"afb": [], "afe": []}
+    for trial in range(args.trials):
+        modes = ("afb", "afe") if trial % 2 == 0 else ("afe", "afb")
+        for mode in modes:
+            print(
+                f"Trial {trial + 1}/{args.trials}: {mode}", file=sys.stderr, flush=True
+            )
+            with tempfile.TemporaryDirectory(dir=root) as directory:
+                sample_root = Path(directory)
+                archive = sample_root / f"snapshot.{mode}"
+                key_args = ["--keyring", recovery_key] if mode == "afe" else []
+                scratch = sample_root / "scratch" if mode == "afb" else staging
+                if mode == "afb":
+                    scratch.mkdir()
+                export = measure_cli(
+                    args.binary,
+                    "backup",
+                    "--export-existing",
+                    "--backup-id",
+                    "paired",
+                    "--location",
+                    repository.as_uri(),
+                    "--out",
+                    archive,
+                    *key_args,
+                    *(["--cipher", "aes256-gcm"] if mode == "afe" else []),
+                )
+                # The multi-shard bundle encloses its manifest in either format.
+                size = archive.stat().st_size
+                digest = archive_sha256(archive)
+                with running_cluster(args.binary, sample_root, args.backend) as cluster:
+                    url = coordinator_url(cluster, restore=True)
+                    with sample_server_rss(cluster) as server_rss:
+                        restore = measure_cli(
+                            args.binary,
+                            "restore",
+                            "--input",
+                            archive,
+                            "--staging-dir",
+                            scratch,
+                            "--connection",
+                            BACKUP_CONNECTION,
+                            "--location",
+                            (sample_root / "restored").as_uri(),
+                            "--table",
+                            restored,
+                            "--url",
+                            url,
+                            "--wait",
+                            "--wait-timeout",
+                            "300",
+                            *key_args,
+                        )
+                    replicated(cluster, restored)
+                    with requests.Session() as session:
+                        for name, expected in documents.items():
+                            response = session.get(
+                                f"{cluster.data_api_urls[0]}/tables/{restored}/documents/{name}",
+                                timeout=15,
+                            )
+                            response.raise_for_status()
+                            assert response.json() == expected, name
+                assert staging.read_bytes() == b"reserved"
+                assert mode == "afe" or not any(scratch.iterdir()), scratch
+                assert archive_sha256(archive) == digest
+                samples[mode].append(
+                    {
+                        "archive_bytes": size,
+                        "export": export,
+                        "restore": restore | server_rss,
+                    }
+                )
+    return {
+        "binary_sha256": archive_sha256(args.binary),
+        "backend": args.backend,
+        "rows": args.rows,
+        "rows_per_shard": sorted(map(len, shard_keys.values())),
+        "raw_value_bytes_per_row": args.value_bytes,
+        "replicas_per_shard": 3,
+        "shards": 3,
+        "snapshot": snapshot,
+        "samples": samples,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument(
+        "--work-dir",
+        type=Path,
+        required=True,
+        help="Encrypted filesystem for all test data",
+    )
+    parser.add_argument("--backend", choices=("raft", "quepaxa"), default="raft")
+    parser.add_argument("--rows", type=int, default=512)
+    parser.add_argument("--value-bytes", type=int, default=32768)
+    parser.add_argument("--trials", type=int, default=2)
+    args = parser.parse_args()
+    if args.rows < 3 or min(args.value_bytes, args.trials) < 1:
+        parser.error("provide at least three rows and positive value bytes and trials")
+    args.binary = args.binary.resolve(strict=True)
+    with tempfile.TemporaryDirectory(
+        dir=args.work_dir.resolve(strict=True)
+    ) as directory:
+        os.environ["TMPDIR"] = directory
+        print(json.dumps(run(args, Path(directory)), indent=2))
+
+
+if __name__ == "__main__":
+    main()

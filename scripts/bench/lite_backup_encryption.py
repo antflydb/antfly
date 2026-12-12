@@ -31,10 +31,10 @@ import time
 from pathlib import Path
 
 
-def measure(command, *, stdout=subprocess.DEVNULL):
+def measure(command, *, stdout=subprocess.DEVNULL, env=None):
     # wait4 gives this child's peak RSS, independent of earlier, larger jobs.
     start = time.monotonic()
-    with subprocess.Popen(command, stdout=stdout) as process:
+    with subprocess.Popen(command, stdout=stdout, env=env) as process:
         _, status, usage = os.wait4(process.pid, 0)
         process.returncode = os.waitstatus_to_exitcode(status)
         if process.returncode:
