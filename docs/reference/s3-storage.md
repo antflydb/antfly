@@ -334,8 +334,10 @@ python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile au
 
 The command authenticates the exact S3 version, restores its single-table
 AFE archive to an encrypted Lite file, and checks that the file requires
-its keyring and contains the expected document. Save the JSON report
-with the recovery drill. The command removes its staged files on exit.
+its keyring and contains the expected document. Before reporting success,
+it checks that the staged archive and both keyrings are unchanged and
+confirms the original recovery IAM session. Save the JSON report with
+the recovery drill. The command removes its staged files on exit.
 Use the separate cluster restore drill for native repositories and
 clustered recovery. Correlate the pinned S3 read and any KMS unwrap with
 the provider event checks when collecting post-quantum transport evidence.

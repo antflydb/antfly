@@ -26,6 +26,7 @@ from unittest.mock import Mock, patch
 from verify_aws_storage_encryption import (
     VerificationError,
     main,
+    recovery_cli,
     verify_kms_tls,
     verify_node,
     verify_object,
@@ -1224,20 +1225,24 @@ class AwsEncryptionTest(unittest.TestCase):
             )
             source = root / "source.aflite"
             backup = root / "retained.afe"
+            replacement = root / "replacement.afe"
             write = root / "write.json"
             write.write_text(json.dumps({"inserts": {"canary": document}}))
             for command in (
                 ("init", source),
                 ("batch", source, "--file", write),
-                (
-                    "backup",
-                    source,
-                    "--out",
-                    backup,
-                    "--keyring",
-                    archive_keyring,
-                    "--cipher",
-                    "aes256-gcm",
+                *(
+                    (
+                        "backup",
+                        source,
+                        "--out",
+                        path,
+                        "--keyring",
+                        archive_keyring,
+                        "--cipher",
+                        "aes256-gcm",
+                    )
+                    for path in (backup, replacement)
                 ),
             ):
                 subprocess.run(
@@ -1254,8 +1259,10 @@ class AwsEncryptionTest(unittest.TestCase):
                     timeout=30,
                 )
             retained = backup.read_bytes()
+            substitute = replacement.read_bytes()
+            self.assertNotEqual(retained, substitute)
             digest = hashlib.sha256(retained).hexdigest()
-            for path in (source, writer, backup, write):
+            for path in (source, writer, backup, replacement, write):
                 path.unlink()
 
             def run(
@@ -1264,6 +1271,8 @@ class AwsEncryptionTest(unittest.TestCase):
                 archive_hash=digest,
                 row_hash=document_hash,
                 version="v2",
+                after_verify=None,
+                change_recovery_session=False,
             ):
                 argv = [
                     "--region",
@@ -1310,12 +1319,37 @@ class AwsEncryptionTest(unittest.TestCase):
                     "SSEKMSKeyId": "historical",
                 }
 
+                document_read = False
+
+                def recovery_command(args, work):
+                    antfly = recovery_cli(args, work)
+
+                    def run_command(*command):
+                        nonlocal document_read
+                        result = antfly(*command)
+                        if result.returncode == 0:
+                            if command[:2] == ("backup", "verify") and after_verify:
+                                after_verify(work / "retained.afe")
+                            if command[:1] == ("lite",) and "lookup" in command:
+                                document_read = True
+                        return result
+
+                    return run_command
+
                 def fake_aws(
                     region, profile, service, operation, *arguments, timeout=90
                 ):
                     self.assertEqual(region, "us-west-2")
                     if operation == "get-caller-identity":
                         self.assertIsNone(profile)
+                        if document_read and change_recovery_session:
+                            return {
+                                **identity,
+                                "Arn": identity["Arn"].replace(
+                                    "/restore-job", "/different-job"
+                                ),
+                                "UserId": f"{role_id}:different-job",
+                            }
                         return identity
                     if operation == "get-bucket-encryption":
                         self.assertEqual(profile, "audit")
@@ -1351,6 +1385,10 @@ class AwsEncryptionTest(unittest.TestCase):
 
                 with (
                     patch("verify_aws_storage_encryption.aws", side_effect=fake_aws),
+                    patch(
+                        "verify_aws_storage_encryption.recovery_cli",
+                        side_effect=recovery_command,
+                    ),
                     patch("builtins.print") as output,
                 ):
                     status = main(argv)
@@ -1390,6 +1428,25 @@ class AwsEncryptionTest(unittest.TestCase):
                 ),
                 (retained, {"row_hash": "0" * 64}, "document differs"),
                 (retained, {"version": "v3"}, "object changed"),
+                (
+                    retained,
+                    {"after_verify": lambda path: path.write_bytes(substitute)},
+                    "archive or keyrings changed",
+                ),
+                (
+                    retained,
+                    {
+                        "after_verify": lambda _: file_keyring.write_bytes(
+                            file_keyring.read_bytes() + b"\n"
+                        )
+                    },
+                    "archive or keyrings changed",
+                ),
+                (
+                    retained,
+                    {"change_recovery_session": True},
+                    "recovery identity changed",
+                ),
             ):
                 with self.subTest(error=error):
                     status, message = run(invalid, **options)

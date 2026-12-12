@@ -965,15 +965,17 @@ def verify_s3_lite_restore(audit, recover, args):
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise VerificationError("expected lowercase SHA-256 digests")
 
-    archive_keyring = Path(args.archive_keyring).resolve()
-    file_keyring = Path(args.file_keyring).resolve()
+    archive_keyring = Path(args.archive_keyring).resolve(strict=True)
+    file_keyring = Path(args.file_keyring).resolve(strict=True)
+    observed = [recovery_generation(archive_keyring), recovery_generation(file_keyring)]
+    identity = recovery_identity(recover, args.recovery_role_id)
     with tempfile.TemporaryDirectory(
         prefix="antfly-s3-restore-", dir=Path(args.scratch_dir).resolve()
     ) as directory:
         work = Path(directory)
         archive = work / "retained.afe"
         destination = work / "recovered.aflite"
-        report = verify_s3_recovery(
+        report = verify_object(
             audit,
             recover,
             args.bucket,
@@ -982,9 +984,9 @@ def verify_s3_lite_restore(audit, recover, args):
             args.version_id,
             args.bucket_key_arn,
             args.object_key_arn,
-            role_id=args.recovery_role_id,
             download=(archive, args.archive_size),
         )
+        observed.append(recovery_generation(archive))
 
         antfly = recovery_cli(args, work)
         protection = verify_recovery_archive(
@@ -1023,6 +1025,11 @@ def verify_s3_lite_restore(audit, recover, args):
             raise VerificationError(
                 "restored document differs from the expected digest"
             )
+        confirm_recovery_identity(recover, identity)
+        if not current_generations(observed):
+            raise VerificationError("archive or keyrings changed during verification")
+        report["recovery_principal"] = identity["Arn"]
+        report["recovery_role_id"] = args.recovery_role_id
         report["archive"] = {
             "sha256": protection["sha256"],
             "cipher": protection["cipher"],
