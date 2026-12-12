@@ -612,10 +612,12 @@ def exercise_documents(binary, directory):
             peer.kill(verify=False)
 
 
-def reject_start(peer, mode, error, *extra, voter=None):
+def reject_start(peer, mode, error, *extra, voter=None, binary=None, native_first=None):
+    if native_first is None:
+        native_first = peer.native_first
     result = subprocess.run(
         [
-            peer.binary,
+            binary or peer.binary,
             str(peer.node if voter is None else voter),
             mode,
             "0",
@@ -625,8 +627,14 @@ def reject_start(peer, mode, error, *extra, voter=None):
         ],
         capture_output=True,
         stdin=subprocess.DEVNULL,
-        timeout=20,
-        env={**os.environ, "ANTFLY_TEST_RECOVERY_KEY": SERVICE_KEY},
+        # Previous debug replicas symbolize the entire error trace on exit.
+        timeout=60 if binary is not None and binary != peer.binary else 20,
+        env={
+            **os.environ,
+            "ANTFLY_TEST_RECOVERY_KEY": SERVICE_KEY,
+            "ANTFLY_TEST_EXPECT_START_ERROR": error,
+            "ANTFLY_TEST_QUEPAXA_NATIVE_FIRST": "1" if native_first else "0",
+        },
     )
     if result.returncode == 0 or error.encode() not in result.stderr:
         raise AssertionError(f"{mode} expected {error}: {result.stderr!r}")
@@ -1207,16 +1215,7 @@ def exercise_routed_table(binary, directory):
         (root / ready.name).rename(ready)
         b.start("table-create")
         b.kill()
-        wrong = subprocess.run(
-            [binary, "1", "table-recover", "0", str(b.root), "162", "new-incarnation"],
-            capture_output=True,
-            timeout=20,
-            env={**os.environ, "ANTFLY_TEST_RECOVERY_KEY": SERVICE_KEY},
-        )
-        if wrong.returncode == 0 or b"ReplicaManifestMismatch" not in wrong.stderr:
-            raise AssertionError(
-                f"reopened with the wrong table identity: {wrong.stderr!r}"
-            )
+        reject_start(b, "table-recover", "ReplicaManifestMismatch", "new-incarnation")
         start(a, b)
         expect(state(a, 10, 8), state(b, 10, 8))
         a.check("arm applied", "armed")
@@ -1809,25 +1808,13 @@ def exercise_native_first_cuts(binary, previous, directory):
                 for legacy in (binary, previous):
                     if legacy is None:
                         continue
-                    incompatible = subprocess.run(
-                        [legacy, "0", "table-recover", "0", leader.root, "162"],
-                        env={
-                            **os.environ,
-                            "ANTFLY_TEST_RECOVERY_KEY": SERVICE_KEY,
-                            "ANTFLY_TEST_QUEPAXA_NATIVE_FIRST": "0",
-                        },
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        timeout=10,
+                    reject_start(
+                        leader,
+                        "table-recover",
+                        "ReplicaManifestMismatch",
+                        binary=legacy,
+                        native_first=False,
                     )
-                    if (
-                        incompatible.returncode == 0
-                        or "ReplicaManifestMismatch" not in incompatible.stderr
-                    ):
-                        raise AssertionError(
-                            f"legacy binding did not refuse native-first storage: {incompatible.stderr}"
-                        )
             cold_start(nodes, (leader, follower, witness))
             restored = json.loads(leader.request("inspect"))
             expect(restored["raw"], before + (cut != "document"))

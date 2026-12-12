@@ -561,7 +561,19 @@ fn placementCommand(io: std.Io, args: *std.process.Args.Iterator) !void {
     try gate.out.flush();
 }
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) !u8 {
+    run(init) catch |err| {
+        // Startup refusal tests inspect the error and exit status. Symbolizing
+        // an expected error in a debug binary can outlast the process deadline.
+        const expected = init.environ_map.get("ANTFLY_TEST_EXPECT_START_ERROR") orelse return err;
+        if (!std.mem.eql(u8, expected, @errorName(err))) return err;
+        std.debug.print("error: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    return 0;
+}
+
+fn run(init: std.process.Init) !void {
     var args = std.process.Args.Iterator.init(init.minimal.args);
     _ = args.skip();
     const first = args.next() orelse return error.MissingNode;
