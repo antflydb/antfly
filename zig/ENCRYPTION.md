@@ -5984,6 +5984,9 @@ expected records on every replacement data voter after cold restart.
 Both QuePaxa drills also passed on stripped package `c1ff7c378cbe`.
 The retained native AFE audit matched the exact ciphertext and reported
 the historical primary wrapping key alongside the independent outer key.
+Stripped package `595bd83bb47f` repeated both drills and found the inner
+XChaCha20-Poly1305 envelope in an AES-256-GCM export. Its run inventory
+matched the sealed primary files retained by each drill.
 The stripped macOS arm64 ReleaseFast
 CLI `15677ad39407` also passed the native Raft recovery, QuePaxa
 relational data-key rotation, and pgcrypto interoperability drills.
