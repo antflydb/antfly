@@ -259,3 +259,61 @@ test("unloading Parakeet cancels transcription awaiting browser audio decoding",
   finish(pcm);
   await assert.rejects(pending, { name: "AbortError" });
 });
+
+test("replacing Parakeet cancels transcription awaiting browser audio decoding", async () => {
+  const { abi } = host(), runtime = new InferenceWeb();
+  runtime.abi = abi; runtime.wasm = abi.exports; runtime._parakeet = new ParakeetSession(abi);
+  await runtime.loadParakeetBundle(files(), undefined, "q4_0");
+  let finish;
+  runtime._decodeAudioSource = () => new Promise(resolve => { finish = resolve; });
+  const pending = runtime.transcribe({ audio: new Blob(["audio"]), dictionary: ["Antfly"] });
+  await runtime.loadParakeetBundle(files(), undefined, "q4_0");
+  finish(pcm);
+  await assert.rejects(pending, { name: "AbortError" });
+});
+
+// Stands in for the worker: records each call and answers like the real one.
+function fakeWorker(runtime, { failParakeetLoad = () => false } = {}) {
+  const calls = [];
+  runtime._worker = {};
+  runtime._decodeAudioSource = async () => pcm;
+  runtime._workerCall = async (type) => {
+    calls.push(type);
+    if (type === "parakeet-load") {
+      await Promise.resolve();
+      if (failParakeetLoad()) throw new Error("Parakeet bundle is missing tokenizer.json");
+      return { model: { sampleRate: 16000 } };
+    }
+    if (type === "whisper-load") return { model: {} };
+    if (type === "parakeet-run") return { result: { value: { text: "parakeet", dictionary_entries_used: 0 }, stats: {} } };
+    if (type === "whisper-run") return { result: { value: { text: "whisper" } } };
+    return {};
+  };
+  return calls;
+}
+
+test("a failed Parakeet replacement leaves no Parakeet model and falls back to Whisper", async () => {
+  const runtime = new InferenceWeb();
+  let fail = false;
+  const calls = fakeWorker(runtime, { failParakeetLoad: () => fail });
+  await runtime.loadWhisperBundle(new Map());
+  await runtime.loadParakeetBundle(new Map());
+  // A concurrent load is refused without disturbing the one in progress.
+  const first = runtime.loadParakeetBundle(new Map());
+  await assert.rejects(runtime.loadParakeetBundle(new Map()), /load in progress/);
+  await first;
+  assert.equal((await runtime.transcribe({ audio: new Blob(["audio"]) })).value.text, "parakeet");
+  fail = true;
+  await assert.rejects(runtime.loadParakeetBundle(new Map()), /missing tokenizer/);
+  assert.equal(calls.at(-1), "parakeet-unload");
+  assert.equal((await runtime.transcribe({ audio: new Blob(["audio"]) })).value.text, "whisper");
+});
+
+test("transcribeParakeet keeps using Parakeet after Whisper becomes the default", async () => {
+  const runtime = new InferenceWeb();
+  fakeWorker(runtime);
+  await runtime.loadParakeetBundle(new Map());
+  await runtime.loadWhisperBundle(new Map());
+  assert.equal((await runtime.transcribe({ audio: new Blob(["audio"]) })).value.text, "whisper");
+  assert.equal((await runtime.transcribeParakeet({ audio: new Blob(["audio"]) })).text, "parakeet");
+});
