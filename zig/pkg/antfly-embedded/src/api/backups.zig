@@ -1103,7 +1103,7 @@ pub const RemoteBackupStore = struct {
         etag: []const u8,
         hasher: *std.crypto.hash.sha2.Sha256,
     ) !void {
-        return self.hashObjectVersionCapturing(alloc, key, size, etag, hasher, null, .none);
+        return self.hashObjectVersionCapturing(alloc, key, size, etag, hasher, null, null, .none);
     }
 
     fn hashObjectVersionCapturing(
@@ -1114,8 +1114,10 @@ pub const RemoteBackupStore = struct {
         etag: []const u8,
         hasher: *std.crypto.hash.sha2.Sha256,
         capture: ?[]u8,
+        part: ?NativeTreePart,
         cancellation: CancellationToken,
     ) !void {
+        if (size == 0) if (part) |active| try active.write(0, &.{});
         var offset: u64 = 0;
         while (offset < size) {
             try cancellation.check();
@@ -1136,6 +1138,7 @@ pub const RemoteBackupStore = struct {
             defer result.deinit(alloc);
             if (result.body.len != wanted) return error.SourceFileChanged;
             hasher.update(result.body);
+            if (part) |active| try active.write(offset, result.body);
             if (capture) |bytes| @memcpy(bytes[@intCast(offset)..][0..result.body.len], result.body);
             offset += wanted;
         }
@@ -1203,6 +1206,7 @@ pub const RemoteBackupStore = struct {
         hasher: ?*std.crypto.hash.sha2.Sha256,
         identity_hasher: ?*std.crypto.hash.sha2.Sha256,
         capture: ?*NativeManifestCapture,
+        sink: ?NativeTreeSink,
         cancellation: CancellationToken,
     ) !RemoteNativeArtifactScan {
         var file_count: u64 = 0;
@@ -1275,7 +1279,8 @@ pub const RemoteBackupStore = struct {
                         hashArtifactBytes(stream, relative_path);
                         hashArtifactU64(stream, entry.size);
                         const captured = if (capture) |witness| try witness.reserve(alloc, relative_path, entry.size) else null;
-                        try self.hashObjectVersionCapturing(alloc, entry.key, entry.size, etag, stream, captured, cancellation);
+                        const file_part: ?NativeTreePart = if (sink) |target| .{ .sink = target, .path = relative_path, .size = entry.size } else null;
+                        try self.hashObjectVersionCapturing(alloc, entry.key, entry.size, etag, stream, captured, file_part, cancellation);
                     }
                 }
             }
@@ -1321,7 +1326,7 @@ pub const RemoteBackupStore = struct {
         shard: *const ShardSnapshot,
         identity_hasher: ?*std.crypto.hash.sha2.Sha256,
     ) !void {
-        return self.verifyNativeArtifactCapturing(alloc, shard, identity_hasher, null, .none);
+        return self.verifyNativeArtifactCapturing(alloc, shard, identity_hasher, null, null, .none);
     }
 
     fn verifyNativeArtifactCapturing(
@@ -1330,12 +1335,13 @@ pub const RemoteBackupStore = struct {
         shard: *const ShardSnapshot,
         identity_hasher: ?*std.crypto.hash.sha2.Sha256,
         capture: ?*NativeManifestCapture,
+        sink: ?NativeTreeSink,
         cancellation: CancellationToken,
     ) !void {
         const key_prefix = try self.keyPrefixAlloc(alloc, shard.snapshot_path);
         defer alloc.free(key_prefix);
 
-        const counted = try self.scanNativeArtifact(alloc, key_prefix, null, null, null, cancellation);
+        const counted = try self.scanNativeArtifact(alloc, key_prefix, null, null, null, null, cancellation);
         if (counted.file_count == 0) return error.BackupArtifactMissing;
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
         hasher.update("antfly-native-backup-tree-v1");
@@ -1346,6 +1352,7 @@ pub const RemoteBackupStore = struct {
             &hasher,
             identity_hasher,
             capture,
+            sink,
             cancellation,
         );
         if (streamed.file_count != counted.file_count)
@@ -3201,7 +3208,7 @@ pub fn directoryArtifactIntegrityAllocCancellable(
     path: []const u8,
     cancellation: CancellationToken,
 ) !ArtifactIntegrity {
-    return directoryArtifactIntegrityCapturing(alloc, io, path, null, cancellation);
+    return directoryArtifactIntegrityCapturing(alloc, io, path, null, null, cancellation);
 }
 
 fn directoryArtifactIntegrityCapturing(
@@ -3209,6 +3216,7 @@ fn directoryArtifactIntegrityCapturing(
     io: std.Io,
     path: []const u8,
     capture: ?*NativeManifestCapture,
+    sink: ?NativeTreeSink,
     cancellation: CancellationToken,
 ) !ArtifactIntegrity {
     try cancellation.check();
@@ -3268,7 +3276,10 @@ fn directoryArtifactIntegrityCapturing(
             if (try file.readPositionalAll(io, bytes, 0) != bytes.len or
                 !localArtifactStatsEqual(try file.stat(io), initial_stat)) return error.SourceFileChanged;
             hasher.update(bytes);
-        } else try hashFileContentsCancellable(io, file, initial_stat, &hasher, cancellation);
+        } else {
+            const file_part: ?NativeTreePart = if (sink) |target| .{ .sink = target, .path = entry.path, .size = initial_stat.size } else null;
+            try hashFileContentsStreaming(io, file, initial_stat, &hasher, file_part, cancellation);
+        }
     }
     hashArtifactU64(&hasher, total_size);
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
@@ -3278,6 +3289,39 @@ fn directoryArtifactIntegrityCapturing(
         .size_bytes = total_size,
         .sha256 = try alloc.dupe(u8, &hex),
     };
+}
+
+/// A consumer sees the bytes as they enter the whole-tree checksum. Its
+/// output must stay unpublished until verification returns successfully.
+pub const NativeTreeSink = struct {
+    ptr: *anyopaque,
+    write: *const fn (*anyopaque, []const u8, u64, u64, []const u8) anyerror!void,
+};
+
+const NativeTreePart = struct {
+    sink: NativeTreeSink,
+    path: []const u8,
+    size: u64,
+
+    fn write(self: NativeTreePart, offset: u64, bytes: []const u8) !void {
+        try self.sink.write(self.sink.ptr, self.path, self.size, offset, bytes);
+    }
+};
+
+pub fn verifyNativeTreeStreaming(alloc: std.mem.Allocator, io: std.Io, location: *BackupLocation, shard: *const ShardSnapshot, sink: NativeTreeSink, cancellation: CancellationToken) !void {
+    try validateArtifactRelativePath(shard.snapshot_path);
+    if (!isLowerSha256Hex(shard.artifact_sha256)) return error.BackupIntegrityMissing;
+    switch (location.*) {
+        .file => |root| {
+            const path = try std.fs.path.join(alloc, &.{ root, shard.snapshot_path });
+            defer alloc.free(path);
+            var actual = try directoryArtifactIntegrityCapturing(alloc, io, path, null, sink, cancellation);
+            defer actual.deinit(alloc);
+            if (actual.size_bytes != shard.artifact_size_bytes or !std.mem.eql(u8, actual.sha256, shard.artifact_sha256))
+                return error.BackupArtifactIntegrityMismatch;
+        },
+        .remote => |*store| try store.verifyNativeArtifactCapturing(alloc, shard, null, null, sink, cancellation),
+    }
 }
 
 const NativeManifestCapture = struct {
@@ -3330,7 +3374,7 @@ pub fn verifiedLegacyNativeCheckpointIdentity(
                 error.FileNotFound => return null,
                 else => return err,
             };
-            var actual = try directoryArtifactIntegrityCapturing(alloc, filesystem, path, &capture, cancellation);
+            var actual = try directoryArtifactIntegrityCapturing(alloc, filesystem, path, &capture, null, cancellation);
             defer actual.deinit(alloc);
             if (actual.size_bytes != shard.artifact_size_bytes or !std.mem.eql(u8, actual.sha256, shard.artifact_sha256))
                 return error.BackupArtifactIntegrityMismatch;
@@ -3345,7 +3389,7 @@ pub fn verifiedLegacyNativeCheckpointIdentity(
                 else => return err,
             };
             defer metadata.deinit(alloc);
-            try store.verifyNativeArtifactCapturing(alloc, shard, null, &capture, cancellation);
+            try store.verifyNativeArtifactCapturing(alloc, shard, null, &capture, null, cancellation);
         },
     }
     const raw = capture.bytes orelse return null;
@@ -3400,6 +3444,18 @@ pub fn hashFileContentsCancellable(
     hasher: *std.crypto.hash.sha2.Sha256,
     cancellation: CancellationToken,
 ) !void {
+    return hashFileContentsStreaming(io, file, initial_stat, hasher, null, cancellation);
+}
+
+fn hashFileContentsStreaming(
+    io: std.Io,
+    file: std.Io.File,
+    initial_stat: std.Io.File.Stat,
+    hasher: *std.crypto.hash.sha2.Sha256,
+    part: ?NativeTreePart,
+    cancellation: CancellationToken,
+) !void {
+    if (initial_stat.size == 0) if (part) |active| try active.write(0, &.{});
     var buf: [256 * 1024]u8 = undefined;
     var offset: u64 = 0;
     while (offset < initial_stat.size) {
@@ -3408,6 +3464,7 @@ pub fn hashFileContentsCancellable(
         const n = try file.readPositionalAll(io, buf[0..wanted], offset);
         if (n != wanted) return error.SourceFileChanged;
         hasher.update(buf[0..n]);
+        if (part) |active| try active.write(offset, buf[0..n]);
         offset += n;
     }
     try cancellation.check();

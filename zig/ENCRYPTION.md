@@ -122,13 +122,17 @@ The owner can then transfer the primary and required metadata in bounded
 slices and skip staging the old projections. The stripped macOS arm64 CLI
 `f1c9efd80abd` recovered archives with legacy declarations after coordinator
 and owner crashes on Raft and QuePaxa, including an encrypted QuePaxa
-primary. Backups without a usable checkpoint manifest still use legacy
-artifact staging on the recovery volume. When a logical backup without a
-native generation manifest targets a protected primary, the owner imports
-the verified snapshot into an encrypted decoder. It reopens that decoder
-after a restart using its restore-scoped key. The owner test checks that a
-known plaintext value from the archive is absent from the decoder files
-and that a modified key envelope blocks the reopen.
+primary. For an unmanifested logical backup without a cohort seal, a
+protected destination verifies the full tree while writing the store and
+legacy change journal to encrypted scratch. The decoder reads those records
+after checksum verification. During transfer only the small logical
+format descriptor is buffered separately. Owner tests verified ciphertext
+scratch on filesystem and mock object-storage inputs, corruption rejection
+before publication, and cold reopen of the encrypted decoder. An injected
+generation manifest fails the expected tree checksum before fallback can
+run. The stripped macOS arm64 CLI `77f065125f72` passed native Raft and
+QuePaxa crash recovery and the portable QuePaxa regression. Source trees
+outside this path keep their existing recovery-volume staging requirements.
 [Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Mixed-version catalog test](bench/consensus/metadata_replication_test.zig)
 
 When a restore targets a protected directory primary, portable import uses a

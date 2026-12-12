@@ -29722,6 +29722,7 @@ pub const DB = struct {
         cancellation: types.CancellationToken,
         native_manifest: ?*const native_backup.Manifest,
         purpose: RestorePurpose,
+        logical_input: ?@import("../restore_decoder_contract.zig").NativeLogicalInput,
     ) !void {
         try cancellation.check();
         const shared_io = restore_io orelse if (opts.backend_runtime) |runtime| runtime.filesystemIo() else null;
@@ -29771,6 +29772,10 @@ pub const DB = struct {
             true
         else blk: {
             try db_core.clearAllKeysFromStore(alloc, &opened_primary.store);
+            if (logical_input) |input| {
+                if (input.descriptor) |descriptor| try db_core.validateLogicalSnapshotManifest(alloc, descriptor);
+                break :blk try db_core.importStoreSnapshotFromReader(alloc, &opened_primary.store, input.store, cancellation);
+            }
             break :blk if (shared_io) |io|
                 try db_core.importStoreSnapshotWithIo(alloc, io, &opened_primary.store, snapshot_root, cancellation)
             else fallback: {
@@ -29920,8 +29925,17 @@ pub const DB = struct {
             try portable_backup.unbindHistoricalNativeContextAudiences(alloc, &opened_primary.store, cancellation);
             try portable_backup.fenceMissingRestoredContextAudiences(alloc, &opened_primary.store, &.{}, cancellation);
         }
-        if (!streaming_store)
-            try db_core.importChangeJournalSnapshot(alloc, &opened_primary.store, snapshot_root);
+        if (!streaming_store) {
+            if (logical_input) |input| {
+                if (input.journal) |journal| {
+                    if (journal.size > db_core.legacy_change_journal_max_bytes) return error.FileTooBig;
+                    const raw = try alloc.alloc(u8, @intCast(journal.size));
+                    defer alloc.free(raw);
+                    if (try journal.readAt(raw, 0) != raw.len) return error.InvalidTableFile;
+                    try db_core.importChangeJournalSnapshotBytes(alloc, &opened_primary.store, raw);
+                }
+            } else try db_core.importChangeJournalSnapshot(alloc, &opened_primary.store, snapshot_root);
+        }
         // The candidate root owns its identity. Creating it while the staged
         // capability is still held makes identity part of the durable tree
         // that is sealed and atomically published, rather than an open-time
@@ -29965,7 +29979,7 @@ pub const DB = struct {
     }
 
     fn restoreSnapshotTo(alloc: Allocator, snapshot_root: []const u8, path: []const u8, opts: OpenOptions) !void {
-        try restoreSnapshotStoreTo(alloc, snapshot_root, path, opts, null, null, .none, null, .historical_table);
+        try restoreSnapshotStoreTo(alloc, snapshot_root, path, opts, null, null, .none, null, .historical_table, null);
         try finishSnapshotRuntimeRepair(alloc, path, opts);
     }
 
@@ -30076,7 +30090,7 @@ pub const DB = struct {
         // admission, not the snapshot format or its integrity checks.
         var native_generation = try native_backup.validateAndMaterializeWithCancellation(alloc, io, snapshot_root, path, .none);
         defer if (native_generation) |*generation| generation.deinit();
-        try restoreSnapshotStoreTo(alloc, snapshot_root, path, staged_opts, null, io, .none, if (native_generation) |*generation| generation.value() else null, .{ .identity_preserving = expected_namespace });
+        try restoreSnapshotStoreTo(alloc, snapshot_root, path, staged_opts, null, io, .none, if (native_generation) |*generation| generation.value() else null, .{ .identity_preserving = expected_namespace }, null);
         try finishSnapshotRuntimeRepair(alloc, path, staged_opts);
     }
 
@@ -30098,6 +30112,17 @@ pub const DB = struct {
         decoder_opts.start_optional_runtimes = false;
         switch (plan.format) {
             .native => {
+                if (plan.native_logical) |input| {
+                    if (plan.cohort_seal != null or decoder_opts.primary_backend != .lsm or decoder_opts.primary_backend.lsm.directory_key == null)
+                        return error.InvalidBackupRequest;
+                    try restoreSnapshotStoreTo(alloc, "", path, decoder_opts, null, io, plan.cancellation, null, .{ .identity_preserving = plan.expected_namespace }, input);
+                    decoder_opts.open_mode = .query_readonly;
+                    decoder_opts.primary_only_readonly = true;
+                    var decoder = try DB.open(alloc, path, decoder_opts);
+                    defer decoder.close();
+                    try plan.cancellation.check();
+                    return;
+                }
                 var decoder = try openVerifiedRestoreSourceWithCancellation(staged_generation, alloc, plan.source_path, path, decoder_opts, plan.expected_namespace, plan.cancellation);
                 defer decoder.close();
             },
@@ -30153,7 +30178,7 @@ pub const DB = struct {
                 } };
             }
         }
-        try restoreSnapshotStoreTo(alloc, snapshot_root, path, source_opts, null, io, cancellation, if (native_generation) |*manifest| manifest.value() else null, .{ .identity_preserving = expected_namespace });
+        try restoreSnapshotStoreTo(alloc, snapshot_root, path, source_opts, null, io, cancellation, if (native_generation) |*manifest| manifest.value() else null, .{ .identity_preserving = expected_namespace }, null);
         source_opts.open_mode = .query_readonly;
         source_opts.primary_only_readonly = true;
         return try DB.open(alloc, path, source_opts);
@@ -30232,7 +30257,7 @@ pub const DB = struct {
             generation,
             cancellation,
         );
-        try restoreSnapshotStoreTo(alloc, snapshot_root, path, opts, identity, io, cancellation, null, .historical_table);
+        try restoreSnapshotStoreTo(alloc, snapshot_root, path, opts, identity, io, cancellation, null, .historical_table, null);
     }
 
     /// Installs a generation whose declared files were already authenticated
@@ -30306,6 +30331,7 @@ pub const DB = struct {
             cancellation,
             native_generation.value(),
             .historical_table,
+            null,
         );
         var validation_opts = opts;
         validation_opts.open_mode = .query_readonly;
@@ -30394,6 +30420,7 @@ pub const DB = struct {
             cancellation,
             if (native_generation) |*generation| generation.value() else null,
             .historical_table,
+            null,
         );
         if (native_generation) |*generation| {
             try validateInstalledNativeBackupGeneration(staged_generation, alloc, io, path, opts, generation, false);
@@ -30791,7 +30818,7 @@ pub const DB = struct {
             .group_id = identity_state.group_id,
         };
         std.log.warn("recovering incomplete restore import phase=startup", .{});
-        try restoreSnapshotStoreTo(alloc, import_state.snapshot_root, path, opts, identity, io, .none, null, .historical_table);
+        try restoreSnapshotStoreTo(alloc, import_state.snapshot_root, path, opts, identity, io, .none, null, .historical_table, null);
         return true;
     }
 

@@ -17,6 +17,8 @@ pub const antfly_sources = @import("source_owner_physical.zig");
 
 test {
     _ = @import("storage/restore_owner.zig");
+    _ = @import("api/restore_native_logical.zig");
+    _ = @import("antfly_local_sources").storage_db_core;
     _ = @import("antfly_local_sources").storage_restore_decoder_cache;
     _ = @import("antfly_local_sources").storage_db_relational_integrity_integration_test;
 }

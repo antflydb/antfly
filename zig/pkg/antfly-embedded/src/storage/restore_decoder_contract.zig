@@ -15,11 +15,19 @@
 
 //! One bounded, disposable restore-source decoder lifecycle. No DB value or
 //! private store borrow escapes the owner. Staging/publication stays outside.
+const FileReader = @import("backup_codec.zig").FileReader;
+
 pub const Format = enum { native, portable };
+pub const NativeLogicalInput = struct {
+    store: *const FileReader,
+    journal: ?*const FileReader = null,
+    descriptor: ?[]const u8 = null,
+};
 pub const Plan = struct {
     format: Format,
     source_path: []const u8,
-    portable_reader: ?*@import("backup_codec.zig").FileReader = null,
+    portable_reader: ?*FileReader = null,
+    native_logical: ?NativeLogicalInput = null,
     expected_namespace: @import("db/doc_identity_namespace.zig").Namespace,
     owner_range: @import("byte_range.zig").ByteRange,
     cohort_seal: ?@import("db/native_backup_seal_contract.zig").Handle = null,
