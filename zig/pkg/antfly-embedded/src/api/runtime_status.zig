@@ -158,7 +158,22 @@ pub fn statusRuntimeFresh(status: LocalTableRuntimeStatus) bool {
     return statusHasRuntimeFacts(status) and status.metadata.freshness == .fresh;
 }
 
+/// A sample of the two local cold-open reservations. Never persisted in
+/// runtime facts or used to satisfy a read barrier or index coverage proof.
+pub const OpeningGroups = struct {
+    pub const Group = struct { id: u64, primary_readable: bool };
+    slots: [2]?Group = @splat(null),
+
+    pub fn find(self: @This(), id: u64) ?Group {
+        for (self.slots) |slot| if (slot) |g| {
+            if (g.id == id) return g;
+        };
+        return null;
+    }
+};
+
 pub const LocalTableRuntimeStatuses = struct {
+    opening: OpeningGroups = .{},
     items: []LocalTableRuntimeStatus = &.{},
 
     pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
@@ -179,7 +194,7 @@ pub const LocalTableRuntimeStatuses = struct {
             items[i] = try item.clone(alloc);
             initialized += 1;
         }
-        return .{ .items = items };
+        return .{ .items = items, .opening = self.opening };
     }
 };
 

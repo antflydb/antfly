@@ -51093,7 +51093,20 @@ components:
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
+        recovering_groups:
+          description: Expected local groups opening storage without an index report. Check milestones.queryable.reached
+            for index serving.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
+        primary_readable_recovering_groups:
+          description: Subset of recovering groups offering primary document lookup subject to normal
+            authorization and consistency checks.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
         missing_groups:
+          description: Expected groups with neither an index report nor an observed local recovery.
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
@@ -51895,7 +51908,20 @@ components:
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
+        recovering_groups:
+          description: Expected local groups opening storage without an index report. Check milestones.queryable.reached
+            for index serving.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
+        primary_readable_recovering_groups:
+          description: Subset of recovering groups offering primary document lookup subject to normal
+            authorization and consistency checks.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
         missing_groups:
+          description: Expected groups with neither an index report nor an observed local recovery.
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
@@ -52279,7 +52305,20 @@ components:
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
+        recovering_groups:
+          description: Expected local groups opening storage without an index report. Check milestones.queryable.reached
+            for index serving.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
+        primary_readable_recovering_groups:
+          description: Subset of recovering groups offering primary document lookup subject to normal
+            authorization and consistency checks.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
         missing_groups:
+          description: Expected groups with neither an index report nor an observed local recovery.
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
@@ -52604,7 +52643,20 @@ components:
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64
+        recovering_groups:
+          description: Expected local groups opening storage without an index report. Check milestones.queryable.reached
+            for index serving.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
+        primary_readable_recovering_groups:
+          description: Subset of recovering groups offering primary document lookup subject to normal
+            authorization and consistency checks.
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
         missing_groups:
+          description: Expected groups with neither an index report nor an observed local recovery.
           x-go-type-skip-optional-pointer: true
           type: integer
           format: uint64

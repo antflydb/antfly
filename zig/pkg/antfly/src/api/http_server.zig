@@ -13386,6 +13386,7 @@ pub const ApiHttpServer = struct {
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
+        if (self.table_reads) |source| source.observeOpeningGroups(table_name, table.table_id, &local_statuses);
         const body = (try indexes_api.encodeSingleIndex(
             arena,
             &snapshot,
@@ -19722,6 +19723,7 @@ pub const ApiHttpServer = struct {
         var dag_arena = std.heap.ArenaAllocator.init(alloc);
         defer dag_arena.deinit();
         var dag_queries: indexes_api.DagStatusQueries = .{ .arena = dag_arena.allocator() };
+        if (self.table_reads) |source| source.observeOpeningGroups(table_name, table.table_id, &local_statuses);
         const physical = (indexes_api.encodeIndexListWithDagStatus(
             alloc,
             snapshot,
@@ -19879,6 +19881,7 @@ pub const ApiHttpServer = struct {
         defer if (!alias_admission) {
             if (local_statuses) |*status| status.deinit(self.alloc);
         };
+        if (self.table_reads) |source| source.observeOpeningGroups(table_name, table.table_id, &local_statuses);
         const body = indexes_api.encodeSingleIndexLookupForTable(
             alloc,
             snapshot,

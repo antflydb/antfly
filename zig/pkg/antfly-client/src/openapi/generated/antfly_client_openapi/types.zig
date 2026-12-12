@@ -1309,6 +1309,11 @@ pub const AlgebraicIndexStats = struct {
     reported_groups: ?u64 = null,
     fresh_groups: ?u64 = null,
     stale_groups: ?u64 = null,
+    /// Expected local groups opening storage without an index report. Check milestones.queryable.reached for index serving.
+    recovering_groups: ?u64 = null,
+    /// Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+    primary_readable_recovering_groups: ?u64 = null,
+    /// Expected groups with neither an index report nor an observed local recovery.
     missing_groups: ?u64 = null,
     unknown_remote_groups: ?u64 = null,
     /// Source artifact stream used to materialize graph edges.
@@ -1391,6 +1396,8 @@ pub const AlgebraicIndexStats = struct {
         .{ "reported_groups", "reported_groups", true },
         .{ "fresh_groups", "fresh_groups", true },
         .{ "stale_groups", "stale_groups", true },
+        .{ "recovering_groups", "recovering_groups", true },
+        .{ "primary_readable_recovering_groups", "primary_readable_recovering_groups", true },
         .{ "missing_groups", "missing_groups", true },
         .{ "unknown_remote_groups", "unknown_remote_groups", true },
         .{ "source_artifact", "source_artifact", true },
@@ -1681,6 +1688,14 @@ pub const AlgebraicIndexStats = struct {
         }
         if (self.stale_groups) |value| {
             try jw.objectField("stale_groups");
+            try jw.write(value);
+        }
+        if (self.recovering_groups) |value| {
+            try jw.objectField("recovering_groups");
+            try jw.write(value);
+        }
+        if (self.primary_readable_recovering_groups) |value| {
+            try jw.objectField("primary_readable_recovering_groups");
             try jw.write(value);
         }
         if (self.missing_groups) |value| {
@@ -15815,6 +15830,11 @@ pub const EmbeddingsIndexStats = struct {
     reported_groups: ?u64 = null,
     fresh_groups: ?u64 = null,
     stale_groups: ?u64 = null,
+    /// Expected local groups opening storage without an index report. Check milestones.queryable.reached for index serving.
+    recovering_groups: ?u64 = null,
+    /// Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+    primary_readable_recovering_groups: ?u64 = null,
+    /// Expected groups with neither an index report nor an observed local recovery.
     missing_groups: ?u64 = null,
     unknown_remote_groups: ?u64 = null,
     /// Artifact resolution replay diagnostics.
@@ -15892,6 +15912,8 @@ pub const EmbeddingsIndexStats = struct {
         .{ "reported_groups", "reported_groups", true },
         .{ "fresh_groups", "fresh_groups", true },
         .{ "stale_groups", "stale_groups", true },
+        .{ "recovering_groups", "recovering_groups", true },
+        .{ "primary_readable_recovering_groups", "primary_readable_recovering_groups", true },
         .{ "missing_groups", "missing_groups", true },
         .{ "unknown_remote_groups", "unknown_remote_groups", true },
         .{ "resolution", "resolution", true },
@@ -16183,6 +16205,14 @@ pub const EmbeddingsIndexStats = struct {
         }
         if (self.stale_groups) |value| {
             try jw.objectField("stale_groups");
+            try jw.write(value);
+        }
+        if (self.recovering_groups) |value| {
+            try jw.objectField("recovering_groups");
+            try jw.write(value);
+        }
+        if (self.primary_readable_recovering_groups) |value| {
+            try jw.objectField("primary_readable_recovering_groups");
             try jw.write(value);
         }
         if (self.missing_groups) |value| {
@@ -22243,6 +22273,11 @@ pub const FullTextIndexStats = struct {
     reported_groups: ?u64 = null,
     fresh_groups: ?u64 = null,
     stale_groups: ?u64 = null,
+    /// Expected local groups opening storage without an index report. Check milestones.queryable.reached for index serving.
+    recovering_groups: ?u64 = null,
+    /// Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+    primary_readable_recovering_groups: ?u64 = null,
+    /// Expected groups with neither an index report nor an observed local recovery.
     missing_groups: ?u64 = null,
     unknown_remote_groups: ?u64 = null,
     /// Artifact resolution replay diagnostics.
@@ -22300,6 +22335,8 @@ pub const FullTextIndexStats = struct {
         .{ "reported_groups", "reported_groups", true },
         .{ "fresh_groups", "fresh_groups", true },
         .{ "stale_groups", "stale_groups", true },
+        .{ "recovering_groups", "recovering_groups", true },
+        .{ "primary_readable_recovering_groups", "primary_readable_recovering_groups", true },
         .{ "missing_groups", "missing_groups", true },
         .{ "unknown_remote_groups", "unknown_remote_groups", true },
         .{ "resolution", "resolution", true },
@@ -22504,6 +22541,14 @@ pub const FullTextIndexStats = struct {
         }
         if (self.stale_groups) |value| {
             try jw.objectField("stale_groups");
+            try jw.write(value);
+        }
+        if (self.recovering_groups) |value| {
+            try jw.objectField("recovering_groups");
+            try jw.write(value);
+        }
+        if (self.primary_readable_recovering_groups) |value| {
+            try jw.objectField("primary_readable_recovering_groups");
             try jw.write(value);
         }
         if (self.missing_groups) |value| {
@@ -25549,6 +25594,11 @@ pub const GraphIndexStats = struct {
     reported_groups: ?u64 = null,
     fresh_groups: ?u64 = null,
     stale_groups: ?u64 = null,
+    /// Expected local groups opening storage without an index report. Check milestones.queryable.reached for index serving.
+    recovering_groups: ?u64 = null,
+    /// Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+    primary_readable_recovering_groups: ?u64 = null,
+    /// Expected groups with neither an index report nor an observed local recovery.
     missing_groups: ?u64 = null,
     unknown_remote_groups: ?u64 = null,
     /// Artifact resolution replay diagnostics.
@@ -25611,6 +25661,8 @@ pub const GraphIndexStats = struct {
         .{ "reported_groups", "reported_groups", true },
         .{ "fresh_groups", "fresh_groups", true },
         .{ "stale_groups", "stale_groups", true },
+        .{ "recovering_groups", "recovering_groups", true },
+        .{ "primary_readable_recovering_groups", "primary_readable_recovering_groups", true },
         .{ "missing_groups", "missing_groups", true },
         .{ "unknown_remote_groups", "unknown_remote_groups", true },
         .{ "resolution", "resolution", true },
@@ -25825,6 +25877,14 @@ pub const GraphIndexStats = struct {
         }
         if (self.stale_groups) |value| {
             try jw.objectField("stale_groups");
+            try jw.write(value);
+        }
+        if (self.recovering_groups) |value| {
+            try jw.objectField("recovering_groups");
+            try jw.write(value);
+        }
+        if (self.primary_readable_recovering_groups) |value| {
+            try jw.objectField("primary_readable_recovering_groups");
             try jw.write(value);
         }
         if (self.missing_groups) |value| {
