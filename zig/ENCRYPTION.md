@@ -5997,7 +5997,11 @@ and the sealed catalog and WAL checkpoint files. Stripped package
 retained WAL fixture authenticated mixed cipher records in exact-vector,
 source-vector, and posting extents and rejected extra frames beyond the
 retained commit. The vector-store suite verified recovery of protected
-active and sealed extents.
+active and sealed extents. After integrating upstream `1873a57bfc`,
+stripped package `e8f3813c764a` passed both QuePaxa rotation drills
+and native Raft recovery on encrypted APFS. The merge through
+`9f961f47f0` passed the regenerated Go SDK and native memory catalog
+tests, including Raft replay and recovery of service ownership.
 The stripped macOS arm64 ReleaseFast
 CLI `15677ad39407` also passed the native Raft recovery, QuePaxa
 relational data-key rotation, and pgcrypto interoperability drills.
