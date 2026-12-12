@@ -5,9 +5,10 @@
 The choice depends on who may read the data. Volume encryption protects an offline disk. Portable backup encryption protects an archive after someone copies it out of the backup account. Table encryption lets an authorized engine query the data normally. Field encryption can give a role permission to read the rest of a row while withholding a sensitive value. An administrator who controls a running process can observe plaintext that process decrypts. Applications that must exclude the database operator need to encrypt those values before sending them to Antfly.
 
 The upstream QuePaxa backend is opt-in. Raft remains the production
-default and the scope of the managed table encryption qualification below.
-The merge preserves the upstream QuePaxa command and capability IDs
-and assigns new IDs to conflicting commands from the encryption draft.
+default. Each backend has its own table encryption enrollment and
+qualification below. The merge preserves the upstream QuePaxa command
+and capability IDs and assigns new IDs to conflicting commands from
+the encryption draft.
 Replaying a pre-merge encryption draft metadata WAL requires separate
 upgrade evidence. The [QuePaxa storage settings](#quepaxa-replica-storage)
 protect consensus records, metadata and data apply projections, and enrolled
@@ -4341,8 +4342,10 @@ identity, key envelopes, and retained wrapping keys together with the
 ciphertext. Existing plaintext stores require migration before enrollment.
 
 Use encrypted volumes for checkpoint and transfer staging, artifacts, and
-other local files outside the enrolled stores. Direct replica transfers
-between Raft and QuePaxa still require encryption qualification.
+other local files outside the enrolled stores. Move tables between backends
+by exporting a portable backup and restoring it into fresh replica groups.
+Direct transfer of consensus history between Raft and QuePaxa still requires
+encryption qualification.
 [Journal open path](pkg/antfly/src/quepaxa/replica_wal.zig) · [Metadata projection open path](pkg/antfly/src/metadata/quepaxa_replica_host.zig) · [Table owner open path](pkg/antfly/src/capi/server_owner.zig)
 
 #### Replacing an encrypted QuePaxa data voter
@@ -4534,6 +4537,36 @@ cold-restarted all three destination data voters, scanned all nine
 protected primaries for the test values, and verified document search
 and relational index reads on each endpoint.
 [Cluster backup and restore](BACKUPS.md) · [Migration drill](e2e/antfly/test_backup_restore.py)
+
+#### Recovering an encrypted QuePaxa table into Raft
+
+Use the same encrypted portable export format for the reverse direction.
+Quiesce the source for a cutover and export through a QuePaxa data endpoint.
+Rewrap the AFE archive for the destination recovery identity. Provision a
+fresh Raft cluster with encrypted storage for the destination state,
+repository, and scratch before importing the archive. Submit the restore to
+the active Raft metadata owner and wait for publication. Verify all voters
+have recovered and check document search or relational index reads before
+routing writes.
+
+The portable export transfers the table definition and contents. Restore
+allocates new Raft groups. The QuePaxa journal, group identity, and
+historical primary key stay with the source. Verify the destination's
+encryption policy independently. The reverse-direction drill places the
+Raft replicas, scratch, and repository on encrypted APFS. It removes the
+QuePaxa cluster, its keyrings, the original repository, and the writer's
+archive key before restoring the rewrapped copy. After verifying that an
+incorrect archive key leaves the destination unpublished, the drill restores
+the table and writes a new row. It removes the archive and recovery key
+before testing cold reopen from the destination volume.
+
+The stripped macOS arm64 CLI `c2935ef189f2` passed both reverse-direction
+cases on encrypted APFS. After detaching and remounting the volume, all
+three Raft metadata voters and all three data voters restarted. The drill
+confirmed full replication of each restored three-shard table and checked
+the restored values and the new write through ranked document search or
+relational index queries on every data endpoint.
+[Encrypted export and restore](BACKUPS.md#encrypted-afb-exports) · [Cross-backend recovery drill](e2e/antfly/test_backup_restore.py)
 
 ### Managed directory primaries
 

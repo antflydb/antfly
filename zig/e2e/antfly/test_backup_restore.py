@@ -4765,16 +4765,53 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
                 )
 
 
+@e2e_resource("antfly_process")
 @pytest.mark.skipif(
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
-@pytest.mark.parametrize("backup_format", ["portable", "native", "encrypted-portable"])
+@pytest.mark.parametrize(
+    ("source_backend", "backup_format"),
+    [
+        pytest.param("raft", "portable", id="raft-portable"),
+        pytest.param("raft", "native", id="raft-native"),
+        pytest.param("raft", "encrypted-portable", id="raft-encrypted-portable"),
+        pytest.param("quepaxa", "encrypted-portable", id="quepaxa-encrypted-portable"),
+    ],
+)
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
-def test_migrate_plaintext_raft_table_to_encrypted_quepaxa(
-    tmp_path, monkeypatch, backup_format, storage_mode
+def test_cross_backend_table_recovery(
+    tmp_path, monkeypatch, source_backend, backup_format, storage_mode
 ):
-    from test_encrypted_volume_recovery import recovery_cli
+    from encrypted_volumes import encrypted_disk
+
+    target_backend = "raft" if source_backend == "quepaxa" else "quepaxa"
+    with (
+        encrypted_disk("cross-backend-recovery")
+        if target_backend == "raft"
+        else nullcontext((tmp_path, None))
+    ) as (work, volume_offline):
+        _cross_backend_table_recovery(
+            work,
+            monkeypatch,
+            source_backend,
+            target_backend,
+            backup_format,
+            storage_mode,
+            volume_offline,
+        )
+
+
+def _cross_backend_table_recovery(
+    work,
+    monkeypatch,
+    source_backend,
+    target_backend,
+    backup_format,
+    storage_mode,
+    volume_offline,
+):
+    from test_encrypted_volume_recovery import keyring, recovery_cli
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     snapshot_scope = "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"
@@ -4785,8 +4822,15 @@ def test_migrate_plaintext_raft_table_to_encrypted_quepaxa(
         "ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING",
         "ANTFLY_QUEPAXA_PRIMARY_KEYRING",
     )
+    monkeypatch.setenv("TMPDIR", str(work))
     for setting in (*keyrings, snapshot_scope):
         monkeypatch.delenv(setting, raising=False)
+
+    def configure_quepaxa():
+        for setting in keyrings:
+            path = keyring(work / f"{setting}.json", "migration")
+            monkeypatch.setenv(setting, str(path))
+        monkeypatch.setenv(snapshot_scope, secrets.token_hex(16))
 
     table = "migration_fixture"
     encrypted_export = backup_format == "encrypted-portable"
@@ -4796,38 +4840,31 @@ def test_migrate_plaintext_raft_table_to_encrypted_quepaxa(
         key: {"body": "beforemigration" + secrets.token_hex(24)} for key in keys
     }
     later_document = {"body": "aftermigration" + secrets.token_hex(24)}
-    backup_dir = tmp_path / "repository"
+    backup_dir = work / "repository"
     backup_dir.mkdir()
     repository = {
-        "backup_id": f"plaintext-raft-{backup_format}",
+        "backup_id": f"{source_backend}-{backup_format}",
         "location": _file_location(backup_dir),
         "connection": BACKUP_CONNECTION,
     }
     definition = {"num_shards": shard_count}
-    archive = tmp_path / "retained.afe"
-    recovery = tmp_path / "archive-recovery.json"
-
-    def write_keyring(path, key_id):
-        path.touch(mode=0o600)
-        path.write_text(
-            json.dumps(
-                {
-                    "active": key_id,
-                    "keys": [{"id": key_id, "key": secrets.token_hex(32)}],
-                }
-            )
-        )
+    archive = work / "retained.afe"
+    recovery = work / "archive-recovery.json"
 
     run_cli = recovery_cli(binary)
 
     def cli(*args, check=True):
-        return run_cli(tmp_path, *args, check=check, timeout=210)
+        return run_cli(work, *args, check=check, timeout=210)
 
     if storage_mode == "relational":
         definition["schema"] = _indexed_body_schema()
 
     with requests.Session() as session:
-        source = ThreeByThreeBackupCluster(binary, backend="raft")
+        if source_backend == "quepaxa":
+            configure_quepaxa()
+        source = ThreeByThreeBackupCluster(
+            binary, backend=source_backend, root_parent=work
+        )
         try:
             _create_cluster_table_when_admitted(source, session, table, definition)
             assert wait_until(
@@ -4840,13 +4877,14 @@ def test_migrate_plaintext_raft_table_to_encrypted_quepaxa(
             source_primaries = list(source.root.rglob("table-db"))
             assert len(source_primaries) == 3 * shard_count, source.debug_logs()
             assert all(
-                not (path / "directory.key").exists() for path in source_primaries
+                (path / "directory.key").is_file() == (source_backend == "quepaxa")
+                for path in source_primaries
             )
             if encrypted_export:
-                writer = tmp_path / "archive-writer.json"
-                write_keyring(writer, "writer")
-                write_keyring(recovery, "recovery")
-                original = tmp_path / "source.afe"
+                writer = work / "archive-writer.json"
+                keyring(writer, "writer")
+                keyring(recovery, "recovery")
+                original = work / "source.afe"
                 cli(
                     "backup",
                     "--table",
@@ -4854,9 +4892,13 @@ def test_migrate_plaintext_raft_table_to_encrypted_quepaxa(
                     "--connection",
                     BACKUP_CONNECTION,
                     "--url",
-                    source.metadata_admin_urls[
-                        source.metadata_stable_leader_id(timeout_s=30) - 1
-                    ],
+                    (
+                        source.data_urls[0]
+                        if source_backend == "quepaxa"
+                        else source.metadata_admin_urls[
+                            source.metadata_stable_leader_id(timeout_s=30) - 1
+                        ]
+                    ),
                     "--backup-id",
                     repository["backup_id"],
                     "--location",
@@ -4899,12 +4941,16 @@ def test_migrate_plaintext_raft_table_to_encrypted_quepaxa(
             source.stop()
         assert not source.root.exists()
 
-        for setting in keyrings:
-            path = tmp_path / f"{setting}.json"
-            write_keyring(path, "migration")
-            monkeypatch.setenv(setting, str(path))
-        monkeypatch.setenv(snapshot_scope, secrets.token_hex(16))
-        target = ThreeByThreeBackupCluster(binary, backend="quepaxa")
+        if target_backend == "quepaxa":
+            configure_quepaxa()
+        else:
+            for setting in keyrings:
+                Path(os.environ[setting]).unlink()
+                monkeypatch.delenv(setting)
+            monkeypatch.delenv(snapshot_scope)
+        target = ThreeByThreeBackupCluster(
+            binary, backend=target_backend, root_parent=work
+        )
         try:
             if encrypted_export:
                 shutil.rmtree(backup_dir)
@@ -4916,7 +4962,7 @@ def test_migrate_plaintext_raft_table_to_encrypted_quepaxa(
                 )
                 assert verified["cipher"] == "aes256-gcm", verified
                 assert verified["wrapping_key_id"] == "recovery", verified
-                staging = tmp_path / "unavailable-staging"
+                staging = work / "unavailable-staging"
                 staging.write_bytes(b"reserved")
 
                 def restore_owner():
@@ -4948,8 +4994,8 @@ def test_migrate_plaintext_raft_table_to_encrypted_quepaxa(
                     "--wait-timeout",
                     "180",
                 )
-                wrong = tmp_path / "wrong.json"
-                write_keyring(wrong, "recovery")
+                wrong = work / "wrong.json"
+                keyring(wrong, "recovery")
                 refused = cli(*restore, "--keyring", wrong, check=False)
                 assert refused.returncode != 0, refused.stdout
                 assert not list(backup_dir.iterdir())
@@ -4986,9 +5032,12 @@ def test_migrate_plaintext_raft_table_to_encrypted_quepaxa(
                 target, session, table, inserts={"new": later_document}
             )
 
-            for proc in target.data_procs:
+            stopping = target.data_procs.copy()
+            if volume_offline is not None:
+                stopping.extend(target.metadata_procs)
+            for proc in stopping:
                 proc.kill()
-            for proc in target.data_procs:
+            for proc in stopping:
                 proc.wait(timeout=10)
             if encrypted_export:
                 shutil.rmtree(backup_dir)
@@ -5003,15 +5052,49 @@ def test_migrate_plaintext_raft_table_to_encrypted_quepaxa(
                         / f"group-{group}"
                         / "table-db"
                     )
-                    assert (primary.parent / "table-directory-key.enrolled").is_file()
-                    assert (primary / "directory.key").is_file()
-                    assert list((primary / "wal").glob("*.log")), primary
-                    for path in primary.rglob("*"):
-                        if path.is_file():
-                            contents = path.read_bytes()
-                            assert all(value not in contents for value in values), path
+                    if target_backend == "quepaxa":
+                        assert (
+                            primary.parent / "table-directory-key.enrolled"
+                        ).is_file()
+                        assert (primary / "directory.key").is_file()
+                        assert list((primary / "wal").glob("*.log")), primary
+                        for path in primary.rglob("*"):
+                            if path.is_file():
+                                contents = path.read_bytes()
+                                assert all(value not in contents for value in values), (
+                                    path
+                                )
+                    else:
+                        assert work.is_mount()
+                        assert primary.stat().st_dev == work.stat().st_dev
+
+            if volume_offline is not None:
+                # The fixture holds diagnostic streams open between restarts.
+                for logs in (target.metadata_log_files, target.data_log_files):
+                    for log in logs:
+                        log.close()
+                with volume_offline():
+                    assert not target.root.exists()
+                for logs, paths in (
+                    (target.metadata_log_files, target.metadata_log_paths),
+                    (target.data_log_files, target.data_log_paths),
+                ):
+                    for index, path in enumerate(paths):
+                        logs[index] = path.open("a")
+                for index in range(3):
+                    target.restart_crashed_node(metadata=True, index=index)
+
             for index in range(3):
                 target.restart_crashed_node(metadata=False, index=index)
+            assert (
+                wait_until(
+                    lambda: target.fully_replicated_topology(
+                        table, shard_count=shard_count
+                    ),
+                    timeout_s=90,
+                )
+                == topology
+            ), target.debug_logs()
 
             def read_row(base, key, body):
                 if storage_mode == "document":
