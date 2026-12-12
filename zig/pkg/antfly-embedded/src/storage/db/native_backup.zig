@@ -41,7 +41,7 @@ pub const manifest_file_name = "native-generation.json";
 const indexes_directory_name = "indexes";
 const applied_checkpoint_file_name = "derived_apply.checkpoint";
 const repair_checkpoint_file_name = "index_repair.checkpoint";
-const primary_lsm_directory_name = "primary-lsm";
+pub const primary_lsm_directory_name = "primary-lsm";
 pub const max_manifest_bytes: usize = 16 * 1024 * 1024;
 const max_artifacts: usize = 1_000_000;
 

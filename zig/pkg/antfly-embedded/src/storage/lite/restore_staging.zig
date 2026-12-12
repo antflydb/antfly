@@ -23,6 +23,7 @@ const backup_codec = @import("../backup_codec.zig");
 const backup_bundle = @import("../backup_bundle.zig");
 const backup_bundle_io = @import("../backup_bundle_io.zig");
 const backups_api = @import("../../api/backups.zig");
+const native_backup = @import("../db/native_backup.zig");
 const connection = @import("portable_restore.zig").connection;
 
 const db_mod = @import("portable_restore.zig").db_mod;
@@ -128,6 +129,7 @@ pub fn inspectInputJsonAllocWithLiteInspector(allocator: Allocator, input_path: 
             error.AuthenticationFailed, error.CorruptInput, error.InvalidNativeKeyEnvelope, error.InvalidLiteFileKey, error.TruncatedNativeHeader => if (report.encrypted_lite) "encrypted_input_invalid" else "input_uninspectable",
             error.BackupBaseRequired => "base_required",
             error.BackupArtifactIntegrityMismatch => "artifact_integrity_mismatch",
+            error.NativeCheckpointKeyRequired => "native_checkpoint_key_required",
             error.UnsupportedLiteInspectionLayout, error.StandaloneLiteCatalogRequiresApi => "unsupported_lite_layout",
             error.UnsupportedReplicationInspection => "unsupported_replication_source",
             else => "input_uninspectable",
@@ -323,9 +325,7 @@ fn inspectAfb(allocator: Allocator, io: std.Io, input_path: []const u8, archive:
                     continue;
                 }
                 try backups_api.verifyShardArtifactIntegrityWithCancellation(allocator, io, .native, path, &shard, options.cancellation);
-                var store = try @import("../docstore.zig").DocStore.open(allocator, path, .{ .read_only = true });
-                defer store.close();
-                try stores.inspect(&store, .{ .indexes_json = manifest.indexes_json });
+                try stores.inspectNativeShard(path, .{ .indexes_json = manifest.indexes_json });
             }
         }
     }
@@ -419,6 +419,90 @@ pub const StoreInspection = struct {
         const size = (try file.stat(self.io)).size;
         try self.reserveExpansion(size * 2);
         try self.inspectFile(file, size, catalogs);
+    }
+
+    fn inspectNativeShard(self: *StoreInspection, root: [:0]const u8, catalogs: InspectionCatalogs) !void {
+        const a = self.allocator;
+        const io = self.io;
+        const manifest_path = try std.fs.path.join(a, &.{ root, native_backup.manifest_file_name });
+        defer a.free(manifest_path);
+        const raw = native_backup.readFileAlloc(a, io, manifest_path, native_backup.max_manifest_bytes) catch |err| switch (err) {
+            error.FileNotFound => {
+                // Released snapshots may have the legacy logical image or a root LSM.
+                if (try self.inspectLogicalShard(root, catalogs)) return;
+                return self.inspectNativePrimary(root, null, catalogs);
+            },
+            else => return err,
+        };
+        defer a.free(raw);
+        var manifest = try native_backup.parseManifestBytes(a, raw);
+        defer manifest.deinit();
+        if (native_backup.isLogical(manifest.value())) {
+            if (!try self.inspectLogicalShard(root, catalogs)) return error.InvalidNativeBackupManifest;
+            return;
+        }
+        const primary = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ root, native_backup.primary_lsm_directory_name }, 0);
+        defer a.free(primary);
+        try self.inspectNativePrimary(primary, manifest.value().primary.artifact_version, catalogs);
+    }
+
+    fn inspectNativePrimary(self: *StoreInspection, path: [:0]const u8, declared_version: ?u32, catalogs: InspectionCatalogs) !void {
+        const a = self.allocator;
+        const io = self.io;
+        const checkpoint = @import("../lsm_backend/wal_checkpoint.zig");
+        const manifest_path = try std.fs.path.join(a, &.{ path, "manifest.bin" });
+        defer a.free(manifest_path);
+        const file = try openInputFile(io, manifest_path);
+        defer file.close(io);
+        var prefix: [checkpoint.magic.len]u8 = undefined;
+        if (try file.readPositionalAll(io, &prefix, 0) != prefix.len) return error.InvalidNativeBackupManifest;
+        const version = checkpoint.version(&prefix);
+        if (declared_version) |expected| {
+            if (version != expected) return error.InvalidNativeBackupManifest;
+        }
+        if (version != 1) return error.NativeCheckpointKeyRequired;
+        const lsm = @import("../lsm_backend.zig");
+        var backend = try lsm.BackendHandle.open(a, path, .{
+            .backend = .{ .read_only = true, .create_if_missing = false },
+            .wal_enabled = false,
+        });
+        defer backend.close();
+        // A manifested server primary opens the DB owner's named document store.
+        // Keep the historical bare-root reader for images without a manifest.
+        var runtime_store = try backend.backend.runtimeStore(a, .{ .name = if (declared_version != null) "docs" else null });
+        var store = @import("../docstore.zig").DocStore.openRuntime(a, runtime_store) catch |err| {
+            runtime_store.deinit();
+            return err;
+        };
+        defer store.close();
+        try self.inspect(&store, catalogs);
+    }
+
+    fn inspectLogicalShard(self: *StoreInspection, path: []const u8, catalogs: InspectionCatalogs) !bool {
+        const a = self.allocator;
+        const io = self.io;
+        const file_path = try std.fs.path.join(a, &.{ path, "store.bin" });
+        defer a.free(file_path);
+        const file = openInputFile(io, file_path) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        defer file.close(io);
+        const size = (try file.stat(io)).size;
+        // Account for the decoded primary and its write journal before importing.
+        const decoded_budget = std.math.mul(u64, size, 2) catch return error.BackupExpansionLimitExceeded;
+        try self.reserveExpansion(decoded_budget);
+        const scratch = try temporaryPreparationPathIn(a, io, "antfly-inspect-native-", "", self.options.staging_dir);
+        defer a.free(scratch);
+        try std.Io.Dir.cwd().createDir(io, scratch, .fromMode(0o700));
+        defer std.Io.Dir.cwd().deleteTree(io, scratch) catch {};
+        const scratch_z = try a.dupeSentinel(u8, scratch, 0);
+        defer a.free(scratch_z);
+        var store = try @import("../docstore.zig").DocStore.open(a, scratch_z, .{});
+        defer store.close();
+        _ = try @import("../db/core.zig").importStoreSnapshotWithIo(a, io, &store, path, self.options.cancellation);
+        try self.inspect(&store, catalogs);
+        return true;
     }
 
     fn inspectFile(self: *StoreInspection, file: std.Io.File, size: u64, catalogs: InspectionCatalogs) !void {
@@ -2074,6 +2158,75 @@ test "lite restore staging preflights afb before publishing staged files" {
     ));
     try std.testing.expect(!fileExists(io, staged_afb_path));
     try std.testing.expect(!fileExists(io, staged_manifest_path));
+}
+
+test "backup preflight counts released physical and logical native records" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    const released = "pkg/antfly-embedded/src/storage/testdata/v02-server/";
+    const physical_root = try std.fmt.allocPrintSentinel(a, "{s}/physical", .{root}, 0);
+    defer a.free(physical_root);
+    try backups_api.copyDirectoryRecursiveUsingIo(a, io, released ++ "native", physical_root);
+    var physical_report: preflight.Report = .{ .allocator = a };
+    defer physical_report.deinit();
+    var physical = StoreInspection.init(a, io, .{ .staging_dir = root }, &physical_report);
+    try physical.inspectNativeShard(physical_root, .{
+        .indexes_json = @embedFile("../testdata/v02-server/native-indexes.json"),
+    });
+    try std.testing.expectEqual(@as(u64, 1), physical_report.shards);
+    try std.testing.expectEqual(@as(u64, 2), physical_report.documents);
+
+    const logical_root = try std.fmt.allocPrintSentinel(a, "{s}/logical", .{root}, 0);
+    defer a.free(logical_root);
+    try std.Io.Dir.cwd().createDir(io, logical_root, .fromMode(0o700));
+    const source_path = try std.fs.path.join(a, &.{ root, "source-db" });
+    defer a.free(source_path);
+    {
+        var source = try db_mod.DB.open(a, source_path, .{
+            .start_index_workers = false,
+            .start_optional_runtimes = false,
+        });
+        defer source.close();
+        try source.batch(.{ .writes = &.{.{ .key = "one", .value = "{\"title\":\"preserved\"}" }} });
+        var snapshot = try source.core.pinPortableSnapshot();
+        defer snapshot.deinit();
+        _ = try snapshot.materialize(a, io, logical_root, .none);
+    }
+
+    for (0..2) |variant| {
+        if (variant == 1) _ = try native_backup.finalizeCapture(a, io, logical_root, 0, &.{});
+        var logical_report: preflight.Report = .{ .allocator = a };
+        defer logical_report.deinit();
+        var logical = StoreInspection.init(a, io, .{ .staging_dir = root }, &logical_report);
+        try logical.inspectNativeShard(logical_root, .{});
+        try std.testing.expectEqual(@as(u64, 1), logical_report.shards);
+        try std.testing.expectEqual(@as(u64, 1), logical_report.documents);
+    }
+}
+
+test "backup preflight reports a separately protected native primary" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "manifest.bin",
+        .data = @import("../lsm_backend/wal_checkpoint.zig").managed_directory_magic,
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    const root = try a.dupeSentinel(u8, path, 0);
+    defer a.free(root);
+    var report: preflight.Report = .{ .allocator = a };
+    defer report.deinit();
+    var stores = StoreInspection.init(a, io, .{}, &report);
+    try std.testing.expectError(error.NativeCheckpointKeyRequired, stores.inspectNativeShard(root, .{}));
+    try std.testing.expect(!report.counts_complete);
 }
 
 test "lite restore staging expands a self-contained native AFB2 bundle" {

@@ -1649,9 +1649,8 @@ def test_distributed_recovery_with_offline_leader_volume(monkeypatch, backup_for
             assert inspection["completeness"]["scan_complete"], inspection
             assert inspection["source"]["format"] == backup_format, inspection
             assert inspection["inventory"]["shards"] == len(shard_groups), inspection
-            # Native Raft recovery verifies row contents through the recovered owners.
-            if backup_format == "portable":
-                assert inspection["inventory"]["documents"] == len(rows), inspection
+            assert inspection["completeness"]["counts_complete"], inspection
+            assert inspection["inventory"]["documents"] == len(rows), inspection
 
             def restore(archive_keyring, *, check=True):
                 return cli(
