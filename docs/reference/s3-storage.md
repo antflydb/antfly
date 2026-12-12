@@ -399,6 +399,43 @@ to qualify restoration with `s3-restore` and reconcile the separate
 evidence for native repositories, local replicas, EBS snapshots, and
 other copies before retiring a key.
 
+### Reconciling retirement evidence across storage scopes
+
+Prepare a trusted JSON plan with `version: 1`, a UTC `not_before` and
+`valid_until`, and an explicit `scopes` array. Include every relevant EC2
+account and Region, owned backup vault inventory, S3 prefix, and local
+retention inventory. Keep the planned inventory digests independent of
+the reports. Collect each required report within the window using audit
+commands that emit the audit type, inventory digest and timestamps. Keep
+the files in a trusted evidence location.
+
+Each scope has an `id`, `audit`, `scope`, `inventory_sha256`, `report`,
+`retiring_keys` and `retiring_archive_ciphers`. The report path can be
+relative to the plan. Use an empty list for a target category that does
+not apply to that scope. Record the key identifiers used by that storage
+scope, including exact KMS ARNs and historical Antfly key IDs as applicable.
+
+| Audit | Required scope fields |
+| --- | --- |
+| `ebs-retirement` or `backup-vault-retirement` | `account_id`, `region`, and expected `audit_principal` ARN |
+| `s3-retirement` | `bucket`, `bucket_owner`, `region`, `prefix`, and expected `recovery_role_id` |
+| `retained-backup-keys` | `repository_roots` and `directory_envelope_roots`, each with the expected absolute paths or an empty list |
+
+```sh
+python3 scripts/verify_key_retirement_evidence.py "$TRUSTED_RETIREMENT_PLAN"
+```
+
+The command verifies the scope, inventory digest, targets and audit
+timestamps for each report. For a restore-access vault it also requires
+an owning-vault report covering the same target keys. Exit 0 means all
+planned scopes are clear, 1 means a verified dependency remains, and 2
+means some evidence is missing, stale, inconsistent or changed during
+reconciliation. The JSON includes the plan and report digests and
+preserves each scope's result. Keep the reports, plan, and verifier output
+together. The scope plan and reports come from trusted sources. This
+reconciliation complements production recovery drills and applies only
+to the scopes listed in the plan.
+
 ## Running
 
 ```console

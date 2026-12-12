@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Reconcile trusted retirement audit reports against an independent scope plan."""
+
+import argparse
+import hashlib
+import json
+import re
+from datetime import UTC, datetime
+from pathlib import Path
+
+from verify_retained_backup_keys import (
+    ARCHIVE_CIPHERS,
+    current_generations,
+    recovery_generation,
+    unique_fields,
+)
+
+LOCAL = "retained-backup-keys"
+EBS = "ebs-retirement"
+VAULTS = "backup-vault-retirement"
+S3 = "s3-retirement"
+ACCOUNT_SCOPE = ("account_id", "region", "audit_principal")
+SCOPE_FIELDS = {
+    LOCAL: ("repository_roots", "directory_envelope_roots"),
+    EBS: ACCOUNT_SCOPE,
+    VAULTS: ACCOUNT_SCOPE,
+    S3: ("bucket", "bucket_owner", "region", "prefix", "recovery_role_id"),
+}
+CLEAR = "verified_clear"
+DEPENDENCY = "retirement_dependency"
+UNVERIFIED = "unverified"
+
+
+def timestamp(value):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value
+    ):
+        raise ValueError("expected a UTC audit timestamp")
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+
+
+def string_set(values):
+    if not isinstance(values, list) or any(
+        not isinstance(v, str) or not v.strip() for v in values
+    ):
+        raise ValueError("expected a list of nonempty strings")
+    result = set(values)
+    if len(result) != len(values):
+        raise ValueError("duplicate list entry")
+    return result
+
+
+def read_plan(raw, base):
+    plan = json.loads(raw, object_pairs_hook=unique_fields)
+    if (
+        not isinstance(plan, dict)
+        or plan.keys() != {"version", "not_before", "valid_until", "scopes"}
+        or type(plan["version"]) is not int
+        or plan["version"] != 1
+        or not isinstance(plan["scopes"], list)
+        or not plan["scopes"]
+    ):
+        raise ValueError("expected a version 1 retirement plan with required scopes")
+    start, end = timestamp(plan["not_before"]), timestamp(plan["valid_until"])
+    if start >= end:
+        raise ValueError("invalid retirement evidence window")
+    ids, paths, scopes = set(), set(), set()
+    required = {
+        "id",
+        "audit",
+        "scope",
+        "inventory_sha256",
+        "report",
+        "retiring_keys",
+        "retiring_archive_ciphers",
+    }
+    for entry in plan["scopes"]:
+        if not isinstance(entry, dict) or entry.keys() != required:
+            raise ValueError("invalid retirement scope")
+        identity, mode, scope, report_path = (
+            entry[field] for field in ("id", "audit", "scope", "report")
+        )
+        if (
+            not isinstance(identity, str)
+            or not identity.strip()
+            or identity in ids
+            or mode not in SCOPE_FIELDS
+            or not isinstance(scope, dict)
+            or scope.keys() != set(SCOPE_FIELDS[mode])
+            or not isinstance(report_path, str)
+            or not report_path.strip()
+            or not isinstance(entry["inventory_sha256"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", entry["inventory_sha256"])
+        ):
+            raise ValueError("invalid or duplicate retirement scope")
+        path = (base / report_path).resolve()
+        if mode == LOCAL:
+            for roots in scope.values():
+                if any(not Path(root).is_absolute() for root in string_set(roots)):
+                    raise ValueError("local coverage roots must be absolute")
+                roots.sort()
+        elif any(
+            not isinstance(value, str) or not value.strip() for value in scope.values()
+        ):
+            raise ValueError("invalid cloud scope identity")
+        # Repeating a scope must not inflate evidence coverage.
+        unique_scope = (
+            mode,
+            json.dumps(
+                {
+                    k: v
+                    for k, v in scope.items()
+                    if k not in ("audit_principal", "recovery_role_id")
+                },
+                sort_keys=True,
+            ),
+            entry["inventory_sha256"] if mode == LOCAL else "",
+        )
+        if path in paths or unique_scope in scopes:
+            raise ValueError("duplicate evidence report or scope")
+        keys = string_set(entry["retiring_keys"])
+        ciphers = string_set(entry["retiring_archive_ciphers"])
+        if (
+            not (keys or ciphers)
+            or ciphers.difference(ARCHIVE_CIPHERS)
+            or (ciphers and mode in (EBS, VAULTS))
+        ):
+            raise ValueError("invalid retirement targets for scope")
+        ids.add(identity)
+        paths.add(path)
+        scopes.add(unique_scope)
+        entry["report"] = path
+    return plan["scopes"], start, end
+
+
+def local_status(report, scope):
+    for field, expected in (
+        ("repository_coverage", scope["repository_roots"]),
+        ("directory_envelope_coverage", scope["directory_envelope_roots"]),
+    ):
+        rows = report.get(field, [])
+        if (
+            not isinstance(rows, list)
+            or string_set([row["path"] for row in rows]) != set(expected)
+            or any(row["status"] != "verified" for row in rows)
+        ):
+            raise ValueError("local inventory coverage differs from plan")
+    copies = report["copies"]
+    if not isinstance(copies, list) or not copies:
+        raise ValueError("local report has no retained copies")
+    string_set([copy["ref"] for copy in copies])
+    states = {copy["status"] for copy in copies}
+    dependency_states = {"requires_key", "uses_retiring_archive_cipher"}
+    if states - (
+        dependency_states | {"verified", "verified_other_key", "destruction_confirmed"}
+    ):
+        raise ValueError("local copy status is unverified")
+    return DEPENDENCY if states & dependency_states else CLEAR
+
+
+def evidence_rows(rows):
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("expected an evidence array")
+    return rows
+
+
+def cloud_status(mode, report, keys, ciphers):
+    def selected(row, references):
+        expected = keys.intersection(
+            reference for reference in references if reference is not None
+        )
+        if string_set(row["required_retiring_keys"]) != expected:
+            raise ValueError("cloud retirement key evidence is inconsistent")
+        return bool(expected)
+
+    matches = []
+    if mode == EBS:
+        for name, id_field in (("volumes", "volume_id"), ("snapshots", "snapshot_id")):
+            rows = evidence_rows(report[name])
+            string_set([row[id_field] for row in rows])
+            matches.extend(
+                selected(
+                    row,
+                    [row["kms_key_arn"], *string_set(row["associated_kms_key_arns"])],
+                )
+                for row in rows
+            )
+        matches.append(report["ebs_default_kms_key_arn"] in keys)
+    elif mode == VAULTS:
+        vaults = evidence_rows(report["vaults"])
+        string_set([vault["vault_arn"] for vault in vaults])
+        for vault in vaults:
+            source = vault["source_vault_arn"]
+            points = evidence_rows(vault["recovery_points"])
+            string_set([point["recovery_point_arn"] for point in points])
+            if source is not None and (
+                not isinstance(source, str)
+                or not source
+                or points
+                or vault["kms_key_arn"] is not None
+            ):
+                raise ValueError("invalid restore-access vault evidence")
+            matches.append(selected(vault, [vault["kms_key_arn"]]))
+            matches.extend(selected(point, [point["kms_key_arn"]]) for point in points)
+    else:
+        copies = evidence_rows(report["copies"])
+        identities = {(copy["object_key"], copy["version_id"]) for copy in copies}
+        if len(identities) != len(copies):
+            raise ValueError("duplicate S3 version evidence")
+        matches.append(report["bucket_key_arn"] in keys)
+        for copy in copies:
+            references = [copy["kms_key_arn"], copy["wrapping_key_id"]]
+            suites = [copy["cipher"]]
+            if copy.get("format") == "managed_afe":
+                tables = evidence_rows(copy["managed_tables"])
+                if not tables:
+                    raise ValueError("missing S3 managed table evidence")
+                for table in tables:
+                    references.extend(
+                        (table["file_wrapping_key_id"], table["field_wrapping_key_id"])
+                    )
+                    suites.append(table.get("file_cipher"))
+            used = bool(ciphers.intersection(suites))
+            if (ciphers and set(suites).difference(ARCHIVE_CIPHERS)) or copy[
+                "uses_retiring_archive_cipher"
+            ] is not used:
+                raise ValueError("S3 retirement cipher evidence is inconsistent")
+            matches.extend((selected(copy, references), used))
+    return DEPENDENCY if any(matches) else CLEAR
+
+
+def match_report(entry, report, start, end, now):
+    if not isinstance(report, dict) or report.get("status") == UNVERIFIED:
+        raise ValueError("audit did not verify its scope")
+    mode, scope = entry["audit"], entry["scope"]
+    if (
+        report["audit"] != mode
+        or report["inventory_sha256"] != entry["inventory_sha256"]
+    ):
+        raise ValueError("audit type or inventory digest differs from plan")
+    if (
+        not start
+        <= timestamp(report["started_at"])
+        <= timestamp(report["completed_at"])
+        <= min(now, end)
+    ):
+        raise ValueError("audit is outside the evidence window")
+    keys = string_set(entry["retiring_keys"])
+    ciphers = string_set(entry["retiring_archive_ciphers"])
+    # The local auditor retains its original singular spelling for one key.
+    if "retiring_key" in report and "retiring_keys" in report:
+        raise ValueError("ambiguous retiring key evidence")
+    reported_keys = report.get(
+        "retiring_keys", [report["retiring_key"]] if "retiring_key" in report else []
+    )
+    if keys != string_set(reported_keys) or ciphers != string_set(
+        report.get("retiring_archive_ciphers", [])
+    ):
+        raise ValueError("retirement targets differ from plan")
+    if mode == LOCAL:
+        status = local_status(report, scope)
+    else:
+        if any(report.get(field) != value for field, value in scope.items()):
+            raise ValueError("cloud scope or audit identity differs from plan")
+        status = cloud_status(mode, report, keys, ciphers)
+    if report["status"] != status:
+        raise ValueError("audit status differs from its evidence")
+    return status
+
+
+def reconcile(plan_path, clock):
+    plan_source = recovery_generation(plan_path.absolute())
+    raw = plan_source[0].read_bytes()
+    entries, start, end = read_plan(raw, plan_path.parent)
+    now = clock()
+    if not start <= now <= end:
+        raise ValueError("retirement plan is outside its evidence window")
+    results, reports, observed = {}, {}, {}
+    for entry in entries:
+        identity = entry["id"]
+        result = {"id": identity, "audit": entry["audit"], "status": UNVERIFIED}
+        results[identity] = result
+        try:
+            source = recovery_generation(entry["report"])
+            evidence = source[0].read_bytes()
+            result["report_sha256"] = hashlib.sha256(evidence).hexdigest()
+            report = json.loads(evidence, object_pairs_hook=unique_fields)
+            result["status"] = match_report(entry, report, start, end, clock())
+            reports[identity] = (entry, report)
+            observed[identity] = source
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            result["reason"] = str(error)
+    for identity, source in observed.items():
+        try:
+            if current_generations([source]):
+                continue
+        except OSError:
+            pass
+        results[identity].update(status=UNVERIFIED, reason="evidence report changed")
+        reports.pop(identity)
+
+    # Restore-access views contain no independent copy. Require an audit of
+    # their owning vault that checks every key selected in the view's scope.
+    owned_vaults = {
+        vault["vault_arn"]: set(entry["retiring_keys"])
+        for entry, report in reports.values()
+        if entry["audit"] == VAULTS
+        for vault in report["vaults"]
+        if vault["source_vault_arn"] is None
+    }
+    for identity, (entry, report) in reports.items():
+        if entry["audit"] != VAULTS:
+            continue
+        keys = set(entry["retiring_keys"])
+        missing = {
+            source
+            for vault in report["vaults"]
+            if (source := vault["source_vault_arn"]) is not None
+            and not keys <= owned_vaults.get(source, set())
+        }
+        if missing:
+            results[identity].update(
+                status=UNVERIFIED,
+                reason="missing source vault evidence",
+                source_vaults=sorted(missing),
+            )
+    if not current_generations([plan_source]) or clock() > end:
+        raise ValueError("retirement plan changed or its evidence window expired")
+    statuses = {result["status"] for result in results.values()}
+    status = (
+        UNVERIFIED
+        if UNVERIFIED in statuses
+        else DEPENDENCY
+        if DEPENDENCY in statuses
+        else CLEAR
+    )
+    return {
+        "status": status,
+        "plan_sha256": hashlib.sha256(raw).hexdigest(),
+        "scopes": list(results.values()),
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("plan", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        report = reconcile(args.plan, lambda: datetime.now(UTC))
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
+        report = {"status": UNVERIFIED, "reason": str(error)}
+    print(json.dumps(report, sort_keys=True))
+    return {CLEAR: 0, DEPENDENCY: 1, UNVERIFIED: 2}[report["status"]]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

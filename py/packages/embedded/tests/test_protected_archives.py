@@ -20,6 +20,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -382,6 +383,7 @@ def _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, opt
         managed_recovery_profiles=profile_path,
         bucket="backups",
         bucket_owner="123456789012",
+        region="us-west-2",
         prefix="vault/",
         bucket_key_arn=kms_key,
         timeout_seconds=30,
@@ -611,6 +613,41 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
         assert rejected["status"] == "unverified"
         assert rejected["reason"] == "managed_recovery_failed"
     assert not list(scratch.iterdir())
+    inventory = json.loads(retained.read_bytes())
+    retained.write_text(json.dumps({**inventory, "copies": inventory["copies"][:1]}))
+    audited = subprocess.run(audit.args, capture_output=True, timeout=60)
+    assert audited.returncode == 1, audited.stderr
+    (tmp_path / "local-evidence.json").write_bytes(audited.stdout)
+    now = datetime.now(UTC)
+    utc = "%Y-%m-%dT%H:%M:%SZ"
+    plan_path = tmp_path / "retirement-plan.json"
+    plan_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "not_before": (now - timedelta(minutes=5)).strftime(utc),
+                "valid_until": (now + timedelta(minutes=5)).strftime(utc),
+                "scopes": [
+                    {
+                        "id": "retained-mixed",
+                        "audit": "retained-backup-keys",
+                        "scope": {"repository_roots": [], "directory_envelope_roots": []},
+                        "inventory_sha256": hashlib.sha256(retained.read_bytes()).hexdigest(),
+                        "report": "local-evidence.json",
+                        "retiring_keys": ["retained-field"],
+                        "retiring_archive_ciphers": [],
+                    }
+                ],
+            }
+        )
+    )
+    reconciled = subprocess.run(
+        [sys.executable, verifier.with_name("verify_key_retirement_evidence.py"), plan_path],
+        capture_output=True,
+        timeout=60,
+    )
+    assert reconciled.returncode == 1, reconciled.stderr
+    assert json.loads(reconciled.stdout)["scopes"][0]["status"] == "retirement_dependency"
     _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, config, operator, scratch)
     archive.unlink()
     archive_key.unlink()

@@ -1,0 +1,242 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import json
+from datetime import UTC, datetime, timedelta
+
+import pytest
+import verify_key_retirement_evidence as evidence
+
+
+@pytest.fixture
+def retirement(tmp_path):
+    now = datetime.now(UTC).replace(microsecond=0)
+    utc = "%Y-%m-%dT%H:%M:%SZ"
+    start = (now - timedelta(minutes=5)).strftime(utc)
+    end = (now + timedelta(minutes=5)).strftime(utc)
+    timestamp = (now - timedelta(minutes=1)).strftime(utc)
+    plan = dict(version=1, not_before=start, valid_until=end, scopes=[])
+    reports = {}
+    target = "old"
+
+    def scope(id_, mode, identity, content, keys=(target,), ciphers=()):
+        digest = f"{len(reports) + 1:02x}" * 32
+        plan["scopes"].append(
+            dict(
+                id=id_,
+                audit=mode,
+                scope=identity,
+                inventory_sha256=digest,
+                report=id_ + ".json",
+                retiring_keys=list(keys),
+                retiring_archive_ciphers=list(ciphers),
+            )
+        )
+        reports[id_] = dict(
+            **content,
+            audit=mode,
+            status="verified_clear",
+            started_at=timestamp,
+            completed_at=timestamp,
+            inventory_sha256=digest,
+            retiring_keys=list(keys),
+            retiring_archive_ciphers=list(ciphers),
+        )
+
+    roots = [str(tmp_path / "replica")]
+    scope(
+        "local",
+        evidence.LOCAL,
+        dict(repository_roots=[], directory_envelope_roots=roots),
+        dict(
+            copies=[dict(ref="generation", status="verified_other_key")],
+            directory_envelope_coverage=[dict(path=roots[0], status="verified")],
+        ),
+    )
+    reports["local"]["retiring_key"] = reports["local"].pop("retiring_keys")[0]
+    account = dict(
+        account_id="111111111111", region="us-west-2", audit_principal="audit"
+    )
+    scope(
+        "ebs",
+        evidence.EBS,
+        account,
+        dict(
+            **account,
+            ebs_default_kms_key_arn="current",
+            volumes=[],
+            snapshots=[
+                dict(
+                    snapshot_id="snap-1",
+                    kms_key_arn="current",
+                    associated_kms_key_arns=[],
+                    required_retiring_keys=[],
+                )
+            ],
+        ),
+    )
+    vault_arn = "arn:aws:backup:us-west-2:111111111111:backup-vault:owner"
+    owner = dict(
+        vault_arn=vault_arn,
+        source_vault_arn=None,
+        kms_key_arn="current",
+        required_retiring_keys=[],
+        recovery_points=[],
+    )
+    scope("vaults", evidence.VAULTS, account, dict(**account, vaults=[owner]))
+    other = {**account, "account_id": "222222222222"}
+    view = {
+        **owner,
+        "vault_arn": "arn:aws:backup:us-west-2:222222222222:backup-vault:view",
+        "source_vault_arn": vault_arn,
+        "kms_key_arn": None,
+    }
+    scope("view", evidence.VAULTS, other, dict(**other, vaults=[view]))
+    bucket = dict(
+        bucket="backup",
+        bucket_owner="111111111111",
+        region="us-west-2",
+        prefix="vault/",
+        recovery_role_id="recovery",
+    )
+    s3_copy = dict(
+        object_key="vault/backup",
+        version_id="pinned",
+        kms_key_arn="current",
+        wrapping_key_id="current",
+        cipher="aes256-gcm",
+        format="managed_afe",
+        uses_retiring_archive_cipher=False,
+        required_retiring_keys=[],
+        managed_tables=[
+            dict(
+                file_wrapping_key_id="current",
+                field_wrapping_key_id="current",
+                file_cipher="aes256-gcm",
+            )
+        ],
+    )
+    scope(
+        "s3",
+        evidence.S3,
+        bucket,
+        dict(**bucket, bucket_key_arn="current", copies=[s3_copy]),
+        ciphers=("xchacha20-poly1305",),
+    )
+
+    def write():
+        path = tmp_path / "plan.json"
+        path.write_text(json.dumps(plan))
+        for id_, report in reports.items():
+            (tmp_path / (id_ + ".json")).write_text(json.dumps(report))
+        return path
+
+    return plan, reports, write, now
+
+
+def test_all_scopes_clear_or_report_dependency(retirement, capsys):
+    _, reports, write, _ = retirement
+    assert evidence.main([str(write())]) == 0
+    verified = json.loads(capsys.readouterr().out)
+    assert len(verified["scopes"]) == 5
+    assert all(row["status"] == "verified_clear" for row in verified["scopes"])
+    copy = reports["s3"]["copies"][0]
+    copy["managed_tables"][0]["file_cipher"] = "xchacha20-poly1305"
+    copy["uses_retiring_archive_cipher"] = True
+    reports["s3"]["status"] = "retirement_dependency"
+    assert evidence.main([str(write())]) == 1
+    checked = json.loads(capsys.readouterr().out)
+    assert checked["scopes"][-1]["status"] == "retirement_dependency"
+
+
+@pytest.mark.parametrize(
+    ("audit", "change"),
+    [
+        ("s3", {"prefix": "wrong/"}),
+        ("s3", {"recovery_role_id": "wrong"}),
+        ("s3", {"inventory_sha256": "ff" * 32}),
+        ("s3", {"retiring_keys": ["different"]}),
+        ("s3", {"retiring_archive_ciphers": []}),
+        ("local", {"started_at": "2000-01-01T00:00:00Z"}),
+        ("local", {"completed_at": "2999-01-01T00:00:00Z"}),
+        ("local", {"directory_envelope_coverage": []}),
+        ("ebs", {"status": "unverified"}),
+        ("ebs", {"ebs_default_kms_key_arn": "old"}),
+        ("ebs", {"audit_principal": "wrong"}),
+        ("vaults", {"vaults": []}),
+        ("s3", {"audit": "retained-backup-keys"}),
+    ],
+)
+def test_missing_or_mismatched_evidence_fails_closed(retirement, audit, change):
+    _, reports, write, now = retirement
+    reports[audit].update(change)
+    report = evidence.reconcile(write(), lambda: now)
+    assert report["status"] == "unverified"
+    rejected = {row["id"] for row in report["scopes"] if row["status"] == "unverified"}
+    assert rejected == ({"view"} if audit == "vaults" else {audit})
+
+
+def test_missing_report_does_not_hide_other_dependency(retirement):
+    _, reports, write, now = retirement
+    reports["local"].update(
+        status="retirement_dependency",
+        copies=[dict(ref="generation", status="requires_key")],
+    )
+    path = write()
+    (path.parent / "s3.json").unlink()
+    report = evidence.reconcile(path, lambda: now)
+    assert report["status"] == "unverified"
+    assert {row["id"]: row["status"] for row in report["scopes"]}[
+        "local"
+    ] == "retirement_dependency"
+
+
+def test_restore_access_requires_owning_scope_to_cover_same_keys(retirement):
+    plan, reports, write, now = retirement
+    reports["vaults"]["retiring_keys"] = ["other"]
+    next(scope for scope in plan["scopes"] if scope["id"] == "vaults")[
+        "retiring_keys"
+    ] = ["other"]
+    report = evidence.reconcile(write(), lambda: now)
+    assert report["status"] == "unverified"
+    view = next(row for row in report["scopes"] if row["id"] == "view")
+    assert view["source_vaults"] == [reports["view"]["vaults"][0]["source_vault_arn"]]
+
+
+def test_report_cannot_change_between_scans(retirement, monkeypatch):
+    _, _, write, now = retirement
+    path = write()
+    check = evidence.current_generations
+
+    def mutate(sources):
+        if sources[0][0].name == "s3.json":
+            with sources[0][0].open("a") as stream:
+                stream.write(" ")
+        return check(sources)
+
+    monkeypatch.setattr(evidence, "current_generations", mutate)
+    report = evidence.reconcile(path, lambda: now)
+    assert report["status"] == "unverified"
+    assert report["scopes"][-1]["reason"] == "evidence report changed"
+
+
+def test_expired_plan_and_duplicate_scope_are_not_accepted(retirement):
+    plan, _, write, now = retirement
+    with pytest.raises(ValueError, match="outside its evidence window"):
+        evidence.reconcile(write(), lambda: now + timedelta(minutes=10))
+    first = plan["scopes"][0]
+    plan["scopes"].append({**first, "id": "copy", "report": "other.json"})
+    with pytest.raises(ValueError, match="duplicate evidence report or scope"):
+        evidence.reconcile(write(), lambda: now)

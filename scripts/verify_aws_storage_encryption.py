@@ -31,6 +31,7 @@ from pathlib import Path
 from verify_retained_backup_keys import (
     ARCHIVE_CIPHERS,
     PLAIN_AFE_PAYLOADS,
+    audit_timestamp,
     current_generations,
     load_recovery_profiles,
     managed_dependencies,
@@ -1042,11 +1043,8 @@ def s3_version_ref(prefix, key, version):
     return key, version
 
 
-def s3_retirement_inventory(args):
-    inventory = json.loads(
-        Path(args.inventory).read_text(encoding="utf-8"),
-        object_pairs_hook=unique_fields,
-    )
+def s3_retirement_inventory(raw, args):
+    inventory = json.loads(raw, object_pairs_hook=unique_fields)
     if not isinstance(inventory, dict) or (
         set(inventory) != {"version", "bucket", "bucket_owner", "prefix", "copies"}
         or type(inventory["version"]) is not int
@@ -1142,7 +1140,8 @@ def verify_s3_retirement(audit, recover, args):
     if not KMS_KEY_ARN.fullmatch(args.bucket_key_arn):
         raise VerificationError("specify the immutable default bucket KMS key ARN")
     observed = [recovery_generation(Path(args.inventory).absolute())]
-    copies = s3_retirement_inventory(args)
+    raw = observed[0][0].read_bytes()
+    copies = s3_retirement_inventory(raw, args)
     profiles = {}
     if args.managed_recovery_profiles is not None:
         profiles, profile_generation = load_recovery_profiles(
@@ -1298,6 +1297,8 @@ def verify_s3_retirement(audit, recover, args):
         "recovery_principal": identity["Arn"],
         "recovery_role_id": args.recovery_role_id,
         "delete_marker_count": len(markers),
+        "inventory_sha256": hashlib.sha256(raw).hexdigest(),
+        "region": args.region,
         "retiring_keys": sorted(retiring_keys),
         "retiring_archive_ciphers": sorted(set(args.retiring_archive_cipher)),
         "copies": results,
@@ -1667,6 +1668,12 @@ def main(argv=None):
         timeout = args.timeout_seconds if args.mode == "s3-retirement" else 90
         return aws(args.region, args.profile, *operation, timeout=timeout)
 
+    retirement_mode = args.mode in (
+        "backup-vault-retirement",
+        "ebs-retirement",
+        "s3-retirement",
+    )
+    started_at = audit_timestamp() if retirement_mode else None
     try:
         if args.mode == "ebs":
             report = verify_node(audit, args.instance_id, set(args.key_arn))
@@ -1746,15 +1753,16 @@ def main(argv=None):
         subprocess.TimeoutExpired,
     ) as error:
         print(f"Storage encryption verification failed ({error})", file=sys.stderr)
-        if args.mode in ("backup-vault-retirement", "ebs-retirement", "s3-retirement"):
+        if retirement_mode:
             print(json.dumps({"status": "unverified"}))
             return 2
         return 1
+    if retirement_mode:
+        report.update(
+            audit=args.mode, started_at=started_at, completed_at=audit_timestamp()
+        )
     print(json.dumps(report, sort_keys=True))
-    return int(
-        args.mode in ("backup-vault-retirement", "ebs-retirement", "s3-retirement")
-        and report["status"] == "retirement_dependency"
-    )
+    return int(retirement_mode and report["status"] == "retirement_dependency")
 
 
 if __name__ == "__main__":

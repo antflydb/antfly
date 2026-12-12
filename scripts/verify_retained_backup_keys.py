@@ -658,6 +658,10 @@ def managed_restore(archive, archive_keyring, scratch, operator_path):
         ]
 
 
+def audit_timestamp():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def recovery_generation(path):
     info = path.stat()
     if not stat.S_ISREG(info.st_mode):
@@ -2025,8 +2029,10 @@ def main(argv=None):
         parser.error("supply a retiring key or archive cipher")
     retiring_keys = list(dict.fromkeys(args.retiring_keys))
     args.retiring_keys = frozenset(retiring_keys)
+    started_at = audit_timestamp()
     try:
-        raw = args.inventory.read_bytes()
+        inventory_generation = recovery_generation(args.inventory.absolute())
+        raw = inventory_generation[0].read_bytes()
         copies = inventory(raw)
     except (OSError, ValueError) as exc:
         print(f"Invalid retention inventory ({exc})", file=sys.stderr)
@@ -2147,12 +2153,31 @@ def main(argv=None):
         report["retiring_archive_ciphers"] = list(
             dict.fromkeys(args.retiring_archive_ciphers)
         )
-    print(json.dumps(report, sort_keys=True))
-    if "unverified" in statuses:
-        return 2
-    return int(
-        bool(statuses.intersection(("requires_key", "uses_retiring_archive_cipher")))
+    try:
+        stable_inventory = current_generations([inventory_generation])
+    except OSError:
+        stable_inventory = False
+    if not stable_inventory:
+        statuses.add("unverified")
+        report["reason"] = "inventory_changed"
+    has_dependencies = bool(
+        statuses.intersection(("requires_key", "uses_retiring_archive_cipher"))
     )
+    status = (
+        "unverified"
+        if "unverified" in statuses
+        else "retirement_dependency"
+        if has_dependencies
+        else "verified_clear"
+    )
+    report.update(
+        audit="retained-backup-keys",
+        started_at=started_at,
+        completed_at=audit_timestamp(),
+        status=status,
+    )
+    print(json.dumps(report, sort_keys=True))
+    return 2 if status == "unverified" else int(has_dependencies)
 
 
 if __name__ == "__main__":

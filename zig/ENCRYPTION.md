@@ -5901,6 +5901,12 @@ provider and proxy connections. Before retiring a key, reconcile Antfly's
 live and retained key dependencies, the operator's voter recovery results,
 and Colony's cloud copies and recovery permissions.
 
+The retirement evidence command binds local, EBS, AWS Backup and S3 audit
+reports to an independently maintained inventory and audit window. It
+preserves known dependencies when another scope is unverified and
+requires the source-vault audit for restore-access views.
+[Retirement evidence reconciliation](../docs/reference/s3-storage.md#reconciling-retirement-evidence-across-storage-scopes)
+
 | Deployment gate | Evidence required |
 |---|---|
 | Fresh and replacement storage | Colony records the encryption key on each attached volume and retained source snapshot, plus the key policy for backup buckets. The operator verifies that each replacement PVC uses the approved storage class and gates voter admission on quorum health and Antfly recovery verification. |
