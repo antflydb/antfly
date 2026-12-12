@@ -175,6 +175,112 @@ def test_distributed_catalog_renames_preserve_table_identity(
 
 
 @both_replication_backends
+def test_distributed_sql_type_catalog_survives_cold_majority(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    writer = cluster.data_api_urls[0]
+    with requests.Session() as session:
+
+        def sql(origin, statement):
+            response = session.post(
+                origin + "/sql", json={"statement": statement}, timeout=20
+            )
+            assert response.ok, (
+                f"{statement}: {response.status_code} {response.text}\n"
+                f"{cluster.debug_logs()}"
+            )
+            return response.json()
+
+        def committed_receipt(origin, token):
+            def outcome():
+                response = session.post(
+                    origin + "/sql/operations/status",
+                    json={"recovery_token": token},
+                    timeout=5,
+                )
+                if response.status_code in (404, 503, 504):
+                    return None
+                response.raise_for_status()
+                result = response.json()
+                assert result["state"] != "rejected", result
+                return result if result["state"] == "committed" else None
+
+            result = wait_until(outcome, timeout_s=45)
+            assert result, cluster.debug_logs()
+            return result
+
+        def created_identity(origin, token):
+            receipt = committed_receipt(origin, token)
+            return (
+                receipt["object_id"],
+                receipt.get("generation"),
+                receipt["catalog_revision"],
+            )
+
+        def ddl(origin, statement):
+            return sql(origin, statement)["catalog_receipt"]["recovery_token"]
+
+        receipts = {}
+        for statement in (
+            "CREATE TYPE task_phase AS ENUM ('queued','done')",
+            "CREATE DOMAIN task_label AS text DEFAULT 'queued' NOT NULL",
+            "CREATE FUNCTION type_catalog_jsonb_text(jsonb) RETURNS text "
+            "LANGUAGE sql AS $$SELECT coalesce($1->>'kind','unlabeled')$$",
+            "CREATE CAST (jsonb AS text) WITH FUNCTION type_catalog_jsonb_text(jsonb) "
+            "AS ASSIGNMENT",
+        ):
+            token = ddl(writer, statement)
+            receipts[token] = created_identity(writer, token)
+
+        def observe(origin):
+            result = sql(
+                origin,
+                """SELECT 'done'::task_phase AS phase, 'label'::task_label AS label,
+                   ('{"kind":"custom"}'::jsonb)::text AS converted""",
+            )
+            assert result["rows"] == [["done", "label", "custom"]], result
+            return tuple(
+                (
+                    result["columns"][index]["named_type"]["id"],
+                    result["columns"][index]["named_type"]["generation"],
+                )
+                for index in range(2)
+            )
+
+        original = observe(writer)
+        assert original[0][0] != original[1][0]
+        for process in cluster.metadata_procs:
+            process.kill()
+        for process in cluster.metadata_procs:
+            process.wait(timeout=10)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            restarts = [
+                pool.submit(cluster.restart_crashed_node, metadata=True, index=index)
+                for index in (1, 2)
+            ]
+            for restart in restarts:
+                restart.result()
+        for origin in cluster.data_api_urls[1:]:
+            assert observe(origin) == original
+            for token, receipt in receipts.items():
+                assert created_identity(origin, token) == receipt
+
+        origin = cluster.data_api_urls[2]
+        token = ddl(origin, "ALTER TYPE task_phase ADD VALUE 'verified'")
+        committed_receipt(cluster.data_api_urls[1], token)
+        assert sql(origin, "SELECT 'verified'::task_phase")["rows"] == [["verified"]]
+
+        token = ddl(origin, "DROP CAST (jsonb AS text)")
+        committed_receipt(cluster.data_api_urls[1], token)
+        result = sql(
+            cluster.data_api_urls[1], """SELECT ('{"kind":"custom"}'::jsonb)::text"""
+        )
+        assert json.loads(result["rows"][0][0]) == {"kind": "custom"}, result
+        assert cluster.metadata_procs[0].poll() is not None
+
+
+@both_replication_backends
 def test_distributed_sql_scope_retirement(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
     database = f"retire_{uuid.uuid4().hex[:12]}"
