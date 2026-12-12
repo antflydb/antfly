@@ -395,6 +395,27 @@ PYTHONPATH=py/packages/embedded/src ANTFLY_LIBRARY="$PWD/zig/zig-out/lib/libantf
   --rows 8192 --value-bytes 2048 --index-searches 128 --repeats 3
 ```
 
+The stripped macOS arm64 ReleaseFast CLI `15677ad39407` and library
+`cd21254a503c` ran three trials per destination on encrypted APFS.
+The indexed workload used the same 8,192-document fixture described
+above. The primary-only workload used 2,048 documents with 64 KiB of
+random input per document and disabled the text index. Each comparison
+restored one retained AES-256-GCM archive and verified every value
+after each restore. The table shows median time and file size, the
+observed time range, and the highest restore-process RSS.
+
+| Workload | Destination Lite file | Restore median | Restore range | Restored file | Restore peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Indexed, 22.94 MiB archive | Plaintext | 14.06 s | 5.44–14.27 s | 97.04 MiB | 558 MiB |
+| Indexed, 22.94 MiB archive | AES-256-GCM | 11.38 s | 11.20–14.50 s | 97.63 MiB | 473 MiB |
+| Primary only, 171.05 MiB archive | Plaintext | 10.94 s | 10.89–18.41 s | 189.92 MiB | 197 MiB |
+| Primary only, 171.05 MiB archive | AES-256-GCM | 14.45 s | 12.24–19.29 s | 190.24 MiB | 198 MiB |
+
+Restore ranges overlapped for each workload. A fresh SDK process
+opened the indexed plaintext and encrypted outputs in median times
+of 85 and 165 ms. It verified the first 128 full-text queries in 34 and
+54 ms and the repeat batches in 14 and 20 ms, respectively.
+
 Compare restore performance across builds with `--restore-baseline`. The
 candidate exports one encrypted archive. Both builds restore that archive
 in alternating order to fresh encrypted Lite files with an independent
