@@ -862,8 +862,8 @@ cutovers, enforce the first write's idempotency key, and accept a new write.
 Use `--resume-voter-replacement` to stop the metadata processes after
 sealing a reserved cut. The fixture starts the surviving metadata voters
 with `"reconcile_successors": true` in their catalog profiles and waits
-for a new committed work owner. The reservation enrolls the metadata
-configuration's decoder capability while every voter is available. The
+for a new committed work owner. A metadata quorum that supports the
+successor commands can reserve, stage, and activate a replacement. The
 new owner stages and activates the cut through the normal server
 endpoints with the former owner still offline. The test then verifies
 the original receipt and a fresh write on a cold data quorum.

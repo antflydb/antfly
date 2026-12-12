@@ -1054,11 +1054,11 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     const system_catalog = source.vtable.system_catalog.?;
     try std.testing.expectError(error.Forbidden, system_catalog(source.ptr, a, .{}, .{ .reserve_quepaxa_successor = plan }));
     try std.testing.expectError(error.Forbidden, system_catalog(source.ptr, a, .{}, .{ .quepaxa_successor_plan = .{ .group = shard, .predecessor_epoch = 1 } }));
-    for (cluster.peers[0..2]) |*peer| Fixture.decoder(peer, floor);
-    Fixture.decoder(&cluster.peers[2], floor - 1);
+    Fixture.decoder(&cluster.peers[0], floor);
+    for (cluster.peers[1..]) |*peer| Fixture.decoder(peer, floor - 1);
     try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.reserveSuccessor(plan));
     try std.testing.expect((try mounted.readSuccessorPlan(a, shard, 1)) == null);
-    Fixture.decoder(&cluster.peers[2], floor);
+    Fixture.decoder(&cluster.peers[1], floor);
 
     const CatalogCall = @typeInfo(@TypeOf(metadata.http_client.MetadataHttpClient.readSystemCatalog)).@"fn".param_types[2].?;
     const lookup: CatalogCall = .{ .quepaxa_replacement_candidate = shard };
@@ -1186,18 +1186,13 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
         .raft_url = "http://data.local:10000",
     } });
     const protocol = metadata.topology_protocol;
-    const version = protocol.quepaxa_successor_quorum_version;
+    const version = protocol.quepaxa_successor_lineage_version;
     Fixture.decoder(&cluster.peers[0], version);
+    Fixture.decoder(&cluster.peers[1], protocol.quepaxa_successor_activation_version);
+    Fixture.decoder(&cluster.peers[2], protocol.quepaxa_successor_activation_version);
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.requireSuccessorDecoder(version));
     Fixture.decoder(&cluster.peers[1], version);
-    try std.testing.expect(!(try mounted.tryEnrollSuccessorDecoder(try mounted.readCut())));
-    try std.testing.expectError(error.ReservedCatalogOwner, mounted.propose(0x4321, .{ .compare_and_set_job_state = .{
-        .key = "quepaxa/catalog-successor-decoder-v1",
-        .expected_hash = "",
-        .value = "forged",
-    } }));
-    Fixture.decoder(&cluster.peers[2], version);
-    try std.testing.expect(try mounted.tryEnrollSuccessorDecoder(try mounted.readCut()));
-    try std.testing.expect(!(try mounted.tryEnrollSuccessorDecoder(try mounted.readCut())));
+    try mounted.requireSuccessorDecoder(version);
     const second_candidate = try system_catalog(source.ptr, tmp, .{ .setting_admin = true }, lookup);
     const second_selected = try metadata.QuePaxaSuccessorPlan.decode(tmp, second_candidate);
     defer second_selected.deinit();

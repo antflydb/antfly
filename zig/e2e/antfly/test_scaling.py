@@ -46,6 +46,7 @@ from conftest import (
 from helpers import wait_until
 from native_debug import debuggable_command, native_stack_dumps
 from port_reservations import LoopbackPortReservations
+from process_lifecycle import quepaxa_metadata_worker
 
 MULTI_SHARD_WRITE_ROUTE_TIMEOUT_S = 120.0
 DATA_NODE_REGISTRATION_TIMEOUT_S = 180.0
@@ -1013,66 +1014,79 @@ class MultiNodeScalingCluster:
             str(self.tick_ms),
         ]
 
-    def _start(self) -> None:
-        for node in self.metadata_nodes:
-            log = self._open_log(f"metadata-{node['id']}.log")
-            command = [
-                *self.metadata_command_prefix,
-                "--config",
-                str(self.config_path),
-                "--id",
-                str(node["id"]),
-                # This fixture probes the metadata admin listener directly and
-                # does not need a second health listener competing for ports.
-                "--health",
-                "false",
-                *self._cadence_args(),
-                "--replica-root-dir",
-                str(self.root / f"metadata-{node['id']}-replicas"),
-                "--replica-catalog-path",
-                str(self.root / f"metadata-{node['id']}-catalog.txt"),
-                "--snapshot-root-dir",
-                str(self.root / f"metadata-{node['id']}-snapshots"),
-            ]
-            if self.backend == "quepaxa":
-                profile = self.root / f"metadata-{node['id']}-quepaxa.json"
-                profile.write_text(
-                    json.dumps(
-                        {
-                            "group": (1 << 63) | 1,
-                            "incarnation": self.catalog_incarnation,
-                            "mode": "provision",
-                            "initial_placement": True,
-                            "initial_placement_backend": "quepaxa",
-                            "repair_placements": True,
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-                command.extend(["--quepaxa-catalog", str(profile)])
-            self.metadata_procs.append(
-                self.port_reservations.handoff_to(
-                    (node["raft_port"], node["api_port"]),
-                    lambda command=command, log=log: subprocess.Popen(
-                        debuggable_command(command),
-                        env=self.process_env,
-                        stdout=log,
-                        stderr=subprocess.STDOUT,
-                        cwd=REPO_ROOT,
-                    ),
-                )
+    def _start_metadata_node(
+        self, index: int, *, recover: bool = False
+    ) -> subprocess.Popen[str]:
+        node = self.metadata_nodes[index]
+        node_id = node["id"]
+        log = self._open_log(f"metadata-{node_id}{'-recovered' if recover else ''}.log")
+        command = [
+            *self.metadata_command_prefix,
+            "--config",
+            str(self.config_path),
+            "--id",
+            str(node_id),
+            "--health",
+            "false",
+            *self._cadence_args(),
+            "--replica-root-dir",
+            str(self.root / f"metadata-{node_id}-replicas"),
+            "--replica-catalog-path",
+            str(self.root / f"metadata-{node_id}-catalog.txt"),
+            "--snapshot-root-dir",
+            str(self.root / f"metadata-{node_id}-snapshots"),
+        ]
+        if self.backend == "quepaxa":
+            profile = self.root / f"metadata-{node_id}-quepaxa.json"
+            profile.write_text(
+                json.dumps(
+                    {
+                        "group": (1 << 63) | 1,
+                        "incarnation": self.catalog_incarnation,
+                        "mode": "recover" if recover else "provision",
+                        "initial_placement": True,
+                        "initial_placement_backend": "quepaxa",
+                        "repair_placements": True,
+                    }
+                ),
+                encoding="utf-8",
             )
+            command.extend(["--quepaxa-catalog", str(profile)])
+        return self.port_reservations.handoff_to(
+            (node["raft_port"], node["api_port"]),
+            lambda: subprocess.Popen(
+                debuggable_command(command),
+                env=self.process_env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                cwd=REPO_ROOT,
+            ),
+        )
 
-        for url, proc in zip(self.metadata_urls, self.metadata_procs):
+    def _wait_for_metadata_nodes(self, indices: range | tuple[int, ...]) -> None:
+        for index in indices:
+            url = self.metadata_urls[index]
             if not wait_for_server(
                 url,
                 timeout=self.startup_timeout(30.0),
                 path="/readyz" if self.backend == "quepaxa" else "/metadata/v1/status",
-                processes=[("metadata", proc)],
+                processes=[("metadata", self.metadata_procs[index])],
             ):
                 raise RuntimeError(
                     f"Metadata node failed to start at {url}\n{self.debug_logs()}"
                 )
+
+    def recover_metadata_nodes(self, indices: tuple[int, ...]) -> None:
+        for index in indices:
+            assert self.metadata_procs[index].poll() is not None
+            self.metadata_procs[index] = self._start_metadata_node(index, recover=True)
+        self._wait_for_metadata_nodes(indices)
+
+    def _start(self) -> None:
+        metadata = range(len(self.metadata_nodes))
+        for index in metadata:
+            self.metadata_procs.append(self._start_metadata_node(index))
+        self._wait_for_metadata_nodes(metadata)
         self.startup_sleep(1.0)
 
         for node in self.data_nodes:
@@ -1418,7 +1432,7 @@ class MultiNodeScalingCluster:
         )
 
     def metadata_snapshot_from(
-        self, index: int, *, timeout_s: float = 10
+        self, index: int, *, timeout_s: float = 10, annotate_names: bool = True
     ) -> dict[str, Any]:
         url = self.metadata_urls[index]
         if self.backend == "quepaxa":
@@ -1435,7 +1449,11 @@ class MultiNodeScalingCluster:
         response.raise_for_status()
         payload = response.json()
         assert isinstance(payload, dict)
-        return annotate_metadata_table_names(payload, self.live_data_api_urls)
+        return (
+            annotate_metadata_table_names(payload, self.live_data_api_urls)
+            if annotate_names
+            else payload
+        )
 
     def wait_for_all_data_nodes_registered(
         self, *, timeout_s: float
@@ -1887,9 +1905,8 @@ def compact_scaling_cluster(request: pytest.FixtureRequest) -> MultiNodeScalingC
 
 
 def _replicated_scaling_cluster(
-    request: pytest.FixtureRequest, initial_data_node_count: int
+    request: pytest.FixtureRequest, backend: str, initial_data_node_count: int
 ) -> Iterator[MultiNodeScalingCluster]:
-    backend = request.param
     if backend == "quepaxa" and os.environ.get("ANTFLY_E2E_QUEPAXA") != "1":
         pytest.skip("set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification")
     metadata = os.environ.get("ANTFLY_E2E_METADATA_BIN")
@@ -1913,14 +1930,17 @@ def _replicated_scaling_cluster(
 def drain_scaling_cluster(
     request: pytest.FixtureRequest,
 ) -> Iterator[MultiNodeScalingCluster]:
-    yield from _replicated_scaling_cluster(request, 5)
+    yield from _replicated_scaling_cluster(request, request.param, 5)
 
 
-@pytest.fixture(params=["raft", "quepaxa"])
+@pytest.fixture(params=["raft", "quepaxa", "quepaxa-cold-metadata"])
 def scale_out_scaling_cluster(
     request: pytest.FixtureRequest,
-) -> Iterator[MultiNodeScalingCluster]:
-    yield from _replicated_scaling_cluster(request, 3)
+) -> Iterator[tuple[MultiNodeScalingCluster, bool]]:
+    cold = request.param == "quepaxa-cold-metadata"
+    backend = "quepaxa" if cold else request.param
+    for cluster in _replicated_scaling_cluster(request, backend, 3):
+        yield cluster, cold
 
 
 @pytest.fixture
@@ -2031,11 +2051,14 @@ def _placed_nodes_for_groups_from_snapshot(
 
 def _all_metadata_snapshots(
     cluster: MultiNodeScalingCluster,
+    indices: tuple[int, ...] | None = None,
 ) -> list[dict[str, Any]] | None:
     try:
         return [
-            cluster.metadata_snapshot(index)
-            for index in range(len(cluster.metadata_urls))
+            cluster.metadata_snapshot_from(index, annotate_names=False)
+            for index in (
+                range(len(cluster.metadata_urls)) if indices is None else indices
+            )
         ]
     except (AssertionError, requests.RequestException, ValueError):
         return None
@@ -2639,9 +2662,9 @@ def test_autoscaling_drains_data_node_and_replaces_placements(
 
 
 def test_autoscaling_adds_data_node_and_assigns_placements(
-    scale_out_scaling_cluster: MultiNodeScalingCluster,
+    scale_out_scaling_cluster: tuple[MultiNodeScalingCluster, bool],
 ) -> None:
-    cluster = scale_out_scaling_cluster
+    cluster, cold_metadata = scale_out_scaling_cluster
     table_name = f"scale_add_{time.time_ns()}"
     cluster.create_table(table_name, num_shards=8)
 
@@ -2672,20 +2695,89 @@ def test_autoscaling_adds_data_node_and_assigns_placements(
     )
 
     new_node = cluster.add_data_node()
-    assigned, reallocation_error = _wait_node_owns_group(
-        cluster, table_name, int(new_node["id"])
-    )
-    assert assigned is not None, (
-        "added data node did not receive any table placement\n"
-        f"new_node: {new_node['id']}\n"
-        f"reallocation submission error: {reallocation_error}\n"
-        f"metadata statuses: {json.dumps(cluster.metadata_statuses(), indent=2, sort_keys=True)}\n"
-        f"snapshot: {cluster.metadata_snapshot()}\n"
-        f"{cluster.debug_logs()}"
-    )
+    live_metadata = None
+    crashed_owner = None
+    if cold_metadata:
+        # Prevent the shard handoff from finishing before the metadata crash.
+        paused = []
+        owner_process = None
+        try:
+            paths = [
+                cluster.root / f"metadata-{node['id']}.log"
+                for node in cluster.metadata_nodes
+            ]
+            crashed_owner = wait_until(
+                lambda: quepaxa_metadata_worker(paths, cluster.metadata_procs),
+                timeout_s=15,
+                ready_when=lambda owner: owner is not None,
+            )
+            assert crashed_owner is not None, cluster.debug_logs()
+            live_metadata = tuple(
+                index for index in range(len(paths)) if index != crashed_owner
+            )
+            for process in cluster.data_procs:
+                process.send_signal(signal.SIGSTOP)
+                paused.append(process)
+            owner_process = cluster.metadata_procs[crashed_owner]
+            owner_process.send_signal(signal.SIGSTOP)
+            _metadata_mutation_once(
+                [cluster.metadata_urls[index] for index in live_metadata],
+                "POST",
+                "/internal/v1/reallocate",
+                operation="trigger reallocation with its worker paused",
+            )
+
+            def active_request(
+                indices: tuple[int, ...] | None = None,
+            ) -> dict[str, Any] | None:
+                snapshots = _all_metadata_snapshots(cluster, indices)
+                if not snapshots:
+                    return None
+                requests = [
+                    snapshot.get("reallocation_request") for snapshot in snapshots
+                ]
+                return (
+                    requests[0]
+                    if requests[0] and all(item == requests[0] for item in requests)
+                    else None
+                )
+
+            admitted = wait_until(
+                lambda: active_request(live_metadata), timeout_s=30, interval_s=0.25
+            )
+            assert admitted is not None, cluster.debug_logs()
+            for process in cluster.metadata_procs:
+                process.kill()
+            for process in cluster.metadata_procs:
+                process.wait(timeout=10)
+            assert live_metadata is not None
+            cluster.recover_metadata_nodes(live_metadata)
+            assert (
+                wait_until(
+                    lambda: active_request(live_metadata), timeout_s=30, interval_s=0.25
+                )
+                == admitted
+            ), cluster.debug_logs()
+        finally:
+            if owner_process is not None and owner_process.poll() is None:
+                owner_process.send_signal(signal.SIGCONT)
+            for process in paused:
+                process.send_signal(signal.SIGCONT)
+    else:
+        assigned, reallocation_error = _wait_node_owns_group(
+            cluster, table_name, int(new_node["id"])
+        )
+        assert assigned is not None, (
+            "added data node did not receive any table placement\n"
+            f"new_node: {new_node['id']}\n"
+            f"reallocation submission error: {reallocation_error}\n"
+            f"metadata statuses: {json.dumps(cluster.metadata_statuses(), indent=2, sort_keys=True)}\n"
+            f"snapshot: {cluster.metadata_snapshot()}\n"
+            f"{cluster.debug_logs()}"
+        )
 
     def serving_after_reallocation() -> dict[int, set[int]] | None:
-        snapshots = _all_metadata_snapshots(cluster)
+        snapshots = _all_metadata_snapshots(cluster, live_metadata)
         if not snapshots or any(
             snapshot.get("reallocation_request") for snapshot in snapshots
         ):
@@ -2715,15 +2807,20 @@ def test_autoscaling_adds_data_node_and_assigns_placements(
 
     settled = wait_until(serving_after_reallocation, timeout_s=120, interval_s=0.5)
     assert settled, (cluster.metadata_snapshot_diagnostic(), cluster.debug_logs())
-    if cluster.backend == "quepaxa":
-        cluster.trigger_reallocate()
-        assert wait_until(serving_after_reallocation, timeout_s=30) == settled
     _assert_docs_readable(cluster, table_name, docs, consistency="read_index")
     updates = {
         key: {**document, "after_scale_out": True} for key, document in docs.items()
     }
     _insert_docs(cluster, table_name, updates, min_group_count=8)
     _assert_docs_readable(cluster, table_name, updates, consistency="read_index")
+    if crashed_owner is not None:
+        assert cluster.metadata_procs[crashed_owner].poll() is not None
+        cluster.recover_metadata_nodes((crashed_owner,))
+        live_metadata = None
+        assert wait_until(serving_after_reallocation, timeout_s=30) == settled
+    if cluster.backend == "quepaxa":
+        cluster.trigger_reallocate()
+        assert wait_until(serving_after_reallocation, timeout_s=30) == settled
 
 
 def test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads(

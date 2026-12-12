@@ -20,7 +20,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import secrets
 import signal
 import subprocess
@@ -54,12 +53,9 @@ from e2e_scheduler import e2e_resource
 from helpers import assert_created_index, wait_until
 from native_debug import debuggable_command, native_stack_dumps
 from port_reservations import LoopbackPortReservations
+from process_lifecycle import quepaxa_metadata_worker
 
 BACKUP_CONNECTION = "e2e-backups"
-_METADATA_WORK = re.compile(
-    r"QuePaxa metadata work (?:assigned node=(?P<node>\d+) generation=(?P<assigned>\d+)"
-    r"|suspended generation=(?P<suspended>\d+))"
-)
 
 
 def _file_location(path: str | Path) -> str:
@@ -2057,19 +2053,7 @@ class ThreeByThreeBackupCluster:
 
     def quepaxa_metadata_work_owner_once(self) -> int | None:
         """Identify the live worker from its last committed assignment."""
-        newest = 0
-        owner = None
-        for index, path in enumerate(self.metadata_log_paths):
-            for event in _METADATA_WORK.finditer(path.read_text()):
-                generation = int(event["assigned"] or event["suspended"])
-                if generation < newest:
-                    continue
-                if event["assigned"] and int(event["node"]) == index + 1:
-                    owner = index if self.metadata_procs[index].poll() is None else None
-                elif generation > newest or owner == index:
-                    owner = None
-                newest = generation
-        return owner
+        return quepaxa_metadata_worker(self.metadata_log_paths, self.metadata_procs)
 
     def metadata_leader_id_once(self, *, request_timeout_s: float) -> int | None:
         statuses = self.metadata_statuses(request_timeout_s=request_timeout_s)

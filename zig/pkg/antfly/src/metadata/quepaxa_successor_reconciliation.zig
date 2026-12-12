@@ -216,8 +216,6 @@ pub const Reconciler = struct {
         if (plan.metadata_group != cut.group or !std.meta.eql(plan.metadata_incarnation, cut.incarnation) or
             !@import("initial_placement.zig").supportsHostedVoterCount(plan.predecessor.len) or plan.successor.len != plan.predecessor.len) return error.InvalidSuccessorPlan;
 
-        _ = try group.tryEnrollSuccessorDecoder(cut);
-
         // Once the majority proof is committed, activation needs only the
         // catalog. The original donor may already have stopped.
         if (try group.store.quepaxaSuccessorReadyCut(cut.group, plan.group, plan.predecessor_epoch)) |ready| {
