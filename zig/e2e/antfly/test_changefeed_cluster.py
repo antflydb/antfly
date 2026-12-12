@@ -358,7 +358,14 @@ def test_changefeed_recovers_after_losing_durable_commit_reply(
                     )
                     if fault.reply_dropped.is_set():
                         return response
-                    delay = backups._precommit_batch_retry_delay(response)
+                    # The routed table API can reject the write before
+                    # participant dispatch while the leader view converges.
+                    delay = (
+                        0.1
+                        if response.status_code == 503
+                        and response.text.strip() == "write unavailable"
+                        else backups._precommit_batch_retry_delay(response)
+                    )
                     if delay is None or delay >= deadline - time.monotonic():
                         break
                     time.sleep(delay)
