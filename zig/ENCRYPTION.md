@@ -2256,6 +2256,37 @@ paths for a CNSA 2.0 deployment, including volume and backup providers,
 key establishment and signature policies.
 [NSA CNSA 2.0 guidance](https://www.nsa.gov/Press-Room/Digital-Media-Center/Document-Gallery/igphoto/2003071836/)
 
+### Migrate an existing plaintext Lite file
+
+Quiesce the writer for cutover and keep the source on protected storage.
+Create a sibling generation at an unused path with the destination keyring.
+
+```sh
+antfly lite encrypt /data/service.aflite --out /data/protected.aflite \
+  --new-keyring /run/secrets/lite-file.json --cipher aes256-gcm
+antfly lite --file-keyring /run/secrets/lite-file.json check /data/protected.aflite
+```
+
+The command reads a pinned checkpoint and writes the live documents,
+relational rows, catalogs, and indexes directly into encrypted pages under
+a fresh data key. It folds committed redo into the new checkpoint and
+preserves the source's redo capability. Antfly publishes the destination
+after the encrypted generation is durable. An existing output path
+blocks publication. If a legacy key exceeds the encrypted page capacity,
+the command fails before publishing an output.
+
+Open the verified file with the destination keyring, check indexed reads,
+then switch the service configuration to the new path. Keep the original
+file, its snapshots, and any older plaintext backups on protected storage
+through their retention period.
+The stripped macOS arm64 CLI `d97451129e97` migrated an AES-256-GCM
+destination from a plaintext standalone file after a simulated crash.
+The drill opened the replacement after removing the original and verified
+ranked document search, relational queries, and file integrity. Missing
+and incorrect keyrings failed on cold open. A repeat migration to the
+same output path preserved the original ciphertext.
+[Standalone migration drill](e2e/antfly/test_lite_schema_handoff.py)
+
 ### Use independent Lite database and backup keys
 
 A standalone server can serve ordinary pgwire and HTTP tables from an encrypted Lite file. Configure `storage.engine` as `lite` and set `storage.lite.path` and `storage.lite.file_keyring`, or pass the same settings on the command line.
@@ -2265,7 +2296,7 @@ antfly standalone --storage-engine lite --storage-path /data/service.aflite \
   --file-keyring /run/secrets/lite-file.json
 ```
 
-On first open, the storage owner creates an encrypted file. On cold restart it authenticates the existing file before serving requests. An encrypted file requires its wrapping key. Requesting encryption for an existing plaintext file fails and leaves the file available for an explicit migration. The file key protects resident document rows, relational rows, indexes and database redo. Separate directories used for authentication state, server logs, session spools, external artifacts and exported archives need their respective protections. SQL table and column privileges still control access through a running server.
+On first open, the storage owner creates an encrypted file. On cold restart it authenticates the existing file before serving requests. An encrypted file requires its wrapping key. Use `antfly lite encrypt` to migrate an existing plaintext file to a protected copy. The file key protects resident document rows, relational rows, indexes and database redo. Separate directories used for authentication state, server logs, session spools, external artifacts and exported archives need their respective protections. SQL table and column privileges still control access through a running server.
 
 Place each keyring on a protected volume readable by its operator. The examples assume three provisioned keyrings. Inspection of a physical Lite database uses an encrypted scratch directory. The first two commands create an encrypted Lite database and export it as an encrypted portable archive. The recovery operator can restore the archive into a new database using the archive keyring and a fresh destination keyring.
 

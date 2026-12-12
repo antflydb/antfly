@@ -36,7 +36,8 @@ from port_reservations import LoopbackPortReservations
 
 
 @pytest.mark.e2e_resource("antfly_process")
-def test_standalone_lite_file_encryption_through_pgwire(tmp_path, monkeypatch):
+@pytest.mark.parametrize("migrate", [False, True], ids=["fresh", "migrated"])
+def test_standalone_lite_file_encryption_through_pgwire(tmp_path, monkeypatch, migrate):
     psycopg = pytest.importorskip("psycopg")
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     keyring = tmp_path / "file-keys.json"
@@ -51,10 +52,11 @@ def test_standalone_lite_file_encryption_through_pgwire(tmp_path, monkeypatch):
             )
         )
         path.chmod(0o600)
-    file = tmp_path / "service.aflite"
+    encrypted_file = tmp_path / "service.aflite"
+    file = tmp_path / "legacy-service.aflite" if migrate else encrypted_file
     document, row = (secrets.token_hex(32) for _ in range(2))
     make_config = harness._write_remote_content_e2e_config
-    use_cli_keyring = False
+    use_config_keyring = not migrate
 
     def config(root, **kwargs):
         path = make_config(root, **kwargs)
@@ -67,7 +69,7 @@ def test_standalone_lite_file_encryption_through_pgwire(tmp_path, monkeypatch):
                 "lite": {"path": str(file)},
             },
         )
-        if not use_cli_keyring:
+        if use_config_keyring:
             settings["storage"]["lite"]["file_keyring"] = str(keyring)
         path.write_text(json.dumps(settings))
         return path
@@ -91,17 +93,42 @@ def test_standalone_lite_file_encryption_through_pgwire(tmp_path, monkeypatch):
                 "CREATE TABLE visits(id BIGINT PRIMARY KEY, notes TEXT NOT NULL)"
             )
             pg.execute("INSERT INTO visits VALUES (1, %s)", (row,))
+            pg.execute("CREATE INDEX visits_notes ON visits(notes)")
         url = server.api_url + "/tables/patients"
         requests.post(
             url, json={"num_shards": 1}, auth=auth, timeout=30
         ).raise_for_status()
         requests.post(
             url + "/batch",
-            json={"inserts": {"p1": {"note": document}}, "sync_level": "write"},
+            json={"inserts": {"p1": {"note": document}}, "sync_level": "full_text"},
             auth=auth,
             timeout=30,
         ).raise_for_status()
-        use_cli_keyring = True
+        if migrate:
+            server.pause(crash=True)
+            source_bytes = file.read_bytes()
+            assert row.encode() in source_bytes and document.encode() in source_bytes
+            encrypt = [
+                binary,
+                "lite",
+                "encrypt",
+                file,
+                "--out",
+                encrypted_file,
+                "--new-keyring",
+                keyring,
+                "--cipher",
+                "aes256-gcm",
+            ]
+            subprocess.run(encrypt, check=True, capture_output=True, timeout=45)
+            output_digest = hashlib.sha256(encrypted_file.read_bytes()).digest()
+            duplicate = subprocess.run(encrypt, capture_output=True, timeout=45)
+            assert duplicate.returncode != 0, duplicate.stdout
+            assert hashlib.sha256(encrypted_file.read_bytes()).digest() == output_digest
+            assert file.read_bytes() == source_bytes
+            file.unlink()
+            file = encrypted_file
+        use_config_keyring = False
         command = harness._standalone_stateful_command
         monkeypatch.setattr(
             harness,
@@ -114,12 +141,23 @@ def test_standalone_lite_file_encryption_through_pgwire(tmp_path, monkeypatch):
         )
         server.restart()
         with psycopg.connect(**connection) as pg:
+            assert pg.execute(
+                "SELECT id FROM visits WHERE notes=%s", (row,)
+            ).fetchone() == (1,)
             assert pg.execute("SELECT notes FROM visits WHERE id=1").fetchone() == (
                 row,
             )
         response = requests.get(url + "/documents/p1", auth=auth, timeout=30)
         response.raise_for_status()
-        assert document in response.text
+        assert response.json() == {"note": document}
+        search = requests.post(
+            url + "/query",
+            json={"full_text_search": {"query": document}, "limit": 1},
+            auth=auth,
+            timeout=30,
+        )
+        search.raise_for_status()
+        assert search.json()["responses"][0]["hits"]["hits"][0]["_id"] == "p1"
         failed = False
     finally:
         server.stop(test_failed=failed)

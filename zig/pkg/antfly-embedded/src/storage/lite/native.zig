@@ -5532,7 +5532,7 @@ const LockFile = struct {
     file: std.Io.File,
 };
 
-pub const FileKeyRotation = enum { rewrap, rekey };
+pub const FileKeyRotation = enum { rewrap, rekey, encrypt };
 
 pub const SnapshotKeyOptions = struct {
     /// Opens existing files, including an encrypted destination selected for replacement.
@@ -19632,7 +19632,7 @@ pub const NativeFile = struct {
         defer builder.deinit();
         const chain_root = next_page.*;
         var buffer: [65536]u8 = undefined;
-        const chunk_size = self.maxValuePagePayloadBytes();
+        const chunk_size = writer.maxValuePagePayloadBytes();
         var buffered: usize = 0;
         var written: usize = 0;
         while (try source.next(cancel)) |chunk| {
@@ -19688,16 +19688,23 @@ pub const NativeFile = struct {
         }
     };
 
-    fn copyVacuumValue(self: *NativeFile, destination: *NativeFile, next_page: *u64, entry: CatalogEntry, tree: bool, cancel: ?*const maintenance.CancelToken, tracking: ?*PageAllocator) !VacuumValue {
+    fn copyVacuumValue(self: *NativeFile, pages: *PageAllocator, entry: CatalogEntry, tree: bool, cancel: ?*const maintenance.CancelToken) !VacuumValue {
+        const destination = pages.file;
         const len = if (entry.external_value_root_page == 0) entry.value.len else entry.external_value_len;
-        if (entry.external_value_root_page == 0) return .{ .inline_value = entry.value, .len = len };
-        const header_len: usize = if (tree) 16 else documentHeaderSize(self.header.indexed_reclamation or self.vacuum_target_indexed, entry.key);
-        if (header_len + entry.key.len + len <= self.maxPagePayloadBytes()) {
+        const header_len: usize = if (tree) 16 else documentHeaderSize(destination.header.indexed_reclamation, entry.key);
+        if (header_len + entry.key.len + len <= destination.maxPagePayloadBytes()) {
+            if (entry.external_value_root_page == 0) return .{ .inline_value = entry.value, .len = len };
             // Re-inlining an external value allocates at most one page.
             const value = try self.catalogEntryValueAlloc(self.allocator, entry);
             return .{ .inline_value = value, .owned = value, .len = len };
         }
-        const root = try self.copyExternalValue(destination, next_page, entry.external_value_root_page, len, tree or len >= 64 * 1024, cancel, tracking);
+        if (header_len + entry.key.len + 8 > destination.maxPagePayloadBytes()) return error.PageTooLarge;
+        const root = if (entry.external_value_root_page != 0)
+            try self.copyExternalValue(destination, &pages.next_page_id, entry.external_value_root_page, len, tree or len >= 64 * 1024, cancel, if (pages.ledger != null) pages else null)
+        else if (tree)
+            try destination.writeCatalogValue(pages, entry.value, .{})
+        else
+            try destination.writeDocumentValue(pages, entry.value);
         return .{ .inline_value = "", .root = root, .len = len };
     }
 
@@ -19732,7 +19739,7 @@ pub const NativeFile = struct {
         var count: usize = 0;
         while (try cursor.next(cancel)) |record| {
             if (root == .metadata and std.mem.startsWith(u8, record.key, artifact_lease_key_prefix)) continue;
-            const value = try self.copyVacuumValue(&writer, &pages.next_page_id, record, true, cancel, null);
+            const value = try self.copyVacuumValue(&pages, record, true, cancel);
             defer value.deinit(self.allocator);
             destination_root_page.* = try pages.writeCatalog(.{
                 .previous_page = if (writer.header.indexed_reclamation) 0 else destination_root_page.*,
@@ -19785,7 +19792,7 @@ pub const NativeFile = struct {
         defer document_index.deinit();
         var count: usize = 0;
         while (try cursor.next(cancel)) |record| {
-            const value = try self.copyVacuumValue(&writer, &pages.next_page_id, record, false, cancel, null);
+            const value = try self.copyVacuumValue(&pages, record, false, cancel);
             defer value.deinit(self.allocator);
             const namespace = documentNamespace(record.key);
             const previous_namespace_page = namespace_directory.get(namespace) orelse 0;
@@ -20044,7 +20051,7 @@ pub const NativeFile = struct {
                     const copied: VacuumValue = if (record) |entry| blk: {
                         if (!std.mem.eql(u8, entry.key, key)) return error.InvalidNativePageChain;
                         const writes = try destination.transactionWrites();
-                        const value = try self.copyVacuumValue(destination, &writes.pages.next_page_id, entry, root != 2, cancel, &writes.pages);
+                        const value = try self.copyVacuumValue(&writes.pages, entry, root != 2, cancel);
                         errdefer value.deinit(self.allocator);
                         try destination.flushTransactionPayloads();
                         break :blk value;
@@ -20462,10 +20469,14 @@ pub const NativeFile = struct {
 
     pub fn copyStableSnapshotWithKeys(self: *NativeFile, dest_path: []const u8, replace: bool, limit: u64, cancel: ?*const maintenance.CancelToken, keys: SnapshotKeyOptions) !StableSnapshotReport {
         if (keys.rotation != null and replace) return error.InvalidArgument;
-        if (self.page_cipher) |mounted| {
-            const requested = if (keys.rotation) |rotation| rotation.cipher orelse mounted.suite else mounted.suite;
-            _ = try liteWriteSuite(requested);
-        }
+        const mounted_suite = if (self.page_cipher) |mounted| mounted.suite else null;
+        const rotation_suite = if (keys.rotation) |rotation| suite: {
+            if (rotation.mode == .encrypt) {
+                if (mounted_suite != null) return error.LiteFileAlreadyProtected;
+            } else if (mounted_suite == null) return error.LiteFileKeyRequired;
+            break :suite try liteWriteSuite(rotation.cipher orelse mounted_suite);
+        } else null;
+        if (keys.rotation == null and mounted_suite != null) _ = try liteWriteSuite(mounted_suite);
         if (cancel) |token| try token.check();
         const io = self.runtimeIo();
         if (std.mem.eql(u8, self.path, dest_path) or try pathsReferToSameExistingFile(self.allocator, io, self.path, dest_path)) {
@@ -20489,16 +20500,15 @@ pub const NativeFile = struct {
         var rotated: ?GenerationKey = null;
         defer if (rotated) |*key| key.deinit(self.allocator);
         if (keys.rotation) |rotation| {
-            const mounted = self.page_cipher orelse return error.LiteFileKeyRequired;
-            const suite = rotation.cipher orelse mounted.suite;
-            if (rotation.mode == .rewrap and suite != mounted.suite) return error.InvalidArgument;
+            const suite = rotation_suite.?;
+            if (rotation.mode == .rewrap and suite != mounted_suite.?) return error.InvalidArgument;
             var cipher = switch (rotation.mode) {
-                .rewrap => mounted.*,
-                .rekey => try redo_log.FileCipher.createWithSuite(io, suite),
+                .rewrap => self.page_cipher.?.*,
+                .rekey, .encrypt => try redo_log.FileCipher.createWithSuite(io, suite),
             };
             defer cipher.deinit();
             rotated = .{ .cipher = cipher, .envelope = try cipher.wrap(self.allocator, io, rotation.provider) };
-            if (rotation.mode == .rekey) {
+            if (rotation.mode != .rewrap) {
                 const sequence = if (self.redo) |*redo| redo.syncedSequence() else checkpoint.commit_sequence;
                 return self.copyMaterializedSnapshot(dest_path, replace, sequence, source_size, limit, cancel, &rotated.?);
             }
@@ -46420,6 +46430,75 @@ fn testEncryptedNativeRedoRecovery(indexed: bool, suite: FileCipherSuite) !void 
     try std.testing.expectError(error.InvalidEncryptedRedo, NativeFile.openWithIo(a, io, path, .{ .file_key_provider = ring.provider(), .read_only = true }));
 }
 
+test "lite plaintext snapshot encryption materializes catalog and document pages" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source_path = try testPath(a, tmp, "plaintext.aflite");
+    defer a.free(source_path);
+    const output = try testPath(a, tmp, "encrypted.aflite");
+    defer a.free(output);
+    const keyring_path = try testPath(a, tmp, "keys");
+    defer a.free(keyring_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys", .data =
+        \\{"active":"migration","keys":[{"id":"migration","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    var keyring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = keyring_path };
+    const value = try a.alloc(u8, 75 * 1024);
+    defer a.free(value);
+    try io.randomSecure(value);
+    for ([_]bool{ false, true }) |redo| {
+        for ([_]bool{ false, true }) |indexed| {
+            const opts: CreateOptions = .{ .indexed_reclamation = indexed, .exclusive = true };
+            var source = if (redo) try NativeFile.createWithRedoLog(a, io, source_path, opts, 1024 * 1024) else try NativeFile.createWithIo(a, io, source_path, opts);
+            defer tmp.dir.deleteFile(io, "plaintext.aflite") catch {};
+            defer source.close();
+            const doc_inline = value[0 .. source.maxPagePayloadBytes() - documentHeaderSize(indexed, "doc-inline") - "doc-inline".len];
+            const cat_inline = value[0 .. source.maxPagePayloadBytes() - 16 - "cat-inline".len];
+            try source.beginTransaction();
+            try source.putDocument("doc-inline", doc_inline);
+            try source.putDocument("doc-large", value);
+            try source.putIndexCatalogRecord("cat-inline", cat_inline);
+            try source.putCatalogRecord("cat-large", value);
+            try source.commitTransaction();
+            var pinned = try source.openGenerationReader(a, io, .{ .read_only = true, .pin_read_checkpoint = true }, null);
+            defer pinned.close();
+
+            const suite: FileCipherSuite = if (indexed) .aes256_gcm else .xchacha20_poly1305;
+            const keys: SnapshotKeyOptions = .{ .rotation = .{ .mode = .encrypt, .provider = keyring.provider(), .cipher = suite } };
+            try std.testing.expectError(error.QueryCandidateBudgetExceeded, pinned.copyStableSnapshotWithKeys(output, false, header_size, null, keys));
+            try std.testing.expect(!pathExists(io, output));
+            _ = try pinned.copyStableSnapshotWithKeys(output, false, std.math.maxInt(u64), null, keys);
+            defer tmp.dir.deleteFile(io, "encrypted.aflite") catch {};
+            try std.testing.expectError(error.LiteFileKeyRequired, NativeFile.openWithIo(a, io, output, .{ .read_only = true }));
+            var destination = try NativeFile.openWithIo(a, io, output, .{ .file_key_provider = keyring.provider() });
+            defer destination.close();
+            try std.testing.expectEqual(suite, destination.page_cipher.?.suite);
+            try std.testing.expectEqual(redo, destination.redo != null);
+            try std.testing.expectEqual(indexed, destination.header.indexed_reclamation);
+            try std.testing.expectEqual(pinned.committedSequence(), destination.committedSequence());
+            inline for (.{
+                .{ "getDocumentAlloc", "doc-inline", doc_inline },
+                .{ "getDocumentAlloc", "doc-large", value },
+                .{ "getIndexCatalogRecordAlloc", "cat-inline", cat_inline },
+                .{ "getCatalogRecordAlloc", "cat-large", value },
+            }) |check| {
+                const bytes = (try @field(NativeFile, check[0])(&destination, a, check[1])) orelse return error.NotFound;
+                defer a.free(bytes);
+                try std.testing.expectEqualSlices(u8, check[2], bytes);
+            }
+            const raw = try tmp.dir.readFileAlloc(io, "encrypted.aflite", a, .limited(8 << 20));
+            defer a.free(raw);
+            try std.testing.expect(std.mem.indexOf(u8, raw, value[0..64]) == null);
+            try std.testing.expectError(error.LiteFileAlreadyProtected, destination.copyStableSnapshotWithKeys(source_path, false, std.math.maxInt(u64), null, keys));
+            try destination.beginTransaction();
+            try destination.putDocument("new record", "after migration");
+            try destination.commitTransaction();
+        }
+    }
+}
+
 test "lite encrypted snapshot rotation preserves or replaces the file key across native storage modes" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -46465,7 +46544,7 @@ test "lite encrypted snapshot rotation preserves or replaces the file key across
             try source.beginTransaction();
             try source.putDocument("after pin", "only in the source");
             try source.commitTransaction();
-            for (std.meta.tags(FileKeyRotation)) |mode| {
+            for ([_]FileKeyRotation{ .rewrap, .rekey }) |mode| {
                 const target_suite: ?FileCipherSuite = if (mode == .rekey and redo) .aes256_gcm else null;
                 const keys: SnapshotKeyOptions = .{ .rotation = .{ .mode = mode, .provider = new.provider(), .cipher = target_suite } };
                 if (mode == .rekey) {

@@ -572,14 +572,16 @@ fn snapshotStableAflite(file_key: ?FileKeyProvider, allocator: Allocator, io: st
 }
 
 fn rotateFileKey(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator, mode: antfly.lite.native.FileKeyRotation) !void {
-    const provider = file_key orelse return error.LiteFileKeyRequired;
+    if (mode == .encrypt) {
+        if (file_key != null) return error.InvalidArguments;
+    } else if (file_key == null) return error.LiteFileKeyRequired;
     const path = try nextRequiredArg(args);
     var out_path: ?[]const u8 = null;
     var keyring_path: ?[]const u8 = null;
     var cipher: ?antfly.lite.native.FileCipherSuite = null;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--cipher")) {
-            if (mode != .rekey) return error.InvalidArguments;
+            if (mode == .rewrap) return error.InvalidArguments;
             if (cipher != null) return error.DuplicateArgument;
             cipher = try parseFileCipher(try nextRequiredArg(args));
             continue;
@@ -595,7 +597,7 @@ fn rotateFileKey(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, a
     }
     var ring = Keyring{ .alloc = allocator, .io = io, .path = keyring_path orelse return error.MissingArgument };
     const report = try copyStableAfliteWithKeys(allocator, io, path, out_path orelse return error.MissingArgument, false, .{
-        .existing_file_provider = provider,
+        .existing_file_provider = file_key,
         .rotation = .{ .mode = mode, .provider = ring.provider(), .cipher = cipher },
     });
     const json = try std.json.Stringify.valueAlloc(allocator, report, .{});
@@ -1533,6 +1535,7 @@ fn printUsage(argv0: []const u8) void {
         \\  backup <db.aflite> --out <backup.afb|backup.afe> [--keyring FILE] [--cipher SUITE]
         \\  export <db.aflite> --out backup.afb
         \\  snapshot <db.aflite> --out copy.aflite [--replace]
+        \\  encrypt <db.aflite> --out <new.aflite> --new-keyring FILE [--cipher aes256-gcm|xchacha20-poly1305]
         \\  rewrap <db.aflite> --out <new.aflite> --new-keyring FILE
         \\  rekey <db.aflite> --out <new.aflite> --new-keyring FILE [--cipher aes256-gcm|xchacha20-poly1305]
         \\  restore <backup.afb|backup.afe> --out <db.aflite> [--keyring FILE] [--cipher SUITE] [--replace]
