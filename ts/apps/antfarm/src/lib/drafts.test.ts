@@ -83,6 +83,17 @@ describe("drafts", () => {
     expect(readDraft("rerank")).toEqual({ query: "q" });
   });
 
+  it("remove the gateway's request body an earlier build kept, for every owner, when the console starts", () => {
+    const body = JSON.stringify({ model: "generators/chat", request: '{"api_key":"k"}' });
+    const signedIn = `antfarm.drafts:${JSON.stringify(["/db/v1", "ada"])}:playground.gateway.draft`;
+    const open = `antfarm.drafts:${JSON.stringify(["/db/v1", null])}:playground.gateway.draft`;
+    localStorage.setItem(signedIn, body);
+    localStorage.setItem(open, body);
+    setDraftOwner("/db/v1", "nobody");
+    keepDraft("rerank", { query: "q" });
+    expect(Object.keys(localStorage)).toEqual([draftKey("playground.rerank.draft")]);
+  });
+
   it("hold the chunking text under the owner's key", () => {
     setDraftOwner("/db/v1", ada);
     const text = "x".repeat(3000);

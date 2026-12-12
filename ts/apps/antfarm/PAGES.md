@@ -1059,7 +1059,10 @@ address (`connection`), and the first connection that lists models is shown with
   address keeps the operation (`op`), the model and the sample the request came from
   (`sample`), and opening it fills the form without sending the request. The JSON request
   is never held: an edited request stays in the form and its draft, and an older address
-  that holds `body` opens without it.
+  that holds `body` opens without it. A request can hold a provider's API key, so its
+  draft is kept in memory while the page is open: it stays when the person moves between
+  operations and views or leaves the page and comes back, is gone when the page is loaded
+  again, and is never read from or written to the browser's storage.
 - **Run:** "Run request".
 - **Result:** the response as a code block, shown as it arrives, or an audio player.
   Facts: model, time, request ID, size. At most 2 MiB of text and 64 MiB of audio.
@@ -1313,7 +1316,11 @@ All of it is kept in this browser. It is reached from the account menu.
   through Antfarm, or the one person of a server that asks nobody to sign in. With
   `authMode: "external"`, which does not say who is signed in, they last as long as the
   page and are neither read from nor written to `localStorage`, and what earlier versions
-  kept there for every account is removed when the console starts. A person's drafts are
+  kept there for every account is removed when the console starts. A draft whose field
+  can hold a credential, the gateway's request body, is kept in memory for the page
+  alone whoever is signed in, and a gateway draft found in `localStorage` is removed when
+  the console starts. The other drafts hold plain inputs: the playground forms (texts,
+  documents, a query, labels, a prompt and settings), the chunking explorer's text. A person's drafts are
   removed when they sign out or another account signs in; their eval sets stay. The
   runtime profile and the preferences describe the server and the browser, not a person,
   and are kept for everyone who uses the browser.

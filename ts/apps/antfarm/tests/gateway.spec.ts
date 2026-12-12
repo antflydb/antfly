@@ -95,6 +95,50 @@ test("Inference gateway runs a model the address names and keeps its choices in 
   expect(api.errors).toEqual([]);
 });
 
+test("Inference gateway keeps an edited request for the visit, and never in the browser's storage", async ({
+  page,
+}) => {
+  const api = await installGatewayApi(page, (_operation, _body, route) =>
+    route.fulfill({ json: {} })
+  );
+  await page.goto("/gateway?model=generators%2Fchat");
+  const editor = content(page).getByLabel("JSON request");
+  await expect(content(page).getByRole("combobox", { name: "Operation" })).toHaveText(
+    "chat/completions"
+  );
+  const body = '{"messages":[{"role":"user","content":"hi"}],"api_key":"marker-gateway-key"}';
+  await editor.fill(body);
+  const stored = () =>
+    page.evaluate(() =>
+      [localStorage, sessionStorage]
+        .flatMap((storage) => Object.keys(storage).map((key) => `${key}=${storage.getItem(key)}`))
+        .join("\n")
+    );
+  // Another view and back keeps the request.
+  await content(page).getByRole("radio", { name: "Raw" }).click();
+  await expect(page).toHaveURL(/view=raw/);
+  await content(page).getByRole("radio", { name: "Response" }).click();
+  await expect(page).not.toHaveURL(/view=raw/);
+  await expect(editor).toHaveValue(body);
+  expect(await stored()).not.toContain("marker-gateway-key");
+
+  // A request body an earlier build kept in the browser's storage is removed when the console starts.
+  await page.evaluate(() =>
+    localStorage.setItem(
+      'antfarm.drafts:["/db/v1",null]:playground.gateway.draft',
+      JSON.stringify({ model: "generators/chat", request: '{"api_key":"marker-old-key"}' })
+    )
+  );
+  await page.reload();
+  await expect(content(page).getByRole("combobox", { name: "Operation" })).toHaveText(
+    "chat/completions"
+  );
+  await expect(editor).not.toHaveValue(/marker-/);
+  expect(await stored()).not.toContain("marker-");
+  expect(api.sent).toEqual([]);
+  expect(api.errors).toEqual([]);
+});
+
 test("Inference gateway opens an older address that holds a request's JSON, ignores it, and takes it out", async ({
   page,
 }) => {

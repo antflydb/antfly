@@ -1,6 +1,8 @@
 import type { InferenceGatewayModel } from "@antfly/sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetDraftsForTest, setDraftOwner } from "./drafts";
 import {
+  clearGatewayDraft,
   DECISION_BATCH,
   DECISION_IMAGE,
   decisionBatchSample,
@@ -19,10 +21,10 @@ import {
   gatewayRequest,
   gatewaySample,
   inferenceGatewayRequest,
+  keepGatewayDraft,
   readGatewayForm,
   runGateway,
 } from "./gateway";
-import { keepDraft } from "./model-playground";
 
 function model(entry: Partial<InferenceGatewayModel> & { id: string }): InferenceGatewayModel {
   return { object: "model", ...entry };
@@ -274,18 +276,47 @@ describe("gateway address", () => {
 });
 
 describe("gateway draft", () => {
-  beforeEach(() => localStorage.clear());
-  afterEach(() => localStorage.clear());
+  beforeEach(() => {
+    localStorage.clear();
+    resetDraftsForTest();
+  });
+  afterEach(() => {
+    localStorage.clear();
+    resetDraftsForTest();
+  });
 
   it("restores the draft when the address names no model, or the draft's model", () => {
     const kept = gatewayEdited(defaultGatewayForm("generators/chat"), '{"kept":true}');
-    keepDraft("gateway", kept);
+    keepGatewayDraft(kept);
     expect(gatewayDraft(new URLSearchParams())?.request).toBe('{"kept":true}');
     expect(gatewayDraft(new URLSearchParams("model=generators%2Fchat"))).toEqual(kept);
     expect(gatewayDraft(new URLSearchParams("model=embedders%2Fe"))).toBeNull();
+    clearGatewayDraft();
+    expect(gatewayDraft(new URLSearchParams())).toBeNull();
   });
 
   it("holds no draft when none was kept", () => {
+    expect(gatewayDraft(new URLSearchParams())).toBeNull();
+  });
+
+  it("is kept in memory alone, for any owner, and is gone when the page is loaded again", () => {
+    for (const owner of [{ username: "ada" }, "nobody", "none", "unknown"] as const) {
+      resetDraftsForTest();
+      setDraftOwner("/db/v1", owner);
+      keepGatewayDraft(gatewayEdited(defaultGatewayForm("generators/chat"), '{"api_key":"k"}'));
+      expect(localStorage.length).toBe(0);
+      expect(sessionStorage.length).toBe(0);
+      expect(gatewayDraft(new URLSearchParams())?.request).toBe('{"api_key":"k"}');
+    }
+    resetDraftsForTest();
+    setDraftOwner("/db/v1", "nobody");
+    expect(gatewayDraft(new URLSearchParams())).toBeNull();
+  });
+
+  it("is let go when another account signs in", () => {
+    setDraftOwner("/db/v1", { username: "ada" });
+    keepGatewayDraft(gatewayEdited(defaultGatewayForm("generators/chat"), '{"api_key":"k"}'));
+    setDraftOwner("/db/v1", { username: "bob" });
     expect(gatewayDraft(new URLSearchParams())).toBeNull();
   });
 });

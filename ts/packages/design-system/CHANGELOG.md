@@ -34,6 +34,8 @@
   makes by itself, such as a field a loaded list fills in, does not start a run. A page
   whose request only reads the server's own tables and indexes says so with
   `run.onlyReadsServer`, and then runs the request it opens with and every change to it.
+- `DESIGN.md`: a workbench field that can hold a credential is never kept in the
+  browser's storage. It lasts in memory for as long as the page is open.
 - A `WorkbenchPage` that runs as the person types (`run.on: "typing"`) announces a run
   only once it has settled. Its status line is not a live region, and a run that is still
   out is not announced.

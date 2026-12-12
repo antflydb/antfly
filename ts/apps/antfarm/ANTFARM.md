@@ -60,6 +60,8 @@ profiles, preferences, the drafts of the workbenches, and the record of a graph 
 before it is sent. Drafts, eval sets and the record of a graph write belong to one
 person on one server, and are kept in the browser's storage only when Antfarm knows who
 is signed in. With `authMode: "external"` it does not, and they last as long as the page.
+A draft whose field can hold a credential, such as the gateway's request body, lasts as
+long as the page whoever is signed in, and is never kept in the browser's storage.
 
 `AGENTS.md` names the noun to copy from for each kind of page and request.
 
