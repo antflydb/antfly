@@ -9435,7 +9435,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.aggregations.",
             "storage.db.aggregation_doc_values.",
             "storage.db.aggregations_contract.",
-            "storage.db.core.",
             "storage.db.apply_rw_lock.",
             "storage.db.artifact_ids.",
             "storage.db.artifact_activation_boundary.",
@@ -9702,7 +9701,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.lsm_vopr.",
         },
         &.{
-            "storage.backend_scan.",
             "storage.backend_adapter.",
             "storage.backend_scan.",
             "storage.transaction_cohort_proof.",
