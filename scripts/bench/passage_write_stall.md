@@ -2772,3 +2772,57 @@ These peaks cannot isolate incremental serving memory. The single
 caller's latency ranges overlap, and these runs exclude active recovery.
 Both cold targets remain open. The experiment leaves production
 defaults unchanged.
+
+#### Wider ordered posting reads and memory during dispatch
+
+On Linux with ordered posting reads enabled, set
+`ANTFLY_BENCH_WIDE_POSTINGS=1` in the test binary to raise the per-read
+limit from 256 KiB to 1 MiB. The four-worker directory and eight-buffer
+process limits still apply. At most 8 MiB of temporary read buffers
+can be active in the wide arm. The planner still stops at an unselected
+slot and authenticates each selected entry. Run the standalone check
+with `zig build lib-vectorindex-test -Dtest-filter="ordered posting reads"`.
+The 5,000-entry case requires fewer calls with equal byte counts and
+checks that the unused slot remains unverified.
+
+Set `ANTFLY_BENCH_WAVE_RSS=1` in both arms to record Linux
+`/proc/self/status` immediately outside the device-counter interval.
+The receipt parser returns `resident_kib.before` and `resident_kib.after`
+with current RSS, anonymous, file-backed and lifetime peak readings.
+These snapshots cannot measure transient allocations within a wave.
+
+The v0.3.x Linux DB binary had SHA-256
+`d0acf96f08d98179b9df09136094b974157da40f25a3927a3f883210ccbbb852`.
+The VM reported a 1,280 KiB maximum request size. The same 4-bit
+ordered workload used a 64 KiB projection gap and a 300 read IOPS cap.
+For each width the trial order was 256 KiB, 1 MiB, 1 MiB, 256 KiB.
+
+| Callers | Span | Posting calls | Device reads | Wave s | Slowest s | Warm max ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 8 | 256 KiB | 682 | 2,002–2,077 | 6.922–7.098 | 6.294–6.903 | 57.3–67.5 |
+| 8 | 1 MiB | 215–216 | 1,553–1,565 | 5.207–5.416 | 3.794–4.314 | 55.0–63.5 |
+| 1 | 256 KiB | 636 | 996–1,019 | 3.406–3.762 | 3.406–3.762 | 15.5–29.1 |
+| 1 | 1 MiB | 176 | 493–500 | 1.600–1.720 | 1.600–1.720 | 16.5–20.6 |
+
+Posting calls read 112,586,176 bytes at width eight and 108,039,424
+at width one in every trial. Total cold device traffic at width eight
+was 153.58–159.90 MB for controls and 151.84–153.29 MB for wide reads.
+At width one it was 138.96 and 137.61 MB respectively. Native generation
+preparation took 167–177 s outside the wave. All eight lifetime peaks
+were already reached before dispatch. Cold RSS increased 177.5–178.5 MiB
+on eight-caller controls and 175.7–177.1 MiB on wide reads. File-backed
+growth accounted for 126.9–127.8 MiB across the four runs.
+
+A second eight-caller sequence fixed posting spans at 1 MiB and set
+`ANTFLY_BENCH_PROJECTION_GAP_KIB` to 64, 128, 128 and 64. The new
+64 KiB controls took 6.049–6.232 s with 1,513–1,519 reads. The 128 KiB
+runs took 6.128–6.483 s with 1,426–1,444 reads. They increased traffic
+from 150.58–153.00 to 156.51–158.92 MB. The profiled first request
+spent 3.07–3.24 s projecting fields on the 128 KiB runs. Both larger
+gaps fell below 1,500 reads without meeting the five-second target.
+Keep these sequences separate given the variation between controls.
+
+All 136 cold and warm responses across the twelve trials matched the
+independent ordered and scoped checks, with the same exhaustive overlap
+per ordinal. Warm device reads were zero. Two singleton repeats cannot
+establish warm p95. These runs exclude concurrent recovery and HTTP.

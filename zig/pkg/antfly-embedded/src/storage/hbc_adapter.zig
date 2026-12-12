@@ -19555,8 +19555,9 @@ pub const HBCIndex = struct {
                 try s.artifact.readAllAt(out, s.start + offset);
             }
         };
-        const ordered = try dir.readOrdered(self.alloc, self.runtimeIo(), &selected.?, Source{ .artifact = mapping, .start = base - origin, .request = &req });
-        if (builtin.is_test) std.debug.print("passage_ordered_reads calls={d} bytes={d}\n", .{ ordered.calls, ordered.bytes });
+        const span: usize = if (builtin.is_test and @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_WIDE_POSTINGS")) 1024 * 1024 else @TypeOf(dir.*).ordered_limit;
+        const ordered = try dir.readOrderedBounded(self.alloc, self.runtimeIo(), &selected.?, Source{ .artifact = mapping, .start = base - origin, .request = &req }, span);
+        if (builtin.is_test) std.debug.print("passage_ordered_reads calls={d} bytes={d} span={d}\n", .{ ordered.calls, ordered.bytes, span });
     }
 
     fn planAdjacentLeafReads(self: *HBCIndex, lease: *SearchAdmissionLease, generation: *ExperimentalPostingReadGeneration, probes: []vectorindex_search_types.FlatCentroidProbe) void {

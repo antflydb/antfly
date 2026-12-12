@@ -148089,6 +148089,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
         var recovery_before: ?Device = null;
         // Record the same CLOCK_MONOTONIC domain used by Linux block traces.
         // The counter interval includes thread setup and result verification.
+        try @import("../benchmark_device_io.zig").waveResidentMemory(repetition != 0, false);
         const counter_start_ns = platform_time.monotonicNs();
         const device_before = try Device.baseline();
         {
@@ -148131,6 +148132,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
             });
             std.debug.print("passage_page_io reads={d} bytes={d} warm={}\n", .{ last.reads - first.reads, last.bytes - first.bytes, repetition != 0 });
         }
+        try @import("../benchmark_device_io.zig").waveResidentMemory(repetition != 0, true);
         if (aliases_fixture) |*fixture| {
             const redirects = fixture.redirects.swap(0, .monotonic);
             std.debug.print("passage_alias_reads redirects={d} warm={}\n", .{ redirects, repetition != 0 });
