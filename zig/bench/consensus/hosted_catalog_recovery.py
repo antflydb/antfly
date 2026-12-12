@@ -5,6 +5,7 @@ import argparse
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import math
 import os
@@ -20,7 +21,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
-from threading import Barrier, BoundedSemaphore, Event
+from threading import Barrier, BoundedSemaphore, Event, Lock
 from urllib.parse import quote
 
 from hosted_agent_recovery import MetadataCluster
@@ -615,6 +616,183 @@ def assert_exact_sql_catalog_receipt(api, receipt):
     assert unknown["name"] == committed["name"], unknown["name"]
 
 
+def summarize_latency_ns(samples):
+    samples = sorted(samples)
+    return {
+        "count": len(samples),
+        "p50_ms": round(samples[math.ceil(len(samples) * 0.50) - 1] / 1e6, 3),
+        "p99_ms": round(samples[math.ceil(len(samples) * 0.99) - 1] / 1e6, 3),
+    }
+
+
+def measure_public_voter_crash(
+    writer, survivor_urls, writer_process, clients, iterations, *, indexed
+):
+    """Measure a writer kill during public traffic without replaying unknown writes."""
+    base = "/db/v1/tables/placed"
+    barrier = Barrier(clients + 1)
+    lock = Lock()
+    ready_to_crash = Event()
+    acknowledgements = []
+    in_flight = 0
+    cut = None
+    crash_after = clients * iterations // 2
+
+    def write(key, count, alternate):
+        nonlocal in_flight
+        deadline = time.monotonic() + 35
+        started = time.monotonic_ns()
+        retries = 0
+        document = {"count": count}
+        if indexed:
+            document["label"] = mixed_index_label(count)
+        payload = {"inserts": {key: document}, "sync_level": "write"}
+        while (remaining := deadline - time.monotonic()) > 0:
+            with lock:
+                endpoint = writer if cut is None else alternate
+                dispatched = time.monotonic_ns()
+                in_flight += 1
+            try:
+                try:
+                    status, body, _ = json_response(
+                        endpoint + base + "/batch", "POST", payload, timeout=remaining
+                    )
+                except (urllib.error.URLError, OSError, http.client.HTTPException):
+                    with lock:
+                        if cut is None:
+                            raise
+                    return False, retries
+                if status == 201:
+                    result = json.loads(body)
+                    assert (
+                        result["status"] == "committed" and result["inserted"] == 1
+                    ), result
+                    finished = time.monotonic_ns()
+                    with lock:
+                        acknowledgements.append(
+                            (dispatched, finished, finished - started)
+                        )
+                        if len(acknowledgements) >= crash_after:
+                            ready_to_crash.set()
+                    return True, retries
+                # These responses prove the request did not reach durable application.
+                if (status, body) in (
+                    (429, b"write capacity exhausted"),
+                    (503, REQUEST_DISPATCH_UNAVAILABLE),
+                    (503, b"write unavailable"),
+                ):
+                    retries += 1
+                else:
+                    with lock:
+                        outage_started = cut is not None
+                    # Transport loss and uncertain outcomes are checked by key
+                    # on the recovered quorum instead of submitting them again.
+                    if outage_started and (
+                        status in (503, 504)
+                        or (
+                            status == 409
+                            and (
+                                body == b"write outcome unknown"
+                                or b'"code":"transaction_outcome_unknown"' in body
+                            )
+                        )
+                    ):
+                        return False, retries
+                    raise AssertionError((status, body, key))
+            finally:
+                with lock:
+                    in_flight -= 1
+            time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+        raise TimeoutError(f"write was not admitted for {key}")
+
+    def client(index):
+        alternate = survivor_urls[index % len(survivor_urls)]
+        reader = survivor_urls[(index + 1) % len(survivor_urls)]
+        receipts, reads = [], []
+        read_retries = Counter()
+        write_retries = 0
+        barrier.wait()
+        for count in range(1, iterations + 1):
+            key = f"voter-crash-{index:04d}-{count:05d}"
+            acknowledged, attempts = write(key, count, alternate)
+            write_retries += attempts
+            receipts.append((key, count, acknowledged))
+            started = time.monotonic_ns()
+            read_retries.update(
+                assert_mixed_document(
+                    reader,
+                    key if acknowledged else "first",
+                    count if acknowledged else 1,
+                    indexed if acknowledged else False,
+                )
+            )
+            reads.append(time.monotonic_ns() - started)
+        return receipts, reads, write_retries, read_retries
+
+    with ThreadPoolExecutor(max_workers=clients) as pool:
+        futures = [pool.submit(client, index) for index in range(clients)]
+        started = time.monotonic_ns()
+        barrier.wait()
+        assert ready_to_crash.wait(60), "did not reach the write acknowledgement cut"
+        with lock:
+            assert writer_process.poll() is None, (
+                "initial writer exited before the fault"
+            )
+            inflight_at_crash = in_flight
+            assert inflight_at_crash > 0, "no write attempt overlapped the fault"
+            cut = time.monotonic_ns()
+            writer_process.kill()
+        writer_process.wait(timeout=15)
+        results = [result.result() for result in futures]
+        finished = time.monotonic_ns()
+
+    pre_crash = [observed for _, observed, _ in acknowledgements if observed < cut]
+    post_crash = [observed for sent, observed, _ in acknowledgements if sent >= cut]
+    assert pre_crash and post_crash, (len(pre_crash), len(post_crash))
+    ordered_acks = sorted(observed for _, observed, _ in acknowledgements)
+    receipts = [receipt for writes, _, _, _ in results for receipt in writes]
+    timings = {
+        "clients": clients,
+        "writes_per_client": iterations,
+        "default_full_text": indexed,
+        "write_attempts_in_flight_at_crash": inflight_at_crash,
+        "pre_crash_acknowledged": len(pre_crash),
+        "post_crash_dispatched_and_acknowledged": len(post_crash),
+        "ms_to_first_new_write_ack": round((min(post_crash) - cut) / 1e6, 3),
+        "ms_between_acks_across_fault": round(
+            (min(post_crash) - max(pre_crash)) / 1e6, 3
+        ),
+        "longest_ack_gap_ms": round(
+            max(
+                later - earlier
+                for earlier, later in zip(ordered_acks, ordered_acks[1:])
+            )
+            / 1e6,
+            3,
+        ),
+        "pre_crash_acknowledged_writes_per_s": round(
+            len(pre_crash) * 1e9 / (cut - started), 2
+        ),
+        "post_crash_acknowledged_writes_per_s": round(
+            len(post_crash) * 1e9 / (finished - cut), 2
+        ),
+        "acknowledged_writes_per_s": round(
+            len(acknowledgements) * 1e9 / (finished - started), 2
+        ),
+        "acknowledged_write_latency": summarize_latency_ns(
+            latency for _, _, latency in acknowledgements
+        ),
+        "strong_read_latency": summarize_latency_ns(
+            read for _, reads, _, _ in results for read in reads
+        ),
+        "definite_write_retries": sum(retries for _, _, retries, _ in results),
+        "strong_read_retries": dict(
+            sum((retries for _, _, _, retries in results), Counter())
+        ),
+    }
+    return receipts, timings
+
+
 def measure_public_mixed_rows(
     writer,
     readers,
@@ -789,21 +967,13 @@ def measure_public_mixed_rows(
         read_retries.update(result["read_retries"])
         write_retries.update(result["write_retries"])
 
-    def summarize(samples):
-        samples = sorted(samples)
-        return {
-            "count": len(samples),
-            "p50_ms": round(samples[math.ceil(len(samples) * 0.50) - 1] / 1e6, 3),
-            "p99_ms": round(samples[math.ceil(len(samples) * 0.99) - 1] / 1e6, 3),
-        }
-
     if indexed:
         for reader in readers:
             assert_mixed_index(reader, keys, iterations, row_lifecycle=row_lifecycle)
     for key, voter in assignments:
         assert_mixed_document(readers[voter], key, iterations, indexed)
     latencies = {
-        kind: summarize(
+        kind: summarize_latency_ns(
             sample for result in results for sample in result["samples"][kind]
         )
         for kind in results[0]["samples"]
@@ -814,7 +984,7 @@ def measure_public_mixed_rows(
         completed = sum(finish <= data_finished for _, finish in catalog_samples)
         assert completed > 0, "no catalog mutations completed during the data workload"
         latencies["catalog_creates"] = {
-            **summarize(finish - start for start, finish in catalog_samples),
+            **summarize_latency_ns(finish - start for start, finish in catalog_samples),
             "started_during_data": overlap,
             "committed_during_data": completed,
             "admission_retries": catalog_outcomes["admission_retries"],
@@ -2250,6 +2420,7 @@ def assert_initial_placement(
     sql_validation_cli=None,
     mixed_rows=None,
     mixed_profile="custom_schema",
+    mixed_voter_crash=False,
     mixed_row_lifecycle=False,
     mixed_catalog_creates=0,
     follower_data_binary=None,
@@ -2649,6 +2820,91 @@ def assert_initial_placement(
                     pass
             time.sleep(0.2)
         raise AssertionError("Cold data quorum did not recover the committed row")
+
+    def assert_public_voter_crash(stores, writer_id, group):
+        survivor_ids = tuple(voter for voter in ids if voter != writer_id)
+        endpoints = [stores[voter]["api_url"] for voter in survivor_ids]
+        indexed = mixed_profile == "default_full_text"
+        receipts, timings = measure_public_voter_crash(
+            stores[writer_id]["api_url"],
+            endpoints,
+            processes[writer_id],
+            *mixed_rows,
+            indexed=indexed,
+        )
+        print(
+            json.dumps(
+                {
+                    "phase": "public_voter_crash",
+                    "data_backend": "quepaxa" if quepaxa_data else "raft",
+                    "metadata_backend": metadata_backend,
+                    "stopped_node": writer_id,
+                    "shard": group,
+                    **timings,
+                }
+            ),
+            flush=True,
+        )
+
+        restarted = cold_open_data_majority(
+            stores,
+            survivor_ids,
+            "/db/v1/tables/placed/documents/first?consistency=read_index",
+        )
+
+        def verify(receipt):
+            key, count, acknowledged = receipt
+            present = []
+            for voter in survivor_ids:
+                endpoint = restarted[voter]["api_url"]
+                uri = (
+                    endpoint
+                    + f"/db/v1/tables/placed/documents/{key}?consistency=read_index"
+                )
+                deadline = time.monotonic() + 12
+                while (remaining := deadline - time.monotonic()) > 0:
+                    status, body = json_request(uri, "GET", timeout=remaining)
+                    if status != 503:
+                        break
+                    time.sleep(0.05)
+                assert status in (200, 404), (voter, key, status, body)
+                if status == 200:
+                    row = json.loads(body)
+                    assert row["count"] == count, (voter, key, row)
+                    if indexed:
+                        assert row["label"] == mixed_index_label(count), (
+                            voter,
+                            key,
+                            row,
+                        )
+                present.append(status == 200)
+            assert len(set(present)) == 1 and (not acknowledged or all(present)), (
+                key,
+                acknowledged,
+                present,
+            )
+            return acknowledged, present[0]
+
+        with ThreadPoolExecutor(max_workers=min(8, mixed_rows[0])) as pool:
+            recovered = list(pool.map(verify, receipts))
+        print(
+            json.dumps(
+                {
+                    "phase": "public_voter_crash_cold_verification",
+                    "data_backend": "quepaxa" if quepaxa_data else "raft",
+                    "metadata_backend": metadata_backend,
+                    "acknowledged_recovered": sum(ack for ack, _ in recovered),
+                    "unacknowledged_present": sum(
+                        not ack and present for ack, present in recovered
+                    ),
+                    "unacknowledged_absent": sum(
+                        not ack and not present for ack, present in recovered
+                    ),
+                    "cold_voters": len(survivor_ids),
+                }
+            ),
+            flush=True,
+        )
 
     def assert_five_voter_data(stores, shard):
         first = ids[:3]
@@ -4574,6 +4830,9 @@ def assert_initial_placement(
                         assert (
                             status == 201 and json.loads(body)["status"] == "committed"
                         ), (status, body)
+                        if mixed_voter_crash:
+                            assert_public_voter_crash(stores, 100, next(iter(groups)))
+                            return intents
                         peer = stores[101]["api_url"]
                         mixed_keys = []
                         if mixed_rows is not None:
@@ -4736,6 +4995,9 @@ def assert_initial_placement(
                         status,
                         body,
                     )
+                    if mixed_voter_crash:
+                        assert_public_voter_crash(stores, leader, next(iter(groups)))
+                        return intents
                     followers = [i for i in ids if i != leader]
                     follower = followers[0]
                     if mixed_rows is not None:
@@ -5985,6 +6247,11 @@ if __name__ == "__main__":
         help="Measure concurrent durable updates and strong point reads on the placed shard",
     )
     parser.add_argument(
+        "--mixed-voter-crash",
+        action="store_true",
+        help="Kill the initial writer during matched public inserts and strong reads, then verify the cold majority",
+    )
+    parser.add_argument(
         "--mixed-row-lifecycle",
         action="store_true",
         help="Add timed insert/delete pairs with strong reads and cold tombstone verification",
@@ -6132,6 +6399,20 @@ if __name__ == "__main__":
         parser.error(
             "--mixed-catalog-creates requires --mixed-rows and a count from 0 to 64"
         )
+    if args.mixed_voter_crash and (
+        not args.mixed_rows
+        or args.mixed_rows[0] < 2
+        or args.mixed_rows[1] < 4
+        or args.mixed_row_lifecycle
+        or args.mixed_catalog_creates
+        or args.mixed_read_concurrency is not None
+        or args.mixed_read_voters != 1
+        or (args.metadata_backend == "quepaxa") != args.quepaxa_data
+    ):
+        parser.error(
+            "--mixed-voter-crash requires matching backends and --mixed-rows with at least two clients and four iterations. "
+            "It reads through both survivors and does not use catalog creates or row lifecycle options."
+        )
     if args.mixed_row_lifecycle and not args.mixed_rows:
         parser.error("--mixed-row-lifecycle requires --mixed-rows")
     if args.mixed_profile != "custom_schema" and not args.mixed_rows:
@@ -6239,6 +6520,7 @@ if __name__ == "__main__":
                     args.voter_replacement, args.voter_replacement
                 ),
                 data_voters=5 if args.voter_replacement in five_voter_modes else 3,
+                mixed_voter_crash=args.mixed_voter_crash,
                 previous_replacement_metadata_binary=args.replacement_previous_metadata_binary.resolve()
                 if args.replacement_previous_metadata_binary
                 else None,

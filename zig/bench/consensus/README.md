@@ -382,6 +382,48 @@ and DDL were 1,395 ms, 309 ms, and 1,090 ms on Raft and 808 ms, 177 ms,
 and 657 ms on QuePaxa.
 [Per-trial results and executable digests](results/hosted-stack-catalog-load-2026-12-11-macos-arm64.jsonl)
 
+#### Indexed inserts during a data writer crash
+
+Run the same public API workload against either full stack by setting
+`engine` to `raft` or `quepaxa`. Build both server roles with `-Dstrip=true`
+and run from `zig/`.
+
+```sh
+python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
+  --data-binary zig-out/bin/antfly-data \
+  --metadata-backend "$engine" --data-backend "$engine" \
+  --mixed-rows 16 16 --mixed-default-full-text --mixed-voter-crash \
+  --root ".zig-cache/hosted-writer-crash-$engine"
+```
+
+Each client inserts a fresh indexed document through the public batch route
+with `sync_level=write` and follows it with a `read_index` point lookup from a
+surviving voter. After half the writes are acknowledged, the fixture kills the
+initial Raft leader or QuePaxa writer and redirects new requests across both
+surviving gateways. It measures the time from the kill to the first acknowledgement
+for a write dispatched after the kill. The acknowledgement gap starts at the last
+acknowledgement before the kill. It leaves writes with ambiguous outcomes
+unreplayed. After a cold restart, strong reads through both surviving gateways
+must agree on which documents exist and return the expected contents for every
+acknowledged insert.
+
+Four interleaved pairs on December 12, 2026 used the same stripped arm64 macOS
+Debug executables on a shared workstation. Each trial issued 256 inserts and
+256 strong reads. The table reports medians of trial measurements, including
+the p99 measured within each trial. Throughput counts acknowledged writes over
+the entire timed run, including the fault and strong reads.
+[Per-trial results and executable digests](results/hosted-stack-writer-crash-2026-12-12-macos-arm64.jsonl)
+
+| Stack | Acknowledged writes/s | First new acknowledgement | Acknowledgement gap | Acknowledged write p99 | Strong read p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Raft | 40.50 | 3.807 s | 3.807 s | 753 ms | 3.879 s |
+| QuePaxa | 163.07 | 40.2 ms | 40.4 ms | 143 ms | 85.5 ms |
+
+The cold majorities recovered all 1,993 acknowledged writes. They also found
+nine of the 55 writes with unresolved outcomes. Both cold gateways agreed
+on every row. The first new acknowledgement ranged from 3.068 to 4.359 s for
+Raft and 29.0 to 51.6 ms for QuePaxa.
+
 #### Earlier indexed and unindexed trials
 
 One full-stack comparison using local Debug executables ran 400 updates and
