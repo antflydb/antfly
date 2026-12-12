@@ -242,3 +242,18 @@ func TestCatalogPublisherChargesRetryBackoffToPageDeadline(t *testing.T) {
 		}
 	})
 }
+
+func TestCatalogSyncTimeTracksFreshPublication(t *testing.T) {
+	b := Binding{Status: "searchable"}
+	fresh := NewCatalogRecord(b, ProviderGoogleWorkspace, "r1", Permissions{})
+	if fresh.Source.LastSync == 0 {
+		t.Fatal("missing sync timestamp")
+	}
+	b.PublishedRevision = "r1"
+	for _, ts := range []int64{0, 1234} {
+		b.LastSync = ts
+		if NewCatalogRecord(b, ProviderGoogleWorkspace, "r1", Permissions{}).Source.LastSync != ts {
+			t.Fatal("metadata update reset sync timestamp")
+		}
+	}
+}

@@ -194,9 +194,9 @@ class CatalogTests(unittest.TestCase):
             [
                 BINARY,
                 *(
-                    ["--source-catalog", str(self.file_catalog)]
+                    ["--catalog", str(self.file_catalog)]
                     if self.file_catalog
-                    else ["--source-endpoint", self.endpoint]
+                    else ["--url", self.endpoint]
                 ),
                 *flags,
             ],
@@ -206,7 +206,7 @@ class CatalogTests(unittest.TestCase):
         )
 
     def test_listing_reads_the_self_hosted_catalog_snapshot_only(self):
-        result = self.invoke("--source-list", "--json")
+        result = self.invoke("sources", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             [row["id"] for row in json.loads(result.stdout)],
@@ -234,7 +234,7 @@ class CatalogTests(unittest.TestCase):
         )
         for self.file_catalog in (None, path):
             with self.subTest(catalog=self.file_catalog):
-                listing = self.invoke("--source-list", "--json")
+                listing = self.invoke("sources", "--json")
                 self.assertEqual(listing.returncode, 0, listing.stderr)
                 self.assertEqual(
                     [row["id"] for row in json.loads(listing.stdout)],
@@ -242,13 +242,13 @@ class CatalogTests(unittest.TestCase):
                 )
                 result = self.invoke("--source", "all", "--files")
                 self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertIn(b"--source-list", result.stderr)
+                self.assertIn(b"sources", result.stderr)
                 self.assertFalse(self.content_requests)
 
     def test_catalog_output_limit_is_atomic_and_includes_delimiters(self):
         for flags in ([], ["--json"]):
             with self.subTest(flags=flags):
-                args = ["--source-list", *flags]
+                args = ["sources", *flags]
                 full = self.invoke(*args)
                 self.assertEqual(full.returncode, 0, full.stderr)
                 size = len(full.stdout)
@@ -260,6 +260,42 @@ class CatalogTests(unittest.TestCase):
                 self.assertIn(b"OutputBudgetExceeded", limited.stderr)
                 self.assertEqual(limited.stdout, b"")
                 self.assertFalse(self.content_requests)
+
+    def test_standard_connection_and_current_profile(self):
+        home = Path(self.temp.name)
+        env = {
+            "HOME": str(home),
+            "ANTFLY_URL": self.endpoint,
+            "ANTFLY_TOKEN": "table-token",
+        }
+        result = subprocess.run(
+            [BINARY, "sources", "--json"], env=env, capture_output=True, timeout=15
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(json.loads(result.stdout)), len(self.records))
+        root = home / ".config" / "antfly"
+        (root / "profiles").mkdir(parents=True)
+        (root / "current").write_text("demo\n")
+        (root / "profiles" / "demo.json").write_text(
+            json.dumps(
+                {
+                    "url": self.endpoint,
+                    "credential_command": [
+                        sys.executable,
+                        "-c",
+                        'print(\'{"token":"table-token"}\')',
+                    ],
+                }
+            )
+        )
+        result = subprocess.run(
+            [BINARY, "--source", "manuals", "retry budget"],
+            env={"HOME": str(home)},
+            capture_output=True,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"retry budget", result.stdout)
 
     def test_discovers_complete_snapshot_without_cloud_or_file(self):
         result = self.search()
