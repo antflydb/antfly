@@ -107,11 +107,26 @@ fn AdapterFor(comptime Group: type) type {
             return runRequest(void, self, request, quorum, .{self});
         }
 
-        fn quorum(self: *Group) !void {
-            _ = self.readBarrier() catch |err| switch (err) {
-                error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ConfigurationSealed, error.CatalogGenerationChanged, error.CatalogPublicationProofPending => return error.MetadataSnapshotUnavailable,
-                else => return err,
+        fn readAvailabilityError(err: anyerror) anyerror {
+            return switch (err) {
+                error.QuorumUnavailable,
+                error.ReadSlotUnavailable,
+                error.PayloadUnavailable,
+                error.ProposalBudgetExhausted,
+                error.ReadApplyBudgetExhausted,
+                error.ConfigurationSealed,
+                error.CatalogGenerationChanged,
+                error.CatalogPublicationProofPending,
+                error.RecoveryRequired,
+                error.ApplicationRecoveryRequired,
+                error.NoSpaceLeft,
+                => error.MetadataSnapshotUnavailable,
+                else => err,
             };
+        }
+
+        fn quorum(self: *Group) !void {
+            _ = self.readBarrier() catch |err| return readAvailabilityError(err);
         }
 
         fn snapshot(self: *Group, name: ?[]const u8, request: operation.RequestContext, comptime with_definition: bool) !api.CatalogRoutingSnapshot {
@@ -311,10 +326,7 @@ fn AdapterFor(comptime Group: type) type {
                     runRequest(Catalog.ReadCut, self.group, request, Group.readWorkCut, .{ self.group, owner })
                 else
                     runRequest(Catalog.ReadCut, self.group, request, Group.readCut, .{self.group});
-                const observed = read_cut catch |err| switch (err) {
-                    error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ConfigurationSealed, error.CatalogGenerationChanged, error.CatalogPublicationProofPending => return error.MetadataSnapshotUnavailable,
-                    else => return err,
-                };
+                const observed = read_cut catch |err| return readAvailabilityError(err);
                 if (self.pressure_observation_cut) |expected| {
                     if (!std.meta.eql(expected, observed)) return error.MetadataMutationNotApplied;
                 }
@@ -1314,10 +1326,7 @@ fn AdapterFor(comptime Group: type) type {
         };
 
         fn captureCatalog(self: *Group, capture: anytype) !Catalog.ReadCut {
-            return self.captureReadCut(capture) catch |err| switch (err) {
-                error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ConfigurationSealed, error.CatalogGenerationChanged, error.CatalogPublicationProofPending => return error.MetadataSnapshotUnavailable,
-                else => return err,
-            };
+            return self.captureReadCut(capture) catch |err| return readAvailabilityError(err);
         }
 
         fn linearizableAdminSnapshot(raw: *anyopaque, request: operation.RequestContext) !api.AdminSnapshot {

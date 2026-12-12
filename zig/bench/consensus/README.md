@@ -456,6 +456,33 @@ submitted write with an uncertain outcome. The full voter returned HTTP
 majorities recovered the exact identified receipt and row contents. A
 fresh update succeeded with the formerly full voter in the majority.
 
+#### A full disk on a QuePaxa metadata voter
+
+On macOS, use the production metadata binary built with `-Dstrip=true`. The
+fixture mounts the same isolated APFS image for metadata voter 2 and keeps
+its logs outside the image.
+
+```sh
+python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
+  --metadata-backend quepaxa --quepaxa-catalog-disk-full \
+  --root .zig-cache/hosted-catalog-disk-full
+```
+
+The fixture prepares a catalog table creation with a large description,
+stops the third voter, and leaves enough space on voter 2 for small
+background operations. It requires real `NoSpaceLeft` from the consensus
+WAL while voter 1 submits the prepared mutation. The submitting voter must
+report the outcome as unknown. After the failed append fences voter 2,
+both voters reject linearizable snapshots, and the fenced voter reports
+that its own later submission was rejected before proposal.
+
+After recovering the healthy pair, the fixture observes and retries the
+exact prepared command. It frees disk space and cold-restarts a majority
+that includes the formerly full voter. Both voters return the original
+receipt and exact catalog table contents. That majority then commits a
+fresh table creation. Both runs on macOS 27.0.1 completed this sequence
+with the same stripped metadata binary.
+
 #### Earlier indexed and unindexed trials
 
 One full-stack comparison using local Debug executables ran 400 updates and

@@ -15,10 +15,11 @@ from pathlib import Path
 
 
 class MetadataCluster:
-    def __init__(self, binary, root, *, voters=3):
+    def __init__(self, binary, root, *, voters=3, log_dir=None):
         self.binary = binary
         self.root = root
         self.voters = voters
+        self.log_dir = log_dir
         self.processes = {}
         self.logs = {}
         self.cluster = {}
@@ -129,8 +130,12 @@ class MetadataCluster:
             command.extend([flag, str(path)])
         for sock in self.sockets[2 * node - 2 : 2 * node]:
             sock.close()
-        self.logs[node] = home / "process.log"
-        with self.logs[node].open("wb") as log:
+        self.logs[node] = (
+            self.log_dir / f"metadata-{node}-process.log"
+            if self.log_dir is not None
+            else home / "process.log"
+        )
+        with self.logs[node].open("ab" if self.log_dir is not None else "wb") as log:
             self.processes[node] = subprocess.Popen(
                 command,
                 stdout=log,

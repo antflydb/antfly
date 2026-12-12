@@ -2410,9 +2410,9 @@ SCRATCH_VOLUME_BYTES = 256 * 1024 * 1024
 
 
 @contextmanager
-def isolated_full_disk_volume(root):
-    """Mount a bounded scratch filesystem for data voter 100."""
-    home = root / "data-100"
+def isolated_full_disk_volume(home):
+    """Mount a bounded scratch filesystem for one voter."""
+    root = home.parent
     home.mkdir()
     volume = root / "wal-pressure.sparseimage"
     subprocess.run(
@@ -2448,7 +2448,7 @@ def isolated_full_disk_volume(root):
         volume.unlink(missing_ok=True)
 
 
-def exhaust_scratch_volume(home):
+def exhaust_scratch_volume(home, *, reserve=0):
     capacity = shutil.disk_usage(home).total
     if not home.is_mount() or not 0 < capacity <= SCRATCH_VOLUME_BYTES:
         raise RuntimeError("Expected a dedicated 256 MiB scratch filesystem")
@@ -2460,7 +2460,7 @@ def exhaust_scratch_volume(home):
             raise RuntimeError("The filler file opened outside the scratch filesystem")
         for size in (1024 * 1024, 4096):
             chunk = os.urandom(size)
-            while True:
+            while not reserve or shutil.disk_usage(home).free >= reserve + size:
                 try:
                     if out.tell() > capacity:
                         raise RuntimeError(
@@ -5578,6 +5578,209 @@ def exercise(
         assert status == 503, (status, body)
 
 
+def exercise_catalog_disk_full(binary, root):
+    full, writer, stopped = (2, 1, 3)
+    home = root / str(full)
+    snapshot_path = "/internal/v1/catalog/linearizable-snapshot"
+    catalog_path = "/internal/v1/system-catalog"
+    outcome_header = "X-Antfly-Raft-Mutation-Outcome"
+    with (
+        isolated_full_disk_volume(home),
+        MetadataCluster(str(binary), root, log_dir=root) as cluster,
+    ):
+        cluster.credentials.update(
+            ANTFLY_INTERNAL_SERVICE_ROLLOUT_MODE="enforce",
+            ANTFLY_SETTING_AUTHORITY_SECRET=secrets.token_hex(32),
+            ANTFLY_SETTING_AUTHORITY_ISSUER="catalog-disk-pressure-qualification",
+        )
+
+        def start(voters, mode):
+            for voter in voters:
+                cluster.start(voter, mode, catalog=True)
+
+        def prepare(voter, name, description):
+            return read_sql_catalog(
+                voter,
+                {
+                    "sql_catalog_prepare": {
+                        "request": {
+                            "mutation": {
+                                "kind": "table",
+                                "action": "create",
+                                "name": name,
+                            },
+                            "physical_name": f"table:{name}",
+                            "create_table_json": json.dumps(
+                                {"description": description}
+                            ),
+                        },
+                        "nonce": list(os.urandom(16)),
+                    },
+                },
+            )
+
+        def observe(voter, command):
+            mutation = command["mutation"]
+            digest = hashlib.sha256(
+                b"antfly:sql-catalog-command:v1"
+                + json.dumps(command, separators=(",", ":")).encode()
+            ).digest()
+            return read_sql_catalog(
+                voter,
+                {
+                    "sql_catalog_outcome": {
+                        "admission": command["sql_catalog_admission"],
+                        "target": {
+                            key: mutation[key]
+                            for key in (
+                                "kind",
+                                "action",
+                                "database",
+                                "namespace",
+                                "name",
+                                "table_id",
+                            )
+                        },
+                        "expected_revision": command["expected_revision"],
+                        "digest": list(digest),
+                    },
+                },
+            )
+
+        def sql_catalog(voter, query):
+            endpoint = cluster.cluster[str(voter)]["orchestration_url"]
+            return json_response(
+                endpoint + catalog_path,
+                "POST",
+                query,
+                headers={
+                    "X-Antfly-Trusted-Principal": service_token(cluster.credentials),
+                    "X-Antfly-Setting-Grant": setting_grant(
+                        cluster.credentials, query, "admin"
+                    ),
+                    "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
+                    "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                    "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+                },
+                timeout=12,
+            )
+
+        def read_sql_catalog(voter, query):
+            status, body, _ = sql_catalog(voter, query)
+            assert status == 200, (voter, status, body[:300])
+            return json.loads(body)
+
+        def submit(voter, command):
+            deadline = time.monotonic() + 30
+            while True:
+                status, body, headers = sql_catalog(
+                    voter, {"sql_catalog_mutate": command}
+                )
+                if (status, headers.get(outcome_header)) != (503, "not-applied-v1"):
+                    return status, body, headers
+                assert time.monotonic() < deadline, (voter, status, body)
+                time.sleep(0.05)
+
+        def tables(voter):
+            status, body = request(cluster, voter, "POST", snapshot_path, {})
+            assert status == 200, (voter, status, body[:300])
+            return {row["name"]: row for row in json.loads(body)["tables"]}
+
+        def check_table(voter, command, description):
+            target = command["mutation"]
+            row = tables(voter)[target["storage_name"]]
+            assert row["table_id"] == target["table_id"]
+            assert row["description"] == description, "catalog description differs"
+
+        start((full, writer, stopped), "provision")
+        await_ready(cluster, (full, writer, stopped))
+        seed = prepare(writer, "before_pressure", "acknowledged before disk pressure")
+        status, body, _ = submit(writer, seed)
+        assert status == 200, (status, body)
+        seed_receipt = json.loads(body)
+        assert seed_receipt is not None
+        description = base64.b64encode(os.urandom(704 * 1024)).decode()
+        pending = prepare(writer, "during_pressure", description)
+        assert observe(writer, pending) is None
+        cluster.stop(stopped)
+        for voter in (full, writer):
+            assert observe(voter, seed) == seed_receipt
+            check_table(voter, seed, "acknowledged before disk pressure")
+        # Leave room for small background writes while forcing the large
+        # catalog command to fail when the voter appends it.
+        filler = exhaust_scratch_volume(home, reserve=6 * 1024 * 1024)
+        assert cluster.processes[full].poll() is None, cluster.logs[full].read_text()
+
+        offset = cluster.logs[full].stat().st_size
+        status, body, headers = submit(writer, pending)
+        outcome = headers.get(outcome_header)
+        assert (status, outcome) == (503, "unknown-v1"), (
+            status,
+            outcome,
+            body[:300],
+            cluster.processes[full].poll(),
+            shutil.disk_usage(home).free,
+        )
+        with cluster.logs[full].open("rb") as log:
+            log.seek(offset)
+            fault_log = log.read()
+        assert any(
+            b"lsm appendFileAbsolute write failed" in line
+            and b"/wal/" in line
+            and b"err=NoSpaceLeft" in line
+            for line in fault_log.splitlines()
+        ), fault_log
+
+        for voter in (writer, full):
+            status, body = request(cluster, voter, "POST", snapshot_path, {})
+            assert status == 503, (voter, status, body[:300])
+        status, body, headers = submit(full, pending)
+        rejected = headers.get(outcome_header)
+        assert (status, rejected) == (503, "not-proposed-v1"), (status, rejected, body)
+        assert cluster.processes[full].poll() is None
+
+        start((stopped,), "recover")
+        await_ready(cluster, (writer, stopped))
+        recovered = observe(writer, pending)
+        status, body, _ = submit(writer, pending)
+        assert status == 200, (status, body)
+        receipt = json.loads(body)
+        assert receipt is not None
+        assert recovered is None or recovered == receipt
+        assert observe(stopped, pending) == receipt
+        for voter in (writer, stopped):
+            check_table(voter, pending, description)
+
+        for voter in (full, writer, stopped):
+            cluster.stop(voter)
+        filler.unlink()
+        start((full, stopped), "recover")
+        await_ready(cluster, (full, stopped))
+        for voter in (full, stopped):
+            assert observe(voter, seed) == seed_receipt
+            assert observe(voter, pending) == receipt
+            status, body, _ = submit(voter, pending)
+            assert status == 200 and json.loads(body) == receipt, (voter, status, body)
+            check_table(voter, pending, description)
+        fresh = prepare(full, "after_pressure", "committed by the restored majority")
+        status, body, _ = submit(full, fresh)
+        assert status == 200 and json.loads(body) is not None, (status, body)
+        check_table(stopped, fresh, "committed by the restored majority")
+        print(
+            json.dumps(
+                {
+                    "phase": "quepaxa_catalog_disk_full_recovery",
+                    "attempted_mutation": outcome,
+                    "fenced_voter_retry": rejected,
+                    "cold_voters": [full, stopped],
+                    "acknowledged_receipts_recovered": 2,
+                    "fresh_mutation_status": status,
+                }
+            ),
+            flush=True,
+        )
+
+
 def exercise_five_voter_catalog(binary, root):
     first = (1, 2, 3)
     cold = (3, 4, 5)
@@ -5697,7 +5900,7 @@ def exercise_placed(
     **workload,
 ):
     disk = (
-        isolated_full_disk_volume(root)
+        isolated_full_disk_volume(root / "data-100")
         if workload.get("wal_disk_full")
         else nullcontext()
     )
@@ -6483,6 +6686,11 @@ if __name__ == "__main__":
         help="Measure concurrent durable updates and strong point reads on the placed shard",
     )
     parser.add_argument(
+        "--quepaxa-catalog-disk-full",
+        action="store_true",
+        help="Exhaust an isolated macOS disk image mounted for one QuePaxa metadata voter.",
+    )
+    parser.add_argument(
         "--quepaxa-wal-disk-full",
         action="store_true",
         help="Exhaust an isolated macOS disk image mounted for one QuePaxa data voter.",
@@ -6583,6 +6791,21 @@ if __name__ == "__main__":
         or args.voter_rejoin
         or args.voter_replacement
     )
+    if args.quepaxa_catalog_disk_full and (
+        sys.platform != "darwin"
+        or args.root is None
+        or args.metadata_backend != "quepaxa"
+        or args.data_binary is not None
+        or matching_backend_scenario
+        or args.mixed_rows
+        or args.five_voter_catalog
+        or args.restore_coordinator
+        or args.sql_sequence
+    ):
+        parser.error(
+            "--quepaxa-catalog-disk-full requires macOS, an empty --root, and a "
+            "dedicated QuePaxa metadata workload."
+        )
     if args.quepaxa_wal_disk_full and (
         sys.platform != "darwin"
         or args.root is None
@@ -6707,6 +6930,9 @@ if __name__ == "__main__":
         if args.root is not None
         else tempfile.TemporaryDirectory(prefix="quepaxa-catalog-")
     ) as root:
+        if args.quepaxa_catalog_disk_full:
+            exercise_catalog_disk_full(args.binary.resolve(), Path(root))
+            raise SystemExit(0)
         if args.five_voter_data:
             exercise_placed(
                 args.binary.resolve(),

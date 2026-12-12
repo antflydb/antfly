@@ -531,7 +531,9 @@ same request succeeds and a second crash preserves the new decision, vote,
 and payload. The [production data-voter test](../../bench/consensus/README.md#a-full-disk-on-a-quepaxa-data-voter)
 also exercises real disk exhaustion on an isolated macOS filesystem,
 including public error handling and a cold majority with the formerly
-full voter.
+full voter. The [production metadata-voter test](../../bench/consensus/README.md#a-full-disk-on-a-quepaxa-metadata-voter)
+checks real WAL exhaustion, mutation outcome headers, and exact receipt
+and catalog recovery through the cold majority.
 
 The bounded [split placement model](../../specs/tla/QuePaxaSplitPlacement.tla)
 checks the race between split admission and replacement reservation. It also

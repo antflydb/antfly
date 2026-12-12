@@ -1583,6 +1583,7 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
     var placement_cursor: ?u64 = null;
     var placement_at_ms: u64 = 0;
     var last_schema_error: ?anyerror = null;
+    var last_catalog_storage_error: ?anyerror = null;
     var scope_retirement_at_ns: u64 = 0;
     var last_scope_retirement_error: ?anyerror = null;
     var workers: std.Io.Group = .init;
@@ -1633,7 +1634,20 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
         }
         if (now_ns >= relation_at_ns) {
             relation_at_ns = now_ns +| @import("relation_reconciliation_worker.zig").round_interval_ns;
-            const result = server.host.voter.catalog.reconcileRelations(&prefer_relation_gc, now_ns) catch |err| switch (err) {
+            const result = if (server.host.voter.catalog.reconcileRelations(&prefer_relation_gc, now_ns)) |result| ready: {
+                last_catalog_storage_error = null;
+                break :ready result;
+            } else |err| switch (err) {
+                // The local WAL/apply fence remains authoritative. Keep the
+                // listeners available to report loss of catalog authority.
+                error.NoSpaceLeft, error.RecoveryRequired, error.ApplicationRecoveryRequired => deferred: {
+                    if (last_catalog_storage_error == null or last_catalog_storage_error.? != err) {
+                        std.log.warn("QuePaxa relation catalog reconciliation deferred err={s}", .{@errorName(err)});
+                        last_catalog_storage_error = err;
+                    }
+                    relation_at_ns = now_ns +| std.time.ns_per_s;
+                    break :deferred .working;
+                },
                 error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ApplyBudgetExhausted, error.CatalogGenerationChanged, error.CatalogPublicationProofPending, error.ResourceTemporarilyUnavailable => .working,
                 else => return supervisor.fail("metadata", "quepaxa-relation-catalog", err),
             };
@@ -1646,7 +1660,7 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
                 // A hidden placement requires every metadata voter to advertise
                 // the decoder. A missing voter delays placement without taking
                 // the serving quorum down.
-                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.CatalogGenerationChanged, error.CatalogPublicationProofPending, error.ApplicationDecoderUnavailable => null,
+                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.CatalogGenerationChanged, error.CatalogPublicationProofPending, error.ApplicationDecoderUnavailable, error.NoSpaceLeft, error.RecoveryRequired, error.ApplicationRecoveryRequired => null,
                 else => return supervisor.fail("metadata", "quepaxa-initial-placement", err),
             };
         }
