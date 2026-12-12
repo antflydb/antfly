@@ -903,7 +903,7 @@ def test_distributed_sql_schema_evolution_survives_cold_majority(
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
 )
-def test_distributed_sql_rewrite_donor_reads_require_current_work_and_quorum(
+def test_distributed_sql_rewrite_donor_requires_current_work_and_quorum(
     three_by_three_backup_cluster,
 ):
     cluster = three_by_three_backup_cluster
@@ -1059,6 +1059,41 @@ def test_distributed_sql_rewrite_donor_reads_require_current_work_and_quorum(
         forged = token[:-1] + bytes([token[-1] ^ 1])
         invalid = fetch(owner_index, placement, forged, donor_status, bound)
         assert invalid.status_code == 409, invalid.text
+
+        def admit(index, placement, token, *, authenticate=True):
+            headers = internal_service_headers() if authenticate else {}
+            headers["X-Antfly-Online-Merge-Remaining-Ms"] = "5000"
+            return session.post(
+                cluster.data_urls[index]
+                + f"/internal/v1/groups/{group}/tables/{quote(table['name'], safe='')}/quepaxa/online-merge-write",
+                headers=headers,
+                json={
+                    "owner": {"placement": placement, "token": list(token)},
+                    "rewrite": {
+                        "scope": bound,
+                        "worker": {
+                            "group": placement["metadata_group"],
+                            "node": 1,
+                            "generation": 1,
+                            "incarnation": placement["metadata_incarnation"],
+                            "engine": "quepaxa",
+                        },
+                    },
+                    "batch_json": json.dumps(
+                        {
+                            "_merge_checkpoint": {"kind": "online_source_v4"},
+                            "_online_source": {"admit": {"scope": bound}},
+                        }
+                    ),
+                },
+                timeout=8,
+            )
+
+        unsigned_write = admit(owner_index, placement, token, authenticate=False)
+        assert unsigned_write.status_code in (401, 403), unsigned_write.text
+        # The work assignment is current, but no metadata plan owns this scope.
+        unplanned = admit(owner_index, placement, token)
+        assert unplanned.status_code == 409, unplanned.text
 
         observed = fetch(owner_index, placement, token, donor_status, bound)
         assert observed.ok, observed.text

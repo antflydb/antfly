@@ -5285,7 +5285,7 @@ pub const ApiHttpClient = struct {
             400, 413 => error.InvalidOnlineMergeCommand,
             401, 403 => error.Forbidden,
             408 => error.Canceled,
-            409 => error.OnlineMergeReceiptMismatch,
+            409 => if (request.rewrite != null) error.RestoreStagingScopeChanged else error.OnlineMergeReceiptMismatch,
             504 => error.Timeout,
             503 => error.GroupLeaderUnavailable,
             else => error.UnexpectedHttpStatus,

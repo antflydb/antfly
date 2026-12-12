@@ -2035,6 +2035,8 @@ pub const RewriteDonorAuthority = struct {
     worker: @import("antfly_local_sources").api_operation.GroupWorkToken,
     placement_version: u64,
     action: Action,
+    handoff_plan_digest: ?Digest = null,
+    handoff_seal: ?@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.GenerationHandoffSeal = null,
 
     pub const Action = enum {
         admit,
@@ -2087,6 +2089,8 @@ pub const RewriteDonorAuthority = struct {
 
     fn validate(self: RewriteDonorAuthority, plan_id: Id) !void {
         try self.scope.validate();
+        if ((self.handoff_plan_digest != null and self.action != .begin_fence) or
+            (self.handoff_seal != null) != (self.action == .seal_handoff)) return error.InvalidArgument;
         const fence = self.scope.fence;
         if (fence.role != .rewrite_source or self.scope.authority != .raft or
             fence.transition_id != std.mem.readInt(u64, plan_id[0..8], .little) or
@@ -2102,7 +2106,23 @@ pub const RewriteDonorAuthority = struct {
         for (job.plan.targets) |target| {
             if (target.rewrite == null or target.source_table_id != self.scope.fence.namespace.table_id) continue;
             for (target.rewrite_sources) |scope| {
-                if (std.meta.eql(scope, self.scope)) return;
+                if (!std.meta.eql(scope, self.scope)) continue;
+                if (self.action == .begin_fence) {
+                    const expected: ?Digest = if (target.generation_handoffs.len != 0) job.plan_digest else null;
+                    if (!std.meta.eql(expected, self.handoff_plan_digest)) return error.RestoreStagingScopeChanged;
+                }
+                if (self.handoff_seal) |seal| {
+                    const handoff = for (target.generation_handoffs) |entry| {
+                        if (entry.source_namespace.eql(scope.fence.namespace)) break entry;
+                    } else return error.RestoreStagingScopeChanged;
+                    if (!std.meta.eql(seal, @TypeOf(seal){
+                        .plan_digest = job.plan_digest,
+                        .admissions_digest = handoff.admissions_digest,
+                        .retired_digest = handoff.retired_digest,
+                        .retired_count = handoff.retired_count,
+                    })) return error.RestoreStagingScopeChanged;
+                }
+                return;
             }
         }
         return error.RestoreStagingScopeChanged;

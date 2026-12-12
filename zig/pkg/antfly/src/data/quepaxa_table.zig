@@ -296,7 +296,7 @@ pub const TableHost = struct {
         ptr: *anyopaque,
         acquire: *const fn (*anyopaque, types.CancellationToken, WorkMode) anyerror!WorkToken,
         claim: *const fn (*anyopaque, u64, types.CancellationToken) anyerror!WorkToken,
-        batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, WorkToken, ?*types.OrderedApplyReceipt, ?*const merge_write.Admission) anyerror!void,
+        batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, WorkToken, ?*types.OrderedApplyReceipt, ?*const merge_write.OrderedAdmission) anyerror!void,
         observe_split: *const fn (*anyopaque, std.mem.Allocator) anyerror!projection_wire.SplitControlObservation,
         observe_merge: *const fn (*anyopaque, std.mem.Allocator, []const u8, WorkToken, operation.RequestContext, bool, ?u16, bool) anyerror!MergeReadCut,
         release_merge: *const fn (*anyopaque, std.mem.Allocator, []const u8, types.BatchRequest, WorkToken, merge_write.Admission, operation.RequestContext) anyerror!void,
@@ -537,10 +537,10 @@ pub const TableHost = struct {
         try entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token, receipt, null);
     }
 
-    pub fn batchOwnedMerge(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken, merge: merge_write.Admission) !void {
+    pub fn batchOwnedTopology(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken, control: merge_write.OrderedAdmission) !void {
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.TableNotMounted;
         defer self.release(entry);
-        return entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token, null, &merge);
+        return entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token, null, &control);
     }
 
     /// Submit an identified document batch through the mounted shard's normal
@@ -1003,10 +1003,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return self.claimWork(expected_generation, cancellation);
         }
 
-        fn batchMountedWork(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken, receipt: ?*types.OrderedApplyReceipt, merge: ?*const merge_write.Admission) !void {
+        fn batchMountedWork(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken, receipt: ?*types.OrderedApplyReceipt, control: ?*const merge_write.OrderedAdmission) !void {
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (req.sync_level == .propose) return error.ApplicationResultsUnavailable;
-            try self.batchRouted(a, fence, table, req, cancellation, token, receipt, false, null, merge);
+            try self.batchRouted(a, fence, table, req, cancellation, token, receipt, false, null, control);
         }
 
         fn releaseMountedMerge(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8, req: types.BatchRequest, token: WorkToken, merge: merge_write.Admission, context: operation.RequestContext) !void {
@@ -1667,7 +1667,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return self.batchRouted(a, fence, table, .{ .relational_topology = command }, cancellation, null, null, true, null, null);
         }
 
-        fn batchRouted(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, work_token: ?WorkToken, proposal_receipt: ?*types.OrderedApplyReceipt, parent_generation: bool, identity: ?RequestIdentity, merge: ?*const merge_write.Admission) !void {
+        fn batchRouted(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, work_token: ?WorkToken, proposal_receipt: ?*types.OrderedApplyReceipt, parent_generation: bool, identity: ?RequestIdentity, private_control: ?*const merge_write.OrderedAdmission) !void {
             if (!self.publicServing()) return error.UnsupportedTableCommand;
             // Public ingress attaches this local callback even to an ordinary
             // insert. This profile admits no prepared seed packets to report.
@@ -1679,11 +1679,26 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 fence.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
                 !std.mem.eql(u8, self.binding.table, table)) return error.TopologyChanged;
-            if (merge) |private| {
-                if (self.split_authority == null or self.binding.native_first or self.binding.fk_reservation != null or
+            if (private_control) |private| {
+                if (self.binding.native_first or self.binding.fk_reservation != null or
                     self.binding.restore_binding != null or work_token == null or proposal_receipt != null or identity != null or
                     fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.UnsupportedTableCommand;
-                try merge_write.validate(req, private.state, group);
+                switch (private.*) {
+                    .merge => |merge| {
+                        if (self.split_authority == null) return error.UnsupportedTableCommand;
+                        try merge_write.validate(req, merge.state, group);
+                    },
+                    .rewrite => |rewrite| {
+                        const donor = rewrite.input.rewrite_donor orelse return error.InvalidOnlineMergeCommand;
+                        const expected = fence.route.identity_namespace;
+                        if (rewrite.input.node_id != self.peer.log.config.node or rewrite.input.owner_group != group or
+                            !donor.scope.fence.namespace.eql(.{
+                                .table_id = expected.table_id,
+                                .shard_id = expected.shard_id,
+                                .range_id = expected.range_id,
+                            })) return error.IdentityNamespaceMismatch;
+                    },
+                }
             } else if (req.split_transition) |command| {
                 if (self.split_authority == null or self.binding.native_first or self.binding.fk_reservation != null or
                     self.binding.restore_binding != null or work_token == null or proposal_receipt != null or identity != null or
@@ -1748,7 +1763,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 }
             } else try requireRows(req);
             const minimum = try requiredBatchProtocol(a, req);
-            const required_protocol = if (merge != null) @max(row_protocol, minimum) else writeProtocol(req, minimum);
+            const required_protocol = if (private_control != null) @max(row_protocol, minimum) else writeProtocol(req, minimum);
             if (required_protocol > decoder_version or minimum > required_protocol)
                 return error.UnsupportedRaftBatchProtocolVersion;
             if (req.sync_level != .propose and !self.sink.supportsCommandResults()) return error.ApplicationResultsUnavailable;
@@ -1761,7 +1776,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const quorum = ConsensusWait{ .io = self.peer.io, .clock = clock, .cancellation = cancellation };
 
             {
-                var waiter: WriteQueue.Waiter = .{ .work = .{ .req = req, .fence = fence, .deadline = deadline, .quorum = quorum, .work_token = work_token, .proposal_receipt = proposal_receipt, .identity = identity, .merge = merge } };
+                var waiter: WriteQueue.Waiter = .{ .work = .{ .req = req, .fence = fence, .deadline = deadline, .quorum = quorum, .work_token = work_token, .proposal_receipt = proposal_receipt, .identity = identity, .control = private_control } };
                 if (!try self.write_queue.acquire(&waiter)) return;
                 defer self.write_queue.release(self.peer.io);
                 try self.submitQueuedRows(a, table, waiter.work);
@@ -1909,8 +1924,20 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     defer admission.deinit();
                     var routing = (try catalog.authoritativeTableRoutingSnapshot(a, source.catalog, table, deadline)) orelse return error.TopologyChanged;
                     defer routing.deinit(a);
-                    try self.checkRouting(a, table, fence, &routing, req, shared, work.merge != null, work.history_control != null);
-                    if (work.merge) |private| try self.checkMergeAuthority(fence, &routing, req, private, deadline, cancellation);
+                    const online_merge = if (work.control) |private| private.* == .merge else false;
+                    try self.checkRouting(a, table, fence, &routing, req, shared, online_merge, work.history_control != null);
+                    if (work.control) |private| switch (private.*) {
+                        .merge => |*merge| try self.checkMergeAuthority(fence, &routing, req, merge, deadline, cancellation),
+                        .rewrite => |rewrite| {
+                            var proof = try rewrite.source.getRestoreStagingAuthority(a, rewrite.input, .{
+                                .deadline_ns = deadline,
+                                .deadline_io = source.catalog.budget(null).io,
+                                .cancellation = cancellation,
+                            });
+                            defer proof.deinit(a);
+                            try proof.validate(rewrite.input);
+                        },
+                    };
                     var owner = try self.preflightRows(a, req, fence, routing.snapshot.value, deadline, cancellation, work.history_control == null);
                     defer if (owner) |*value| value.deinit(a);
                     if (work.identity) |identity| {
@@ -1951,7 +1978,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     if (active < row_protocol or active > decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
                     const required = if (work.history_control) |control|
                         @max(row_protocol, history_entry.requiredProtocol(control.command))
-                    else if (work.merge != null)
+                    else if (work.control != null)
                         @max(row_protocol, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req))
                     else if (local.api_internal_batch.requiresCompletionProtocol(req))
                         writeProtocol(req, try requiredBatchProtocol(a, req))
@@ -1970,7 +1997,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                             if (split_control.state != null) return error.TopologyChanged;
                             try self.requireFinalizedSourceRange(temp, &routing, split_control);
                         }
-                        if (work.merge == null) {
+                        if (!online_merge) {
                             if (try projection.currentMergeSourceState(temp, group)) |donor|
                                 if (donor.phase != .rolled_back) return error.TopologyChanged;
                             if (try projection.currentMergeReceiverState(temp, group)) |receiver|
@@ -2547,7 +2574,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const current = routing.fenceForRoute(fence.route);
             if (current.table_id != fence.table_id or current.metadata_group_id != fence.metadata_group_id or
                 !std.meta.eql(current.metadata_incarnation, fence.metadata_incarnation) or current.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
-            if (history_control or req.activate_range_tracking or artifactNamespace(req) != null or req.transaction != null or req.relational_topology != null or req.sql_lock != null or req.row_policy_publication != null) {
+            if (history_control or req.activate_range_tracking or artifactNamespace(req) != null or req.transaction != null or req.relational_topology != null or (!online_merge and req.online_source != null) or req.sql_lock != null or req.row_policy_publication != null) {
                 for (routing.ranges) |range| {
                     if (range.group_id == group and std.meta.eql(routing.routeForRange(range), fence.route)) break;
                 } else return error.TopologyChanged;
@@ -2697,7 +2724,7 @@ const QueuedRows = struct {
     work_token: ?WorkToken = null,
     proposal_receipt: ?*types.OrderedApplyReceipt = null,
     identity: ?RequestIdentity = null,
-    merge: ?*const merge_write.Admission = null,
+    control: ?*const merge_write.OrderedAdmission = null,
     history_control: ?struct { command: HistoryCommand, receipt: *?types.OrderedApplyReceipt } = null,
 
     fn singleKey(self: QueuedRows) ?[]const u8 {

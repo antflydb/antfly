@@ -3600,8 +3600,8 @@ pub const AntflyApiHandler = struct {
             return textResponse(ctx, 400, "invalid online merge command");
         defer request.deinit();
         port.apply(port.ptr, ctx.allocator, params.group_id, params.table_name, request.value, operationContext(ctx, null)) catch |err| return switch (err) {
-            error.InvalidOnlineMergeCommand, error.InvalidBatchRequest, error.InvalidOnlineMergeState => textResponse(ctx, 400, "invalid online merge command"),
-            error.ShardWorkChanged, error.TopologyChanged, error.OnlineMergeRevisionChanged, error.OnlineMergeReceiptMismatch, error.IdentityNamespaceMismatch => textResponse(ctx, 409, "online merge authority changed"),
+            error.InvalidOnlineMergeCommand, error.InvalidBatchRequest, error.InvalidOnlineMergeState, error.InvalidOnlineSourceCommand, error.InvalidArgument => textResponse(ctx, 400, "invalid online merge command"),
+            error.ShardWorkChanged, error.TopologyChanged, error.OnlineMergeRevisionChanged, error.OnlineMergeReceiptMismatch, error.IdentityNamespaceMismatch, error.RestoreStagingScopeChanged, error.OnlineSourceScopeChanged => textResponse(ctx, 409, "online topology authority changed"),
             error.Canceled, error.Cancelled => textResponse(ctx, 408, "online merge command canceled"),
             error.Timeout, error.DeadlineExceeded => textResponse(ctx, 504, "online merge command timed out"),
             else => textResponse(ctx, 503, "online merge command outcome pending"),

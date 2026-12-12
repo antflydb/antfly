@@ -3015,6 +3015,30 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     try importing_donor.requireImportCheckpoint(tmp, try std.json.Stringify.valueAlloc(tmp, checkpoint, .{}), donor_id);
     checkpoint.staging_attempt_id += 1;
     try std.testing.expectError(error.RestoreStagingScopeChanged, importing_donor.requireImportCheckpoint(tmp, try std.json.Stringify.valueAlloc(tmp, checkpoint, .{}), donor_id));
+    // Exercise the exact topology payload checks on the existing durable
+    // plan independently of the worker checkpoint and phase transition.
+    var retained_donor = (try survivor.store.loadRestoreStaging(tmp, group, donor_id)) orelse return error.RestoreAuthorityFixtureNotAdmitted;
+    defer retained_donor.deinit();
+    var cutover_donor = retained_donor.value;
+    cutover_donor.state = .cutover;
+    try std.testing.expectError(error.RestoreStagingScopeChanged, importing_donor.requireJob(cutover_donor, donor_id));
+    importing_donor.handoff_plan_digest = cutover_donor.plan_digest;
+    try importing_donor.requireJob(cutover_donor, donor_id);
+    importing_donor.handoff_plan_digest.?[0] ^= 1;
+    try std.testing.expectError(error.RestoreStagingScopeChanged, importing_donor.requireJob(cutover_donor, donor_id));
+
+    var sealing_donor = donor_authority.rewrite_donor.?;
+    sealing_donor.action = .seal_handoff;
+    const handoff = cutover_donor.plan.targets[0].generation_handoffs[0];
+    sealing_donor.handoff_seal = .{
+        .plan_digest = cutover_donor.plan_digest,
+        .admissions_digest = handoff.admissions_digest,
+        .retired_digest = handoff.retired_digest,
+        .retired_count = handoff.retired_count,
+    };
+    try sealing_donor.requireJob(cutover_donor, donor_id);
+    sealing_donor.handoff_seal.?.retired_count += 1;
+    try std.testing.expectError(error.RestoreStagingScopeChanged, sealing_donor.requireJob(cutover_donor, donor_id));
     const cancel_draft = try std.json.Stringify.valueAlloc(tmp, .{
         .id = donor_id,
         .action = "begin_cancel",

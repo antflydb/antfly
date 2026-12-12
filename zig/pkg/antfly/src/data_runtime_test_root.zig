@@ -1924,6 +1924,19 @@ test "QuePaxa online merge reopens a retained donor and fences release" {
     try scenario.await(io);
 }
 
+test "QuePaxa rewrite donor writes require both current work assignments" {
+    const a = std.testing.allocator;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{dir.sub_path});
+    defer a.free(root);
+    var worker = std.Io.Threaded.init(a, .{ .stack_size = 32 * 1024 * 1024 });
+    defer worker.deinit();
+    const io = worker.io();
+    var scenario = try io.concurrent(QuePaxaWorkHandoff.runRewriteDonor, .{ io, dir.dir, root });
+    try scenario.await(io);
+}
+
 test "QuePaxa split destination voters keep data private across reopen" {
     const a = std.testing.allocator;
     var dir = std.testing.tmpDir(.{});
@@ -3090,6 +3103,188 @@ const QuePaxaWorkHandoff = struct {
         try survivor.run();
         const repeated = try survivor.server.historyPublicationPort().read(a, fences[0], binding.table, publication, .{});
         try std.testing.expectEqualDeep(coordinator_result.publication, repeated.publication);
+    }
+
+    fn runRewriteDonor(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {
+        const wire = @import("replication/online_merge_write.zig");
+        const merge_io = @import("api/online_merge_io.zig").contract;
+        const staging = @import("metadata/restore_staging.zig");
+        const operation = app.public_api.operation;
+        const Fixtures = struct {
+            const target_group = group + 1;
+            const target_table = binding.table_id + 1;
+            const transition = 99;
+            const worker: operation.GroupWorkToken = .{
+                .group = binding.metadata_group,
+                .node = 11,
+                .generation = 2,
+                .incarnation = binding.metadata_incarnation,
+                .engine = .quepaxa,
+            };
+            const Authority = struct {
+                scope: @FieldType(wire.Rewrite, "scope"),
+                state: staging.State = .preparing_sources,
+                calls: usize = 0,
+
+                fn status(_: *anyopaque) !app.metadata_api.MetadataStatus {
+                    return .{ .metadata_group_id = worker.group, .metadata_incarnation = worker.incarnation, .metadata_epoch = 17, .metrics = .{} };
+                }
+
+                fn get(ptr: *anyopaque, _: std.mem.Allocator, input: staging.AuthorityRequest, context: operation.RequestContext) !staging.AuthorityResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try context.ensureActive();
+                    self.calls += 1;
+                    const proof = input.rewrite_donor orelse return error.TestUnexpectedResult;
+                    try std.testing.expectEqual(self.scope, proof.scope);
+                    try std.testing.expectEqual(1, proof.placement_version);
+                    try std.testing.expectEqual(try staging.idForAttempt(transition, 1), input.plan_id);
+                    try std.testing.expectEqual(group, input.owner_group);
+                    if (!std.meta.eql(proof.worker, worker) or !proof.action.allows(self.state))
+                        return error.RestoreStagingScopeChanged;
+                    return .{
+                        .node_id = input.node_id,
+                        .plan_id = input.plan_id,
+                        .metadata_group_id = worker.group,
+                        .metadata_incarnation = worker.incarnation,
+                        .metadata_epoch = 17,
+                        .progress = .{ .state = self.state },
+                    };
+                }
+            };
+
+            fn apply(server: *runtime.DataServer, req: app.db.types.BatchRequest, assignment: @FieldType(wire.Request, "owner"), rewrite: wire.Rewrite) !void {
+                const body = try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(a, req);
+                defer a.free(body);
+                const port = server.onlineMergeWritePort();
+                const outgoing: wire.Request = .{ .owner = assignment, .rewrite = rewrite, .batch_json = body };
+                const encoded = try std.json.Stringify.valueAlloc(a, outgoing, .{});
+                defer a.free(encoded);
+                const incoming = try std.json.parseFromSlice(wire.Request, a, encoded, .{});
+                defer incoming.deinit();
+                return port.apply(port.ptr, a, group, binding.table, incoming.value, .{});
+            }
+        };
+        var tables = [_]app.metadata.table_manager.TableRecord{.{
+            .table_id = binding.table_id,
+            .name = binding.table,
+            .placement_role = "data",
+            .schema_json = "{\"version\":1,\"default_type\":\"row\",\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\"}}}}",
+        }};
+        var ranges = [_]app.metadata.table_manager.RangeRecord{.{ .group_id = group, .range_id = group, .table_id = binding.table_id, .start_key = "" }};
+        var catalog_fixture = Catalog{ .snapshot = .{
+            .status = .{ .metadata_group_id = binding.metadata_group, .metadata_incarnation = binding.metadata_incarnation, .metadata_epoch = 17, .metrics = .{} },
+            .tables = &tables,
+            .ranges = &ranges,
+            .stores = &.{},
+            .placement_intents = &.{},
+            .split_transitions = &.{},
+            .merge_transitions = &.{},
+        } };
+        const catalog = catalog_fixture.source();
+        var network = Network{ .router = .{ .alloc = a, .io = io } };
+        defer network.router.deinit();
+        var voters: [3]Voter = undefined;
+        var opened: usize = 0;
+        defer for (voters[0..opened]) |*voter| voter.deinit();
+        for (&voters, 0..) |*voter, index| {
+            try voter.initScoped(io, dir, root, &network, catalog, index, null, catalog_fixture.splitAuthority());
+            opened += 1;
+        }
+        var first: Dispatcher = undefined;
+        try first.init(io, &voters[0], catalog);
+        defer first.deinit();
+        first.server.kernel_owner_source = voters[0].bound.owner;
+        defer first.server.kernel_owner_source = null;
+        const claim = try voters[0].table_host.claimWork(group, 0, .none);
+        const placement: @import("replication/shard_work_routing.zig").Request = .{
+            .metadata_group = binding.metadata_group,
+            .metadata_incarnation = binding.metadata_incarnation,
+            .table_id = binding.table_id,
+            .node = members[0].node_id,
+            .placement_version = 1,
+        };
+        const assignment: @FieldType(wire.Request, "owner") = .{ .placement = placement, .token = claim.encode() };
+        var routes = (try app.public_api.table_catalog.authoritativeTableRoutingSnapshot(a, catalog, binding.table, null)) orelse return error.TableNotFound;
+        defer routes.deinit(a);
+        const fence = routes.fenceForRoute(routes.resolveRouteForKey("doc:a").?);
+        try voters[0].table_host.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, .{
+            .writes = &.{.{ .key = "doc:a", .value = "{}" }},
+        }, .none);
+        var scope: @FieldType(wire.Rewrite, "scope") = .{
+            .fence = .{
+                .role = .rewrite_source,
+                .transition_id = Fixtures.transition,
+                .owner_group_id = group,
+                .peer_group_id = Fixtures.target_group,
+                .namespace = .{ .table_id = binding.table_id, .shard_id = group, .range_id = group },
+                .attempt = 0,
+                .admission_epoch = 0,
+                .catalog_digest = @splat(0),
+            },
+            .receiver_namespace = .{ .table_id = Fixtures.target_table, .shard_id = Fixtures.target_group, .range_id = Fixtures.target_group },
+            .consumer_epoch = 0,
+            .copy_attempt = .{ .donor_term = 0, .sequence = 0 },
+        };
+        const reader = first.server.onlineMergeReadPort();
+        const facts_json = try reader.execute(a, group, binding.table, .{ .scope = scope, .operation = .{ .admission = .donor } }, assignment, .{});
+        defer a.free(facts_json);
+        const facts = try std.json.parseFromSlice(merge_io.AdmissionFacts, a, facts_json, .{});
+        defer facts.deinit();
+        try std.testing.expect(facts.value.eligible);
+        scope.fence.attempt = 1;
+        scope.fence.admission_epoch = facts.value.next_topology_epoch;
+        scope.fence.catalog_digest = facts.value.catalog_digest;
+        scope.consumer_epoch = facts.value.next_consumer_epoch;
+        scope.copy_attempt = .{ .donor_term = facts.value.donor_term, .sequence = facts.value.next_copy_sequence };
+
+        var authority: Fixtures.Authority = .{ .scope = scope };
+        const source: @import("api/http_server.zig").StatusSource = .{
+            .ptr = &authority,
+            .vtable = &.{ .status = Fixtures.Authority.status, .get_restore_staging_authority = Fixtures.Authority.get },
+        };
+        first.server.status_source = source;
+        const current: wire.Rewrite = .{ .scope = scope, .worker = Fixtures.worker };
+        var stale = current;
+        stale.worker.generation -= 1;
+        const admit: app.db.types.BatchRequest = .{ .online_source = .{ .admit = .{ .scope = scope } } };
+        try std.testing.expectError(error.RestoreStagingScopeChanged, Fixtures.apply(&first.server, admit, assignment, stale));
+        var mixed = admit;
+        mixed.deletes = &.{"doc:a"};
+        try std.testing.expectError(error.InvalidOnlineMergeCommand, current.authority(mixed, placement, group));
+        const missing_json = try reader.execute(a, group, binding.table, .{ .scope = scope, .operation = .{ .status = .donor } }, assignment, .{});
+        defer a.free(missing_json);
+        const missing = try std.json.parseFromSlice(merge_io.SourceStatus, a, missing_json, .{});
+        defer missing.deinit();
+        try std.testing.expect(missing.value.progress == null);
+        try Fixtures.apply(&first.server, admit, assignment, current);
+        const certificate = try voters[0].bound.owner.prepareOnlineSourcePublication(a, group, binding.table, scope, .{});
+        const publish: app.db.types.BatchRequest = .{ .online_source = .{ .publish_certificate = .{ .scope = scope, .certificate = certificate } } };
+        try Fixtures.apply(&first.server, publish, assignment, current);
+
+        var next: Dispatcher = undefined;
+        try next.init(io, &voters[1], catalog);
+        defer next.deinit();
+        next.server.kernel_owner_source = voters[1].bound.owner;
+        defer next.server.kernel_owner_source = null;
+        next.server.status_source = source;
+        const new_work = try voters[1].table_host.claimWork(group, claim.generation, .none);
+        var new_assignment = assignment;
+        new_assignment.placement.node = members[1].node_id;
+        new_assignment.token = new_work.encode();
+        const begin: app.db.types.BatchRequest = .{ .relational_topology = .{ .fence = scope.fence, .action = .begin } };
+        const calls = authority.calls;
+        try std.testing.expectError(error.ShardWorkChanged, Fixtures.apply(&first.server, begin, assignment, current));
+        try std.testing.expectEqual(calls, authority.calls);
+        try std.testing.expectError(error.RestoreStagingScopeChanged, Fixtures.apply(&next.server, begin, new_assignment, current));
+        authority.state = .importing;
+        try Fixtures.apply(&next.server, begin, new_assignment, current);
+        try Fixtures.apply(&next.server, .{ .online_source = .{ .final_fence = .{ .scope = scope, .expected_sequence = certificate.cut.retained_start } } }, new_assignment, current);
+        const frozen_json = try next.server.onlineMergeReadPort().execute(a, group, binding.table, .{ .scope = scope, .operation = .{ .status = .donor } }, new_assignment, .{});
+        defer a.free(frozen_json);
+        const frozen = try std.json.parseFromSlice(merge_io.SourceStatus, a, frozen_json, .{});
+        defer frozen.deinit();
+        try std.testing.expectEqual(.fenced, frozen.value.progress.?.phase);
+        try voters[1].expectRowInGroup(io, group, "doc:a", "{}");
     }
 
     fn runRetainedMergeDonor(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {

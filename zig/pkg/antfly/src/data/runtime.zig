@@ -9745,13 +9745,23 @@ pub const DataServer = struct {
             else => return error.InvalidOnlineMergeCommand,
         };
         defer parsed.deinit(alloc);
-        const admission: @import("../replication/online_merge_write.zig").Admission = .{
-            .state = request.expected,
-            .cancel = request.cancel,
-            .placement = request.owner.placement,
+        const wire = @import("../replication/online_merge_write.zig");
+        const control: wire.OrderedAdmission = if (request.rewrite) |rewrite| blk: {
+            if (request.expected != null or request.cancel) return error.InvalidOnlineMergeCommand;
+            break :blk .{ .rewrite = .{
+                .input = try rewrite.authority(parsed.req, request.owner.placement, group),
+                .source = self.status_source,
+            } };
+        } else blk: {
+            const admission: wire.Admission = .{
+                .state = request.expected orelse return error.InvalidOnlineMergeCommand,
+                .cancel = request.cancel,
+                .placement = request.owner.placement,
+            };
+            if (request.owner.placement.retained_merge != null)
+                return mounted.releaseOnlineMerge(alloc, table, parsed.req, token, admission, context);
+            break :blk .{ .merge = admission };
         };
-        if (request.owner.placement.retained_merge != null)
-            return mounted.releaseOnlineMerge(alloc, table, parsed.req, token, admission, context);
         const source = self.write_source.catalog;
         var budget = source.budget(context.deadline_ns);
         budget.io = context.deadline_io;
@@ -9760,7 +9770,7 @@ pub const DataServer = struct {
         fence.admission_deadline_ns = context.deadline_ns;
         fence.admission_deadline_io = context.deadline_io;
         fence.admission_cancellation = context.cancellation;
-        return mounted.batchOwnedMerge(alloc, fence, table, parsed.req, context.cancellation, token, admission);
+        return mounted.batchOwnedTopology(alloc, fence, table, parsed.req, context.cancellation, token, control);
     }
 
     fn availableShardWork(self: *DataServer, mounted: *@import("quepaxa_table.zig").TableHost, group: u64) !@import("quepaxa_table.zig").WorkToken {
