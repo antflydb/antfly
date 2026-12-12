@@ -431,3 +431,16 @@ def test_wait_for_recall_index_does_not_poll_after_deadline(monkeypatch):
         memory.wait_for_recall_index("notes", timeout=0.25, poll_interval=1)
     assert calls == [0.0]
     assert now == 0.25
+
+
+def test_memory_generated_models_preserve_positional_arguments():
+    from antfly.client_generated.models import MemoryAssertion, MemoryAssertionKind, MemoryEvidence
+    from antfly.client_generated.types import UNSET
+
+    evidence = MemoryEvidence("e", "source", "version", "body")
+    assert evidence.source_id == "source"
+    assert evidence.text == "body"
+    assert evidence.metadata is UNSET
+    assertion = MemoryAssertion("a", "s", "p", "v", "statement", [], MemoryAssertionKind.SEMANTIC, "scope")
+    assert assertion.scope == "scope"
+    assert assertion.metadata is UNSET

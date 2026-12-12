@@ -17,6 +17,7 @@ package oapi
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
 	"os"
@@ -58,5 +59,24 @@ func TestGeneratedMemoryReadsDecodeNativeServiceResponses(t *testing.T) {
 	detail := details.JSON200
 	if detail == nil || detail.Proposal.Id != proposals.JSON200.Items[0].Id || detail.Inputs.Actor != "codex/consolidation" || detail.Inputs.Entities[0].Revision != 3 || detail.StaleConfiguration || detail.Reason != nil {
 		t.Fatalf("proposal response lost its review inputs: %#v", detail)
+	}
+}
+
+func TestMemoryRecallIndexAvailability(t *testing.T) {
+	for _, tc := range []struct {
+		body      string
+		available bool
+	}{
+		{`{"state":{}}`, false},
+		{`{"state":{"recall_index":null}}`, false},
+		{`{"state":{"recall_index":{"ready":false,"pending_items":0,"blocked_items":0,"last_progress_at":null,"backfill_complete":false,"counts_truncated":false}}}`, true},
+	} {
+		var result MemoryInspection
+		if err := json.Unmarshal([]byte(tc.body), &result); err != nil {
+			t.Fatal(err)
+		}
+		if (result.State.RecallIndex != nil) != tc.available {
+			t.Fatalf("lost recall index availability for %s", tc.body)
+		}
 	}
 }

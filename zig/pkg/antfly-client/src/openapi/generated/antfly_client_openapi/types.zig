@@ -40160,8 +40160,6 @@ pub const MemoryAccess = struct {
 };
 
 pub const MemoryAssertion = struct {
-    /// Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
-    metadata: OpenApiOptionalNullable(std.json.ArrayHashMap(std.json.Value)) = .absent,
     id: []const u8,
     subject: []const u8,
     predicate: []const u8,
@@ -40190,10 +40188,11 @@ pub const MemoryAssertion = struct {
     embedding: OpenApiOptionalNullable([]const f32) = .absent,
     embedding_model: OpenApiOptionalNullable(std.json.Value) = .absent,
     reconciliation_reason: OpenApiOptionalNullable([]const u8) = .absent,
+    /// Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+    metadata: OpenApiOptionalNullable(std.json.ArrayHashMap(std.json.Value)) = .absent,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
-        .{ "metadata", "metadata", false },
         .{ "id", "id", false },
         .{ "subject", "subject", false },
         .{ "predicate", "predicate", false },
@@ -40222,6 +40221,7 @@ pub const MemoryAssertion = struct {
         .{ "embedding", "embedding", false },
         .{ "embedding_model", "embedding_model", false },
         .{ "reconciliation_reason", "reconciliation_reason", false },
+        .{ "metadata", "metadata", false },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -40234,17 +40234,6 @@ pub const MemoryAssertion = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
-        switch (self.metadata) {
-            .absent => {},
-            .null_value => {
-                try jw.objectField("metadata");
-                try jw.write(@as(?u8, null));
-            },
-            .value => |value| {
-                try jw.objectField("metadata");
-                try jw.write(value);
-            },
-        }
         try jw.objectField("id");
         try jw.write(self.id);
         try jw.objectField("subject");
@@ -40398,6 +40387,17 @@ pub const MemoryAssertion = struct {
             },
             .value => |value| {
                 try jw.objectField("reconciliation_reason");
+                try jw.write(value);
+            },
+        }
+        switch (self.metadata) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("metadata");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("metadata");
                 try jw.write(value);
             },
         }
@@ -43188,8 +43188,6 @@ pub const MemoryEvaluationVerdict = struct {
 };
 
 pub const MemoryEvidence = struct {
-    /// Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
-    metadata: OpenApiOptionalNullable(std.json.ArrayHashMap(std.json.Value)) = .absent,
     id: []const u8,
     source_id: ?[]const u8 = null,
     source_version: ?[]const u8 = null,
@@ -43207,10 +43205,11 @@ pub const MemoryEvidence = struct {
     managed: ?bool = null,
     visibility: ?[]const u8 = null,
     expires_at: OpenApiOptionalNullable(i64) = .absent,
+    /// Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+    metadata: OpenApiOptionalNullable(std.json.ArrayHashMap(std.json.Value)) = .absent,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
-        .{ "metadata", "metadata", false },
         .{ "id", "id", false },
         .{ "source_id", "source_id", true },
         .{ "source_version", "source_version", true },
@@ -43228,6 +43227,7 @@ pub const MemoryEvidence = struct {
         .{ "managed", "managed", true },
         .{ "visibility", "visibility", true },
         .{ "expires_at", "expires_at", false },
+        .{ "metadata", "metadata", false },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -43240,17 +43240,6 @@ pub const MemoryEvidence = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
-        switch (self.metadata) {
-            .absent => {},
-            .null_value => {
-                try jw.objectField("metadata");
-                try jw.write(@as(?u8, null));
-            },
-            .value => |value| {
-                try jw.objectField("metadata");
-                try jw.write(value);
-            },
-        }
         try jw.objectField("id");
         try jw.write(self.id);
         if (self.source_id) |value| {
@@ -43384,6 +43373,17 @@ pub const MemoryEvidence = struct {
             },
             .value => |value| {
                 try jw.objectField("expires_at");
+                try jw.write(value);
+            },
+        }
+        switch (self.metadata) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("metadata");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("metadata");
                 try jw.write(value);
             },
         }

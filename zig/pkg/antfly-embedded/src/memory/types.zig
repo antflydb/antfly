@@ -189,7 +189,6 @@ pub const Evidence = struct {
         try writeWithMetadata(self, stream);
     }
 
-    metadata: ?std.json.Value = null,
     id: []const u8,
     source_id: []const u8 = "",
     source_version: []const u8 = "",
@@ -207,6 +206,7 @@ pub const Evidence = struct {
     managed: bool = false,
     visibility: Visibility = .private,
     expires_at: ?i64 = null,
+    metadata: ?std.json.Value = null,
 };
 pub const EvidenceRef = struct { id: []const u8, span: ?Span = null };
 pub const Support = struct { evidence: []const EvidenceRef, depends_on: []const []const u8 = &.{} };
@@ -215,7 +215,6 @@ pub const Assertion = struct {
         try writeWithMetadata(self, stream);
     }
 
-    metadata: ?std.json.Value = null,
     id: []const u8,
     subject: []const u8,
     predicate: []const u8,
@@ -244,6 +243,7 @@ pub const Assertion = struct {
     embedding: ?[]const f32 = null,
     embedding_model: ?Model = null,
     reconciliation_reason: ?[]const u8 = null,
+    metadata: ?std.json.Value = null,
 };
 pub const ObservationRequest = struct { recorded_at: ?i64 = null, scoped_evidence_ids: bool = false, origin: ?provenance.Origin = null, context_evidence_ids: []const []const u8 = &.{}, evidence: []const Evidence, assertions: []const Assertion = &.{}, entities: []const Entity = &.{}, mentions: []const EntityMention = &.{} };
 pub const AppendSupport = struct { id: []const u8, expected_revision: u64, evidence: []const EvidenceRef };
@@ -614,7 +614,6 @@ pub const RecallProgress = struct {
     last_progress_at: ?i64,
 };
 pub const SpaceInfo = struct {
-    recall_index: ?RecallProgress = null,
     table_id: u64 = 0,
     database: []const u8,
     namespace: []const u8,
@@ -624,6 +623,7 @@ pub const SpaceInfo = struct {
     revision: u64,
     owner: []const u8,
     created_at: i64,
+    recall_index: ?RecallProgress = null,
 };
 pub const Statistics = struct { stats: SpaceStats = .{}, next_cursor: ?[]const u8 = null, complete: bool = true, scanned: usize = 0 };
 pub const Inspection = struct {

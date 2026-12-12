@@ -50,8 +50,6 @@ class MemoryRecallResultItemsItemMemoryAssertion:
         value (str):
         statement (str):
         evidence (list[MemoryRecallResultItemsItemMemoryAssertionEvidenceItem]):
-        metadata (MemoryRecallResultItemsItemMemoryAssertionMetadataType0 | None | Unset): Application metadata. String,
-            number and boolean values only, up to 4096 encoded bytes per object.
         kind (MemoryRecallResultItemsItemMemoryAssertionKind | Unset):  Default:
             MemoryRecallResultItemsItemMemoryAssertionKind.SEMANTIC.
         scope (str | Unset):
@@ -79,6 +77,8 @@ class MemoryRecallResultItemsItemMemoryAssertion:
         embedding (list[float] | None | Unset):
         embedding_model (MemoryRecallResultItemsItemMemoryAssertionEmbeddingModelType0 | None | Unset):
         reconciliation_reason (None | str | Unset):
+        metadata (MemoryRecallResultItemsItemMemoryAssertionMetadataType0 | None | Unset): Application metadata. String,
+            number and boolean values only, up to 4096 encoded bytes per object.
     """
 
     id: str
@@ -87,7 +87,6 @@ class MemoryRecallResultItemsItemMemoryAssertion:
     value: str
     statement: str
     evidence: list[MemoryRecallResultItemsItemMemoryAssertionEvidenceItem]
-    metadata: MemoryRecallResultItemsItemMemoryAssertionMetadataType0 | None | Unset = UNSET
     kind: MemoryRecallResultItemsItemMemoryAssertionKind | Unset = (
         MemoryRecallResultItemsItemMemoryAssertionKind.SEMANTIC
     )
@@ -120,6 +119,7 @@ class MemoryRecallResultItemsItemMemoryAssertion:
     embedding: list[float] | None | Unset = UNSET
     embedding_model: MemoryRecallResultItemsItemMemoryAssertionEmbeddingModelType0 | None | Unset = UNSET
     reconciliation_reason: None | str | Unset = UNSET
+    metadata: MemoryRecallResultItemsItemMemoryAssertionMetadataType0 | None | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         from ..models.memory_recall_result_items_item_memory_assertion_embedding_model_type_0 import (
@@ -143,14 +143,6 @@ class MemoryRecallResultItemsItemMemoryAssertion:
         for evidence_item_data in self.evidence:
             evidence_item = evidence_item_data.to_dict()
             evidence.append(evidence_item)
-
-        metadata: dict[str, Any] | None | Unset
-        if isinstance(self.metadata, Unset):
-            metadata = UNSET
-        elif isinstance(self.metadata, MemoryRecallResultItemsItemMemoryAssertionMetadataType0):
-            metadata = self.metadata.to_dict()
-        else:
-            metadata = self.metadata
 
         kind: str | Unset = UNSET
         if not isinstance(self.kind, Unset):
@@ -260,6 +252,14 @@ class MemoryRecallResultItemsItemMemoryAssertion:
         else:
             reconciliation_reason = self.reconciliation_reason
 
+        metadata: dict[str, Any] | None | Unset
+        if isinstance(self.metadata, Unset):
+            metadata = UNSET
+        elif isinstance(self.metadata, MemoryRecallResultItemsItemMemoryAssertionMetadataType0):
+            metadata = self.metadata.to_dict()
+        else:
+            metadata = self.metadata
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -272,8 +272,6 @@ class MemoryRecallResultItemsItemMemoryAssertion:
                 "evidence": evidence,
             }
         )
-        if metadata is not UNSET:
-            field_dict["metadata"] = metadata
         if kind is not UNSET:
             field_dict["kind"] = kind
         if scope is not UNSET:
@@ -318,6 +316,8 @@ class MemoryRecallResultItemsItemMemoryAssertion:
             field_dict["embedding_model"] = embedding_model
         if reconciliation_reason is not UNSET:
             field_dict["reconciliation_reason"] = reconciliation_reason
+        if metadata is not UNSET:
+            field_dict["metadata"] = metadata
 
         return field_dict
 
@@ -353,23 +353,6 @@ class MemoryRecallResultItemsItemMemoryAssertion:
             evidence_item = MemoryRecallResultItemsItemMemoryAssertionEvidenceItem.from_dict(evidence_item_data)
 
             evidence.append(evidence_item)
-
-        def _parse_metadata(data: object) -> MemoryRecallResultItemsItemMemoryAssertionMetadataType0 | None | Unset:
-            if data is None:
-                return data
-            if isinstance(data, Unset):
-                return data
-            try:
-                if not isinstance(data, dict):
-                    raise TypeError()
-                metadata_type_0 = MemoryRecallResultItemsItemMemoryAssertionMetadataType0.from_dict(data)
-
-                return metadata_type_0
-            except (TypeError, ValueError, AttributeError, KeyError):
-                pass
-            return cast(MemoryRecallResultItemsItemMemoryAssertionMetadataType0 | None | Unset, data)
-
-        metadata = _parse_metadata(d.pop("metadata", UNSET))
 
         _kind = d.pop("kind", UNSET)
         kind: MemoryRecallResultItemsItemMemoryAssertionKind | Unset
@@ -523,6 +506,23 @@ class MemoryRecallResultItemsItemMemoryAssertion:
 
         reconciliation_reason = _parse_reconciliation_reason(d.pop("reconciliation_reason", UNSET))
 
+        def _parse_metadata(data: object) -> MemoryRecallResultItemsItemMemoryAssertionMetadataType0 | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                metadata_type_0 = MemoryRecallResultItemsItemMemoryAssertionMetadataType0.from_dict(data)
+
+                return metadata_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(MemoryRecallResultItemsItemMemoryAssertionMetadataType0 | None | Unset, data)
+
+        metadata = _parse_metadata(d.pop("metadata", UNSET))
+
         memory_recall_result_items_item_memory_assertion = cls(
             id=id,
             subject=subject,
@@ -530,7 +530,6 @@ class MemoryRecallResultItemsItemMemoryAssertion:
             value=value,
             statement=statement,
             evidence=evidence,
-            metadata=metadata,
             kind=kind,
             scope=scope,
             task=task,
@@ -553,6 +552,7 @@ class MemoryRecallResultItemsItemMemoryAssertion:
             embedding=embedding,
             embedding_model=embedding_model,
             reconciliation_reason=reconciliation_reason,
+            metadata=metadata,
         )
 
         return memory_recall_result_items_item_memory_assertion

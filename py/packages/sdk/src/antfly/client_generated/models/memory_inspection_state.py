@@ -28,8 +28,8 @@ class MemoryInspectionState:
         revision (int):
         owner (str):
         created_at (int):
-        recall_index (MemoryInspectionStateRecallIndexType0 | None | Unset):
         table_id (int | Unset):  Default: 0.
+        recall_index (MemoryInspectionStateRecallIndexType0 | None | Unset):
     """
 
     database: str
@@ -40,8 +40,8 @@ class MemoryInspectionState:
     revision: int
     owner: str
     created_at: int
-    recall_index: MemoryInspectionStateRecallIndexType0 | None | Unset = UNSET
     table_id: int | Unset = 0
+    recall_index: MemoryInspectionStateRecallIndexType0 | None | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         from ..models.memory_inspection_state_pending_config_type_0 import MemoryInspectionStatePendingConfigType0
@@ -67,6 +67,8 @@ class MemoryInspectionState:
 
         created_at = self.created_at
 
+        table_id = self.table_id
+
         recall_index: dict[str, Any] | None | Unset
         if isinstance(self.recall_index, Unset):
             recall_index = UNSET
@@ -74,8 +76,6 @@ class MemoryInspectionState:
             recall_index = self.recall_index.to_dict()
         else:
             recall_index = self.recall_index
-
-        table_id = self.table_id
 
         field_dict: dict[str, Any] = {}
 
@@ -91,10 +91,10 @@ class MemoryInspectionState:
                 "created_at": created_at,
             }
         )
-        if recall_index is not UNSET:
-            field_dict["recall_index"] = recall_index
         if table_id is not UNSET:
             field_dict["table_id"] = table_id
+        if recall_index is not UNSET:
+            field_dict["recall_index"] = recall_index
 
         return field_dict
 
@@ -134,6 +134,8 @@ class MemoryInspectionState:
 
         created_at = d.pop("created_at")
 
+        table_id = d.pop("table_id", UNSET)
+
         def _parse_recall_index(data: object) -> MemoryInspectionStateRecallIndexType0 | None | Unset:
             if data is None:
                 return data
@@ -151,8 +153,6 @@ class MemoryInspectionState:
 
         recall_index = _parse_recall_index(d.pop("recall_index", UNSET))
 
-        table_id = d.pop("table_id", UNSET)
-
         memory_inspection_state = cls(
             database=database,
             namespace=namespace,
@@ -162,8 +162,8 @@ class MemoryInspectionState:
             revision=revision,
             owner=owner,
             created_at=created_at,
-            recall_index=recall_index,
             table_id=table_id,
+            recall_index=recall_index,
         )
 
         return memory_inspection_state
