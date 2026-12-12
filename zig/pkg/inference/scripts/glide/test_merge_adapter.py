@@ -14,8 +14,10 @@
 # limitations under the License.
 
 import json
+import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import torch
@@ -75,6 +77,107 @@ class AdapterMergeTest(unittest.TestCase):
         )
         index = json.loads((self.output / "model.safetensors.index.json").read_text())
         self.assertEqual(index["metadata"]["total_size"], self.weight.nbytes)
+
+    def test_vision_bf16_merge_preserves_frozen_weights(self):
+        vision = "model.visual.blocks.26.mlp.linear_fc2.weight"
+        base = self.weight.bfloat16()
+        save_file(
+            {vision: base, self.name: self.weight}, self.base / "model.safetensors"
+        )
+        self.report.update(target_weights=[vision], projection_dtype="bf16")
+        self.adapter = {
+            vision + ".lora_A": torch.ones(1, 3),
+            vision + ".lora_B": torch.full((2, 1), 0.018),
+        }
+        self.merge()
+        result = load_file(self.output / "model.safetensors")
+        torch.testing.assert_close(
+            result[vision], (base.float() + 0.018).bfloat16(), atol=0, rtol=0
+        )
+        torch.testing.assert_close(result[self.name], self.weight, atol=0, rtol=0)
+
+    def test_merged_vision_adapter_uses_selected_consolidated_file(self):
+        stale = "model-00001-of-00001.safetensors"
+        save_file({self.name: self.weight + 12}, self.base / stale)
+        (self.base / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {self.name: stale}})
+        )
+        self.merge()
+        result = load_file(self.output / "model.safetensors")
+        torch.testing.assert_close(
+            result[self.name], (self.weight + 1).half(), atol=0, rtol=0
+        )
+        self.assertFalse((self.output / stale).exists())
+        index = json.loads((self.output / "model.safetensors.index.json").read_text())
+        self.assertEqual(index["weight_map"], {self.name: "model.safetensors"})
+
+    def test_stale_malformed_index_does_not_hide_consolidated_model(self):
+        (self.base / "model.safetensors.index.json").write_text("unfinished")
+        self.merge()
+        index = json.loads((self.output / "model.safetensors.index.json").read_text())
+        self.assertEqual(index["weight_map"], {self.name: "model.safetensors"})
+
+    def test_stale_index_cannot_hide_decision_sidecars(self):
+        for name in ("readout.safetensors", "decision_config.json", "config.json"):
+            (self.base / name).write_bytes(b"sidecar")
+        (self.base / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {
+                    "weight_map": {
+                        "x": "readout.safetensors",
+                        "y": "decision_config.json",
+                        "z": "config.json",
+                    }
+                }
+            )
+        )
+        self.merge()
+        for name in ("readout.safetensors", "decision_config.json", "config.json"):
+            self.assertEqual((self.output / name).read_bytes(), b"sidecar")
+
+    def test_frozen_shard_verbatim_copy_preserves_independence(self):
+        target_shard = "model-00001-of-00002.safetensors"
+        frozen_shard = "model-00002-of-00002.safetensors"
+        (self.base / "model.safetensors").rename(self.base / target_shard)
+        save_file(
+            {"frozen": self.weight},
+            self.base / frozen_shard,
+            metadata={"test": "frozen"},
+        )
+        (self.base / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {"weight_map": {self.name: target_shard, "frozen": frozen_shard}}
+            )
+        )
+        self.merge()
+        self.assertEqual(
+            (self.base / frozen_shard).read_bytes(),
+            (self.output / frozen_shard).read_bytes(),
+        )
+        self.assertNotEqual(
+            (self.base / frozen_shard).stat().st_ino,
+            (self.output / frozen_shard).stat().st_ino,
+        )
+        index = json.loads((self.output / "model.safetensors.index.json").read_text())
+        self.assertEqual(
+            index["metadata"]["total_size"],
+            self.weight.nbytes + self.weight.half().nbytes,
+        )
+
+    def test_source_changes_during_copy(self):
+        (self.base / "config.json").write_text("{}")
+        copy = shutil.copyfile
+
+        def replace_after_copy(src, dst):
+            result = copy(src, dst)
+            if src.name == "config.json":
+                src.write_text('{"changed":true}')
+            return result
+
+        with patch("merge_adapter.shutil.copyfile", side_effect=replace_after_copy):
+            with self.assertRaisesRegex(RuntimeError, "changed during the merge"):
+                self.merge()
+        self.assertFalse(self.output.exists())
 
     def test_missing_indexed_target(self):
         (self.base / "model.safetensors.index.json").write_text(

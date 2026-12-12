@@ -104,10 +104,22 @@ before deploying.
 
 ## Fine-tune GLiDE-27B on CUDA
 
-Use labeled text decisions to train the readout or the final decoder block's
-gate, up and down projections. With LoRA or QLoRA the earlier decoder blocks,
-vision tower and decision head stay frozen. Each JSONL example contains
-`text`, `instruction`, ordered `options`, and a zero-based `target`.
+Use labeled decisions to train the readout, the final decoder block, or the
+vision encoder. Each JSONL row contains an `instruction`, ordered
+`options`, and a zero-based `target`. Provide `text`, `image_paths`, or both.
+The trainer resolves relative image paths against the JSONL file and places
+the images in the prompt in the order listed. For example, this row labels
+the first option as correct for a photo of a damaged parcel.
+
+```json
+{"text":"Inspect the parcel on arrival.","image_paths":["photos/parcel.png"],"instruction":"Does the parcel need inspection?","options":[{"key":"inspect","description":"Visible damage"},{"key":"accept","description":"No visible damage"}],"target":0}
+```
+
+| Job settings | Trainable weights | CUDA runtime |
+| --- | --- | --- |
+| `"method": "readout"` | Decision readout | Native |
+| `"method": "lora"` or `"qlora"` | Adapters on the final decoder block’s gate, up and down projections | Native |
+| `"method": "lora", "target": "vision"` | Adapters on vision encoder projections, by default the final block’s MLP output projection | PyTorch |
 
 For example, save this job as `job.json` with absolute paths to the
 checkpoint, training and evaluation JSONL files, and a new output directory.
@@ -131,11 +143,46 @@ checkpoint, training and evaluation JSONL files, and a new output directory.
 antfly inference finetune train glide job.json
 ```
 
-The LoRA job writes `adapter_model.safetensors` and `report.json`.
-Use `"method": "qlora"` to pack the frozen projections as NF4, or
-`"method": "readout"` to train the decision readout. The qualification
-guide covers the example data, numerical checks and merging an adapter
-into a serving checkpoint. [CUDA fine-tuning guide](../../../zig/pkg/inference/scripts/glide/CUDA.md#cuda-lora-and-qlora-for-the-final-feed-forward-block)
+For a vision adapter, add `"target": "vision"` to the LoRA job above and
+include images in the training split. Two optional settings choose the
+adapted weights. `"vision_layers": "all"` adapts every one of the 27 vision
+blocks instead of the last. `"vision_modules"` lists the projections to
+adapt in those blocks and in the merger that feeds the decoder.
+
+| `vision_modules` entry | Projection |
+| --- | --- |
+| `attn.qkv`, `attn.proj` | Attention input and output in each selected block |
+| `mlp.linear_fc1`, `mlp.linear_fc2` | MLP input and output in each selected block (`mlp.linear_fc2` is the default) |
+| `merger.linear_fc1`, `merger.linear_fc2` | The two merger layers that map image features into the decoder |
+
+Activate a Python 3.12 environment
+with CUDA PyTorch and the pinned checkpoint’s Python requirements. Make the
+publisher’s `glide` package available to that environment. If it lives in a
+trusted local publisher checkout, run the same command with that checkout on
+`PYTHONPATH`.
+
+```sh
+PYTHONPATH="/path/to/trusted/GLiDE-27B${PYTHONPATH:+:$PYTHONPATH}" \
+  antfly inference finetune train glide job.json
+```
+
+The vision job backpropagates the decision loss through the frozen decoder
+to the selected vision adapters. It runs one example at a time, so GPU memory
+does not grow with `batch_size`. Text-only rows are allowed and leave the
+vision adapters unchanged. Both LoRA targets write `adapter_model.safetensors`
+and `report.json`. From the repository root, merge the adapter into a fresh
+checkpoint for native CUDA serving.
+
+```sh
+python3 zig/pkg/inference/scripts/glide/merge_adapter.py /models/GLiDE-27B /runs/glide-27b-routing /models/GLiDE-27B-tuned
+```
+
+The merged checkpoint is an ordinary GLiDE-27B checkpoint. To also teach the
+decision head a new label mapping, use it as the `model_dir` of a readout or
+final-block LoRA job on the same data.
+
+The qualification guide includes the training fixtures and numerical checks.
+[CUDA fine-tuning guide](../../../zig/pkg/inference/scripts/glide/CUDA.md#cuda-lora-and-qlora-for-the-final-feed-forward-block)
 
 ## Request mapping
 

@@ -28,12 +28,20 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import load_file
 
-from check_readout_training import cross_entropy, records, serving_prompts
+from check_readout_training import (
+    cross_entropy,
+    decision_fixture,
+    publisher_request,
+    records,
+    serving_prompts,
+)
 from merge_adapter import checkpoint_index, merge, nf4_base
 
 
-def publisher_gradient(merged, run, job, weights, prefix, step, temperature):
-    """Differentiate a raw-text decision through the publisher model at the last native step."""
+def publisher_gradient(
+    merged, run, job, weights, prefix, step, temperature, dtype, tolerance=0.05
+):
+    """Differentiate the last native batch from raw text and image files with the publisher."""
     from contextlib import ExitStack
     from capture_reference import import_reference
 
@@ -41,33 +49,56 @@ def publisher_gradient(merged, run, job, weights, prefix, step, temperature):
     from glide.model import left_pad
 
     torch.set_float32_matmul_precision("highest")
+    train = records(job["train_file"])
+    size = job.get("batch_size", 8)
+    start = ((step - 1) % math.ceil(len(train) / size)) * size
+    rows = train[start : start + size]
     model = publisher.Glide.from_pretrained(
-        str(merged), device="cuda", dtype=torch.float32, vision=False
+        str(merged),
+        device="cuda",
+        dtype=getattr(torch, dtype),
+        vision=any(row.get("image_paths") for row in rows),
     )
     model.network.eval().requires_grad_(False)
+    # Native training scores the hidden state with the FP32 readout. A BF16
+    # publisher rounds logits near 10 to steps of 1/16 before the loss.
+    readout = load_file(merged / "readout.safetensors")["weight"].to(
+        "cuda", torch.float32
+    )
+    model.network.readout.forward = lambda hidden: F.linear(hidden.float(), readout)
     trunk = model.network.model if prefix == "model" else model.network.backbone
     state = load_file(
         run / (f"step-{step - 1}.safetensors" if step > 1 else "initial.safetensors")
     )
     expected = load_file(run / f"step-{step}.safetensors")
     params = {}
-    train = records(job["train_file"])
-    size = job.get("batch_size", 8)
-    start = ((step - 1) % math.ceil(len(train) / size)) * size
-    rows = train[start : start + size]
-    texts = []
-    for row in rows:
-        choice = {
-            "type": "choice",
-            "instructions": row["instruction"],
-            "criteria": {opt["key"]: opt["description"] for opt in row["options"]},
-        }
-        entries, _ = model._prepare(
-            {"state": row["text"], "questions": {"route": choice}}
-        )
-        texts.append(entries[0][3])
-    seqs = model.tokenizer(texts, add_special_tokens=False)["input_ids"]
-    ids, mask = left_pad(seqs, model.pad_id, model.device)
+    prepared = [
+        model._prepare(publisher_request(row, job["train_file"])) for row in rows
+    ]
+    # Preserve the packed text-only oracle. Image examples have separate
+    # patch buffers in the native trainer, so forward each row individually.
+    groups = (
+        [[item] for item in prepared]
+        if any(images for _, images in prepared)
+        else [prepared]
+    )
+    inputs = []
+    for group in groups:
+        prompts = [entries[0][3] for entries, _ in group]
+        seqs = model.tokenizer(prompts, add_special_tokens=False)["input_ids"]
+        ids, mask = left_pad(seqs, model.pad_id, model.device)
+        kwargs = {}
+        images = group[0][1]
+        if images:
+            import numpy as np
+
+            kwargs["pixel_values"] = torch.from_numpy(
+                np.concatenate([v[0] for v in images])
+            ).to(model.device)
+            kwargs["image_grid_thw"] = torch.tensor(
+                [v[1] for v in images], device=model.device
+            )
+        inputs.append((ids, mask, kwargs))
     scale = job.get("alpha", 16) / job.get("rank", 8)
     with ExitStack() as hooks:
         for name, frozen in weights.items():
@@ -84,10 +115,14 @@ def publisher_gradient(merged, run, job, weights, prefix, step, temperature):
             params[name + ".lora_A"], params[name + ".lora_B"] = a, b
 
             def add_delta(module, inputs, output, a=a, b=b):
-                return output + scale * F.linear(F.linear(inputs[0], a), b)
+                return output + (
+                    scale * F.linear(F.linear(inputs[0].float(), a), b)
+                ).to(output.dtype)
 
             hooks.enter_context(layer.register_forward_hook(add_delta))
-        scores = model.network(ids, mask)
+        scores = torch.cat(
+            [model.network(ids, mask, **kwargs) for ids, mask, kwargs in inputs]
+        )
         loss = cross_entropy(scores.double(), rows, temperature)
         loss.backward()
     worst = 0.0
@@ -100,15 +135,27 @@ def publisher_gradient(merged, run, job, weights, prefix, step, temperature):
             torch.testing.assert_close(actual, ref, rtol=0, atol=0)
             continue
         relative_l2 = ((actual - ref).norm() / ref.norm()).item()
-        if not math.isfinite(relative_l2) or relative_l2 > 0.05:
-            raise ValueError(
-                f"publisher raw-text gradient {name}: relative L2 {relative_l2}"
-            )
+        if not math.isfinite(relative_l2) or relative_l2 > tolerance:
+            raise ValueError(f"publisher gradient {name}: relative L2 {relative_l2}")
         worst = max(worst, relative_l2)
-    return {"step": step, "matrices": len(params), "max_relative_gradient_l2": worst}
+    return {
+        "step": step,
+        "matrices": len(params),
+        "max_relative_gradient_l2": worst,
+        "publisher_dtype": dtype,
+    }
 
 
-def check(job, benchmark=None, publisher=False, device="cpu", local_replay=False):
+def check(
+    job,
+    benchmark=None,
+    publisher=False,
+    device="cpu",
+    local_replay=False,
+    publisher_dtype="float32",
+    decisions=None,
+    gradient_tolerance=0.05,
+):
     torch.set_float32_matmul_precision("highest")
     base, run = Path(job["model_dir"]), Path(job["output_dir"])
     report = json.loads((run / "report.json").read_text())
@@ -285,6 +332,8 @@ def check(job, benchmark=None, publisher=False, device="cpu", local_replay=False
         torch.testing.assert_close(value, snapshot[name], atol=0, rtol=0)
     evaluate("train", train, "final_train")
     scores = evaluate("eval", valid, "final_eval")
+    if decisions:
+        decision_fixture(job["eval_file"], scores.cpu(), temperature, decisions)
     publisher_result = None
     if benchmark or publisher:
         with tempfile.TemporaryDirectory(dir=run.parent) as tmp:
@@ -292,7 +341,15 @@ def check(job, benchmark=None, publisher=False, device="cpu", local_replay=False
             merge(base, run, model)
             if publisher:
                 publisher_result = publisher_gradient(
-                    model, run, job, weights, prefix, step, temperature
+                    model,
+                    run,
+                    job,
+                    weights,
+                    prefix,
+                    step,
+                    temperature,
+                    publisher_dtype,
+                    gradient_tolerance,
                 )
             if benchmark:
                 fixture = Path(tmp) / "prompts.json"
@@ -357,6 +414,23 @@ if __name__ == "__main__":
         action="store_true",
         help="check each gradient at the exact native weights and AdamW with identical gradients",
     )
+    parser.add_argument(
+        "--publisher-dtype",
+        choices=("float32", "bfloat16"),
+        default="float32",
+        help="precision of the optional publisher CUDA backbone",
+    )
+    parser.add_argument(
+        "--decisions-fixture",
+        type=Path,
+        help="save held-out requests and trained probabilities for check_vision_training.py serve",
+    )
+    parser.add_argument(
+        "--max-gradient-l2",
+        type=float,
+        default=0.05,
+        help="relative L2 tolerance against the optional publisher CUDA gradient",
+    )
     args = parser.parse_args()
     torch.set_num_threads(min(8, torch.get_num_threads()))
     print(
@@ -367,6 +441,9 @@ if __name__ == "__main__":
                 args.publisher_backbone,
                 args.device,
                 args.local_replay,
+                args.publisher_dtype,
+                args.decisions_fixture,
+                args.max_gradient_l2,
             )
         )
     )

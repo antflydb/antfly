@@ -1,0 +1,745 @@
+{
+  "model": "fastino/GLiDE-27B",
+  "revision": "061c7d4312670f98261c007f5fd24851a64124dc",
+  "hardware": "NVIDIA GB10, SM 12.1",
+  "pytorch": "2.14.1+cu130",
+  "fixture": {
+    "train": {
+      "path": "zig/pkg/inference/testdata/finetune/glide/image_routing_train.jsonl",
+      "rows": 16,
+      "sha256": "db9e18d5269a96ff9c04c60b8d342a0e9cd52de2e89980213d692b28a9fb35b8"
+    },
+    "eval": {
+      "path": "zig/pkg/inference/testdata/finetune/glide/image_routing_eval.jsonl",
+      "rows": 8,
+      "sha256": "333f86e43a73b4b46b442937a1704445eda9fc323d7ef733a5600f8f6d0c8bef"
+    },
+    "images": {
+      "amber.png": "424ec913a48af021d73b5923ca401093fbe26f46872ff036773551eee284b6dc",
+      "azure.png": "911ce4d56278ad8bc02337a3cc53496da7e0de314ce2afe7fbbe5a92c3ecf248",
+      "blue.png": "828ce2ebd5f549c1b3a302b3ffb36c93b01e827b2713f965c36fb7af5cacd7ab",
+      "cobalt.png": "7edc6f1f626c103d225e8b2099772681ad1e40f9a0bf07513a73b5dcdff91f62",
+      "coral.png": "ce933cd45adf45706938e210e87a82eb909b5c6756b7f26d45407d3462eeff93",
+      "crimson.png": "97dcf3fe22e9c9a4c73f1824a723c3a83597120b7cfc92e7a0b4251eb49009f1",
+      "cyan.png": "079489412007a03b28a4eaf933ae194ce2494b8c71db0bb6d48797398bd894a0",
+      "indigo.png": "8df46f8ee88f3c191333c173f63096cceb2761793363372ec1a5b390cc1ac8fe",
+      "navy.png": "5f958c7ed12257a303da8385f5c5175ec0b167d9ab0127e1fa01ba9272b2f00a",
+      "orange.png": "b6243301c3fac7060bacd85999dce464f2f7b7f1a9f62a0ab6739fa2db050792",
+      "red.png": "079a25f0a3efd111f4870af231df750549ed6b0210ef4a8fcbe45586eb3b6443",
+      "rose.png": "fc33da5d6441f51cea0cd35d046ec92e20f257a15244cbc2cddae86336fc0f4d",
+      "rust.png": "3d75204b0c78f071d1e8d642dea93d0529a4e62457a3efef2976b2ba948f4dc2",
+      "scarlet.png": "3e417f038845bb14d7cd899d9faeedde37942d3fbb1110558ed8afe82b9de28f",
+      "teal.png": "b24d90cc7e2731cce35a7344f2214a9001cd751d98460b4c80a4de6eee0b68f3",
+      "turquoise.png": "8ed0069b94c6ef2adb070013df671a163d3690a26de43fc8be3fb6caa522a25c"
+    }
+  },
+  "native": {
+    "trainer": "train-glide, CUDA, ReleaseFast",
+    "readout": {
+      "job": {
+        "method": "readout",
+        "learning_rate": 0.001,
+        "batch_size": 4,
+        "epochs": 12
+      },
+      "updates": 48,
+      "initial_train": {
+        "nll": 0.741441413465464,
+        "correct": 8,
+        "rows": 16
+      },
+      "final_train": {
+        "nll": 0.43107585414511673,
+        "correct": 16,
+        "rows": 16
+      },
+      "initial_eval": {
+        "nll": 0.7943442976834325,
+        "correct": 4,
+        "rows": 8
+      },
+      "final_eval": {
+        "nll": 0.5070920601330158,
+        "correct": 7,
+        "rows": 8
+      },
+      "replay": {
+        "steps": 48,
+        "max_absolute_error": {
+          "gradient": 1.9073486328125e-06,
+          "weight": 7.450580596923828e-09,
+          "loss": 6.604062807724631e-08
+        },
+        "replay": "local_vjp_and_adam",
+        "unchanged_option_rows": 253,
+        "publisher_backbone": {
+          "decisions": 48,
+          "publisher_dtype": "bfloat16",
+          "max_probability_error": 0.03139597177505493,
+          "near_tie_winner_changes": 2,
+          "max_final_weight_error": 0.014243792742490768
+        }
+      },
+      "http_serving": {
+        "decisions": 8,
+        "max_dprob": 9.536121011177734e-06
+      }
+    },
+    "lora": {
+      "job": {
+        "method": "lora",
+        "rank": 4,
+        "alpha": 8,
+        "learning_rate": 0.001,
+        "batch_size": 4,
+        "epochs": 12
+      },
+      "updates": 48,
+      "initial_train": {
+        "nll": 0.7414193505155321,
+        "correct": 8,
+        "rows": 16
+      },
+      "final_train": {
+        "nll": 0.4424043097865783,
+        "correct": 15,
+        "rows": 16
+      },
+      "initial_eval": {
+        "nll": 0.7943148610116288,
+        "correct": 4,
+        "rows": 8
+      },
+      "final_eval": {
+        "nll": 0.5392491914358915,
+        "correct": 7,
+        "rows": 8
+      },
+      "replay": {
+        "method": "lora",
+        "model": "GLiDE-27B",
+        "steps": 48,
+        "gradient_checks": 288,
+        "max_absolute_error": {
+          "loss": 2.0985798108164033e-06,
+          "gradient": 2.181529998779297e-05,
+          "weight": 5.758367478847504e-06
+        },
+        "reference_device": "cuda",
+        "replay": "independent_trajectory",
+        "serving_checked": false,
+        "publisher_gradient": null
+      },
+      "http_serving_merged": {
+        "decisions": 8,
+        "max_dprob": 0.00030312867969911617
+      }
+    },
+    "qlora": {
+      "job": {
+        "method": "qlora",
+        "rank": 4,
+        "alpha": 8,
+        "learning_rate": 0.001,
+        "batch_size": 4,
+        "epochs": 12
+      },
+      "updates": 48,
+      "initial_train": {
+        "nll": 0.7552482495900281,
+        "correct": 7,
+        "rows": 16
+      },
+      "final_train": {
+        "nll": 0.46590418124235045,
+        "correct": 10,
+        "rows": 16
+      },
+      "initial_eval": {
+        "nll": 0.7843609406726749,
+        "correct": 3,
+        "rows": 8
+      },
+      "final_eval": {
+        "nll": 0.7194078147143135,
+        "correct": 5,
+        "rows": 8
+      },
+      "replay": {
+        "method": "qlora",
+        "model": "GLiDE-27B",
+        "steps": 48,
+        "gradient_checks": 288,
+        "max_absolute_error": {
+          "loss": 2.087393343064292e-06,
+          "gradient": 3.8564205169677734e-05,
+          "weight": 1.537799835205078e-05
+        },
+        "reference_device": "cuda",
+        "replay": "independent_trajectory",
+        "serving_checked": false,
+        "publisher_gradient": null
+      }
+    }
+  },
+  "vision": {
+    "trainer": "glide_vision_adapter.py, publisher BF16 forward, FP32 readout",
+    "captured_last_block_and_merger": {
+      "job": {
+        "method": "lora",
+        "target": "vision",
+        "vision_modules": [
+          "attn.qkv",
+          "attn.proj",
+          "mlp.linear_fc1",
+          "mlp.linear_fc2",
+          "merger.linear_fc1",
+          "merger.linear_fc2"
+        ],
+        "rank": 4,
+        "alpha": 8,
+        "learning_rate": 0.001,
+        "batch_size": 4,
+        "epochs": 1
+      },
+      "updates": 4,
+      "initial_train": {
+        "nll": 0.7383424639701843,
+        "correct": 9,
+        "rows": 16
+      },
+      "final_train": {
+        "nll": 0.7184035181999207,
+        "correct": 9,
+        "rows": 16
+      },
+      "initial_eval": {
+        "nll": 0.7935136556625366,
+        "correct": 4,
+        "rows": 8
+      },
+      "final_eval": {
+        "nll": 0.7922468185424805,
+        "correct": 4,
+        "rows": 8
+      },
+      "replay": {
+        "updates": 4,
+        "adapted_weights": 6,
+        "gradients_checked": 72,
+        "same_backward_max_absolute_error": 9.834766387939453e-07,
+        "adamw_max_absolute_weight_error": 3.725290298461914e-09,
+        "independent_max_absolute_loss_error": 0.0,
+        "independent_max_absolute_gradient_error": 0.0,
+        "independent_max_relative_gradient_l2": 0.0,
+        "text_only_decisions_unchanged": 3,
+        "max_held_out_probability_change": 0.014261690456858933
+      },
+      "cli_embedded_trainer_reproduces_adapter_bitwise": true,
+      "http_serving_vs_publisher": {
+        "reference": "publisher BF16, math attention, FP32 readout",
+        "decisions": 9,
+        "base_max_dprob": 0.009060278899446328,
+        "merged_max_dprob": 0.023933340626526522
+      }
+    },
+    "default_last_block_mlp_output": {
+      "job": {
+        "method": "lora",
+        "target": "vision",
+        "rank": 8,
+        "alpha": 16,
+        "learning_rate": 0.001,
+        "batch_size": 4,
+        "epochs": 12
+      },
+      "updates": 48,
+      "initial_train": {
+        "nll": 0.7322129607200623,
+        "correct": 9,
+        "rows": 16
+      },
+      "final_train": {
+        "nll": 0.6225153803825378,
+        "correct": 11,
+        "rows": 16
+      },
+      "initial_eval": {
+        "nll": 0.7913025617599487,
+        "correct": 4,
+        "rows": 8
+      },
+      "final_eval": {
+        "nll": 0.7746409177780151,
+        "correct": 5,
+        "rows": 8
+      }
+    },
+    "all_blocks_all_projections": {
+      "job": {
+        "method": "lora",
+        "target": "vision",
+        "vision_layers": "all",
+        "vision_modules": [
+          "attn.qkv",
+          "attn.proj",
+          "mlp.linear_fc1",
+          "mlp.linear_fc2",
+          "merger.linear_fc1",
+          "merger.linear_fc2"
+        ],
+        "rank": 8,
+        "alpha": 16,
+        "learning_rate": 0.0003,
+        "batch_size": 4,
+        "epochs": 12
+      },
+      "adapted_weights": 110,
+      "updates": 48,
+      "initial_train": {
+        "nll": 0.7322129607200623,
+        "correct": 9,
+        "rows": 16
+      },
+      "final_train": {
+        "nll": 0.3697490096092224,
+        "correct": 14,
+        "rows": 16
+      },
+      "initial_eval": {
+        "nll": 0.7913025617599487,
+        "correct": 4,
+        "rows": 8
+      },
+      "final_eval": {
+        "nll": 0.7969452142715454,
+        "correct": 5,
+        "rows": 8
+      },
+      "http_serving_vs_publisher": {
+        "reference": "publisher BF16, default attention, FP32 readout",
+        "decisions": 24,
+        "base_max_dprob": 0.020062123661218345,
+        "merged_max_dprob": 0.0259737678909725,
+        "publisher_attention_kernel_max_dprob": 0.012131248842894626
+      }
+    },
+    "all_blocks_all_projections_lr_0.001": {
+      "updates": 48,
+      "initial_train": {
+        "nll": 0.7322129607200623,
+        "correct": 9,
+        "rows": 16
+      },
+      "final_train": {
+        "nll": 0.6955623626708984,
+        "correct": 8,
+        "rows": 16
+      },
+      "initial_eval": {
+        "nll": 0.7913025617599487,
+        "correct": 4,
+        "rows": 8
+      },
+      "final_eval": {
+        "nll": 0.7088875770568848,
+        "correct": 4,
+        "rows": 8
+      }
+    },
+    "publisher_backward_repeatability": {
+      "memory_efficient_attention_relative_l2": {
+        "last_block_and_merger": [
+          0.0115,
+          0.0187
+        ],
+        "first_block": [
+          0.026,
+          0.042
+        ]
+      },
+      "math_attention_relative_l2": 0.0
+    }
+  },
+  "composed": {
+    "description": "native readout training on the checkpoint merged from all_blocks_all_projections",
+    "job": {
+      "method": "readout",
+      "learning_rate": 0.001,
+      "batch_size": 4,
+      "epochs": 12
+    },
+    "updates": 48,
+    "initial_train": {
+      "nll": 0.3655954301660667,
+      "correct": 14,
+      "rows": 16
+    },
+    "final_train": {
+      "nll": 0.15194813245777772,
+      "correct": 16,
+      "rows": 16
+    },
+    "initial_eval": {
+      "nll": 0.7806957389941276,
+      "correct": 6,
+      "rows": 8
+    },
+    "final_eval": {
+      "nll": 0.9257900827771071,
+      "correct": 6,
+      "rows": 8
+    },
+    "replay": {
+      "steps": 48,
+      "max_absolute_error": {
+        "gradient": 1.9073486328125e-06,
+        "weight": 7.450580596923828e-09,
+        "loss": 8.079263935645287e-08
+      },
+      "replay": "local_vjp_and_adam"
+    },
+    "http_serving": {
+      "decisions": 8,
+      "max_dprob": 3.2487696659533327e-06
+    }
+  },
+  "bf16_publisher_reference": {
+    "note": "The 27B publisher fits GB10 only in BF16. These comparisons against native FP32-activation training are reported, not gated at the FP32 criteria.",
+    "feature_relative_l2_native_vs_publisher": {
+      "max": 0.014928745105862617,
+      "mean": 0.0074989586137235165
+    },
+    "feature_relative_l2_publisher_attention_kernels": 0.012432892806828022,
+    "lora_gradient_vs_publisher_fp32_readout": {
+      "matrices_per_step": 6,
+      "step_2": {
+        "max_relative_l2": 0.6346,
+        "min_cosine": 0.78917,
+        "native_gradient_norms": [
+          0.0106,
+          0.168
+        ]
+      },
+      "step_5": {
+        "max_relative_l2": 0.0701,
+        "min_cosine": 0.99897,
+        "native_gradient_norms": [
+          0.187,
+          2.35
+        ]
+      },
+      "step_24": {
+        "max_relative_l2": 0.0421,
+        "min_cosine": 0.99915,
+        "native_gradient_norms": [
+          0.299,
+          3.53
+        ]
+      },
+      "step_45": {
+        "max_relative_l2": 0.1206,
+        "min_cosine": 0.99878,
+        "native_gradient_norms": [
+          0.8,
+          1.82
+        ]
+      },
+      "step_46": {
+        "max_relative_l2": 0.1589,
+        "min_cosine": 0.99866,
+        "native_gradient_norms": [
+          0.333,
+          1.49
+        ]
+      },
+      "step_47": {
+        "max_relative_l2": 0.0505,
+        "min_cosine": 0.99954,
+        "native_gradient_norms": [
+          0.187,
+          5.88
+        ]
+      },
+      "step_48": {
+        "max_relative_l2": 0.2704,
+        "min_cosine": 0.97398,
+        "native_gradient_norms": [
+          0.149,
+          4.7
+        ],
+        "without_smallest_gradient": {
+          "max_relative_l2": 0.0496,
+          "min_cosine": 0.99936
+        }
+      }
+    }
+  },
+  "public_image_datasets": {
+    "note": "Single runs on class-balanced samples (seed 20261211) of public MIT-licensed datasets. The images are not stored in this repository. Evaluation splits hold 128 to 200 rows.",
+    "beans": {
+      "source": "AI-Lab-Makerere/beans",
+      "archives_sha256": {
+        "train.zip": "284fe8456ce20687f4367ae7ad94a64577e7f9fde2c2c6b1c74340ab5dc82715",
+        "validation.zip": "90b7aa1c26d91d9afff07a30bbc67a5ea34f1f1397f068d8675be09d7d0c602d",
+        "test.zip": "ca67b15d960d1e2fd9d23fd8498ce86818ead90755c630a43baf19ec4af09312"
+      },
+      "rows": {
+        "train": 240,
+        "validation": 133,
+        "test": 128
+      },
+      "options": 3,
+      "readout_validation": {
+        "job": {
+          "method": "readout",
+          "learning_rate": 0.0005,
+          "batch_size": 8,
+          "epochs": 5
+        },
+        "updates": 150,
+        "initial_train": {
+          "nll": 0.1488493834969024,
+          "correct": 227,
+          "rows": 240
+        },
+        "final_train": {
+          "nll": 0.09720337883893217,
+          "correct": 230,
+          "rows": 240
+        },
+        "initial_eval": {
+          "nll": 0.1251361810429871,
+          "correct": 125,
+          "rows": 133
+        },
+        "final_eval": {
+          "nll": 0.06429374074481617,
+          "correct": 129,
+          "rows": 133
+        }
+      },
+      "readout_test": {
+        "job": {
+          "method": "readout",
+          "learning_rate": 0.0005,
+          "batch_size": 8,
+          "epochs": 5
+        },
+        "updates": 150,
+        "initial_train": {
+          "nll": 0.1488493834969024,
+          "correct": 227,
+          "rows": 240
+        },
+        "final_train": {
+          "nll": 0.09720337883893217,
+          "correct": 230,
+          "rows": 240
+        },
+        "initial_eval": {
+          "nll": 0.1706269633434389,
+          "correct": 120,
+          "rows": 128
+        },
+        "final_eval": {
+          "nll": 0.12906433378038543,
+          "correct": 123,
+          "rows": 128
+        }
+      }
+    },
+    "eurosat_rgb": {
+      "source": "torchgeo/eurosat",
+      "archives_sha256": {
+        "EuroSAT.zip": "8ebea626349354c5328b142b96d0430e647051f26efc2dc974c843f25ecf70bd",
+        "eurosat-train.txt": "1c1d2e855f95deee605a3d992f914d113fddbecf422ec61648057d029a37d695",
+        "eurosat-val.txt": "b385741f31daa9f1250cf1e1fe03adfab394e1172e0693df40141af004f60330",
+        "eurosat-test.txt": "cf37948894c12bd953930ff54ee9b7abf0b31478abb8d25fd2c6c721db74c592"
+      },
+      "rows": {
+        "train": 250,
+        "validation": 150,
+        "test": 200
+      },
+      "options": 10,
+      "described_options": {
+        "readout_validation": {
+          "job": {
+            "method": "readout",
+            "learning_rate": 0.0005,
+            "batch_size": 8,
+            "epochs": 5
+          },
+          "updates": 160,
+          "initial_train": {
+            "nll": 0.3773590276330179,
+            "correct": 222,
+            "rows": 250
+          },
+          "final_train": {
+            "nll": 0.14006309527138072,
+            "correct": 238,
+            "rows": 250
+          },
+          "initial_eval": {
+            "nll": 0.3902916956173297,
+            "correct": 134,
+            "rows": 150
+          },
+          "final_eval": {
+            "nll": 0.2974331549490057,
+            "correct": 137,
+            "rows": 150
+          }
+        },
+        "readout_test": {
+          "job": {
+            "method": "readout",
+            "learning_rate": 0.0005,
+            "batch_size": 8,
+            "epochs": 5
+          },
+          "updates": 160,
+          "initial_train": {
+            "nll": 0.3773590276330179,
+            "correct": 222,
+            "rows": 250
+          },
+          "final_train": {
+            "nll": 0.14006309527138072,
+            "correct": 238,
+            "rows": 250
+          },
+          "initial_eval": {
+            "nll": 0.3938329755686455,
+            "correct": 180,
+            "rows": 200
+          },
+          "final_eval": {
+            "nll": 0.30977063673645394,
+            "correct": 184,
+            "rows": 200
+          }
+        },
+        "decoder_lora_test": {
+          "job": {
+            "method": "lora",
+            "rank": 8,
+            "alpha": 16,
+            "learning_rate": 0.0002,
+            "batch_size": 8,
+            "epochs": 5
+          },
+          "updates": 160,
+          "initial_train": {
+            "nll": 0.3773552729714088,
+            "correct": 222,
+            "rows": 250
+          },
+          "final_train": {
+            "nll": 0.20754237273234935,
+            "correct": 231,
+            "rows": 250
+          },
+          "initial_eval": {
+            "nll": 0.3938350097764128,
+            "correct": 180,
+            "rows": 200
+          },
+          "final_eval": {
+            "nll": 0.31210093607728373,
+            "correct": 182,
+            "rows": 200
+          }
+        },
+        "vision_lora_test": {
+          "job": {
+            "target": "vision",
+            "method": "lora",
+            "vision_layers": "all",
+            "vision_modules": [
+              "attn.qkv",
+              "attn.proj",
+              "mlp.linear_fc1",
+              "mlp.linear_fc2",
+              "merger.linear_fc1",
+              "merger.linear_fc2"
+            ],
+            "rank": 8,
+            "alpha": 16,
+            "learning_rate": 0.0001,
+            "batch_size": 8,
+            "epochs": 3
+          },
+          "updates": 96,
+          "initial_train": {
+            "nll": 0.3782090873718262,
+            "correct": 221,
+            "rows": 250
+          },
+          "final_train": {
+            "nll": 0.12727375411987304,
+            "correct": 244,
+            "rows": 250
+          },
+          "initial_eval": {
+            "nll": 0.3954018664360046,
+            "correct": 180,
+            "rows": 200
+          },
+          "final_eval": {
+            "nll": 0.27970587730407714,
+            "correct": 185,
+            "rows": 200
+          },
+          "wall_seconds": 1569.82
+        }
+      },
+      "opaque_codes": {
+        "note": "Each option's key and description are an arbitrary two-character code. Learning rate and epochs were selected on the validation split from features captured by the native trainer, then one native job was scored on the test split.",
+        "selected_on_validation": {
+          "learning_rate": 0.001,
+          "epochs": 80,
+          "correct": 134,
+          "rows": 150,
+          "nll": 0.435
+        },
+        "readout_test": {
+          "job": {
+            "method": "readout",
+            "learning_rate": 0.001,
+            "batch_size": 8,
+            "epochs": 80
+          },
+          "updates": 2560,
+          "initial_train": {
+            "nll": 2.3114545456397697,
+            "correct": 13,
+            "rows": 250
+          },
+          "final_train": {
+            "nll": 0.2537924580334062,
+            "correct": 235,
+            "rows": 250
+          },
+          "initial_eval": {
+            "nll": 2.3020815855368473,
+            "correct": 16,
+            "rows": 200
+          },
+          "final_eval": {
+            "nll": 0.4982680860649613,
+            "correct": 178,
+            "rows": 200
+          }
+        },
+        "native_http_test": {
+          "base_correct": 16,
+          "trained_correct": 178,
+          "rows": 200
+        }
+      }
+    }
+  }
+}

@@ -99,7 +99,7 @@ pub fn featureRows(
 }
 
 /// All questions about the same state share one vision-tower result per image.
-pub fn imageReadoutRows(cb: *const ComputeBackend, a: std.mem.Allocator, config: Config, ids: []const i64, mask: []const i64, readout_index: []const i64, images: []const Tensor, midloop: bool) ![]f32 {
+pub fn imageFeatureRows(cb: *const ComputeBackend, a: std.mem.Allocator, config: Config, ids: []const i64, mask: []const i64, readout_index: []const i64, images: []const Tensor, last_ffn_input: bool, midloop: bool) ![]f32 {
     if (cb.kind() != .cuda or !config.hasQwen35VisionArchitectureContract()) return error.UnsupportedGlideImages;
     const batch = readout_index.len;
     if (images.len == 0 or images.len > image_names.len or ids.len == 0 or mask.len != ids.len or batch == 0 or ids.len % batch != 0)
@@ -151,7 +151,7 @@ pub fn imageReadoutRows(cb: *const ComputeBackend, a: std.mem.Allocator, config:
             if (!try cb.copyRows2D(a, hidden, offset, projected, 0, geometry.tokenCount(), config.hidden_size)) return error.UnsupportedResidentQwenVision;
         }
     }
-    var forward = Forward{ .cb = cb, .allocator = a, .config = config, .plan = &plan, .initial_hidden = hidden, .midloop = midloop };
+    var forward = Forward{ .cb = cb, .allocator = a, .config = config, .plan = &plan, .initial_hidden = hidden, .last_ffn_input = last_ffn_input, .midloop = midloop };
     owns_hidden = false;
     return forward.run();
 }

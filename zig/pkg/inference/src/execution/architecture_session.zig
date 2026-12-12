@@ -8487,11 +8487,7 @@ fn runGlideReadout(
         if (attention_mask[row * seq_len + @as(usize, @intCast(index))] != 1) return error.InvalidGlideReadoutIndex;
     }
 
-    const hidden_rows = if (image_count > 0) rows: {
-        if (self.arch_config != .gpt or cb.kind() != .cuda) return error.UnsupportedGlideImages;
-        if (comptime build_options.enable_cuda) try cuda_compute_mod.CudaCompute.prepareReadoutBatch(cb, .{ batch, seq_len, real_tokens });
-        break :rows try glide_decoder.imageReadoutRows(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, readout_index, images[0..image_count], head.config.midloop);
-    } else try glideReadoutRows(self, cb, allocator, input_ids, attention_mask, .{ batch, seq_len, real_tokens }, readout_index, false);
+    const hidden_rows = try glideReadoutRows(self, cb, allocator, input_ids, attention_mask, .{ batch, seq_len, real_tokens }, readout_index, images[0..image_count], false);
     defer allocator.free(hidden_rows);
     glide_mod.trace.mark("backbone forward");
     const result = try allocator.alloc(Tensor, 1);
@@ -8507,14 +8503,14 @@ fn runGlideReadout(
 /// Extract one frozen feature per prompt with the same padded layout and
 /// checkpoint-specific pooling positions as a batched serving request.
 pub fn glideTrainingFeatures(session: Session, cb: *ops.ComputeBackend, a: std.mem.Allocator, rows: []const []const i32, pad: i64) ![]f32 {
-    return glideFeatureRows(session, cb, a, rows, pad, false);
+    return glideTrainingFeatureRows(session, cb, a, rows, pad, &.{}, false);
 }
 
 pub fn glideTrainingFfnInputs(session: Session, cb: *ops.ComputeBackend, a: std.mem.Allocator, rows: []const []const i32, pad: i64) ![]f32 {
-    return glideFeatureRows(session, cb, a, rows, pad, true);
+    return glideTrainingFeatureRows(session, cb, a, rows, pad, &.{}, true);
 }
 
-fn glideFeatureRows(session: Session, cb: *ops.ComputeBackend, a: std.mem.Allocator, rows: []const []const i32, pad: i64, last_ffn_input: bool) ![]f32 {
+pub fn glideTrainingFeatureRows(session: Session, cb: *ops.ComputeBackend, a: std.mem.Allocator, rows: []const []const i32, pad: i64, images: []const Tensor, last_ffn_input: bool) ![]f32 {
     const head = getGlideHead(session) orelse return error.ExpectedGlideModel;
     var seq_len: usize = 0;
     for (rows) |row| seq_len = @max(seq_len, row.len);
@@ -8532,13 +8528,17 @@ fn glideFeatureRows(session: Session, cb: *ops.ComputeBackend, a: std.mem.Alloca
         real_tokens += row.len;
     }
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    return glideReadoutRows(self, cb, a, ids, mask, .{ rows.len, seq_len, real_tokens }, readout, last_ffn_input);
+    return glideReadoutRows(self, cb, a, ids, mask, .{ rows.len, seq_len, real_tokens }, readout, images, last_ffn_input);
 }
 
-fn glideReadoutRows(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64, last_ffn_input: bool) ![]f32 {
+fn glideReadoutRows(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64, images: []const Tensor, last_ffn_input: bool) ![]f32 {
     if (comptime build_options.enable_cuda) if (cb.kind() == .cuda)
         try cuda_compute_mod.CudaCompute.prepareReadoutBatch(cb, shape);
 
+    if (images.len > 0) {
+        if (self.arch_config != .gpt or cb.kind() != .cuda or !self.glide_head.?.config.midloop) return error.UnsupportedGlideImages;
+        return glide_decoder.imageFeatureRows(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, readout_index, images, last_ffn_input, self.glide_head.?.config.midloop);
+    }
     const batch, const seq_len, _ = shape;
     return switch (self.arch_config) {
         .modern_bert => |cfg| glide_encoder.featureRows(cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, readout_index, last_ffn_input),

@@ -844,6 +844,179 @@ python zig/pkg/inference/scripts/glide/check_adapter_training.py /absolute/path/
   --device cuda --publisher-backbone --benchmark zig/pkg/inference/zig-out/bin/antfly-inference-glide-bench
 ```
 
+### Image-conditioned training on GLiDE-27B
+
+The native readout and final decoder adapter trainers accept local images in
+each JSONL row's ordered `image_paths` array. Paths are relative to the split
+file or absolute. A row needs `text`, `image_paths`, or both. The trainer uses
+the same image preprocessing, visual token positions and decision readout
+position as serving. It caches one frozen feature per example and preserves
+dataset order across text and image rows. Split-overlap detection includes the
+ordered image patches as well as the tokenized prompt.
+
+Set `"method": "lora", "target": "vision"` to train adapters in the vision
+encoder. The decoder and readout stay frozen, and decoder activation
+checkpointing lets the decision loss backpropagate to the image encoder one
+example at a time. Two optional settings select the adapted projections.
+
+| Setting | Values | Default |
+| --- | --- | --- |
+| `vision_layers` | `last` or `all` of the 27 encoder blocks | `last` |
+| `vision_modules` | Any of `attn.qkv`, `attn.proj`, `mlp.linear_fc1`, `mlp.linear_fc2`, `merger.linear_fc1`, `merger.linear_fc2` | `["mlp.linear_fc2"]` |
+
+The merger projections sit after the last block and ignore `vision_layers`.
+All six modules on all blocks give 110 adapted matrices. This target runs in
+PyTorch. The active Python environment must provide CUDA PyTorch and the
+publisher's `glide` package. The optimizer holds the adapter factors in FP32.
+Each forward rounds the effective projection to BF16, the precision of the
+merged serving checkpoint, and scores the final hidden state with the stored
+readout in FP32 as native serving does. Text-only rows contribute to the mean
+loss and leave the vision adapters unchanged.
+
+`merge_adapter.py` writes a standalone checkpoint for either LoRA target.
+A merged vision checkpoint is a valid `model_dir` for a later native readout
+or decoder adapter job.
+
+#### Checking an image job
+
+For a check, run the job with `"capture_trajectory": true` and a distinct
+output directory. The readout and adapter checkers replay image rows from the
+captured features exactly as they replay text rows. `--decisions-fixture`
+saves the held-out requests and trained probabilities, and
+`check_vision_training.py serve` posts them to a running native server.
+
+```sh
+antfly inference finetune train glide readout-job.json
+python3 zig/pkg/inference/scripts/glide/check_readout_training.py readout-job.json \
+  --local-replay --decisions-fixture readout-decisions.json
+# With the base checkpoint and the trained readout.safetensors served as GLiDE-27B-tuned:
+python3 zig/pkg/inference/scripts/glide/check_vision_training.py serve readout-decisions.json --stage final \
+  --url http://127.0.0.1:8090/ai/v1 --model GLiDE-27B-tuned
+```
+
+`--local-replay` checks each readout gradient at the native weights and
+AdamW with identical gradients. On GLiDE-27B the cached features reach
+magnitude 49, so one-ulp weight differences between two FP32 AdamW
+implementations move a small batch gradient by more than the elementwise
+tolerance after about 15 updates at learning rate `0.001`.
+
+A captured vision run saves the factor gradients, updated factors and each
+effective projection's dense gradient per step. The replay checks the
+low-rank chain rule against the captured dense gradient, replays AdamW on the
+CPU, and recomputes every step with autograd on the dense projections.
+
+```sh
+antfly inference finetune train glide vision-job.json
+python3 zig/pkg/inference/scripts/glide/check_vision_training.py replay vision-job.json reference.json --pread
+python3 zig/pkg/inference/scripts/glide/merge_adapter.py models/GLiDE-27B runs/vision models/GLiDE-27B-tuned
+# With the merged checkpoint running in the native CUDA inference server:
+python3 zig/pkg/inference/scripts/glide/check_vision_training.py serve reference.json --stage final \
+  --url http://127.0.0.1:8090/ai/v1 --model GLiDE-27B-tuned --max-dprob 0.03
+```
+
+PyTorch's memory-efficient attention backward is not reproducible. Two
+backward passes over the same image row differed by 1.2% to 1.9% in relative
+L2 for last-block and merger gradients and by 2.6% to 4.2% for the first
+block. A captured vision run therefore selects the math attention kernel,
+whose backward repeated bit for bit. Its memory grows with the square of the
+prompt length, so ordinary runs keep the default kernel. The replay uses the
+trainer's loss expression, because a one-ulp change in the BF16 hidden
+cotangent changes rounding throughout the backward pass.
+
+#### Image routing results on GB10
+
+The image routing fixture sorts warm and cool colored samples into two bins
+with opaque names. Its 16 training and 8 held-out rows use different images.
+They cover single images, ordered image pairs where the first image decides,
+images without text and text-only rows. Each job below ran 48 updates with
+batch size 4. [Training fixtures](../../testdata/finetune/glide)
+
+| Job | Trainable weights | Learning rate | Train correct | Train NLL | Held-out correct | Held-out NLL |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Readout | 2 active readout rows | 0.001 | 8/16 → 16/16 | 0.741 → 0.431 | 4/8 → 7/8 | 0.794 → 0.507 |
+| LoRA, rank 4 | Final decoder block | 0.001 | 8/16 → 15/16 | 0.741 → 0.442 | 4/8 → 7/8 | 0.794 → 0.539 |
+| QLoRA, rank 4 | Final decoder block | 0.001 | 7/16 → 10/16 | 0.755 → 0.466 | 3/8 → 5/8 | 0.784 → 0.719 |
+| Vision LoRA, rank 8 | Last block `mlp.linear_fc2` | 0.001 | 9/16 → 11/16 | 0.732 → 0.623 | 4/8 → 5/8 | 0.791 → 0.775 |
+| Vision LoRA, rank 8 | 110 projections | 0.0003 | 9/16 → 14/16 | 0.732 → 0.370 | 4/8 → 5/8 | 0.791 → 0.797 |
+
+The fixture asks for an arbitrary label mapping, which the decision head
+learns directly. The vision adapters fit the training images without
+improving the held-out rows. With all 110 projections at learning rate
+`0.001` the training loss returned to even odds (0.732 → 0.696). A native
+readout job on the checkpoint merged from the 110-projection run started at
+14/16 and reached 16/16 on the training rows. Its held-out rows stayed at 6/8
+while their NLL rose from 0.781 to 0.926. This is a small integration fixture.
+
+| Check | Result |
+| --- | --- |
+| Readout, 48 updates, PyTorch at native weights | Gradient 1.91e-6, weight 7.45e-9, loss 6.6e-8 maximum absolute error |
+| LoRA, 48 independently evolving CUDA updates | 288 matrices passed, gradient 2.18e-5, weight 5.76e-6 |
+| QLoRA, 48 independently evolving CUDA updates | 288 matrices passed, gradient 3.86e-5, weight 1.54e-5 |
+| Vision, 4 captured updates on the last block's four projections and both merger layers | 72 dense and factor gradients and all losses identical to the independent replay; chain rule 9.8e-7, AdamW 3.7e-9 |
+| Vision job through `train-glide` and its embedded trainer | Adapter identical to the direct Python run |
+| Trained readout over native HTTP, 8 held-out decisions | 9.5e-6 maximum probability difference from the training features |
+| Merged decoder LoRA over native HTTP, 8 held-out decisions | 3.0e-4 |
+| Readout trained on the merged vision checkpoint, over native HTTP | 3.2e-6 |
+
+The 27B publisher fits the GB10 in BF16 only, so it is a coarser reference
+than the FP32 publisher used for the smaller checkpoints. On this fixture
+its two attention kernels disagreed with each other by 1.2% in the readout
+input and by 0.012 in probability. Native features differed from it by at
+most 1.5%. Most of the fixture's decisions start near even odds, where a
+probability moves by a quarter of the logit error.
+
+| Comparison with the BF16 publisher | Base checkpoint | Trained |
+| --- | ---: | ---: |
+| Readout trained separately on publisher features, 24 rows | 0.020 | 0.031 |
+| Captured vision adapter, native HTTP, 9 probes | 0.009 | 0.024 |
+| 110-projection vision adapter, native HTTP, 24 rows | 0.020 | 0.026 |
+
+Values are maximum absolute probability differences. Native serving followed
+the merged 110-projection adapter through large changes. One training row
+moved from 0.820 to 0.080 in the publisher and from 0.837 to 0.089 over
+native HTTP. The readout comparison passes with `--max-dprob 0.05`, and two
+rows tied within that tolerance changed winner.
+
+The publisher's gradients for the final decoder LoRA were compared with the
+native ones on six sampled updates from the fifth onward. For 35 of the 36
+matrices the cosine was at least 0.998 and the relative L2 difference was
+between 0.8% and 16%. One small gradient on the last update differed by 27%.
+At the second update the gradients are 10 to 100 times smaller and differed
+by up to 63%. `--max-gradient-l2` sets this gate, which stays at 5% for FP32
+references. [Image training receipt](cuda-gb10-27b-image-training.json)
+
+#### Public image datasets on GB10
+
+Two public MIT-licensed datasets give a few hundred real images per job: bean
+leaf photos (`AI-Lab-Makerere/beans`, 3 conditions) and 64×64 EuroSAT RGB
+satellite tiles (`torchgeo/eurosat`, 10 land-use classes). The training splits
+are class-balanced samples of 240 and 250 images. The images are not stored in
+this repository, and the receipt records the archive hashes. Each row below is
+one run with batch size 8, scored on the test split.
+
+| Task | Job | Learning rate | Epochs | Train correct | Test correct | Test NLL |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Beans, described options | Readout | 0.0005 | 5 | 227/240 → 230/240 | 120/128 → 123/128 | 0.171 → 0.129 |
+| EuroSAT, described options | Readout | 0.0005 | 5 | 222/250 → 238/250 | 180/200 → 184/200 | 0.394 → 0.310 |
+| EuroSAT, described options | LoRA, rank 8, final decoder block | 0.0002 | 5 | 222/250 → 231/250 | 180/200 → 182/200 | 0.394 → 0.312 |
+| EuroSAT, described options | Vision LoRA, rank 8, 110 projections | 0.0001 | 3 | 221/250 → 244/250 | 180/200 → 185/200 | 0.395 → 0.280 |
+| EuroSAT, opaque codes | Readout | 0.001 | 80 | 13/250 → 235/250 | 16/200 → 178/200 | 2.302 → 0.498 |
+
+With described options the base checkpoint already answers 90% to 94% of the
+test rows, so training mainly lowers the NLL. The changes in correct answers
+are within the sampling error of these test splits. The opaque-code task
+replaces each class name and description with an arbitrary two-character code,
+so the base checkpoint is at chance. Five epochs at learning rate `0.0005`
+reached 57/200. The learning rate and 80 epochs were then chosen on the
+150-row validation split (134/150), and one job was scored on the test split.
+Posting the 200 test images to the native server gave 16 correct answers with
+the base checkpoint and 178 with the trained readout, the same counts as the
+trainer.
+
+A native readout or decoder LoRA job took 3.3 to 3.8 minutes, nearly all of it
+extracting one feature per image. The vision job took 26 minutes for 96
+updates.
+
 ### Numerical results on the DGX Spark GB10
 
 The CUDA oracle uses PyTorch 2.14.1, FP32 autograd and its default AdamW on
