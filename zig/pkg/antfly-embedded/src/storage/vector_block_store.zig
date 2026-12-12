@@ -97,6 +97,8 @@ pub const RetainedBlock = struct {
         refs: @import("antfly_platform").atomic.Value(u64) = .init(1),
         identity: u64,
         payload: Payload,
+        directory: ?RetainedBlock = null,
+        image: []const u8 = &.{},
     };
 
     fn init(alloc: Allocator, payload: Payload) !RetainedBlock {
@@ -151,6 +153,7 @@ pub const RetainedBlock = struct {
         const shared = self.shared;
         self.* = undefined;
         if (shared.refs.fetchSub(1, .acq_rel) != 1) return;
+        if (shared.directory) |*pinned| pinned.deinit(shared.alloc);
         switch (shared.payload) {
             .mapped => |mapped| {
                 if (comptime builtin.os.tag == .freestanding) {
@@ -1530,6 +1533,15 @@ pub const Store = struct {
             };
             if (!retained) obsolete_paths.appendAssumeCapacity(try self.walPathAlloc(extent.generation));
         };
+        // Retire a directory only when its last shard leaves the manifest.
+        var last: ?u64 = null;
+        if (metadataEnabled()) for (self.manifest_segments) |segment| {
+            if (last == segment.generation) continue;
+            last = segment.generation;
+            if (hasGeneration(next_segments, segment.generation)) continue;
+            try obsolete_paths.ensureUnusedCapacity(self.alloc, 1);
+            obsolete_paths.appendAssumeCapacity(try metadataPath(self, segment.generation));
+        };
         return .{
             .next = .{
                 .alloc = self.alloc,
@@ -1612,6 +1624,9 @@ pub const Store = struct {
     }
 
     fn artifactNameIsLive(self: *const Store, name: []const u8) bool {
+        if (parseMetadataGeneration(name)) |generation| {
+            return hasGeneration(self.manifest_segments, generation);
+        }
         if (parseWalGeneration(name)) |generation| {
             if (generation == self.wal_generation) return true;
             if (self.manifest) |manifest| for (manifest.sealed_wals.slice()) |extent| {
@@ -5721,7 +5736,7 @@ const BlockIdentity = struct {
 };
 
 fn isManagedArtifactName(name: []const u8) bool {
-    return parseWalGeneration(name) != null or parseBlockIdentity(name) != null;
+    return parseWalGeneration(name) != null or parseBlockIdentity(name) != null or parseMetadataGeneration(name) != null;
 }
 
 /// Only a startup owner with no active builders may remove these names.
@@ -5920,23 +5935,187 @@ pub fn validateStagedBlock(store: *const Store, staged: StagedBlock) !ValidatedB
     return readBlockValidated(store, stagedDescriptor(staged));
 }
 
+// This optional cache has no authority over CURRENT or WAL replay. One
+// generation is rebuilt from its already validated source checkpoint.
+// Missing, partial and relocated generations use the native validation path.
+const image_limit = 16 * 1024 * 1024;
+const catalog_limit = 192 * 1024 * 1024;
+const image_magic = "AFVMETA1";
+const image_hash = std.crypto.hash.sha2.Sha256;
+const frame_size = 32 + 4 + 4;
+pub threadlocal var test_use_metadata: bool = false;
+
+pub fn metadataEnabled() bool {
+    return (builtin.is_test and test_use_metadata) or @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_VECTOR_METADATA");
+}
+
+fn parseMetadataGeneration(name: []const u8) ?u64 {
+    return parseSingleNumberName(name, "metadata-", ".afvmeta");
+}
+fn metadataPath(store: *const Store, generation: u64) ![]u8 {
+    const name = try std.fmt.allocPrint(store.alloc, "metadata-{d}.afvmeta", .{generation});
+    defer store.alloc.free(name);
+    return std.fs.path.join(store.alloc, &.{ store.root_dir, name });
+}
+fn hasGeneration(segments: []const vector_manifest.Segment, generation: u64) bool {
+    var lo: usize = 0;
+    var hi = segments.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const g = segments[mid].generation;
+        if (g == generation) return true;
+        if (g < generation) lo = mid + 1 else hi = mid;
+    }
+    return false;
+}
+
+pub fn cacheValidatedGeneration(store: *const Store, validated: []const ValidatedBlock) !void {
+    if (validated.len == 0 or !store.storage.vtable.direct_immutable_mapping) return;
+    const generation = validated[0].reader.generation;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(store.alloc);
+    try out.appendSlice(store.alloc, image_magic);
+    for (validated) |item| {
+        if (item.reader.generation != generation or item.block.shared.payload != .mapped) return;
+        const stamp = item.block.shared.payload.mapped.file_stamp orelse return;
+        const pos = out.items.len;
+        if (frame_size + 32 > image_limit - pos) return error.MetadataTooLarge;
+        try out.appendSlice(store.alloc, &stamp);
+        try out.appendNTimes(store.alloc, 0, 8);
+        try item.reader.appendMetadata(store.alloc, &out, image_limit - 32);
+        std.mem.writeInt(u32, out.items[pos + 32 ..][0..4], item.reader.shard_id, .little);
+        std.mem.writeInt(u32, out.items[pos + 36 ..][0..4], @intCast(out.items.len - pos - frame_size), .little);
+    }
+    var digest: [32]u8 = undefined;
+    image_hash.hash(out.items, &digest, .{});
+    try out.appendSlice(store.alloc, &digest);
+    const path = try metadataPath(store, generation);
+    defer store.alloc.free(path);
+    try atomicReplace(store.alloc, store.storage, path, out.items);
+}
+
+fn attachMetadata(store: *Store, blocks: []RetainedBlock) void {
+    var start: usize = 0;
+    var budget: usize = catalog_limit;
+    var buffer: ?[]u8 = null;
+    defer if (buffer) |scratch| store.alloc.free(scratch);
+    while (start < blocks.len and budget > 0) {
+        const generation = store.manifest_segments[start].generation;
+        var end = start + 1;
+        while (end < blocks.len and store.manifest_segments[end].generation == generation) end += 1;
+        budget -= attachGeneration(store, store.manifest_segments[start..end], blocks[start..end], budget, &buffer) catch 0;
+        start = end;
+    }
+}
+
+fn coldMetadata(mapping: RetainedBlock.MappedPayload, alloc: Allocator, buffer: *?[]u8) !?[]u8 {
+    if (comptime builtin.os.tag != .linux) return null;
+    if (mapping.bytes.len < 256 * 1024 or mapping.try_read_into == null) return null;
+    var pages: [image_limit / std.heap.page_size_min]u8 = undefined;
+    const count = try std.math.divCeil(usize, mapping.bytes.len, std.heap.pageSize());
+    if (std.os.linux.mincore(mapping.bytes.ptr, mapping.bytes.len, &pages) == 0) {
+        for (pages[0..count]) |state| {
+            if (state & 1 == 0) break;
+        } else return null;
+    }
+    if (buffer.* == null) buffer.* = try alloc.alloc(u8, 1024 * 1024);
+    return buffer.*;
+}
+
+fn attachGeneration(store: *Store, segments: []const vector_manifest.Segment, blocks: []RetainedBlock, budget: usize, buffer: *?[]u8) !usize {
+    const path = try metadataPath(store, segments[0].generation);
+    defer store.alloc.free(path);
+    var mapping = try store.storage.mapFreshImmutableArtifact(store.alloc, path, .preserve_cached);
+    var pinned = RetainedBlock.init(store.alloc, .{ .mapped = mapping }) catch |err| {
+        mapping.deinit();
+        return err;
+    };
+    defer pinned.deinit(store.alloc);
+    const bytes = mapping.bytes;
+    if (bytes.len > @min(budget, image_limit) or bytes.len < image_magic.len + 32) return 0;
+
+    const body = bytes[0 .. bytes.len - 32];
+    // The digest consumes every byte. Avoid triggering a mapped fault on
+    // the first page before the sequential reads have populated the cache.
+    var digest: [32]u8 = undefined;
+    if (try coldMetadata(mapping, store.alloc, buffer)) |scratch| {
+        var hash = image_hash.init(.{});
+        var pos: usize = 0;
+        while (pos < bytes.len) {
+            const dst = scratch[0..@min(scratch.len, bytes.len - pos)];
+            try mapping.readAllAt(dst, pos);
+            hash.update(dst[0..@min(dst.len, body.len -| pos)]);
+            pos += dst.len;
+        }
+        hash.final(&digest);
+    } else image_hash.hash(body, &digest, .{});
+    if (!std.mem.eql(u8, &digest, bytes[body.len..]) or !std.mem.startsWith(u8, body, image_magic)) return 0;
+    var rest: []const u8 = body[image_magic.len..];
+    // Validate all framing before attaching any leases. Partial generation
+    // compaction may leave gaps in the active shard sequence.
+    var which: usize = 0;
+    var last: ?u32 = null;
+    while (rest.len != 0) {
+        if (rest.len < frame_size) return 0;
+        const shard = std.mem.readInt(u32, rest[32..36], .little);
+        const size = std.mem.readInt(u32, rest[36..40], .little);
+        if (size == 0 or size > rest.len - frame_size) return 0;
+        if (last) |prev| if (shard <= prev) return 0;
+        last = shard;
+        if (which < segments.len and shard == segments[which].shard_id) {
+            const stamp = blocks[which].shared.payload.mapped.file_stamp orelse return 0;
+            if (!std.mem.eql(u8, &stamp, rest[0..32])) return 0;
+            which += 1;
+        }
+        rest = rest[frame_size..][size..];
+    }
+    if (which != segments.len) return 0;
+    rest = body[image_magic.len..];
+    which = 0;
+    while (which < segments.len) {
+        const shard = std.mem.readInt(u32, rest[32..36], .little);
+        const size = std.mem.readInt(u32, rest[36..40], .little);
+        if (shard == segments[which].shard_id) {
+            const shared = blocks[which].shared;
+            shared.directory = pinned.retain();
+            shared.image = rest[frame_size..][0..size];
+            which += 1;
+        }
+        rest = rest[frame_size..][size..];
+    }
+    return bytes.len;
+}
+
+fn validateCompact(bytes: []const u8, image: []const u8, d: vector_manifest.Segment) !vector_block.Reader {
+    if (bytes.len != d.bytes) return error.VectorBlockDescriptorMismatch;
+    const r = try vector_block.Reader.initWithMetadata(bytes, image, d.admission_checksum);
+    if (r.generation != d.generation or r.shard_id != d.shard_id or r.covered_source_sequence != d.covered_source_sequence) return error.VectorBlockDescriptorMismatch;
+    return r;
+}
+
 /// Map on the owning thread so storage and allocator lifetimes are unchanged.
 /// Workers only inspect pinned immutable bytes and write disjoint reader slots.
 /// A stale descriptor or unavailable mapping takes the normal refresh/read path.
 fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vector_block.Reader) !bool {
     var mapped: usize = 0;
     var admitted = false;
+    const use_metadata = metadataEnabled();
     defer if (!admitted) {
         for (blocks[0..mapped]) |*block| block.deinit(store.alloc);
     };
     for (store.manifest_segments, blocks) |descriptor, *block| {
         const path = try store.blockPathAlloc(descriptor.generation, descriptor.shard_id);
         defer store.alloc.free(path);
-        var mapping = store.storage.mapDirectImmutableArtifact(store.alloc, path) catch return false;
+        // A cached fd can refer to an older inode with the same name.
+        var mapping = if (use_metadata)
+            store.storage.mapFreshImmutableArtifact(store.alloc, path, .preserve_cached) catch return false
+        else
+            store.storage.mapDirectImmutableArtifact(store.alloc, path) catch return false;
         errdefer mapping.deinit();
         block.* = try RetainedBlock.init(store.alloc, .{ .mapped = mapping });
         mapped += 1;
     }
+    if (use_metadata) attachMetadata(store, blocks);
     const Validation = struct {
         descriptors: []const vector_manifest.Segment,
         blocks: []const RetainedBlock,
@@ -5947,7 +6126,14 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
             const from = self.blocks.len * lane / lanes;
             const to = self.blocks.len * (lane + 1) / lanes;
             for (from..to) |i| {
-                self.readers[i] = validateColdMappedBlock(self.blocks[i].shared.payload.mapped.bytes, self.descriptors[i]) catch {
+                const shared = self.blocks[i].shared;
+                if (shared.directory != null) {
+                    if (validateCompact(shared.payload.mapped.bytes, shared.image, self.descriptors[i])) |reader| {
+                        self.readers[i] = reader;
+                        continue;
+                    } else |_| {}
+                }
+                self.readers[i] = validateColdMappedBlock(shared.payload.mapped.bytes, self.descriptors[i]) catch {
                     self.failed.store(true, .monotonic);
                     return;
                 };
@@ -5957,6 +6143,15 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
     var validation: Validation = .{ .descriptors = store.manifest_segments, .blocks = blocks, .readers = readers };
     @import("cold_recovery.zig").run(&validation);
     admitted = !validation.failed.load(.monotonic);
+    // Workers never free mappings through a caller-owned allocator.
+    if (admitted and use_metadata) for (blocks, readers) |block, reader| {
+        const shared = block.shared;
+        if (reader.compact.len == 0) if (shared.directory) |*dir| {
+            dir.deinit(shared.alloc);
+            shared.directory = null;
+            shared.image = &.{};
+        };
+    };
     return admitted;
 }
 
@@ -6071,12 +6266,49 @@ test "cold mapped vector blocks validate every shard before admission" {
         input.* = .{ .shard_id = @intCast(i), .bytes = try writer.build() };
         count += 1;
     }
+    test_use_metadata = true;
+    defer test_use_metadata = false;
     try store.publishGeneration(1, 0, &inputs, true);
+    const cache_path = try metadataPath(&store, 1);
+    defer alloc.free(cache_path);
     {
         var opened = try Store.openWithBlocks(alloc, storage, directory.path());
         defer opened.deinit();
-        for (opened.readers, 0..) |reader, i| try std.testing.expectEqual(i, reader.shard_id);
+        var validated: [64]ValidatedBlock = undefined;
+        for (opened.readers, 0..) |reader, i| {
+            try std.testing.expectEqual(i, reader.shard_id);
+            try std.testing.expectEqual(0, reader.compact.len);
+            validated[i] = .{ .reader = reader, .block = opened.blocks[i] };
+        }
+        try cacheValidatedGeneration(&store, &validated);
     }
+    var lease = blk: {
+        var opened = try Store.openReadOnlyWithBlocks(alloc, storage, directory.path());
+        defer opened.deinit();
+        for (opened.readers) |reader| try std.testing.expect(reader.compact.len > 0);
+        try opened.shareSegmentCatalog();
+        const view = try opened.clone(alloc);
+        try std.testing.expectEqual(opened.shared_catalog, view.shared_catalog);
+        break :blk view;
+    };
+    defer lease.deinit();
+    const original = try storage.readFileAlloc(alloc, cache_path, image_limit);
+    defer alloc.free(original);
+    original[image_magic.len] ^= 1;
+    try atomicReplace(alloc, storage, cache_path, original);
+    {
+        var fallback = try Store.openReadOnlyWithBlocks(alloc, storage, directory.path());
+        defer fallback.deinit();
+        for (fallback.readers) |reader| try std.testing.expectEqual(0, reader.compact.len);
+    }
+    original[image_magic.len] ^= 1;
+    try atomicReplace(alloc, storage, cache_path, original);
+    const orphan = try metadataPath(&store, 99);
+    defer alloc.free(orphan);
+    try atomicReplace(alloc, storage, orphan, original);
+    _ = try store.reclaimStartupFiles();
+    try std.testing.expectError(error.FileNotFound, storage.fileSize(orphan));
+    try std.testing.expectEqual(original.len, try storage.fileSize(cache_path));
     const path = try store.blockPathAlloc(1, 63);
     defer alloc.free(path);
     const corrupt = try alloc.dupe(u8, inputs[63].bytes);
@@ -6091,6 +6323,21 @@ test "cold mapped vector blocks validate every shard before admission" {
     corrupt[36] ^= 1;
     try atomicReplace(alloc, storage, path, corrupt);
     try std.testing.expectError(error.VectorBlockHeaderChecksumMismatch, Store.openWithBlocks(alloc, storage, directory.path()));
+    // A fresh open must reject corrupted native metadata despite the valid
+    // directory. The retained view still owns both old inodes.
+    try std.testing.expect((try lease.get(key, 0, 1)) == .vector);
+    try atomicReplace(alloc, storage, path, inputs[63].bytes);
+    var replacement = try vector_block.Writer.init(alloc, 2, 0, 1, 0);
+    defer replacement.deinit();
+    try replacement.appendVector(key, 0, 2, &.{ 3, 4 });
+    const fresh = try replacement.build();
+    defer alloc.free(fresh);
+    try store.publishGeneration(2, 0, &.{.{ .shard_id = 0, .bytes = fresh }}, true);
+    try std.testing.expectError(error.FileNotFound, storage.fileSize(cache_path));
+    var next = try Store.openWithBlocks(alloc, storage, directory.path());
+    defer next.deinit();
+    try std.testing.expectEqual(2, (try next.get(key, 0, 2)).vector.revision);
+    try std.testing.expectEqual(1, (try lease.get(key, 0, 1)).vector.revision);
 }
 
 test "vector block store publishes base and replays committed WAL" {
@@ -8746,4 +8993,111 @@ test "retained split matrix native lookup benchmark checks filtered catalog succ
     try std.testing.expect((try third.get("old", 2, 3)) == .vector);
     try std.testing.expect((try same.get("old", 2, null)) == .tombstone);
     try std.testing.expect((try third.get("new", 2, null)) == .vector);
+}
+
+test "retained split matrix native lookup benchmark compact source reopen" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const source = std.mem.span(std.c.getenv("ANTFLY_BENCH_BLOCK_DIR") orelse return error.SkipZigTest);
+    if (!std.fs.path.isAbsolute(source)) return error.ExpectedAbsolutePath;
+    const a = std.heap.page_allocator;
+    const io = std.testing.io;
+    const bench = @import("benchmark_device_io.zig");
+    var disk = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer disk.deinit();
+    const storage = disk.storage();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    test_use_metadata = true;
+    defer test_use_metadata = false;
+    const start = readWindowClock({});
+    const before = (try bench.Device.baseline()) orelse return error.ExpectedDevice;
+    var image_bytes: u64 = 0;
+    var generations: usize = 0;
+    var expected_rows: usize = 0;
+    var expected_blocks: usize = 0;
+    var paths: std.ArrayList([]u8) = .empty;
+    defer {
+        for (paths.items) |path| a.free(path);
+        paths.deinit(a);
+    }
+    {
+        var opened = try Store.openReadOnlyWithBlocks(a, storage, source);
+        defer opened.deinit();
+        if (opened.readers.len < 64) return error.ExpectedMappedFixture;
+        expected_blocks = opened.readers.len;
+        try paths.ensureTotalCapacity(a, expected_blocks * 2);
+        for (opened.store.manifest_segments) |seg| paths.appendAssumeCapacity(try checkpointBlockPathAlloc(a, source, seg.generation, seg.shard_id));
+        const names = try storage.listFileNamesAlloc(a, source);
+        defer lsm_backend.Storage.freeFileNames(a, names);
+        for (names) |name| {
+            if (!std.mem.eql(u8, name, current_name) and parseWalGeneration(name) == null and parseBlockIdentity(name) == null) continue;
+            const path = try std.fs.path.join(a, &.{ source, name });
+            defer a.free(path);
+            try tmp.dir.symLink(io, path, name, .{});
+        }
+        // Only cache files go to the disposable directory. Neither arm
+        // writes to the stopped, read-only source volume.
+        var destination: Store = .{ .alloc = a, .storage = storage, .root_dir = root };
+        var i: usize = 0;
+        while (i < opened.readers.len) {
+            const gen = opened.readers[i].generation;
+            var batch: std.ArrayList(ValidatedBlock) = .empty;
+            defer batch.deinit(a);
+            while (i < opened.readers.len and opened.readers[i].generation == gen) : (i += 1) {
+                const r = opened.readers[i];
+                if (r.compact.len != 0) return error.ExpectedUncachedSource;
+                expected_rows += r.count;
+                try batch.append(a, .{ .block = opened.blocks[i], .reader = r });
+            }
+            try cacheValidatedGeneration(&destination, batch.items);
+            const path = try metadataPath(&destination, gen);
+            paths.appendAssumeCapacity(path);
+            image_bytes += try storage.fileSize(path);
+            generations += 1;
+        }
+    }
+    const prep = (try bench.Device.sample()).?;
+    std.debug.print("STORE_PREP blocks={} rows={} generations={} image={} ns={} reads={} bytes={}\n", .{ expected_blocks, expected_rows, generations, image_bytes, readWindowClock({}) - start, prep.reads - before.reads, prep.bytes - before.bytes });
+    try std.testing.expectEqual(expected_blocks + generations, paths.items.len);
+    for ([_]bool{ false, true, true, false }) |compact| {
+        test_use_metadata = compact;
+        var pages: usize = 0;
+        var files_checked: usize = 0;
+        for (paths.items) |path| {
+            const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+            defer file.close(io);
+            const size = (try file.stat(io)).size;
+            const map = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0);
+            defer std.posix.munmap(map);
+            pages += try bench.evictMappedFile(a, file, map);
+            files_checked += 1;
+        }
+        try std.testing.expectEqual(expected_blocks + generations, files_checked);
+        for ([_]bool{ false, true }) |warm| {
+            const initial = (try bench.Device.sample()).?;
+            const t = readWindowClock({});
+            var opened = try Store.openReadOnlyWithBlocks(a, storage, root);
+            defer opened.deinit();
+            try opened.prepareSourceSegmentCatalog(null);
+            const elapsed = readWindowClock({}) - t;
+            const after = (try bench.Device.sample()).?;
+            var rows: usize = 0;
+            try std.testing.expectEqual(expected_blocks, opened.readers.len);
+            for (opened.readers) |r| {
+                if ((r.compact.len != 0) != compact) return error.UnexpectedAdmissionPath;
+                for (0..r.count) |idx| {
+                    const id = r.sourceIdentityAt(idx);
+                    const found = try r.locateHashed(id.key, id.hash, id.source_sequence, id.revision);
+                    if (found != .vector or found.vector.index_row != idx) return error.LocationMismatch;
+                    rows += 1;
+                }
+            }
+            try std.testing.expectEqual(expected_rows, rows);
+            const check = (try bench.Device.sample()).?;
+            std.debug.print("STORE_OPEN compact={} warm={} pages={} ns={} reads={} bytes={} lookup_reads={}\n", .{ compact, warm, pages, elapsed, after.reads - initial.reads, after.bytes - initial.bytes, check.reads - after.reads });
+            if (!warm and after.reads == initial.reads) return error.ExpectedColdRead;
+        }
+    }
 }

@@ -3090,3 +3090,91 @@ hashes and validates the whole image on every open. The per-row scan
 reuses the admitted reader. These measurements do not include publishing
 the image with a new generation or serving overlapping HTTP queries.
 The ordinary store still opens native files.
+
+#### Source checkpoint metadata and cold reopen
+
+Set `ANTFLY_EXPERIMENT_VECTOR_METADATA=1` on a native source store to
+write optional per-generation metadata after snapshot checkpoints.
+The default remains off. After CURRENT commits and the writer fence
+opens, the checkpoint still owns its staged block leases. It writes
+an atomic cache from those leases. Failure leaves the committed
+checkpoint intact. A writer reaching the WAL hard cap can still wait
+for the builder reservation. This path does not retrofit previously
+published checkpoints or build caches on read-only opens.
+
+The mapped recovery path starts at 64 blocks. It validates the image
+digest and matches each active shard to the mapped file's device,
+inode and change timestamp before checking native descriptor fields
+and CRCs. A copy on a different filesystem can therefore fall back to
+native validation. The cache accelerates admission under the existing
+immutable-file contract. It does not scrub dormant native metadata
+pages for bit rot. Payload checks remain lazy. Each block lease pins
+its image, including across WAL successors. Removing the last shard
+retires the directory. Startup cleanup can remove orphan cache files.
+Limits are 16 MiB per image and 192 MiB per opening catalog. Multiple
+catalogs can coexist. These are experimental limits, without a global
+eviction policy.
+
+Run `zig build antfly-cold-storage-test` for the forced directory and
+native controls. The metadata publication test appends a vector at
+the cache write boundary and injects NoSpaceLeft at the next one.
+Reopening must recover all 512 original vectors and the suffix. The
+mapped block test checks corruption, inode replacement, stale file
+reclamation and the old generation's contents after cutover.
+
+For Linux, build `zig build install-retained-split-bench --release=fast`.
+Use a stopped, read-only source-vectors mount as the absolute
+`ANTFLY_BENCH_BLOCK_DIR` and set `ANTFLY_BENCH_DENSE_IO_DEVICE` to the
+cgroup device. Leave the experiment flag unset. The test toggles it
+internally. Run the following from an empty private directory on the
+same device. Allow at least 200 MiB for temporary cache images.
+
+```sh
+/path/to/retained-split-bench --test-filter 'compact source reopen' --require-no-skips
+```
+
+The fixture links the unchanged manifest, WAL and blocks into scratch.
+Only scratch receives metadata. The two paths open the same scratch
+root, including link traversal. Each cold pass verifies eviction of
+all native block and image pages. The manifest, WAL and filesystem
+metadata may remain cached. Timings include read-only store open and
+source segment catalog preparation. The key scan follows separately.
+
+On the 4-vCPU, 8-GiB Linux VM at 300 read IOPS the retained source
+contained 3,072 blocks and 1,122,307 rows. The 24 images occupied
+139,597,108 bytes. The first harness attempt counted only regular
+files in scratch and stopped before timing. The corrected harness
+enumerated 3,096 paths from the manifest and image outputs, verifying
+910,292 nonresident pages before each cold open.
+
+The first comparison checked the cache digest through sequentially
+advised mappings. SHA-256 of the benchmark was
+`dc0c2f2af2e1e4a42f4ef7ae90f2f22ebc7dc6cb8e715de069d9e94aca312bd0`.
+Preparation took 3.50 s with one device read. Each trial used native,
+compact, compact, native order. Native opens took 58.36–64.38 s
+(8,183 reads, 880.70 MB) and compact opens took 3.60–3.68 s
+(1,077 reads, 139.62 MB). Warm opens took 63–68 and 367–369 ms
+respectively.
+
+The current Linux path checks residency for images of at least 256 KiB.
+For a cold image it hashes bounded positional reads using one reusable
+1 MiB buffer per opening catalog. The mapping remains pinned for
+subsequent lookups. A resident image uses the mapped digest path.
+The v0.3.x executable's SHA-256 was
+`a9b17e28da837b06ee452632fde59e709b0058f782c26fce74a5cf036d914f75`.
+Preparation took 4.35 s with zero device reads.
+
+| Open mode | Cold s | Reads | Device MB | Warm ms |
+| --- | ---: | ---: | ---: | ---: |
+| Native | 62.727 | 8,183 | 880.70 | 58.84 |
+| Compact | 1.176 | 229 | 139.62 | 371.61 |
+| Compact | 0.782 | 221 | 139.62 | 369.98 |
+| Native | 58.770 | 8,183 | 880.70 | 61.87 |
+
+All eight subsequent identity scans verified all 1,122,307 row
+locations and issued zero additional reads. Both compact cold opens
+beat both native controls on reads and time. The warm regression
+remains. Each independent reopen rechecks every image. Existing
+reader clones share the verified catalog. This test covers source
+storage recovery in isolation. It excludes startup of the public
+server, active replacement, posting traversal, projection and ranking.
