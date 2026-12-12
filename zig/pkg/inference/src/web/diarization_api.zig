@@ -192,21 +192,21 @@ fn speakerLimit(max_speakers: u32) !u8 {
     return @intCast(max_speakers);
 }
 
-/// JSON for regions `[first..]` of `timeline`:
+/// JSON for regions since `since_ns` of `timeline`:
 /// `{"regions":[{"start_ms":0,"end_ms":1200,"speakers":["SPEAKER_00"]}],
 ///   "covered_ms":1200,"speakers_saturated":false}`. Silence regions are
 /// omitted; times are milliseconds from the start of the recording.
-fn regionsJson(allocator: std.mem.Allocator, timeline: *const timeline_mod.Timeline, first: usize, end: usize, covered_ms: u64, saturated: bool) ![]u8 {
+fn regionsJson(allocator: std.mem.Allocator, timeline: *const timeline_mod.Timeline, since_ns: i64, covered_ms: u64, saturated: bool) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     const w = &out.writer;
     try w.writeAll("{\"regions\":[");
     var written: usize = 0;
-    for (first..end) |i| {
+    for (timeline.first(since_ns)..timeline.len()) |i| {
         const region = timeline.at(i);
         if (region.speakers == 0) continue;
         if (written != 0) try w.writeByte(',');
-        try w.print("{{\"start_ms\":{d},\"end_ms\":{d},\"speakers\":[", .{ @divFloor(region.start_ns, std.time.ns_per_ms), @divFloor(region.end_ns, std.time.ns_per_ms) });
+        try w.print("{{\"start_ms\":{d},\"end_ms\":{d},\"speakers\":[", .{ @divFloor(@max(region.start_ns, since_ns), std.time.ns_per_ms), @divFloor(region.end_ns, std.time.ns_per_ms) });
         var bits = region.speakers;
         var n: usize = 0;
         while (bits != 0) : (bits &= bits - 1) {
@@ -232,7 +232,7 @@ pub fn diarizeAlloc(allocator: std.mem.Allocator, handle: u32, pcm: []const f32,
     defer live.deinit();
     try live.feed(samples);
     try live.finish();
-    return regionsJson(allocator, &live.timeline, 0, live.timeline.len(), live.coveredMs(), live.analyzer.saturated());
+    return regionsJson(allocator, &live.timeline, 0, live.coveredMs(), live.analyzer.saturated());
 }
 
 // ---------------------------------------------------------------------------
@@ -243,8 +243,7 @@ pub fn diarizeAlloc(allocator: std.mem.Allocator, handle: u32, pcm: []const f32,
 const Stream = struct {
     model: *Model,
     live: live_mod.LiveSpeakers,
-    /// Timeline regions already returned.
-    sent: usize = 0,
+    sent_ns: i64 = 0,
 };
 
 const StreamSlot = struct { handle: u32 = 0, stream: ?*Stream = null };
@@ -273,14 +272,38 @@ pub fn openStream(allocator: std.mem.Allocator, handle: u32, profile: u32, max_s
 }
 
 fn takeRegions(allocator: std.mem.Allocator, stream: *Stream) ![]u8 {
-    // The last region can still grow until another one follows it, so it is
-    // held back until then or until the stream ends.
-    const count = stream.live.timeline.len();
-    const end = if (stream.live.finished) count else count -| 1;
-    const first = @min(stream.sent, end);
-    const json = try regionsJson(allocator, &stream.live.timeline, first, end, stream.live.coveredMs(), stream.live.analyzer.saturated());
-    stream.sent = end;
+    return drainRegions(allocator, &stream.live.timeline, &stream.sent_ns, stream.live.coveredMs(), stream.live.analyzer.saturated());
+}
+
+fn drainRegions(allocator: std.mem.Allocator, timeline: *timeline_mod.Timeline, sent_ns: *i64, covered_ms: u64, saturated: bool) ![]u8 {
+    const json = try regionsJson(allocator, timeline, sent_ns.*, covered_ms, saturated);
+    // Keep the tail for contiguous appends. A continuing speaker extends
+    // it in place, so return only the extension on the next push.
+    if (timeline.len() != 0) {
+        const tail = timeline.at(timeline.len() - 1);
+        sent_ns.* = tail.end_ns;
+        timeline.spans.items[0] = tail;
+        timeline.spans.shrinkRetainingCapacity(1);
+    }
     return json;
+}
+
+test "browser diarization emits ongoing speech once and drops delivered history" {
+    const a = std.testing.allocator;
+    var timeline: timeline_mod.Timeline = .{};
+    defer timeline.deinit(a);
+    var sent: i64 = 0;
+    const ms = std.time.ns_per_ms;
+    try timeline.append(a, .{ .start_ns = 0, .end_ns = 100 * ms, .speakers = 1 });
+    const first = try drainRegions(a, &timeline, &sent, 100, false);
+    defer a.free(first);
+    try std.testing.expect(std.mem.indexOf(u8, first, "\"end_ms\":100") != null);
+    try timeline.append(a, .{ .start_ns = 100 * ms, .end_ns = 200 * ms, .speakers = 1 });
+    try timeline.append(a, .{ .start_ns = 200 * ms, .end_ns = 300 * ms, .speakers = 0 });
+    const next = try drainRegions(a, &timeline, &sent, 300, false);
+    defer a.free(next);
+    try std.testing.expect(std.mem.indexOf(u8, next, "\"start_ms\":100,\"end_ms\":200") != null);
+    try std.testing.expectEqual(1, timeline.len());
 }
 
 /// Push 16 kHz mono PCM; returns JSON of regions that became final.
@@ -391,12 +414,14 @@ test "browser diarization matches the native model and streams final regions" {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var offset: usize = 0;
-    while (offset <= pcm.items.len) : (offset += 4000) {
+    while (true) {
         const piece = pcm.items[offset..@min(pcm.items.len, offset + 4000)];
         const json = if (piece.len == 0) try finishStreamAlloc(a, stream) else try pushStreamAlloc(a, stream, piece);
         defer a.free(json);
         const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{});
         try regions.appendSlice(a, parsed.object.get("regions").?.array.items);
+        if (piece.len == 0) break;
+        offset += piece.len;
     }
     const whole_regions = (try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), whole, .{})).object.get("regions").?.array.items;
     try std.testing.expect(whole_regions.len > 0);

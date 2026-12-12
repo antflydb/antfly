@@ -708,3 +708,20 @@ test "analysis checkpoints resume exactly" {
     defer rejected.deinit();
     try std.testing.expectError(error.InvalidSpeakerCheckpoint, rejected.restore(corrupt));
 }
+
+test "live speakers advance on group-aligned packets before EOF" {
+    const a = std.testing.allocator;
+    const pcm = try testAudio(a, 2 * sample_rate);
+    defer a.free(pcm);
+    var stub = try Stub.calibrated(a, pcm);
+    var live = try @import("live_speakers.zig").LiveSpeakers.init(a, testConfig(), stub.backend(), .offline, 2);
+    defer live.deinit();
+    var packets = std.mem.window(f32, pcm, 320, 320);
+    while (packets.next()) |packet| {
+        try live.feed(packet);
+        try std.testing.expect(live.pending.items.len <= 640);
+    }
+    try std.testing.expect(live.coveredMs() > 0);
+    try live.finish();
+    try std.testing.expectEqual(2000, live.coveredMs());
+}

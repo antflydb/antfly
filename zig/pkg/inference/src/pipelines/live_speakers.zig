@@ -87,7 +87,11 @@ pub const LiveSpeakers = struct {
         var regions: std.ArrayListUnmanaged(timeline_mod.Span) = .empty;
         defer regions.deinit(self.allocator);
         while (!self.analyzer.finished) {
-            const available = self.analyzer.totalFrames(self.received) -| self.analyzer.pushed_frames;
+            // A centered FFT needs samples past the last hop. Count only
+            // complete windows until EOF, when the feature plan pads the tail.
+            const config = self.analyzer.config;
+            const lookahead = if (total == null) config.n_fft / 2 -| config.hop_length else 0;
+            const available = self.analyzer.totalFrames(self.received -| lookahead) -| self.analyzer.pushed_frames;
             const count: u64 = if (total != null) @max(available, 1) else available - available % factor;
             if (count == 0) break;
             const wanted = self.analyzer.need(count, total);
@@ -152,6 +156,9 @@ pub fn Holdback(comptime Event: type) type {
         /// stamping finals with `label(event)`; stops at the first final
         /// whose speakers are not final yet.
         pub fn release(self: *Self, allocator: std.mem.Allocator, speakers: *const LiveSpeakers, out: *std.ArrayListUnmanaged(Event)) !void {
+            // Reserve before transferring ownership so failure leaves all
+            // events owned exclusively by the queue.
+            try out.ensureUnusedCapacity(allocator, self.queue.items.len);
             var released: usize = 0;
             for (self.queue.items) |*event| {
                 if (event.kind == .final) {
@@ -159,7 +166,7 @@ pub fn Holdback(comptime Event: type) type {
                     event.speaker = found.speaker;
                     event.speakers = found.speakers;
                 }
-                try out.append(allocator, event.*);
+                out.appendAssumeCapacity(event.*);
                 released += 1;
             }
             std.mem.copyForwards(Event, self.queue.items[0 .. self.queue.items.len - released], self.queue.items[released..]);
@@ -191,6 +198,9 @@ test "live speakers hold finals until covered and report turns" {
     try hold.push(a, .{ .kind = .final, .start_ms = 1000, .end_ms = 1900 });
     var out: std.ArrayListUnmanaged(Event) = .empty;
     defer out.deinit(a);
+    try std.testing.expectError(error.OutOfMemory, hold.release(std.testing.failing_allocator, &live, &out));
+    try std.testing.expectEqual(3, hold.queue.items.len);
+    try std.testing.expectEqual(0, out.items.len);
     try hold.release(a, &live, &out);
     try std.testing.expectEqual(@as(usize, 3), out.items.len);
     try std.testing.expectEqual(@as(?u8, 0), out.items[0].speaker);

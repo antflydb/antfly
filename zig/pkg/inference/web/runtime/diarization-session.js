@@ -86,6 +86,7 @@ export async function loadDiarizer({ abi, config, processor, weights, onProgress
     const sortformerGguf = isGguf && config == null && tensors.metadata?.['general.architecture'] === 'sortformer';
     if (config == null && !sortformerGguf) throw new Error('Diarization model is missing config.json');
     const [c, p] = await Promise.all([bytesOf(sortformerGguf ? JSON.stringify(tensors.metadata) : config), bytesOf(processor)]);
+    signal?.throwIfAborted?.();
     handle = abi.invoke('diarization_create', [put(c), abi.size(c.length), put(p), abi.size(p.length)]);
     releaseScratch();
     let loaded = 0;
@@ -93,6 +94,7 @@ export async function loadDiarizer({ abi, config, processor, weights, onProgress
     for (const tensor of tensors) {
       signal?.throwIfAborted?.();
       const data = await weights.read(tensor.offset, tensor.length);
+      signal?.throwIfAborted?.();
       if (data.length !== tensor.length) throw new Error(`Short read for ${tensor.name}`);
       const name = textEncoder.encode(tensor.name);
       const shape = new BigInt64Array(tensor.shape.map(BigInt));
@@ -102,6 +104,7 @@ export async function loadDiarizer({ abi, config, processor, weights, onProgress
       count += 1;
       onProgress?.({ loaded, total, tensors: count });
     }
+    signal?.throwIfAborted?.();
     abi.invoke('diarization_finalize', [handle]);
   } catch (error) {
     releaseScratch();
