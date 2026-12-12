@@ -32529,7 +32529,7 @@ fn publishOrderedUnitChunksGenerationWithAllocator(runtime: *EnrichmentRuntime, 
             try chunkTextWithProviderForEnrichment(runtime, alloc, unit.text, config.chunker_json, runtime.config.chunk_provider)
         else
             try chunker_mod.chunkText(alloc, unit.text, config.chunk_size, config.chunk_overlap);
-        if (seeded_unit_chunks == null) document_extraction_mod.applyTranscriptTiming(unit, desired);
+        if (seeded_unit_chunks == null) try document_extraction_mod.applyTranscriptTiming(alloc, unit, desired);
     }
     const count = @max(input.previous.count, desired.len);
     if (count >= ordered_publication.max_mutations) return error.ResourceBudgetExceeded;
@@ -32572,7 +32572,7 @@ fn appendRuntimeDocumentUnitChunkWrites(
             try chunker_mod.chunkText(working_alloc, unit.text, entry.chunk_size, entry.chunk_overlap);
         defer chunker_mod.freeChunks(working_alloc, chunks);
         if (chunks.len == 0) continue;
-        if (seeded_unit_chunks == null) document_extraction_mod.applyTranscriptTiming(unit, chunks);
+        if (seeded_unit_chunks == null) try document_extraction_mod.applyTranscriptTiming(working_alloc, unit, chunks);
 
         const include_default_full_text = entry.full_text_index or
             try chunking_types_mod.parseHasFullTextIndexFromSlice(working_alloc, entry.chunker_json);

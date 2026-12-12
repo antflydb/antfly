@@ -1780,7 +1780,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try chunker_mod.chunkTextWithConfigJson(alloc, unit.text, entry.chunker_json)
             else
                 try chunker_mod.chunkText(alloc, unit.text, entry.chunk_size, entry.chunk_overlap);
-            document_extraction_mod.applyTranscriptTiming(unit, chunks);
+            errdefer chunker_mod.freeChunks(alloc, chunks);
+            try document_extraction_mod.applyTranscriptTiming(alloc, unit, chunks);
             return chunks;
         }
 
