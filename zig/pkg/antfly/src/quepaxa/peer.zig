@@ -263,7 +263,10 @@ pub fn Peer(comptime Log: type) type {
                         _ = try self.log.readUpperBound();
                         break :blk .ack;
                     },
-                    .lookup_range => |range| break :blk try self.lookupRange(a, req.slot, range, &range_storage),
+                    .lookup_range => |range| break :blk self.lookupRange(a, req.slot, range, &range_storage) catch |err| switch (err) {
+                        error.SnapshotRequired => try self.prunedLookup(req.slot.index),
+                        else => return err,
+                    },
                     .candidate_range => |range| {
                         const msg = try self.lookupRange(a, req.slot, range, &range_storage);
                         if (msg != .undecided) break :blk msg;
@@ -288,6 +291,7 @@ pub fn Peer(comptime Log: type) type {
                         };
                         owned = self.log.fetch(a, value) catch |err| switch (err) {
                             error.MissingPayload => if (req.message == .fetch) break :blk .missing else return err,
+                            error.SnapshotRequired => if (req.message == .lookup) break :blk try self.prunedLookup(req.slot.index) else return err,
                             else => return err,
                         };
                         const c: Wire.Content = .{ .value = value, .request = owned.?.request, .bytes = owned.?.bytes() };
@@ -427,6 +431,12 @@ pub fn Peer(comptime Log: type) type {
             return self.log.compacted_snapshot;
         }
 
+        fn prunedLookup(self: *Self, index: u64) !Wire.Message {
+            const snapshot = (try self.voterSnapshotAnchor()) orelse return error.SnapshotRequired;
+            if (snapshot.index < index) return error.SnapshotRequired;
+            return .{ .voter_snapshot_required = snapshot.index };
+        }
+
         fn openVoterSnapshot(self: *Self, index: u64) !?std.Io.File {
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
@@ -493,7 +503,10 @@ pub fn Peer(comptime Log: type) type {
             var count: u8 = 0;
             while (count < range.limit) {
                 const value = (try self.log.decision(slot)) orelse break;
-                const payload = try self.log.fetch(a, value);
+                const payload = self.log.fetch(a, value) catch |err| {
+                    if (err == error.SnapshotRequired and count != 0) break;
+                    return err;
+                };
                 defer payload.deinit(a);
                 const entry: Wire.Content = .{ .value = value, .request = payload.request, .bytes = payload.bytes() };
                 if (try Wire.Range.entrySize(entry) > max_payload -| out.written().len) {
@@ -1085,6 +1098,7 @@ pub fn Peer(comptime Log: type) type {
             var got = try self.call(from, slot, .lookup);
             defer got.response.deinit(self.alloc);
             if (got.message == .undecided) return false;
+            if (got.message == .voter_snapshot_required) return error.SnapshotRequired;
             const c = got.message.learned;
             const protection = try self.lockForMutation();
             defer self.unlockAfterMutation(protection);
@@ -1135,7 +1149,7 @@ pub fn Peer(comptime Log: type) type {
             return self.call(voter, slot, .lookup);
         }
 
-        pub const FollowStatus = enum { idle, more, unavailable, sealed };
+        pub const FollowStatus = enum { idle, more, unavailable, sealed, snapshot_required };
 
         /// Pull decided entries from one voter and apply the local contiguous
         /// prefix. Each fetched or applied entry consumes one unit of budget.
@@ -1195,6 +1209,10 @@ pub fn Peer(comptime Log: type) type {
                         else => return .unavailable,
                     };
                     switch (got.message) {
+                        .voter_snapshot_required => {
+                            got.response.deinit(self.alloc);
+                            return .snapshot_required;
+                        },
                         .undecided => {
                             got.response.deinit(self.alloc);
                             return .idle;

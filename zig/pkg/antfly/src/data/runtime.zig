@@ -29494,6 +29494,8 @@ pub const DataServer = struct {
             const replica = host.mountedReplica(id) orelse break true;
             if (replica.placementVersion() != intent.record.metadata_version or host.retainedMerge(id) != retained.get(id)) break true;
             if (!replica.publicServing() and findRangeByGroupId(snapshot.ranges, id) != null) break true;
+            if (replica.publicServing() and retained.get(id) == null and
+                findRangeByGroupId(snapshot.ranges, id) != null and replica.hasSnapshotHint()) break true;
         } else false;
         if (changed and authority == .observation) return error.MetadataReconciliationRequiresAuthority;
         const table_host = host.bind(registration.node_id, catalog) catch |err| {
@@ -29532,10 +29534,12 @@ pub const DataServer = struct {
             const id = entry.key_ptr;
             try host.remember(id.*);
             const existing = host.mountedReplica(id.*);
-            if (existing) |replica| {
-                if (replica.publicServing()) continue;
-            }
             const public_range = findRangeByGroupId(snapshot.ranges, id.*);
+            const needs_snapshot = existing != null and existing.?.publicServing() and existing.?.hasSnapshotHint() and
+                public_range != null and retained.get(id.*) == null;
+            if (existing) |replica| {
+                if (replica.publicServing() and !needs_snapshot) continue;
+            }
             if (existing != null and public_range == null) continue;
             const observed = entry.value_ptr.*;
             const retained_merge = retained.get(id.*);
@@ -29642,7 +29646,7 @@ pub const DataServer = struct {
                 const table = findTableById(snapshot.tables, range.table_id) orelse continue;
                 break :name table.name;
             };
-            if (existing != null) continue;
+            if (existing != null and !needs_snapshot) continue;
             const layout = try antfly.raft.storage.ReplicaPathLayout.initForLocalNode(a, root, id.*, registration.node_id);
             try fs_paths.createDirPathPortable(host.io, std.fs.path.dirname(layout.root_dir).?);
             const successor = admission.successor;
@@ -29672,6 +29676,11 @@ pub const DataServer = struct {
                 .sql_lock_authorizer = .{ .ptr = self, .check = authorizeNativeSqlLock },
                 .split_authority = self.status_source,
             };
+            if (needs_snapshot) {
+                host.repairMountedSnapshot(id.*, table_host, options, .{}) catch |err|
+                    std.log.warn("QuePaxa snapshot catch-up deferred group_id={d} err={s}", .{ id.*, @errorName(err) });
+                if (host.mountedReplica(id.*) != null) continue;
+            }
             const predecessor_path = if (successor) |active|
                 if (active.plan.predecessor_epoch == 1) layout.root_dir else try local_host.successorReplicaPath(a, layout.root_dir, active.plan.predecessor_epoch)
             else

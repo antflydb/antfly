@@ -68,6 +68,12 @@ pub const Host = struct {
                 inline else => |opened| opened.mount.publicServing(),
             };
         }
+
+        pub fn hasSnapshotHint(self: MountedReplica) bool {
+            return switch (self) {
+                inline else => |opened| opened.hasSnapshotHint(),
+            };
+        }
     };
 
     pub const VoterSet = struct {
@@ -314,6 +320,29 @@ pub const Host = struct {
             5 => .{ .five = try FiveVoterReplica.open(host, &self.router, self.replicaOptions(FiveVoterReplica, options)) },
             else => error.WrongReplicaPlacement,
         };
+    }
+
+    /// Called under the server's reconciliation lock with fresh admission.
+    /// A failed stage can leave either generation selected. Once the old
+    /// route is gone, the caller always uses normal open to resume recovery.
+    pub fn repairMountedSnapshot(self: *Host, group: u64, host: *table.TableHost, options: Replica.Options, context: @import("antfly_local_sources").api_operation.RequestContext) !void {
+        const mounted = self.mountedReplica(group) orelse return;
+        switch (mounted) {
+            inline else => |opened| {
+                const R = @TypeOf(opened.*);
+                if (opened.placement_version != options.authority.assignment.intent.record.metadata_version)
+                    return error.WrongReplicaPlacement;
+                const donor = (try opened.snapshotRepairDonor(context)) orelse return;
+                var offline = self.replicaOptions(R, options);
+                offline.mode = .recover;
+                const successor: ?R.Successor = if (offline.authority.assignment.successor) |active|
+                    .{ .plan = active.plan, .cut = .{ .index = active.ready.cut.index, .hash = active.ready.cut.hash }, .max_replay_entries = 0 }
+                else
+                    null;
+                self.retire(group);
+                _ = try R.catchUpOffline(host, offline, successor, donor, context);
+            },
+        }
     }
 
     pub fn scheduleFollowing(self: *Host, mounted: MountedReplica) !void {

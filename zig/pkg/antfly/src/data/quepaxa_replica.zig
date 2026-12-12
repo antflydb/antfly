@@ -982,6 +982,22 @@ pub fn Replica(comptime voters: usize) type {
             try self.follower.startScheduled(scheduler);
         }
 
+        pub fn hasSnapshotHint(self: *const Self) bool {
+            return self.follower.hasSnapshotHint();
+        }
+
+        /// Called by the placement owner. Another follower can fill the gap
+        /// while this probe is in flight, so recheck the prefix after the RPC.
+        pub fn snapshotRepairDonor(self: *Self, context: operation.RequestContext) !?u64 {
+            const voter = self.follower.takeSnapshotHint() orelse return null;
+            const node = self.log.config.members[voter];
+            const offer = (try self.peer.voterSnapshotDonor(self.alloc, node, context)) orelse return null;
+            try self.peer.mutex.lock(self.peer.io);
+            defer self.peer.mutex.unlock(self.peer.io);
+            if (self.log.sealed != null or self.log.committed >= offer.snapshot.index) return null;
+            return node;
+        }
+
         /// Capture a quorum-confirmed snapshot for an offline receiver with
         /// the matching durable history and replica key.
         pub fn captureApplicationSnapshot(self: *Self, a: std.mem.Allocator, limit: usize) ![]u8 {

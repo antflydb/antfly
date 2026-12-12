@@ -147,8 +147,13 @@ recipient is offline. It leaves the existing projection untouched before
 publication. Startup resumes installation from the selected generation even
 if the donor has stopped, publishes the application cursor and outcomes
 after native installation, and admits voting only after both agree with the
-WAL. Automatic scheduling of offline catch-up and recompaction of
-snapshot-restored generations remain open.
+WAL. When a scheduled follower requests a pruned entry, the donor can send an
+authenticated snapshot hint. Other followers can still advance the local
+prefix. Placement reconciliation checks current admission and probes the donor
+again before taking the lagging voter offline. It reopens the voter through
+normal startup after the attempt, which also resolves an ambiguous selection.
+Snapshot repair currently runs on the reconciliation worker. Recompaction of
+snapshot-restored generations remains open.
 
 ## Peer transport and application
 

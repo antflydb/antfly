@@ -162,7 +162,7 @@ pub fn Protocol(comptime voters: usize) type {
             /// Decision digest for the immediately preceding slot in this epoch.
             predecessor: ?u256 = null,
         };
-        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry, decoder_probe, decoder_version, successor_plan_probe, lookup_range, learned_range, candidate_range, handoff_snapshot, handoff_image, handoff_snapshot_unavailable, handoff_snapshot_chunk, handoff_snapshot_piece, history_range, history_entries, compacted_history_lookup, compacted_history_entry, voter_history_lookup, voter_snapshot_info, voter_snapshot_chunk };
+        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry, decoder_probe, decoder_version, successor_plan_probe, lookup_range, learned_range, candidate_range, handoff_snapshot, handoff_image, handoff_snapshot_unavailable, handoff_snapshot_chunk, handoff_snapshot_piece, history_range, history_entries, compacted_history_lookup, compacted_history_entry, voter_history_lookup, voter_snapshot_info, voter_snapshot_chunk, voter_snapshot_required };
         pub const CompactedIdentity = union(enum(u8)) {
             unrecorded = 0,
             absent = 1,
@@ -206,6 +206,7 @@ pub fn Protocol(comptime voters: usize) type {
             voter_history_lookup,
             voter_snapshot_info,
             voter_snapshot_chunk: SnapshotChunk,
+            voter_snapshot_required: u64,
 
             pub fn isRequest(self: Message) bool {
                 return switch (self) {
@@ -250,7 +251,7 @@ pub fn Protocol(comptime voters: usize) type {
                 .lookup_range, .candidate_range, .history_range => 5,
                 .learned_range => |range| try std.math.add(usize, 1, range.bytes.len),
                 .history_entries => |range| try std.math.add(usize, 1, range.bytes.len),
-                .read_bound, .prefix_needed => 8,
+                .read_bound, .prefix_needed, .voter_snapshot_required => 8,
                 .history_bound => |bound| blk: {
                     if (bound.snapshot_base != null and bound.incarnation == null) return error.InvalidFrame;
                     break :blk @as(usize, if (bound.snapshot_base != null) 120 else if (bound.incarnation != null) 80 else 48);
@@ -349,7 +350,7 @@ pub fn Protocol(comptime voters: usize) type {
                     try w.writeByte(@backingInt(entry.identity));
                     if (entry.identity == .fingerprint) try w.writeAll(&entry.identity.fingerprint);
                 },
-                .read_bound, .prefix_needed => |index| try w.writeInt(u64, index, .little),
+                .read_bound, .prefix_needed, .voter_snapshot_required => |index| try w.writeInt(u64, index, .little),
                 else => {},
             }
             std.debug.assert(w.buffered().len == total - Mac.mac_length);
@@ -505,6 +506,7 @@ pub fn Protocol(comptime voters: usize) type {
                 .compacted_history_lookup => .compacted_history_lookup,
                 .voter_history_lookup => .voter_history_lookup,
                 .voter_snapshot_info => .voter_snapshot_info,
+                .voter_snapshot_required => .{ .voter_snapshot_required = try r.int(u64) },
                 .compacted_history_entry => blk: {
                     const epoch = try r.int(u64);
                     const value = try r.int(u256);
@@ -551,8 +553,11 @@ pub fn Protocol(comptime voters: usize) type {
                     else => false,
                 },
                 .candidate => response.message == .learned or response.message == .content or response.message == .undecided,
-                .lookup => response.message == .learned or response.message == .undecided,
+                .lookup => response.message == .learned or response.message == .undecided or
+                    (response.message == .voter_snapshot_required and response.message.voter_snapshot_required >= req.slot.index),
                 .lookup_range, .candidate_range => |range| response.message == .undecided or
+                    (req.message == .lookup_range and response.message == .voter_snapshot_required and
+                        response.message.voter_snapshot_required >= req.slot.index) or
                     (req.message == .candidate_range and response.message == .content and
                         range.max_bytes >= content_frame_overhead and
                         response.message.content.bytes.len <= range.max_bytes - content_frame_overhead) or

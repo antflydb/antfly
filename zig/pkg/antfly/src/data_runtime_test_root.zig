@@ -2453,14 +2453,29 @@ const QuePaxaWorkHandoff = struct {
         lagging.host.retire(group);
         const after: app.db.types.BatchRequest = .{ .writes = &.{.{ .key = "doc", .value = "{\"count\":2}" }}, .sync_level = .write };
         try donor.table_host.batchIdentified(a, fence, binding.table, after, .none, 42);
+        const snapshot_row: app.db.types.BatchRequest = .{ .writes = &.{.{ .key = "doc", .value = "{\"count\":3}" }}, .sync_level = .write };
+        try donor.table_host.batchIdentified(a, fence, binding.table, snapshot_row, .none, 43);
         const cut = try donor.replica.appliedIndex();
-        try std.testing.expect(cut > old_index);
+        try std.testing.expect(cut > old_index + 1);
         donor.host.retire(group);
         try Replica.compactOffline(donor.table_host, donor_options);
         donor.replica = try Replica.open(donor.table_host, &network.router, donor_options);
         donor.host.publish(group, .{ .three = donor.replica }, null);
 
-        try std.testing.expect(try Replica.catchUpOffline(lagging.table_host, lagging_options, null, members[0].node_id, .{}));
+        // Make the compacted donor the only source while the follower
+        // discovers that its first missing command has been pruned.
+        network.isolated.store(members[1].node_id, .release);
+        lagging.replica = try Replica.open(lagging.table_host, &network.router, lagging_options);
+        lagging.host.publish(group, .{ .three = lagging.replica }, null);
+        try lagging.host.scheduleFollowing(.{ .three = lagging.replica });
+        const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(5) });
+        while (!lagging.replica.hasSnapshotHint()) {
+            if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, deadline)) return error.MissingSnapshotHint;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        try lagging.host.repairMountedSnapshot(group, lagging.table_host, lagging_options, .{});
+        try std.testing.expect(lagging.host.mountedReplica(group) == null);
+        network.isolated.store(0, .release);
         try std.testing.expectEqual(old_index, (try lagging.projection.latestBatch(group)).?.commit_index);
         // No donor is needed after the selection survives a cold open.
         donor.host.retire(group);
@@ -2494,14 +2509,14 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectEqual(cut, try lagging.replica.appliedIndex());
         try lagging.table_host.batchIdentified(a, fence, binding.table, after, .none, 42);
         try std.testing.expectEqual(cut, try lagging.replica.appliedIndex());
-        try lagging.expectRow(io, "{\"count\":2}");
-        const new: app.db.types.BatchRequest = .{ .writes = &.{.{ .key = "doc", .value = "{\"count\":3}" }}, .sync_level = .write };
-        try lagging.table_host.batchIdentified(a, fence, binding.table, new, .none, 43);
+        try lagging.expectRow(io, "{\"count\":3}");
+        const new: app.db.types.BatchRequest = .{ .writes = &.{.{ .key = "doc", .value = "{\"count\":4}" }}, .sync_level = .write };
+        try lagging.table_host.batchIdentified(a, fence, binding.table, new, .none, 44);
         lagging.deinit();
         opened -= 1;
         try lagging.init(io, dir, root, &network, catalog, 2);
         opened += 1;
-        try lagging.expectRow(io, "{\"count\":3}");
+        try lagging.expectRow(io, "{\"count\":4}");
     }
 
     fn runHostedSplitSource(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {
