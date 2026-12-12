@@ -28,7 +28,11 @@ from urllib.parse import quote
 
 import pytest
 import requests
-from conftest import AUTH_BOOTSTRAP_PASSWORD, E2E_BACKUP_CONNECTION
+from conftest import (
+    AUTH_BOOTSTRAP_PASSWORD,
+    E2E_BACKUP_CONNECTION,
+    internal_service_headers,
+)
 from helpers import wait_until
 from test_backup_restore import _replication_backends, both_replication_backends
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
@@ -62,13 +66,18 @@ def _execute_distributed_sql(cluster, session, origin, statement):
         )
         if response.status_code == 503:
             diagnostic = response.json()
+            message = diagnostic.get("message", "")
+            unavailable_read = statement.startswith("SELECT ") and message.startswith(
+                "A consistent SQL statement read is temporarily unavailable."
+            )
+            unavailable_ddl = message.startswith(
+                "The relation catalog publication is not ready to authorize "
+                "this DDL. No schema change was admitted."
+            )
             if (
                 diagnostic.get("code") == "53300"
                 and diagnostic.get("retryable") is True
-                and diagnostic.get("message", "").startswith(
-                    "The relation catalog publication is not ready to authorize "
-                    "this DDL. No schema change was admitted."
-                )
+                and (unavailable_read or unavailable_ddl)
             ):
                 return None
         assert response.ok, (
@@ -715,6 +724,141 @@ def test_distributed_sql_extension_package_lifecycle(
         assert recreated["object_id"] != create_receipt["object_id"]
         assert_marker(writer, "202")
         assert cluster.metadata_procs[0].poll() is not None
+
+
+@both_replication_backends
+def test_distributed_sql_schema_evolution_survives_cold_majority(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    writer, reader, observer = cluster.data_api_urls
+    name = "schema_evolution_rows"
+    table_path = "/tables/" + name
+    description = "title description retained through schema evolution"
+    with requests.Session() as session:
+
+        def sql(origin, statement):
+            return _execute_distributed_sql(cluster, session, origin, statement)
+
+        def column_state(voters):
+            def lookup():
+                for voter in voters:
+                    try:
+                        response = session.post(
+                            cluster.metadata_admin_urls[voter]
+                            + "/internal/v1/system-catalog",
+                            json={
+                                "resolve_many": {
+                                    "sql_sources": [{"name": {"table": name}}],
+                                    "include_query_definitions": True,
+                                }
+                            },
+                            headers={
+                                **internal_service_headers(),
+                                "X-Antfly-Raft-Mutation-Remaining-Ms": "4000",
+                                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+                            },
+                            timeout=5,
+                        )
+                    except (requests.ConnectionError, requests.Timeout):
+                        continue
+                    if response.status_code in (503, 504):
+                        continue
+                    assert response.ok, (response.status_code, response.text)
+                    source = response.json()["sql_sources"][0]
+                    if source is None:
+                        continue
+                    encoded = source["value"]["table"].get("column_identities_json")
+                    if encoded is not None:
+                        return json.loads(encoded)
+                return None
+
+            state = wait_until(lookup, timeout_s=30)
+            assert state, cluster.debug_logs()
+            return state
+
+        def expect_rows(origin, expected):
+            result = sql(origin, f"SELECT id, title, note FROM {name} ORDER BY id")
+            assert result["rows"] == expected, result
+
+        created = sql(
+            writer,
+            f"CREATE TABLE {name} (id BIGINT PRIMARY KEY, title TEXT, obsolete TEXT)",
+        )
+        table_id = int(created["ddl_receipt"]["table_id"])
+        cluster.table_ids[name] = table_id
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(name, shard_count=1),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        if cluster.backend == "raft":
+            for group in sorted(topology[1]):
+                cluster.wait_for_group_leader(group)
+
+        sql(writer, f"INSERT INTO {name} VALUES (1,'original','old')")
+        receipts = {}
+
+        def mutate(origin, statement, tag):
+            result = sql(origin, statement)
+            assert result["command_tag"] == tag, result
+            token = result["catalog_receipt"]["recovery_token"]
+            receipts[token] = _committed_sql_catalog_receipt(
+                cluster, session, origin, token
+            )
+
+        mutate(
+            writer, f"COMMENT ON TABLE {name} IS 'schema evolution table'", "COMMENT"
+        )
+        mutate(writer, f"COMMENT ON COLUMN {name}.title IS '{description}'", "COMMENT")
+        before = column_state((0, 1, 2))
+        original = next(
+            column for column in before["columns"] if column["name"] == "title"
+        )
+        assert original["description"] == description
+        assert sql(writer, f"SELECT title FROM {name}")["rows"] == [["original"]]
+
+        mutate(writer, f"ALTER TABLE {name} ADD COLUMN note TEXT", "ALTER TABLE")
+        postimage = column_state((0, 1, 2))
+        columns = {column["name"]: column for column in postimage["columns"]}
+        assert postimage["table_id"] == before["table_id"] == table_id
+        assert postimage["epoch"]["version"] > before["epoch"]["version"]
+        assert set(columns) == {column["name"] for column in before["columns"]} | {
+            "note"
+        }
+        assert columns["title"]["id"] == original["id"]
+        assert columns["title"]["description"] == description
+        assert columns["note"]["id"] >= before["next_id"]
+
+        sql(writer, f"INSERT INTO {name} (id,title,note) VALUES (2,'new','added')")
+        expected = [["1", "original", None], ["2", "new", "added"]]
+        expect_rows(reader, expected)
+
+        _restart_cold_majority(cluster, metadata=True)
+        _restart_cold_majority(cluster, metadata=False)
+        assert column_state((1, 2)) == postimage
+        response = session.get(observer + table_path, timeout=10)
+        response.raise_for_status()
+        assert int(response.json()["table_id"]) == table_id
+        assert response.json()["description"] == "schema evolution table"
+        expect_rows(observer, expected)
+        for token, receipt in receipts.items():
+            assert (
+                _committed_sql_catalog_receipt(cluster, session, observer, token)
+                == receipt
+            )
+
+        sql(reader, f"COMMENT ON COLUMN {name}.title IS NULL")
+        cleared = column_state((1, 2))
+        title = next(
+            column for column in cleared["columns"] if column["name"] == "title"
+        )
+        assert title["id"] == original["id"]
+        assert title.get("description") is None
+        assert cleared["epoch"] == postimage["epoch"]
+        assert cluster.metadata_procs[0].poll() is not None
+        assert cluster.data_procs[0].poll() is not None
 
 
 @both_replication_backends

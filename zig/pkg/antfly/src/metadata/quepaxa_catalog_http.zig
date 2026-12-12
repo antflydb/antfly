@@ -638,7 +638,12 @@ fn AdapterFor(comptime Group: type) type {
             };
         }
 
-        fn supportsPreparedCatalogMutation(mutation: @import("antfly_local_sources").system_catalog_domain.Mutation, view: ?@import("../system_catalog/views.zig").Mutation) bool {
+        fn supportsPreparedCatalogMutation(
+            mutation: @import("antfly_local_sources").system_catalog_domain.Mutation,
+            view: ?@import("../system_catalog/views.zig").Mutation,
+            relation_action: ?@import("antfly_local_sources").system_catalog_domain.Action,
+        ) bool {
+            if (relation_action) |action| return view == null and mutation.kind == .table and mutation.action == action;
             if (mutation.kind != .view) return supportsOrdinaryCatalogMutation(mutation);
             const change = (view orelse return false).operation;
             return switch (change) {
@@ -905,11 +910,11 @@ fn AdapterFor(comptime Group: type) type {
                     return retryUnapplied(&session, request, operations.mutate, .{ a, request, mutation });
                 },
                 .sql_catalog_prepare => |prepare| {
-                    if (!supportsPreparedCatalogMutation(prepare.request.mutation, if (prepare.view) |view| view.mutation else null)) return error.UnsupportedOperation;
+                    if (!supportsPreparedCatalogMutation(prepare.request.mutation, if (prepare.view) |view| view.mutation else null, if (prepare.relation) |relation| relation.action() else null)) return error.UnsupportedOperation;
                     return operations.prepareSqlCatalog(&session, a, request, prepare);
                 },
                 .sql_catalog_mutate => |command| {
-                    if (!supportsPreparedCatalogMutation(command.mutation, command.sql_view)) return error.UnsupportedOperation;
+                    if (!supportsPreparedCatalogMutation(command.mutation, command.sql_view, if (command.sql_relation) |relation| relation.action() else null)) return error.UnsupportedOperation;
                     return retryUnapplied(&session, request, operations.mutateSqlCatalog, .{ a, request, command });
                 },
                 .sql_extension_mutate,
