@@ -3210,7 +3210,7 @@ const ExperimentalPostingReadState = struct {
         }
     }
 
-    fn rebuildScanAdmission(self: *ExperimentalPostingReadState, dims: usize, use_quantization: bool) !void {
+    fn rebuildScanAdmission(self: *ExperimentalPostingReadState, dims: usize, bits: u8) !void {
         var admission = if (self.quantized_directory) |*directory|
             directory.admissionStats()
         else
@@ -3270,7 +3270,7 @@ const ExperimentalPostingReadState = struct {
                     continue;
                 }
             }
-            const cost = try resolvedExperimentalPostingLeafScan(self, posting_id.*, dims, use_quantization);
+            const cost = try resolvedExperimentalPostingLeafScan(self, posting_id.*, dims, bits);
             try self.leaf_scan_bytes.put(self.alloc, posting_id.*, cost.bytes);
             admission.observeLeaf(cost.vector_count, cost.bytes);
         }
@@ -3617,6 +3617,17 @@ fn experimentalPostingKindAffectsLeafScan(kind: vectorindex_posting_wal.RecordKi
     };
 }
 
+fn scanQuantizationBits(metadata: IndexMetadata) u8 {
+    return if (metadata.use_quantization) metadata.quantization_bits else 0;
+}
+
+fn quantizedScanBytesPerVector(dims: usize, bits: u8) u64 {
+    const base = @as(u64, @intCast(rabitq.codeWidth(dims))) * @sizeOf(u64);
+    if (bits <= 1) return base;
+    const words = proto.RaBitQuantizedVectorSet.exWordsPerRow(dims, bits);
+    return base + @as(u64, @intCast(words)) * @sizeOf(u64) + 2 * @sizeOf(f32);
+}
+
 /// Derive the physical scan plane used by a delta posting from its small node
 /// and state records. The quantized payload itself is only checked for
 /// presence; it is neither decoded nor copied before bandwidth admission.
@@ -3624,7 +3635,7 @@ fn resolvedExperimentalPostingLeafScan(
     owner: anytype,
     posting_id: u64,
     dims: usize,
-    use_quantization: bool,
+    bits: u8,
 ) !ExperimentalPostingLeafScan {
     var packed_node = (try owner.resolveValueAlloc(owner.alloc, posting_id, .base)) orelse return .{};
     defer packed_node.deinit(owner.alloc);
@@ -3639,10 +3650,10 @@ fn resolvedExperimentalPostingLeafScan(
     else
         vectorindex_types.PostingState{};
     const has_quantized_payload = try owner.hasValue(posting_id, .quantized_checkpoint);
-    const quantized = use_quantization and node.header.parent != 0 and
+    const quantized = bits != 0 and node.header.parent != 0 and
         !state.payload_dirty and has_quantized_payload;
     const bytes_per_vector: u64 = if (quantized)
-        @as(u64, @intCast(rabitq.codeWidth(dims))) *| @sizeOf(u64)
+        quantizedScanBytesPerVector(dims, bits)
     else
         @as(u64, @intCast(dims)) *| @sizeOf(f32);
     const scan_bytes = @as(u64, @intCast(vector_count)) *| bytes_per_vector;
@@ -4298,7 +4309,7 @@ const ExperimentalPostingReadGeneration = struct {
         self: *ExperimentalPostingReadGeneration,
         suffix: *const posting_segment_store_mod.RecoveredWal,
         dims: usize,
-        use_quantization: bool,
+        bits: u8,
     ) !void {
         for (suffix.replay.records.items) |record| try ExperimentalPostingReadState.materializeWalRecord(self, record);
         var changed = std.AutoHashMapUnmanaged(u64, void).empty;
@@ -4309,16 +4320,16 @@ const ExperimentalPostingReadGeneration = struct {
                 try changed.put(self.alloc, experimentalPostingValueKeyId(key.*), {});
         }
         var leaves = changed.keyIterator();
-        while (leaves.next()) |id| try self.observeChangedLeafAdmission(id.*, dims, use_quantization);
+        while (leaves.next()) |id| try self.observeChangedLeafAdmission(id.*, dims, bits);
     }
 
     fn observeChangedLeafAdmission(
         self: *ExperimentalPostingReadGeneration,
         posting_id: u64,
         dims: usize,
-        use_quantization: bool,
+        bits: u8,
     ) !void {
-        const cost = try resolvedExperimentalPostingLeafScan(self, posting_id, dims, use_quantization);
+        const cost = try resolvedExperimentalPostingLeafScan(self, posting_id, dims, bits);
         try self.leaf_scan_bytes.put(self.alloc, posting_id, cost.bytes);
         self.scan_admission.observeLeaf(cost.vector_count, cost.bytes);
         if (self.values.get(experimentalPostingValueKey(posting_id, .quantized_checkpoint))) |stored| {
@@ -4402,9 +4413,9 @@ const ExperimentalPostingReadGeneration = struct {
         wal_generation: u64,
         wal_bytes: u64,
         dims: usize,
-        use_quantization: bool,
+        bits: u8,
     ) !*ExperimentalPostingReadGeneration {
-        return self.rebaseOntoAlloc(self.alloc, captured, base, sequence, wal_generation, wal_bytes, dims, use_quantization);
+        return self.rebaseOntoAlloc(self.alloc, captured, base, sequence, wal_generation, wal_bytes, dims, bits);
     }
 
     fn rebaseOntoAlloc(
@@ -4416,7 +4427,7 @@ const ExperimentalPostingReadGeneration = struct {
         wal_generation: u64,
         wal_bytes: u64,
         dims: usize,
-        use_quantization: bool,
+        bits: u8,
     ) !*ExperimentalPostingReadGeneration {
         const old_root = experimentalPostingRootState(self) orelse return error.Corrupted;
         if (old_root != experimentalPostingRootState(captured)) return error.PostingCheckpointSourceBoundaryMismatch;
@@ -4449,7 +4460,7 @@ const ExperimentalPostingReadGeneration = struct {
             }
         }
         var leaves = changed_leaves.keyIterator();
-        while (leaves.next()) |id| try rebased.observeChangedLeafAdmission(id.*, dims, use_quantization);
+        while (leaves.next()) |id| try rebased.observeChangedLeafAdmission(id.*, dims, bits);
         if (rebased.values.count() == 0) {
             rebased.release();
             base.advanceDurableBoundary(sequence, wal_generation, wal_bytes);
@@ -5209,7 +5220,7 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.wal_generation,
             self.rebase_wal_bytes,
             self.metadata.dims,
-            self.metadata.use_quantization,
+            scanQuantizationBits(self.metadata),
         ) catch |err| {
             self.build_error = err;
             return;
@@ -9709,7 +9720,7 @@ pub const HBCIndex = struct {
             try generation.observeChangedLeafAdmission(
                 posting_id.*,
                 self.metadata.dims,
-                self.metadata.use_quantization,
+                scanQuantizationBits(self.metadata),
             );
         }
 
@@ -9870,7 +9881,7 @@ pub const HBCIndex = struct {
         );
         errdefer next.release();
         next.peer_last_batch.store(suffix.replay.last_committed_batch orelse 0, .release);
-        try next.replaySuffix(&suffix, self.metadata.dims, self.metadata.use_quantization);
+        try next.replaySuffix(&suffix, self.metadata.dims, scanQuantizationBits(self.metadata));
         return .{
             .index = self,
             .parent = parent,
@@ -10539,7 +10550,7 @@ pub const HBCIndex = struct {
         const readers_finished_ns = nowNs();
         defer base.release();
         const generation = if (captured) |source|
-            try previous.?.rebaseOnto(source, staged_rebase orelse base, prepared.next.covered_source_sequence, prepared.next.wal_generation, prepared.next.wal_committed_bytes, self.metadata.dims, self.metadata.use_quantization)
+            try previous.?.rebaseOnto(source, staged_rebase orelse base, prepared.next.covered_source_sequence, prepared.next.wal_generation, prepared.next.wal_committed_bytes, self.metadata.dims, scanQuantizationBits(self.metadata))
         else keep: {
             base.retain();
             break :keep base;
@@ -12108,7 +12119,7 @@ pub const HBCIndex = struct {
             const packed_node = packed_node_value.bytes;
             const decoded_node = try vectorindex_hbc.decodePackedNodeValue(packed_node);
             if (row_leaves.contains(node_id)) {
-                const cost = try resolvedExperimentalPostingLeafScan(generation, node_id, metadata.dims, metadata.use_quantization);
+                const cost = try resolvedExperimentalPostingLeafScan(generation, node_id, metadata.dims, scanQuantizationBits(metadata));
                 quantized_directory.admission_stats.observeLeaf(cost.vector_count, cost.bytes);
                 base_reclaimer.observe(packed_node);
                 continue;
@@ -13430,7 +13441,7 @@ pub const HBCIndex = struct {
         const wal_end = if (profile_open) nowNs() else 0;
         try state.loadDeltaScanBlocks(metadata_config.dims, metadata_config.metric);
         const blocks_end = if (profile_open) nowNs() else 0;
-        try state.rebuildScanAdmission(metadata_config.dims, metadata_config.use_quantization);
+        try state.rebuildScanAdmission(metadata_config.dims, scanQuantizationBits(metadata_config));
         const admission_end = if (profile_open) nowNs() else 0;
         try state.rebuildRowDebt();
         if (profile_open) std.log.info("dense_posting_activation_profile segments={} immutable_changed={} wal_ns={} scan_blocks_ns={} admission_ns={} row_debt_ns={}", .{
@@ -19885,12 +19896,13 @@ pub const HBCIndex = struct {
         const dimensions: u64 = @intCast(@max(self.config.dims, 1));
         // Reserve the base scan and the extended codes a candidate may read
         // during refinement. The persisted layout can require more bytes.
-        const bytes_per_candidate = if (self.config.use_quantization) blk: {
-            const base = std.math.divCeil(u64, dimensions, 8) catch unreachable;
-            if (self.config.quantization_bits <= 1) break :blk base;
-            const words = proto.RaBitQuantizedVectorSet.exWordsPerRow(self.config.dims, self.config.quantization_bits);
-            break :blk base + @as(u64, @intCast(words)) * @sizeOf(u64) + 2 * @sizeOf(f32);
-        } else dimensions *| @sizeOf(f32);
+        const exact_bytes_per_candidate = dimensions *| @sizeOf(f32);
+        const bytes_per_candidate = if (!self.config.use_quantization)
+            exact_bytes_per_candidate
+        else if (self.config.quantization_bits <= 1)
+            std.math.divCeil(u64, dimensions, 8) catch unreachable
+        else
+            quantizedScanBytesPerVector(self.config.dims, self.config.quantization_bits);
         const baseline_scan_bytes = candidate_count *| bytes_per_candidate;
         const needs_projection_scan = req.filter_prefix.len != 0 or
             req.filter_ids.len != 0 or req.exclude_ids.len != 0 or
@@ -19906,7 +19918,7 @@ pub const HBCIndex = struct {
         else
             0;
         const layout_scan_bytes = search_width *| @max(persisted_leaf_bytes, learned_leaf_bytes);
-        const max_possible_scan_bytes = active_count *| dimensions *| @sizeOf(f32);
+        const max_possible_scan_bytes = active_count *| @max(exact_bytes_per_candidate, bytes_per_candidate);
         return @max(@min(@max(baseline_scan_bytes, layout_scan_bytes), max_possible_scan_bytes), 1);
     }
 
@@ -25370,7 +25382,7 @@ test "missing optional projections preserve immutable scan admission and shadow 
         defer state.deinit();
         state.quantized_directory = try vectorindex_quantized_directory.VerifiedReader.init(alloc, directory_bytes);
         try state.loadDeltaScanBlocks(64, @backingInt(vec.DistanceMetric.l2_squared));
-        try state.rebuildScanAdmission(64, true);
+        try state.rebuildScanAdmission(64, 1);
         try std.testing.expectEqual(@as(usize, if (immutable_shadow) 2 else 1), state.leafSegmentLimit(11, .base));
         try std.testing.expectEqualStrings("metadata", (try state.value(11, .vector_metadata)).?);
         const expected: u64 = if (immutable_shadow) 512 else 16;
@@ -25382,7 +25394,7 @@ test "missing optional projections preserve immutable scan admission and shadow 
         try std.testing.expect(state.leaf_scan_bytes.contains(11));
         if (!immutable_shadow) {
             try state.set(11, .base, base);
-            try state.rebuildScanAdmission(64, true);
+            try state.rebuildScanAdmission(64, 1);
             try std.testing.expectEqual(@as(u64, 512), state.scan_admission.max_unfiltered_scan_bytes);
             try std.testing.expectEqual(@as(?u64, 512), try state.leafScanBytes(11, false));
             try std.testing.expect((try state.leafScanViewIfUnmodified(11)) == null);
@@ -25408,6 +25420,7 @@ test "native flat admission sums authenticated selected leaf costs" {
         .branching_factor = 2,
         .search_width = 2,
         .use_quantization = true,
+        .quantization_bits = 1,
         .centroid_directory_mode = .flat_exact,
     });
     defer idx.close();
@@ -25571,7 +25584,7 @@ test "native flat admission sums authenticated selected leaf costs" {
     );
     try overlay.set(11, .base, dirty_base);
     try overlay.set(11, .quantized_checkpoint, &.{1});
-    try overlay.observeChangedLeafAdmission(11, 2, true);
+    try overlay.observeChangedLeafAdmission(11, 2, 1);
     idx.installExperimentalPostingReadGeneration(overlay);
     // A newer publication must not invalidate a handle under the old lease.
     const old_scan = (try idx.loadNativeLeafScanViewFromHandle(&old_txn, 11, old_handle)).?;
@@ -25735,6 +25748,7 @@ test "hbc admission follows and pins the current immutable generation" {
         .leaf_size = 2,
         .branching_factor = 2,
         .search_width = 2,
+        .quantization_bits = 1,
     });
     defer idx.close();
     idx.attachResourceManager(&resource_manager);
@@ -26818,7 +26832,7 @@ test "posting WAL suffix replaces values without modifying retained readers" {
             },
         };
         defer suffix.deinit();
-        try next.replaySuffix(&suffix, 2, false);
+        try next.replaySuffix(&suffix, 2, 0);
     }
     try std.testing.expectEqualStrings("old", (try parent.value(41, .vector_metadata)).?);
     try std.testing.expectEqualStrings("second", (try next.value(41, .vector_metadata)).?);
@@ -28424,7 +28438,7 @@ fn testPostingRebaseOwnership(alloc: Allocator) !void {
     try live.set(4, .vector_metadata, null);
     const new_base = try Fixture.root(alloc);
     defer new_base.release();
-    const rebased = try live.rebaseOnto(captured, new_base, 5, 2, 100, 2, false);
+    const rebased = try live.rebaseOnto(captured, new_base, 5, 2, 100, 2, 0);
     defer rebased.release();
     try std.testing.expectEqual(@as(u32, 3), rebased.values.count());
     try std.testing.expectEqual(live.overlayValue(experimentalPostingValueKey(1, .vector_metadata)).?.*, rebased.overlayValue(experimentalPostingValueKey(1, .vector_metadata)).?.*);
@@ -28433,20 +28447,20 @@ fn testPostingRebaseOwnership(alloc: Allocator) !void {
     try std.testing.expect(rebased.values.get(experimentalPostingValueKey(4, .vector_metadata)).? == null);
     try std.testing.expect(!rebased.values.contains(experimentalPostingValueKey(3, .vector_metadata)));
     try std.testing.expectEqualStrings("before", (try captured.value(1, .vector_metadata)).?);
-    try std.testing.expectError(error.PostingCheckpointSourceBoundaryMismatch, live.rebaseOnto(new_base, new_base, 5, 2, 100, 2, false));
+    try std.testing.expectError(error.PostingCheckpointSourceBoundaryMismatch, live.rebaseOnto(new_base, new_base, 5, 2, 100, 2, 0));
     // A second stage handles only the new tail, preserving all worker-owned
     // blobs and same-sequence maintenance/tombstone semantics.
     const tail = try ExperimentalPostingReadGeneration.createOverlay(alloc, live, 5, 1, 300);
     defer tail.release();
     try tail.set(2, .vector_metadata, null);
-    const final = try tail.rebaseOnto(live, rebased, 5, 2, 200, 2, false);
+    const final = try tail.rebaseOnto(live, rebased, 5, 2, 200, 2, 0);
     defer final.release();
     try std.testing.expectEqual(@as(u32, 1), final.values.count());
     try std.testing.expectEqual(rebased, final.parent.?);
     try std.testing.expectEqualStrings("after", (try final.value(1, .vector_metadata)).?);
     try std.testing.expect(final.values.get(experimentalPostingValueKey(2, .vector_metadata)).? == null);
     try std.testing.expectEqualStrings("resurrected", (try live.value(2, .vector_metadata)).?);
-    const coverage_only = try captured.rebaseOnto(captured, new_base, 6, 2, 20, 2, false);
+    const coverage_only = try captured.rebaseOnto(captured, new_base, 6, 2, 20, 2, 0);
     defer coverage_only.release();
     try std.testing.expectEqual(new_base, coverage_only);
     try std.testing.expectEqual(@as(u64, 6), coverage_only.covered_source_sequence.load(.acquire));
@@ -32992,7 +33006,8 @@ test "native posting row integration survives mutation checkpoint and reopen" {
                 const serving = idx.retainCurrentExperimentalPostingReadGeneration().?;
                 defer serving.release();
                 const stats = serving.scan_admission;
-                try std.testing.expect(stats.max_unfiltered_scan_bytes <= stats.max_leaf_vectors * rabitq.codeWidth(config.dims) * @sizeOf(u64));
+                const row_bytes = quantizedScanBytesPerVector(config.dims, idx.config.quantization_bits);
+                try std.testing.expectEqual(stats.max_leaf_vectors * row_bytes, stats.max_unfiltered_scan_bytes);
             }
             try idx.beginExperimentalPostingMutationCapture();
             try idx.batchApplyOptions(&.{}, &.{ 1, 2, 3, 4 }, .{ .preserve_delete_rows = true, .skip_vector_store = true });
@@ -38096,6 +38111,7 @@ test "hbc defaults to four bits and reopens one-bit indexes without rotation" {
         defer reopened.close();
         try std.testing.expectEqual(expected, reopened.config.quantization_bits);
         try std.testing.expectEqual(expected > 1, reopened.config.use_random_ortho_trans);
+        try std.testing.expectEqual(@as(u64, if (expected == 4) 24 else 1), reopened.estimateSearchAdmissionBytes(1, 1, .{ .query = &.{ 8, 0, 0, 0, 0, 0, 0, 0 }, .k = 1 }, null));
         var hits = try reopened.search(&.{ 8, 0, 0, 0, 0, 0, 0, 0 }, 1);
         defer hits.deinit();
         try std.testing.expectEqual(@as(u64, 8), hits.getHits()[0].vector_id);
