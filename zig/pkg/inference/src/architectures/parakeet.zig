@@ -36,6 +36,8 @@ const ExecutionControl = @import("../execution_control.zig").InferenceExecutionC
 pub const TranscribeOptions = struct {
     control: ?ExecutionControl = null,
     max_tokens: ?usize = null,
+    /// `DictionaryBias.sequences` in this model's token ids: names to prefer. Empty for none. TDT only.
+    dictionary_sequences: []const i32 = &.{},
 
     fn checkToken(self: TranscribeOptions, count: usize) !void {
         if (self.max_tokens) |limit| if (count >= limit) return error.InferenceOutputTokensExceeded;
@@ -45,6 +47,7 @@ const ops = @import("../ops/ops.zig");
 const CT = ops.CT;
 const ComputeBackend = ops.ComputeBackend;
 const parakeet = @import("../models/parakeet.zig");
+const parakeet_dictionary = @import("parakeet_dictionary.zig");
 
 pub const Config = parakeet.Config;
 
@@ -314,6 +317,7 @@ pub const PositionCache = struct {
         if (t > max_frames) return false;
         const capacity = switch (cb.kind()) {
             .cuda, .metal => @min(max_frames, std.mem.alignForward(usize, @max(t, self.warm_frames), 64)),
+            .wasm => @min(max_frames, @max(t, self.warm_frames)),
             else => t,
         };
         const slots = try self.allocator.alloc(?CT, layers);
@@ -1363,7 +1367,64 @@ fn sigmoid(x: f32) f32 {
     return 1.0 / (1.0 + @exp(-x));
 }
 
-/// Greedy token-and-duration transducer decoding.
+/// One speculative phrase, not a general beam. Save the predictor only at
+/// the first change, then rerun from the original token if no phrase ends.
+const DictionarySearch = struct {
+    const max_span_frames = 18;
+    const max_speculative_tokens = 32;
+    const max_rejected_decoder_steps = 12;
+
+    const Checkpoint = struct {
+        frame: usize,
+        symbols: u32,
+        token_count: usize,
+        plain: u32,
+        duration: u32,
+        step: usize,
+    };
+
+    state: parakeet_dictionary.State = .{},
+    saved_state: parakeet_dictionary.State = .{},
+    saved_predictor: ?[]f32 = null,
+    pending: ?Checkpoint = null,
+    rewind: bool = false,
+    rejected_steps: usize = 0,
+
+    fn deinit(self: *DictionarySearch, allocator: std.mem.Allocator) void {
+        self.state.deinit(allocator);
+        self.saved_state.deinit(allocator);
+        if (self.saved_predictor) |memory| allocator.free(memory);
+    }
+
+    fn begin(self: *DictionarySearch, allocator: std.mem.Allocator, predictor: *const Predictor, saved: Checkpoint) !void {
+        const n = predictor.hidden.len;
+        if (self.saved_predictor == null) self.saved_predictor = try allocator.alloc(f32, 2 * n + predictor.output.len);
+        const memory = self.saved_predictor.?;
+        @memcpy(memory[0..n], predictor.hidden);
+        @memcpy(memory[n..][0..n], predictor.cell);
+        @memcpy(memory[2 * n ..], predictor.output);
+        try self.saved_state.matches.resize(allocator, self.state.matches.items.len);
+        @memcpy(self.saved_state.matches.items, self.state.matches.items);
+        self.pending = saved;
+    }
+
+    fn rollback(self: *DictionarySearch, predictor: *Predictor, steps: usize) Checkpoint {
+        const saved = self.pending.?;
+        const n = predictor.hidden.len;
+        const memory = self.saved_predictor.?;
+        @memcpy(predictor.hidden, memory[0..n]);
+        @memcpy(predictor.cell, memory[n..][0..n]);
+        @memcpy(predictor.output, memory[2 * n ..]);
+        std.mem.swap(parakeet_dictionary.State, &self.state, &self.saved_state);
+        self.rejected_steps += steps - saved.step;
+        self.pending = null;
+        self.rewind = false;
+        return saved;
+    }
+};
+
+/// Greedy token-and-duration transducer decoding. With a dictionary, confirm
+/// a changed token against the rest of its phrase before committing it.
 pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, encoded: CT, t: usize, timing: ?*Timing, options: TranscribeOptions) ![]Token {
     const now = @import("antfly_platform").time.monotonicNs;
     const h: usize = config.decoder_hidden_size;
@@ -1396,24 +1457,75 @@ pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     var frame: usize = 0;
     var symbols: u32 = 0;
     var steps: usize = 0;
-    while (frame < t) {
+    var dictionary: DictionarySearch = .{};
+    defer dictionary.deinit(allocator);
+    const blank = config.blank_token_id;
+    const sequences = options.dictionary_sequences;
+    while (frame < t or dictionary.pending != null) {
         if (options.control) |active| try active.check();
-        steps += 1;
-        mark = now();
-        const enc_row = projected[frame * h ..][0..h];
-        for (joint, enc_row, predictor.output) |*out, e, p| out.* = @max(e + p, 0);
-        const joint_ct = try cb.fromFloat32Shape(joint, &shapeI32(.{ 1, h }));
-        defer cb.free(joint_ct);
-        const logits_ct = try cb.linear(joint_ct, head_w, head_b, 1, h, outputs);
-        defer cb.free(logits_ct);
-        const logits = try cb.toFloat32(logits_ct, allocator);
-        defer allocator.free(logits);
-        if (logits.len != outputs) return error.InvalidOutputShape;
-        const id: u32 = @intCast(argmax(logits[0..v]));
-        var duration = config.durations[argmax(logits[v..outputs])];
-        joint_ns += now() -| mark;
-        if (id != config.blank_token_id) {
-            try options.checkToken(tokens.items.len);
+        var id: u32 = undefined;
+        var duration: u32 = undefined;
+        if (dictionary.rewind or frame >= t) {
+            const saved = dictionary.rollback(&predictor, steps);
+            tokens.shrinkRetainingCapacity(saved.token_count);
+            frame = saved.frame;
+            symbols = saved.symbols;
+            id = saved.plain;
+            duration = saved.duration;
+            if (id != blank and dictionary.rejected_steps < DictionarySearch.max_rejected_decoder_steps) {
+                _ = try dictionary.state.advance(allocator, sequences, id, 0, true);
+            }
+        } else {
+            steps += 1;
+            mark = now();
+            const enc_row = projected[frame * h ..][0..h];
+            for (joint, enc_row, predictor.output) |*out, e, p| out.* = @max(e + p, 0);
+            const joint_ct = try cb.fromFloat32Shape(joint, &shapeI32(.{ 1, h }));
+            defer cb.free(joint_ct);
+            const logits_ct = try cb.linear(joint_ct, head_w, head_b, 1, h, outputs);
+            defer cb.free(logits_ct);
+            const logits = try cb.toFloat32(logits_ct, allocator);
+            defer allocator.free(logits);
+            if (logits.len != outputs) return error.InvalidOutputShape;
+            const plain: u32 = @intCast(argmax(logits[0..v]));
+            id = plain;
+            duration = config.durations[argmax(logits[v..outputs])];
+            if (sequences.len != 0 and dictionary.rejected_steps < DictionarySearch.max_rejected_decoder_steps) {
+                var complete = false;
+                id = dictionary.state.choose(sequences, logits[0..v], plain, blank);
+                if (id != blank) {
+                    const tentative = plain != id and dictionary.pending == null;
+                    if (tentative) try dictionary.begin(allocator, &predictor, .{
+                        .frame = frame,
+                        .symbols = symbols,
+                        .token_count = tokens.items.len,
+                        .plain = plain,
+                        .duration = duration,
+                        .step = steps,
+                    });
+                    complete = try dictionary.state.advance(allocator, sequences, id, logits[plain] - logits[id], dictionary.pending == null);
+                }
+                if (dictionary.pending) |saved| {
+                    if (complete) {
+                        dictionary.pending = null;
+                        dictionary.state.matches.clearRetainingCapacity();
+                    } else if (dictionary.state.matches.items.len == 0 or
+                        frame - saved.frame >= DictionarySearch.max_span_frames or
+                        tokens.items.len - saved.token_count >= DictionarySearch.max_speculative_tokens)
+                    {
+                        dictionary.rewind = true;
+                        joint_ns += now() -| mark;
+                        continue;
+                    }
+                }
+            }
+            joint_ns += now() -| mark;
+        }
+        if (id != blank) {
+            // Speculative tokens skip the cap because a rollback discards them.
+            // A confirming token clears `pending` first, so the cap still
+            // counts the whole committed phrase.
+            if (dictionary.pending == null) try options.checkToken(tokens.items.len);
             try tokens.append(allocator, .{ .id = id, .frame = @intCast(frame), .duration = duration });
             mark = now();
             try predictor.step(id);
@@ -1461,7 +1573,7 @@ pub fn transcribeFeaturesWithOptions(cb: *const ComputeBackend, allocator: std.m
     const tokens = switch (config.head) {
         .ctc => try ctcGreedy(cb, allocator, config, encoded, t, options),
         .tdt => blk: {
-            // Transfer the encoder result once for the sequential Metal TDT
+            // Transfer the encoder result once for a host-side TDT
             // predictor. Its small GEMVs otherwise require a device round trip
             // for every token and duration decision.
             const decoder = host_decoder orelse break :blk try tdtGreedy(cb, allocator, config, encoded, t, &timing, options);

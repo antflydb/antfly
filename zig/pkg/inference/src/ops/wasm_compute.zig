@@ -1016,6 +1016,7 @@ pub const WasmCompute = struct {
 
     allocator: std.mem.Allocator,
     weights: std.StringHashMap(*WasmBuf),
+    borrowed_weight_source: ?*const WasmCompute = null,
     owned_weight_names: std.ArrayListUnmanaged([]const u8) = .empty,
     gpu_weights: GpuWeightStore,
     gpu_f16_weights: GpuWeightStore,
@@ -1023,6 +1024,8 @@ pub const WasmCompute = struct {
     /// A command frame is open (`decoderRuntimeBeginFrame`): its end submits
     /// the queued GPU work at once.
     frame_active: bool = false,
+    /// Prefer bounded panel GEMM for compressed CPU projection weights.
+    cpu_weight_panels: bool = false,
     /// Dense browser encoders can exceed the GPU budget when all FP16 weights
     /// are expanded to FP32. Release uploads when callers release weight handles.
     stream_gpu_weights: bool = false,
@@ -1036,17 +1039,30 @@ pub const WasmCompute = struct {
     decoder_runtime_linear_slots: std.AutoHashMap(usize, DecoderRuntimeLinearSlot),
 
     pub fn init(allocator: std.mem.Allocator) WasmCompute {
+        return initWithGpu(allocator, wasm_extern.isAvailable());
+    }
+
+    fn initWithGpu(allocator: std.mem.Allocator, use_gpu: bool) WasmCompute {
         return .{
             .allocator = allocator,
             .weights = std.StringHashMap(*WasmBuf).init(allocator),
             .gpu_weights = GpuWeightStore.init(allocator),
             .gpu_f16_weights = GpuWeightStore.init(allocator),
-            .use_gpu = wasm_extern.isAvailable(),
+            .use_gpu = use_gpu,
             .graph_plan_buffers = std.AutoHashMap(usize, GraphPlanBuffer).init(allocator),
             .decoder_runtime_layer_norm_slots = std.AutoHashMap(usize, DecoderRuntimeLayerNormSlot).init(allocator),
             .decoder_runtime_rms_norm_slots = std.AutoHashMap(usize, DecoderRuntimeRmsNormSlot).init(allocator),
             .decoder_runtime_linear_slots = std.AutoHashMap(usize, DecoderRuntimeLinearSlot).init(allocator),
         };
+    }
+
+    /// A CPU backend for a host-side head. The encoder owns the shared weights
+    /// and must outlive this view. Only the original backend registers weights.
+    pub fn cpuView(self: *const WasmCompute) WasmCompute {
+        var view = initWithGpu(self.allocator, false);
+        view.borrowed_weight_source = self;
+        view.cpu_weight_panels = self.cpu_weight_panels;
+        return view;
     }
 
     pub fn registerWeight(self: *WasmCompute, name: []const u8, data: []f32) void {
@@ -1136,9 +1152,26 @@ pub const WasmCompute = struct {
         self.owned_weight_names.appendAssumeCapacity(key);
     }
 
+    /// Materialize a frequently read, CPU-only weight without changing its
+    /// values. Call before any device use of this weight.
+    pub fn expandCpuWeight(self: *WasmCompute, name: []const u8) !void {
+        const weight = self.weights.get(name) orelse return error.WeightNotFound;
+        const host = try weight.viewF32(self.allocator);
+        if (!host.allocated) return;
+        if (weight.f16_data) |data| self.allocator.free(data);
+        if (weight.bf16_data) |data| self.allocator.free(data);
+        if (weight.quant_raw) |data| self.allocator.free(data);
+        weight.f16_data = null;
+        weight.bf16_data = null;
+        weight.quant_raw = null;
+        weight.quant_type = null;
+        weight.data = @constCast(host.data);
+        weight.owned_weight_data = true;
+    }
+
     fn getWeightOp(ctx: *anyopaque, name: []const u8) anyerror!CT {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
-        const buf = self.weights.get(name) orelse return error.WeightNotFound;
+        const buf = (self.borrowed_weight_source orelse self).weights.get(name) orelse return error.WeightNotFound;
         return fromBuf(buf);
     }
 
@@ -1295,6 +1328,33 @@ pub const WasmCompute = struct {
         return len >= WEBGPU_MATMUL_THRESHOLD;
     }
 
+    fn tryCpuWeightPanels(self: *WasmCompute, inp: *WasmBuf, weight: *WasmBuf, rows: usize, in_dim: usize, out_dim: usize, out: []f32) !bool {
+        if (!self.cpu_weight_panels or rows < 16 or out_dim < 128 or in_dim < 32) return false;
+        const encoding: linalg.PanelEncoding, const bytes: []const u8 = if (weight.f16_data) |values|
+            .{ .f16, std.mem.sliceAsBytes(values) }
+        else if (weight.quant_raw) |raw|
+            switch (weight.quant_type orelse return false) {
+                .known => |kind| switch (kind) {
+                    .Q4_0 => .{ .q4_0, raw },
+                    .Q8_0 => .{ .q8_0, raw },
+                    else => return false,
+                },
+                else => return false,
+            }
+        else
+            return false;
+        try inp.ensureHostData();
+        try linalg.sgemmTransBPanels(null, encoding, rows, out_dim, in_dim, 1.0, inp.data, bytes, 0.0, out);
+        return true;
+    }
+
+    fn multiplyCpuLinear(self: *WasmCompute, inp: *WasmBuf, w: *WasmBuf, rows: usize, in_dim: usize, out_dim: usize, out: []f32) !void {
+        if (try self.tryCpuWeightPanels(inp, w, rows, in_dim, out_dim, out)) return;
+        const w_view = try w.viewF32(self.allocator);
+        defer if (w_view.allocated) self.allocator.free(w_view.data);
+        linalg.sgemmTransBSync(rows, out_dim, in_dim, 1.0, inp.data, w_view.data, 0.0, out);
+    }
+
     fn linearOp(ctx: *anyopaque, input: CT, weight: CT, bias_ct: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!CT {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
         const inp = toBuf(input);
@@ -1336,9 +1396,7 @@ pub const WasmCompute = struct {
                 return fromBuf(try setBufShape2D(WasmBuf.fromSliceWithGpu(self.allocator, out, true, biased_gpu.detach(), true), rows, out_dim));
             }
         } else {
-            const w_view = try w.viewF32(self.allocator);
-            defer if (w_view.allocated) self.allocator.free(@constCast(w_view.data));
-            linalg.sgemmTransBSync(rows, out_dim, in_dim, 1.0, inp.data, w_view.data, 0.0, out);
+            try self.multiplyCpuLinear(inp, w, rows, in_dim, out_dim, out);
         }
         // Add bias
         const b_view = try b.viewF32(self.allocator);
@@ -1418,9 +1476,7 @@ pub const WasmCompute = struct {
             return fromBuf(try setBufShape2D(WasmBuf.fromSliceWithGpu(self.allocator, out, true, out_gpu.detach(), true), rows, out_dim));
         } else {
             try inp.ensureHostData();
-            const w_view = try w.viewF32(self.allocator);
-            defer if (w_view.allocated) self.allocator.free(@constCast(w_view.data));
-            linalg.sgemmTransBSync(rows, out_dim, in_dim, 1.0, inp.data, w_view.data, 0.0, out);
+            try self.multiplyCpuLinear(inp, w, rows, in_dim, out_dim, out);
         }
         return fromBuf(try setBufShape2D(WasmBuf.fromSlice(self.allocator, out, true), rows, out_dim));
     }
@@ -3617,7 +3673,8 @@ pub const WasmCompute = struct {
     /// `dims` is batch, in, out, groups, height, width, kernel h/w, stride
     /// h/w and padding h/w.
     fn conv2dKernel(self: *WasmCompute, input: *WasmBuf, weight: *WasmBuf, bias: *WasmBuf, dims: [12]usize) !?CT {
-        if (!self.kernelInput(input)) return null;
+        // Quantized parameters would upload as raw GGML blocks.
+        if (!self.kernelInput(input) or weight.quant_type != null or bias.quant_type != null) return null;
         const batch, const in_channels, const out_channels, const groups, const height, const width, const kernel_h, const kernel_w, const stride_h, const stride_w, const padding_h, const padding_w = dims;
         const geometry = ops.kernel_descriptor.kernel_geometry;
         const out_h = geometry.convolutionOutput(height, kernel_h, stride_h, padding_h) catch return error.InvalidInputShape;
@@ -3662,16 +3719,6 @@ pub const WasmCompute = struct {
         if (groups == 0 or in_channels % groups != 0 or out_channels % groups != 0) return error.InvalidInputShape;
         if (try self.conv2dKernel(toBuf(input_ct), toBuf(weight_ct), toBuf(bias_ct), .{ batch, in_channels, out_channels, groups, height, width, kernel_h, kernel_w, stride_h, stride_w, padding_h, padding_w })) |out| return out;
 
-        const input_view = try toBuf(input_ct).viewF32(self.allocator);
-        defer if (input_view.allocated) self.allocator.free(input_view.data);
-        const weight_view = try toBuf(weight_ct).viewF32(self.allocator);
-        defer if (weight_view.allocated) self.allocator.free(weight_view.data);
-        const bias_view = try toBuf(bias_ct).viewF32(self.allocator);
-        defer if (bias_view.allocated) self.allocator.free(bias_view.data);
-        const input_data = input_view.data;
-        const weight_data = weight_view.data;
-        const bias_data = bias_view.data;
-
         const geometry = ops.kernel_descriptor.kernel_geometry;
         const out_h = geometry.convolutionOutput(height, kernel_h, stride_h, padding_h) catch return error.InvalidInputShape;
         const out_w = geometry.convolutionOutput(width, kernel_w, stride_w, padding_w) catch return error.InvalidInputShape;
@@ -3681,12 +3728,26 @@ pub const WasmCompute = struct {
         const input_count = try std.math.mul(usize, try std.math.mul(usize, batch, in_channels), input_plane);
         const weight_count = try std.math.mul(usize, try std.math.mul(usize, out_channels, in_channels / groups), kernel_plane);
         const output_count = try std.math.mul(usize, try std.math.mul(usize, batch, out_channels), output_plane);
-        if (input_data.len != input_count or weight_data.len != weight_count or bias_data.len != out_channels) return error.InvalidInputShape;
+        const input_buf = toBuf(input_ct);
+        const weight_buf = toBuf(weight_ct);
+        const bias_buf = toBuf(bias_ct);
+        if (input_buf.len != input_count or weight_buf.len != weight_count or bias_buf.len != out_channels) return error.InvalidInputShape;
         const result = try self.allocator.create(WasmBuf);
         errdefer self.allocator.destroy(result);
         const output = try self.allocator.alloc(f32, output_count);
         errdefer self.allocator.free(output);
         result.* = .{ .data = output, .len = output.len, .owned = true, .allocator = self.allocator };
+
+        const input_view = try input_buf.viewF32(self.allocator);
+        defer if (input_view.allocated) self.allocator.free(input_view.data);
+        const weight_view = try weight_buf.viewF32(self.allocator);
+        defer if (weight_view.allocated) self.allocator.free(weight_view.data);
+        const bias_view = try bias_buf.viewF32(self.allocator);
+        defer if (bias_view.allocated) self.allocator.free(bias_view.data);
+        const input_data = input_view.data;
+        const weight_data = weight_view.data;
+        const bias_data = bias_view.data;
+        if (input_data.len != input_count or weight_data.len != weight_count or bias_data.len != out_channels) return error.InvalidInputShape;
 
         if (groups == 1) {
             // im2col + matmul path
@@ -6062,6 +6123,50 @@ pub const WasmCompute = struct {
 test {
     _ = @import("wasm_compute_test.zig");
     _ = @import("wasm_integration_test.zig");
+}
+
+test "wasm compressed CPU panels preserve projection values with row and column tails" {
+    const a = std.testing.allocator;
+    const m = 17;
+    const n = 129;
+    const k = 64;
+    var activations_data: [m * k]f32 = undefined;
+    var weights: [n * k]f32 = undefined;
+    var half: [n * k]f16 = undefined;
+    for (&activations_data, 0..) |*val, i| val.* = @sin(@as(f32, @floatFromInt(i)) * 0.19);
+    for (&weights, &half, 0..) |*val, *small, i| {
+        val.* = @cos(@as(f32, @floatFromInt(i)) * 0.13) * 0.2;
+        small.* = @floatCast(val.*);
+    }
+    const q4 = try quant_codec.quantizeQ4_0FromF32(a, &weights);
+    defer a.free(q4);
+    const q8 = try quant_codec.quantizeQ8_0FromF32(a, &weights);
+    defer a.free(q8);
+    var model = WasmCompute.init(a);
+    model.use_gpu = false;
+    const cb = model.computeBackend();
+    defer cb.deinit();
+    const input = try cb.fromFloat32Shape(&activations_data, &.{ m, k });
+    defer cb.free(input);
+    const formats = [_]struct { name: []const u8, kind: tensor_types.KnownTensorType, bytes: []const u8 }{
+        .{ .name = "half", .kind = .F16, .bytes = std.mem.sliceAsBytes(&half) },
+        .{ .name = "q4", .kind = .Q4_0, .bytes = q4 },
+        .{ .name = "q8", .kind = .Q8_0, .bytes = q8 },
+    };
+    for (formats) |format| {
+        try model.registerShapedWeight(format.name, &.{ n, k }, format.bytes, format.kind);
+        const weight = try cb.getWeight(format.name);
+        defer cb.free(weight);
+        model.cpu_weight_panels = false;
+        const reference = try cb.linearNoBias(input, weight, m, k, n);
+        defer cb.free(reference);
+        model.cpu_weight_panels = true;
+        const result = try cb.linearNoBias(input, weight, m, k, n);
+        defer cb.free(result);
+        for (toBuf(reference).data, toBuf(result).data) |want, got| {
+            try std.testing.expectApproxEqAbs(want, got, 1e-5);
+        }
+    }
 }
 
 test "wasm compute conv2d releases partially allocated output on failure" {

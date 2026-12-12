@@ -18,6 +18,7 @@ import { resolvePreferredMemoryModel } from './runtime/wasm-capabilities.js';
 import { streamRegisterSafetensors } from './runtime/safetensors-stream.js';
 import { streamRegisterGguf } from './runtime/gguf-stream.js';
 import { normalizeWhisperPrompt, WhisperSession } from './runtime/whisper-session.js';
+import { ParakeetSession, validateParakeetRequest } from './runtime/parakeet-session.js';
 
 // Antfly Inference Web: browser-based ML inference via WASM SIMD.
 // Optionally accelerates heavy ops (matmul, attention) via WebGPU compute
@@ -146,6 +147,7 @@ export class InferenceWeb {
     this.wasm = null;
     this.abi = null;
     this._whisper = null;
+    this._parakeet = null;
     this.memoryModel = null;
     this.gpu = null;
     this._worker = null;       // inference Worker (worker mode)
@@ -202,6 +204,7 @@ export class InferenceWeb {
     wasmMemory = this.wasm.memory;
     this.wasm.init();
     this._whisper = new WhisperSession(this.abi);
+    this._parakeet = new ParakeetSession(this.abi);
   }
 
   // --- Worker mode (WASM in Web Worker, sync GPU downloads) ---
@@ -648,13 +651,13 @@ export class InferenceWeb {
     this.wasm.unload_projector(handle);
   }
 
-  async _decodeAudioSource(audioSource, maxDuration) {
+  async _decodeAudioSource(audioSource, maxDuration, sampleRate) {
     const bytes = await this._readBinarySource(audioSource);
     if (maxDuration !== undefined && bytes.byteLength === 0) throw new Error('Audio clip is empty');
     const AudioContextCtor = globalThis.AudioContext || globalThis.webkitAudioContext;
     if (!AudioContextCtor) throw new Error('AudioContext is not available in this environment');
 
-    const context = new AudioContextCtor();
+    const context = sampleRate === undefined ? new AudioContextCtor() : new AudioContextCtor({ sampleRate });
     try {
       let decoded;
       try {
@@ -1006,6 +1009,76 @@ export class InferenceWeb {
     return output;
   }
 
+  // --- Parakeet API ---
+
+  /** Loading again replaces the current model: requests still waiting on it
+   * are cancelled, and if the new load fails no Parakeet model is left loaded. */
+  async loadParakeetBundle(files, onProgress, precision) {
+    if (this._parakeetLoading) throw new Error('Parakeet bundle load in progress');
+    if (!this._worker) {
+      this._getAbi();
+      if (this.gpu) throw new Error('WebGPU transcription requires worker mode for synchronous readback; use a worker or initialize without a GPU');
+    }
+    this._parakeetLoading = true;
+    this._releaseParakeetSelection();
+    // destroy() and a later init can replace the worker while this load waits.
+    const worker = this._worker, session = this._parakeet;
+    const owned = () => worker === this._worker && session === this._parakeet;
+    const cancelled = () => new DOMException('Parakeet bundle load was cancelled', 'AbortError');
+    let model;
+    try {
+      if (worker) {
+        const map = files instanceof Map ? files : new Map(Object.entries(files));
+        model = (await this._workerCall('parakeet-load', { files: map, precision }, [], { onProgress })).model;
+      } else {
+        model = await session.load(files, precision, onProgress);
+      }
+      if (!owned()) throw cancelled();
+    } catch (error) {
+      // The session may have released the old model before failing.
+      if (owned()) try {
+        if (worker) await this._workerCall('parakeet-unload');
+        else session.unload();
+      } catch { /* The worker is gone or already empty. */ }
+      throw error;
+    } finally {
+      this._parakeetLoading = false;
+    }
+    this._parakeetLoaded = true;
+    this._transcriptionArchitecture = 'parakeet';
+    this._parakeetSampleRate = model.sampleRate;
+    return model;
+  }
+
+  unloadParakeetBundle() {
+    if (this._parakeetLoading) throw new Error('Parakeet bundle load in progress');
+    this._releaseParakeetSelection();
+    if (this._worker) return this._workerCall('parakeet-unload');
+    this._parakeet?.unload();
+  }
+
+  // Cancels pending Parakeet requests; transcribe() falls back to a Whisper bundle that is still loaded.
+  _releaseParakeetSelection() {
+    this._parakeetGeneration = (this._parakeetGeneration ?? 0) + 1;
+    this._parakeetLoaded = false;
+    if (this._transcriptionArchitecture === 'parakeet') this._transcriptionArchitecture = this._whisperLoaded ? 'whisper' : undefined;
+  }
+
+  // Only the generic transcribe() route is cancelled when the default model changes.
+  async _transcribeParakeet({ audio, max_tokens, prompt, dictionary }, maxDuration, generic) {
+    validateParakeetRequest({ max_tokens, prompt, dictionary });
+    // Also covers a replacement still loading, which would otherwise run this request on the new model.
+    if (!generic && !this._parakeetLoaded) throw new Error('Load a Parakeet bundle before transcribing');
+    const worker = this._worker, session = this._parakeet, generation = this._parakeetGeneration;
+    const pcm = await this._decodeAudioSource(audio, maxDuration, this._parakeetSampleRate);
+    if (worker !== this._worker || session !== this._parakeet || generation !== this._parakeetGeneration ||
+        (generic && this._transcriptionArchitecture !== 'parakeet'))
+      throw new DOMException('Transcription was cancelled', 'AbortError');
+    if (worker) return this._workerCall('parakeet-run', { pcm, dictionary, maxDuration }, [pcm.samples.buffer]).then(r => r.result);
+    this._getAbi();
+    return session.transcribe(pcm, undefined, undefined, dictionary, maxDuration);
+  }
+
   // --- Whisper API ---
 
   _directWhisper() {
@@ -1014,25 +1087,35 @@ export class InferenceWeb {
     return this._whisper;
   }
 
-  loadWhisperBundle(files, precision, onProgress) {
-    if (this._worker) return this._workerCall('whisper-load', { files, precision }, [], { onProgress }).then(r => r.model);
-    return this._directWhisper().load(files, precision, onProgress);
+  async loadWhisperBundle(files, precision, onProgress) {
+    const model = this._worker
+      ? (await this._workerCall('whisper-load', { files, precision }, [], { onProgress })).model
+      : await this._directWhisper().load(files, precision, onProgress);
+    this._whisperLoaded = true;
+    this._transcriptionArchitecture = 'whisper';
+    return model;
   }
 
   unloadWhisperBundle() {
     this._whisperGeneration = (this._whisperGeneration ?? 0) + 1;
+    this._whisperLoaded = false;
+    if (this._transcriptionArchitecture === 'whisper') this._transcriptionArchitecture = this._parakeetLoaded ? 'parakeet' : undefined;
     if (this._worker) return this._workerCall('whisper-unload');
     this._whisper?.unload();
   }
 
-  async transcribe({ audio, max_tokens, prompt }) {
+  async transcribe({ audio, max_tokens, prompt, dictionary }) {
     if (!(audio instanceof Blob || audio instanceof ArrayBuffer || audio instanceof Uint8Array)) {
       throw new TypeError('audio must be a Blob, ArrayBuffer or Uint8Array');
     }
+    if (this._transcriptionArchitecture === 'parakeet') return this._transcribeParakeet({ audio, max_tokens, prompt, dictionary }, 30, true);
+    if (this._transcriptionArchitecture !== 'whisper') throw new Error('Load a Whisper or Parakeet bundle before transcribing');
+    if (dictionary !== undefined) throw new TypeError('dictionary requires a Parakeet TDT model');
     const promptText = normalizeWhisperPrompt(prompt);
     const worker = this._worker, session = this._whisper, generation = this._whisperGeneration;
     const pcm = await this._decodeAudioSource(audio, 30);
-    if (worker !== this._worker || session !== this._whisper || generation !== this._whisperGeneration) {
+    if (worker !== this._worker || session !== this._whisper || generation !== this._whisperGeneration ||
+        this._transcriptionArchitecture !== 'whisper') {
       throw new DOMException('Transcription was cancelled', 'AbortError');
     }
     if (worker) return this._workerCall('whisper-run', { pcm, max_tokens, prompt: promptText }, [pcm.samples.buffer]).then(r => r.result);
@@ -1063,34 +1146,12 @@ export class InferenceWeb {
     return this._whisper.decode(modelHandle, decoderIds, encoderHidden, encoderMask, batchSize, decSeq, encSeq);
   }
 
-  // --- Parakeet API ---
-  // NVIDIA Parakeet (CTC/TDT) speech recognition over WebGPU or WASM SIMD,
-  // from model.safetensors, an Antfly model.<FORMAT>.gguf, or NVIDIA's own
-  // GGUF export (for example parakeet-tdt-0.6b-v3.q8_0.gguf).
-
-  /** Load config.json, tokenizer.json, an optional processor config and weights (a Map or object of Blobs). */
-  loadParakeetBundle(files, onProgress) {
+  /** Transcribe a recording of any length; resolves with `{ text, stats, dictionary_entries_used }`.
+   * Accepts `{ audio, dictionary }`; `prompt` and `max_tokens` are rejected. */
+  async transcribeParakeet(request) {
     if (!this._worker) throw new Error('Parakeet runs in worker mode; initialize with { worker: true }');
-    const map = files instanceof Map ? files : new Map(Object.entries(files));
-    for (const name of ['config.json', 'tokenizer.json']) {
-      if (!map.has(name)) throw new Error(`Parakeet bundle is missing ${name}`);
-    }
-    if (!map.has('model.safetensors') && ![...map.keys()].some((name) => name.endsWith('.gguf'))) {
-      throw new Error('Parakeet bundle is missing model.safetensors or a .gguf file');
-    }
-    return this._workerCall('parakeet-load', { files: map }, [], { onProgress }).then(r => r.model);
-  }
-
-  unloadParakeetBundle() {
-    if (this._worker) return this._workerCall('parakeet-unload');
-  }
-
-  /** Transcribe a recording; resolves with `{ text, stats }`. */
-  async transcribeParakeet({ audio }) {
-    if (!this._worker) throw new Error('Parakeet runs in worker mode; initialize with { worker: true }');
-    const decoded = await this._decodeAudioSource(audio);
-    const pcm = _monoFromInterleaved(decoded.samples, decoded.channels);
-    return this._workerCall('parakeet-run', { pcm, sampleRate: decoded.sampleRate }, [pcm.buffer]).then(r => r.result);
+    const { value, stats } = await this._transcribeParakeet(request, Infinity);
+    return { ...value, stats };
   }
 
   // --- Speaker diarization API ---
@@ -2118,6 +2179,11 @@ export class InferenceWeb {
     this.wasm = null;
     this.abi = null;
     this._whisper = null;
+    this._parakeet = null;
+    this._transcriptionArchitecture = undefined;
+    this._whisperLoaded = false;
+    this._parakeetLoaded = false;
+    this._parakeetSampleRate = undefined;
     this._rejectPending(reason ?? new DOMException('Inference worker terminated; reload the model to continue', 'AbortError'));
     if (this._worker) {
       this._worker.terminate();

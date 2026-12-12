@@ -79,12 +79,16 @@ export fn parakeet_finalize(handle: u32) u32 {
 }
 
 /// Mono PCM at `sample_rate`; writes UTF-8 text and returns its byte length.
-/// An empty transcript returns 0 with no recorded error.
+/// `dictionary` is an optional JSON array of names to prefer in this request
+/// (TDT only); pass a zero length for none. An empty transcript returns 0 with
+/// no recorded error.
 export fn parakeet_transcribe(
     handle: u32,
     pcm_ptr: [*]const f32,
     pcm_len: Len,
     sample_rate: u32,
+    dictionary_ptr: [*]const u8,
+    dictionary_len: Len,
     out_ptr: [*]u8,
     out_capacity: Len,
 ) u32 {
@@ -94,28 +98,33 @@ export fn parakeet_transcribe(
         handle,
         web_host.sliceConst(f32, pcm_ptr, pcm_len),
         sample_rate,
+        web_host.sliceConst(u8, dictionary_ptr, dictionary_len),
         web_host.sliceMut(u8, out_ptr, out_capacity),
     ) catch |err| fail(err);
 }
 
-/// Returns the text length and stores its allocation address in `out_ptr`.
-/// The host releases nonempty results with `wasm_dealloc`.
+/// Like `parakeet_transcribe`, but returns the text length and stores its
+/// allocation address in `out_ptr`. The host releases nonempty results with
+/// `wasm_dealloc`.
 export fn parakeet_transcribe_alloc(
     handle: u32,
     pcm_ptr: [*]const f32,
     pcm_len: Len,
     sample_rate: u32,
+    dictionary_ptr: [*]const u8,
+    dictionary_len: Len,
     out_ptr: *Len,
 ) u32 {
     diagnostics.clear();
     out_ptr.* = 0;
-    const text = api.transcribeAlloc(ctx.allocator, handle, web_host.sliceConst(f32, pcm_ptr, pcm_len), sample_rate) catch |err| return fail(err);
+    const text = api.transcribeAlloc(ctx.allocator, handle, web_host.sliceConst(f32, pcm_ptr, pcm_len), sample_rate, web_host.sliceConst(u8, dictionary_ptr, dictionary_len)) catch |err| return fail(err);
     if (text.len == 0) return 0;
     out_ptr.* = @intFromPtr(text.ptr);
     return @intCast(text.len);
 }
 
-/// Writes [encoder_frames, tokens, audio_seconds] and returns the count.
+/// Writes [encoder_frames, tokens, audio_seconds, dictionary_entries_used]
+/// and returns the count.
 export fn parakeet_last_stats(handle: u32, out_ptr: [*]f64, out_capacity: Len) u32 {
     diagnostics.clear();
     return api.lastStats(handle, web_host.sliceMut(f64, out_ptr, out_capacity)) catch |err| fail(err);

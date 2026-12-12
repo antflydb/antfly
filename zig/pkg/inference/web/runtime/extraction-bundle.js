@@ -138,12 +138,59 @@ export async function inspectWhisperBundle(files, config, precision, signal, des
   integer(file.size, LIMITS.bundle);
   return { ...descriptor, runtimeArchitecture: 'whisper', architecture: 'whisper', config, encoderConfig: config, precision: selectedPrecision, weights: ['model.safetensors'], bytes: file.size, files, controls, receipt, qualified: false };
 }
+export async function inspectParakeetBundle(files, config, precision, signal, descriptor) {
+  signal?.throwIfAborted();
+  descriptor ??= resolveAdapter(config, config, await readModelManifest(files));
+  if (!descriptor.availability.available) throw Object.assign(new Error(descriptor.availability.reason), { code: descriptor.availability.code });
+  const tokenizer = await readJson(files, 'tokenizer.json', 32 * 1024 ** 2);
+  if (tokenizer.model?.type !== 'BPE' || !tokenizer.model.vocab || Array.isArray(tokenizer.model.vocab) ||
+      typeof tokenizer.model.vocab !== 'object' || !Object.keys(tokenizer.model.vocab).length)
+    throw new Error('Parakeet requires a BPE tokenizer.json with a vocabulary');
+  const processorPath = files.has('preprocessor_config.json') ? 'preprocessor_config.json'
+    : files.has('processor_config.json') ? 'processor_config.json' : null;
+  const processor = processorPath ? await readJson(files, processorPath) : undefined;
+  const features = processor?.feature_extractor ?? processor;
+  const sampleRate = features?.sampling_rate ?? 16000;
+  if (!Number.isSafeInteger(sampleRate) || sampleRate <= 0 || sampleRate > 0xffffffff)
+    throw new Error('Invalid Parakeet preprocessor sampling_rate');
+  if (features?.feature_size !== undefined && features.feature_size !== (config.encoder_config.num_mel_bins ?? 80))
+    throw new Error('Parakeet preprocessor feature_size does not match encoder num_mel_bins');
+  const precisions = ['q4_0', 'q4_k', 'q8_0', 'fp16', 'bf16', 'fp32'];
+  if (precision && !precisions.includes(precision)) throw new Error(`Unsupported Parakeet precision: ${precision}`);
+  const paths = [...files.keys()].filter(path => path === 'model.safetensors' || /\.gguf$/i.test(path));
+  if (!paths.length) throw new Error('Parakeet requires model.safetensors or a .gguf file');
+  const candidates = [];
+  for (const path of paths) {
+    signal?.throwIfAborted();
+    // Dense SafeTensors cannot satisfy a quantized precision request.
+    if (precision?.startsWith('q') && path.endsWith('.safetensors')) continue;
+    const tensors = await tensorDirectory(files.get(path), path.endsWith('.safetensors') ? 'safetensors' : 'gguf', true);
+    const kinds = new Set(tensors.map(t => t.kind));
+    const selected = kinds.has(2) ? 'q4_0' : kinds.has(12) ? 'q4_k' : kinds.has(8) ? 'q8_0'
+      : kinds.has(30) ? 'bf16' : kinds.has(1) ? 'fp16' : 'fp32';
+    if (!precision || selected === precision) candidates.push({ path, precision: selected, bytes: files.get(path).size });
+  }
+  // A full-precision 0.6B checkpoint exceeds wasm32 memory. Prefer compressed
+  // weights even when the directory also contains the upstream SafeTensors.
+  candidates.sort((a, b) => precisions.indexOf(a.precision) - precisions.indexOf(b.precision) || a.bytes - b.bytes || a.path.localeCompare(b.path));
+  const selected = candidates[0];
+  if (!selected) throw new Error(`No Parakeet weights with precision ${precision}`);
+  if (selected.bytes >= 2 * 1024 ** 3)
+    throw new Error('Parakeet weights exceed wasm32 memory; select compressed q4_0, q8_0 or fp16 weights with room for transcription');
+  const receipt = files.has('antfly_inference_bundle.json') ? await readJson(files, 'antfly_inference_bundle.json', 65536) : null;
+  if (receipt?.precision && receipt.precision !== selected.precision) throw new Error('Parakeet receipt precision mismatch');
+  signal?.throwIfAborted();
+  return { ...descriptor, runtimeArchitecture: 'parakeet', architecture: 'parakeet', config, encoderConfig: config.encoder_config,
+    processor, sampleRate, precision: selected.precision, weights: [selected.path], bytes: selected.bytes, files, receipt, qualified: false };
+}
+
 export async function inspectBundle(input, precision, signal) {
   const files = normalizeFiles(input);
   // Accept both the native importer layout and the pinned upstream folder.
   const upstreamLaya = !files.has('config.json') && files.has('rl_agent_config.json') && files.has('encoder/config.json');
   let config = await readJson(files, upstreamLaya ? 'encoder/config.json' : 'config.json');
   if (config.model_type === 'whisper') return inspectWhisperBundle(files, config, precision, signal);
+  if (['parakeet_ctc', 'parakeet_tdt'].includes(config.model_type)) return inspectParakeetBundle(files, config, precision, signal);
   if (upstreamLaya) {
     const laya = await readJson(files, 'rl_agent_config.json');
     for (const name of ['tokenizer.json', 'tokenizer_config.json']) {
@@ -228,7 +275,7 @@ export async function inspectBundle(input, precision, signal) {
   return { ...descriptor, runtimeArchitecture: descriptor.architecture, architecture, config, encoderConfig, precision: selectedPrecision, weights, bytes, files, receipt, qualified: false, cpuReason };
 }
 
-export async function tensorDirectory(file, format) {
+export async function tensorDirectory(file, format, skipBatchCounters = false) {
   if (!file.size || file.size > LIMITS.file) throw new Error('Invalid weight file size');
   let tensors = [];
   let dataOffset;
@@ -239,7 +286,7 @@ export async function tensorDirectory(file, format) {
     if (dataOffset > file.size) throw new Error('Truncated SafeTensors header');
     const header = JSON.parse(await file.slice(8, dataOffset).text());
     for (const [name, value] of Object.entries(header)) {
-      if (name === '__metadata__') continue;
+      if (name === '__metadata__' || (skipBatchCounters && name.endsWith('num_batches_tracked'))) continue;
       const kind = { F32: 0, F16: 1, BF16: 30 }[value.dtype];
       if (kind === undefined) throw new Error(`Unsupported SafeTensors dtype: ${value.dtype}`);
       const [start, end] = value.data_offsets;
