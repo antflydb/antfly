@@ -304,7 +304,7 @@ pub fn Server(comptime voters: usize) type {
                         generation = owner.generation;
                     }
                     const request: @import("antfly_local_sources").api_operation.RequestContext = .{
-                        .deadline_ns = time.monotonicNs() +| 2 * std.time.ns_per_s,
+                        .deadline_ns = time.monotonicNs() +| 5 * std.time.ns_per_s,
                         .principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
                     };
                     if (catalog_http.probeChangefeedPressure(catalog, owner, self.service_auth.primary, time.realtimeNs() / std.time.ns_per_s, after, request)) |next| {

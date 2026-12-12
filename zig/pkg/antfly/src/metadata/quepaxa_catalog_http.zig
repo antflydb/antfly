@@ -1483,7 +1483,9 @@ const PressurePeerSource = struct {
                 const attempt = try request.platformDeadline();
                 var bounded = attempt;
                 const now = @import("antfly_platform").time.monotonicNs();
-                bounded.deadline_ns = @min(attempt.deadline_ns orelse std.math.maxInt(u64), now +| 350 * std.time.ns_per_ms);
+                // Leave room for the other voters and the fenced reset when
+                // one data server is busy appending or compacting history.
+                bounded.deadline_ns = @min(attempt.deadline_ns orelse std.math.maxInt(u64), now +| std.time.ns_per_s);
                 return client.fetchGroupHistoryGrant(store.api_url, group, name, input, fence, bounded) catch |err| switch (err) {
                     error.ReadUnavailable, error.DeadlineExceeded => break,
                     else => return err,
