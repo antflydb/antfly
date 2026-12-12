@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub const passage_io = @import("passage_io.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
@@ -5207,6 +5208,8 @@ fn rerankResultsWithCachePolicy(
     elapsed_fn_u64: fn (u64) u64,
 ) !search_results.SearchResults {
     const start = now_fn_u64();
+    const io_stage = passage_io.enter(.rerank);
+    defer _ = passage_io.enter(io_stage);
     defer profile.rerank_ns += elapsed_fn_u64(start);
     const coverage_policy = search_types.coveragePolicy(req);
     const ranked_items = approx_results.items.items;
