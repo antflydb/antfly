@@ -7143,7 +7143,7 @@ pub const DataServer = struct {
         var transaction_recovery = self.write_source.transactionRecoverySource();
         if (self.quepaxa_shards != null) transaction_recovery.scope_port = .{ .ptr = self, .open = QuePaxaRecoveryScope.open };
         _ = owner_source.withTransactionRecoverySource(transaction_recovery);
-        owner_source.completion_recovery = .{ .ptr = self, .enqueue_fn = enqueueCompletionRecovery };
+        owner_source.completion_recovery = self.completionRecoveryScheduler();
         _ = owner_source.withRestoreDescriptorRecovery(.{ .ptr = self, .recover_fn = recoverRestoreDescriptor });
         _ = owner_source.withRemoteContent(self.api_server_cfg.remote_content);
         _ = owner_source.withCoordinatedTtl(.{ .ptr = self, .expire_fn = expireRelationalRows });
@@ -10447,6 +10447,10 @@ pub const DataServer = struct {
             };
         }
     };
+
+    pub fn completionRecoveryScheduler(self: *DataServer) @import("../api/completion_recovery_queue.zig").Port {
+        return .{ .ptr = self, .enqueue_fn = enqueueCompletionRecovery };
+    }
 
     fn enqueueCompletionRecovery(ptr: *anyopaque, request: @import("antfly_local_sources").storage_history_recovery_wire.Request) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
