@@ -4832,9 +4832,24 @@ The command writes an encrypted sibling generation, verifies the complete
 archive, rebuilds its indexes and publishes the new path with no replacement.
 On success it prints a JSON object with `format` and `path`. Use the directory
 keyring and the same owner ID to cold-open the result before routing traffic.
-Quiesce writes to the source before taking the final migration archive. For
-archives containing policy-managed tables, use the mounted SDK import with
-the destination's field authority.
+Quiesce writes to the source before taking the final migration archive.
+
+For an archive containing policy-managed tables, supply the destination
+authority as well:
+
+```sh
+antfly storage restore-encrypted-directory migration.afe /secure/new-directory \
+  /keys/archive.json recovery /keys/directory.json \
+  --protected-authority /keys/authority.json < /keys/authority-signing-secret
+```
+
+The JSON is the same authority configuration accepted by the embedded SDK,
+including `database`, `issuer`, `auth_revision`, `catalog_epoch`,
+`file_keyring` and `field_keyring`. Standard input supplies the raw signing
+secret bytes. The restore checks the archived authority tag and epochs,
+authenticates each protected table and verifies its field key before
+publishing. Keep the historical table-file and field keys available for the
+retained archive. Configure the authority when reopening the protected tables.
 
 The physical backup qualification compared the installed full-text segment
 with the captured ciphertext before opening the restored database. After the

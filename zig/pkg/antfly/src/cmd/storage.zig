@@ -282,16 +282,35 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         return printVerification(init.io, json);
     }
     if (std.mem.eql(u8, kind, "restore-encrypted-directory")) {
-        const backup = iterator.next() orelse return error.InvalidArguments;
-        const path = iterator.next() orelse return error.InvalidArguments;
-        const archive_keyring = iterator.next() orelse return error.InvalidArguments;
-        const owner = iterator.next() orelse return error.InvalidArguments;
-        const directory_keyring = iterator.next() orelse return error.InvalidArguments;
-        if (iterator.next() != null) return error.InvalidArguments;
         const db = @import("antfly_local_sources").capi_db;
-        const report = try std.json.Stringify.valueAlloc(init.gpa, db.RestoreReport{ .format = "directory", .path = path }, .{});
+        var options = db.EncryptedDirectoryRestore{
+            .backup_path = iterator.next() orelse return error.InvalidArguments,
+            .dest_path = iterator.next() orelse return error.InvalidArguments,
+            .archive_keyring = iterator.next() orelse return error.InvalidArguments,
+            .owner = iterator.next() orelse return error.InvalidArguments,
+            .directory_keyring = iterator.next() orelse return error.InvalidArguments,
+        };
+        var config: ?[]u8 = null;
+        defer if (config) |bytes| init.gpa.free(bytes);
+        var secret: [4097]u8 = undefined;
+        defer std.crypto.secureZero(u8, &secret);
+        if (iterator.next()) |flag| {
+            if (!std.mem.eql(u8, flag, "--protected-authority")) return error.InvalidArguments;
+            const config_path = iterator.next() orelse return error.InvalidArguments;
+            if (iterator.next() != null) return error.InvalidArguments;
+            config = try std.Io.Dir.cwd().readFileAlloc(init.io, config_path, init.gpa, .limited(64 * 1024));
+            const input = std.Io.File.stdin();
+            if (try input.isTty(init.io)) return error.InteractiveSigningSecret;
+            var buffer: [4096]u8 = undefined;
+            defer std.crypto.secureZero(u8, &buffer);
+            var reader = input.readerStreaming(init.io, &buffer);
+            const len = try reader.interface.readSliceShort(&secret);
+            if (len < 32 or len > 4096) return error.InvalidArguments;
+            options.authority = .{ .config_json = config.?, .signing_secret = secret[0..len] };
+        }
+        const report = try std.json.Stringify.valueAlloc(init.gpa, db.RestoreReport{ .format = "directory", .path = options.dest_path }, .{});
         defer init.gpa.free(report);
-        try db.restoreEncryptedDatabasePathToDirectory(init.gpa, init.io, path, backup, archive_keyring, owner, directory_keyring);
+        try db.restoreEncryptedDatabasePathToDirectory(init.gpa, init.io, options);
         return printVerification(init.io, report);
     }
     if (std.mem.eql(u8, kind, "rewrap-directory-primary")) {
@@ -579,7 +598,7 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-directory-wal-segment <segment-file> <directory.key> <owner-id> <keyring> <main|changefeed> <segment> [--lsm-scope S --index-name N] [--max-input-bytes BYTES]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-manifest <manifest-file> <directory.key> <owner-id> <keyring> <journal|checkpoint> <id> <sequence> [--lsm-scope S --index-name N] [--max-input-bytes BYTES]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-index-artifact <artifact-file> <directory.key> <owner-id> <keyring> <kind> <id> <index-name-or-shard> [--lsm-scope S] [--max-input-bytes BYTES]\n", .{});
-    std.debug.print("Usage: antfly storage restore-encrypted-directory <backup.afe> <new-directory> <archive-keyring> <owner-id> <directory-keyring>\n", .{});
+    std.debug.print("Usage: antfly storage restore-encrypted-directory <backup.afe> <new-directory> <archive-keyring> <owner-id> <directory-keyring> [--protected-authority <config.json> < signing-secret]\n", .{});
     std.debug.print("Usage: antfly storage rewrap-directory-primary <stopped-primary-directory> <owner-id> <current-keyring> <new-keyring>\n", .{});
     std.debug.print("Usage: antfly storage recover-vector-block <damaged.afvb> <vector-blocks-dir> <source-vectors-dir> <new-output-file>\n", .{});
     std.debug.print("Usage: antfly storage provision-pgwire-spool <absolute-directory>\n", .{});

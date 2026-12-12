@@ -339,3 +339,128 @@ def test_managed_named_archive_requires_all_credentials_before_publication(
             offline_archive_key.unlink()
         assert all(marker.encode() not in child.read_bytes() for child in path.rglob("*.aflite"))
     assert scratch.read_bytes() == b"no plaintext scratch"
+
+
+def test_packaged_managed_directory_restore_requires_destination_authority(require_native, tmp_path):
+    binary = Path(
+        os.environ.get(
+            "ANTFLY_BINARY",
+            str(Path(__file__).resolve().parents[4] / "zig/zig-out/bin/antfly"),
+        )
+    )
+    if not binary.is_file():
+        pytest.skip("set ANTFLY_BINARY to run packaged managed directory restore")
+
+    source, target = tmp_path / "source", tmp_path / "restored"
+    archive, config = tmp_path / "managed.afe", tmp_path / "authority.json"
+    archive_key = write_ring(tmp_path / "archive.keys")
+    directory_key = write_ring(tmp_path / "directory.keys")
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+        "file_keyring": str(write_ring(tmp_path / "file.keys")),
+        "field_keyring": str(write_ring(tmp_path / "field.keys")),
+    }
+    secret = secrets.token_bytes(32)
+    private = "protected-" + secrets.token_hex(32)
+    document = {"visits": 1, "patient": {"notes": private, "department": "A"}}
+    public_document = {"visits": 1, "patient": {"department": "A"}}
+    public_row = {"visits": 1}
+    document_roles = {"read_role": "reader", "write_role": "writer", "decrypt_role": "doctor"}
+    relational_roles = {"read_role": "1" * 32, "write_role": "2" * 32, "decrypt_role": "3" * 32}
+    schemas = {
+        "reports": {
+            "storage_mode": "protected_document",
+            "managed_encryption": {**document_roles, "field": "patient.notes"},
+        },
+        "vitals": {
+            "storage_mode": "protected_relational",
+            "managed_encryption": {**relational_roles, "field": "reading"},
+            "version": 1,
+            "default_type": "row",
+            "document_schemas": {
+                "row": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {"visits": {"type": "integer"}, "reading": {"type": "blob"}},
+                        "required": ["visits", "reading"],
+                        "additionalProperties": False,
+                    }
+                }
+            },
+        },
+    }
+    with af.open(source, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.batch_json({"inserts": {"root-entry": {"public": True}}})
+        for name, schema in schemas.items():
+            db.create_table(name, schema)
+            table = db.protected_table(name)
+            relational = name == "vitals"
+            writer = relational_roles["write_role"] if relational else document_roles["write_role"]
+            proof = _proof(secret, table.policy()["policy"], [writer], "write", relational=relational)
+            if relational:
+                table.put(proof, "row", public_row, private_bytes=private.encode())
+            else:
+                table.put(proof, "row", document)
+        db.backup_to_file(archive, keyring=archive_key)
+    shutil.rmtree(source)
+
+    owner = "recovery"
+    command = [binary, "storage", "restore-encrypted-directory", archive, target, archive_key, owner, directory_key]
+
+    def restore(candidate, signing_key):
+        args = command
+        if candidate is not None:
+            config.write_text(json.dumps(candidate))
+            args = [*args, "--protected-authority", config]
+        return subprocess.run(args, input=signing_key, capture_output=True, timeout=60)
+
+    for candidate, signing_key in (
+        (None, b""),
+        (options, b"too short"),
+        (options, b"x" * 4097),
+        (options, secrets.token_bytes(32)),
+        ({**options, "issuer": "other"}, secret),
+        ({**options, "auth_revision": 6}, secret),
+        ({**options, "catalog_epoch": 3}, secret),
+        ({**options, "field_keyring": str(directory_key)}, secret),
+        ({**options, "file_keyring": str(directory_key)}, secret),
+    ):
+        failure = restore(candidate, signing_key)
+        assert failure.returncode != 0
+        assert not failure.stdout
+        assert not target.exists()
+        assert not list(tmp_path.glob("restored.restore-stage-*"))
+
+    success = restore(options, secret)
+    assert success.returncode == 0, success.stderr
+    assert json.loads(success.stdout) == {"format": "directory", "path": str(target)}
+    archive.unlink()
+    archive_key.unlink()
+    with af.open(
+        target,
+        storage=af.Storage.DIRECTORY,
+        mode=af.OpenMode.READONLY,
+        directory_owner=owner,
+        directory_keyring=directory_key,
+    ) as db:
+        assert db.lookup("root-entry") == {"public": True}
+        with pytest.raises(af.errors.AntflyError):
+            db.open_table("reports")
+        db.configure_protected_tables(options, signing_secret=secret)
+        for name in schemas:
+            table = db.protected_table(name)
+            policy = table.policy()["policy"]
+            relational = name == "vitals"
+            roles = relational_roles if relational else document_roles
+            read = _proof(secret, policy, [roles["read_role"]], "read", relational=relational)
+            decrypt = _proof(secret, policy, [roles["read_role"], roles["decrypt_role"]], "read", relational=relational)
+            assert table.get(read, "row") == (public_row if relational else public_document, None)
+            with pytest.raises(af.errors.AntflyError):
+                table.get(read, "row", decrypt=True)
+            expected = (public_row, private.encode()) if relational else (document, None)
+            assert table.get(decrypt, "row", decrypt=True) == expected
+    assert all(private.encode() not in file.read_bytes() for file in target.rglob("*") if file.is_file())

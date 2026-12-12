@@ -4554,11 +4554,8 @@ fn importDatabaseImage(handle: *Handle, source: anytype) capi.ErrorCode {
     var parsed = if (in_memory) @import("database_backup.zig").parse(handle.alloc, source.bytes()) catch |err| return capi.mapError(err) else {};
     defer if (in_memory) parsed.deinit();
     const archive = if (in_memory) &parsed else source;
-    if (!in_memory and archive.has_managed) {
-        if (handle.owned_lite_backend != null or handle.protected_authority == null or handle.protected_authority.?.field == null)
-            return capi.mapError(error.Forbidden);
-        archive.authority = handle.protected_authority;
-    }
+    if (!in_memory)
+        archive.authorizeProtected(if (handle.owned_lite_backend == null) handle.protected_authority else null) catch |err| return capi.mapError(err);
     @import("sql_ddl.zig").invalidate(handle);
     handle.sql_commit_recovery_needed = true;
     if (handle.owned_lite_backend != null) {
@@ -4972,29 +4969,43 @@ test "capi mounted directory import rechecks writer commits under its publicatio
     try std.testing.expectError(error.LiteImportTargetNotEmpty, restoreDatabaseArchiveToDirectory(a, std.testing.io, dir.path(), invalid_archive, .import_into_empty, null));
 }
 
-/// Restore an ordinary embedded AFE image into a fresh protected directory.
-pub fn restoreEncryptedDatabasePathToDirectory(
-    alloc: Allocator,
-    io: std.Io,
+pub const EncryptedDirectoryRestore = struct {
     dest_path: []const u8,
     backup_path: []const u8,
     archive_keyring: []const u8,
     owner: []const u8,
     directory_keyring: []const u8,
+    authority: ?Authority = null,
+
+    pub const Authority = struct {
+        config_json: []const u8,
+        signing_secret: []const u8,
+    };
+};
+
+/// Restore an embedded AFE image into a fresh protected directory.
+pub fn restoreEncryptedDatabasePathToDirectory(
+    alloc: Allocator,
+    io: std.Io,
+    options: EncryptedDirectoryRestore,
 ) !void {
     var input: @import("database_backup.zig").EncryptedInput = undefined;
-    try input.init(alloc, io, backup_path, archive_keyring);
+    try input.init(alloc, io, options.backup_path, options.archive_keyring);
     defer input.deinit(alloc, io);
-    // Policy-managed archives also need a field authority. Those use the
-    // mounted restore path, which checks the destination authority epochs.
-    if (input.archive.has_managed) return error.Forbidden;
+    const authority = if (options.authority) |credentials|
+        try @import("protected_tables.zig").Mount.init(alloc, credentials.config_json, credentials.signing_secret)
+    else
+        null;
+    defer if (authority) |mount| mount.deinit();
+    try input.archive.authorizeProtected(authority);
+
     const keys = try @import("directory_keys.zig").Mount.init(alloc, .{
-        .owner = owner,
-        .keyring_path = directory_keyring,
+        .owner = options.owner,
+        .keyring_path = options.directory_keyring,
         .index_format = .paged_vector_metadata,
     });
     defer keys.deinit();
-    try restoreDatabaseArchiveToDirectory(alloc, io, dest_path, &input.archive, .create, keys);
+    try restoreDatabaseArchiveToDirectory(alloc, io, options.dest_path, &input.archive, .create, keys);
 }
 
 pub fn restorePortableBackupPathToDirectory(

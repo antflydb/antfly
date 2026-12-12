@@ -396,6 +396,13 @@ pub const StreamArchive = struct {
         self.arena.deinit();
     }
 
+    pub fn authorizeProtected(self: *StreamArchive, authority: ?*protected.Mount) !void {
+        if (!self.has_managed) return;
+        const mount = authority orelse return error.Forbidden;
+        if (mount.field == null) return error.Forbidden;
+        self.authority = mount;
+    }
+
     pub fn rootIdentity(self: *const StreamArchive) h.db_mod.DocIdentityNamespace {
         const root = self.images[0];
         return .{ .table_id = root.id, .shard_id = root.shard_id, .range_id = root.range_id };
