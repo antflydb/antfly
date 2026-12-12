@@ -385,7 +385,8 @@ because one destination uses plaintext Lite pages. Both variants
 restore the same authenticated archive from an encrypted source,
 rotate trial order, and use a fresh destination with scratch
 unavailable. The benchmark checks all restored values and requires
-the file key for the encrypted output.
+the file key for the encrypted output. Each sample reports the size
+of the restored Lite file alongside restore time and peak RSS.
 
 ```sh
 PYTHONPATH=py/packages/embedded/src ANTFLY_LIBRARY="$PWD/zig/zig-out/lib/libantfly.dylib" \

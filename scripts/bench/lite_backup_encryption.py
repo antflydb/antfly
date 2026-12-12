@@ -341,7 +341,13 @@ def benchmark(args, root):
                     if scratch.stat().st_size != 0:
                         raise ValueError("the reserved staging path was modified")
                     samples.append(
-                        {"trial": trial + 1, variation: variant, **cost, **indexed_read}
+                        {
+                            "trial": trial + 1,
+                            variation: variant,
+                            "restored_file_bytes": restored.stat().st_size,
+                            **cost,
+                            **indexed_read,
+                        }
                     )
         if archive_sha256(archive) != before:
             raise ValueError("restore changed the retained archive")
