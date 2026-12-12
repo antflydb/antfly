@@ -907,6 +907,7 @@ def _batch_cluster_docs_when_writable(
     timeout_s=30.0,
     sync_level="write",
     offline_data: tuple[int, ...] = (),
+    offline_metadata: int | None = None,
 ) -> dict | None:
     # Replication status is an observation, not a lease on the data leader or
     # its routing catalog. Mutate through the write API's admission contract.
@@ -923,7 +924,11 @@ def _batch_cluster_docs_when_writable(
         mutation["deletes"] = list(deletes)
     deadline = time.monotonic() + timeout_s
     last_response: requests.Response | None = None
-    health_check = {} if not offline_data else {"offline_data": offline_data}
+    health_check: dict[str, int | tuple[int, ...]] = {}
+    if offline_data:
+        health_check["offline_data"] = offline_data
+    if offline_metadata is not None:
+        health_check["offline_metadata"] = offline_metadata
     api_url = next(
         url
         for index, url in enumerate(cluster.data_api_urls)

@@ -15,6 +15,7 @@
 
 import json
 import secrets
+import signal
 import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
@@ -78,20 +79,22 @@ def test_distributed_changefeed_replays_snapshot_after_cold_voters(
         )
 
 
+def _changefeed_expiry_worker(cluster):
+    if cluster.backend == "raft":
+        leader = cluster.metadata_leader_id_once(request_timeout_s=1)
+        return None if leader is None else leader - 1
+    return cluster.quepaxa_metadata_work_owner_once()
+
+
 @backups.both_replication_backends
 def test_changefeed_expiry_survives_metadata_owner_loss(
     distributed_feed_principal, three_by_three_backup_cluster
 ):
     cluster = three_by_three_backup_cluster
-
-    def expiry_worker():
-        if cluster.backend == "raft":
-            leader = cluster.metadata_leader_id_once(request_timeout_s=1)
-            return None if leader is None else leader - 1
-        return cluster.quepaxa_metadata_work_owner_once()
-
     owner = wait_until(
-        expiry_worker, timeout_s=30, ready_when=lambda index: index is not None
+        lambda: _changefeed_expiry_worker(cluster),
+        timeout_s=30,
+        ready_when=lambda index: index is not None,
     )
     assert owner is not None, cluster.debug_logs()
     survivor = (owner + 1) % len(cluster.metadata_procs)
@@ -132,6 +135,185 @@ def test_changefeed_expiry_survives_metadata_owner_loss(
     assert state, cluster.debug_logs()
     assert state["reset_reason"] == "lease_expired"
     cluster.assert_processes_alive(offline_metadata=owner)
+
+
+@backups.both_replication_backends
+def test_changefeed_renewal_survives_worker_handoff_and_cold_majority(
+    distributed_feed_principal, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    table = f"handoff_feed_{time.time_ns()}"
+    origin = cluster.data_api_urls[0]
+    with requests.Session() as client:
+        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        backups._create_cluster_table_when_admitted(
+            cluster, client, table, {"num_shards": 1}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        readers = [
+            _changefeed_state_reader(admin) for admin in cluster.metadata_admin_urls
+        ]
+        feeds = [
+            _changefeed_call(
+                client,
+                "POST",
+                origin + "/changefeeds",
+                headers={"Idempotency-Key": f"{table}-{kind}"},
+                json={"tables": [table], "include": "rows", "lease_seconds": 36},
+            ).json()
+            for kind in ("expire", "renew")
+        ]
+        expires, renews = feeds
+        assert expires["id"] != renews["id"]
+        owner = wait_until(
+            lambda: _changefeed_expiry_worker(cluster),
+            timeout_s=30,
+            ready_when=lambda index: index is not None,
+        )
+        assert owner is not None, cluster.debug_logs()
+        before = [readers[owner](feed["id"]) for feed in feeds]
+        assert all(state.get("phase") == "streaming" for state in before), before
+        assert time.time() < min(feed["expires_at"] for feed in feeds) - 5
+
+        renewed_until = renews["expires_at"] + 120
+        feed_path = f"/changefeeds/{renews['id']}"
+
+        def leases_at(voter):
+            try:
+                expired, renewed = [readers[voter](feed["id"]) for feed in feeds]
+            except (requests.ConnectionError, requests.Timeout):
+                return None
+            if not expired or not renewed:
+                return None
+            assert expired["epoch"] == before[0]["epoch"], expired
+            assert renewed["epoch"] == before[1]["epoch"], renewed
+            assert renewed["phase"] == "streaming", renewed
+            assert renewed["expires_at"] == renewed_until, renewed
+            assert all(
+                root["renewed_through"] == renewed_until for root in renewed["roots"]
+            ), renewed
+            if expired["phase"] == "streaming":
+                return None
+            assert expired["phase"] == "reset_required", expired
+            assert expired["reset_reason"] == "lease_expired", expired
+            assert expired["revision"] > before[0]["revision"], expired
+            assert expired["expires_at"] == expires["expires_at"], expired
+            # Release of expired roots can advance its revision independently.
+            # Compare the lease decisions and the renewed feed's cursor.
+            return (
+                expired["epoch"],
+                expired["expires_at"],
+                expired["reset_reason"],
+                renewed["epoch"],
+                renewed["expires_at"],
+                renewed["acknowledged_cursor"],
+            )
+
+        assert _changefeed_expiry_worker(cluster) == owner, cluster.debug_logs()
+        previous = cluster.metadata_procs[owner]
+        previous.send_signal(signal.SIGSTOP)
+        try:
+            successor = wait_until(
+                lambda: _changefeed_expiry_worker(cluster),
+                timeout_s=20,
+                interval_s=0.1,
+                ready_when=lambda index: index is not None and index != owner,
+            )
+            assert successor is not None, cluster.debug_logs()
+            assert time.time() < renews["expires_at"] - 2
+            # An absolute expiry can resume after a lost reply, including
+            # when catalog renewal committed before the root lease advanced.
+            attempt = 0
+            while True:
+                remaining = renews["expires_at"] - time.time()
+                assert remaining > 0, cluster.debug_logs()
+                gateway = cluster.data_api_urls[attempt % len(cluster.data_api_urls)]
+                attempt += 1
+                try:
+                    response = client.post(
+                        gateway + feed_path + "/renew",
+                        json={"expires_at": renewed_until},
+                        timeout=min(5, remaining),
+                    )
+                except (requests.ConnectionError, requests.Timeout):
+                    pass
+                else:
+                    if response.status_code == 200:
+                        assert response.json() == {"expires_at": renewed_until}, (
+                            response.text
+                        )
+                        break
+                    assert response.status_code in (408, 503, 504) or (
+                        response.status_code == 409
+                        and response.json().get("error") == "changefeed_retry_required"
+                    ), response.text
+                time.sleep(0.1)
+            observed = wait_until(
+                lambda: (
+                    leases_at(successor)
+                    if time.time() >= renews["expires_at"]
+                    else None
+                ),
+                timeout_s=40,
+                interval_s=0.2,
+            )
+            assert observed is not None, cluster.debug_logs()
+        finally:
+            if previous.poll() is None:
+                previous.send_signal(signal.SIGCONT)
+
+        caught_up = wait_until(lambda: leases_at(owner), timeout_s=30, interval_s=0.2)
+        assert caught_up == observed, cluster.debug_logs()
+        cluster.assert_processes_alive()
+
+        # Reopen just the former owner and its successor. Both must recover the
+        # lease decisions from their existing durable state.
+        for process in cluster.metadata_procs:
+            process.kill()
+        for process in cluster.metadata_procs:
+            process.wait(timeout=10)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            restarts = [
+                executor.submit(
+                    cluster.restart_crashed_node, metadata=True, index=voter
+                )
+                for voter in (owner, successor)
+            ]
+            for restart in restarts:
+                restart.result()
+        for voter in (owner, successor):
+            state = wait_until(lambda: leases_at(voter), timeout_s=30, interval_s=0.2)
+            assert state == observed, cluster.debug_logs()
+
+        offline = next(
+            voter
+            for voter in range(len(cluster.metadata_procs))
+            if voter not in (owner, successor)
+        )
+        backups._batch_cluster_docs_when_writable(
+            cluster,
+            client,
+            table,
+            inserts={"after_handoff": {"count": 1}},
+            offline_metadata=offline,
+        )
+
+        def next_events():
+            page = _changefeed_call(
+                client,
+                "GET",
+                cluster.data_api_urls[1] + feed_path + "/events",
+                params={"after": renews["cursor"]},
+            )
+            return page.json()["events"]
+
+        events = wait_until(next_events, timeout_s=30, interval_s=0.2)
+        assert events is not None, cluster.debug_logs()
+        assert [event["operation"] for event in events] == ["insert"], events
+        assert events[0]["after"]["count"] == 1, events
 
 
 def _changefeed_state_reader(admin):
