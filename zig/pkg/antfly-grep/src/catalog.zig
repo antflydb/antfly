@@ -295,6 +295,10 @@ fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []con
         };
         defer response.deinit();
         if (session != null and (session.?.profile.require_publication_proofs or response.header("x-antfly-subject") != null or policy != null or response.header("x-antfly-catalog-access") != null or response.header("x-antfly-catalog-next") != null)) {
+            // Only initial discovery may establish a managed session. A
+            // continuation or publication recheck cannot change the policy
+            // used by an already selected page or concurrent content reads.
+            if (policy == null and (source_id != null or previous != null)) return error.DiscoveryChanged;
             const connection = session.?;
             try connection.checkSubject(response.header("x-antfly-subject"));
             const current = response.header("x-antfly-catalog-access") orelse return error.InvalidSourcePolicy;
