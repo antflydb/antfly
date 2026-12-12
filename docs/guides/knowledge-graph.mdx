@@ -192,7 +192,87 @@ For a one-hop traversal, set `include_paths` to true and `deduplicate_nodes` to 
 
 Read `path_edges[0]` on each returned node for its type, weight, edge ID, and owner document. Check `stats.truncated` before counting sources. A traversal is bounded by its result and work limits.
 
-The example keys entities by name. For names shared by different types, use `"key_template": "{{ lower _entity.label }}/{{ slug _entity.text }}"` to keep them separate. When mentions share a key, the entity's `labels` set collects the observed types. The original `entity_type` and any curated canonical name stay intact. Unscored exact-key resolution reports `match` when the candidate lookup finds that key.
+## Choose how mentions match entities
+
+Choose a resolver before creating the docs table. The following examples change `indexes.knowledge.resolvers[0]` in step 2. Keep the other properties unless the example replaces them.
+
+### Exact keys and aliases
+
+Step 2 uses `"key_template": "entity/{{ slug _entity.text }}"`. Without a `scorer`, the resolver looks up the rendered key. An existing key yields `match`. A new key creates an entity. Mentions of the same name share one node across types. Its `labels` collect the observed types while its original `entity_type` and any curated canonical name stay intact.
+
+For a known abbreviation, add `aliases` to redirect a rendered key without a scorer.
+
+```json
+{"aliases": [{"key": "entity/afb", "target": "entity/afb_format"}]}
+```
+
+### Separate names by label
+
+If a component and a protocol can share a name, replace `key_template` so that “Relay” becomes `component/relay` or `protocol/relay`.
+
+```json
+{"key_template": "{{ lower _entity.label }}/{{ slug _entity.text }}"}
+```
+
+To route only certain mentions to a resolver, set its `labels` to a list such as `["component", "protocol"]`. Give sibling resolvers for the same source artifact disjoint label lists. A resolver with an empty list handles unclaimed labels.
+
+### Score spelling variants
+
+To compare “Relay” with “Relai”, add these properties to the original name-based resolver in step 2.
+
+```json
+{
+  "candidate_search": "prefix",
+  "candidate_key_prefix": "entity/",
+  "candidate_limit": 32,
+  "type_must_match": true,
+  "scorer": {
+    "comparisons": [{
+      "name": "name", "left": "m.text", "right": "c.canonical_name",
+      "levels": [
+        {"when": "exact", "weight": 8},
+        {"when": "jaro_winkler > 0.85", "weight": 1},
+        {"else": true, "weight": -8}
+      ]
+    }],
+    "combine": {"bias": 0},
+    "decision": {"match": 0.95, "review": 0.6}
+  }
+}
+```
+
+The scorer compares each mention with up to 32 candidates. An exact name clears the match threshold. A similar name scoring weight 1 has probability about 0.73 and goes to review. Tune these example weights on labeled pairs before relying on automatic merges.
+
+With a scorer, `exact_key` checks the rendered key alone. `prefix` searches a bounded set under a shared key prefix. End `candidate_key_prefix` with `/`. The key template and all alias keys and targets must start with that prefix.
+
+For vector search (`ann`), create a dense index over canonical names on the destination table. Set `candidate_ann_index` to that index on the resolver and configure `name_embedding` and `name_embedding_dims` to use the same model and dimensions.
+
+The default `type_must_match: true` filters scored candidates. Use a label in the key template when new keys also need to stay separate by type.
+
+### Ask a model about uncertain pairs
+
+Add `adjudicate` alongside the preceding `scorer` after configuring a decision model that returns choice probabilities. The model sees only the highest-scoring candidate, and only if its score falls in the review band. Clear matches and nonmatches skip this step.
+
+```json
+{
+  "adjudicate": {
+    "decider": {"provider": "antfly", "model": "convaiinnovations/laya"},
+    "template": "A: {{m.text}}\nB: {{c.canonical_name}}",
+    "question": {
+      "type": "choice", "name": "same",
+      "instructions": "Do these names identify the same entity?",
+      "choices": [{"value": "same"}, {"value": "different"}]
+    },
+    "accept": {"choice": "same", "min_probability": 0.9},
+    "reject": {"choice": "different", "min_probability": 0.9},
+    "on_failure": "review",
+    "max_pairs": 32, "max_input_bytes": 16384,
+    "timeout_ms": 10000, "budget_ms": 10000
+  }
+}
+```
+
+A model failure or a choice below 0.9 leaves the pair for review. For manual corrections, append `:merge`, `:unmerge`, `:suppress` or `:unsuppress` to `POST /db/v1/tables/entities/entities/{key}`. URL-encode the entity key, including any slashes. Inspect redirects and suppressions with `GET /db/v1/tables/docs/resolvers/entities/redirects` and `GET /db/v1/tables/docs/resolvers/entities/suppressions`.
 
 ## Multiple Seeds and Permissions
 

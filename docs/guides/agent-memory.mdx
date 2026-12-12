@@ -19,7 +19,7 @@ order: 4
 An agent records what it learns as claims with evidence. Recall returns the current answer, and a dated recall returns what was true then, even when the older runbook was imported last:
 
 ```bash
-curl -X POST http://127.0.0.1:8080/memory/v1/spaces/agent/recall \
+curl -X POST http://127.0.0.1:8080/memory/v1/spaces/team-notes/recall \
   -H 'Content-Type: application/json' \
   -d '{"subject": "production", "valid_at": 1769904000000, "token_budget": 4096}'
 ```
@@ -48,7 +48,7 @@ curl -X POST http://127.0.0.1:8080/memory/v1/spaces/agent/recall \
 Antfly running in standalone mode. No model is needed: the agent supplies its claims, and Antfly orders and reconciles them.
 
 ```bash
-curl -s http://127.0.0.1:8080/memory/v1/spaces/agent
+curl -s http://127.0.0.1:8080/memory/v1/spaces/team-notes
 ```
 
 A `404` with `"code": "TableNotFound"` means the server is up and the space doesn't exist yet.
@@ -62,9 +62,9 @@ A space holds one agent's memory. `predicates` declares the relationships the ag
 ```bash
 curl -X POST http://127.0.0.1:8080/memory/v1/spaces \
   -H 'Content-Type: application/json' \
-  -H 'Idempotency-Key: create-agent' \
+  -H 'Idempotency-Key: create-team-notes' \
   -d '{
-    "space": "agent",
+    "space": "team-notes",
     "config": {
       "features": {"reconciliation": "deterministic"},
       "predicates": [{"name": "deploys_with", "cardinality": "one"}]
@@ -81,7 +81,7 @@ curl -X POST http://127.0.0.1:8080/memory/v1/spaces \
 Each observation pairs evidence (an immutable source version) with assertions that cite it. `valid_from` is when the claim became true in the world, in milliseconds since the Unix epoch. Record the March runbook first:
 
 ```bash
-curl -X POST http://127.0.0.1:8080/memory/v1/spaces/agent/observations \
+curl -X POST http://127.0.0.1:8080/memory/v1/spaces/team-notes/observations \
   -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: runbook-2026-03' \
   -d '{
@@ -99,12 +99,20 @@ curl -X POST http://127.0.0.1:8080/memory/v1/spaces/agent/observations \
 {"action": "observe", "phase": "succeeded", "revision": 3, "evidence_accepted": true, "assertions_ready": true}
 ```
 
+To cite part of a source, add a `span` to its evidence reference. Spans use **half-open UTF-8 byte offsets into `evidence.text`**. For example, in `Zoë: the café pilot is live.` the phrase `the café pilot is live` starts at byte 6 and ends just before byte 29.
+
+```json
+{"id":"chat-0305","span":{"start":6,"end":29}}
+```
+
+Count the UTF-8 bytes before each boundary. Character counts can silently cite the wrong text. A span that splits a code point or runs past the text returns `InvalidMemorySpan`.
+
 Then import the older January runbook, the way a backfill would. Repeat the call with `id`s `runbook-2026-01` and `deploy-helm`, the value `Helm`, and `"valid_from": 1767571200000`.
 
 ### 3. Recall the Current Answer
 
 ```bash
-curl -X POST http://127.0.0.1:8080/memory/v1/spaces/agent/recall \
+curl -X POST http://127.0.0.1:8080/memory/v1/spaces/team-notes/recall \
   -H 'Content-Type: application/json' \
   -d '{"subject": "production", "token_budget": 4096}'
 ```
@@ -133,7 +141,7 @@ Terraform stays current although Helm arrived later, because validity time decid
 ### 4. Explain a Memory
 
 ```bash
-curl -X POST http://127.0.0.1:8080/memory/v1/spaces/agent/memories/deploy-helm/explain \
+curl -X POST http://127.0.0.1:8080/memory/v1/spaces/team-notes/memories/deploy-helm/explain \
   -H 'Content-Type: application/json' -d '{}'
 ```
 
@@ -144,7 +152,7 @@ The response is a graph of `nodes`: the assertion, its `evidence`, the recorded 
 Close the loop by telling Antfly which memories a task used and whether it worked, so later reviews can see which memories led to good results.
 
 ```bash
-curl -X POST http://127.0.0.1:8080/memory/v1/spaces/agent/outcomes \
+curl -X POST http://127.0.0.1:8080/memory/v1/spaces/team-notes/outcomes \
   -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: release-42' \
   -d '{"id": "release-42", "task_id": "deploy-release-42", "success": true,
@@ -162,7 +170,7 @@ Outcomes feed back into ranking only where you ask for it. Recall with `"utility
 Memory works in layers: evidence is the transcript, claims are the agent's notes, and the brief is the small slice injected at the start of every session. Anything loaded every session costs tokens and spreads any error it contains, so the brief stays small and points to deeper recall instead of repeating it.
 
 ```bash
-curl -s 'http://127.0.0.1:8080/memory/v1/spaces/agent/brief?limit=8&token_budget=1024'
+curl -s 'http://127.0.0.1:8080/memory/v1/spaces/team-notes/brief?limit=8&token_budget=1024'
 ```
 
 ```json
@@ -185,7 +193,7 @@ The brief holds current, active claims only. Disputed claims stay out unless pin
 Pin a memory to prioritize it ahead of unpinned memories, within the brief’s item and byte limits:
 
 ```bash
-curl -X POST http://127.0.0.1:8080/memory/v1/spaces/agent/pins   -H 'Content-Type: application/json'   -H 'Idempotency-Key: pin-terraform'   -d '{"id": "deploy-terraform", "reason": "Every deploy task needs this"}'
+curl -X POST http://127.0.0.1:8080/memory/v1/spaces/team-notes/pins   -H 'Content-Type: application/json'   -H 'Idempotency-Key: pin-terraform'   -d '{"id": "deploy-terraform", "reason": "Every deploy task needs this"}'
 ```
 
 Send `"pinned": false` to unpin, including after the evidence expires. Pins belong to the selected branch and are not inherited by forks. Pinning a team-visible memory changes every principal's brief, so it requires curator access.
@@ -195,7 +203,7 @@ Send `"pinned": false` to unpin, including after the evidence expires. Pins belo
 Memory degrades without upkeep. Notes can be wrong when written, facts go stale, and duplicates pile up. A consolidation review reads the space and reports what needs attention, without changing anything:
 
 ```bash
-curl -X POST http://127.0.0.1:8080/memory/v1/spaces/agent/consolidation   -H 'Content-Type: application/json' -d '{"limit": 32, "stale_after_ms": 2592000000}'
+curl -X POST http://127.0.0.1:8080/memory/v1/spaces/team-notes/consolidation   -H 'Content-Type: application/json' -d '{"limit": 32, "stale_after_ms": 2592000000}'
 ```
 
 ```json
@@ -215,7 +223,7 @@ Follow `next_cursor` until `complete` is true, including pages with no findings.
 ```python
 cursor = None
 while True:
-    page = client.memory.consolidate("agent", cursor=cursor, limit=32)
+    page = client.memory.consolidate("team-notes", cursor=cursor, limit=32)
     for finding in page["findings"]:
         print(finding["kind"], finding["memory_ids"])
     if page["complete"]:
@@ -223,9 +231,9 @@ while True:
     cursor = page["next_cursor"]
 ```
 
-A curator can create reviewable work with `memory.prepare_consolidation("agent", idempotency_key="review-2026-01")`. The receipt contains `proposal_ids` for the supersession verdict flow and `review_cursor` for the next preparation request. Preparation returns only open proposals whose pins match current authorized views, and refreshes stale work while retaining its audit history. Continue `review_cursor` even when a page returns no proposal IDs. Proposal creation leaves beliefs unchanged. Verifying a claim with `correct` to active/settled records `last_verified_at` and resets staleness.
+A curator can create reviewable work with `memory.prepare_consolidation("team-notes", idempotency_key="review-2026-01")`. The receipt contains `proposal_ids` for the supersession verdict flow and `review_cursor` for the next preparation request. Preparation returns only open proposals whose pins match current authorized views, and refreshes stale work while retaining its audit history. Continue `review_cursor` even when a page returns no proposal IDs. Proposal creation leaves beliefs unchanged. Verifying a claim with `correct` to active/settled records `last_verified_at` and resets staleness.
 
-After consuming recall or brief results, call `memory.access("agent", ["deploy-helm"], idempotency_key="session-42-recall-1")`. Reuse the key on retries. `memory.usage("agent", "deploy-helm")` returns your branch-local count, last access, verification time and utility. Reads themselves do not create access events. Inspection includes paged `statistics` for retained space growth; continue with `memory.execute("agent", "inspect", body={"cursor": next_cursor})` and sum counts.
+After consuming recall or brief results, call `memory.access("team-notes", ["deploy-helm"], idempotency_key="session-42-recall-1")`. Reuse the key on retries. `memory.usage("team-notes", "deploy-helm")` returns your branch-local count, last access, verification time and utility. Reads themselves do not create access events. Inspection includes paged `statistics` for retained space growth; continue with `memory.execute("team-notes", "inspect", body={"cursor": next_cursor})` and sum counts.
 
 Retrieval evaluation cases compare `policy.retrieval="recall"`, `"brief"` or `"none"`. Brief cases accept session-brief filters and budgets; no-memory cases use zero context tokens.
 
@@ -252,17 +260,17 @@ The same actions run in-process on a `.aflite` file through the [embedded bindin
 ```python
 import antfly_embedded
 
-with antfly_embedded.create("agent.aflite") as db:
+with antfly_embedded.create("team-notes.aflite") as db:
     def memory(action, body=None, key=""):
-        return db.memory("agent", {"action": action, "body": body or {}, "idempotency_key": key})
+        return db.memory("team-notes", {"action": action, "body": body or {}, "idempotency_key": key})
 
     memory("create", {"features": {"reconciliation": "deterministic"},
-                      "predicates": [{"name": "deploys_with", "cardinality": "one"}]}, "create-agent")
+                      "predicates": [{"name": "deploys_with", "cardinality": "one"}]}, "create-team-notes")
     # observe, recall, explain and outcome take the same bodies as above.
     print(memory("recall", {"subject": "production", "token_budget": 4096}))
 ```
 
-Against a server, the Python SDK uses the same action names: `AntflyClient(url).memory.execute("agent", "recall", body={...})`, plus helpers such as `memory.brief("agent")` and `memory.recall("agent", query=...)` that generate idempotency keys for you.
+Against a server, the Python SDK uses the same action names: `AntflyClient(url).memory.execute("team-notes", "recall", body={...})`, plus helpers such as `memory.brief("team-notes")` and `memory.recall("team-notes", query=...)` that generate idempotency keys for you.
 
 For Vercel AI SDK agents, `@antfly/ai-sdk` exports `createMemorySession`. Give it
 the authenticated client, fixed space/catalog scope, a globally unique host
@@ -276,7 +284,28 @@ explicit application/operator calls, and transcript ingestion is never implicit.
 
 ### Connect an Agent over MCP
 
-Point an agent at `/memory/v1/mcp/agent`. It lists a small toolset: `memory_brief`, `memory_recall`, `memory_observe`, `memory_correct`, `memory_forget`, `memory_outcome`, `memory_get` and `memory_explain`. The tool descriptions say what memory is for rather than prescribing rules. Writes on this endpoint don't need an `idempotency_key`: when one is omitted, Antfly derives it from the tool arguments, so an identical retry replays the first result. Operators and curators use `/memory/v1/mcp`, which lists every action, including proposals, lineage, evaluation, pins and consolidation. The full contract, covering evidence and temporal policy, identity and supersession judging, provenance, and recorded explanations, is in [MEMORY.md](https://github.com/antflydb/antfly/blob/main/zig/MEMORY.md).
+Use `/memory/v1/mcp/agent` for every space. The final `agent` selects the tool profile. Each tool takes a required `space` argument, so changing spaces leaves the URL unchanged.
+
+Send `initialize` first. Include the returned `Mcp-Session-Id` header on subsequent requests. Send `notifications/initialized`, then use `tools/list` to discover the tools. For example, send this `tools/call` request to recall from the space created above.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "tools/call",
+  "params": {
+    "name": "memory_recall",
+    "arguments": {
+      "space": "team-notes",
+      "body": {"query": "Production", "token_budget": 2048}
+    }
+  }
+}
+```
+
+The profile exposes `memory_brief`, `memory_recall`, `memory_observe`, `memory_correct`, `memory_forget`, `memory_outcome`, `memory_get` and `memory_explain`. If a write omits `idempotency_key`, Antfly derives it from the tool arguments so an identical retry replays the first result.
+
+Operators and curators use `/memory/v1/mcp`, which lists every action, including proposals, lineage, evaluation, pins and consolidation. The full contract, covering evidence and temporal policy, identity and supersession judging, provenance, and recorded explanations, is in [MEMORY.md](https://github.com/antflydb/antfly/blob/main/zig/MEMORY.md).
 
 ## Track sources and indexing
 
@@ -294,7 +323,7 @@ are empty because a backfill may still be running. The service reports
 true, the counts are lower bounds. `last_progress_at` is in Unix milliseconds.
 A null index means indexed retrieval is unavailable.
 
-In Python, `client.memory.wait_for_recall_index("agent", timeout=300)` polls
+In Python, `client.memory.wait_for_recall_index("team-notes", timeout=300)` polls
 inspection until the index is ready. It raises `TimeoutError` with the latest
 progress when the wait expires.
 

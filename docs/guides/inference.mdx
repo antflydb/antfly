@@ -247,6 +247,36 @@ Reranking supports `antfly`, `cohere`, and `vertex`. Ollama reranking is not adv
 
 The chunkers `fixed_bert` and `fixed_bpe` are built in and need no download. Chunk sizing nests under `text`, and `target_tokens` must be larger than `overlap_tokens` or the request fails with `InvalidChunkOverlap`.
 
+## GLiNER2.5 extraction options by model
+
+For local `POST /ai/v1/extract` with `schema_version: 2`, choose a model and request shape together. OpenAPI lists options across models. Each request must fit one supported combination for the installed checkpoint, backend and precision.
+
+| Option | `fastino/gliner2.5-base-v1` (single window) | `fastino/GLiNER2.5-Decide` (v2) |
+| --- | --- | --- |
+| Tasks | Entities, attributes, relations, structures and classification | Classification only |
+| Classification | Single label, including structured labels and constraints | Single or multiple labels (`multi_label: true`), label definitions, prompts, examples and constraints |
+| Classification fields to omit | `multi_label: true`, `mode: "multi"`, `prompt`, `instruction`, `examples`, `hypothesis_template` | `hypothesis_template` |
+| Structure fields | `str` or `string` for text, `list` or `array` for lists. Choices and field rules are supported. Omit `validators`. | No structures |
+| Entity overlap | `flat` or its alias `disallow`. See below for `allow`. Omit `nested` and `longest`. | No entity spans |
+
+The local GLiNER v2 schema compiler rejects `date` and `number` structure fields. Extract those values as strings and parse them in your application.
+
+**Overlapping entities.** For compatibility with 0.3.9 and 0.3.10-rc.2, use `flat` or `disallow`. Both releases rejected `allow`. The current base FP32 profile also supports this single-window request with plain entity labels, automatic decoding, whitespace splitting and Unicode code point offsets. Adding relations, descriptions or classification, or switching to the default UTF-8 byte offsets, falls outside this profile.
+
+```json
+{
+  "model": "fastino/gliner2.5-base-v1",
+  "schema_version": 2,
+  "inputs": [{"content": "Mara Quill joined Fennel Labs."}],
+  "schema": {"entities": ["person", "company"]},
+  "options": {"overlap": "allow", "offset_unit": "unicode_codepoints"}
+}
+```
+
+**Long documents.** With `options.long_document.mode` set to `window`, start with flat entities, optional relations and UTF-8 byte offsets. The current base FP32 profile also supports descriptions and single-label classification when each window fits the model's token budget. Decide repeats the full classification schema in every window.
+
+For `UNSUPPORTED_EXTRACTION_FEATURE`, check `reason`, `unsupported_features` and `unsupported_combination` when present. The [base qualification record](https://github.com/antflydb/antfly/blob/main/zig/pkg/inference/models/gliner2/GLINER25.md) and [Decide runtime notes](https://github.com/antflydb/antfly/blob/main/zig/pkg/inference/models/gliner2/GLINER25_DECIDE.md) describe the checkpoint and length limits.
+
 ## Optional choices in structured extraction
 
 GLiNER boundary extraction scores the supplied labels even when the text never states a value. A high score measures preference for a label and can occur without evidence. `optional_one` allows an empty result, while `threshold` filters by score.
