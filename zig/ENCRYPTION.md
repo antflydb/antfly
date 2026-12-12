@@ -4288,9 +4288,36 @@ identity, key envelopes, and retained wrapping keys together with the
 ciphertext. Existing plaintext stores require migration before enrollment.
 
 Use encrypted volumes for checkpoint and transfer staging, artifacts, and
-other local files outside the enrolled stores. Raft-to-QuePaxa and
-QuePaxa-to-Raft native transfers require separate encryption qualification.
+other local files outside the enrolled stores. Direct replica transfers
+between Raft and QuePaxa still require encryption qualification.
 [Journal open path](pkg/antfly/src/quepaxa/replica_wal.zig) · [Metadata projection open path](pkg/antfly/src/metadata/quepaxa_replica_host.zig) · [Table owner open path](pkg/antfly/src/capi/server_owner.zig)
+
+#### Migrating a plaintext Raft table to QuePaxa by backup and restore
+
+Provision fresh QuePaxa replicas with the keyrings and scope above.
+Quiesce writes at the source for the final cutover backup. Export the table
+using the cluster backup API and store the repository on encrypted storage
+with access restricted to the writer and recovery identities. In the
+destination, register the repository connection, request a restore with
+`fail_if_exists`, and wait for the restore job to succeed. Before routing
+traffic, verify every intended voter has joined and reopened its protected
+primary, then verify reads and indexes. Track the source replicas and
+backup repository through their retention period. An ordinary native or
+portable backup from a plaintext source can still expose contents if copied
+out of protected storage. Use an encrypted portable export for copies that
+require protection independent of the repository.
+
+The stripped macOS arm64 CLI `a0d702da8bfc` recovered a document and
+an indexed relational row from portable backups after removing the source
+cluster. It also recovered the indexed relational row from a native backup.
+The drill wrote a second row to the destination, scanned all three table
+primaries for the original and new values, and verified both rows across
+a cold restart of all data voters. An earlier native document run passed.
+In a repeat, the job published while one destination voter still lacked a
+local consensus log, so that voter stayed unavailable with
+`MissingReplicaLog`. Full-voter admission after restore publication still
+requires a recovery path for this case.
+[Cluster backup and restore](BACKUPS.md) · [Migration drill](e2e/antfly/test_backup_restore.py)
 
 ### Managed directory primaries
 

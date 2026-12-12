@@ -3239,6 +3239,24 @@ def test_three_by_three_cluster_backup_restore_through_metadata_public_api(
     _three_by_three_cluster_backup_restore(three_by_three_backup_cluster)
 
 
+def _indexed_body_schema() -> dict:
+    return {
+        "storage_mode": "relational",
+        "default_type": "row",
+        "document_schemas": {
+            "row": {
+                "schema": {
+                    "type": "object",
+                    "properties": {"body": {"type": "string"}},
+                    "required": ["body"],
+                    "additionalProperties": False,
+                }
+            }
+        },
+        "relational_indexes": [{"name": "by_body", "keys": [{"column": "body"}]}],
+    }
+
+
 @pytest.mark.skipif(
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
@@ -3289,23 +3307,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             row["content"] = text_term
         definition = {"num_shards": 1}
         if storage_mode == "relational":
-            definition["schema"] = {
-                "storage_mode": "relational",
-                "default_type": "row",
-                "document_schemas": {
-                    "row": {
-                        "schema": {
-                            "type": "object",
-                            "properties": {"body": {"type": "string"}},
-                            "required": ["body"],
-                            "additionalProperties": False,
-                        }
-                    }
-                },
-                "relational_indexes": [
-                    {"name": "by_body", "keys": [{"column": "body"}]}
-                ],
-            }
+            definition["schema"] = _indexed_body_schema()
         with requests.Session() as session:
             _create_cluster_table_when_admitted(cluster, session, table, definition)
             topology = wait_until(
@@ -4363,6 +4365,203 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
                     )
                     == expected
                 )
+
+
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+)
+@pytest.mark.parametrize("backup_format", ["portable", "native"])
+@pytest.mark.parametrize("storage_mode", ["document", "relational"])
+def test_migrate_plaintext_raft_table_to_encrypted_quepaxa(
+    tmp_path, monkeypatch, backup_format, storage_mode
+):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    snapshot_scope = "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"
+    keyrings = (
+        "ANTFLY_QUEPAXA_WAL_KEYRING",
+        "ANTFLY_QUEPAXA_METADATA_KEYRING",
+        "ANTFLY_QUEPAXA_DATA_KEYRING",
+        "ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING",
+        "ANTFLY_QUEPAXA_PRIMARY_KEYRING",
+    )
+    for setting in (*keyrings, snapshot_scope):
+        monkeypatch.delenv(setting, raising=False)
+
+    table = "migration_fixture"
+    document = {"body": "beforemigration" + secrets.token_hex(24)}
+    later_document = {"body": "aftermigration" + secrets.token_hex(24)}
+    backup_dir = tmp_path / "repository"
+    backup_dir.mkdir()
+    repository = {
+        "backup_id": f"plaintext-raft-{backup_format}",
+        "location": _file_location(backup_dir),
+        "connection": BACKUP_CONNECTION,
+    }
+    definition = {"num_shards": 1}
+    if storage_mode == "relational":
+        definition["schema"] = _indexed_body_schema()
+
+    with requests.Session() as session:
+        source = ThreeByThreeBackupCluster(binary, backend="raft")
+        try:
+            _create_cluster_table_when_admitted(source, session, table, definition)
+            assert wait_until(
+                lambda: source.fully_replicated_topology(table, shard_count=1),
+                timeout_s=90,
+            ), source.debug_logs()
+            _batch_cluster_docs_when_writable(
+                source, session, table, inserts={"retained": document}
+            )
+            source_primaries = list(source.root.rglob("table-db"))
+            assert len(source_primaries) == 3, source.debug_logs()
+            assert all(
+                not (path / "directory.key").exists() for path in source_primaries
+            )
+            backup = _check_response(
+                session.post(
+                    f"{source.backup_url(timeout_s=30)}/backup",
+                    json={
+                        **repository,
+                        "table_names": [table],
+                        "format": backup_format,
+                    },
+                    timeout=60,
+                )
+            )
+            assert backup["status"] == "completed", backup
+        finally:
+            source.stop()
+        assert not source.root.exists()
+
+        for setting in keyrings:
+            path = tmp_path / f"{setting}.json"
+            path.touch(mode=0o600)
+            path.write_text(
+                json.dumps(
+                    {
+                        "active": "migration",
+                        "keys": [{"id": "migration", "key": secrets.token_hex(32)}],
+                    }
+                )
+            )
+            monkeypatch.setenv(setting, str(path))
+        monkeypatch.setenv(snapshot_scope, secrets.token_hex(16))
+        target = ThreeByThreeBackupCluster(binary, backend="quepaxa")
+        try:
+
+            def admit_restore():
+                for base in target.metadata_public_urls:
+                    response = session.post(
+                        f"{base}/restore",
+                        json={**repository, "restore_mode": "fail_if_exists"},
+                        headers={"Idempotency-Key": f"migrate-{backup_format}"},
+                        timeout=5,
+                    )
+                    if _is_metadata_not_leader_response(response):
+                        continue
+                    assert response.status_code == 202, response.text
+                    return response.json()["job_id"]
+                return None
+
+            job_id = wait_until(admit_restore, timeout_s=45, interval_s=0.25)
+            assert job_id is not None, target.debug_logs()
+
+            def restore_result():
+                for base in target.metadata_public_urls:
+                    response = session.get(f"{base}/restore/jobs/{job_id}", timeout=3)
+                    if response.status_code in (404, 503):
+                        continue
+                    job = _check_response(response)
+                    if job["phase"] in ("succeeded", "failed", "cancelled"):
+                        return job
+                return None
+
+            completed = wait_until(restore_result, timeout_s=120, interval_s=0.25)
+            assert completed and completed["phase"] == "succeeded", (
+                f"restore={completed!r}\n{target.debug_logs()}"
+            )
+            assert completed["result"]["committed_table_count"] == 1, completed
+            assert wait_until(
+                lambda: target.refresh_table_identity(table), timeout_s=30
+            ), target.debug_logs()
+            topology = wait_until(
+                lambda: target.fully_replicated_topology(table, shard_count=1),
+                timeout_s=90,
+            )
+            assert topology is not None, target.debug_logs()
+            (group,) = topology[1]
+            if storage_mode == "relational":
+                schema_version = _check_response(
+                    session.get(f"{target.data_api_urls[0]}/tables/{table}", timeout=10)
+                )["schema"]["version"]
+            _batch_cluster_docs_when_writable(
+                target, session, table, inserts={"new": later_document}
+            )
+
+            for proc in target.data_procs:
+                proc.kill()
+            for proc in target.data_procs:
+                proc.wait(timeout=10)
+            for node in range(4, 7):
+                primary = (
+                    target.root
+                    / f"data-{node}-replicas"
+                    / f"group-{group}"
+                    / "table-db"
+                )
+                assert (primary.parent / "table-directory-key.enrolled").is_file()
+                assert (primary / "directory.key").is_file()
+                wal = list((primary / "wal").glob("*.log"))
+                assert wal, primary
+                for path in primary.rglob("*"):
+                    if not path.is_file():
+                        continue
+                    contents = path.read_bytes()
+                    assert document["body"].encode() not in contents, path
+                    assert later_document["body"].encode() not in contents, path
+            for index in range(3):
+                target.restart_crashed_node(metadata=False, index=index)
+
+            def read_row(base, key, body):
+                if storage_mode == "document":
+                    return _lookup_doc_from_url(session, base, table, key)
+                response = session.post(
+                    f"{base}/tables/{table}/rows/query",
+                    json={
+                        "schema_version": schema_version,
+                        "index": "by_body",
+                        "fields": ["body"],
+                        "limit": 1,
+                        "lower": {"values": [body]},
+                        "upper": {"values": [body]},
+                    },
+                    timeout=3,
+                )
+                if response.status_code in (404, 409, 503):
+                    return None
+                response.raise_for_status()
+                return next(
+                    (
+                        row["row"]
+                        for line in response.text.splitlines()
+                        if (row := json.loads(line))["_id"] == key
+                    ),
+                    None,
+                )
+
+            for base in target.data_api_urls:
+                for key, expected in (("retained", document), ("new", later_document)):
+                    assert (
+                        wait_until(
+                            lambda: read_row(base, key, expected["body"]),
+                            ready_when=lambda row: row == expected,
+                            timeout_s=30,
+                        )
+                        == expected
+                    ), target.debug_logs()
+        finally:
+            target.stop()
 
 
 @pytest.mark.objectstore_integration
