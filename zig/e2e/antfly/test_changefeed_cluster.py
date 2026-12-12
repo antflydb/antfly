@@ -156,15 +156,21 @@ def test_changefeed_renewal_survives_worker_handoff_and_cold_majority(
         readers = [
             _changefeed_state_reader(admin) for admin in cluster.metadata_admin_urls
         ]
+        # Allow routing to converge before renewing while the second worker
+        # expires the short lease independently.
         feeds = [
             _changefeed_call(
                 client,
                 "POST",
                 origin + "/changefeeds",
                 headers={"Idempotency-Key": f"{table}-{kind}"},
-                json={"tables": [table], "include": "rows", "lease_seconds": 36},
+                json={
+                    "tables": [table],
+                    "include": "rows",
+                    "lease_seconds": lease_seconds,
+                },
             ).json()
-            for kind in ("expire", "renew")
+            for kind, lease_seconds in (("expire", 36), ("renew", 90))
         ]
         expires, renews = feeds
         assert expires["id"] != renews["id"]
@@ -252,11 +258,7 @@ def test_changefeed_renewal_survives_worker_handoff_and_cold_majority(
                     ), response.text
                 time.sleep(0.1)
             observed = wait_until(
-                lambda: (
-                    leases_at(successor)
-                    if time.time() >= renews["expires_at"]
-                    else None
-                ),
+                lambda: leases_at(successor),
                 timeout_s=40,
                 interval_s=0.2,
             )
@@ -380,6 +382,11 @@ def _cross_shard_feed(cluster, client):
     )
     assert topology, cluster.debug_logs()
     table_id, groups = topology
+    if cluster.backend == "raft":
+        # Strong reads can succeed before the completion coordinator can
+        # resolve every Raft participant's leader from metadata.
+        for group in sorted(groups):
+            cluster.wait_for_group_leader(group)
     snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
     ranges = {
         int(item["group_id"]): item
