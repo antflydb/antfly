@@ -67596,6 +67596,89 @@ fn finalizeCoveredDenseProjectionCheckpointsClaimed(ctx: *AsyncContext) !bool {
     return completed;
 }
 
+// Only the private text stores can be checkpointed independently here.
+// Seals, durable watermarks and status rows still require table admission.
+// Never wait for apply while pinning a catalog a structural writer may drain.
+fn prepareTextWalOutsideApply(
+    ctx: *AsyncContext,
+    updates: []const apply_state.AppliedSequenceUpdate,
+    admitted_at: *?u64,
+    probe: anytype,
+) !bool {
+    const manager = ctx.index_manager;
+    for (updates) |update| {
+        const cfg = manager.get(update.index_name) orelse return false;
+        if (cfg.kind != .full_text or update.config_hash != types.indexConfigHash(cfg.*)) return false;
+    }
+    if (!manager.tryAcquireCatalogRead()) return false;
+    const generation = manager.writePlanGeneration();
+    const root = manager.artifact_projection_root;
+    {
+        defer manager.releaseCatalogRead();
+        ctx.apply_mutex.unlockSharedTraced(admitted_at.*.?, @src());
+        admitted_at.* = null;
+        if (@TypeOf(probe) != void) try probe.run(ctx);
+        for (updates) |update| {
+            try manager.checkpointLsmWalForManagedIndex(.{ .name = update.index_name, .kind = .full_text });
+        }
+    }
+    try lockApplySharedForPortableRuntimeAsync(ctx);
+    admitted_at.* = ctx.apply_mutex.sharedTraceStart();
+    if (ctx.index_manager != manager or generation != manager.writePlanGeneration() or
+        root != manager.artifact_projection_root) return error.WouldBlock;
+    for (updates) |update| {
+        const cfg = manager.get(update.index_name) orelse return error.WouldBlock;
+        if (cfg.kind != .full_text or update.config_hash != types.indexConfigHash(cfg.*)) return error.WouldBlock;
+    }
+    return true;
+}
+
+test "db apply fences wait through their borrowed runtime after pinned text preparation" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("text-stage");
+    defer tmp.cleanup();
+    const path = tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var db = try DB.open(alloc, std.mem.span(path), .{
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    const ctx = db.async_context;
+    const cfg = ctx.index_manager.get("text").?;
+    const updates = [_]apply_state.AppliedSequenceUpdate{.{
+        .index_name = "text",
+        .sequence = 1,
+        .config_hash = types.indexConfigHash(cfg.*),
+    }};
+    const Writer = struct {
+        database: *DB,
+        fn run(self: @This(), c: *AsyncContext) !void {
+            try std.testing.expect(c.apply_mutex.tryLockExclusive());
+            c.apply_mutex.unlockExclusive();
+            try std.testing.expect(c.index_manager.published_dense_admission.load(.acquire) != 0);
+            try self.database.batch(.{ .writes = &.{.{ .key = "during-preparation", .value = "{}" }}, .sync_level = .write });
+        }
+    };
+    const Changed = struct {
+        fn run(_: @This(), c: *AsyncContext) !void {
+            _ = c.index_manager.write_plan_generation.fetchAdd(1, .release);
+        }
+    };
+    try lockApplySharedForPortableRuntimeAsync(ctx);
+    var admitted: ?u64 = ctx.apply_mutex.sharedTraceStart();
+    defer if (admitted) |at| ctx.apply_mutex.unlockSharedTraced(at, @src());
+    try std.testing.expect(!ctx.apply_mutex.tryLockExclusive());
+    try std.testing.expect(try prepareTextWalOutsideApply(ctx, &updates, &admitted, Writer{ .database = &db }));
+    try std.testing.expect(admitted != null);
+    try std.testing.expect(!ctx.apply_mutex.tryLockExclusive());
+    try std.testing.expectError(error.WouldBlock, prepareTextWalOutsideApply(ctx, &updates, &admitted, Changed{}));
+    try std.testing.expect(admitted != null);
+    try std.testing.expectEqual(0, ctx.index_manager.published_dense_admission.load(.acquire));
+}
+
 fn flushFinishedDenseAppliedSequenceLocked(
     ctx: *AsyncContext,
     index_name: []const u8,
@@ -67691,6 +67774,8 @@ fn flushPendingAppliedSequencesLocked(
 ) !bool {
     if (ctx.applied_sequence_coalescer.pending.count() == 0) return false;
 
+    var text_stage_ns: u64 = 0;
+    var publish_ns: u64 = 0;
     var admitted_at: ?u64 = null;
     defer if (admitted_at) |started| ctx.apply_mutex.unlockSharedTraced(started, @src());
     const flush_start_ns = monotonicTimeNs();
@@ -67741,9 +67826,16 @@ fn flushPendingAppliedSequencesLocked(
             try lockApplySharedForPortableRuntimeAsync(ctx);
             admitted_at = ctx.apply_mutex.sharedTraceStart();
         }
-        const hold_start = monotonicTimeNs();
+        var hold_start = monotonicTimeNs();
         const enriched_updates = try appliedSequenceUpdatesWithConfigHashes(ctx.alloc, ctx.index_manager, updates.items);
         defer ctx.alloc.free(enriched_updates);
+        const stage_start = monotonicTimeNs();
+        const text_prepared = !force and try prepareTextWalOutsideApply(ctx, enriched_updates, &admitted_at, {});
+        if (text_prepared) {
+            text_stage_ns = elapsedSince(stage_start);
+            posting_publish_ns +|= text_stage_ns;
+            hold_start = monotonicTimeNs();
+        }
         var generic_updates = std.ArrayListUnmanaged(apply_state.AppliedSequenceUpdate).empty;
         defer generic_updates.deinit(ctx.alloc);
         try generic_updates.ensureTotalCapacity(ctx.alloc, enriched_updates.len);
@@ -67758,7 +67850,7 @@ fn flushPendingAppliedSequencesLocked(
         }
         if (generic_updates.items.len > 0) {
             const posting_started = monotonicTimeNs();
-            try checkpointManagedProjectionEffectsForAppliedSequenceUpdates(ctx.index_manager, generic_updates.items);
+            if (!text_prepared) try checkpointManagedProjectionEffectsForAppliedSequenceUpdates(ctx.index_manager, generic_updates.items);
             posting_publish_ns +|= elapsedSince(posting_started);
             const metadata_started = monotonicTimeNs();
             try savePhysicalProjectionMetadataForAppliedSequenceUpdates(ctx.index_manager, generic_updates.items);
@@ -67792,12 +67884,20 @@ fn flushPendingAppliedSequencesLocked(
             status_snapshot_ns +|= elapsedSince(status_started);
         }
         const finished = monotonicTimeNs();
-        ctx.applied_sequence_coalescer.published(finished, finished -| hold_start, ctx.apply_mutex.exclusive_waiters.load(.acquire) != 0);
+        publish_ns = finished -| hold_start;
+        ctx.applied_sequence_coalescer.published(finished, publish_ns, ctx.apply_mutex.exclusive_waiters.load(.acquire) != 0);
         break :blk finished -| save_start_ns;
     };
     ctx.applied_sequence_coalescer.clearPending(ctx.alloc);
     ctx.applied_sequence_coalescer.last_flush_ns = monotonicTimeNs();
+    ctx.apply_mutex.unlockSharedTraced(admitted_at.?, @src());
+    admitted_at = null;
     const flush_ns = elapsedSince(flush_start_ns);
+    if (types.write_stall_trace.enabled()) {
+        std.log.info("antfly_stall_checkpoint force={} count={} text_stage_and_reentry_ns={} publish_ns={} effects_ns={} seal_ns={} file_ns={} status_ns={} total_ns={}", .{
+            force, updates.items.len, text_stage_ns, publish_ns, posting_publish_ns, projection_metadata_ns, checkpoint_file_ns, status_snapshot_ns, flush_ns,
+        });
+    }
     _ = ctx.stats.applied_sequence.flush_calls.fetchAdd(1, .monotonic);
     _ = ctx.stats.applied_sequence.flushed_indexes.fetchAdd(@intCast(updates.items.len), .monotonic);
     _ = ctx.stats.applied_sequence.sync_ns.fetchAdd(sync_ns, .monotonic);
