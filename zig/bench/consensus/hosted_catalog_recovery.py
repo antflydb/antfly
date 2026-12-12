@@ -895,6 +895,12 @@ def assert_public_sql_recovery(
             if status == 200:
                 break
             receipt = reply.get("catalog_receipt") or {}
+            if (
+                status == 202
+                and receipt.get("state") == "committed"
+                and (reply.get("ddl_receipt") or {}).get("state") == "pending"
+            ):
+                break
             if status == 409 and receipt.get("state") == "unknown":
                 reply["catalog_receipt"] = recover_create(api, receipt)
                 break
@@ -916,12 +922,15 @@ def assert_public_sql_recovery(
     if prepare_retirement:
         tables[peer_relation] = peer_relation
     table_ids = {}
+    pending_activations = []
     for table, qualified in tables.items():
         reply = create(
             f"CREATE TABLE {qualified} (id TEXT PRIMARY KEY, score {score_type})"
         )
         assert reply["catalog_receipt"]["state"] == "committed", reply
         table_ids[table] = int(reply["ddl_receipt"]["table_id"])
+        if reply["ddl_receipt"]["state"] == "pending":
+            pending_activations.append((table, reply["ddl_receipt"]["schema_version"]))
     table_id = table_ids[relation]
 
     def resolve(voter, table=relation):
@@ -1040,6 +1049,27 @@ def assert_public_sql_recovery(
         time.sleep(0.25)
     else:
         raise AssertionError("SQL table did not enroll on every data voter")
+
+    for table, schema_version in pending_activations:
+        uri = (
+            apis[ingress] + f"/db/v1/databases/{logical_database}/namespaces/"
+            f"{namespace}/tables/{table}/constraints/status"
+        )
+        deadline = time.monotonic() + 25
+        while True:
+            status, body = json_request(uri, "GET")
+            if status == 200:
+                constraints = json.loads(body)
+                if (
+                    constraints["state"] == "enforced"
+                    and constraints["schema_version"] == schema_version
+                ):
+                    break
+                assert constraints["state"] in ("enforced", "validating"), constraints
+            else:
+                assert status in (503, 504), (status, body)
+            assert time.monotonic() < deadline, (table, status, body)
+            time.sleep(0.2)
 
     def mutate(
         endpoint, statement, *, await_visibility=False, database=logical_database
