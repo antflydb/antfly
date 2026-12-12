@@ -625,26 +625,65 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
     }
 
 
+def recovery_json_sha256(value):
+    canonical = json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def check_managed_recovery_rows(db, probes):
+    for probe in probes:
+        table = db.protected_table(probe["table"])
+        with Path(probe["proof_file"]).open("rb") as stream:
+            proof = stream.read(64 * 1024 + 1)
+        if not proof or len(proof) > 64 * 1024:
+            raise ValueError("invalid managed recovery proof")
+        visible, hidden = table.get(proof, probe["key"])
+        if (
+            hidden is not None
+            or recovery_json_sha256(visible) != probe["public_sha256"]
+        ):
+            raise ValueError("recovered public projection differs from expected digest")
+        expected_columns = probe["private_columns_sha256"]
+        if expected_columns is None:
+            decrypted, private = table.get(proof, probe["key"], decrypt=True)
+            if private is not None:
+                raise ValueError("unexpected private columns in document probe")
+        else:
+            decrypted, columns = table.get_columns(proof, probe["key"], decrypt=True)
+            actual = {
+                name: hashlib.sha256(value).hexdigest()
+                for name, value in (columns or {}).items()
+            }
+            if actual != expected_columns:
+                raise ValueError(
+                    "recovered private columns differ from expected digests"
+                )
+        if recovery_json_sha256(decrypted) != probe["decrypted_json_sha256"]:
+            raise ValueError("recovered decrypted value differs from expected digest")
+
+
 def managed_restore(archive, archive_keyring, scratch, operator_path):
     """Run the SDK inside the verifier's bounded child process."""
     import antfly_embedded as af
 
     with Path(operator_path).open("rb") as stream:
-        operator = stream.read(33)
-    if len(operator) != 32:
-        raise ValueError("expected a 32-byte operator secret")
-    options, tables, ordinary_tables = json.load(sys.stdin)
-    with af.open(Path(scratch) / "database", storage=af.Storage.DIRECTORY) as db:
+        operator = stream.read(4097)
+    if not 32 <= len(operator) <= 4096:
+        raise ValueError("expected an operator secret of 32 to 4096 bytes")
+    options, tables, ordinary_tables, *checks = json.load(sys.stdin)
+    mount = {"storage": af.Storage.DIRECTORY}
+    if checks:
+        mount.update(checks[0]["mount"])
+    database = Path(scratch) / "database"
+    with af.open(database, **mount) as db:
         db.configure_protected_tables(options, signing_secret=operator)
         initial_tables = set(db.list_tables())
         if initial_tables.intersection([*tables, *ordinary_tables]):
             raise ValueError("expected explicitly named tables")
         db.import_encrypted_file(archive, keyring=archive_keyring, staging_dir=scratch)
-    with af.open(
-        Path(scratch) / "database",
-        storage=af.Storage.DIRECTORY,
-        mode=af.OpenMode.READONLY,
-    ) as db:
+    with af.open(database, mode=af.OpenMode.READONLY, **mount) as db:
         db.configure_protected_tables(options, signing_secret=operator)
         if set(db.list_tables()) != initial_tables.union(tables, ordinary_tables):
             raise ValueError("restored table inventory differs")
@@ -652,10 +691,15 @@ def managed_restore(archive, archive_keyring, scratch, operator_path):
             # Generic handles reject protected tables even with authority mounted.
             with db.open_table(name):
                 pass
-        return [
+        dependencies = [
             db.protected_table(name).key_dependencies(operator_secret=operator)
             for name in tables
         ]
+        if checks:
+            probes = checks[0]["probes"]
+            check_managed_recovery_rows(db, probes)
+            return {"tables": dependencies, "verified_probe_count": len(probes)}
+        return dependencies
 
 
 def audit_timestamp():
@@ -757,7 +801,7 @@ def load_recovery_profiles(path, field_names):
     return profiles, observed
 
 
-def managed_dependencies(copy, staging_dir, source, deadline, profile):
+def managed_dependencies(copy, staging_dir, source, deadline, profile, *, checks=None):
     config = Path(profile["options"]).absolute()
     operator = Path(profile["operator_secret"]).absolute()
     observed = [recovery_generation(config), recovery_generation(operator)]
@@ -769,6 +813,9 @@ def managed_dependencies(copy, staging_dir, source, deadline, profile):
         observed.append(recovery_generation(path))
         options[field] = str(path)
     tables, ordinary_tables = managed_table_inventory(copy)
+    request = [options, tables, ordinary_tables]
+    if checks is not None:
+        request.append(checks)
     with tempfile.TemporaryDirectory(
         prefix="retained-managed-", dir=staging_dir
     ) as scratch:
@@ -783,8 +830,12 @@ def managed_dependencies(copy, staging_dir, source, deadline, profile):
                 operator,
             ],
             deadline - time.monotonic(),
-            request=json.dumps([options, tables, ordinary_tables]).encode(),
+            request=json.dumps(request).encode(),
         )
+    if checks is not None:
+        if dependencies["verified_probe_count"] != len(checks["probes"]):
+            raise ValueError("incomplete managed recovery check")
+        dependencies = dependencies["tables"]
     if not isinstance(dependencies, list) or len(dependencies) != len(tables):
         raise ValueError("incomplete managed dependency report")
     results = []

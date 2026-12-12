@@ -234,7 +234,7 @@ Run with a compatible `antfly_embedded` SDK and native library,
 `--archive-keyring` for the outer archive, and `--managed-options` for the
 trusted JSON options used by `configure_protected_tables`. File and field
 keyring paths in those options are relative to the options file or
-absolute. Supply the 32-byte operator secret through
+absolute. Supply the raw operator secret of 32 to 4096 bytes through
 `--managed-operator-secret` as a file path. Set `--staging-dir` to private
 scratch on an encrypted volume since ordinary rows may be materialized
 there during verification.

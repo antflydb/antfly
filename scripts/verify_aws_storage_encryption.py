@@ -1035,6 +1035,165 @@ def verify_s3_lite_restore(audit, recover, args):
         return report
 
 
+def load_managed_recovery_checks(path, observed):
+    source = recovery_generation(path)
+    observed.append(source)
+    raw = path.read_bytes()
+    config = json.loads(raw, object_pairs_hook=unique_fields)
+    if (
+        not isinstance(config, dict)
+        or not {"version", "tables", "probes"}
+        <= config.keys()
+        <= {"version", "tables", "ordinary_tables", "probes"}
+        or type(config["version"]) is not int
+        or config["version"] != 1
+        or not isinstance(config["probes"], list)
+    ):
+        raise VerificationError("invalid managed recovery checks")
+    tables, _ = managed_table_inventory(config)
+    covered = set()
+    required = {
+        "table",
+        "key",
+        "proof_file",
+        "public_sha256",
+        "decrypted_json_sha256",
+        "private_columns_sha256",
+    }
+    for probe in config["probes"]:
+        if (
+            not isinstance(probe, dict)
+            or probe.keys() != required
+            or probe["table"] not in tables
+            or any(
+                not isinstance(probe[field], str) or not probe[field]
+                for field in ("key", "proof_file")
+            )
+            or any(
+                not isinstance(probe[field], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", probe[field])
+                for field in ("public_sha256", "decrypted_json_sha256")
+            )
+        ):
+            raise VerificationError("invalid managed recovery probe")
+        columns = probe["private_columns_sha256"]
+        if columns is not None and (
+            not isinstance(columns, dict)
+            or not columns
+            or any(
+                not name
+                or not isinstance(digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                for name, digest in columns.items()
+            )
+        ):
+            raise VerificationError("invalid protected column digests")
+        identity = (probe["table"], probe["key"], probe["proof_file"])
+        if identity in covered:
+            raise VerificationError("duplicate managed recovery probe")
+        covered.add(identity)
+        proof = path.parent / probe["proof_file"]
+        observed.append(recovery_generation(proof))
+        probe["proof_file"] = str(proof)
+    if {table for table, _, _ in covered} != set(tables):
+        raise VerificationError("expected a recovery probe for each managed table")
+    return config, hashlib.sha256(raw).hexdigest()
+
+
+def verify_s3_managed_restore(audit, recover, args):
+    s3_version_ref("", args.object_key, args.version_id)
+    if (
+        args.archive_size <= 0
+        or args.timeout_seconds <= 0
+        or not re.fullmatch(r"[0-9a-f]{64}", args.archive_sha256)
+    ):
+        raise VerificationError(
+            "expected positive recovery limits and a lowercase archive digest"
+        )
+    archive_keyring = Path(args.archive_keyring).resolve(strict=True)
+    directory_keyring = Path(args.directory_keyring).resolve(strict=True)
+    observed = [
+        recovery_generation(archive_keyring),
+        recovery_generation(directory_keyring),
+    ]
+    config, checks_sha256 = load_managed_recovery_checks(
+        Path(args.checks).absolute(), observed
+    )
+    profile = {
+        "archive_keyring": archive_keyring,
+        "options": args.managed_options,
+        "operator_secret": args.managed_operator_secret,
+    }
+    checks = {
+        "mount": {
+            "directory_keyring": str(directory_keyring),
+            "directory_owner": args.directory_owner,
+        },
+        "probes": config["probes"],
+    }
+    identity = recovery_identity(recover, args.recovery_role_id)
+    with tempfile.TemporaryDirectory(
+        prefix="antfly-s3-managed-restore-", dir=Path(args.scratch_dir).resolve()
+    ) as directory:
+        work = Path(directory)
+        archive = work / "retained.afe"
+        report = verify_object(
+            audit,
+            recover,
+            args.bucket,
+            args.bucket_owner,
+            args.object_key,
+            args.version_id,
+            args.bucket_key_arn,
+            args.object_key_arn,
+            download=(archive, args.archive_size),
+        )
+        observed.append(recovery_generation(archive))
+        deadline = time.monotonic() + args.timeout_seconds
+        protection = verify_recovery_archive(
+            recovery_cli(args, work),
+            archive,
+            archive_keyring,
+            args.archive_size,
+            args.archive_sha256,
+        )
+        if protection.get("payload_format") != "managed_embedded":
+            raise VerificationError(
+                "expected an authenticated managed S3 archive payload"
+            )
+        try:
+            tables, recovery_sources = managed_dependencies(
+                config, work, archive, deadline, profile, checks=checks
+            )
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            raise VerificationError(
+                "could not verify protected rows in the retained archive"
+            ) from None
+        observed.extend(recovery_sources)
+        confirm_recovery_identity(recover, identity)
+        if not current_generations(observed):
+            raise VerificationError(
+                "archive, recovery checks or credentials changed during verification"
+            )
+        return {
+            **report,
+            "bucket": args.bucket,
+            "bucket_owner": args.bucket_owner,
+            "region": args.region,
+            "recovery_principal": identity["Arn"],
+            "recovery_role_id": args.recovery_role_id,
+            "archive": {
+                field: protection[field]
+                for field in ("sha256", "cipher", "wrapping_key_id")
+            },
+            "managed_restore": {
+                "checks_sha256": checks_sha256,
+                "verified_probe_count": len(config["probes"]),
+                "tables": tables,
+            },
+        }
+
+
 def s3_version_ref(prefix, key, version):
     if not isinstance(key, str) or not key.startswith(prefix) or "\0" in key:
         raise VerificationError("invalid object key in S3 retirement scope")
@@ -1601,6 +1760,27 @@ def main(argv=None):
         s3_restore.add_argument("--" + flag, required=True)
     s3_restore.add_argument("--archive-size", required=True, type=int)
     s3_restore.add_argument("--timeout-seconds", type=int, default=900)
+    managed_restore = modes.add_parser(
+        "s3-managed-restore",
+        parents=[s3_scope],
+        help="recover and read protected rows from one immutable managed archive using ambient AWS credentials",
+    )
+    for flag in (
+        "version-id",
+        "recovery-role-id",
+        "antfly",
+        "archive-keyring",
+        "archive-sha256",
+        "directory-keyring",
+        "directory-owner",
+        "managed-options",
+        "managed-operator-secret",
+        "checks",
+        "scratch-dir",
+    ):
+        managed_restore.add_argument("--" + flag, required=True)
+    managed_restore.add_argument("--archive-size", required=True, type=int)
+    managed_restore.add_argument("--timeout-seconds", type=int, default=900)
     retirement = modes.add_parser(
         "s3-retirement",
         help="audit every retained AFE version in a dedicated S3 prefix for retirement dependencies",
@@ -1691,16 +1871,16 @@ def main(argv=None):
             report = verify_ebs_retirement(audit, args)
         elif args.mode == "backup-vault-retirement":
             report = verify_backup_vault_retirement(audit, args)
-        elif args.mode in ("s3-restore", "s3-retirement"):
+        elif args.mode in ("s3-restore", "s3-managed-restore", "s3-retirement"):
 
             def recover(*operation):
                 return aws(args.region, None, *operation, timeout=args.timeout_seconds)
 
-            verify = (
-                verify_s3_retirement
-                if args.mode == "s3-retirement"
-                else verify_s3_lite_restore
-            )
+            verify = {
+                "s3-restore": verify_s3_lite_restore,
+                "s3-managed-restore": verify_s3_managed_restore,
+                "s3-retirement": verify_s3_retirement,
+            }[args.mode]
             report = verify(audit, recover, args)
         elif args.mode == "kms-tls":
             report = verify_kms_tls(

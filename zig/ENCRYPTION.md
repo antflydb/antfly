@@ -4883,8 +4883,10 @@ frames. A managed payload listed as a plain AFE copy blocks retirement
 until the managed table inventory and authority are supplied. The S3
 audit can select a historical authority profile per pinned version and
 include its recovered table key IDs and file ciphers in the retirement
-decision.
-[Retirement audit runbook](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
+decision. The separate pinned-version recovery drill opens an encrypted
+destination and reads protected document fields and relational columns under
+externally issued proofs.
+[Managed S3 recovery drill](../docs/reference/s3-storage.md#recovering-managed-rows-from-a-retained-s3-archive) · [Retirement audit runbook](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 
 The physical backup qualification compared the installed full-text segment
 with the captured ciphertext before opening the restored database. After the

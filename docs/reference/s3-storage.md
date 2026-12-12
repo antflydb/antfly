@@ -340,6 +340,50 @@ Use the separate cluster restore drill for native repositories and
 clustered recovery. Correlate the pinned S3 read and any KMS unwrap with
 the provider event checks when collecting post-quantum transport evidence.
 
+### Recovering managed rows from a retained S3 archive
+
+Run `s3-managed-restore` from the deployed recovery workload for an
+embedded AFE archive with managed document fields or relational columns.
+Use the version, archive size and SHA-256 recorded at retention. The command
+authenticates that exact version, restores it into a temporary encrypted
+directory, and cold-opens it with the recovery directory keyring. It checks
+the ordinary and managed table inventory before reading protected rows.
+Use a compatible `antfly_embedded` SDK and native library. The operator
+secret file contains the raw authority secret of 32 to 4096 bytes.
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
+  s3-managed-restore --bucket "$BUCKET" --bucket-owner "$ACCOUNT_ID" \
+  --object-key "$OBJECT" --version-id "$VERSION" \
+  --bucket-key-arn "$CURRENT_BUCKET_KEY" --object-key-arn "$RETAINED_OBJECT_KEY" \
+  --archive-size "$ARCHIVE_SIZE" --archive-sha256 "$ARCHIVE_SHA256" \
+  --recovery-role-id "$RECOVERY_ROLE_ID" --antfly "$ANTFLY_BIN" \
+  --archive-keyring "$ARCHIVE_KEYRING" --directory-keyring "$RECOVERY_DIRECTORY_KEYRING" \
+  --directory-owner "$RECOVERY_DIRECTORY_OWNER" --scratch-dir "$ENCRYPTED_SCRATCH" \
+  --managed-options "$HISTORICAL_AUTHORITY" --managed-operator-secret "$OPERATOR_SECRET_FILE" \
+  --checks "$RECOVERY_CHECKS"
+```
+
+Keep a trusted version 1 checks file with `version`, `tables` (managed
+table names), `ordinary_tables` (ordinary named tables, if present), and
+`probes`. Include a probe for each managed table. Each probe has `table`,
+`key`, `proof_file`, `public_sha256`, `decrypted_json_sha256`, and
+`private_columns_sha256`. The proof file contains the raw bytes of a
+short-lived read and decrypt proof issued by the enrolled authority.
+Its path can be relative to the checks file. Provide the expected digests
+independently of the downloaded archive. Hash JSON encoded as UTF-8 with
+sorted keys, ASCII escaping, and no whitespace between tokens. Set
+`private_columns_sha256` to null for a document, or to an object mapping
+each expected binary column name to the SHA-256 of its raw bytes. Include
+only columns authorized by that probe's proof. Distinct proofs can check
+different grants on the same row.
+
+The receipt records the pinned version, recovery identity, archive and
+checks digests, managed key dependencies, and the verified probe count.
+It omits proof contents and recovered values. A wrong digest, a proof
+that lacks decrypt permission, or changes to the recovery credentials
+invalidate the drill. Temporary recovery files are removed after each run.
+
 ### Auditing portable backup versions before key retirement
 
 Run `s3-retirement` for each versioned S3 prefix dedicated to AFE

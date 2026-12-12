@@ -14,12 +14,14 @@
 # limitations under the License.
 
 import hashlib
+import io
 import json
 import os
 import secrets
 import shutil
 import subprocess
 import sys
+from contextlib import redirect_stdout
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -454,6 +456,126 @@ def _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, opt
     assert not list(scratch.iterdir())
 
 
+def _drill_pinned_managed_rows(
+    monkeypatch, binary, archive, archive_key, directory_key, config, operator, scratch, probes
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[4] / "scripts"))
+    import verify_aws_storage_encryption as storage_audit
+    from verify_retained_backup_keys import recovery_json_sha256
+
+    ciphertext = archive.read_bytes()
+    checks_path = archive.parent / "managed-recovery-checks.json"
+    checks = {"version": 1, "tables": list(probes), "ordinary_tables": ["ordinary"], "probes": []}
+    secret = operator.read_bytes()
+    for table, (policy, roles, public, decrypted, private) in probes.items():
+        proof_file = archive.parent / f"{table}.proof"
+        token = _proof(
+            secret, policy, [roles["read_role"], roles["decrypt_role"]], "read", relational=private is not None
+        )
+        with os.fdopen(os.open(proof_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
+            stream.write(token)
+        checks["probes"].append(
+            dict(
+                table=table,
+                key="row",
+                proof_file=proof_file.name,
+                public_sha256=recovery_json_sha256(public),
+                decrypted_json_sha256=recovery_json_sha256(decrypted),
+                private_columns_sha256=None
+                if private is None
+                else {name: hashlib.sha256(value).hexdigest() for name, value in private.items()},
+            )
+        )
+    checks_path.write_text(json.dumps(checks))
+    key = "vault/mixed.afe"
+    version = "retained+1"
+    kms_key = "arn:aws:kms:us-west-2:123456789012:key/retained"
+    role = "RecoveryRoleId"
+    args = SimpleNamespace(
+        object_key=key,
+        version_id=version,
+        archive_size=len(ciphertext),
+        archive_sha256=hashlib.sha256(ciphertext).hexdigest(),
+        timeout_seconds=30,
+        archive_keyring=archive_key,
+        directory_keyring=directory_key,
+        directory_owner="s3-recovery",
+        checks=checks_path,
+        managed_options=config,
+        managed_operator_secret=operator,
+        scratch_dir=scratch,
+        antfly=binary,
+        recovery_role_id=role,
+        bucket="backups",
+        bucket_owner="123456789012",
+        region="us-west-2",
+        bucket_key_arn=kms_key,
+        object_key_arn=kms_key,
+    )
+    identity = dict(
+        Account=args.bucket_owner,
+        Arn=f"arn:aws:sts::{args.bucket_owner}:assumed-role/recovery/drill",
+        UserId=f"{role}:drill",
+    )
+    identity_reads = []
+
+    def recover(*operation):
+        assert operation == ("sts", "get-caller-identity")
+        identity_reads.append(operation)
+        return identity
+
+    def download(audit, recovery, bucket, owner, object_key, version_id, bucket_key, object_key_arn, *, download):
+        assert (bucket, owner, object_key, version_id, bucket_key, object_key_arn) == (
+            args.bucket,
+            args.bucket_owner,
+            key,
+            version,
+            kms_key,
+            kms_key,
+        )
+        path, size = download
+        assert size == len(ciphertext)
+        path.write_bytes(ciphertext)
+        return {"version": version, "etag": '"pinned"'}
+
+    def aws(region, profile, *operation, timeout):
+        assert region == args.region and profile is None
+        return recover(*operation)
+
+    monkeypatch.setattr(storage_audit, "verify_object", download)
+    monkeypatch.setattr(storage_audit, "aws", aws)
+    flags = [
+        item
+        for label, value in vars(args).items()
+        if label != "region"
+        for item in ("--" + label.replace("_", "-"), str(value))
+    ]
+    with redirect_stdout(io.StringIO()) as output:
+        assert storage_audit.main(["--region", args.region, "s3-managed-restore", *flags]) == 0
+    receipt = json.loads(output.getvalue())
+    assert receipt["version"] == version
+    assert receipt["recovery_role_id"] == role
+    assert receipt["managed_restore"]["verified_probe_count"] == 2
+    assert receipt["managed_restore"]["checks_sha256"] == hashlib.sha256(checks_path.read_bytes()).hexdigest()
+    assert {table["table"] for table in receipt["managed_restore"]["tables"]} == set(probes)
+    assert len(identity_reads) == 2
+    assert not list(scratch.iterdir())
+
+    tampered = json.loads(checks_path.read_bytes())
+    tampered["probes"][1]["private_columns_sha256"]["reading"] = "00" * 32
+    checks_path.write_text(json.dumps(tampered))
+    with pytest.raises(storage_audit.VerificationError, match="could not verify protected rows"):
+        storage_audit.verify_s3_managed_restore(None, recover, args)
+    checks_path.write_text(json.dumps(checks))
+    table, (policy, roles, _, _, _) = next(iter(probes.items()))
+    (archive.parent / f"{table}.proof").write_bytes(
+        _proof(secret, policy, [roles["read_role"]], "read", relational=False)
+    )
+    with pytest.raises(storage_audit.VerificationError, match="could not verify protected rows"):
+        storage_audit.verify_s3_managed_restore(None, recover, args)
+    assert not list(scratch.iterdir())
+
+
 def test_packaged_managed_directory_restore_requires_destination_authority(require_native, tmp_path, monkeypatch):
     binary = Path(
         os.environ.get(
@@ -481,11 +603,12 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
     field_keys = json.loads(field_keyring.read_bytes())
     field_keys["active"] = field_keys["keys"][0]["id"] = "retained-field"
     field_keyring.write_text(json.dumps(field_keys))
-    secret = secrets.token_bytes(32)
+    secret = secrets.token_bytes(64)
     private = "protected-" + secrets.token_hex(32)
     document = {"visits": 1, "patient": {"notes": private, "department": "A"}}
     public_document = {"visits": 1, "patient": {"department": "A"}}
     public_row = {"visits": 1}
+    private_columns = {"reading": private.encode(), "attachment": b"attachment\x00\xff"}
     document_roles = {"read_role": "reader", "write_role": "writer", "decrypt_role": "doctor"}
     relational_roles = {"read_role": "1" * 32, "write_role": "2" * 32, "decrypt_role": "3" * 32}
     schemas = {
@@ -495,21 +618,26 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
         },
         "vitals": {
             "storage_mode": "protected_relational",
-            "managed_encryption": {**relational_roles, "field": "reading"},
+            "managed_encryption": {**relational_roles, "fields": ["reading", "attachment"]},
             "version": 1,
             "default_type": "row",
             "document_schemas": {
                 "row": {
                     "schema": {
                         "type": "object",
-                        "properties": {"visits": {"type": "integer"}, "reading": {"type": "blob"}},
-                        "required": ["visits", "reading"],
+                        "properties": {
+                            "visits": {"type": "integer"},
+                            "reading": {"type": "blob"},
+                            "attachment": {"type": "blob"},
+                        },
+                        "required": ["visits", "reading", "attachment"],
                         "additionalProperties": False,
                     }
                 }
             },
         },
     }
+    policies = {}
     with af.open(source, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         db.batch_json({"inserts": {"root-entry": {"public": True}}})
@@ -521,9 +649,10 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
             table = db.protected_table(name)
             relational = name == "vitals"
             writer = relational_roles["write_role"] if relational else document_roles["write_role"]
-            proof = _proof(secret, table.policy()["policy"], [writer], "write", relational=relational)
+            policies[name] = table.policy()["policy"]
+            proof = _proof(secret, policies[name], [writer], "write", relational=relational)
             if relational:
-                table.put(proof, "row", public_row, private_bytes=private.encode())
+                table.put_columns(proof, "row", public_row, private_columns=private_columns)
             else:
                 table.put(proof, "row", document)
         db.backup_to_file(archive, keyring=archive_key)
@@ -648,6 +777,20 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
     )
     assert reconciled.returncode == 1, reconciled.stderr
     assert json.loads(reconciled.stdout)["scopes"][0]["status"] == "retirement_dependency"
+    _drill_pinned_managed_rows(
+        monkeypatch,
+        binary,
+        archive,
+        archive_key,
+        directory_key,
+        config,
+        operator,
+        scratch,
+        {
+            "reports": (policies["reports"], document_roles, public_document, document, None),
+            "vitals": (policies["vitals"], relational_roles, public_row, public_row, private_columns),
+        },
+    )
     _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, config, operator, scratch)
     archive.unlink()
     archive_key.unlink()
@@ -672,6 +815,8 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
             assert table.get(read, "row") == (public_row if relational else public_document, None)
             with pytest.raises(af.errors.AntflyError):
                 table.get(read, "row", decrypt=True)
-            expected = (public_row, private.encode()) if relational else (document, None)
-            assert table.get(decrypt, "row", decrypt=True) == expected
+            if relational:
+                assert table.get_columns(decrypt, "row", decrypt=True) == (public_row, private_columns)
+            else:
+                assert table.get(decrypt, "row", decrypt=True) == (document, None)
     assert all(private.encode() not in file.read_bytes() for file in target.rglob("*") if file.is_file())
