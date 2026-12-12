@@ -31,6 +31,17 @@ pub const Control = struct {
     suppressed: ?bool = null,
 };
 
+pub fn appendObservedLabels(a: std.mem.Allocator, ops: *std.ArrayListUnmanaged(types.TransformOp), document: std.json.ObjectMap) !void {
+    if (document.get("entity_type")) |label| {
+        if (label == .string) try ops.append(a, .{ .op = .add_to_set, .path = "labels", .value_json = try std.json.Stringify.valueAlloc(a, label, .{}) });
+    }
+    if (document.get("labels")) |labels| {
+        if (labels == .array) for (labels.array.items) |label| {
+            if (label == .string) try ops.append(a, .{ .op = .add_to_set, .path = "labels", .value_json = try std.json.Stringify.valueAlloc(a, label, .{}) });
+        };
+    }
+}
+
 pub fn merge(a: std.mem.Allocator, current: ?[]const u8, incoming: []const u8, key: []const u8) ![]u8 {
     const document = try std.json.parseFromSliceLeaky(std.json.Value, a, incoming, .{});
     if (document != .object) return error.InvalidEntityPromotionDocument;
@@ -38,6 +49,10 @@ pub fn merge(a: std.mem.Allocator, current: ?[]const u8, incoming: []const u8, k
     const instruction = try control(a, document);
     if (instruction) |value| if (isStale(existing, value)) return a.dupe(u8, current orelse "{}");
     var ops: std.ArrayListUnmanaged(types.TransformOp) = .empty;
+    if (instruction == null or instruction.?.action == .add) {
+        if (existing == .object and !existing.object.contains("labels")) try appendObservedLabels(a, &ops, existing.object);
+        try appendObservedLabels(a, &ops, document.object);
+    }
     for ([_][]const u8{ "entity_type", "canonical_name" }) |field| {
         if (document.object.get(field)) |value| {
             if (value != .string) return error.InvalidEntityPromotionDocument;
@@ -225,6 +240,24 @@ test "resolver curation alias ownership preserves other sources and fences stale
     first.action = .add;
     first.revision = 1;
     try std.testing.expectEqualStrings(removed, try merge(a, removed, try testDocument(a, first), "entity"));
+}
+
+test "resolver curation promotion preserves observed entity labels" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const current = "{\"entity_type\":\"company\",\"canonical_name\":\"Juniper Networks\"}";
+    const incoming = "{\"entity_type\":\"product\",\"canonical_name\":\"Juniper\",\"labels\":[\"device\"]}";
+    const promoted = try merge(a, current, incoming, "juniper");
+    const replayed = try merge(a, promoted, incoming, "juniper");
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, replayed, .{});
+    try std.testing.expectEqualStrings("company", parsed.object.get("entity_type").?.string);
+    try std.testing.expectEqualStrings("Juniper Networks", parsed.object.get("canonical_name").?.string);
+    const labels = parsed.object.get("labels").?.array.items;
+    try std.testing.expectEqual(3, labels.len);
+    try std.testing.expectEqualStrings("company", labels[0].string);
+    try std.testing.expectEqualStrings("product", labels[1].string);
+    try std.testing.expectEqualStrings("device", labels[2].string);
 }
 
 test "resolver curation preserves unattributed legacy aliases and explicitly restores redirects" {

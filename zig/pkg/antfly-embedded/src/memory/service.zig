@@ -2939,24 +2939,18 @@ const Run = struct {
         const added = t.Support{ .evidence = request.evidence };
         if (claim.depends_on.len == 0 and valueEqual([]const t.EvidenceRef, claim.evidence, request.evidence)) return;
         for (claim.support_sets) |prior| if (valueEqual(t.Support, prior, added)) return;
+        if (claim.support_sets.len >= t.max_items) return error.MemoryInputTooLarge;
+        try self.validateSupportEvidence(request.evidence, claim.visibility, false);
         record.assertion.support_sets = try std.mem.concat(self.a, t.Support, &.{ claim.support_sets, &.{added} });
-        try self.validateAssertion(record.assertion, false);
         for (request.evidence) |ref| try self.put(try dependencyKey(self.a, "evidence", ref.id, request.id), .{ .child = request.id });
         const reasons = try self.reasonBindings(record);
         record.revision = self.state.revision;
         try self.putAssertionWithReasons(record, reasons);
         try self.invalidate("assertion", request.id);
     }
-    fn validateAssertion(self: *Run, claim: t.Assertion, generated: bool) anyerror!void {
-        try t.validateId(claim.id);
-        try t.validateId(claim.subject);
-        try t.validateId(claim.predicate);
-        try self.validateOntology(claim);
-        if (claim.value.len == 0 or claim.statement.len == 0 or claim.statement.len > t.max_text_bytes or !std.unicode.utf8ValidateSlice(claim.statement)) return error.InvalidMemoryAssertion;
-        if (claim.evidence.len == 0 or claim.evidence.len > t.max_items or claim.depends_on.len > t.max_items) return error.InvalidMemoryAssertion;
-        if (claim.valid_from != null and claim.valid_to != null and claim.valid_from.? >= claim.valid_to.?) return error.InvalidMemoryAssertion;
-        if (try self.read(bool, try key(self.a, "forgotten-assertion", claim.id)) != null) return error.MemoryForgotten;
-        for (claim.evidence) |ref| {
+    fn validateSupportEvidence(self: *Run, refs: []const t.EvidenceRef, visibility: t.Visibility, generated: bool) !void {
+        if (refs.len == 0 or refs.len > t.max_items) return error.InvalidMemoryAssertion;
+        for (refs) |ref| {
             try self.supportStep();
             const source = (try self.evidence(ref.id)) orelse return error.MemoryEvidenceRequired;
             try self.authorize(source.owner, source.evidence.visibility);
@@ -2964,12 +2958,23 @@ const Run = struct {
             // Every admitted branch owns a producer path. An external claim
             // cannot borrow managed evidence through an alternative branch.
             if (!generated and source.evidence.managed) return error.MemoryProducerConflict;
-            if (claim.visibility == .team and source.evidence.visibility == .private) return error.MemoryVisibilityConflict;
+            if (visibility == .team and source.evidence.visibility == .private) return error.MemoryVisibilityConflict;
             if (ref.span != null and self.intake_redacted_evidence.contains(ref.id)) return error.InvalidMemorySpan;
             if (ref.span) |span| {
                 if (span.start >= span.end or span.end > source.evidence.text.len or !std.unicode.utf8ValidateSlice(source.evidence.text[span.start..span.end])) return error.InvalidMemorySpan;
             }
         }
+    }
+    fn validateAssertion(self: *Run, claim: t.Assertion, generated: bool) anyerror!void {
+        try t.validateId(claim.id);
+        try t.validateId(claim.subject);
+        try t.validateId(claim.predicate);
+        try self.validateOntology(claim);
+        if (claim.value.len == 0 or claim.statement.len == 0 or claim.statement.len > t.max_text_bytes or !std.unicode.utf8ValidateSlice(claim.statement)) return error.InvalidMemoryAssertion;
+        if (claim.depends_on.len > t.max_items) return error.InvalidMemoryAssertion;
+        if (claim.valid_from != null and claim.valid_to != null and claim.valid_from.? >= claim.valid_to.?) return error.InvalidMemoryAssertion;
+        if (try self.read(bool, try key(self.a, "forgotten-assertion", claim.id)) != null) return error.MemoryForgotten;
+        try self.validateSupportEvidence(claim.evidence, claim.visibility, generated);
         for (claim.depends_on) |dependency| {
             try self.supportStep();
             if (eql(u8, dependency, claim.id)) return error.MemoryDependencyCycle;
@@ -3856,13 +3861,21 @@ const Run = struct {
         defer self.state.config = previous;
         var affected: std.StringHashMapUnmanaged(t.StoredAssertion) = .empty;
         var sizes: std.StringHashMapUnmanaged(usize) = .empty;
+        var scan_arena = std.heap.ArenaAllocator.init(self.lexical_allocator);
+        defer scan_arena.deinit();
+        const scan_alloc = scan_arena.allocator();
         var after: ?[]const u8 = null;
         while (true) {
             try self.service.context.check();
-            const page = try self.backendScan("assertion/", after, 64);
+            const page = try self.service.backend.scan(self.service.backend.ptr, scan_alloc, "assertion/", after, 64);
             for (page.rows) |row| {
-                const record = try parse(t.StoredAssertion, self.a, row.json);
-                if (predicates_only and valueEqual(?t.Predicate, predicateFor(previous, record.assertion.predicate), predicateFor(replacement, record.assertion.predicate))) continue;
+                try self.chargeRead(row.json.len);
+                if (predicates_only) {
+                    const candidate = try parse(t.StoredAssertion, scan_alloc, row.json);
+                    const predicate = candidate.assertion.predicate;
+                    if (valueEqual(?t.Predicate, predicateFor(previous, predicate), predicateFor(replacement, predicate))) continue;
+                }
+                const record = try parse(t.StoredAssertion, self.a, try self.a.dupe(u8, row.json));
                 if (!try self.publicationCandidate(record)) continue;
                 // Reconciliation compares pairs inside a canonical group. Bound
                 // that fanout separately from the total atomic publication.
@@ -3876,8 +3889,11 @@ const Run = struct {
                 try self.validateOntology(record.assertion);
                 try affected.put(self.a, record.assertion.id, record);
             }
-            after = page.next;
-            if (after == null) break;
+            const next = page.next orelse break;
+            const cursor = try self.a.dupe(u8, next);
+            if (after) |prior| self.a.free(prior);
+            after = cursor;
+            _ = scan_arena.reset(.retain_capacity);
         }
         if (publish) try self.rebuildBeliefs(&affected);
     }
@@ -9120,6 +9136,9 @@ fn matchesTime(request: t.Recall, record: t.StoredAssertion, now: i64) bool {
     if (!request.include_history and request.valid_at == null and (record.lifecycle == .superseded or record.lifecycle == .retracted)) return false;
     if (request.valid_at orelse if (!request.include_history) now else null) |time| {
         if (record.lifecycle == .retracted) return false;
+        if (record.lifecycle == .superseded) {
+            if (record.superseded_valid_at) |end| if (end <= time) return false;
+        }
         if (record.assertion.valid_from) |start| if (start > time) return false;
         if (record.assertion.valid_to) |end| if (end <= time) return false;
     }

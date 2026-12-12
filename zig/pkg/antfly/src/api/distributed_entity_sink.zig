@@ -417,17 +417,12 @@ fn buildMergeOps(a: std.mem.Allocator, doc_json: []const u8) ![]db_mod.types.Tra
 
     var ops = std.ArrayListUnmanaged(db_mod.types.TransformOp).empty;
 
+    try alias_curation.appendObservedLabels(a, &ops, obj);
     if (obj.get("entity_type")) |v| {
-        if (v == .string) try ops.append(a, .{ .op = .add_to_set, .path = "labels", .value_json = try jsonStringAlloc(a, v.string) });
         if (v == .string) try ops.append(a, .{ .op = .set_on_insert, .path = "entity_type", .value_json = try jsonStringAlloc(a, v.string) });
     }
     if (obj.get("canonical_name")) |v| {
         if (v == .string) try ops.append(a, .{ .op = .set_on_insert, .path = "canonical_name", .value_json = try jsonStringAlloc(a, v.string) });
-    }
-    if (obj.get("labels")) |v| {
-        if (v == .array) for (v.array.items) |item| {
-            if (item == .string) try ops.append(a, .{ .op = .add_to_set, .path = "labels", .value_json = try jsonStringAlloc(a, item.string) });
-        };
     }
     if (obj.get("aliases")) |v| {
         if (v == .array) {

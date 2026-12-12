@@ -9925,6 +9925,25 @@ test "memory reviewed claims accumulate independent support and filter by lifecy
     try std.testing.expect(std.mem.indexOf(u8, empty, "Helm") == null);
 }
 
+test "memory can append reviewed support after the primary evidence expires" {
+    var store = Store.init();
+    defer store.deinit();
+    try discard(&store, .create, "", "{}", "create", 1);
+    try discard(&store, .observe, "",
+        \\{"evidence":[{"id":"e1","source_id":"runbook","source_version":"1","text":"Production uses Helm","expires_at":10},{"id":"e2","source_id":"meeting","source_version":"1","text":"Helm"},{"id":"e3","source_id":"review","source_version":"1","text":"Helm"}]}
+    , "source", 2);
+    try discard(&store, .assertions, "", helm, "claim", 3);
+    try discard(&store, .assertions, "",
+        \\{"append_support":{"id":"helm","expected_revision":4,"evidence":[{"id":"e2"}]}}
+    , "append", 4);
+    try discard(&store, .assertions, "",
+        \\{"append_support":{"id":"helm","expected_revision":5,"evidence":[{"id":"e3"}]}}
+    , "review", 111);
+    const a = store.arena.allocator();
+    const result = try store.service("alice", true, 112).execute(a, .list, "", "{}", "");
+    try std.testing.expect(std.mem.indexOf(u8, result, "\"e3\"") != null);
+}
+
 test "memory backfill requires admin and preserves the historical evidence cutoff" {
     var store = Store.init();
     defer store.deinit();
@@ -9982,6 +10001,10 @@ test "memory authority preference protects reviews and explicit retractions" {
         _ = try svc.execute(a, .assertions, "", try std.json.Stringify.valueAlloc(a, .{ .assertions = &.{claim} }, .{}), "repeat");
         const result = try std.json.parseFromSliceLeaky(m.types.StoredAssertion, a, try svc.execute(a, .get, claim.id, "{}", ""), .{});
         try std.testing.expectEqual(m.types.Lifecycle.superseded, result.lifecycle);
+        if (!retract) {
+            const at_overlap = try svc.execute(a, .list, "", "{\"valid_at\":3}", "");
+            try std.testing.expect(std.mem.indexOf(u8, at_overlap, "\"restatement\"") == null);
+        }
         if (retract) {
             const alternative = try std.json.parseFromSliceLeaky(m.types.StoredAssertion, a, try svc.execute(a, .get, "new", "{}", ""), .{});
             try std.testing.expectEqual(m.types.Lifecycle.active, alternative.lifecycle);

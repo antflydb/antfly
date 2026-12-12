@@ -297,7 +297,7 @@ Use these routes relative to `/memory/v1/spaces/{space}`. Include an `Idempotenc
 
 ### Join claims to table or graph results
 
-Send a read-only `POST /join`. The server evaluates each side with the caller's permissions. This example matches visible customer claims to document IDs.
+Send a read-only `POST /join`. The server evaluates each side with the caller's permissions. The table name resolves in the database and namespace selected for the memory space. This example matches visible customer claims to document IDs.
 
 ```json
 {
@@ -307,7 +307,7 @@ Send a read-only `POST /join`. The server evaluates each side with the caller's 
 }
 ```
 
-For a traversal, include `graph_queries` in the query and set the top-level `graph` to the traversal name. Match subjects to node keys within a single key namespace. The response contains both pages and up to 4,096 matching pairs of zero-based indexes. Each `claim` indexes `claims.items` and each `row` indexes `result.hits.hits` or `result.graph_results[name].nodes`. Page the two inputs independently. They are separate reads and can observe different revisions. Direct SQL access to the private backing table remains disabled.
+For a traversal, include `graph_queries` in the query and set the top-level `graph` to the traversal name. Match subjects to node keys within a single key namespace. A graph join returns 400 when matching nodes come from multiple tables. The response contains both pages and up to 4,096 matching pairs of zero-based indexes. Each `claim` indexes `claims.items` and each `row` indexes `result.hits.hits` or `result.graph_results[name].nodes`. Page the two inputs independently. They are separate reads and can observe different revisions. Direct SQL access to the private backing table remains disabled.
 
 ## Tradeoffs
 

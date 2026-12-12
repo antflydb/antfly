@@ -2542,6 +2542,8 @@ test "gliner boundary pipeline enum validators cover source free fallback requir
         ,
         \\{"structures":{"event":{"fields":{"kind":{"type":"str","cardinality":"required_one","choices":["bad","good"],"validators":[{"type":"regex","pattern":"^never$","flags":0}]}}}}}
         ,
+        \\{"structures":{"event":{"fields":{"kind":{"type":"str","cardinality":"required_one","choices":["bad","good"],"require_literal":true,"validators":[{"type":"regex","pattern":"^good$","flags":0}]}}}}}
+        ,
     };
     for (cases, 0..) |json, case_index| {
         var validator = regex.Context.init(a, .{});
@@ -2571,7 +2573,7 @@ test "gliner boundary pipeline enum validators cover source free fallback requir
         if (case_index >= 2) {
             try std.testing.expectError(error.RequiredRecordFieldMissing, runScored(a, &config, &prepared, &schemas, scores, stub.scorer(), options));
             try std.testing.expectEqual(@as(usize, 0), stub.record_calls);
-            if (case_index == 3) {
+            if (case_index >= 3) {
                 var window = try runScoredWindows(a, &config, &prepared, &schemas, scores, stub.scorer(), options, &.{});
                 defer window.deinit();
                 try std.testing.expectEqual(@as(usize, 0), window.outputs.samples[0].structures.len);

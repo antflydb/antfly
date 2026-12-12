@@ -243,8 +243,8 @@ fn member(value: std.json.Value, name: []const u8) !std.json.Value {
 /// Inner join two already authorized pages. Keep each input once, even when
 /// several documents or paths refer to the same claim.
 pub fn joinPages(a: std.mem.Allocator, claims: []const u8, result: []const u8, graph: ?[]const u8) ![]u8 {
-    const page = try std.json.parseFromSliceLeaky(std.json.Value, a, claims, .{});
-    const envelope = try std.json.parseFromSliceLeaky(std.json.Value, a, result, .{});
+    const page = try std.json.parseFromSliceLeaky(std.json.Value, a, claims, .{ .parse_numbers = false });
+    const envelope = try std.json.parseFromSliceLeaky(std.json.Value, a, result, .{ .parse_numbers = false });
     if (envelope != .object) return error.InvalidMemoryRequest;
     const query = if (envelope.object.get("responses")) |responses| blk: {
         if (responses != .array or responses.array.items.len != 1) return error.InvalidMemoryRequest;
@@ -263,10 +263,21 @@ pub fn joinPages(a: std.mem.Allocator, claims: []const u8, result: []const u8, g
     }
     const Match = struct { row: usize, claim: usize };
     var matches: std.ArrayList(Match) = .empty;
+    var matched_table: ?[]const u8 = null;
     for (rows.array.items, 0..) |row, index| {
         const id = try member(row, if (graph == null) "_id" else "key");
         if (id != .string) return error.InvalidMemoryRequest;
         const indices = subjects.get(id.string) orelse continue;
+        if (graph != null) {
+            const table = switch (row.object.get("table") orelse .null) {
+                .null => "",
+                .string => |value| value,
+                else => return error.InvalidMemoryRequest,
+            };
+            if (matched_table) |prior| {
+                if (!std.mem.eql(u8, prior, table)) return error.InvalidMemoryRequest;
+            } else matched_table = table;
+        }
         if (indices.items.len > 4096 - matches.items.len) return error.MemoryWorkLimit;
         for (indices.items) |i| try matches.append(a, .{ .row = index, .claim = i });
     }
@@ -279,8 +290,19 @@ test "native memory joins keep parallel graph paths and multiple visible claims"
     const result = try joinPages(arena.allocator(),
         \\{"items":[{"assertion":{"subject":"a"}},{"assertion":{"subject":"a"}}]}
     ,
-        \\{"responses":[{"graph_results":{"links":{"nodes":[{"key":"a"},{"key":"b"},{"key":"a"}]}}}]}
+        \\{"responses":[{"graph_results":{"links":{"nodes":[{"key":"a","revision":900719925474099312345},{"key":"b"},{"key":"a"}]}}}]}
     , "links");
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), result, .{});
     try std.testing.expectEqual(4, parsed.object.get("matches").?.array.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, result, "900719925474099312345") != null);
+}
+
+test "native memory graph join rejects ambiguous table namespaces" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.InvalidMemoryRequest, joinPages(arena.allocator(),
+        \\{"items":[{"assertion":{"subject":"a"}}]}
+    ,
+        \\{"graph_results":{"links":{"nodes":[{"key":"a","table":"entities"},{"key":"a","table":"documents"}]}}}
+    , "links"));
 }

@@ -2444,8 +2444,9 @@ pub const StatusSource = struct {
         if (input == .mutate and input.mutate.mutation.action == .comment and !context.setting_admin) return error.Forbidden;
         switch (input) {
             .policy_definition_read => if (!context.setting_admin) return error.Forbidden,
-            .native_memory_table => |request| {
-                if (context.native_service != .memory or !context.setting_admin or request.mutation.kind != .table or (request.mutation.action != .create and (request.mutation.action != .drop or request.mutation.expected_resource_id == null))) return error.Forbidden;
+            .native_memory_create, .native_memory_drop => {
+                if (!context.setting_admin) return error.Forbidden;
+                try input.validateNativeMemoryMutation(context.native_service);
             },
             .mutate => |request| {
                 if (request.mutation.native_service != null) return error.Forbidden;
@@ -27001,14 +27002,28 @@ pub const ApiHttpServer = struct {
             if (input.action != .configure) return error.Forbidden;
             const Delete = struct { expected_revision: u64, table_id: u64 };
             const deletion = try std.json.parseFromSliceLeaky(Delete, a, try @import("antfly-json").stringifyValueAlloc(a, input.body), .{});
+            try context.requireGrant(.admin);
+            const target = try system_catalog.Target.parse(logical);
+            var catalog_request = request;
+            catalog_request.setting_admin = true;
+            var drop: @import("../system_catalog/server_call.zig").Call = .{ .native_memory_drop = .{
+                .prepare = true,
+                .request = .{ .mutation = .{ .action = .drop, .kind = .table, .database = target.database, .namespace = target.namespace, .name = target.table, .expected_resource_id = deletion.table_id } },
+            } };
+            // Check that the current metadata owner accepts native deletion
+            // before marking the space unavailable to ordinary callers.
+            a.free(self.source.systemCatalog(a, catalog_request, drop) catch |err| switch (err) {
+                error.CatalogGenerationChanged => return error.MemorySpaceBindingChanged,
+                else => return err,
+            });
             const service = module.memory.Service{ .backend = adapter.backend(), .context = context };
             try service.beginDelete(a, deletion.expected_revision, deletion.table_id);
             try context.finish();
-            const target = try system_catalog.Target.parse(logical);
-            request.setting_admin = true;
-            _ = try self.source.systemCatalog(a, request, .{ .native_memory_table = .{
-                .mutation = .{ .action = .drop, .kind = .table, .database = target.database, .namespace = target.namespace, .name = target.table, .expected_resource_id = deletion.table_id },
-            } });
+            drop.native_memory_drop.prepare = false;
+            a.free(self.source.systemCatalog(a, catalog_request, drop) catch |err| switch (err) {
+                error.CatalogGenerationChanged => return error.MemorySpaceBindingChanged,
+                else => return err,
+            });
             return contextual_operations.jsonWithStatus(200, try self.alloc.dupe(u8, "{\"deleted\":true}"), false);
         }
         const models = @import("antfly_local_sources").memory_models;
@@ -27020,9 +27035,11 @@ pub const ApiHttpServer = struct {
         var bridge: models.Bridge = .{ .base = adapter.backend(), .producer = runtime.producer().withInvocationContext(.{ .io = self.inferenceIo(), .deadline_ns = request.deadline_ns, .cancellation = request.cancellation }), .alloc = a, .embedding_options = .{ .inference_connections = connections, .attribution_principal = attribution_principal, .attribution_metadata_json = attribution_metadata_json, .inference_api_key = self.cfg.inference_api_key, .antfly_provider = self.antfly_provider, .io = self.inferenceIo(), .bounded_http_request = true, .deadline_ns = request.deadline_ns, .cancellation = request.cancellation, .secret_store = self.cfg.secret_store, .inference_api_url = self.configuredInferenceAPIURL(), .source_table = table } };
         var service = module.memory.Service{ .backend = bridge.backend(), .context = context };
         if (input.action == .create and table_id == null) {
+            try context.requireGrant(.admin);
             const config = try std.json.parseFromSliceLeaky(module.memory.types.Config, a, try @import("antfly-json").stringifyValueAlloc(a, input.body), .{});
             _ = try service.validate(a, config, false);
             try module.memory.screenIdentity(a, input.idempotency_key);
+            try context.finish();
             const create: tables_api.CreateTableRequest = .{ .num_shards = 1 };
             self.createNativeMemoryTable(a, request, logical, table, create) catch |err| switch (err) {
                 error.TableAlreadyExists, error.CatalogAlreadyExists, error.AlreadyExists, error.ObjectAlreadyExists => return error.MemorySpaceExists,
@@ -27189,7 +27206,7 @@ pub const ApiHttpServer = struct {
         context.native_service = .memory;
         const body = try tables_api.encodeStoredCreateTableRequestAlloc(alloc, create);
         defer alloc.free(body);
-        const result = try self.source.systemCatalog(alloc, context, .{ .native_memory_table = .{
+        const result = try self.source.systemCatalog(alloc, context, .{ .native_memory_create = .{
             .mutation = .{ .action = .create, .kind = .table, .database = target.database, .namespace = target.namespace, .name = target.table },
             .physical_name = physical,
             .create_table_json = body,

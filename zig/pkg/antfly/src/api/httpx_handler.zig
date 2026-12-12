@@ -2567,14 +2567,21 @@ pub const AntflyApiHandler = struct {
         };
         const identifier = (try decodePathParamOrBadRequest(ctx, selected.id)) orelse return ctx.text("invalid memory id");
         defer ctx.allocator.free(identifier);
-        const join = if (selected.join) switch (try parseJsonBody(module.Join, a, body, .{})) {
+        const join = if (selected.join) switch (try parseJsonBody(module.Join, a, body, .{ .parse_numbers = false })) {
             .value => |value| value,
             .invalid => |problem| return memoryInvalidJson(ctx, problem),
         } else null;
+        const database = ctx.header("x-antfly-database") orelse "default";
+        const namespace = ctx.header("x-antfly-namespace") orelse "public";
+        const join_table = if (join) |input| (system_catalog.Target{
+            .database = database,
+            .namespace = namespace,
+            .table = input.table,
+        }).resourceNameAlloc(a) catch |err| return memoryFailure(ctx, err) else null;
         var response = try self.api_server.executeMemoryService(name, .{
             .branch = ctx.header("x-antfly-memory-branch") orelse "",
-            .database = ctx.header("x-antfly-database") orelse "default",
-            .namespace = ctx.header("x-antfly-namespace") orelse "public",
+            .database = database,
+            .namespace = namespace,
             .action = selected.action,
             .delete_space = selected.delete_space,
             .id = identifier,
@@ -2585,7 +2592,7 @@ pub const AntflyApiHandler = struct {
         if (response.status == 503 or response.status == 429) try ctx.setHeader("Retry-After", "1");
         if (response.status == 200) if (join) |input| {
             var cancellation = requestCancellation(ctx);
-            var result = try self.api_server.handlePublicTableQueryWithContentTypeCancellation(input.table, try std.json.Stringify.valueAlloc(a, input.query, .{}), "application/json", identity, &cancellation);
+            var result = try self.api_server.handlePublicTableQueryWithContentTypeCancellation(join_table.?, try std.json.Stringify.valueAlloc(a, input.query, .{}), "application/json", identity, &cancellation);
             defer result.deinit(self.api_server.alloc);
             if (result.status != 200) return jsonResponse(ctx, result.status, result.body);
             const joined = module.joinPages(a, response.body, result.body, input.graph) catch |err| return memoryFailure(ctx, err);
@@ -25890,7 +25897,7 @@ test "native memory catalog ownership denies generic and batched data admission"
     try std.testing.expectError(error.Forbidden, source.systemCatalog(a, .{}, .{ .resolve = .{ .table = "memory_team" } }));
     try std.testing.expectError(error.Forbidden, source.systemCatalog(a, .{}, .{ .resolve_many = .{ .targets = &.{.{ .table = "memory_team" }} } }));
     try std.testing.expectError(error.Forbidden, source.systemCatalog(a, .{}, .{ .query_definition = "memory_team" }));
-    try std.testing.expectError(error.Forbidden, source.systemCatalog(a, .{}, .{ .native_memory_table = .{ .mutation = .{ .action = .create, .kind = .table, .name = "memory_other" } } }));
+    try std.testing.expectError(error.Forbidden, source.systemCatalog(a, .{}, .{ .native_memory_create = .{ .mutation = .{ .action = .create, .kind = .table, .name = "memory_other" } } }));
     try std.testing.expectError(error.Forbidden, source.systemCatalog(a, .{}, .{ .mutate = .{ .mutation = .{ .action = .create, .kind = .table, .name = "memory_other", .native_service = .memory } } }));
     const native = try source.systemCatalog(a, .{ .native_service = .memory }, .{ .resolve = .{ .table = "memory_team" } });
     defer a.free(native);
