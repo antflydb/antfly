@@ -6106,10 +6106,12 @@ pub const CheckpointSharing = struct {
     const sample_limit = 96 * 1024 * 1024;
     var sample_bytes = std.atomic.Value(usize).init(0);
     const Row = struct { shard: u32, row: u32 };
+    const Sample = struct { from: Row, repeated: bool = false };
     const Hit = struct { at: Row, from: Row };
     alloc: Allocator,
     budget: *std.atomic.Value(usize) = &sample_bytes,
-    samples: std.StringHashMapUnmanaged(Row) = .empty,
+    samples: std.StringHashMapUnmanaged(Sample) = .empty,
+    repeated_samples: usize = 0,
     hits: std.ArrayList(Hit) = .empty,
     copied: usize = 0,
     live: usize = 0,
@@ -6192,16 +6194,20 @@ pub const CheckpointSharing = struct {
             self.releaseSamples();
             return;
         }
-        if (self.samples.get(bytes)) |from| {
+        if (self.samples.getPtr(bytes)) |sample| {
+            if (!sample.repeated) {
+                sample.repeated = true;
+                self.repeated_samples += 1;
+            }
             if (self.hits.items.len < 131072) {
-                try self.hits.append(self.scratch(), .{ .at = at, .from = from });
+                try self.hits.append(self.scratch(), .{ .at = at, .from = sample.from });
                 self.matched_bytes +|= bytes.len;
             }
             return;
         }
-        // Sample up to 256 distinct values. Grow the dictionary only
-        // when actual byte matches justify more space.
-        const limit = @min(@as(usize, 65536), 256 + self.hits.items.len * 8);
+        // A hot value justifies one expansion, regardless of its frequency.
+        // Otherwise a few common vectors retain an unrelated unique tail.
+        const limit = @min(@as(usize, 65536), 256 + self.repeated_samples * 8);
         if (self.samples.count() >= limit) return;
         // Leave room for hit-list growth even when payloads fill the budget.
         if (self.budget.load(.monotonic) >= sample_limit - 8 * 1024 * 1024) {
@@ -6210,7 +6216,7 @@ pub const CheckpointSharing = struct {
         }
         const owned = try self.scratch().dupe(u8, bytes);
         errdefer self.scratch().free(owned);
-        try self.samples.putNoClobber(self.scratch(), owned, at);
+        try self.samples.putNoClobber(self.scratch(), owned, .{ .from = at });
         self.copied += bytes.len;
     }
 
@@ -9791,6 +9797,18 @@ test "cold mapped vector blocks validate every shard under an aggregate metadata
     try std.testing.expectEqual(0, unique.outstanding);
     try std.testing.expect(unique.peak > 256 * 4);
     try std.testing.expectEqual(4096, unique.live);
+
+    // Repeatedly hitting one key must not pay for thousands of cold keys.
+    var mixed: CheckpointSharing = .{ .alloc = std.testing.allocator };
+    defer mixed.deinit();
+    for (0..8192) |n| {
+        var key: [4]u8 = undefined;
+        std.mem.writeInt(u32, &key, if (n % 4 == 0) 0 else @intCast(n), .little);
+        try mixed.record(.{ .shard = 0, .row = @intCast(n) }, &key);
+    }
+    try std.testing.expectEqual(264, mixed.samples.count());
+    try std.testing.expectEqual(2047, mixed.hits.items.len);
+    for (mixed.hits.items) |hit| try std.testing.expectEqual(0, hit.from.row);
 
     // Race four independent builders against the last 256 KiB of the
     // sampling allowance. Hold them all until reservations have settled.
