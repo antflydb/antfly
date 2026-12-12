@@ -150,3 +150,24 @@ class RefinementPlanTest(unittest.TestCase):
         expand_groups(data, 16)
         self.assertEqual(queries[0]["eligible"], [16])
         self.assertEqual(queries[1]["eligible"], [17, 18, 19, 20])
+
+    def test_four_bit_oracle_uses_rerank_counts_and_rejects_duplicates(self):
+        from passage_scope_oracle import four_bit_capture
+
+        manifest = [{"ordinal": q, "candidates": 2, "vector": [1]} for q in range(8)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trace"
+            lines = self.lines + [
+                f"passage_shortlist ordinal={q} ids=[7]" for q in range(8)
+            ]
+            path.write_text("\n".join(lines))
+            capture, ranked = four_bit_capture(manifest, path)
+            self.assertEqual(capture["queries"][0]["rows"], [{"id": 7}])
+            self.assertEqual(ranked["0"], "a" * 64)
+            self.assertEqual(manifest[0]["candidates"], 2)
+            path.write_text("\n".join(lines + [lines[-1]]))
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                four_bit_capture(manifest, path)
+            path.write_text("\n".join(lines[:-1]))
+            with self.assertRaisesRegex(ValueError, "incomplete shortlist"):
+                four_bit_capture(manifest, path)
