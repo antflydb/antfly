@@ -6017,8 +6017,12 @@ const aggregate_limit = 2 * catalog_limit;
 var metadata_used = std.atomic.Value(usize).init(0);
 
 fn reserveMetadata(counter: *std.atomic.Value(usize), bytes: usize) bool {
+    return reserveWithin(counter, bytes, aggregate_limit);
+}
+
+fn reserveWithin(counter: *std.atomic.Value(usize), bytes: usize, cap: usize) bool {
     var used = counter.load(.acquire);
-    while (bytes <= aggregate_limit - used) {
+    while (bytes <= cap - used) {
         used = counter.cmpxchgWeak(used, used + bytes, .acq_rel, .acquire) orelse return true;
     }
     return false;
@@ -6097,9 +6101,14 @@ fn hasGeneration(segments: []const vector_manifest.Segment, generation: u64) boo
 // page. Retain bounded copies for equality checks and sparse hits for
 // publication. Scratch exhaustion disables sharing, never the checkpoint.
 pub const CheckpointSharing = struct {
+    // Bound retained sample payloads across concurrent builders independently
+    // of serving mappings. Exhaustion only reduces deduplication coverage.
+    const sample_limit = 96 * 1024 * 1024;
+    var sample_bytes = std.atomic.Value(usize).init(0);
     const Row = struct { shard: u32, row: u32 };
     const Hit = struct { at: Row, from: Row };
     alloc: Allocator,
+    budget: *std.atomic.Value(usize) = &sample_bytes,
     samples: std.StringHashMapUnmanaged(Row) = .empty,
     hits: std.ArrayList(Hit) = .empty,
     copied: usize = 0,
@@ -6115,6 +6124,8 @@ pub const CheckpointSharing = struct {
         while (iter.next()) |key| self.alloc.free(key.*);
         self.samples.deinit(self.alloc);
         self.samples = .empty;
+        if (self.copied != 0) _ = self.budget.fetchSub(self.copied, .acq_rel);
+        self.copied = 0;
     }
 
     pub fn deinit(self: *@This()) void {
@@ -6141,8 +6152,9 @@ pub const CheckpointSharing = struct {
         }
         // Sample up to 256 distinct values. Grow the dictionary only
         // when actual byte matches justify more space.
-        const limit = @min(@as(usize, 16384), 256 + self.hits.items.len * 8);
-        if (self.samples.count() >= limit or bytes.len > 8 * 1024 * 1024 - self.copied) return;
+        const limit = @min(@as(usize, 65536), 256 + self.hits.items.len * 8);
+        if (self.samples.count() >= limit or !reserveWithin(self.budget, bytes.len, sample_limit)) return;
+        errdefer _ = self.budget.fetchSub(bytes.len, .acq_rel);
         const owned = try self.alloc.dupe(u8, bytes);
         errdefer self.alloc.free(owned);
         try self.samples.putNoClobber(self.alloc, owned, at);
@@ -9607,6 +9619,31 @@ test "cold mapped vector blocks validate every shard under an aggregate metadata
     try std.testing.expectEqual(aggregate_limit, budget.load(.acquire));
     _ = budget.fetchSub(catalog_limit, .acq_rel);
     try std.testing.expect(reserveMetadata(&budget, catalog_limit));
+
+    // Leave room for one payload across two simultaneous builders.
+    const initial = CheckpointSharing.sample_limit - 4;
+    var scratch = std.atomic.Value(usize).init(initial);
+    const at = CheckpointSharing.Row{ .shard = 0, .row = 0 };
+    for (0..2) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var broken: CheckpointSharing = .{ .alloc = failing.allocator(), .budget = &scratch };
+        defer broken.deinit();
+        try std.testing.expectError(error.OutOfMemory, broken.record(at, "abcd"));
+        try std.testing.expectEqual(initial, scratch.load(.acquire));
+    }
+    {
+        var first: CheckpointSharing = .{ .alloc = std.testing.allocator, .budget = &scratch };
+        defer first.deinit();
+        var second: CheckpointSharing = .{ .alloc = std.testing.allocator, .budget = &scratch };
+        defer second.deinit();
+        try first.record(at, "abcd");
+        try second.record(at, "efgh");
+        try std.testing.expectEqual(0, second.copied);
+        first.releaseSamples();
+        try second.record(.{ .shard = 0, .row = 1 }, "ijkl");
+        try std.testing.expectEqual(4, second.copied);
+    }
+    try std.testing.expectEqual(initial, scratch.load(.acquire));
 
     // No matches means a small dictionary only, with no per-row side table.
     var capture: CheckpointSharing = .{ .alloc = std.testing.allocator };
