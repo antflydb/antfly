@@ -121,7 +121,7 @@ def native_inventory(tmp_path, monkeypatch):
                 if report["wrapping_key_id"] == "catalog-recovery"
                 else "shards"
             )
-            assert command[command.index("--keyring") + 1] == tmp_path / expected
+            assert Path(command[command.index("--keyring") + 1]) == tmp_path / expected
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
 
     monkeypatch.setattr(retention.subprocess, "run", native_scan)
@@ -161,6 +161,103 @@ def test_native_backup_audit_checks_signed_manifest_and_every_afe(
     assert copy["scope"] == "archive_wrapping_keys"
     assert copy["verified_object_count"] == 2
     assert [item["role"] for item in copy["wrappers"]] == ["catalog", "encrypted_shard"]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "exit_code", "reason"),
+    [
+        ("complete", 0, None),
+        ("empty_publish_locks", 0, None),
+        ("omitted_manifest", 2, "incomplete_repository_manifests"),
+        ("omitted_blob", 2, "incomplete_repository_blobs"),
+        ("verified_orphan", 1, None),
+        ("unverified_orphan", 2, "incomplete_repository_blobs"),
+        ("changed_during_verification", 2, "repository_contents_changed"),
+        ("changed_publish_lock", 2, "repository_contents_changed"),
+        ("symlink_blob", 2, "invalid_repository_layout"),
+        ("nonempty_publish_lock", 2, "invalid_repository_layout"),
+    ],
+)
+def test_exhaustive_native_repository_audit_requires_every_retained_member(
+    native_inventory, monkeypatch, capsys, scenario, exit_code, reason
+):
+    inventory, reports, _, scan = native_inventory
+    root = inventory.parent / "repo"
+    extra = b"unreferenced archive ciphertext"
+    digest = hashlib.sha256(extra).hexdigest()
+    blob = root / "blobs" / "sha256" / digest
+    if scenario == "omitted_manifest":
+        (root / "manifests" / digest).write_bytes(extra)
+    if scenario == "symlink_blob":
+        linked = inventory.parent / "linked"
+        linked.write_bytes(extra)
+        blob.symlink_to(linked)
+    if scenario == "empty_publish_locks":
+        for directory in (root / "manifests", blob.parent):
+            (directory / f"{digest}.publish.lock").touch()
+    if scenario == "nonempty_publish_lock":
+        blob.with_name(f"{digest}.publish.lock").write_bytes(extra)
+    if scenario == "changed_publish_lock":
+        blob.with_name(f"{digest}.publish.lock").touch()
+    if scenario in ("omitted_blob", "verified_orphan", "unverified_orphan"):
+        blob.write_bytes(extra)
+    if scenario in ("verified_orphan", "unverified_orphan"):
+        entries = json.loads(inventory.read_text())
+        entries["copies"].append(
+            dict(
+                ref="orphan",
+                format="afe",
+                path=str(blob.relative_to(inventory.parent)),
+                sha256=digest,
+            )
+        )
+        inventory.write_text(json.dumps(entries))
+        if scenario == "verified_orphan":
+            reports[blob] = dict(
+                format="afe",
+                sha256=digest,
+                size_bytes=len(extra),
+                cipher="xchacha20-poly1305",
+                wrapping_key_id="retiring",
+                stream_id="ab" * 16,
+            )
+
+    def verify(command, **kwargs):
+        if scenario == "unverified_orphan" and blob in command:
+            raise subprocess.CalledProcessError(1, command)
+        reply = scan(command, **kwargs)
+        if (
+            scenario == "changed_during_verification"
+            and command[3] == "verify-manifest"
+        ):
+            blob.write_bytes(extra)
+        if scenario == "changed_publish_lock" and command[3] == "verify-manifest":
+            blob.with_name(f"{digest}.publish.lock").write_bytes(extra)
+        return reply
+
+    monkeypatch.setattr(retention.subprocess, "run", verify)
+    assert (
+        retention.main(
+            [
+                *native_audit_args(inventory, "retiring"),
+                "--require-complete-native-repositories",
+            ]
+        )
+        == exit_code
+    )
+    result = json.loads(capsys.readouterr().out)
+    (coverage,) = result["repository_coverage"]
+    assert coverage["path"] == str(root)
+    if reason is None:
+        assert coverage["status"] == "verified"
+        assert coverage["manifest_count"] == 1
+        assert coverage["blob_count"] == (3 if scenario == "verified_orphan" else 2)
+    else:
+        assert coverage["status"] == "unverified"
+        assert coverage["reason"] == reason
+    assert result["copies"][0]["status"] == "verified_other_key"
+    if scenario == "verified_orphan":
+        assert result["copies"][1]["status"] == "requires_key"
 
 
 @pytest.mark.parametrize("failure", ["signature", "digest", "replacement"])

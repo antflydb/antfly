@@ -25,10 +25,12 @@ import select
 import socket
 import ssl
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 import requests
@@ -461,7 +463,107 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 assert json.loads(reply.stdout)["backup_id"] == backup_id
                 return ref, json.loads(encoded)
 
-            ref, _ = publish_signed("signed")
+            ref, signed = publish_signed("signed")
+            if coordinator == "data":
+                digest = ref["manifest_sha256"]
+                copies = [
+                    dict(
+                        ref="signed",
+                        path=str(repository),
+                        format="native_repository",
+                        sha256=digest,
+                        policy=str(policy),
+                        signature_set=str(
+                            repository / "attestations" / "v1" / "1" / digest
+                        ),
+                    )
+                ]
+                orphan_keys = tmp_path / "orphan-keys.json"
+                _write_keyring(orphan_keys, "orphan-only")
+                profiles = tmp_path / "retention-profiles.json"
+                profiles.write_text(
+                    json.dumps({"orphan": {"keyring": orphan_keys.name}})
+                )
+                inventory = tmp_path / "retention.json"
+                script = (
+                    Path(__file__).resolve().parents[3]
+                    / "scripts/verify_retained_backup_keys.py"
+                )
+
+                def audit_repository(exit_code):
+                    inventory.write_text(json.dumps({"version": 1, "copies": copies}))
+                    audit = subprocess.run(
+                        [
+                            sys.executable,
+                            script,
+                            inventory,
+                            "--antfly",
+                            binary,
+                            "--manifest-openssl-library",
+                            library,
+                            "--native-catalog-keyring",
+                            cluster.backup_shard_keyring,
+                            "--archive-keyring",
+                            cluster.backup_shard_keyring,
+                            "--keyring-profiles",
+                            profiles,
+                            "--retiring-key",
+                            "orphan-only",
+                            "--require-complete-native-repositories",
+                        ],
+                        capture_output=True,
+                        timeout=40,
+                    )
+                    if audit.returncode != exit_code:
+                        pytest.fail(audit.stdout.decode() or audit.stderr.decode())
+                    return json.loads(audit.stdout)
+
+                complete = audit_repository(0)
+                assert complete["repository_coverage"][0]["status"] == "verified"
+                shard = next(
+                    entry
+                    for entry in signed["objects"]
+                    if entry["role"] == "encrypted_shard"
+                )
+                staged = tmp_path / "orphan.afe"
+                subprocess.run(
+                    [
+                        binary,
+                        "backup",
+                        "rekey",
+                        "--input",
+                        repository / "blobs" / "sha256" / shard["content_sha256"],
+                        "--out",
+                        staged,
+                        "--keyring",
+                        cluster.backup_shard_keyring,
+                        "--new-keyring",
+                        orphan_keys,
+                    ],
+                    check=True,
+                    capture_output=True,
+                    timeout=25,
+                )
+                orphan_digest = hashlib.sha256(staged.read_bytes()).hexdigest()
+                orphan = repository / "blobs" / "sha256" / orphan_digest
+                staged.rename(orphan)
+                missing = audit_repository(2)
+                assert missing["repository_coverage"][0]["reason"] == (
+                    "incomplete_repository_blobs"
+                )
+                copies.append(
+                    dict(
+                        ref="orphan",
+                        path=str(orphan),
+                        format="afe",
+                        sha256=orphan_digest,
+                        recovery_profile="orphan",
+                    )
+                )
+                accounted = audit_repository(1)
+                assert accounted["repository_coverage"][0]["status"] == "verified"
+                assert accounted["copies"][1]["status"] == "requires_key"
+                orphan.unlink()
 
             cutover_started = None
             if coordinator == "metadata":

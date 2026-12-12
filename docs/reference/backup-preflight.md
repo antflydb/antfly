@@ -170,6 +170,18 @@ audit can reuse its verification under the same unchanged keyring. This
 checks archive wrappers. Use an actual restore to qualify the table data
 and any field keys inside the archive.
 
+For a full local repository retirement check, stage an immutable copy of the
+repository and pass `--require-complete-native-repositories`. Include every
+retained manifest under `manifests/` as a `native_repository` entry. Every
+file under `blobs/sha256/` must be covered by an authenticated manifest or by
+an independently verified `afe` entry. For an unreferenced encrypted blob,
+use its exact repository path and trusted SHA-256 digest in that entry. Use
+the same repository path spelling for the manifest and standalone blob
+entries. The `repository_coverage` report records coverage separately
+from matching keys and ciphers. Empty repository publication locks
+are permitted. An omitted member, unexpected file type, or change to
+the repository inventory during verification returns exit 2.
+
 To audit copies across repository rotations, set `recovery_profile` on each
 copy that needs its own credentials. Keep `signature_set` in the inventory and
 put `policy`, `catalog_keyring` and `shard_keyring` in the named profile in

@@ -577,6 +577,7 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
             entry = {
                 "path": obj["logical_path"],
                 "role": obj["role"],
+                "content_sha256": digest,
                 "wrapping_key_id": key,
                 "stream_id": stream,
             }
@@ -1605,6 +1606,99 @@ def mark_unverified(result, reason):
     result.update(identity, status="unverified", reason=reason)
 
 
+def native_repository_members(root):
+    """Snapshot the flat manifest and blob namespaces of a local repository."""
+    manifests = root / "manifests"
+    blobs = root / "blobs" / "sha256"
+    observed = []
+    for path in (root, manifests, blobs.parent, blobs):
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("expected physical repository directories")
+        observed.append((path, file_generation(info)))
+
+    def digests(path):
+        entries = set()
+        for member in path.iterdir():
+            info = member.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("unexpected repository member")
+            if info.st_size == 0 and re.fullmatch(
+                r"[0-9a-f]{64}\.publish\.lock", member.name
+            ):
+                observed.append((member, file_generation(info)))
+                continue
+            if not re.fullmatch("[0-9a-f]{64}", member.name):
+                raise ValueError("unexpected repository member")
+            entries.add(member.name)
+        return entries
+
+    return digests(manifests), digests(blobs), observed
+
+
+def reconcile_native_repositories(
+    repositories, snapshots, copies, results, inventory_dir
+):
+    by_ref = {result["ref"]: result for result in results}
+    standalone_blobs = {}
+    for copy, result in zip(copies, results, strict=True):
+        if (
+            copy["format"] == "afe"
+            and "disposition" not in copy
+            and result["status"] != "unverified"
+        ):
+            path = (inventory_dir / copy["path"]).absolute()
+            if path.name == copy["sha256"]:
+                standalone_blobs.setdefault(path.parent, set()).add(path.name)
+
+    coverage = []
+    for root, entries in repositories.items():
+        report = {"path": str(root)}
+        coverage.append(report)
+        snapshot = snapshots[root]
+        if snapshot is None:
+            report.update(status="unverified", reason="invalid_repository_layout")
+            continue
+        manifests, blobs, observed = snapshot
+        try:
+            stable = current_generations(observed)
+        except OSError:
+            stable = False
+        if not stable:
+            report.update(status="unverified", reason="repository_contents_changed")
+            continue
+        declared = {copy["sha256"] for copy in entries if "disposition" not in copy}
+        report.update(manifest_count=len(manifests), blob_count=len(blobs))
+        if manifests != declared:
+            report.update(
+                status="unverified",
+                reason="incomplete_repository_manifests",
+                unlisted_manifest_count=len(manifests - declared),
+                missing_manifest_count=len(declared - manifests),
+            )
+            continue
+        checked = [by_ref[copy["ref"]] for copy in entries]
+        if any(result["status"] == "unverified" for result in checked):
+            report.update(status="unverified", reason="unverified_repository_manifest")
+            continue
+        covered = {
+            wrapper["content_sha256"]
+            for result in checked
+            for wrapper in result.get("wrappers", ())
+        }
+        covered.update(standalone_blobs.get(root / "blobs" / "sha256", ()))
+        if blobs != covered:
+            report.update(
+                status="unverified",
+                reason="incomplete_repository_blobs",
+                unlisted_blob_count=len(blobs - covered),
+                missing_blob_count=len(covered - blobs),
+            )
+        else:
+            report["status"] = "verified"
+    return coverage
+
+
 def reconcile_index_control_members(copies, results):
     linked = {}
     for copy, result in zip(copies, results, strict=True):
@@ -1766,6 +1860,11 @@ def main(argv=None):
     parser.add_argument(
         "--max-expanded-bytes", type=int, help="per-copy native expansion limit"
     )
+    parser.add_argument(
+        "--require-complete-native-repositories",
+        action="store_true",
+        help="require evidence for every manifest and blob in each listed local repository",
+    )
     args = parser.parse_args(argv)
     if any(
         limit is not None and limit <= 0
@@ -1784,6 +1883,20 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         print(f"Invalid retention inventory ({exc})", file=sys.stderr)
         return 2
+    repositories = {}
+    repository_snapshots = {}
+    if args.require_complete_native_repositories:
+        for copy in copies:
+            if copy["format"] == "native_repository":
+                root = (args.inventory.parent / copy["path"]).absolute()
+                repositories.setdefault(root, []).append(copy)
+        if not repositories:
+            parser.error("repository coverage requires a native_repository entry")
+        for root in repositories:
+            try:
+                repository_snapshots[root] = native_repository_members(root)
+            except (OSError, ValueError):
+                repository_snapshots[root] = None
     records_path = args.destruction_records
     args.destruction_records = {}
     if records_path is not None:
@@ -1854,6 +1967,13 @@ def main(argv=None):
 
     statuses = {r["status"] for r in results}
     report = {"inventory_sha256": hashlib.sha256(raw).hexdigest(), "copies": results}
+    if args.require_complete_native_repositories:
+        coverage = reconcile_native_repositories(
+            repositories, repository_snapshots, copies, results, args.inventory.parent
+        )
+        report["repository_coverage"] = coverage
+        if any(root["status"] == "unverified" for root in coverage):
+            statuses.add("unverified")
     if records_path is not None:
         report["destruction_records_sha256"] = records_digest
     if len(retiring_keys) == 1:

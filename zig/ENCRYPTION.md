@@ -65,9 +65,9 @@ connection and verified that new writes survived a reopen.
 [Embedded conformance cases](../py/packages/embedded/tests/test_conformance.py) · [Go C ABI smoke test](../go/pkg/embedded/lite_cgo_test.go)
 
 The stripped macOS arm64 CLI `7ab67bf089f5` passed both Lite cipher and
-restore cases after adopting the shared staging code. The standalone
-server cases for that build could not start because the host fell below
-the disk admission threshold.
+restore cases after adopting the shared staging code. The same binary
+passed both scratchless standalone server recovery cases in 7.26 seconds
+after the host recovered enough disk space.
 
 A local macOS arm64 debug run used 512 documents with 32 KiB of seeded random
 data per document, encoded as base64 in JSON. Four alternating trials per
@@ -5115,3 +5115,11 @@ Raft history requires a separate migration.
 4. **Selective fields and compatibility.** Test the same protected value through SQL and document reads, patches, bulk writes and exports. Exercise queries and derived artifacts under roles with different grants. Qualify any PostgreSQL-compatible functions against PostgreSQL itself before exposing them under those names.
 5. **Post-quantum migration.** Prioritize links that carry data or recovery material that must stay confidential for years. Record the negotiated key exchange on API, SQL, Raft, standby, object-storage and KMS connections. Verify that each endpoint configured to require ML-KEM rejects classical-only key exchange. For endpoints that require ML-DSA, verify rejection of classical server identities and retired issuers after rotation. Exercise key wrapping and recovery with the deployed service identities. Test durable-signature rotation across supported upgrade and restore versions, including proofs retained in backups. Record provider- or client-dependent evidence for each deployed path before claiming end-to-end coverage.
 6. **Long-lived archive algorithm retirement.** Record the authenticated suite and key generation for each retained copy and the policy that authorizes its recovery. Disable a suite for new writes and prove that signer or KMS outages, an older writer, and a restored configuration cannot reactivate it. Cold-restore an eligible historical copy under explicit recovery policy. Independently remove or invalidate each required manifest signature and verify that recovery fails before publication. For a future multi-KEM recipient profile that claims protection after either component fails, require independent interoperability evidence and prove that access to either component's shared secret alone cannot recover the archive key. Repeat the drill after replacing the withdrawn suite and measure time to make the first replacement backup recoverable. [Cryptographic agility guidance](https://www.ncsc.gov.uk/blogs/cryptographic-agility-part-of-your-pqc-migration) · [Soghoian's analysis](https://soghoian.net/blog/internet-needs-new-locks/)
+
+The stripped macOS arm64 CLI `7ab67bf089f5` qualified the exhaustive
+retirement inventory for a local native backup repository. Independent
+ML-DSA-87 and SLH-DSA-SHA2-256s signatures authenticated the retained
+manifest. Adding an encrypted blob outside that manifest blocked the audit
+until the blob had its own verified inventory entry. That entry still
+required the retiring wrapping key, so the audit refused retirement.
+[Retirement audit runbook](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
