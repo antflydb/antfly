@@ -100,6 +100,7 @@ pub const RetainedBlock = struct {
         directory: ?RetainedBlock = null,
         image: []const u8 = &.{},
         representatives: []const u8 = &.{},
+        metadata_charge: usize = 0,
     };
 
     fn init(alloc: Allocator, payload: Payload) !RetainedBlock {
@@ -155,6 +156,10 @@ pub const RetainedBlock = struct {
         self.* = undefined;
         if (shared.refs.fetchSub(1, .acq_rel) != 1) return;
         if (shared.directory) |*pinned| pinned.deinit(shared.alloc);
+        const metadata_charge = shared.metadata_charge;
+        defer if (metadata_charge != 0) {
+            _ = metadata_used.fetchSub(metadata_charge, .acq_rel);
+        };
         switch (shared.payload) {
             .mapped => |mapped| {
                 if (comptime builtin.os.tag == .freestanding) {
@@ -2897,6 +2902,17 @@ pub const Opened = struct {
         cancellation: CancellationToken,
         output_cache_intent: lsm_backend.storage_io.AtomicWriteCacheIntent,
     ) !?StagedBaseBuild {
+        return self.stageBaseCapturing(target_shard_count, spool_buffer_bytes, cancellation, output_cache_intent, null);
+    }
+
+    pub fn stageBaseCapturing(
+        self: *Opened,
+        target_shard_count: u32,
+        spool_buffer_bytes: usize,
+        cancellation: CancellationToken,
+        output_cache_intent: lsm_backend.storage_io.AtomicWriteCacheIntent,
+        capture: ?*CheckpointSharing,
+    ) !?StagedBaseBuild {
         const manifest = self.store.manifest orelse return error.MissingVectorBlockManifest;
         if (target_shard_count == 0 or target_shard_count > vector_manifest.max_shards or
             !std.math.isPowerOfTwo(target_shard_count) or spool_buffer_bytes == 0)
@@ -2905,7 +2921,7 @@ pub const Opened = struct {
         }
         try cancellation.check();
         if (target_shard_count != manifest.shard_count) {
-            return try self.stageDeltasToReshardedBase(target_shard_count, spool_buffer_bytes, cancellation, output_cache_intent);
+            return try self.stageDeltasToReshardedBase(target_shard_count, spool_buffer_bytes, cancellation, output_cache_intent, capture);
         }
         const shard_count: usize = @intCast(manifest.shard_count);
         if (!self.store.wal_has_mutations and manifest.segments.len == baseSegmentCount(manifest)) return null;
@@ -2960,6 +2976,7 @@ pub const Opened = struct {
                     .wal_vector => try latest.appendTo(&output.writer.page, self.store.alloc, &scratch),
                     .block_vector, .tombstone => try latest.appendLiveBlockVectorTo(&output.writer.page, encoding),
                 }
+                if (capture) |c| if (latest.isLive()) c.observe(&output.writer, latest.dimensions());
                 try output.flushIfNeeded();
             }
             staged[staged_count] = try output.finishWithCancellation(cancellation);
@@ -2989,6 +3006,7 @@ pub const Opened = struct {
         spool_buffer_bytes: usize,
         cancellation: CancellationToken,
         output_cache_intent: lsm_backend.storage_io.AtomicWriteCacheIntent,
+        capture: ?*CheckpointSharing,
     ) !StagedBaseBuild {
         const manifest = self.store.manifest orelse return error.MissingVectorBlockManifest;
         if (builtin.is_test) _ = test_native_base_build_attempts.fetchAdd(1, .monotonic);
@@ -3224,6 +3242,7 @@ pub const Opened = struct {
                         entry.quantization,
                     );
                 }
+                if (capture) |c| c.observe(&output.writer, entry.dims);
                 try output.flushIfNeeded();
             }
             staged[staged_count] = try output.finishWithCancellation(cancellation);
@@ -3267,6 +3286,10 @@ pub const Opened = struct {
     }
 
     pub fn stageWalToDeltaWithPolicy(self: *Opened, force: bool, append_only: bool) !?StagedWalCheckpoint {
+        return self.stageWalCapturing(force, append_only, null);
+    }
+
+    pub fn stageWalCapturing(self: *Opened, force: bool, append_only: bool, capture: ?*CheckpointSharing) !?StagedWalCheckpoint {
         if (!self.store.wal_has_mutations) return null;
         var bounded = false;
         if (!append_only) if (self.store.manifest) |manifest| {
@@ -3283,10 +3306,14 @@ pub const Opened = struct {
             bounded = checkpointNeedsBound(delta_bytes, self.store.wal_committed_bytes, generations, limit);
         };
         const tiered = bounded or @import("dense_perf_experiments.zig").enabled("ANTFLY_SOURCE_VECTOR_TIERED_CHECKPOINT");
-        return self.stageWalToDeltaWithTiers(force, append_only, tiered);
+        return self.stageWalWithTiersCapturing(force, append_only, tiered, capture);
     }
 
     fn stageWalToDeltaWithTiers(self: *Opened, force: bool, append_only: bool, tiered: bool) !?StagedWalCheckpoint {
+        return self.stageWalWithTiersCapturing(force, append_only, tiered, null);
+    }
+
+    fn stageWalWithTiersCapturing(self: *Opened, force: bool, append_only: bool, tiered: bool, capture: ?*CheckpointSharing) !?StagedWalCheckpoint {
         if (!self.store.wal_has_mutations) return null;
         if (!force and !self.store.shouldCheckpointWal()) return null;
         const manifest = self.store.manifest orelse return error.MissingVectorBlockManifest;
@@ -3361,6 +3388,7 @@ pub const Opened = struct {
                 // A partial merge must keep tombstones against the base and
                 // unselected runs. Compatible values keep their encoded bytes.
                 try latest.appendTo(&output.writer.page, self.store.alloc, &scratch);
+                if (capture) |c| if (latest.isLive()) c.observe(&output.writer, latest.dimensions());
                 try output.flushIfNeeded();
             }
             const encoded = if (profile) clock() else 0;
@@ -5983,9 +6011,21 @@ pub fn validateStagedBlock(store: *const Store, staged: StagedBlock) !ValidatedB
 // Missing, partial and relocated generations use the native validation path.
 const image_limit = 16 * 1024 * 1024;
 const catalog_limit = 192 * 1024 * 1024;
+// Count the full image once per mapping, including retired generations
+// pinned by readers. A denied reservation uses native block validation.
+const aggregate_limit = 2 * catalog_limit;
+var metadata_used = std.atomic.Value(usize).init(0);
+
+fn reserveMetadata(counter: *std.atomic.Value(usize), bytes: usize) bool {
+    var used = counter.load(.acquire);
+    while (bytes <= aggregate_limit - used) {
+        used = counter.cmpxchgWeak(used, used + bytes, .acq_rel, .acquire) orelse return true;
+    }
+    return false;
+}
 const image_magic = "AFVMETA1";
 const sharing_magic = "AFVMETA2";
-threadlocal var test_share_payloads: bool = false;
+pub threadlocal var test_share_payloads: bool = false;
 
 fn sharingEnabled() bool {
     return (builtin.is_test and test_share_payloads) or @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SOURCE_SHARING");
@@ -6053,19 +6093,109 @@ fn hasGeneration(segments: []const vector_manifest.Segment, generation: u64) boo
     return false;
 }
 
+// One ephemeral collector per checkpoint. Borrow only the current writer
+// page. Retain bounded copies for equality checks and sparse hits for
+// publication. Scratch exhaustion disables sharing, never the checkpoint.
+pub const CheckpointSharing = struct {
+    const Row = struct { shard: u32, row: u32 };
+    const Hit = struct { at: Row, from: Row };
+    alloc: Allocator,
+    samples: std.StringHashMapUnmanaged(Row) = .empty,
+    hits: std.ArrayList(Hit) = .empty,
+    copied: usize = 0,
+    live: usize = 0,
+    disabled: bool = false,
+
+    pub fn init(alloc: Allocator) ?CheckpointSharing {
+        return if (metadataEnabled() and sharingEnabled()) .{ .alloc = alloc } else null;
+    }
+
+    pub fn releaseSamples(self: *@This()) void {
+        var iter = self.samples.keyIterator();
+        while (iter.next()) |key| self.alloc.free(key.*);
+        self.samples.deinit(self.alloc);
+        self.samples = .empty;
+    }
+
+    pub fn deinit(self: *@This()) void {
+        self.releaseSamples();
+        self.hits.deinit(self.alloc);
+    }
+
+    fn observe(self: *@This(), writer: *const vector_block.StreamingWriter, dims: u32) void {
+        if (self.disabled or writer.page.encoding != .float32) return;
+        const bytes = writer.page.vector_data.items;
+        const n = @as(usize, dims) * 4;
+        const index = writer.count + writer.page.count - 1;
+        if (index >= std.math.maxInt(u32) or n == 0 or n > bytes.len) return;
+        self.record(.{ .shard = writer.page.shard_id, .row = @intCast(index) }, bytes[bytes.len - n ..]) catch {
+            self.disabled = true;
+        };
+    }
+
+    fn record(self: *@This(), at: Row, bytes: []const u8) !void {
+        self.live += 1;
+        if (self.samples.get(bytes)) |from| {
+            if (self.hits.items.len < 131072) try self.hits.append(self.alloc, .{ .at = at, .from = from });
+            return;
+        }
+        // Sample up to 256 distinct values. Grow the dictionary only
+        // when actual byte matches justify more space.
+        const limit = @min(@as(usize, 16384), 256 + self.hits.items.len * 8);
+        if (self.samples.count() >= limit or bytes.len > 8 * 1024 * 1024 - self.copied) return;
+        const owned = try self.alloc.dupe(u8, bytes);
+        errdefer self.alloc.free(owned);
+        try self.samples.putNoClobber(self.alloc, owned, at);
+        self.copied += bytes.len;
+    }
+
+    fn useful(self: *const @This()) bool {
+        return !self.disabled and self.hits.items.len > 0 and self.hits.items.len * 64 >= self.live;
+    }
+
+    fn append(self: *const @This(), cursor: *usize, alloc: Allocator, out: *std.ArrayList(u8), reader: vector_block.Reader) !void {
+        const hits = self.hits.items;
+        if (cursor.* == hits.len or hits[cursor.*].at.shard != reader.shard_id) return;
+        const start = out.items.len;
+        if (reader.count > (image_limit - 32 - start) / 8) return error.MetadataTooLarge;
+        try out.appendNTimes(alloc, 0, reader.count * 8);
+        while (cursor.* < hits.len and hits[cursor.*].at.shard == reader.shard_id) : (cursor.* += 1) {
+            const hit = hits[cursor.*];
+            if (hit.at.row >= reader.count) return error.InvalidVectorReference;
+            const dst = out.items[start + @as(usize, hit.at.row) * 8 ..][0..8];
+            std.mem.writeInt(u32, dst[0..4], hit.from.shard, .little);
+            std.mem.writeInt(u32, dst[4..8], hit.from.row + 1, .little);
+        }
+    }
+};
+
+pub fn cacheCheckpoint(store: *const Store, validated: []const ValidatedBlock, capture: ?*const CheckpointSharing) !void {
+    if (validated.len == 0 or !store.storage.vtable.direct_immutable_mapping) return;
+    if (capture) |c| if (c.useful()) {
+        writeMetadata(store, validated, true, c) catch |err| switch (err) {
+            error.MetadataTooLarge => return writeMetadata(store, validated, false, null),
+            else => return err,
+        };
+        return;
+    };
+    return writeMetadata(store, validated, false, null);
+}
+
+// Offline retrofit only. Live checkpoints must never rescan cold payloads.
 pub fn cacheValidatedGeneration(store: *const Store, validated: []const ValidatedBlock) !void {
     if (validated.len == 0 or !store.storage.vtable.direct_immutable_mapping) return;
     if (sharingEnabled()) {
-        writeMetadata(store, validated, true) catch |err| switch (err) {
-            error.MetadataTooLarge => return writeMetadata(store, validated, false),
+        writeMetadata(store, validated, true, null) catch |err| switch (err) {
+            error.MetadataTooLarge => return writeMetadata(store, validated, false, null),
             else => return err,
         };
         return;
     }
-    return writeMetadata(store, validated, false);
+    return writeMetadata(store, validated, false, null);
 }
 
-fn writeMetadata(store: *const Store, validated: []const ValidatedBlock, sharing: bool) !void {
+fn writeMetadata(store: *const Store, validated: []const ValidatedBlock, sharing: bool, capture: ?*const CheckpointSharing) !void {
+    var cursor: usize = 0;
     const generation = validated[0].reader.generation;
     var builder: PayloadBuilder = .{};
     defer builder.seen.deinit(store.alloc);
@@ -6083,12 +6213,15 @@ fn writeMetadata(store: *const Store, validated: []const ValidatedBlock, sharing
         std.mem.writeInt(u32, out.items[pos + 32 ..][0..4], item.reader.shard_id, .little);
         const end = out.items.len;
         if (sharing) {
-            try builder.append(store.alloc, &out, validated, index);
+            if (capture) |c| {
+                try c.append(&cursor, store.alloc, &out, item.reader);
+            } else try builder.append(store.alloc, &out, validated, index);
             std.mem.writeInt(u32, out.items[pos + 40 ..][0..4], @intCast(out.items.len - end), .little);
         }
         std.mem.writeInt(u32, out.items[pos + 36 ..][0..4], @intCast(out.items.len - pos - frame_size - @as(usize, if (sharing) 4 else 0)), .little);
     }
     var digest: [32]u8 = undefined;
+    if (capture) |c| if (cursor != c.hits.items.len) return error.InvalidVectorReference;
     image_hash.hash(out.items, &digest, .{});
     try out.appendSlice(store.alloc, &digest);
     const path = try metadataPath(store, generation);
@@ -6136,6 +6269,8 @@ fn attachGeneration(store: *Store, segments: []const vector_manifest.Segment, bl
     const bytes = mapping.bytes;
     if (bytes.len > @min(budget, image_limit) or bytes.len < image_magic.len + 32) return 0;
 
+    if (!reserveMetadata(&metadata_used, bytes.len)) return 0;
+    pinned.shared.metadata_charge = bytes.len;
     const body = bytes[0 .. bytes.len - 32];
     // The digest consumes every byte. Avoid triggering a mapped fault on
     // the first page before the sequential reads have populated the cache.
@@ -8992,7 +9127,8 @@ test "retained split matrix native lookup benchmark" {
     var refs = try Store.openReadOnlyWithBlocks(alloc, disk.storage(), refs_path);
     defer refs.deinit();
     const prefetch_mode = if (std.c.getenv("ANTFLY_BENCH_SPLIT_PREFETCH")) |raw| std.mem.span(raw) else "";
-    const checkpoint_series = std.mem.eql(u8, prefetch_mode, "checkpoint_series");
+    const writer_series = std.mem.eql(u8, prefetch_mode, "writer_series");
+    const checkpoint_series = writer_series or std.mem.eql(u8, prefetch_mode, "checkpoint_series");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const prepared = if (checkpoint_series) try tmp.dir.realPathFileAlloc(io, ".", alloc) else null;
@@ -9025,7 +9161,27 @@ test "retained split matrix native lookup benchmark" {
                 if (block.exclusiveMappedPages()) |mapping| @import("benchmark_payload_aliases.zig").prepareScan(mapping);
                 try batch.append(alloc, .{ .reader = original.readers[i], .block = block });
             }
-            try cacheValidatedGeneration(&destination, batch.items);
+            if (writer_series) {
+                // Feed the same bounded collector in physical writer order.
+                // This offline scan estimates coverage only. Measure live
+                // checkpoint overhead using the incremental WAL fixture.
+                var capture: CheckpointSharing = .{ .alloc = alloc };
+                defer capture.deinit();
+                for (batch.items) |item| {
+                    const block_reader = item.reader;
+                    if (block_reader.encoding != .float32) continue;
+                    for (0..block_reader.count) |row| {
+                        const found = try block_reader.locationAt(row);
+                        if (found != .vector) continue;
+                        const loc = found.vector;
+                        const bytes = block_reader.data[loc.vector_offset..][0..loc.vector_len];
+                        _ = try loc.projectionValueFromPayload(bytes);
+                        try capture.record(.{ .shard = block_reader.shard_id, .row = @intCast(row) }, bytes);
+                    }
+                }
+                capture.releaseSamples();
+                try cacheCheckpoint(&destination, batch.items, &capture);
+            } else try cacheValidatedGeneration(&destination, batch.items);
             const image = try metadataPath(&destination, gen);
             defer alloc.free(image);
             size += try storage.fileSize(image);
@@ -9441,4 +9597,32 @@ test "retained split matrix native lookup benchmark compact source reopen" {
             if (!warm and after.reads == initial.reads) return error.ExpectedColdRead;
         }
     }
+}
+
+test "cold mapped vector blocks validate every shard under an aggregate metadata cap" {
+    var budget = std.atomic.Value(usize).init(0);
+    try std.testing.expect(reserveMetadata(&budget, catalog_limit));
+    try std.testing.expect(reserveMetadata(&budget, catalog_limit));
+    try std.testing.expect(!reserveMetadata(&budget, 1));
+    try std.testing.expectEqual(aggregate_limit, budget.load(.acquire));
+    _ = budget.fetchSub(catalog_limit, .acq_rel);
+    try std.testing.expect(reserveMetadata(&budget, catalog_limit));
+
+    // No matches means a small dictionary only, with no per-row side table.
+    var capture: CheckpointSharing = .{ .alloc = std.testing.allocator };
+    defer capture.deinit();
+    for (0..1024) |row| {
+        var key: [4]u8 = undefined;
+        std.mem.writeInt(u32, &key, @intCast(row), .little);
+        try capture.record(.{ .shard = 0, .row = @intCast(row) }, &key);
+    }
+    try std.testing.expectEqual(256, capture.samples.count());
+    try std.testing.expect(!capture.useful());
+    for (0..16) |row| try capture.record(.{ .shard = 1, .row = @intCast(row) }, &.{ 0, 0, 0, 0 });
+    try std.testing.expect(!capture.useful());
+    try capture.record(.{ .shard = 1, .row = 16 }, &.{ 0, 0, 0, 0 });
+    try std.testing.expect(capture.useful());
+    capture.releaseSamples();
+    try std.testing.expectEqual(0, capture.samples.count());
+    try std.testing.expectEqual(17, capture.hits.items.len);
 }

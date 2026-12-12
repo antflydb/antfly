@@ -2589,6 +2589,9 @@ pub const Store = struct {
                 return;
             };
         };
+        var sharing = native.CheckpointSharing.init(self.alloc);
+        defer if (sharing) |*c| c.deinit();
+        const capture = if (sharing) |*c| c else null;
         var base_build: ?native.StagedBaseBuild = null;
         defer if (base_build) |*build| build.deinit();
         var wal_build: ?native.StagedWalCheckpoint = null;
@@ -2604,13 +2607,14 @@ pub const Store = struct {
             // Searches resolve exact vectors from this base as soon as it is published.
             // Let the kernel reclaim online output under normal memory pressure.
             traceCheckpointStage(trace_id, "stage_base");
-            base_build = try input.stageDeltasToBaseWithCacheIntent(shards, 1024 * 1024, cancellation, if (online) .cached_sequential else .cold_sequential);
+            base_build = try input.stageBaseCapturing(shards, 1024 * 1024, cancellation, if (online) .cached_sequential else .cold_sequential, capture);
             if (base_build == null) return;
         } else {
             traceCheckpointStage(trace_id, "stage_wal");
-            wal_build = try input.stageWalToDeltaWithPolicy(true, self.append_only);
+            wal_build = try input.stageWalCapturing(true, self.append_only, capture);
             if (wal_build == null) return;
         }
+        if (capture) |c| c.releaseSamples();
         // The staged files are immutable. Check their contents before closing
         // write admission. Publication below still binds the current WAL suffix
         // and verifies each descriptor against its retained reader.
@@ -2700,7 +2704,7 @@ pub const Store = struct {
         // optional cache is installed. A failed cache write never changes
         // the outcome of an already durable checkpoint.
         if (native.metadataEnabled() and !stage.cancelled())
-            native.cacheValidatedGeneration(&input.store, validated) catch {};
+            native.cacheCheckpoint(&input.store, validated, capture) catch {};
         if (experimentEnabled("ANTFLY_BENCH_METRICS")) std.log.info("antfly_bench_source_checkpoint base={any} stage_ns={d} prepare_ns={d} commit_ns={d}", .{
             base_shards != null, staged_at -| started, prepared_at -| staged_at, committed_at -| prepared_at,
         });
@@ -8514,5 +8518,88 @@ test "source vector payloads published readers and WAL suffix progress during me
         const early = try Store.resolveFrom(&recovered.opened, alloc, "early", item.reference);
         defer alloc.free(early);
         try std.testing.expectEqualSlices(u8, item.artifact, early);
+    }
+}
+
+// Exercise a real incremental delta with a source WAL, metadata publication,
+// close and verified reopen. Only the checkpoint is in the timed interval.
+fn measureSharingCheckpoint(alloc: Allocator, rows: usize, repeated: bool, sharing: bool, measure: bool) !void {
+    var directory = try @import("../common/test_directory.zig").TestDirectory.init("incremental-payload-sharing");
+    defer directory.cleanup();
+    var disk = try lsm.NativeStorage.init(alloc, .threaded);
+    defer disk.deinit();
+    native.test_use_metadata = true;
+    native.test_share_payloads = sharing;
+    defer {
+        native.test_use_metadata = false;
+        native.test_share_payloads = false;
+    }
+    const batch = try alloc.alloc(payload.Prepared, rows);
+    defer alloc.free(batch);
+    var count: usize = 0;
+    defer for (batch[0..count]) |item| alloc.free(item.artifact);
+    var coords: [768]f32 = @splat(0.5);
+    for (batch, 0..) |*item, i| {
+        coords[0] = @floatFromInt(if (repeated) i % 64 else i);
+        const artifact = try codec.encodeDenseEmbeddingAlloc(alloc, i + 1, &coords);
+        item.* = .{ .artifact = artifact, .reference = try payload.Reference.forArtifact("checkpoint", artifact) };
+        count += 1;
+    }
+    const Device = @import("benchmark_device_io.zig").Device;
+    {
+        var source = try Store.open(alloc, disk.storage(), directory.path(), false);
+        defer source.deinit();
+        source.append_only = true;
+        source.background_checkpoint = false;
+        var pos: usize = 0;
+        while (pos < rows) : (pos += 128) try Store.prepare(&source, batch[pos..][0..128]);
+        try std.testing.expect(source.opened.store.wal_has_mutations);
+        const before = if (measure) try Device.baseline() else null;
+        const start = time.monotonicNs();
+        try source.checkpointOnline();
+        const elapsed = time.monotonicNs() - start;
+        const after = if (measure) try Device.sample() else null;
+        try std.testing.expect(!source.opened.store.wal_has_mutations);
+        const path = try std.fmt.allocPrint(alloc, "{s}/metadata-{d}.afvmeta", .{ directory.path(), source.opened.store.manifest.?.latest_generation });
+        defer alloc.free(path);
+        const image_size = try disk.storage().fileSize(path);
+        if (measure) {
+            const io = before orelse return error.MissingBenchmarkDevice;
+            const end = after orelse return error.MissingBenchmarkDevice;
+            std.debug.print("INCREMENTAL_CHECKPOINT rows={} repeated={} sharing={} ns={} block_bytes={} image_bytes={} reads={} bytes={}\n", .{ rows, repeated, sharing, elapsed, source.stats.checkpoint_bytes_written, image_size, end.reads - io.reads, end.bytes - io.bytes });
+        }
+    }
+    var recovered = try Store.open(alloc, disk.storage(), directory.path(), true);
+    defer recovered.deinit();
+    var mapped: usize = 0;
+    var redirected: usize = 0;
+    for (recovered.opened.blocks, recovered.opened.readers) |block, reader| {
+        try std.testing.expect(reader.compact.len > 0);
+        mapped += reader.count;
+        const slots = block.shared.representatives;
+        if (!sharing or !repeated) try std.testing.expectEqual(0, slots.len);
+        for (0..slots.len / 8) |row| {
+            const slot = slots[row * 8 ..][0..8];
+            if (std.mem.readInt(u32, slot[4..8], .little) != 0) redirected += 1;
+        }
+    }
+    try std.testing.expectEqual(rows, mapped);
+    try std.testing.expectEqual(if (sharing and repeated) rows - 64 else 0, redirected);
+    for (batch) |item| {
+        const actual = try Store.resolveFrom(&recovered.opened, alloc, "checkpoint", item.reference);
+        defer alloc.free(actual);
+        try std.testing.expectEqualSlices(u8, item.artifact, actual);
+    }
+}
+
+test "source vector payloads published readers and WAL suffix progress with streaming payload sharing" {
+    if (@import("builtin").os.tag != .linux and (@import("builtin").os.tag != .macos or !@import("builtin").link_libc)) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |repeated| try measureSharingCheckpoint(std.testing.allocator, 512, repeated, true, false);
+}
+
+test "source checkpoint foreground write latency benchmark incremental payload sharing" {
+    if (@import("builtin").os.tag != .linux or !@import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_INCREMENTAL_SHARING")) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |repeated| {
+        for ([_]bool{ false, true, true, false }) |sharing| try measureSharingCheckpoint(std.heap.smp_allocator, 8192, repeated, sharing, true);
     }
 }
