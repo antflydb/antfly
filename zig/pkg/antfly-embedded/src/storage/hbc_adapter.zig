@@ -18918,11 +18918,12 @@ pub const HBCIndex = struct {
 
     pub fn adviseNativeLeafProbe(self: *HBCIndex, txn: anytype, probe: vectorindex_search_types.FlatCentroidProbe) @import("antfly_vectorindex").quantized_directory.ReadHint {
         _ = self;
-        if (probe.adjacent_span.before == 0 and probe.adjacent_span.after == 0) return .{};
+        if ((!builtin.is_test or !probe.shared_hint) and probe.adjacent_span.before == 0 and probe.adjacent_span.after == 0) return .{};
         const handle = probe.native_scan_handle orelse return .{};
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return .{};
         if (handle.generation != @as(*const anyopaque, generation)) return .{};
         const directory: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
+        if (builtin.is_test and probe.shared_hint) return directory.benchmark_hints.advise(std.testing.io, directory, handle.entry_index);
         return directory.adviseAdjacent(handle.entry_index, probe.adjacent_span);
     }
 
@@ -19876,6 +19877,10 @@ pub const HBCIndex = struct {
     }
 
     pub const SearchAdmissionLease = struct {
+        posting_hints: if (builtin.is_test) ?struct {
+            registration: *vectorindex_quantized_directory.WavePostingHints.Registration,
+            pinned: *ExperimentalPostingReadGeneration,
+        } else void = if (builtin.is_test) null else {},
         bandwidth: resource_manager_mod.DenseSearchAdmissionLease = .{},
         rerank: resource_manager_mod.DenseWorkAdmission.Queue.Lease = .{},
         driver: resource_manager_mod.DenseWorkAdmission.Queue.Lease = .{},
@@ -19908,6 +19913,10 @@ pub const HBCIndex = struct {
         }
 
         fn release(self: *@This()) void {
+            if (builtin.is_test) if (self.posting_hints) |hints| {
+                hints.registration.retire(std.testing.io);
+                hints.pinned.release();
+            };
             if (self.generation) |generation| generation.release();
             self.bandwidth.release();
             self.rerank.release();
@@ -20153,6 +20162,7 @@ pub const HBCIndex = struct {
         filtered: bool,
         lease: *SearchAdmissionLease,
     ) !u64 {
+        if (builtin.is_test) probe.shared_hint = false;
         probe.adjacent_span = .{};
         probe.native_scan_handle = try generation.resolveLeafScanHandle(probe.posting_id);
         probe.native_scan_resolved = true;
@@ -20292,7 +20302,7 @@ pub const HBCIndex = struct {
         return experimentalPostingGenerationFromTxn(txn);
     }
 
-    fn planAdjacentLeafReads(self: *HBCIndex, generation: *ExperimentalPostingReadGeneration, probes: []vectorindex_search_types.FlatCentroidProbe) void {
+    fn planAdjacentLeafReads(self: *HBCIndex, lease: *SearchAdmissionLease, generation: *ExperimentalPostingReadGeneration, probes: []vectorindex_search_types.FlatCentroidProbe) void {
         if (builtin.os.tag != .linux) return;
         const manager = self.resource_manager orelse return;
         if (!manager.dense_adjacent_leaf_reads or probes.len < 2) return;
@@ -20309,6 +20319,19 @@ pub const HBCIndex = struct {
             if (handle.directory != @as(*anyopaque, @ptrCast(directory)) or !directory.canGroupColdEntry(handle.entry_index)) continue;
             if (selected == null) selected = std.DynamicBitSetUnmanaged.initEmpty(self.alloc, count) catch return;
             selected.?.set(handle.entry_index);
+        }
+        if (builtin.is_test and selected != null and @import("antfly_platform").env.getenv("ANTFLY_BENCH_SHARED_POSTING_HINTS") != null) {
+            std.debug.assert(lease.posting_hints == null);
+            if (directory.benchmark_hints.register(self.alloc, std.testing.io, selected.?)) |registration| {
+                std.debug.print("passage_shared_posting_registered leaves={d} directory_entries={d}\n", .{ selected.?.count(), count });
+                generation.retain();
+                lease.posting_hints = .{ .registration = registration, .pinned = generation };
+                for (probes) |*probe| {
+                    const handle = probe.native_scan_handle orelse continue;
+                    probe.shared_hint = handle.directory == @as(*anyopaque, @ptrCast(directory)) and selected.?.isSet(handle.entry_index);
+                }
+                return;
+            } else |_| {}
         }
         if (selected) |*bits| for (probes) |*probe| {
             const handle = probe.native_scan_handle orelse continue;
@@ -20351,7 +20374,7 @@ pub const HBCIndex = struct {
             selected_bytes = @max(selected_bytes, 1);
         }
         if (vectorindex_search_types.requiresExhaustiveCoverage(req)) selected_bytes = @max(selected_bytes, lease.estimated_scan_bytes);
-        self.planAdjacentLeafReads(generation, probes);
+        self.planAdjacentLeafReads(lease, generation, probes);
         lease.selected_scan_bytes = selected_bytes;
         try self.reserveSelectedScanBandwidth(lease, selected_bytes, req);
         lease.deferred_flat_bandwidth = false;

@@ -280,7 +280,8 @@ const Caller = struct {
             for (slots) |slot| if (slot < leaves and q.canGroupColdEntry(slot)) {
                 remaining.set(slot);
             };
-            if (self.wave_hints) |hints| hints.register(std.testing.io, remaining);
+            const registration = if (self.wave_hints) |hints| try hints.register(a, std.testing.io, remaining) else null;
+            defer if (registration) |r| r.retire(std.testing.io);
             for (slots) |slot| {
                 if (slot >= leaves) {
                     try checkPosting(&self.singletons[slot - leaves], @as(usize, slot) + 1);
@@ -518,10 +519,9 @@ test "cold posting directory traversal benchmark" {
         }
         for ([_]bool{ false, true }) |warm| {
             var wave_hints: ?WavePostingHints = if (verification == .shared_adjacent)
-                .{ .pending = try std.DynamicBitSetUnmanaged.initEmpty(a, leaves) }
+                .{}
             else
                 null;
-            defer if (wave_hints) |*hints| hints.pending.deinit(a);
             var gate: std.Io.Event = .unset;
             var ready = std.atomic.Value(usize).init(0);
             var callers: [8]Caller = undefined;
