@@ -21614,7 +21614,12 @@ pub const DataServer = struct {
                         // Kernel preparation and inference use the platform
                         // clock, which need not share the Raft I/O clock epoch.
                         const native_deadline_ns = platform_time.monotonicNs() +| remaining_ns;
-                        prepared_json = try (try self.ensureKernelOwnerSource()).prepareEnrichments(alloc, group_id, table_name, req, native_deadline_ns, if (route.cancellation) |signal| signal.token() else route.visibility_cancellation);
+                        prepared_json = (try self.ensureKernelOwnerSource()).prepareEnrichments(alloc, group_id, table_name, req, native_deadline_ns, if (route.cancellation) |signal| signal.token() else route.visibility_cancellation) catch |err| switch (err) {
+                            // Producer validation can still be catching up.
+                            // The forwarded caller can retry before proposal.
+                            error.CommitRequirementUnavailable => return error.StorageReadTemporarilyUnavailable,
+                            else => return err,
+                        };
                         req.prepared_enrichments_json = prepared_json;
                     } else return error.CommitRequirementUnavailable;
                     try ensureDataRaftBatchRouteActive(route);

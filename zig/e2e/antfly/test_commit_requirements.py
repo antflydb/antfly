@@ -13,23 +13,75 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Native HTTP, coordinator, Raft and storage prepared-effect contracts."""
+"""Native HTTP, coordinator and storage prepared-effect contracts."""
 
 from __future__ import annotations
 
 import time
 
+import requests
+import test_backup_restore as backups
 from helpers import wait_until
+
+three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 
 
 def test_direct_gate_commits_extraction_transforms_deletes_and_transactions(
     stateful_api,
 ):
+    def create_table(name):
+        stateful_api.create_table(name, num_shards=1)
+
+    _exercise_direct_enrichment_gate(stateful_api.s, stateful_api.url, create_table)
+
+
+@backups.both_replication_backends
+def test_distributed_direct_enrichment_gate(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    with requests.Session() as client:
+
+        def create_table(name):
+            backups._create_cluster_table_when_admitted(
+                cluster, client, name, {"num_shards": 1}
+            )
+            topology = wait_until(
+                lambda: cluster.fully_replicated_topology(name, shard_count=1),
+                timeout_s=90,
+            )
+            assert topology, cluster.debug_logs()
+            if cluster.backend == "raft":
+                for group in topology[1]:
+                    cluster.wait_for_group_leader(group)
+                return None
+            (group,) = topology[1]
+            return group
+
+        try:
+            _exercise_direct_enrichment_gate(
+                client, cluster.data_api_urls[0], create_table
+            )
+        except (AssertionError, requests.RequestException) as error:
+            error.add_note(cluster.debug_logs())
+            raise
+
+
+def _exercise_direct_enrichment_gate(client, url, create_table):
+    def call(method, path, body=None, headers=None):
+        response = client.request(
+            method, url + path, json=body, headers=headers, timeout=30
+        )
+        assert response.ok, f"{method} {path}: {response.status_code} {response.text}"
+        return response.json()
+
+    def lookup(table, key):
+        return call("GET", f"/tables/{table}/documents/{key}?consistency=read_index")
+
     table = f"commit_requirements_{time.time_ns()}"
     audit = f"{table}_audit"
-    stateful_api.create_table(table, num_shards=1)
-    stateful_api.create_table(audit, num_shards=1)
-    stateful_api.put(
+    identified_group = create_table(table)
+    create_table(audit)
+    call(
+        "PUT",
         f"/tables/{table}/artifacts/extraction/enrichment",
         {
             "kind": "asset",
@@ -48,7 +100,7 @@ def test_direct_gate_commits_extraction_transforms_deletes_and_transactions(
     )
 
     def configured():
-        metadata = stateful_api.get(f"/tables/{table}")
+        metadata = call("GET", f"/tables/{table}")
         return any(
             item.get("name") == "extraction"
             for item in metadata.get("artifact_enrichments", [])
@@ -63,20 +115,18 @@ def test_direct_gate_commits_extraction_transforms_deletes_and_transactions(
         }
 
     def assert_extracted(key):
-        artifacts = stateful_api.get(
-            f"/tables/{table}/documents/{key}/artifacts?detail=raw"
-        )
+        artifacts = call("GET", f"/tables/{table}/documents/{key}/artifacts?detail=raw")
         assert any(
             item["artifact_name"] == "extraction" for item in artifacts["artifacts"]
         ), artifacts
 
     assert wait_until(configured, timeout_s=30, interval_s=0.1)
-    # Catalog publication precedes validation of the physical producer on
-    # each Raft owner. A definite pre-admission rejection can be retried.
+    # Catalog publication precedes validation of the producer on the owner.
+    # The owner can reject admission while producer validation catches up.
     deadline = time.monotonic() + 30
     while True:
-        reply = stateful_api.s.post(
-            f"{stateful_api.url}/tables/{table}/batch",
+        reply = client.post(
+            f"{url}/tables/{table}/batch",
             json={
                 "commit_requires": "direct_enrichments",
                 "sync_level": "write",
@@ -84,19 +134,17 @@ def test_direct_gate_commits_extraction_transforms_deletes_and_transactions(
             },
             timeout=15,
         )
-        if (
-            reply.status_code != 503
-            or reply.text != "write unavailable"
-            or time.monotonic() >= deadline
-        ):
-            reply.raise_for_status()
+        retry = reply.status_code == 503 and reply.text.strip() == "write unavailable"
+        if not retry or time.monotonic() >= deadline:
+            assert reply.ok, f"first prepared write: {reply.status_code} {reply.text}"
             break
         time.sleep(0.1)
     first = reply.json()
     assert first["status"].startswith("committed"), first
     assert_extracted("doc")
 
-    changed = stateful_api.post(
+    changed = call(
+        "POST",
         f"/tables/{table}/batch",
         {
             "commit_requires": "direct_enrichments",
@@ -111,14 +159,15 @@ def test_direct_gate_commits_extraction_transforms_deletes_and_transactions(
         },
     )
     assert changed["status"].startswith("committed"), changed
-    assert stateful_api.lookup_key(table, "doc")["counter"] == 2
-    response = stateful_api.s.get(
-        f"{stateful_api.url}/tables/{table}/documents/victim", timeout=30
+    assert lookup(table, "doc")["counter"] == 2
+    response = client.get(
+        f"{url}/tables/{table}/documents/victim?consistency=read_index", timeout=30
     )
     assert response.status_code == 404, response.text
     assert_extracted("doc")
 
-    committed = stateful_api.post(
+    committed = call(
+        "POST",
         "/batch",
         {
             "commit_requires": "direct_enrichments",
@@ -132,11 +181,11 @@ def test_direct_gate_commits_extraction_transforms_deletes_and_transactions(
     assert committed["tables"][table]["inserted"] == 1, committed
     assert committed["tables"][audit]["inserted"] == 1, committed
     assert_extracted("transactional")
-    assert stateful_api.lookup_key(audit, "accepted")["counter"] == 1
+    assert lookup(audit, "accepted")["counter"] == 1
 
     # A direct producer failure must abort every participant, including deletes.
-    rejected = stateful_api.s.post(
-        f"{stateful_api.url}/batch",
+    rejected = client.post(
+        f"{url}/batch",
         json={
             "commit_requires": "direct_enrichments",
             "sync_level": "write",
@@ -156,9 +205,31 @@ def test_direct_gate_commits_extraction_transforms_deletes_and_transactions(
         },
     )
     assert rejected.status_code >= 400, rejected.text
-    assert stateful_api.lookup_key(table, "doc")["counter"] == 2
-    assert stateful_api.lookup_key(audit, "accepted")["counter"] == 1
-    absent = stateful_api.s.get(
-        f"{stateful_api.url}/tables/{table}/documents/invalid", timeout=30
+    assert lookup(table, "doc")["counter"] == 2
+    assert lookup(audit, "accepted")["counter"] == 1
+    absent = client.get(
+        f"{url}/tables/{table}/documents/invalid?consistency=read_index", timeout=30
     )
     assert absent.status_code == 404, absent.text
+
+    if identified_group is not None:
+        headers = {"Idempotency-Key": f"{identified_group}:prepared-increment"}
+        route = f"/tables/{table}/batch"
+        mutation = {
+            "commit_requires": "direct_enrichments",
+            "sync_level": "write",
+            "transforms": [
+                {
+                    "key": "doc",
+                    "operations": [{"op": "$inc", "path": "$.counter", "value": 1}],
+                }
+            ],
+        }
+        for _ in range(2):
+            outcome = call("POST", route, mutation, headers)
+            assert outcome["status"].startswith("committed"), outcome
+        assert lookup(table, "doc")["counter"] == 3
+        mutation["transforms"][0]["operations"][0]["value"] = 10
+        conflict = client.post(url + route, json=mutation, headers=headers, timeout=30)
+        assert conflict.status_code == 409, conflict.text
+        assert lookup(table, "doc")["counter"] == 3

@@ -1735,8 +1735,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
         fn batchRouted(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, work_token: ?WorkToken, proposal_receipt: ?*types.OrderedApplyReceipt, parent_generation: bool, identity: ?RequestIdentity, private_control: ?*const merge_write.OrderedAdmission) !void {
             if (!self.publicServing()) return error.UnsupportedTableCommand;
-            // Public ingress attaches this local callback even to an ordinary
-            // insert. This profile admits no prepared seed packets to report.
+            // The proposal carries durable effects. This callback is local to
+            // the frontend and cannot be replayed by the applying voters.
             var req = incoming;
             req.seed_report = null;
             if (self.peer.log.config.application != try self.binding.applicationId()) return error.WrongTableApplication;
@@ -1813,7 +1813,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     .range_id = fence.route.identity_namespace.range_id,
                 })) return error.IdentityNamespaceMismatch;
             } else if (req.transaction) |txn| {
-                if (self.binding.native_first or req.restore_staging_scope != null or req.commit_requires == .direct_enrichments)
+                if (self.binding.native_first or req.restore_staging_scope != null or
+                    (req.commit_requires == .direct_enrichments and txn != .prepare))
                     return error.UnsupportedTableCommand;
                 // Phase-two delivery can acknowledge consensus before local
                 // application. The coordinator keeps the participant enlisted
@@ -1840,6 +1841,50 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             clock.deadline_ns = clock.deadlineFrom(source.catalog.budget(deadline));
             clock.cancellation = fence.admission_cancellation;
             const quorum = ConsensusWait{ .io = self.peer.io, .clock = clock, .cancellation = cancellation };
+
+            var prepared_json: ?[]u8 = null;
+            defer if (prepared_json) |bytes| a.free(bytes);
+            if (req.commit_requires == .direct_enrichments) {
+                if (self.binding.native_first) return error.CommitRequirementUnavailable;
+                if (req.prepared_enrichments_json == null) {
+                    if (comptime !linked_storage) return error.CommitRequirementUnavailable;
+                    const owner = self.apply.kernel_owner_source orelse return error.CommitRequirementUnavailable;
+                    const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+                    const random = entropy.interface();
+                    while (true) {
+                        const prefix = quorum.run(.admission, Peer.readBarrier, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds }) catch |err| switch (err) {
+                            error.ConfigurationSealed => return error.TopologyChanged,
+                            error.QuorumUnavailable,
+                            error.ReadSlotUnavailable,
+                            error.RaftApplyWriterUnavailable,
+                            error.StorageOwnerAdmissionPending,
+                            error.ProposalBudgetExhausted,
+                            error.ReadApplyBudgetExhausted,
+                            => return error.StorageReadTemporarilyUnavailable,
+                            else => return replicaStorageAvailabilityError(err),
+                        };
+                        try checkActive(source, fence, cancellation, deadline);
+                        if (identity) |identified| {
+                            if (try self.peer.committedRequest(a, identified.id)) |original| {
+                                if (original.index > prefix) continue;
+                                try original.requireFingerprint(identified.digest);
+                                const result = self.peer.commandResultByDigest(original.index, original.value, self.sink) catch
+                                    return error.RaftBatchWriteOutcomeUnknown;
+                                _ = try result.requireSuccess();
+                                return;
+                            }
+                        }
+                        const remaining = deadline -| source.catalog.budget(null).nowNs();
+                        req.document_version_scheme = .revision_v1;
+                        // Prepare outside the write queue. The ordered apply
+                        // checks the captured source and producer catalog.
+                        prepared_json = try owner.prepareEnrichments(a, group, table, req, @import("antfly_platform").time.monotonicNs() +| remaining, cancellation);
+                        req.prepared_enrichments_json = prepared_json;
+                        try checkActive(source, fence, cancellation, deadline);
+                        break;
+                    }
+                }
+            }
 
             {
                 var waiter: WriteQueue.Waiter = .{ .work = .{ .req = req, .fence = fence, .deadline = deadline, .quorum = quorum, .work_token = work_token, .proposal_receipt = proposal_receipt, .identity = identity, .control = private_control } };
@@ -3206,8 +3251,10 @@ fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {
 }
 
 fn requireRows(req: types.BatchRequest) !void {
+    @setEvalBranchQuota(2000);
     if (req.source_producer != .unlabelled and req.source_producer != .ordinary) return error.UnsupportedTableCommand;
-    if (req.commit_requires == .direct_enrichments or (req.writes.len == 0 and req.transforms.len == 0 and req.deletes.len == 0))
+    if ((req.prepared_enrichments_json != null and req.commit_requires != .direct_enrichments) or
+        (req.writes.len == 0 and req.transforms.len == 0 and req.deletes.len == 0))
         return error.UnsupportedTableCommand;
     // Internal row forwarding decodes an unmarked revision scheme as legacy.
     // encodeRows preserves that decision through the shared Raft row encoder.
@@ -3215,7 +3262,7 @@ fn requireRows(req: types.BatchRequest) !void {
     inline for (@typeInfo(types.BatchRequest).@"struct".field_names) |field| {
         if (comptime std.mem.eql(u8, field, "writes") or std.mem.eql(u8, field, "transforms") or std.mem.eql(u8, field, "deletes") or
             std.mem.eql(u8, field, "source_producer") or std.mem.eql(u8, field, "sync_level") or std.mem.eql(u8, field, "timestamp_ns") or
-            std.mem.eql(u8, field, "document_version_scheme") or std.mem.eql(u8, field, "commit_requires") or
+            std.mem.eql(u8, field, "document_version_scheme") or std.mem.eql(u8, field, "commit_requires") or std.mem.eql(u8, field, "prepared_enrichments_json") or
             std.mem.eql(u8, field, "row_policy_principal_proof") or std.mem.eql(u8, field, "row_policy_database") or
             std.mem.eql(u8, field, "row_policy_admitted_at_seconds")) continue;
         const v = @field(req, field);
