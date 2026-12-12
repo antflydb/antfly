@@ -9007,7 +9007,16 @@ test "retained split matrix native lookup benchmark compact source reopen" {
     const storage = disk.storage();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    // For the bounded HTTP comparison the caller can request the verified
+    // images in a fresh directory on the disposable overlay. No authority
+    // files or symlinks are exported. Reject existing destinations.
+    const export_path = std.c.getenv("ANTFLY_BENCH_METADATA_EXPORT");
+    const root = if (export_path) |raw| blk: {
+        const target = std.mem.span(raw);
+        if (!std.fs.path.isAbsolute(target)) return error.ExpectedAbsolutePath;
+        try std.Io.Dir.cwd().createDir(io, target, .default_dir);
+        break :blk try a.dupe(u8, target);
+    } else try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(root);
     test_use_metadata = true;
     defer test_use_metadata = false;
@@ -9029,13 +9038,15 @@ test "retained split matrix native lookup benchmark compact source reopen" {
         expected_blocks = opened.readers.len;
         try paths.ensureTotalCapacity(a, expected_blocks * 2);
         for (opened.store.manifest_segments) |seg| paths.appendAssumeCapacity(try checkpointBlockPathAlloc(a, source, seg.generation, seg.shard_id));
-        const names = try storage.listFileNamesAlloc(a, source);
-        defer lsm_backend.Storage.freeFileNames(a, names);
-        for (names) |name| {
-            if (!std.mem.eql(u8, name, current_name) and parseWalGeneration(name) == null and parseBlockIdentity(name) == null) continue;
-            const path = try std.fs.path.join(a, &.{ source, name });
-            defer a.free(path);
-            try tmp.dir.symLink(io, path, name, .{});
+        if (export_path == null) {
+            const names = try storage.listFileNamesAlloc(a, source);
+            defer lsm_backend.Storage.freeFileNames(a, names);
+            for (names) |name| {
+                if (!std.mem.eql(u8, name, current_name) and parseWalGeneration(name) == null and parseBlockIdentity(name) == null) continue;
+                const path = try std.fs.path.join(a, &.{ source, name });
+                defer a.free(path);
+                try tmp.dir.symLink(io, path, name, .{});
+            }
         }
         // Only cache files go to the disposable directory. Neither arm
         // writes to the stopped, read-only source volume.
@@ -9075,6 +9086,10 @@ test "retained split matrix native lookup benchmark compact source reopen" {
             files_checked += 1;
         }
         try std.testing.expectEqual(expected_blocks + generations, files_checked);
+        if (export_path != null) {
+            std.debug.print("STORE_EXPORT blocks={} generations={} pages={}\n", .{ expected_blocks, generations, pages });
+            return;
+        }
         for ([_]bool{ false, true }) |warm| {
             const initial = (try bench.Device.sample()).?;
             const t = readWindowClock({});

@@ -3178,3 +3178,16 @@ remains. Each independent reopen rechecks every image. Existing
 reader clones share the verified catalog. This test covers source
 storage recovery in isolation. It excludes startup of the public
 server, active replacement, posting traversal, projection and ranking.
+
+For an offline bounded server trial, `ANTFLY_BENCH_METADATA_EXPORT`
+selects a separate preparation mode in the compact source reopen test.
+Supply a new absolute directory name on private storage. The test
+refuses an existing directory. It generates only cache images, verifies
+eviction and exits before the timed opens. Keep the source mount and
+native file identities stable when installing these images on a stopped
+disposable overlay. Do not install them in the original corpus.
+Enable `ANTFLY_DB_OPEN_PROFILE=1` on the server. Compare `compact_blocks`
+with the total block count on the initial writable source open.
+`compact_bytes` counts the aggregate image slices actually admitted,
+excluding framing. Record partial coverage explicitly, including any
+fallback on restart.
