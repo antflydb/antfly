@@ -1909,7 +1909,9 @@ fn validateNamedFullTextQueryIndexes(
 
 fn generatedSourceVectorStats(stats: @import("antfly_local_sources").storage_artifact_payload.Stats) metadata_openapi.VectorSourceStorageStatus {
     var out: metadata_openapi.VectorSourceStorageStatus = .{};
-    inline for (comptime std.meta.fieldNames(@TypeOf(stats))) |reflected_name| {
+    // The storage layer also tracks internal sharing diagnostics. Only the
+    // fields in this release's API schema belong in the public response.
+    inline for (comptime std.meta.fieldNames(@TypeOf(out))) |reflected_name| {
         @field(out, reflected_name) = @intCast(@min(@field(stats, reflected_name), std.math.maxInt(i64)));
     }
     return out;
