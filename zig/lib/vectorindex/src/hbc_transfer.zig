@@ -19,6 +19,7 @@ const hbc_runtime = @import("hbc_runtime.zig");
 
 pub fn ingestMembersFrom(self: anytype, src: anytype, member_ids: []const u64, batch_size: usize) !void {
     if (member_ids.len == 0) return;
+    if (self.config.dims != src.config.dims) return error.DimensionMismatch;
 
     var src_txn = try src.beginRuntimeReadTxn();
     defer src_txn.abort();
@@ -43,7 +44,7 @@ pub fn ingestMembersFrom(self: anytype, src: anytype, member_ids: []const u64, b
             const vector_slot = vectors[batch_idx * dims ..][0..dims];
             @memcpy(vector_slot, raw);
             const transformed_slot = transformed_vectors[batch_idx * dims ..][0..dims];
-            _ = src.transformVector(raw, transformed_slot);
+            _ = self.transformVector(raw, transformed_slot);
             items[item_count] = .{
                 .vector_id = member_id,
                 .vector = vector_slot,
@@ -59,6 +60,7 @@ pub fn ingestMembersFrom(self: anytype, src: anytype, member_ids: []const u64, b
 
 pub fn bulkBuildMembersFrom(self: anytype, src: anytype, member_ids: []const u64) !void {
     if (member_ids.len == 0) return;
+    if (self.config.dims != src.config.dims) return error.DimensionMismatch;
     const empty_metadata: []const u8 = &.{};
 
     var src_txn = try src.beginRuntimeReadTxn();
@@ -87,7 +89,7 @@ pub fn bulkBuildMembersFrom(self: anytype, src: anytype, member_ids: []const u64
         const vector_slot = vectors[i * dims ..][0..dims];
         @memcpy(vector_slot, raw);
         const transformed_slot = transformed[i * dims ..][0..dims];
-        _ = src.transformVector(raw, transformed_slot);
+        _ = self.transformVector(raw, transformed_slot);
 
         const metadata = (try src.getMetadataInTxn(&src_txn, member_id)) orelse empty_metadata;
         const metadata_slot = metadata_storage[metadata_cursor..][0..metadata.len];
@@ -112,6 +114,18 @@ pub fn streamSplitMembers(
     ctx: anytype,
     comptime consume: fn (@TypeOf(ctx), []const hbc_runtime.BatchInsertItem) anyerror!void,
 ) !usize {
+    return streamSplitMembersTo(self, self, split_key, batch_size, ctx, consume);
+}
+
+pub fn streamSplitMembersTo(
+    self: anytype,
+    dest: @TypeOf(self),
+    split_key: []const u8,
+    batch_size: usize,
+    ctx: anytype,
+    comptime consume: fn (@TypeOf(ctx), []const hbc_runtime.BatchInsertItem) anyerror!void,
+) !usize {
+    if (self.config.dims != dest.config.dims) return error.DimensionMismatch;
     var plan = try self.buildSplitReusePlan(split_key);
     defer plan.deinit(self.alloc);
 
@@ -133,10 +147,10 @@ pub fn streamSplitMembers(
     var transferred: usize = 0;
 
     for (plan.right_only_roots) |node_id| {
-        try streamSubtreeMembers(self, &src_txn, node_id, scratch, vectors, transformed_vectors, items, &item_count, &transferred, ctx, consume);
+        try streamSubtreeMembers(self, dest, &src_txn, node_id, scratch, vectors, transformed_vectors, items, &item_count, &transferred, ctx, consume);
     }
     for (plan.mixed_leaves) |node_id| {
-        try streamMixedLeafRightMembers(self, &src_txn, node_id, split_key, scratch, vectors, transformed_vectors, items, &item_count, &transferred, ctx, consume);
+        try streamMixedLeafRightMembers(self, dest, &src_txn, node_id, split_key, scratch, vectors, transformed_vectors, items, &item_count, &transferred, ctx, consume);
     }
 
     if (item_count > 0) {
@@ -149,6 +163,7 @@ pub fn streamSplitMembers(
 
 fn streamSubtreeMembers(
     self: anytype,
+    dest: @TypeOf(self),
     txn: anytype,
     node_id: u64,
     scratch: []f32,
@@ -164,17 +179,18 @@ fn streamSubtreeMembers(
     defer node.deinit(self.alloc);
     if (node.is_leaf) {
         for (node.members) |member_id| {
-            try appendSplitBatchItem(self, txn, member_id, scratch, vectors, transformed_vectors, items, item_count, transferred, ctx, consume);
+            try appendSplitBatchItem(self, dest, txn, member_id, scratch, vectors, transformed_vectors, items, item_count, transferred, ctx, consume);
         }
         return;
     }
     for (node.children) |child_id| {
-        try streamSubtreeMembers(self, txn, child_id, scratch, vectors, transformed_vectors, items, item_count, transferred, ctx, consume);
+        try streamSubtreeMembers(self, dest, txn, child_id, scratch, vectors, transformed_vectors, items, item_count, transferred, ctx, consume);
     }
 }
 
 fn streamMixedLeafRightMembers(
     self: anytype,
+    dest: @TypeOf(self),
     txn: anytype,
     node_id: u64,
     split_key: []const u8,
@@ -194,13 +210,14 @@ fn streamMixedLeafRightMembers(
     for (node.members) |member_id| {
         const metadata = (try self.loadMetadataRaw(txn, member_id)) orelse continue;
         if (std.mem.order(u8, metadata, split_key) != .lt) {
-            try appendSplitBatchItem(self, txn, member_id, scratch, vectors, transformed_vectors, items, item_count, transferred, ctx, consume);
+            try appendSplitBatchItem(self, dest, txn, member_id, scratch, vectors, transformed_vectors, items, item_count, transferred, ctx, consume);
         }
     }
 }
 
 fn appendSplitBatchItem(
     self: anytype,
+    dest: @TypeOf(self),
     txn: anytype,
     member_id: u64,
     scratch: []f32,
@@ -218,7 +235,7 @@ fn appendSplitBatchItem(
     const vector_slot = vectors[item_count.* * dims ..][0..dims];
     @memcpy(vector_slot, raw);
     const transformed_slot = transformed_vectors[item_count.* * dims ..][0..dims];
-    _ = self.transformVector(raw, transformed_slot);
+    _ = dest.transformVector(raw, transformed_slot);
     items[item_count.*] = .{
         .vector_id = member_id,
         .vector = vector_slot,

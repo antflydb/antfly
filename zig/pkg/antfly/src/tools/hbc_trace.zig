@@ -73,6 +73,7 @@ pub fn main(init: std.process.Init) !void {
         .rerank_policy = .boundary,
         .quantizer_seed = 42,
         .use_random_ortho_trans = cfg.randomize,
+        .quantization_bits = 1,
         .max_cached_nodes = 10_000,
         .max_cached_vectors = 10_000,
     });

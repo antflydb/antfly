@@ -6797,6 +6797,8 @@ pub const HBCIndex = struct {
             const loaded = meta_blk: {
                 const existing = txn.get(.meta, meta_key) catch |err| switch (err) {
                     error.NotFound => {
+                        var fresh_config = config;
+                        try fresh_config.applyStoredBits(config.newIndexBits());
                         const meta = IndexMetadata{
                             .dims = config.dims,
                             .branching_factor = config.branching_factor,
@@ -6804,7 +6806,7 @@ pub const HBCIndex = struct {
                             .use_quantization = config.use_quantization,
                             .quantizer_seed = config.quantizer_seed,
                             .metric = @as(u8, @intCast(@backingInt(config.metric))),
-                            .quantization_bits = config.newIndexBits(),
+                            .quantization_bits = fresh_config.quantization_bits,
                         };
 
                         var meta_buf: [IndexMetadata.encoded_size]u8 = undefined;
@@ -19310,6 +19312,17 @@ pub const HBCIndex = struct {
         return try vectorindex_hbc_transfer.streamSplitMembers(self, split_key, batch_size, ctx, consume);
     }
 
+    pub fn streamSplitMembersTo(
+        self: *HBCIndex,
+        dest: *HBCIndex,
+        split_key: []const u8,
+        batch_size: usize,
+        ctx: anytype,
+        comptime consume: fn (@TypeOf(ctx), []const BatchInsertItem) anyerror!void,
+    ) !usize {
+        return try vectorindex_hbc_transfer.streamSplitMembersTo(self, dest, split_key, batch_size, ctx, consume);
+    }
+
     fn insertWithMetadataTxn(
         self: *HBCIndex,
         txn: anytype,
@@ -19870,14 +19883,14 @@ pub const HBCIndex = struct {
         );
         const candidate_count = @min(active_count, search_width *| admitted_leaf_occupancy);
         const dimensions: u64 = @intCast(@max(self.config.dims, 1));
-        // RaBitQ scans one bit per transformed dimension. Non-quantized
-        // indexes scan their resident f32 plane. Directory and heap metadata
-        // are deliberately excluded: this permit models the shared bandwidth
-        // plane, while their owned bytes remain normal ResourceManager usage.
-        const bytes_per_candidate = if (self.config.use_quantization)
-            std.math.divCeil(u64, dimensions, 8) catch unreachable
-        else
-            dimensions *| @sizeOf(f32);
+        // Reserve the base scan and the extended codes a candidate may read
+        // during refinement. The persisted layout can require more bytes.
+        const bytes_per_candidate = if (self.config.use_quantization) blk: {
+            const base = std.math.divCeil(u64, dimensions, 8) catch unreachable;
+            if (self.config.quantization_bits <= 1) break :blk base;
+            const words = proto.RaBitQuantizedVectorSet.exWordsPerRow(self.config.dims, self.config.quantization_bits);
+            break :blk base + @as(u64, @intCast(words)) * @sizeOf(u64) + 2 * @sizeOf(f32);
+        } else dimensions *| @sizeOf(f32);
         const baseline_scan_bytes = candidate_count *| bytes_per_candidate;
         const needs_projection_scan = req.filter_prefix.len != 0 or
             req.filter_ids.len != 0 or req.exclude_ids.len != 0 or
@@ -25260,7 +25273,7 @@ test "hbc search charges estimated quantized scan bytes to node admission" {
     defer tp.cleanup();
 
     var resource_manager = resource_manager_mod.ResourceManager.init(.{
-        .dense_search_bandwidth_capacity_bytes = 256,
+        .dense_search_bandwidth_capacity_bytes = 512,
     });
     defer resource_manager.deinit(alloc);
     var idx = try HBCIndex.open(alloc, path, .{
@@ -25280,13 +25293,15 @@ test "hbc search charges estimated quantized scan bytes to node admission" {
 
     const stats = resource_manager.denseSearchAdmissionStats();
     try std.testing.expectEqual(@as(u64, 1), stats.admissions);
-    try std.testing.expectEqual(@as(u64, 16), stats.peak_active_bytes);
+    // Each 64-dimensional row can read 8 base bytes, 32 extended code bytes
+    // and two f32 factors even before there are persisted leaf statistics.
+    try std.testing.expectEqual(@as(u64, 96), stats.peak_active_bytes);
     try std.testing.expectEqual(@as(u64, 1), stats.peak_active_queries);
     try std.testing.expectEqual(@as(u64, 0), stats.active_queries);
 
     var complete = try idx.searchWithRequest(.{ .query = &first, .k = 1, .search_effort = 1 });
     defer complete.deinit();
-    try std.testing.expectEqual(@as(u64, 256), resource_manager.denseSearchAdmissionStats().peak_active_bytes);
+    try std.testing.expectEqual(@as(u64, 512), resource_manager.denseSearchAdmissionStats().peak_active_bytes);
     try std.testing.expectEqual(@as(u64, 0), resource_manager.denseSearchAdmissionStats().active_queries);
 
     // A real oversized posting immediately raises subsequent admission. The
@@ -25296,15 +25311,15 @@ test "hbc search charges estimated quantized scan bytes to node admission" {
         .approx_leaves_scored = 1,
         .approx_vectors_scored = 7,
         .max_leaf_vectors_considered = 7,
-        .max_leaf_scan_bytes = 56,
+        .max_leaf_scan_bytes = 352,
     });
     var skew_lease = try idx.acquireSearchAdmission(100, 51, .{
         .query = &first,
         .k = 1,
-        .search_width = 2,
+        .search_width = 1,
     });
     defer idx.releaseSearchAdmission(&skew_lease);
-    try std.testing.expectEqual(@as(u64, 112), skew_lease.bandwidth.bytes);
+    try std.testing.expectEqual(@as(u64, 352), skew_lease.bandwidth.bytes);
 }
 
 test "missing optional projections preserve immutable scan admission and shadow fallback" {
@@ -33853,6 +33868,47 @@ test "split reuse plan finds right-only subtree roots" {
     }
 }
 
+test "hbc transfers use the destination rotation when a legacy parent splits" {
+    const a = std.testing.allocator;
+    var parent_path: TestPath = .{};
+    var parent = try HBCIndex.open(a, parent_path.init(), .{ .dims = 2, .quantization_bits = 1 });
+    defer parent_path.cleanup();
+    defer parent.close();
+    try parent.insertWithMetadata(1, &.{ 1, 2 }, "doc:a");
+    try parent.insertWithMetadata(2, &.{ 5, 6 }, "doc:y");
+    try parent.insertWithMetadata(3, &.{ 7, 8 }, "doc:z");
+
+    for ([_]bool{ false, true }) |bulk| {
+        var child_path: TestPath = .{};
+        const path = child_path.init();
+        defer child_path.cleanup();
+        var child = try HBCIndex.open(a, path, .{ .dims = 2 });
+        defer child.close();
+        try std.testing.expect(child.config.use_random_ortho_trans);
+        const Check = struct {
+            fn consume(dest: *HBCIndex, items: []const BatchInsertItem) !void {
+                for (items) |item| {
+                    var expected: [2]f32 = undefined;
+                    try std.testing.expectEqualSlices(f32, dest.transformVector(item.vector, &expected), item.transformed.?);
+                }
+            }
+        };
+        try std.testing.expectEqual(@as(usize, 2), try parent.streamSplitMembersTo(&child, "doc:m", 1, &child, Check.consume));
+        if (bulk) {
+            try child.bulkBuildMembersFrom(&parent, &.{ 2, 3 });
+        } else {
+            try child.ingestMembersFrom(&parent, &.{ 2, 3 }, 1);
+        }
+        var txn = try child.beginRuntimeReadTxn();
+        defer txn.abort();
+        var root = try child.loadNode(&txn, child.metadata.root_node);
+        defer root.deinit(a);
+        var expected: [2]f32 = undefined;
+        _ = child.transformVector(&.{ 6, 7 }, &expected);
+        for (root.centroid, expected) |actual, want| try std.testing.expectApproxEqAbs(want, actual, 0.00001);
+    }
+}
+
 test "split rebuild work counts reusable and mixed-right members" {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
@@ -38031,15 +38087,30 @@ test "hbc defaults to four bits and reopens one-bit indexes without rotation" {
         defer tp.cleanup();
         const expected: u8 = if (requested == 0) 4 else 1;
         {
-            var index = try HBCIndex.open(std.testing.allocator, path, .{ .dims = 8, .quantization_bits = requested });
+            var index = try HBCIndex.open(std.testing.allocator, path, .{ .dims = 8, .leaf_size = 4, .quantization_bits = requested });
             defer index.close();
             try std.testing.expectEqual(expected, index.config.quantization_bits);
+            for (1..17) |id| try index.insert(id, &.{ @floatFromInt(id), 0, 0, 0, 0, 0, 0, 0 });
         }
         var reopened = try HBCIndex.open(std.testing.allocator, path, .{ .dims = 8 });
         defer reopened.close();
         try std.testing.expectEqual(expected, reopened.config.quantization_bits);
         try std.testing.expectEqual(expected > 1, reopened.config.use_random_ortho_trans);
+        var hits = try reopened.search(&.{ 8, 0, 0, 0, 0, 0, 0, 0 }, 1);
+        defer hits.deinit();
+        try std.testing.expectEqual(@as(u64, 8), hits.getHits()[0].vector_id);
     }
+}
+
+test "hbc invalid codec creation leaves the index available for retry" {
+    var tp: TestPath = .{};
+    const path = tp.init();
+    defer tp.cleanup();
+    try std.testing.expectError(error.QuantizationBitsRequireRotation, HBCIndex.open(std.testing.allocator, path, .{ .dims = 8, .quantization_bits = 4 }));
+    var index = try HBCIndex.open(std.testing.allocator, path, .{ .dims = 8, .quantization_bits = 1 });
+    defer index.close();
+    try std.testing.expectEqual(@as(u8, 1), index.config.quantization_bits);
+    try std.testing.expect(!index.config.use_random_ortho_trans);
 }
 
 test "hbc multi-bit codes refine leaf admission and survive reopen" {
@@ -38722,7 +38793,7 @@ test "spooled bulk private projection stays bounded across many immutable batche
     try std.Io.Dir.cwd().createDir(io, scratch_path, .fromMode(0o700));
     const dir = try std.Io.Dir.cwd().openDir(io, scratch_path, .{ .iterate = true });
     defer dir.close(io);
-    var index = try HBCIndex.openWithLsmOptions(ba, path, .{ .dims = 768, .leaf_size = 32, .branching_factor = 4, .max_cached_nodes = 4, .max_cached_vectors = 0, .max_cached_metadata = 0, .use_quantization = true, .use_random_ortho_trans = false }, .{ .cache = &cache, .backend_options = .{ .compact_threshold_runs = std.math.maxInt(usize), .l0_soft_limit_runs = std.math.maxInt(usize), .l0_hard_limit_runs = std.math.maxInt(usize) } });
+    var index = try HBCIndex.openWithLsmOptions(ba, path, .{ .dims = 768, .leaf_size = 32, .branching_factor = 4, .max_cached_nodes = 4, .max_cached_vectors = 0, .max_cached_metadata = 0, .use_quantization = true }, .{ .cache = &cache, .backend_options = .{ .compact_threshold_runs = std.math.maxInt(usize), .l0_soft_limit_runs = std.math.maxInt(usize), .l0_hard_limit_runs = std.math.maxInt(usize) } });
     defer index.close();
     index.setIo(io);
     var spool: HBCIndex.BulkSpool = .{ .dir = dir, .io = io, .dims = 768 };
@@ -38732,12 +38803,13 @@ test "spooled bulk private projection stays bounded across many immutable batche
     defer if (output_open) output.abort(spool);
     try output.enableIdentityCensus(ba, .{ .rows = 1024 });
     const count = 65536;
+    var transformed: [768]f32 = undefined;
     for (0..count) |row| {
         var vector: [768]f32 = undefined;
         for (&vector, 0..) |*value, column| value.* = @floatFromInt((row * (column + 3)) % 1009);
         var metadata: [96]u8 = @splat(0);
         std.mem.writeInt(u64, metadata[0..8], row, .little);
-        try output.append(@as(u64, row) *% 0x9e3779b97f4a7c15, &metadata, &vector);
+        try output.append(@as(u64, row) *% 0x9e3779b97f4a7c15, &metadata, index.transformVector(&vector, &transformed));
     }
     const partition = try output.finish(io);
     output_open = false;

@@ -106,7 +106,8 @@ See [the benchmark results and reproduction notes](bench/vectors/exact_search_po
 ## Multi-bit RaBitQ codes
 
 New quantized HBC indexes default to 4 bits per dimension. One-dimensional
-indexes use 1 bit. Existing indexes retain their stored width on reopen.
+indexes use 1 bit. Existing indexes retain their stored width on reopen, and
+compatible lake generations retain their width when carried forward.
 Set `quantization_bits: 1` to keep only the original 1-bit codes.
 
 Values of `quantization_bits` from 2 through 8 add extended

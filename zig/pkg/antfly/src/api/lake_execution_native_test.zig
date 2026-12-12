@@ -395,23 +395,45 @@ test "external lake execution dense quantization reconstructs defaults and rejec
 
 test "external lake execution legacy quantization reopens actual codec and rebuilds changed options" {
     const dense = @import("lake_index_native_dense.zig");
+    const a = std.testing.allocator;
     var config: local.storage_hbc_adapter.HBCConfig = .{ .dims = 768 };
     const root: dense.Root = .{ .version = 4, .binding = undefined, .config_json = "{\"quantization_bits\":4,\"quantization_refine\":\"all\"}", .dims = 768, .metric = "l2_squared", .generation = undefined };
-    try dense.applyStoredQuantization(std.testing.allocator, &config, root);
+    try dense.applyStoredQuantization(a, &config, root);
     try std.testing.expectEqual(@as(u8, 1), config.quantization_bits);
     try std.testing.expect(!config.use_random_ortho_trans);
-    try std.testing.expect(try dense.canReuseQuantization(std.testing.allocator, root, config));
-    try dense.applyQuantizationJson(std.testing.allocator, &config, root.config_json);
-    try std.testing.expect(!try dense.canReuseQuantization(std.testing.allocator, root, config));
+    const omitted = try std.json.parseFromSlice(std.json.Value, a, "{}", .{});
+    defer omitted.deinit();
+    const explicit = try std.json.parseFromSlice(std.json.Value, a, root.config_json, .{});
+    defer explicit.deinit();
+    try dense.applyQuantization(&config, omitted.value);
+    try std.testing.expectEqual(@as(u8, 1), (try dense.reuseQuantization(a, root, config, omitted.value)).?.quantization_bits);
+    try dense.applyQuantization(&config, explicit.value);
+    try std.testing.expect((try dense.reuseQuantization(a, root, config, explicit.value)) == null);
     var v5 = root;
     v5.version = 5;
-    try std.testing.expect(try dense.canReuseQuantization(std.testing.allocator, v5, config));
+    try std.testing.expectEqual(@as(u8, 4), (try dense.reuseQuantization(a, v5, config, explicit.value)).?.quantization_bits);
     v5.config_json = "{}";
-    try dense.applyQuantizationJson(std.testing.allocator, &config, "{}");
-    try std.testing.expect(!try dense.canReuseQuantization(std.testing.allocator, v5, config));
-    try dense.applyStoredQuantization(std.testing.allocator, &config, v5);
-    try std.testing.expectEqual(@as(u8, 1), config.quantization_bits);
-    try std.testing.expect(!config.use_random_ortho_trans);
+    try dense.applyQuantization(&config, omitted.value);
+    const reused = (try dense.reuseQuantization(a, v5, config, omitted.value)).?;
+    try std.testing.expectEqual(@as(u8, 1), reused.quantization_bits);
+    try std.testing.expect(!reused.use_random_ortho_trans);
+}
+
+test "external lake execution resumes legacy bulk work with the original codec" {
+    const dense = @import("lake_index_native_dense.zig");
+    const work = @import("lake_bulk_work.zig");
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{}", .{});
+    defer parsed.deinit();
+    var desired: local.storage_hbc_adapter.HBCConfig = .{ .dims = 768 };
+    try dense.applyQuantization(&desired, parsed.value);
+    const recipe: [32]u8 = @splat(17);
+    const legacy = (try dense.resumeQuantization(recipe, recipe, desired, parsed.value)).?;
+    try std.testing.expectEqual(@as(u8, 1), legacy.quantization_bits);
+    try std.testing.expect(!legacy.use_random_ortho_trans);
+    const current = (try dense.resumeQuantization(work.codecRecipe(recipe, 4), recipe, desired, parsed.value)).?;
+    try std.testing.expectEqual(@as(u8, 4), current.quantization_bits);
+    try std.testing.expect(current.use_random_ortho_trans);
+    try std.testing.expect((try dense.resumeQuantization(work.codecRecipe(recipe, 1), recipe, desired, parsed.value)) == null);
 }
 
 test "external lake execution resumes a fused authored source after durable receipt interruption" {
@@ -442,7 +464,7 @@ fn checkBulkSourceRecovery(all_missing: bool) !void {
     , .{temp.path()});
     defer a.free(schema);
     const support = @import("lake_execution_qualification_support.zig");
-    var authority: support.State = .{ .allocator = a, .io = io, .table = .{ .table_id = 71, .name = "bulk-source", .schema_json = schema, .indexes_json = "{\"dense\":{\"type\":\"embeddings\",\"external\":true,\"dimension\":2,\"lake_bulk_build\":\"lloyd\",\"quantization_bits\":4}}" }, .interrupt_after_bulk_source = true };
+    var authority: support.State = .{ .allocator = a, .io = io, .table = .{ .table_id = 71, .name = "bulk-source", .schema_json = schema, .indexes_json = "{\"dense\":{\"type\":\"embeddings\",\"external\":true,\"dimension\":2,\"lake_bulk_build\":\"lloyd\"}}" }, .interrupt_after_bulk_source = true };
     defer authority.deinit();
     var binding = (try local.serverless_external_source_schema_binding.externalBindingFromSchemaJsonAlloc(a, schema)).?;
     defer binding.deinit(a);
@@ -508,6 +530,7 @@ fn checkBulkSourceRecovery(all_missing: bool) !void {
     defer vectors.close();
     var config: local.storage_hbc_adapter.HBCConfig = .{ .dims = 2 };
     try dense.applyStoredQuantization(a, &config, root);
+    try std.testing.expectEqual(@as(u8, 4), config.quantization_bits);
     var index = try local.storage_hbc_adapter.HBCIndex.openWithLsmOptions(a, "/resumed-bulk", config, .{ .storage = reader.storage(), .backend_options = .{ .backend = .{ .read_only = true, .create_if_missing = false } } });
     defer index.close();
     index.setIo(io);

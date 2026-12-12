@@ -19145,7 +19145,7 @@ pub const IndexManager = struct {
                 }
             }
             const stream_started = nowNs();
-            _ = try src_entry.index.streamSplitMembers(split_key, dense_split_batch_size, &ctx, Context.consume);
+            _ = try src_entry.index.streamSplitMembersTo(dest_entry.index, split_key, dense_split_batch_size, &ctx, Context.consume);
             handoffs[i].stream_ns += elapsedSince(stream_started);
 
             const before_insert = dest_entry.index.getWriteProfile();
@@ -39276,6 +39276,7 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
     const field = root.object.get("field") orelse return error.InvalidIndexConfig;
     const dims = root.object.get("dims") orelse return error.InvalidIndexConfig;
     const metric = root.object.get("metric");
+    const leann = try parseLeannDenseOptions(root.object);
 
     const embedding_names = try parseArtifactSourcesAlloc(alloc, root.object);
     errdefer {
@@ -39294,7 +39295,7 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
         else
             null,
         .embedding_names = embedding_names,
-        .leann = try parseLeannDenseOptions(root.object),
+        .leann = leann,
         .external = if (root.object.get("external")) |value|
             switch (value) {
                 .bool => value.bool,
@@ -39355,7 +39356,7 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
         .quantization_bits = if (root.object.get("quantization_bits")) |value| blk: {
             if (value != .integer or value.integer < 1 or value.integer > 8) return error.InvalidIndexConfig;
             break :blk @intCast(value.integer);
-        } else 0,
+        } else if (leann != null) 1 else 0, // LEANN keeps an empty HBC root.
         .quantization_refine = if (root.object.get("quantization_refine")) |value| blk: {
             if (value != .string) return error.InvalidIndexConfig;
             break :blk std.meta.stringToEnum(@FieldType(hbc_mod.HBCConfig, "quantization_refine"), value.string) orelse return error.InvalidIndexConfig;

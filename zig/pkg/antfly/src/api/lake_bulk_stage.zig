@@ -239,7 +239,7 @@ pub const Stage = struct {
             generation = try probe.call("source_checkpoint_publish", files.publishCheckpointPaged, .{ self.a, &checkpoint, generation, "vectors/", self.store, self.token, budget, @as(?files.Reuse, null) });
             generation = try probe.call("source_sample_publish", work.publishPartition, .{ self.a, self.store, checkpoint.storage, generation, self.spool_path, partition, self.token, budget, true });
         }
-        const root: work.Root = .{ .spool_from_exact = true, .binding = self.binding, .recipe = self.recipe, .dims = self.dims, .algorithm = self.algorithm, .input_allowance = self.allowance, .generation = generation, .partition = partition, .file_directory = try probe.call("source_identity_directory", state.Plan.publishDirectory, .{ &self.plan, self.a, self.store, generation.domain, self.token }), .rng_hi = self.index.rng.hi, .rng_lo = self.index.rng.lo };
+        const root: work.Root = .{ .spool_from_exact = true, .binding = self.binding, .recipe = work.codecRecipe(self.recipe, self.index.config.quantization_bits), .dims = self.dims, .algorithm = self.algorithm, .input_allowance = self.allowance, .generation = generation, .partition = partition, .file_directory = try probe.call("source_identity_directory", state.Plan.publishDirectory, .{ &self.plan, self.a, self.store, generation.domain, self.token }), .rng_hi = self.index.rng.hi, .rng_lo = self.index.rng.lo };
         if (provider.bulk_checkpoints) try probe.call("source_receipt_save", work.save, .{ self.a, provider, self.store, self.name, root, self.token });
         self.finished = root;
         checkpoint.deinit();

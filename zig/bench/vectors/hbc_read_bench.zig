@@ -1087,6 +1087,7 @@ fn hbcConfig(cfg: Config) hbc.HBCConfig {
         .rerank_policy = cfg.rerank_policy,
         .quantizer_seed = cfg.seed,
         .use_random_ortho_trans = cfg.use_random_ortho_trans,
+        .quantization_bits = 1,
         .bulk_build_algo = cfg.bulk_build_algo,
         .kmeans_backend = cfg.kmeans_backend,
         .kmeans_update_strategy = cfg.kmeans_update_strategy,
