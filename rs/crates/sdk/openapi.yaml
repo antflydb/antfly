@@ -64661,6 +64661,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -65040,6 +65042,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -65218,6 +65222,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -66973,6 +66979,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -67013,6 +67021,8 @@ components:
                         - start
                         - end
                       additionalProperties: false
+                      description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                        and the end is exclusive. Both must fall on code point boundaries.
                       default: null
                       nullable: true
                   required:
@@ -67355,6 +67365,8 @@ components:
                         - start
                         - end
                       additionalProperties: false
+                      description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                        and the end is exclusive. Both must fall on code point boundaries.
                       default: null
                       nullable: true
                   required:
@@ -67413,6 +67425,8 @@ components:
                         - start
                         - end
                       additionalProperties: false
+                      description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                        and the end is exclusive. Both must fall on code point boundaries.
                       default: null
                       nullable: true
                   required:
@@ -67477,6 +67491,8 @@ components:
                       - start
                       - end
                     additionalProperties: false
+                    description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                      and the end is exclusive. Both must fall on code point boundaries.
                     default: null
                     nullable: true
                 required:
@@ -67544,6 +67560,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -68047,6 +68065,8 @@ components:
                       - start
                       - end
                     additionalProperties: false
+                    description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                      and the end is exclusive. Both must fall on code point boundaries.
                     default: null
                     nullable: true
                 required:
@@ -68087,6 +68107,8 @@ components:
                             - start
                             - end
                           additionalProperties: false
+                          description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                            and the end is exclusive. Both must fall on code point boundaries.
                           default: null
                           nullable: true
                       required:
@@ -68236,6 +68258,8 @@ components:
                           - start
                           - end
                         additionalProperties: false
+                        description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                          and the end is exclusive. Both must fall on code point boundaries.
                         default: null
                         nullable: true
                     required:
@@ -68431,6 +68455,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -69018,6 +69044,8 @@ components:
                               - start
                               - end
                             additionalProperties: false
+                            description: Half-open UTF-8 byte offsets into evidence.text. The start is
+                              inclusive and the end is exclusive. Both must fall on code point boundaries.
                             default: null
                             nullable: true
                         required:
@@ -69061,6 +69089,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -69238,6 +69268,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -69309,6 +69341,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -69411,6 +69445,8 @@ components:
                       - start
                       - end
                     additionalProperties: false
+                    description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                      and the end is exclusive. Both must fall on code point boundaries.
                     default: null
                     nullable: true
                 required:
@@ -69523,6 +69559,8 @@ components:
                         - start
                         - end
                       additionalProperties: false
+                      description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                        and the end is exclusive. Both must fall on code point boundaries.
                       default: null
                       nullable: true
                   required:
@@ -69598,6 +69636,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -70451,6 +70491,8 @@ components:
                       - start
                       - end
                     additionalProperties: false
+                    description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                      and the end is exclusive. Both must fall on code point boundaries.
                     default: null
                     nullable: true
                 required:
@@ -70491,6 +70533,8 @@ components:
                             - start
                             - end
                           additionalProperties: false
+                          description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                            and the end is exclusive. Both must fall on code point boundaries.
                           default: null
                           nullable: true
                       required:
@@ -70697,6 +70741,8 @@ components:
                               - start
                               - end
                             additionalProperties: false
+                            description: Half-open UTF-8 byte offsets into evidence.text. The start is
+                              inclusive and the end is exclusive. Both must fall on code point boundaries.
                             default: null
                             nullable: true
                         required:
@@ -70827,6 +70873,8 @@ components:
                       - start
                       - end
                     additionalProperties: false
+                    description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                      and the end is exclusive. Both must fall on code point boundaries.
                     default: null
                     nullable: true
                 required:
@@ -70867,6 +70915,8 @@ components:
                             - start
                             - end
                           additionalProperties: false
+                          description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                            and the end is exclusive. Both must fall on code point boundaries.
                           default: null
                           nullable: true
                       required:
@@ -71059,6 +71109,8 @@ components:
                   - start
                   - end
                 additionalProperties: false
+                description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and
+                  the end is exclusive. Both must fall on code point boundaries.
                 default: null
                 nullable: true
             required:
@@ -71266,6 +71318,8 @@ components:
                                 - start
                                 - end
                               additionalProperties: false
+                              description: Half-open UTF-8 byte offsets into evidence.text. The start
+                                is inclusive and the end is exclusive. Both must fall on code point boundaries.
                               default: null
                               nullable: true
                           required:
@@ -71306,6 +71360,9 @@ components:
                                       - start
                                       - end
                                     additionalProperties: false
+                                    description: Half-open UTF-8 byte offsets into evidence.text. The
+                                      start is inclusive and the end is exclusive. Both must fall on code
+                                      point boundaries.
                                     default: null
                                     nullable: true
                                 required:
@@ -71455,6 +71512,9 @@ components:
                                     - start
                                     - end
                                   additionalProperties: false
+                                  description: Half-open UTF-8 byte offsets into evidence.text. The start
+                                    is inclusive and the end is exclusive. Both must fall on code point
+                                    boundaries.
                                   default: null
                                   nullable: true
                               required:
@@ -71645,6 +71705,8 @@ components:
                         - start
                         - end
                       additionalProperties: false
+                      description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                        and the end is exclusive. Both must fall on code point boundaries.
                       default: null
                       nullable: true
                   required:
@@ -71741,6 +71803,8 @@ components:
                             - start
                             - end
                           additionalProperties: false
+                          description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                            and the end is exclusive. Both must fall on code point boundaries.
                           default: null
                           nullable: true
                       required:
@@ -71853,6 +71917,8 @@ components:
                               - start
                               - end
                             additionalProperties: false
+                            description: Half-open UTF-8 byte offsets into evidence.text. The start is
+                              inclusive and the end is exclusive. Both must fall on code point boundaries.
                             default: null
                             nullable: true
                         required:
@@ -72394,6 +72460,8 @@ components:
                             - start
                             - end
                           additionalProperties: false
+                          description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                            and the end is exclusive. Both must fall on code point boundaries.
                           default: null
                           nullable: true
                       required:
@@ -72434,6 +72502,9 @@ components:
                                   - start
                                   - end
                                 additionalProperties: false
+                                description: Half-open UTF-8 byte offsets into evidence.text. The start
+                                  is inclusive and the end is exclusive. Both must fall on code point
+                                  boundaries.
                                 default: null
                                 nullable: true
                             required:
@@ -72583,6 +72654,8 @@ components:
                                 - start
                                 - end
                               additionalProperties: false
+                              description: Half-open UTF-8 byte offsets into evidence.text. The start
+                                is inclusive and the end is exclusive. Both must fall on code point boundaries.
                               default: null
                               nullable: true
                           required:
@@ -72804,6 +72877,8 @@ components:
                             - start
                             - end
                           additionalProperties: false
+                          description: Half-open UTF-8 byte offsets into evidence.text. The start is inclusive
+                            and the end is exclusive. Both must fall on code point boundaries.
                           default: null
                           nullable: true
                       required:

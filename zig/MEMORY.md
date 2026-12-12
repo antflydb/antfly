@@ -991,6 +991,12 @@ judge tasks; a new judge's precision/recall still requires its actual prediction
 
 ### Intake credential screening
 
+An evidence reference's optional `span` uses half-open UTF-8 byte offsets into
+`evidence.text`. Both `start` (inclusive) and `end` (exclusive) must fall on
+code point boundaries. In `Zoë: the café pilot is live.`, `{"start":6,"end":29}`
+cites `the café pilot is live`. Character indices may select a different valid
+substring without triggering `InvalidMemorySpan`.
+
 `intake_screening` is versioned native configuration. Its default `reject` mode
 refuses recognizable credentials before writing evidence, claims or a receipt.
 `redact` replaces detected content with `[REDACTED]`. Identifier/key changes are

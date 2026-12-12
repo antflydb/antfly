@@ -22,7 +22,8 @@ class MemoryRecallResultItemsItemMemoryExplicitDispositionType0ProvenanceType0Ev
     Attributes:
         id (str):
         span (MemoryRecallResultItemsItemMemoryExplicitDispositionType0ProvenanceType0EvidenceItemSpanType0 | None |
-            Unset):
+            Unset): Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both
+            must fall on code point boundaries.
     """
 
     id: str

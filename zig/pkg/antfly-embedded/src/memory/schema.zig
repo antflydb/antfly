@@ -31,6 +31,9 @@ fn build(comptime T: type, a: std.mem.Allocator, comptime strict: bool) anyerror
             inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
                 if (strict and comptime std.mem.eql(u8, name, "metadata") and Field == ?std.json.Value) continue;
                 var property = try build(Field, a, strict);
+                if (!strict and Field == ?@import("types.zig").Span) {
+                    try property.object.put(a, "description", .{ .string = "Half-open UTF-8 byte offsets into evidence.text. The start is inclusive and the end is exclusive. Both must fall on code point boundaries." });
+                }
                 if (comptime std.mem.eql(u8, name, "metadata") and (Field == ?std.json.Value or Field == std.json.Value)) {
                     const target = if (Field == ?std.json.Value) &property.object.getPtr("anyOf").?.array.items[0] else &property;
                     try target.object.put(a, "type", .{ .string = "object" });
@@ -119,4 +122,15 @@ test "memory wire schemas preserve scalar defaults and native integer domains" {
     const strict = try value(Contract, a);
     try std.testing.expectEqual(@as(usize, 5), strict.object.get("required").?.array.items.len);
     try std.testing.expect(strict.object.get("properties").?.object.get("include_provisional").?.object.get("default") == null);
+}
+
+test "memory wire schema documents evidence span units without changing strict output" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const EvidenceRef = @import("types.zig").EvidenceRef;
+    const public = try wire(EvidenceRef, arena.allocator());
+    const span = public.object.get("properties").?.object.get("span").?.object;
+    try std.testing.expect(std.mem.startsWith(u8, span.get("description").?.string, "Half-open UTF-8 byte offsets into evidence.text"));
+    const strict = try value(EvidenceRef, arena.allocator());
+    try std.testing.expect(!strict.object.get("properties").?.object.get("span").?.object.contains("description"));
 }
