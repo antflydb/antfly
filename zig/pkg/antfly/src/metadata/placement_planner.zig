@@ -505,7 +505,7 @@ fn pairScore(
     return total;
 }
 
-fn domainScore(
+pub fn domainScore(
     selected: []const u64,
     candidate_node_id: u64,
     candidate_domains: []const CandidateDomain,

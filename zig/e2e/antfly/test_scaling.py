@@ -24,7 +24,8 @@ import signal
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -1885,8 +1886,9 @@ def compact_scaling_cluster(request: pytest.FixtureRequest) -> MultiNodeScalingC
         cluster.stop(test_failed=bool(report and report.failed))
 
 
-@pytest.fixture(params=["raft", "quepaxa"])
-def drain_scaling_cluster(request: pytest.FixtureRequest) -> MultiNodeScalingCluster:
+def _replicated_scaling_cluster(
+    request: pytest.FixtureRequest, initial_data_node_count: int
+) -> Iterator[MultiNodeScalingCluster]:
     backend = request.param
     if backend == "quepaxa" and os.environ.get("ANTFLY_E2E_QUEPAXA") != "1":
         pytest.skip("set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification")
@@ -1895,6 +1897,7 @@ def drain_scaling_cluster(request: pytest.FixtureRequest) -> MultiNodeScalingClu
     cluster = MultiNodeScalingCluster(
         "antfly" if metadata and data else _scaling_antfly_binary(),
         backend=backend,
+        initial_data_node_count=initial_data_node_count,
         replication_factor=3,
         metadata_binary=resolve_binary_path(metadata) if metadata else None,
         data_binary=resolve_binary_path(data) if data else None,
@@ -1904,6 +1907,20 @@ def drain_scaling_cluster(request: pytest.FixtureRequest) -> MultiNodeScalingClu
     finally:
         report = getattr(request.node, "rep_call", None)
         cluster.stop(test_failed=bool(report and report.failed))
+
+
+@pytest.fixture(params=["raft", "quepaxa"])
+def drain_scaling_cluster(
+    request: pytest.FixtureRequest,
+) -> Iterator[MultiNodeScalingCluster]:
+    yield from _replicated_scaling_cluster(request, 5)
+
+
+@pytest.fixture(params=["raft", "quepaxa"])
+def scale_out_scaling_cluster(
+    request: pytest.FixtureRequest,
+) -> Iterator[MultiNodeScalingCluster]:
+    yield from _replicated_scaling_cluster(request, 3)
 
 
 @pytest.fixture
@@ -2622,13 +2639,23 @@ def test_autoscaling_drains_data_node_and_replaces_placements(
 
 
 def test_autoscaling_adds_data_node_and_assigns_placements(
-    compact_scaling_cluster: MultiNodeScalingCluster,
+    scale_out_scaling_cluster: MultiNodeScalingCluster,
 ) -> None:
-    cluster = compact_scaling_cluster
+    cluster = scale_out_scaling_cluster
     table_name = f"scale_add_{time.time_ns()}"
     cluster.create_table(table_name, num_shards=8)
 
     initial_groups = _wait_for_group_count(cluster, table_name, min_count=8)
+    ranges = [
+        row
+        for row in cluster.metadata_snapshot()["ranges"]
+        if int(row["group_id"]) in initial_groups
+    ]
+    docs = {
+        f"{row['start_key']}0-scale-out": {"shard": row["start_key"]} for row in ranges
+    }
+    assert len(docs) == 8, ranges
+    _insert_docs(cluster, table_name, docs, min_group_count=8)
     initial_nodes = wait_until(
         lambda: (
             nodes
@@ -2656,6 +2683,47 @@ def test_autoscaling_adds_data_node_and_assigns_placements(
         f"snapshot: {cluster.metadata_snapshot()}\n"
         f"{cluster.debug_logs()}"
     )
+
+    def serving_after_reallocation() -> dict[int, set[int]] | None:
+        snapshots = _all_metadata_snapshots(cluster)
+        if not snapshots or any(
+            snapshot.get("reallocation_request") for snapshot in snapshots
+        ):
+            return None
+        rosters = []
+        for snapshot in snapshots:
+            roster: dict[int, set[int]] = {group: set() for group in initial_groups}
+            for intent in snapshot["placement_intents"]:
+                record = intent["record"]
+                group = int(record["group_id"])
+                if group in roster and intent["serving_state"] == "serving":
+                    roster[group].add(int(record["local_node_id"]))
+            rosters.append(roster)
+        first = rosters[0]
+        if any(roster != first for roster in rosters[1:]) or any(
+            len(nodes) != 3 for nodes in first.values()
+        ):
+            return None
+        counts = Counter(node for nodes in first.values() for node in nodes)
+        if counts[int(new_node["id"])] == 0:
+            return None
+        if cluster.backend == "quepaxa" and (
+            len(counts) != 4 or max(counts.values()) - min(counts.values()) > 1
+        ):
+            return None
+        return first
+
+    settled = wait_until(serving_after_reallocation, timeout_s=120, interval_s=0.5)
+    assert settled, (cluster.metadata_snapshot_diagnostic(), cluster.debug_logs())
+    if cluster.backend == "quepaxa":
+        cluster.trigger_reallocate()
+        assert wait_until(serving_after_reallocation, timeout_s=30) == settled
+    _assert_docs_readable(cluster, table_name, docs, consistency="read_index")
+    updates = {
+        key: {**document, "after_scale_out": True} for key, document in docs.items()
+    }
+    _insert_docs(cluster, table_name, updates, min_group_count=8)
+    _assert_docs_readable(cluster, table_name, updates, consistency="read_index")
 
 
 def test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads(

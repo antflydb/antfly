@@ -1228,6 +1228,12 @@ fn AdapterFor(comptime Group: type) type {
             try applyNodeLifecycle(raw, .{ .request_node_shutdown = .{ .node_id = node_id } });
         }
 
+        fn triggerReallocate(raw: *anyopaque) !void {
+            const self: *Group = @ptrCast(@alignCast(raw));
+            const now: u64 = @intCast(@max(0, @divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_ms)));
+            try self.requestReallocation(now);
+        }
+
         fn cancelNodeShutdown(raw: *anyopaque, node_id: u64) !void {
             try applyNodeLifecycle(raw, .{ .cancel_node_shutdown = .{ .node_id = node_id } });
         }
@@ -1486,6 +1492,7 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .cancel_node_shutdown = Adapter.cancelNodeShutdown,
             .finalize_node_shutdown = Adapter.finalizeNodeShutdown,
             .report_store_update = Adapter.reportStoreUpdate,
+            .trigger_reallocate = Adapter.triggerReallocate,
             .upsert_schema_progress_batch = Adapter.upsertSchemaProgressBatch,
             .upsert_schema_progress = Adapter.upsertSchemaProgress,
             .report_store_baseline = Adapter.reportStoreBaseline,

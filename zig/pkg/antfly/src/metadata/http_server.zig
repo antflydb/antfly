@@ -2158,6 +2158,10 @@ pub const MetadataHttpServer = struct {
         try server.delete(node_path, httpx.Handler.bind(self, metadataFinalizeNodeShutdown));
     }
 
+    pub fn registerReallocation(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        try server.post(routes.Routes.internal_reallocate, httpx.Handler.bind(self, metadataTriggerReallocate));
+    }
+
     pub fn registerRoutes(self: *MetadataHttpServer, server: *httpx.Server) !void {
         try self.registerCatalogSnapshotTransfer(server);
         try server.post(snapshot_transfer.peer_path, httpx.Handler.bind(self, metadataPeerSnapshotPage));
@@ -2202,7 +2206,7 @@ pub const MetadataHttpServer = struct {
         try self.registerScopeRetirement(server);
         try self.registerCatalogPublicationChecks(server);
         try server.post(routes.Routes.internal_catalog_group_retirement_check, httpx.Handler.bind(self, metadataCatalogGroupRetirementCheck));
-        try server.post(routes.Routes.internal_reallocate, httpx.Handler.bind(self, metadataTriggerReallocate));
+        try self.registerReallocation(server);
         try self.registerSchemaProgress(server);
         try server.post(routes.Routes.internal_restore_progress, httpx.Handler.bind(self, metadataUpsertRestoreProgress));
         try server.postWithBodyLimit(

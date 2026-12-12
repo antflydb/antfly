@@ -159,6 +159,7 @@ pub fn Group(comptime Peer: type) type {
         table_mutation_lanes: [32]std.Io.Mutex = @splat(.init),
         allow_online_merge_admissions: bool = false,
         allow_five_voter_shards: bool = false,
+        allow_reallocation: bool = false,
         catalog_mutation_mutex: std.Io.Mutex = .init,
         store_report_lanes: [64]std.Io.Mutex = @splat(.init),
         report_fragment_mutex: std.atomic.Mutex = .unlocked,
@@ -322,6 +323,48 @@ pub fn Group(comptime Peer: type) type {
             if (!try self.decoderCapabilityReady(successor_decoder_key, topology_protocol.quepaxa_successor_quorum_version))
                 return error.ApplicationDecoderUnavailable;
             try self.commitSuccessorAt(cut, plan, try plan.digest());
+        }
+
+        pub fn requestReallocation(self: *Self, requested_at_ms: u64) !void {
+            if (!self.allow_reallocation) return error.UnsupportedOperation;
+            const contract = @import("reallocation_request.zig");
+            const request_id = try contract.generateRequestId(self.peer.io);
+            const topology = self.topologyActivation(contract.barrier_protocol_version);
+            for (0..8) |_| {
+                const cut = try self.readCut();
+                const receipt = self.proposeAfter(cut, request_id, .{ .upsert_reallocation_request = .{
+                    .request_id = request_id,
+                    .requested_at_ms = requested_at_ms,
+                    .barrier_protocol_version = contract.barrier_protocol_version,
+                    .metadata_incarnation = topology.incarnation,
+                    .protected_metadata_member_count = topology.member_count,
+                    .protected_metadata_membership_fingerprint = topology.membership_fingerprint,
+                } }) catch |err| switch (err) {
+                    error.PrefixChanged => continue,
+                    else => return err,
+                };
+                _ = try self.waitForApplied(receipt);
+                return;
+            }
+            return error.PrefixChanged;
+        }
+
+        pub fn activeReallocation(self: *Self, cut: ReadCut) !?@import("reallocation_request.zig").ReallocationRequestRecord {
+            const request = (try self.store.getReallocationRequest(cut.group)) orelse return null;
+            const contract = @import("reallocation_request.zig");
+            const topology = self.topologyActivation(contract.barrier_protocol_version);
+            if (request.barrier_protocol_version != contract.barrier_protocol_version or
+                !std.meta.eql(request.metadata_incarnation, @as(?incarnation.MetadataClusterIncarnation, cut.incarnation)) or
+                request.protected_metadata_member_count != topology.member_count or
+                !std.meta.eql(request.protected_metadata_membership_fingerprint, topology.membership_fingerprint))
+                return error.ReallocationProtocolUpgradeRequired;
+            return request;
+        }
+
+        pub fn completeReallocationAt(self: *Self, cut: ReadCut, request_id: u128) !void {
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const receipt = try self.proposeAfter(cut, entropy.interface().int(u128) | 1, .{ .remove_reallocation_request = .{ .expected_request_id = request_id } });
+            _ = try self.waitForApplied(receipt);
         }
 
         fn enrollSuccessorForPlan(self: *Self, cut: ReadCut, plan: successor.Plan) !bool {

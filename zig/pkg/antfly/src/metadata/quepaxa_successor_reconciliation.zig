@@ -144,7 +144,10 @@ const FailureTracker = struct {
 
 pub const Reconciler = struct {
     pending: Cursor = .{},
+    saw_pending: bool = false,
     repairs: Cursor = .{},
+    balance: Cursor = .{},
+    reallocation_id: ?u128 = null,
     probes: Cursor = .{},
     failures: FailureTracker = .{},
     probe_owner: ?jobs.WorkToken = null,
@@ -158,26 +161,57 @@ pub const Reconciler = struct {
         const bytes = try group.store.pendingQuePaxaSuccessorJson(a, cut.group, self.pending.after());
         const page = try std.json.parseFromSliceLeaky(successor.PlanPage, a, bytes, .{});
         try self.pending.advance(page.after);
+        if (page.plan != null) self.saw_pending = true;
+        const pending_clear = page.after == null and !self.saw_pending;
+        if (page.after == null) self.saw_pending = false;
         const plan = page.plan orelse repair: {
             if (!repair_placements and !repair_failed_stores) return false;
             if (repair_failed_stores and try self.probeStores(a, group, cut.group, work, client))
                 cut = try group.readWorkCut(work);
             var confirmed: [successor.StoreObservation.max_failures]successor.StoreObservation = undefined;
+            const failures = if (repair_failed_stores) self.failures.confirmed(time.monotonicNs(), &confirmed) else &.{};
             const candidates = try group.store.quepaxaRepairCandidatePageJson(a, cut.group, .{
                 .after = self.repairs.after(),
-                .failures = if (repair_failed_stores) self.failures.confirmed(time.monotonicNs(), &confirmed) else &.{},
+                .failures = failures,
             });
             const repairs = try std.json.parseFromSliceLeaky(successor.PlanPage, a, candidates, .{});
-            if (repairs.plan) |candidate| {
+            const candidate = if (repairs.plan) |candidate| selected: {
                 try group.reserveRepairAt(cut, candidate);
                 try self.repairs.advance(repairs.after);
-                // Reservation changed the prefix. Start the sealed handoff
-                // from a new ownership-checked cut in this same step.
-                cut = try group.readWorkCut(work);
-                break :repair candidate;
-            }
-            try self.repairs.advance(repairs.after);
-            return false;
+                self.balance = .{};
+                break :selected candidate;
+            } else selected: {
+                try self.repairs.advance(repairs.after);
+                if (!repair_placements) return false;
+                const request = (try group.activeReallocation(cut)) orelse return false;
+                if (!pending_clear) return page.after != null;
+                if (self.reallocation_id != @as(?u128, request.request_id)) {
+                    self.reallocation_id = request.request_id;
+                    self.balance = .{};
+                }
+                const moves = try group.store.quepaxaRepairCandidatePageJson(a, cut.group, .{
+                    .after = self.balance.after(),
+                    .failures = failures,
+                    .rebalance = true,
+                });
+                const relocation = try std.json.parseFromSliceLeaky(successor.PlanPage, a, moves, .{});
+                const next = relocation.plan orelse {
+                    try self.balance.advance(relocation.after);
+                    if (relocation.after == null) try group.completeReallocationAt(cut, request.request_id);
+                    return true;
+                };
+                try group.reserveRepairAt(cut, next);
+                // An activation changes load on two nodes and may make an
+                // earlier range eligible again. Recheck the full inventory.
+                self.balance = .{};
+                break :selected next;
+            };
+            // Reservation changed the prefix. Start the sealed handoff
+            // from a new ownership-checked cut in this same step.
+            self.pending = .{};
+            self.saw_pending = false;
+            cut = try group.readWorkCut(work);
+            break :repair candidate;
         };
         if (plan.metadata_group != cut.group or !std.meta.eql(plan.metadata_incarnation, cut.incarnation) or
             !@import("initial_placement.zig").supportsHostedVoterCount(plan.predecessor.len) or plan.successor.len != plan.predecessor.len) return error.InvalidSuccessorPlan;

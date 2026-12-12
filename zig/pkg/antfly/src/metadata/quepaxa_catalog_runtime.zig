@@ -171,6 +171,7 @@ pub fn Server(comptime voters: usize) type {
             try self.admin.registerCatalogSnapshotTransfer(&self.http_server);
             try routes.MetadataHttpServer.registerNodeRegistrationBackend(&self.http_server, &self.registration);
             try self.admin.registerNodeLifecycle(&self.http_server);
+            try self.admin.registerReallocation(&self.http_server);
             try self.admin.registerStoreReadiness(&self.http_server);
             try self.admin.registerStoreReporting(&self.http_server);
             try self.admin.registerSchemaProgress(&self.http_server);

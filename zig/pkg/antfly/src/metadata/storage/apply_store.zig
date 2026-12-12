@@ -55336,11 +55336,11 @@ pub const ApplyStore = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const plan = try self.quepaxaReplacementCandidateTxn(a, &txn, metadata_group, group, false, &.{});
+        const plan = try self.quepaxaReplacementCandidateTxn(a, &txn, metadata_group, group, false, &.{}, null);
         return std.json.Stringify.valueAlloc(alloc, plan, .{});
     }
 
-    fn quepaxaReplacementCandidateTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, metadata_group: u64, group: u64, unreserved_only: bool, failures: []const successor_plan.StoreObservation) !?successor_plan.Plan {
+    fn quepaxaReplacementCandidateTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, metadata_group: u64, group: u64, unreserved_only: bool, failures: []const successor_plan.StoreObservation, loads: ?*const std.AutoHashMapUnmanaged(u64, usize)) !?successor_plan.Plan {
         var key: [256]u8 = undefined;
         if (try stagingGet(txn, try nativeReturnCutoverKey(&key, metadata_group, group)) != null) return null;
         const genesis = (try loadQuePaxaPlacementGenesisTxn(a, txn, metadata_group, group)) orelse return null;
@@ -55379,8 +55379,8 @@ pub const ApplyStore = struct {
         var retired: ?usize = null;
         const planner = @import("../placement_planner.zig");
         const surviving_count = current.members.len - 1;
-        var survivor_domains: [initial_placement.max_hosted_voters - 1]planner.CandidateDomain = undefined;
-        var survivor_nodes: [initial_placement.max_hosted_voters - 1]u64 = undefined;
+        var survivor_domains: [initial_placement.max_hosted_voters]planner.CandidateDomain = undefined;
+        var survivor_nodes: [initial_placement.max_hosted_voters]u64 = undefined;
         var survivors: usize = 0;
         for (current.members, 0..) |member, index| {
             const node = try self.loadNodeRecordTxn(txn, metadata_group, member.node_id);
@@ -55398,7 +55398,6 @@ pub const ApplyStore = struct {
             if (record.node_id != member.node_id or record.replica_root_incarnation != member.root_incarnation or
                 !std.meta.eql(record.replica_root_public_key, member.root_public_key) or
                 record.api_url.len == 0 or record.raft_url.len == 0) return null;
-            if (survivors == surviving_count) return null;
             survivor_nodes[survivors] = member.node_id;
             survivor_domains[survivors] = .{
                 .node_id = member.node_id,
@@ -55407,7 +55406,21 @@ pub const ApplyStore = struct {
             };
             survivors += 1;
         }
-        const retire_index = retired orelse return null;
+        const balancing_loads = if (retired == null) loads orelse return null else null;
+        var removed_domain: ?planner.CandidateDomain = null;
+        if (balancing_loads) |counts| {
+            // All original members are healthy, so these arrays still follow roster order.
+            var hottest: usize = 0;
+            for (current.members, 0..) |member, index| {
+                if ((counts.get(member.node_id) orelse 0) > (counts.get(current.members[hottest].node_id) orelse 0)) hottest = index;
+            }
+            retired = hottest;
+            removed_domain = survivor_domains[hottest];
+            survivors -= 1;
+            survivor_nodes[hottest] = survivor_nodes[survivors];
+            survivor_domains[hottest] = survivor_domains[survivors];
+        }
+        const retire_index = retired.?;
         if (survivors != surviving_count) return null;
 
         // A removed root can register under another node or store ID.
@@ -55448,13 +55461,34 @@ pub const ApplyStore = struct {
         const candidates = try @import("../state.zig").deriveStoreCandidateInfo(a, &.{}, available.items);
         if (candidates.len == 0) return null;
         const ordered = try a.alloc(u64, candidates.len);
-        const domains = try a.alloc(planner.CandidateDomain, candidates.len + survivors);
+        const candidate_domain_count = candidates.len + survivors;
+        const domains = try a.alloc(planner.CandidateDomain, candidate_domain_count + @intFromBool(removed_domain != null));
         for (candidates, ordered, domains[0..candidates.len]) |candidate, *node_id, *domain| {
             node_id.* = candidate.node_id;
             domain.* = candidate.placementDomain(false);
         }
-        @memcpy(domains[candidates.len..], survivor_domains[0..survivors]);
-        const selected = planner.chooseNextRepairCandidate(ordered, survivor_nodes[0..survivors], domains, table.placement_role) orelse return null;
+        @memcpy(domains[candidates.len..candidate_domain_count], survivor_domains[0..survivors]);
+        const peers = survivor_nodes[0..survivors];
+        const eligible_nodes = if (balancing_loads) |counts| eligible: {
+            const old_node = current.members[retire_index].node_id;
+            domains[candidate_domain_count] = removed_domain.?;
+            const old_load = counts.get(old_node) orelse 0;
+            const old_score = planner.domainScore(peers, old_node, domains);
+            var good: usize = 0;
+            for (ordered) |node| {
+                if (old_load -| (counts.get(node) orelse 0) < 2 or planner.domainScore(peers, node, domains) > old_score) continue;
+                ordered[good] = node;
+                good += 1;
+            }
+            const Sort = struct {
+                fn lessThan(load: *const std.AutoHashMapUnmanaged(u64, usize), left: u64, right: u64) bool {
+                    return (load.get(left) orelse 0) < (load.get(right) orelse 0);
+                }
+            };
+            std.mem.sort(u64, ordered[0..good], counts, Sort.lessThan);
+            break :eligible ordered[0..good];
+        } else ordered;
+        const selected = planner.chooseNextRepairCandidate(eligible_nodes, peers, domains, table.placement_role) orelse return null;
         const store_id = for (candidates) |candidate| {
             if (candidate.node_id == selected) break candidate.store_id;
         } else unreachable;
@@ -55500,10 +55534,27 @@ pub const ApplyStore = struct {
         const rows = try self.store.scanPrefixPage(a, prefix, query.after, 64);
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
+        var loads: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+        if (query.rebalance) {
+            var buffer: [192]u8 = undefined;
+            const placement_prefix = try placementPrefixForGroup(&buffer, metadata_group);
+            var cursor = try txn.openCursor();
+            defer cursor.close();
+            var row = try cursor.seekAtOrAfter(placement_prefix);
+            while (row) |entry| : (row = try cursor.next()) {
+                if (!std.mem.startsWith(u8, entry.key, placement_prefix)) break;
+                const intent = try decodePlacementIntent(self.alloc, entry.value);
+                defer freePlacementIntent(self.alloc, intent);
+                if (intent.serving_state != .serving) continue;
+                const count = try loads.getOrPut(a, intent.record.local_node_id);
+                if (!count.found_existing) count.value_ptr.* = 0;
+                count.value_ptr.* += 1;
+            }
+        }
         var page: successor_plan.PlanPage = .{};
         for (rows) |row| {
             const group = std.fmt.parseInt(u64, row.key[prefix.len..], 10) catch return error.InvalidInitialPlacement;
-            const plan = (try self.quepaxaReplacementCandidateTxn(a, &txn, metadata_group, group, true, query.failures)) orelse continue;
+            const plan = (try self.quepaxaReplacementCandidateTxn(a, &txn, metadata_group, group, true, query.failures, if (query.rebalance) &loads else null)) orelse continue;
             page = .{ .after = row.key, .plan = plan };
             break;
         }
