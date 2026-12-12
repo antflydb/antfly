@@ -10,9 +10,9 @@ Zig build. Install:
 
 ```sh
 cd zig/pkg/inference/scripts/diarization
-uv sync --extra dev                       # score.py/corpora.py/run.py/tune.py + tests
-uv sync --extra dev --extra transformers  # also the nvidia/Nemotron-3-Diarization reference system
-uv sync --extra dev --extra multilingual  # also AISHELL-4 TextGrid -> RTTM conversion
+uv sync                       # score.py/corpora.py/run.py/tune.py + tests
+uv sync --extra transformers  # also the nvidia/Nemotron-3-Diarization reference system
+uv sync --extra multilingual  # also AISHELL-4 TextGrid -> RTTM conversion
 ```
 
 Run the unit tests (no network, no model, no audio downloads):
@@ -129,10 +129,15 @@ uv run python run.py \
 uv run python run.py \
     --manifest ~/.cache/antfly/diarization-corpora/manifest.json \
     --corpus voxconverse_test \
-    --system cam_baseline --model 3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx \
-    --server-url http://localhost:8080 \
+    --system cam_baseline \
+    --model csukuangfj/speaker-embedding-models:3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx \
+    --server-url http://localhost:8090/ai/v1 \
     --out-dir /path/to/results/cam_baseline_voxconverse_test
 ```
+
+The server URL includes the `/ai/v1` API prefix. Each file is posted whole as
+base64, so start the server with a body limit above the largest recording
+(`antfly-inference run --http-max-body-mb 1024`; the default is 10 MiB).
 
 `--limit N` runs only the first N manifest files — useful for a smoke test,
 or for the documented fixed subset when a full corpus run would take more

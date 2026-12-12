@@ -307,7 +307,8 @@ class CamBaselineSystem:
                 "mime_type": mime_type,
             },
             "outputs": {
-                "boundary_model": self.model,
+                # The boundary names a target, not a model.
+                "boundary_model": self.target_name,
                 "targets": [
                     {"name": self.target_name, "kind": "diarize", "model": self.model}
                 ],
