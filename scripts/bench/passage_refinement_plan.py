@@ -16,6 +16,7 @@
 """Validate private four-bit HBC captures and emit synthetic refinement addresses."""
 
 import argparse
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -174,7 +175,7 @@ def footprint(data, kib):
     }
 
 
-def validate_replay(directory, data):
+def validate_replay(directory, data, plan_digest):
     """Fail closed on missing modes, incorrect block coverage or cold leakage."""
     results = []
     for width, mode in (
@@ -188,6 +189,9 @@ def validate_replay(directory, data):
             content = trace.read_text()
             if content.splitlines().count("All 1 tests passed.") != 1:
                 raise ValueError(f"{trace}: failed or incomplete replay")
+            identities = re.findall(r"^REFINE_PLAN (.+)$", content, re.MULTILINE)
+            if identities != [f"sha256={plan_digest} column=refinement"]:
+                raise ValueError(f"{trace}: plan identity or column differs")
             passes = re.findall(r"REFINE mode=([^\n]+)", content)
             if len(passes) != 2:
                 raise ValueError(f"{trace}: expected cold and warm receipts")
@@ -257,9 +261,16 @@ if __name__ == "__main__":
         raise ValueError("ordered scoped rankings changed")
     data, totals = plan(lines)
     if args.replays:
-        if json.loads(args.output.read_text()) != data:
+        raw_plan = args.output.read_bytes()
+        if json.loads(raw_plan) != data:
             raise ValueError("the existing plan differs from the captured decisions")
-        print(json.dumps(validate_replay(args.replays, data)))
+        print(
+            json.dumps(
+                validate_replay(
+                    args.replays, data, hashlib.sha256(raw_plan).hexdigest()
+                )
+            )
+        )
         raise SystemExit(0)
     with args.output.open("x") as dst:
         json.dump(data, dst, separators=(",", ":"))

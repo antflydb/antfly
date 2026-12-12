@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -71,8 +73,17 @@ class RefinementPlanTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             rankings(self.lines)
 
-    def test_replay_rejects_extra_warm_io(self):
+    def test_replay_rejects_different_plans_and_extra_warm_io(self):
         data, _ = plan(self.lines)
+        for query in data["queries"]:
+            query["selected"].insert(0, 1)
+        other_data = {
+            **data,
+            "queries": [{**query, "selected": [2, 10]} for query in data["queries"]],
+        }
+        self.assertEqual(footprint(data, 4), footprint(other_data, 4))
+        digest = hashlib.sha256(json.dumps(data).encode()).hexdigest()
+        other_digest = hashlib.sha256(json.dumps(other_data).encode()).hexdigest()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for width, mode in (
@@ -84,15 +95,23 @@ class RefinementPlanTest(unittest.TestCase):
                 for kib in (4, 16, 64, 256):
                     log = root / f"replay-{width}-{mode}-{kib}.log"
                     tag = f"REFINE mode={mode} kib={kib} callers={width}"
+                    checked = 4096 if mode == "sparse" and kib == 4 else 4312
                     log.write_text(
-                        f"{tag} warm=false checked=4312 reads=1 bytes=8192\n"
+                        f"REFINE_PLAN sha256={digest} column=refinement\n"
+                        f"{tag} warm=false checked={checked} reads=1 bytes=8192\n"
                         f"{tag} warm=true checked=0 reads=0 bytes=0\n"
-                        "REFINE_HASH bytes=4312\nAll 1 tests passed.\n"
+                        f"REFINE_HASH bytes={checked}\nAll 1 tests passed.\n"
                     )
-            self.assertEqual(len(validate_replay(root, data)), 16)
-            log.write_text(log.read_text().replace("reads=0", "reads=1"))
-            with self.assertRaises(ValueError):
-                validate_replay(root, data)
+            self.assertEqual(len(validate_replay(root, data, digest)), 16)
+            with self.assertRaisesRegex(ValueError, "plan identity or column"):
+                validate_replay(root, other_data, other_digest)
+            receipt = log.read_text()
+            log.write_text(receipt.replace("column=refinement", "column=sign"))
+            with self.assertRaisesRegex(ValueError, "plan identity or column"):
+                validate_replay(root, data, digest)
+            log.write_text(receipt.replace("reads=0", "reads=1"))
+            with self.assertRaisesRegex(ValueError, "physical reads"):
+                validate_replay(root, data, digest)
 
     def test_eligibility_masks(self):
         from passage_eligibility_plan import extract, groups
