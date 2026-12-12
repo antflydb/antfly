@@ -1370,7 +1370,10 @@ round up. The verifier requires a successful event for every expected
 part and the selected TLS group on every matching recorded upload
 attempt, the completion request and the recovery read. It relies on
 complete CloudTrail coverage of the drill. Retain the verified events
-alongside the restore evidence.
+alongside the restore evidence. When qualifying a retained version,
+pass `--recovery-version-id "$VERSION"` to verify that the CloudTrail
+GetObject event explicitly requested that version. Take the version and
+caller ARN from the pinned S3 recovery check for the deployed IAM role.
 [Native S3 uploader](lib/objectstore/src/s3.zig) · [CloudTrail S3 data events](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-logging-s3-info.html)
 
 Set the native CLI policy separately for administration and SQL.
@@ -5647,7 +5650,9 @@ and Colony's cloud copies and recovery permissions.
 
 The AWS deployment runbook includes read-only checks with JSON output for
 attached EBS volumes, snapshot-backed replacements, and pinned S3 recovery
-reads. Use that evidence alongside the Antfly restore result.
+reads. The S3 check can verify the recovery workload's IAM role ID,
+and the TLS evidence can verify the exact version requested. Use those
+records alongside the Antfly restore result.
 [Storage verification runbook](../docs/reference/s3-storage.md)
 
 Upgrades from upstream preserve data Raft protocol 80 for split

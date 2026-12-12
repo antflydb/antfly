@@ -235,7 +235,51 @@ def verify_object(audit, recover, bucket, owner, key, version, bucket_key, objec
         or result.get("ServerSideEncryption") != head["ServerSideEncryption"]
     ):
         raise VerificationError("object changed or recovery read failed verification")
-    return {"bucket": bucket, "version": pinned, "verified_recovery_bytes": 1}
+    return {
+        "bucket": bucket,
+        "bucket_owner": owner,
+        "object_key": key,
+        "version": pinned,
+        "etag": head["ETag"],
+        "bucket_key_arn": bucket_key,
+        "object_key_arn": object_key,
+        "verified_recovery_bytes": 1,
+    }
+
+
+def verify_s3_recovery(
+    audit, recover, bucket, owner, key, version, bucket_key, object_key, *, role_id=None
+):
+    identity = recover("sts", "get-caller-identity")
+    if role_id is not None:
+        principal_id, _, session = identity["UserId"].partition(":")
+        arn = identity["Arn"].split(":", 5)
+        if (
+            principal_id != role_id
+            or not session
+            or len(arn) != 6
+            or arn[0] != "arn"
+            or arn[2:5] != ["sts", "", identity["Account"]]
+            or not arn[5].startswith("assumed-role/")
+            or not arn[5].endswith("/" + session)
+        ):
+            raise VerificationError(
+                "recovery credentials do not match the expected IAM role"
+            )
+
+    report = verify_object(
+        audit, recover, bucket, owner, key, version, bucket_key, object_key
+    )
+    report["recovery_principal"] = identity["Arn"]
+    if role_id is not None:
+        confirmed = recover("sts", "get-caller-identity")
+        if any(
+            confirmed[field] != identity[field]
+            for field in ("Arn", "Account", "UserId")
+        ):
+            raise VerificationError("recovery identity changed during verification")
+        report["recovery_role_id"] = role_id
+    return report
 
 
 def verify_cloudtrail_tls(event, label, tls_policy):
@@ -251,8 +295,19 @@ def verify_cloudtrail_tls(event, label, tls_policy):
 
 
 def verify_s3_tls(
-    records, region, bucket, key, writer, recovery, tls_policy, *, multipart=None
+    records,
+    region,
+    bucket,
+    key,
+    writer,
+    recovery,
+    tls_policy,
+    *,
+    multipart=None,
+    recovery_version=None,
 ):
+    if recovery_version in ("", "null"):
+        raise VerificationError("expected a non-null S3 recovery version ID")
     event_ids = {writer[0], recovery[0]}
     if len(event_ids) != 2:
         raise VerificationError("expected separate S3 write and read event IDs")
@@ -325,6 +380,14 @@ def verify_s3_tls(
         ),
         "read": verify_event("GetObject", *recovery),
     }
+    if recovery_version is not None:
+        parameters = selected[recovery[0]]["requestParameters"]
+        if parameters.get("versionId") != recovery_version:
+            raise VerificationError(
+                "S3 recovery read did not request the expected version"
+            )
+        report["read"]["version"] = recovery_version
+    report["object_key"] = key
     if multipart is None:
         return report
 
@@ -461,12 +524,24 @@ def main():
         "object-key",
         "bucket-key-arn",
         "object-key-arn",
-        "recovery-profile",
     ):
         obj.add_argument("--" + flag, required=True)
+    recovery_credentials = obj.add_mutually_exclusive_group(required=True)
+    recovery_credentials.add_argument(
+        "--recovery-profile", help="AWS CLI recovery profile"
+    )
+    recovery_credentials.add_argument(
+        "--ambient-recovery",
+        action="store_true",
+        help="use the recovery workload's ambient AWS credentials",
+    )
     obj.add_argument(
         "--version-id",
         help="retained version to read (defaults to the current version)",
+    )
+    obj.add_argument(
+        "--recovery-role-id",
+        help="require the unique IAM RoleId of the recovery role before and after reading",
     )
     kms_tls = modes.add_parser(
         "kms-tls", help="verify hybrid TLS on one Antfly wrap and unwrap"
@@ -477,6 +552,10 @@ def main():
     )
     s3_tls.add_argument("--bucket", required=True)
     s3_tls.add_argument("--object-key", required=True)
+    s3_tls.add_argument(
+        "--recovery-version-id",
+        help="require the GetObject event to select this retained object version",
+    )
     s3_tls.add_argument("--upload-id", help="S3 multipart upload ID")
     s3_tls.add_argument(
         "--part-count",
@@ -542,14 +621,14 @@ def main():
                 (args.recovery_event_id, args.recovery_principal),
                 args.tls_policy,
                 multipart=multipart,
+                recovery_version=args.recovery_version_id,
             )
         else:
 
             def recover(*operation):
                 return aws(args.region, args.recovery_profile, *operation)
 
-            identity = recover("sts", "get-caller-identity")["Arn"]
-            report = verify_object(
+            report = verify_s3_recovery(
                 audit,
                 recover,
                 args.bucket,
@@ -558,8 +637,8 @@ def main():
                 args.version_id,
                 args.bucket_key_arn,
                 args.object_key_arn,
+                role_id=args.recovery_role_id,
             )
-            report["recovery_principal"] = identity
     except (
         VerificationError,
         KeyError,

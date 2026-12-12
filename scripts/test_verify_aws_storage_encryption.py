@@ -16,14 +16,16 @@
 import json
 import os
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from verify_aws_storage_encryption import (
     VerificationError,
+    main,
     verify_kms_tls,
     verify_node,
     verify_object,
     verify_restored_volume,
+    verify_s3_recovery,
     verify_s3_tls,
 )
 
@@ -49,14 +51,39 @@ class AwsEncryptionTest(unittest.TestCase):
         write = event("PutObject", writer, "X25519MLKEM768")
         read = event("GetObject", recovery, "SecP384r1MLKEM1024")
 
-        def check(*records, policy="require_hybrid"):
+        def check(*records, policy="require_hybrid", version=None):
             return verify_s3_tls(
-                records, "us-west-2", "backups", "drill.afe", writer, recovery, policy
+                records,
+                "us-west-2",
+                "backups",
+                "drill.afe",
+                writer,
+                recovery,
+                policy,
+                recovery_version=version,
             )
 
         result = check(read, write, read)
         self.assertEqual(result["write"]["event_id"], writer[0])
         self.assertEqual(result["read"]["key_exchange"], "SecP384r1MLKEM1024")
+        self.assertEqual(result["object_key"], "drill.afe")
+        pinned = {
+            **read,
+            "requestParameters": {**read["requestParameters"], "versionId": "v/1+"},
+        }
+        self.assertEqual(
+            check(write, pinned, version="v/1+")["read"]["version"], "v/1+"
+        )
+        for read_event in (read, pinned):
+            with (
+                self.subTest(read_event=read_event),
+                self.assertRaisesRegex(
+                    VerificationError, "did not request the expected version"
+                ),
+            ):
+                check(write, read_event, version="other")
+        with self.assertRaisesRegex(VerificationError, "non-null"):
+            check(write, pinned, version="null")
         with self.assertRaisesRegex(VerificationError, "required hybrid TLS"):
             check(write, read, policy="require_mlkem1024")
         with self.assertRaisesRegex(VerificationError, "missing CloudTrail record"):
@@ -509,7 +536,13 @@ class AwsEncryptionTest(unittest.TestCase):
             )
 
         recovery = Mock(side_effect=[head, read])
-        self.assertEqual(check(recovery)["version"], "v2")
+        report = check(recovery)
+        self.assertEqual(report["version"], "v2")
+        self.assertEqual(report["object_key"], "a/backup.afe")
+        self.assertEqual(report["bucket_owner"], "owner")
+        self.assertEqual(report["etag"], '"etag"')
+        self.assertEqual(report["bucket_key_arn"], "current")
+        self.assertEqual(report["object_key_arn"], "historical")
         recovery.assert_called_with(
             "s3api",
             "get-object",
@@ -537,3 +570,98 @@ class AwsEncryptionTest(unittest.TestCase):
             check(Mock(side_effect=[head, VerificationError("get denied")]))
         with self.assertRaises(VerificationError):
             check(Mock(side_effect=[head, {**read, "VersionId": "v3"}]))
+
+        role_id = "AROAEXAMPLERECOVERY"
+        identity = {
+            "Arn": "arn:aws:sts::123456789012:assumed-role/recovery/restore-job",
+            "Account": "123456789012",
+            "UserId": f"{role_id}:restore-job",
+        }
+
+        def check_role(*responses):
+            recovery = Mock(side_effect=responses)
+            audit = Mock(return_value=default)
+            return verify_s3_recovery(
+                audit,
+                recovery,
+                "bucket",
+                "owner",
+                "a/backup.afe",
+                "v2",
+                "current",
+                "historical",
+                role_id=role_id,
+            )
+
+        report = check_role(identity, head, read, identity)
+        self.assertEqual(report["recovery_principal"], identity["Arn"])
+        self.assertEqual(report["recovery_role_id"], role_id)
+        for other in (
+            {**identity, "UserId": "AROARECREATEDROLE:restore-job"},
+            {**identity, "Arn": "arn:aws:iam::123456789012:user/recovery"},
+            {**identity, "Account": "234567890123"},
+        ):
+            # Wrong or malformed credentials stop before any S3 request.
+            with (
+                self.subTest(identity=other),
+                self.assertRaisesRegex(
+                    VerificationError, "do not match the expected IAM role"
+                ),
+            ):
+                check_role(other)
+        with self.assertRaisesRegex(VerificationError, "identity changed"):
+            check_role(
+                identity,
+                head,
+                read,
+                {
+                    **identity,
+                    "Arn": identity["Arn"].replace("/restore-job", "/another-session"),
+                },
+            )
+
+        argv = [
+            "verify_aws_storage_encryption.py",
+            "--region",
+            "us-west-2",
+            "--profile",
+            "audit",
+            "s3",
+            "--bucket",
+            "bucket",
+            "--bucket-owner",
+            "owner",
+            "--object-key",
+            "a/backup.afe",
+            "--version-id",
+            "v2",
+            "--bucket-key-arn",
+            "current",
+            "--object-key-arn",
+            "historical",
+            "--ambient-recovery",
+            "--recovery-role-id",
+            role_id,
+        ]
+        with (
+            patch("sys.argv", argv),
+            patch(
+                "verify_aws_storage_encryption.aws",
+                side_effect=[identity, default, head, read, identity],
+            ) as invoke,
+            patch("builtins.print") as output,
+        ):
+            self.assertEqual(main(), 0)
+            self.assertEqual(
+                [(call.args[1], call.args[2:4]) for call in invoke.call_args_list],
+                [
+                    (None, ("sts", "get-caller-identity")),
+                    ("audit", ("s3api", "get-bucket-encryption")),
+                    (None, ("s3api", "head-object")),
+                    (None, ("s3api", "get-object")),
+                    (None, ("sts", "get-caller-identity")),
+                ],
+            )
+            self.assertEqual(
+                json.loads(output.call_args.args[0])["recovery_role_id"], role_id
+            )

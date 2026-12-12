@@ -213,18 +213,30 @@ Use the S3 check on a newly written object in each artifact, manifest, WAL,
 progress and catalog destination, and on a retained backup version. Supply the
 full KMS key ARNs recorded in the bucket configuration and object metadata.
 These can differ after rotation. The audit profile reads the bucket default.
-The recovery profile reads one byte of the same object version and reports its
-caller ARN. Repeat for each replica destination and compare the reported ARN
-with the recovery role in your deployment. Coverage is limited to the named
-objects. A full Antfly restore also tests archive integrity and application
-recovery keys. [S3 bucket encryption](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketEncryption.html) · [S3 object retrieval](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+The recovery credentials read one byte of the pinned object version.
+Supply the recovery role's unique IAM `RoleId` from the deployment inventory.
+The verifier checks the assumed role before reading S3 and checks that the
+same session identity is still in use afterward. The report records the
+observed caller ARN, role ID, bucket owner, object key, version, ETag, and
+KMS key ARNs. Repeat for each replica destination. A full Antfly restore
+also tests archive integrity and application recovery keys.
+[IAM unique role identifiers](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_identifiers.html) · [S3 bucket encryption](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketEncryption.html) · [S3 object retrieval](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
 
 ```sh
 python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
   s3 --bucket "$BUCKET" --bucket-owner "$ACCOUNT_ID" --object-key "$OBJECT" \
   --version-id "$VERSION" --bucket-key-arn "$CURRENT_KEY_ARN" \
-  --object-key-arn "$RETAINED_KEY_ARN" --recovery-profile recovery
+  --object-key-arn "$RETAINED_KEY_ARN" --recovery-profile recovery \
+  --recovery-role-id "$RECOVERY_ROLE_ID"
 ```
+
+From the recovery workload, use `--ambient-recovery` in place of
+`--recovery-profile` to exercise its credential chain. Keep the role ID
+check enabled. For a retained version, correlate the report with the
+CloudTrail GetObject data event using its exact recovery caller ARN and
+version ID. Pass the report's version to `s3-tls --recovery-version-id` so
+a read of the current object cannot stand in for the retained version.
+[CloudTrail data events for S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-logging-s3-info.html)
 
 ## Running
 
