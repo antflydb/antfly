@@ -50,6 +50,8 @@ const wasm_extern = if (build_options.enable_webgpu) @import("wasm_extern.zig") 
         return false;
     }
 
+    pub fn kernel(_: []const u8, _: []const GpuBufferId, _: []const u32, _: [3]u32) void {}
+
     pub fn createBuffer(_: u32) GpuBufferId {
         return 0;
     }
@@ -59,6 +61,7 @@ const wasm_extern = if (build_options.enable_webgpu) @import("wasm_extern.zig") 
     pub fn download(_: GpuBufferId, _: []u8) void {}
 
     pub fn freeBuffer(_: GpuBufferId) void {}
+    pub fn copyBufferToBuffer(_: GpuBufferId, _: u32, _: GpuBufferId, _: u32, _: u32) void {}
 
     pub fn add(_: GpuBufferId, _: GpuBufferId, _: GpuBufferId, _: u32) void {}
 
@@ -95,24 +98,6 @@ const wasm_extern = if (build_options.enable_webgpu) @import("wasm_extern.zig") 
     pub fn erf(_: GpuBufferId, _: GpuBufferId, _: u32) void {}
 
     pub fn gelu(_: GpuBufferId, _: GpuBufferId, _: u32) void {}
-
-    pub fn softmax(_: GpuBufferId, _: GpuBufferId, _: u32, _: u32) void {}
-
-    pub fn logSoftmax(_: GpuBufferId, _: GpuBufferId, _: u32, _: u32) void {}
-
-    pub fn reduceSumLastDim(_: GpuBufferId, _: GpuBufferId, _: u32, _: u32) void {}
-
-    pub fn reduceMaxLastDim(_: GpuBufferId, _: GpuBufferId, _: u32, _: u32) void {}
-
-    pub fn reduceMeanLastDim(_: GpuBufferId, _: GpuBufferId, _: u32, _: u32) void {}
-
-    pub fn reduceSum(_: GpuBufferId, _: GpuBufferId, _: u32, _: u32, _: u32, _: u32, _: []const u32, _: []const u32, _: []const u32, _: []const u32, _: []const u32, _: []const u32, _: []const u32) void {}
-
-    pub fn reduceMax(_: GpuBufferId, _: GpuBufferId, _: u32, _: u32, _: u32, _: u32, _: []const u32, _: []const u32, _: []const u32, _: []const u32, _: []const u32, _: []const u32, _: []const u32) void {}
-
-    pub fn reduceMean(_: GpuBufferId, _: GpuBufferId, _: u32, _: u32, _: u32, _: u32, _: []const u32, _: []const u32, _: []const u32, _: []const u32, _: []const u32, _: []const u32, _: []const u32) void {}
-
-    pub fn broadcastInDim(_: GpuBufferId, _: GpuBufferId, _: u32, _: u32, _: u32, _: []const u32, _: []const u32, _: []const u32, _: []const u32, _: []const u32) void {}
 
     pub fn disentangledRelativeAttention(_: GpuBufferId, _: GpuBufferId, _: GpuBufferId, _: GpuBufferId, _: GpuBufferId, _: GpuBufferId, _: GpuBufferId, _: u32, _: u32, _: u32, _: u32) void {}
 
@@ -160,6 +145,8 @@ const WasmBuf = struct {
     gpu_tensor: ?wasm_extern.GpuBufferId = null,
     gpu_tensor_owned: bool = false,
     host_data_valid: bool = true,
+    /// A registered F32 weight keeps the GPU copy its first GPU use uploads.
+    cache_gpu_copy: bool = false,
 
     fn fromSlice(allocator: std.mem.Allocator, data: []f32, owned: bool) *WasmBuf {
         return fromSliceWithGpu(allocator, data, owned, null, false);
@@ -557,6 +544,12 @@ const GpuInputTensor = struct {
             return .{ .id = gpu_tensor, .owned = false };
         }
         var tensor = GpuTensor.fromF32(buf.data);
+        if (buf.cache_gpu_copy) {
+            // Weights stay resident: later uses skip the upload.
+            buf.gpu_tensor = tensor.detach();
+            buf.gpu_tensor_owned = true;
+            return .{ .id = buf.gpu_tensor.?, .owned = false };
+        }
         return .{ .id = tensor.detach(), .owned = true };
     }
 
@@ -713,24 +706,6 @@ fn isGpuReduceCompatible(axes: []const u8, input_shape: []const i64) bool {
 
 fn isGpuReduceLastDimCompatible(axes: []const u8, input_shape: []const i64) bool {
     return isGpuReduceCompatible(axes, input_shape) and axes.len == 1 and axes[0] == input_shape.len - 1;
-}
-
-fn isGpuBroadcastInDimCompatible(target_shape: []const i64, broadcast_axes: []const u8, input_shape: []const i64) bool {
-    const out_rank = target_shape.len;
-    const in_rank = input_shape.len;
-    if (out_rank == 0 or out_rank > 8 or in_rank > 8 or broadcast_axes.len != in_rank) return false;
-    var seen = @as([8]bool, @splat(false));
-    for (target_shape) |dim| {
-        if (dim <= 0) return false;
-    }
-    for (input_shape, 0..) |dim, in_d| {
-        if (dim <= 0) return false;
-        const ax = broadcast_axes[in_d];
-        if (ax >= out_rank or seen[ax]) return false;
-        seen[ax] = true;
-        if (dim != 1 and dim != target_shape[ax]) return false;
-    }
-    return true;
 }
 
 /// Contiguous per-layer KV cache for autoregressive generation.
@@ -1116,6 +1091,7 @@ pub const WasmCompute = struct {
             .F32 => {
                 buf.data = try self.allocator.alloc(f32, count);
                 buf.owned_weight_data = true;
+                buf.cache_gpu_copy = true;
                 @memcpy(std.mem.sliceAsBytes(buf.data), raw);
             },
             .F16 => {
@@ -1254,7 +1230,13 @@ pub const WasmCompute = struct {
         if (build_options.enable_webgpu and self.use_gpu and self.resident_dense_gpu) {
             const indices = try createUploadedQuantStorageBuffer(self.allocator, std.mem.sliceAsBytes(request.row_ids));
             defer wasm_extern.freeBuffer(indices);
-            return try self.modernGpuOp(input, indices, request.rows * request.dim, 4, request.dim, 0, 0, 0, 0);
+            var table = GpuInputTensor.fromBuf(input);
+            defer table.deinit();
+            const len = request.rows * request.dim;
+            var result = GpuTensor.create(len * @sizeOf(f32));
+            errdefer if (result.id != 0) result.deinit();
+            wasm_extern.kernel("tile_embed", &.{ table.id, indices, result.id }, &.{ @intCast(request.rows), @intCast(request.dim), 0, 0 }, kernelGroups(len));
+            return try self.kernelOutput(&result, len, &.{ @intCast(request.rows), @intCast(request.dim) });
         }
         try input.ensureHostData();
 
@@ -1299,6 +1281,7 @@ pub const WasmCompute = struct {
         const inp = toBuf(input);
         const w = toBuf(weight);
         const b = toBuf(bias_ct);
+        if (try self.linearKernel(inp, w, b, null, rows, in_dim, out_dim, .bias, 0)) |fused| return fused;
         const out = try self.allocator.alloc(f32, rows * out_dim);
         // Y = X @ W^T + bias
         if (shouldPreferGpuLinear(self, inp, w, rows, out_dim)) {
@@ -1387,6 +1370,7 @@ pub const WasmCompute = struct {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
         const inp = toBuf(input);
         const w = toBuf(weight);
+        if (try self.linearKernel(inp, w, null, null, rows, in_dim, out_dim, .none, 0)) |result| return result;
         const out = try self.allocator.alloc(f32, rows * out_dim);
         errdefer self.allocator.free(out);
 
@@ -1559,7 +1543,7 @@ pub const WasmCompute = struct {
         // (erf-based) GELU on device instead of downloading every layer to WASM.
         if ((build_options.enable_webgpu and self.use_gpu and self.resident_dense_gpu) or
             shouldPreferGpuElementwise(self, inp, null, inp.len))
-            return self.modernGpuOp(inp, 0, inp.len, 1, 0, 0, 0, 0, 0);
+            return self.elementwiseKernel(inp, "tile_gelu", 0);
         try inp.ensureHostData();
         const out = try self.allocator.alloc(f32, inp.len);
         @memcpy(out, inp.data);
@@ -1570,8 +1554,7 @@ pub const WasmCompute = struct {
     fn reluOp(ctx: *anyopaque, input: CT) anyerror!CT {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
         const inp = toBuf(input);
-        if (build_options.enable_webgpu and self.use_gpu and self.resident_dense_gpu)
-            return self.modernGpuOp(inp, 0, inp.len, 2, 0, 0, 0, 0, 0);
+        if (self.onGpu(inp)) return self.elementwiseKernel(inp, "tile_relu", 0);
         try inp.ensureHostData();
         const out = try self.allocator.alloc(f32, inp.len);
         @memcpy(out, inp.data);
@@ -1582,6 +1565,7 @@ pub const WasmCompute = struct {
     fn siluOp(ctx: *anyopaque, input: CT) anyerror!CT {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
         const inp = toBuf(input);
+        if (self.onGpu(inp)) return self.elementwiseKernel(inp, "tile_silu", 0);
         try inp.ensureHostData();
         const out = try self.allocator.alloc(f32, inp.len);
         @memcpy(out, inp.data);
@@ -1602,6 +1586,7 @@ pub const WasmCompute = struct {
     fn sigmoidOp(ctx: *anyopaque, input: CT) anyerror!CT {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
         const inp = toBuf(input);
+        if (self.onGpu(inp)) return self.elementwiseKernel(inp, "tile_sigmoid", 0);
         try inp.ensureHostData();
         const out = try self.allocator.alloc(f32, inp.len);
         @memcpy(out, inp.data);
@@ -1712,8 +1697,8 @@ pub const WasmCompute = struct {
 
         // GPU path: fused attention shader (avoids intermediate transfers)
         if (build_options.enable_webgpu and self.use_gpu and
-            (self.resident_dense_gpu or out_len >= WEBGPU_ATTN_THRESHOLD) and head_dim <= WEBGPU_ATTN_MAX_HEAD_DIM and
-            attn_bias == null and out_len != 0 and Q.data.len == out_len and K.data.len == out_len and V.data.len == out_len)
+            (self.resident_dense_gpu or Q.gpu_tensor != null or out_len >= WEBGPU_ATTN_THRESHOLD) and head_dim <= WEBGPU_ATTN_MAX_HEAD_DIM and
+            attn_bias == null and out_len != 0 and Q.len == out_len and K.len == out_len and V.len == out_len)
         {
             var q_gpu = GpuInputTensor.fromBuf(Q);
             defer q_gpu.deinit();
@@ -1765,22 +1750,232 @@ pub const WasmCompute = struct {
         return fromBuf(result_buf);
     }
 
-    fn modernGpuOp(self: *WasmCompute, input: *WasmBuf, indices: wasm_extern.GpuBufferId, len: usize, mode: u32, dim: usize, stride: usize, offset: usize, seq: usize, theta: f32) !CT {
-        if (!build_options.enable_webgpu) return error.WebGpuUnavailable;
-        const out = try self.allocator.alloc(f32, len);
-        var out_owned = true;
-        errdefer if (out_owned) self.allocator.free(out);
-        var inp = GpuInputTensor.fromBuf(input);
-        defer inp.deinit();
-        var result = GpuTensor.create(len * 4);
+    /// Rotary positions with the generated `tile_rope` kernel.
+    fn ropeKernel(self: *WasmCompute, input: *WasmBuf, head_dim: usize, seq_len: usize, consecutive_pairs: bool, theta: f32) !CT {
+        var in_gpu = GpuInputTensor.fromBuf(input);
+        defer in_gpu.deinit();
+        var result = GpuTensor.create(input.len * @sizeOf(f32));
         errdefer if (result.id != 0) result.deinit();
-        wasm_extern.gpu_modern_op(inp.id, indices, result.id, @intCast(len), mode, @intCast(dim), @intCast(stride), @intCast(offset), @intCast(seq), theta);
-        const buf = WasmBuf.fromSliceWithGpu(self.allocator, out, true, result.detach(), true);
-        out_owned = false;
+        wasm_extern.kernel("tile_rope", &.{ in_gpu.id, result.id }, &.{ @intCast(input.len), @intCast(head_dim), @intCast(seq_len), @intFromBool(consecutive_pairs), @bitCast(theta), 0, 0, 0 }, kernelGroups(input.len));
+        return self.kernelOutput(&result, input.len, input.shape);
+    }
+
+    // -----------------------------------------------------------------------
+    // Generated WGSL kernels (`web/shaders/generated/`, `wasm_extern.kernel`).
+
+    /// GEMM epilogues the generated GEMMs select per call; mirrors
+    /// `antfly_tile.wgsl.GemmEpilogue`.
+    const GemmEpilogue = enum(u32) { none, bias, bias_relu, bias_gelu, bias_silu, bias_scale, bias_residual };
+
+    /// Quant formats with generated GEMM and MMV kernels (`quant_gemm_<f>`,
+    /// `quant_mmv_<f>`), from the shared block recipes.
+    fn generatedQuantName(format: tensor_types.KnownTensorType) ?[]const u8 {
+        return switch (format) {
+            .Q4_0 => "q4_0",
+            .Q4_1 => "q4_1",
+            .Q5_0 => "q5_0",
+            .Q5_1 => "q5_1",
+            .Q8_0 => "q8_0",
+            .Q8_1 => "q8_1",
+            .Q8_K => "q8_k",
+            .Q2_K => "q2_k",
+            .Q3_K => "q3_k",
+            .Q4_K => "q4_k",
+            .Q5_K => "q5_k",
+            .Q6_K => "q6_k",
+            else => null,
+        };
+    }
+
+    /// Workgroups for `count` items at 256 per group, over x and y (WebGPU
+    /// caps each dimension at 65535).
+    fn kernelGroups(count: usize) [3]u32 {
+        return rowGroups((count + 255) / 256);
+    }
+
+    /// One workgroup per row, over x and y.
+    fn rowGroups(rows: usize) [3]u32 {
+        const total = @max(rows, 1);
+        const x = @min(total, 65535);
+        return .{ @intCast(x), @intCast((total + x - 1) / x), 1 };
+    }
+
+    /// Whether an op on `buf` runs as a generated kernel: plain F32 already
+    /// on the GPU, or a model that keeps everything resident.
+    fn onGpu(self: *const WasmCompute, buf: *const WasmBuf) bool {
+        return self.kernelInput(buf) and (buf.gpu_tensor != null or self.resident_dense_gpu);
+    }
+
+    /// Plain F32 a generated kernel can read (uploading it if needed).
+    fn kernelInput(self: *const WasmCompute, buf: *const WasmBuf) bool {
+        if (!(build_options.enable_webgpu and self.use_gpu)) return false;
+        return buf.len != 0 and buf.f16_data == null and buf.bf16_data == null and buf.quant_type == null;
+    }
+
+    /// The resident GPU copy of a parameter (bias, gain, folded kernel):
+    /// uploaded once and released with the tensor.
+    fn gpuParam(self: *WasmCompute, buf: *WasmBuf) !wasm_extern.GpuBufferId {
+        if (buf.gpu_tensor) |id| return id;
+        return self.gpu_weights.ensureResident(buf);
+    }
+
+    /// A kernel's output buffer as a GPU-resident tensor of `len` floats.
+    fn kernelOutput(self: *WasmCompute, result: *GpuTensor, len: usize, shape: ?[]const i64) !CT {
+        const host = try self.allocator.alloc(f32, len);
+        const buf = WasmBuf.fromSliceWithGpu(self.allocator, host, true, result.detach(), true);
         errdefer buf.deinit();
-        if (mode == 3 or mode == 4) return fromBuf(try setBufShape2D(buf, len / dim, dim));
-        if (mode == 5) return fromBuf(buf); // The transpose caller owns its new shape.
-        return fromBuf(try copyBufShape(buf, input));
+        if (shape) |dims| buf.setShapeOwned(try self.allocator.dupe(i64, dims));
+        return fromBuf(buf);
+    }
+
+    /// `out[i] = f(input[i])` with the generated elementwise kernel `name`.
+    fn elementwiseKernel(self: *WasmCompute, input: *WasmBuf, name: []const u8, scale: f32) !CT {
+        var in_gpu = GpuInputTensor.fromBuf(input);
+        defer in_gpu.deinit();
+        var result = GpuTensor.create(input.len * @sizeOf(f32));
+        errdefer if (result.id != 0) result.deinit();
+        wasm_extern.kernel(name, &.{ in_gpu.id, result.id }, &.{ @intCast(input.len), 1, @bitCast(scale), 0 }, kernelGroups(input.len));
+        return self.kernelOutput(&result, input.len, input.shape);
+    }
+
+    /// The generated strided gather (`tile_copy`): output element (c_0 ..)
+    /// of `out_shape` reads `input[offset + sum(c_k * strides_k)]`. Null
+    /// above rank 6 or off the GPU.
+    fn stridedCopy(self: *WasmCompute, input: *WasmBuf, out_shape: []const i64, strides: []const usize, offset: usize) !?CT {
+        if (out_shape.len > 6 or !self.kernelInput(input)) return null;
+        var params: [20]u32 = @splat(0);
+        for (0..8) |axis| params[4 + axis] = 1;
+        const pad = 6 - out_shape.len;
+        var len: usize = 1;
+        for (out_shape, strides, 0..) |dim, stride, k| {
+            params[4 + pad + k] = std.math.cast(u32, dim) orelse return null;
+            params[12 + pad + k] = std.math.cast(u32, stride) orelse return null;
+            len *= @intCast(dim);
+        }
+        if (len == 0) return null;
+        params[0] = std.math.cast(u32, len) orelse return null;
+        params[1] = std.math.cast(u32, offset) orelse return null;
+        var in_gpu = GpuInputTensor.fromBuf(input);
+        defer in_gpu.deinit();
+        var result = GpuTensor.create(len * @sizeOf(f32));
+        errdefer if (result.id != 0) result.deinit();
+        wasm_extern.kernel("tile_copy", &.{ in_gpu.id, result.id }, &params, kernelGroups(len));
+        return try self.kernelOutput(&result, len, out_shape);
+    }
+
+    /// `x · wᵀ` and a generated epilogue in one dispatch: the f32 GEMM or a
+    /// quant format's generated GEMM or MMV. Null when the weight has no
+    /// generated kernel, or the call belongs on the CPU.
+    fn linearKernel(self: *WasmCompute, input: *WasmBuf, weight: *WasmBuf, bias: ?*WasmBuf, residual: ?*WasmBuf, rows: usize, in_dim: usize, out_dim: usize, epilogue: GemmEpilogue, scale: f32) !?CT {
+        if (!(build_options.enable_webgpu and self.use_gpu) or rows == 0 or out_dim == 0) return null;
+        if (!shouldPreferGpuLinear(self, input, weight, rows, out_dim)) return null;
+        if (input.f16_data != null or input.bf16_data != null or input.quant_type != null) return null;
+        if (bias) |b| if (b.len != out_dim or b.quant_type != null) return null;
+        if (residual) |r| if (r.len != rows * out_dim or r.quant_type != null or r.f16_data != null or r.bf16_data != null) return null;
+        var name_buf: [32]u8 = undefined;
+        var mmv = false;
+        var four_rows = false;
+        const name: []const u8 = if (weight.quant_type) |qt| switch (qt) {
+            .known => |known| blk: {
+                const format = generatedQuantName(known) orelse return null;
+                mmv = shouldUseMmv(rows, in_dim, out_dim, known) and out_dim <= 65535;
+                break :blk try std.fmt.bufPrint(&name_buf, "quant_{s}_{s}", .{ if (mmv) "mmv" else "gemm", format });
+            },
+            else => return null,
+        } else if (weight.f16_data != null or weight.bf16_data != null) return null else blk: {
+            four_rows = rows <= 8;
+            break :blk if (four_rows) "tile_gemm_f32_rows4" else "tile_gemm_f32";
+        };
+        var in_gpu = GpuInputTensor.fromBuf(input);
+        defer in_gpu.deinit();
+        const weight_id = try self.gpu_weights.ensureResident(weight);
+        const bias_id = if (bias) |b| try self.gpuParam(b) else in_gpu.id;
+        var residual_gpu: ?GpuInputTensor = if (residual) |r| GpuInputTensor.fromBuf(r) else null;
+        defer if (residual_gpu) |*tensor| tensor.deinit();
+        const residual_id = if (residual_gpu) |tensor| tensor.id else in_gpu.id;
+        var result = GpuTensor.create(rows * out_dim * @sizeOf(f32));
+        errdefer if (result.id != 0) result.deinit();
+        const m: u32 = @intCast(rows);
+        const n: u32 = @intCast(out_dim);
+        const groups: [3]u32 = if (mmv) .{ n, m, 1 } else if (four_rows) .{ (n + 255) / 256, (m + 3) / 4, 1 } else .{ (n + 63) / 64, (m + 63) / 64, 1 };
+        wasm_extern.kernel(name, &.{ in_gpu.id, weight_id, bias_id, residual_id, result.id }, &.{ m, n, @intCast(in_dim), @bitCast(scale), @backingInt(epilogue), 0, 0, 0 }, groups);
+        return try self.kernelOutput(&result, rows * out_dim, &.{ @intCast(rows), @intCast(out_dim) });
+    }
+
+    fn linearReluOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        return self.linearKernel(toBuf(input), toBuf(weight), toBuf(bias), null, rows, in_dim, out_dim, .bias_relu, 0);
+    }
+
+    fn linearGeluOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        return self.linearKernel(toBuf(input), toBuf(weight), toBuf(bias), null, rows, in_dim, out_dim, .bias_gelu, 0);
+    }
+
+    fn linearSiluOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        return self.linearKernel(toBuf(input), toBuf(weight), toBuf(bias), null, rows, in_dim, out_dim, .bias_silu, 0);
+    }
+
+    fn linearScaledOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize, scale: f32) anyerror!?CT {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        return self.linearKernel(toBuf(input), toBuf(weight), toBuf(bias), null, rows, in_dim, out_dim, .bias_scale, scale);
+    }
+
+    fn linearAddOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, residual: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        return self.linearKernel(toBuf(input), toBuf(weight), toBuf(bias), toBuf(residual), rows, in_dim, out_dim, .bias_residual, 0);
+    }
+
+    fn gluRowsOp(ctx: *anyopaque, input: CT, rows: usize, dim: usize) anyerror!?CT {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        const buf = toBuf(input);
+        if (!self.onGpu(buf) or buf.len != rows * 2 * dim or rows * dim == 0) return null;
+        var in_gpu = GpuInputTensor.fromBuf(buf);
+        defer in_gpu.deinit();
+        var result = GpuTensor.create(rows * dim * @sizeOf(f32));
+        errdefer if (result.id != 0) result.deinit();
+        wasm_extern.kernel("tile_glu_rows", &.{ in_gpu.id, result.id }, &.{ @intCast(rows), @intCast(dim), 0, 0 }, kernelGroups(rows * dim));
+        return try self.kernelOutput(&result, rows * dim, &.{ @intCast(rows), @intCast(dim) });
+    }
+
+    fn gatedDepthwiseSiluOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, dim: usize, kernel_size: usize) anyerror!?CT {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        const buf = toBuf(input);
+        if (!self.onGpu(buf) or buf.len != rows * 2 * dim or rows * dim == 0) return null;
+        if (toBuf(weight).len != dim * kernel_size or toBuf(bias).len != dim or kernel_size % 2 == 0) return null;
+        var in_gpu = GpuInputTensor.fromBuf(buf);
+        defer in_gpu.deinit();
+        const weight_id = try self.gpuParam(toBuf(weight));
+        const bias_id = try self.gpuParam(toBuf(bias));
+        var result = GpuTensor.create(rows * dim * @sizeOf(f32));
+        errdefer if (result.id != 0) result.deinit();
+        wasm_extern.kernel("tile_gated_depthwise_silu", &.{ in_gpu.id, weight_id, bias_id, result.id }, &.{ @intCast(rows), @intCast(dim), @intCast(kernel_size), 0 }, kernelGroups(rows * dim));
+        return try self.kernelOutput(&result, rows * dim, &.{ @intCast(rows), @intCast(dim) });
+    }
+
+    fn addLayerNormSumOp(ctx: *anyopaque, a: CT, b: CT, gamma: CT, beta: CT, dim: usize, eps: f32) anyerror!?ops.AddLayerNormSumResult {
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        const lhs = toBuf(a);
+        const rhs = toBuf(b);
+        if (dim == 0 or lhs.len != rhs.len or lhs.len % dim != 0) return null;
+        if (!(self.onGpu(lhs) or self.onGpu(rhs)) or rhs.quant_type != null or rhs.f16_data != null or rhs.bf16_data != null) return null;
+        if (lhs.quant_type != null or lhs.f16_data != null or lhs.bf16_data != null) return null;
+        const rows = lhs.len / dim;
+        var a_gpu = GpuInputTensor.fromBuf(lhs);
+        defer a_gpu.deinit();
+        var b_gpu = GpuInputTensor.fromBuf(rhs);
+        defer b_gpu.deinit();
+        const gamma_id = try self.gpuParam(toBuf(gamma));
+        const beta_id = try self.gpuParam(toBuf(beta));
+        var sum = GpuTensor.create(lhs.len * @sizeOf(f32));
+        errdefer if (sum.id != 0) sum.deinit();
+        var normed = GpuTensor.create(lhs.len * @sizeOf(f32));
+        errdefer if (normed.id != 0) normed.deinit();
+        wasm_extern.kernel("tile_add_layer_norm", &.{ a_gpu.id, b_gpu.id, gamma_id, beta_id, sum.id, normed.id }, &.{ @intCast(rows), @intCast(dim), @bitCast(eps), 0 }, rowGroups(rows));
+        const sum_ct = try self.kernelOutput(&sum, lhs.len, lhs.shape);
+        errdefer freeTensorOp(ctx, sum_ct);
+        return .{ .sum = sum_ct, .normed = try self.kernelOutput(&normed, lhs.len, lhs.shape) };
     }
 
     fn slidingWindowAttentionOp(ctx: *anyopaque, q: CT, k: CT, v: CT, mask: []const i64, batch: usize, seq: usize, heads: usize, dim: usize, half: usize) anyerror!?CT {
@@ -1791,7 +1986,7 @@ pub const WasmCompute = struct {
         const hidden = try std.math.mul(usize, heads, dim);
         const count = try std.math.mul(usize, total, hidden);
         if (hidden == 0 or toBuf(q).len != count or toBuf(k).len != count or toBuf(v).len != count) return error.InvalidAttentionShape;
-        if (count == 0 or toBuf(q).data.len != count or toBuf(k).data.len != count or toBuf(v).data.len != count) return null;
+        if (count == 0) return null;
         const out = try self.allocator.alloc(f32, count);
         var out_owned = true;
         errdefer if (out_owned) self.allocator.free(out);
@@ -1811,6 +2006,7 @@ pub const WasmCompute = struct {
 
     fn multiplyScalarOp(ctx: *anyopaque, input: CT, scale: f32) anyerror!?CT {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        if (self.onGpu(toBuf(input))) return try self.elementwiseKernel(toBuf(input), "tile_scale", scale);
         const values = try toFloat32Op(ctx, input, self.allocator);
         defer self.allocator.free(values);
         for (values) |*value| value.* *= scale;
@@ -1894,10 +2090,20 @@ pub const WasmCompute = struct {
     }
 
     fn argmaxLastRowOp(ctx: *anyopaque, tensor: CT, rows: usize, dim: usize) anyerror!?u32 {
-        _ = ctx;
+        const self: *WasmCompute = @ptrCast(@alignCast(ctx));
         if (rows == 0 or dim == 0) return null;
         const buf = toBuf(tensor);
         if (buf.len != rows * dim) return error.UnexpectedOutputShape;
+        if (!buf.host_data_valid and self.kernelInput(buf)) {
+            // GPU logits: reduce on the GPU and read back one index.
+            var result = GpuTensor.create(4);
+            defer result.deinit();
+            wasm_extern.kernel("tile_argmax", &.{ buf.gpu_tensor.?, result.id }, &.{ @intCast((rows - 1) * dim), @intCast(dim), 0, 0 }, .{ 1, 1, 1 });
+            var index: [1]u32 = undefined;
+            wasm_extern.download(result.id, std.mem.sliceAsBytes(&index));
+            return index[0];
+        }
+        try buf.ensureHostData();
         const last_row = buf.data[(rows - 1) * dim ..][0..dim];
         var best_idx: u32 = 0;
         var best_val = last_row[0];
@@ -1915,7 +2121,18 @@ pub const WasmCompute = struct {
         if (request.rows == 0 or request.dim == 0) return null;
         const buf = toBuf(request.tensor);
         if (buf.len != request.rows * request.dim) return error.UnexpectedOutputShape;
-        const last_row = buf.data[(request.rows - 1) * request.dim ..][0..request.dim];
+        // GPU logits: read back the last row only.
+        var row_copy: ?[]f32 = null;
+        defer if (row_copy) |row| self.allocator.free(row);
+        if (!buf.host_data_valid and buf.gpu_tensor != null) {
+            const row = try self.allocator.alloc(f32, request.dim);
+            row_copy = row;
+            var staging = GpuTensor.create(request.dim * @sizeOf(f32));
+            defer staging.deinit();
+            wasm_extern.copyBufferToBuffer(buf.gpu_tensor.?, @intCast((request.rows - 1) * request.dim * @sizeOf(f32)), staging.id, 0, @intCast(request.dim * @sizeOf(f32)));
+            staging.downloadF32(row);
+        } else try buf.ensureHostData();
+        const last_row = row_copy orelse buf.data[(request.rows - 1) * request.dim ..][0..request.dim];
         return @intCast(model_runtime.sampleTokenFromLogits(
             self.allocator,
             last_row,
@@ -3548,8 +3765,8 @@ pub const WasmCompute = struct {
 
     fn ropeOp(ctx: *anyopaque, input: CT, seq_len: usize, head_dim: usize, rope_dim: usize, theta: f32, freq_scale: f32, position_offset: usize, consecutive_pairs: bool) anyerror!CT {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
-        if (build_options.enable_webgpu and self.use_gpu and self.resident_dense_gpu and seq_len > 0 and head_dim > 0 and head_dim % 2 == 0 and toBuf(input).len / head_dim >= seq_len and (toBuf(input).len / head_dim) % seq_len == 0 and rope_dim == head_dim and freq_scale == 1 and position_offset == 0)
-            return self.modernGpuOp(toBuf(input), 0, toBuf(input).len, 0, head_dim, 0, @intFromBool(consecutive_pairs), seq_len, theta);
+        if (self.onGpu(toBuf(input)) and seq_len > 0 and head_dim > 0 and head_dim % 2 == 0 and toBuf(input).len / head_dim >= seq_len and (toBuf(input).len / head_dim) % seq_len == 0 and rope_dim == head_dim and freq_scale == 1 and position_offset == 0)
+            return self.ropeKernel(toBuf(input), head_dim, seq_len, consecutive_pairs, theta);
         try toBuf(input).ensureHostData();
         const data = toBuf(input).data;
         const total_chunks = data.len / head_dim;
@@ -4258,107 +4475,52 @@ pub const WasmCompute = struct {
         if (!build_options.enable_webgpu) unreachable;
         const out_bytes: u32 = @intCast(out.len * @sizeOf(f32));
         const out_buf = GpuTensor.create(out_bytes);
-        if (log_mode) {
-            wasm_extern.logSoftmax(inp_buf, out_buf.id, @intCast(rows), @intCast(dim));
-        } else {
-            wasm_extern.softmax(inp_buf, out_buf.id, @intCast(rows), @intCast(dim));
-        }
+        wasm_extern.kernel(if (log_mode) "tile_log_softmax" else "tile_softmax", &.{ inp_buf, out_buf.id }, &.{ @intCast(rows), @intCast(dim), 0, 0 }, rowGroups(rows));
         return out_buf;
     }
 
-    fn gpuReduce(
-        inp_buf: wasm_extern.GpuBufferId,
-        out: []f32,
-        input_shape: []const i64,
-        axes: []const u8,
-        out_shape: []const i64,
-        comptime mode: enum { sum, max, mean },
-    ) GpuTensor {
-        if (!build_options.enable_webgpu) unreachable;
-
-        var input_u32 = @as([8]u32, @splat(1));
-        var output_u32 = @as([8]u32, @splat(1));
-        var reduced = @as([8]u32, @splat(0));
-        var in_strides = @as([8]u32, @splat(1));
-        var out_strides = @as([8]u32, @splat(1));
-        var kept_axes = @as([8]u32, @splat(0));
-        var reduced_axes = @as([8]u32, @splat(0));
-
-        for (input_shape, 0..) |dim, i| input_u32[i] = @intCast(dim);
-        for (out_shape, 0..) |dim, i| output_u32[i] = @intCast(dim);
-        for (axes, 0..) |axis, i| {
-            reduced[axis] = 1;
-            reduced_axes[i] = axis;
-        }
-        var kept_idx: usize = 0;
-        for (0..input_shape.len) |axis| {
-            if (reduced[axis] == 0) {
-                kept_axes[kept_idx] = @intCast(axis);
-                kept_idx += 1;
-            }
-        }
-
-        var in_stride_usize: [8]usize = undefined;
-        var out_stride_usize: [8]usize = undefined;
-        computeStrides(input_shape, in_stride_usize[0..input_shape.len]);
-        if (out_shape.len > 0) computeStrides(out_shape, out_stride_usize[0..out_shape.len]);
-        for (0..input_shape.len) |i| in_strides[i] = @intCast(in_stride_usize[i]);
-        for (0..out_shape.len) |i| out_strides[i] = @intCast(out_stride_usize[i]);
-
+    /// A reduction over `axes` with the generated row reductions: the
+    /// reduced axes move last with the strided gather (unless they already
+    /// are), then each row of their `reduce_count` values reduces.
+    fn kernelReduce(self: *WasmCompute, input: *WasmBuf, axes: []const u8, input_shape: []const i64, out_shape: []const i64, kernel_name: []const u8) !?CT {
+        const rank = input_shape.len;
+        var reduced = @as([8]bool, @splat(false));
+        for (axes) |axis| reduced[axis] = true;
+        var trailing = true;
+        for (0..rank) |axis| if (reduced[axis] != (axis >= rank - axes.len)) {
+            trailing = false;
+        };
         var reduce_count: usize = 1;
         for (axes) |axis| reduce_count *= @intCast(input_shape[axis]);
-
-        const out_bytes: u32 = @intCast(out.len * @sizeOf(f32));
-        const out_buf = GpuTensor.create(out_bytes);
-        switch (mode) {
-            .sum => wasm_extern.reduceSum(inp_buf, out_buf.id, @intCast(out.len), @intCast(reduce_count), @intCast(input_shape.len), @intCast(out_shape.len), input_u32[0..], output_u32[0..], reduced[0..], in_strides[0..], out_strides[0..], kept_axes[0..], reduced_axes[0..]),
-            .max => wasm_extern.reduceMax(inp_buf, out_buf.id, @intCast(out.len), @intCast(reduce_count), @intCast(input_shape.len), @intCast(out_shape.len), input_u32[0..], output_u32[0..], reduced[0..], in_strides[0..], out_strides[0..], kept_axes[0..], reduced_axes[0..]),
-            .mean => wasm_extern.reduceMean(inp_buf, out_buf.id, @intCast(out.len), @intCast(reduce_count), @intCast(input_shape.len), @intCast(out_shape.len), input_u32[0..], output_u32[0..], reduced[0..], in_strides[0..], out_strides[0..], kept_axes[0..], reduced_axes[0..]),
+        const rows = shapeNumel(input_shape) / reduce_count;
+        var permuted: ?CT = null;
+        defer if (permuted) |tensor| toBuf(tensor).deinit();
+        if (!trailing) {
+            if (rank > 6) return null;
+            var in_strides: [8]usize = undefined;
+            computeStrides(input_shape, in_strides[0..rank]);
+            var shape: [6]i64 = undefined;
+            var strides: [6]usize = undefined;
+            var at: usize = 0;
+            for (0..rank) |axis| if (!reduced[axis]) {
+                shape[at] = input_shape[axis];
+                strides[at] = in_strides[axis];
+                at += 1;
+            };
+            for (0..rank) |axis| if (reduced[axis]) {
+                shape[at] = input_shape[axis];
+                strides[at] = in_strides[axis];
+                at += 1;
+            };
+            permuted = try self.stridedCopy(input, shape[0..rank], strides[0..rank], 0) orelse return null;
         }
-        return out_buf;
-    }
-
-    fn gpuBroadcastInDim(
-        inp_buf: wasm_extern.GpuBufferId,
-        out: []f32,
-        target_shape: []const i64,
-        broadcast_axes: []const u8,
-        input_shape: []const i64,
-    ) GpuTensor {
-        if (!build_options.enable_webgpu) unreachable;
-
-        var target_u32 = @as([8]u32, @splat(1));
-        var input_u32 = @as([8]u32, @splat(1));
-        var axes_u32 = @as([8]u32, @splat(0));
-        var out_strides = @as([8]u32, @splat(1));
-        var in_strides = @as([8]u32, @splat(1));
-
-        for (target_shape, 0..) |dim, i| target_u32[i] = @intCast(dim);
-        for (input_shape, 0..) |dim, i| input_u32[i] = @intCast(dim);
-        for (broadcast_axes, 0..) |axis, i| axes_u32[i] = axis;
-
-        var out_stride_usize: [8]usize = undefined;
-        var in_stride_usize: [8]usize = undefined;
-        computeStrides(target_shape, out_stride_usize[0..target_shape.len]);
-        computeStrides(input_shape, in_stride_usize[0..input_shape.len]);
-        for (0..target_shape.len) |i| out_strides[i] = @intCast(out_stride_usize[i]);
-        for (0..input_shape.len) |i| in_strides[i] = @intCast(in_stride_usize[i]);
-
-        const out_bytes: u32 = @intCast(out.len * @sizeOf(f32));
-        const out_buf = GpuTensor.create(out_bytes);
-        wasm_extern.broadcastInDim(
-            inp_buf,
-            out_buf.id,
-            @intCast(out.len),
-            @intCast(target_shape.len),
-            @intCast(input_shape.len),
-            target_u32[0..],
-            input_u32[0..],
-            axes_u32[0..],
-            out_strides[0..],
-            in_strides[0..],
-        );
-        return out_buf;
+        const source = if (permuted) |tensor| toBuf(tensor) else input;
+        var in_gpu = GpuInputTensor.fromBuf(source);
+        defer in_gpu.deinit();
+        var result = GpuTensor.create(@max(rows, 1) * @sizeOf(f32));
+        errdefer if (result.id != 0) result.deinit();
+        wasm_extern.kernel(kernel_name, &.{ in_gpu.id, result.id }, &.{ @intCast(rows), @intCast(reduce_count), 0, 0 }, rowGroups(rows));
+        return try self.kernelOutput(&result, @max(rows, 1), if (out_shape.len == 0) null else out_shape);
     }
 
     /// Dispatch DeBERTa disentangled attention to WebGPU.
@@ -4805,7 +4967,6 @@ pub const WasmCompute = struct {
 
     fn primReduceOp(self: *WasmCompute, input: CT, axes: []const u8, input_shape: []const i64, mode: enum { sum, max, mean }) anyerror!CT {
         const in_buf = toBuf(input);
-        const in_data = in_buf.data;
         const rank = input_shape.len;
 
         // Compute output shape (remove reduced axes).
@@ -4823,16 +4984,19 @@ pub const WasmCompute = struct {
 
         const output = try self.allocator.alloc(f32, out_numel);
         const in_numel = shapeNumel(input_shape);
-        if (shouldPreferGpuElementwise(self, in_buf, null, in_numel) and isGpuReduceCompatible(axes, input_shape)) {
-            var inp_gpu = GpuInputTensor.fromBuf(in_buf);
-            defer inp_gpu.deinit();
-            var out_gpu = switch (mode) {
-                .sum => gpuReduce(inp_gpu.id, output, input_shape, axes, out_shape_buf[0..out_rank], .sum),
-                .max => gpuReduce(inp_gpu.id, output, input_shape, axes, out_shape_buf[0..out_rank], .max),
-                .mean => gpuReduce(inp_gpu.id, output, input_shape, axes, out_shape_buf[0..out_rank], .mean),
-            };
-            return fromBuf(WasmBuf.fromSliceWithGpu(self.allocator, output, true, out_gpu.detach(), true));
+        if (shouldPreferGpuElementwise(self, in_buf, null, in_numel) and isGpuReduceCompatible(axes, input_shape) and self.kernelInput(in_buf)) {
+            if (try self.kernelReduce(in_buf, axes, input_shape, out_shape_buf[0..out_rank], switch (mode) {
+                .sum => "tile_row_sum",
+                .max => "tile_row_max",
+                .mean => "tile_row_mean",
+            })) |result| {
+                self.allocator.free(output);
+                return result;
+            }
         }
+        // A GPU-produced input reads back for the scalar reduction.
+        try in_buf.ensureHostData();
+        const in_data = in_buf.data;
 
         switch (mode) {
             .sum, .mean => @memset(output, 0.0),
@@ -5121,7 +5285,7 @@ pub const WasmCompute = struct {
 
         const out_cols = stop - start;
         if (build_options.enable_webgpu and self.use_gpu and self.resident_dense_gpu and out_cols > 0)
-            return self.modernGpuOp(buf, 0, rows * out_cols, 3, out_cols, cols, start, 0, 0);
+            return (try self.stridedCopy(buf, &.{ @intCast(rows), @intCast(out_cols) }, &.{ cols, 1 }, start)).?;
         const output = try self.allocator.alloc(f32, rows * out_cols);
         for (0..rows) |row| {
             const src_base = row * cols + start;
@@ -5187,19 +5351,12 @@ pub const WasmCompute = struct {
         var out_strides: [8]usize = undefined;
         computeStrides(out_shape[0..rank], out_strides[0..rank]);
 
-        // A contiguous batched matrix transpose covers the channel/time swap
-        // without downloading resident activations to run the scalar fallback.
-        var swap_last_two = rank >= 2;
-        for (perm, 0..) |axis, d| {
-            const expected = if (rank >= 2 and d == rank - 2) rank - 1 else if (rank >= 2 and d == rank - 1) rank - 2 else d;
-            if (axis != expected) swap_last_two = false;
-        }
-        if (swap_last_two and shouldPreferGpuElementwise(self, buf, null, numel) and buf.f16_data == null and buf.bf16_data == null and buf.quant_type == null) {
-            _ = try dotGpuByteLen(numel);
-            const result = try self.modernGpuOp(buf, 0, numel, 5, @intCast(input_shape[rank - 1]), @intCast(input_shape[rank - 2]), 0, 0, 0);
-            errdefer freeTensorOp(ctx, result);
-            toBuf(result).setShapeOwned(try self.allocator.dupe(i64, out_shape[0..rank]));
-            return result;
+        // Any permutation of up to six axes is a strided gather on the GPU,
+        // so resident activations need no readback.
+        if (rank <= 6 and self.onGpu(buf)) {
+            var strides: [6]usize = undefined;
+            for (0..rank) |d| strides[d] = in_strides[perm[d]];
+            if (try self.stridedCopy(buf, out_shape[0..rank], strides[0..rank], 0)) |result| return result;
         }
         const view = try buf.viewF32(self.allocator);
         defer if (view.allocated) self.allocator.free(view.data);
@@ -5228,17 +5385,16 @@ pub const WasmCompute = struct {
         const out_rank = target_shape.len;
         const in_rank = input_shape.len;
         const out_numel = shapeNumel(target_shape);
-        if (shouldPreferGpuElementwise(self, in_buf, null, out_numel) and isGpuBroadcastInDimCompatible(target_shape, broadcast_axes, input_shape)) {
-            const output = try self.allocator.alloc(f32, out_numel);
-            var inp_gpu = GpuInputTensor.fromBuf(in_buf);
-            defer inp_gpu.deinit();
-            var out_gpu = gpuBroadcastInDim(inp_gpu.id, output, target_shape, broadcast_axes, input_shape);
-            const out_buf = WasmBuf.fromSliceWithGpu(self.allocator, output, true, out_gpu.detach(), true);
-            if (target_shape.len > 0) {
-                const shape = try self.allocator.dupe(i64, target_shape);
-                out_buf.setShapeOwned(shape);
+        if (out_rank <= 6 and in_rank == broadcast_axes.len and in_rank <= 8 and shouldPreferGpuElementwise(self, in_buf, null, out_numel) and self.kernelInput(in_buf)) gpu: {
+            // A broadcast is a gather with zero strides on the new axes.
+            var in_strides: [8]usize = undefined;
+            computeStrides(input_shape, in_strides[0..in_rank]);
+            var strides: [6]usize = @splat(0);
+            for (broadcast_axes, 0..) |axis, i| {
+                if (axis >= out_rank) break :gpu;
+                if (input_shape[i] != 1) strides[axis] = in_strides[i];
             }
-            return fromBuf(out_buf);
+            if (try self.stridedCopy(in_buf, target_shape, strides[0..out_rank], 0)) |result| return result;
         }
 
         try in_buf.ensureHostData();
@@ -5470,6 +5626,20 @@ pub const WasmCompute = struct {
 
     fn primSliceOp(ctx: *anyopaque, input: CT, starts: []const i64, limits: []const i64, strides_param: []const i64, input_shape: []const i64) anyerror!CT {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
+        if (input_shape.len <= 6 and self.onGpu(toBuf(input))) gpu: {
+            var shape: [6]i64 = undefined;
+            var strides: [6]usize = undefined;
+            var in_strides: [8]usize = undefined;
+            computeStrides(input_shape, in_strides[0..input_shape.len]);
+            var offset: usize = 0;
+            for (0..input_shape.len) |d| {
+                if (starts[d] < 0 or strides_param[d] <= 0 or limits[d] < starts[d]) break :gpu;
+                shape[d] = @divTrunc(limits[d] - starts[d] + strides_param[d] - 1, strides_param[d]);
+                strides[d] = in_strides[d] * @as(usize, @intCast(strides_param[d]));
+                offset += @as(usize, @intCast(starts[d])) * in_strides[d];
+            }
+            if (try self.stridedCopy(toBuf(input), shape[0..input_shape.len], strides[0..input_shape.len], offset)) |result| return result;
+        }
         // A GPU-produced input (for example a WebGPU linear) reads back first.
         try toBuf(input).ensureHostData();
         const in_data = toBuf(input).data;
@@ -5656,6 +5826,14 @@ pub const WasmCompute = struct {
         .add = addOp,
         .multiply = multiplyOp,
         .multiplyScalar = multiplyScalarOp,
+        .gluRows = gluRowsOp,
+        .gatedDepthwiseSilu = gatedDepthwiseSiluOp,
+        .addLayerNormSum = addLayerNormSumOp,
+        .linearRelu = linearReluOp,
+        .linearGelu = linearGeluOp,
+        .linearSilu = linearSiluOp,
+        .linearScaled = linearScaledOp,
+        .linearAdd = linearAddOp,
         .scaledDotProductAttention = scaledDotProductAttentionOp,
         .relativeShiftAttention = relativeShiftAttentionOp,
         .slidingWindowAttention = slidingWindowAttentionOp,
@@ -5970,10 +6148,6 @@ test "wasm compute webgpu elementwise shape guards" {
     try std.testing.expect(isGpuReduceLastDimCompatible(&.{1}, &.{ 2, 4 }));
     try std.testing.expect(!isGpuReduceLastDimCompatible(&.{ 0, 1 }, &.{ 2, 4 }));
     try std.testing.expect(!isGpuReduceLastDimCompatible(&.{0}, &.{ 2, 4 }));
-
-    try std.testing.expect(isGpuBroadcastInDimCompatible(&.{ 2, 3, 4 }, &.{ 0, 1, 2 }, &.{ 1, 1, 4 }));
-    try std.testing.expect(isGpuBroadcastInDimCompatible(&.{ 2, 3, 4 }, &.{2}, &.{4}));
-    try std.testing.expect(!isGpuBroadcastInDimCompatible(&.{ 2, 3, 4 }, &.{ 0, 1, 2 }, &.{ 2, 4, 4 }));
 }
 
 // Separate storage deliberately makes poisoned host mirrors unusable. This is

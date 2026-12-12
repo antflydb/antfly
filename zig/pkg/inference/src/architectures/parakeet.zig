@@ -95,6 +95,31 @@ const Weights = struct {
         return self.cb.linear(activation, w, b, rows, in_dim, out_dim);
     }
 
+    pub const Fused = enum { silu, relu, scale };
+
+    /// `prefix.weight` and `prefix.bias` with an activation or scale in one
+    /// backend operation, or null when the backend has none.
+    fn linearFused(self: *Weights, input: CT, rows: usize, in_dim: usize, out_dim: usize, comptime fmt: []const u8, args: anytype, fused: Fused, scale_value: f32) !?CT {
+        const slot = switch (fused) {
+            .silu => self.cb.vtable.linearSilu != null,
+            .relu => self.cb.vtable.linearRelu != null,
+            .scale => self.cb.vtable.linearScaled != null,
+        };
+        if (!slot) return null;
+        var span = if (self.clock) |clock| try clock.start() else null;
+        const w = try self.get(fmt ++ ".weight", args);
+        defer self.cb.free(w);
+        const b = try self.get(fmt ++ ".bias", args);
+        defer self.cb.free(b);
+        const out = switch (fused) {
+            .silu => try self.cb.linearSilu(input, w, b, rows, in_dim, out_dim),
+            .relu => try self.cb.linearRelu(input, w, b, rows, in_dim, out_dim),
+            .scale => try self.cb.linearScaled(input, w, b, rows, in_dim, out_dim, scale_value),
+        };
+        if (out != null) if (span) |*value| try value.charge("linear_ns");
+        return out;
+    }
+
     fn layerNorm(self: *Weights, input: CT, dim: usize, comptime fmt: []const u8, args: anytype) !CT {
         const g = try self.get(fmt ++ ".weight", args);
         defer self.cb.free(g);
@@ -539,11 +564,22 @@ fn feedForward(cb: *const ComputeBackend, config: Config, w: *Weights, layer: us
     const d: usize = config.hidden_size;
     const ff: usize = config.intermediate_size;
     const which_name = std.fmt.comptimePrint("{d}", .{which});
-    const up = try w.linear(normed, t, d, ff, config.attention_bias, "encoder.layers.{d}.feed_forward" ++ which_name ++ ".linear1", .{layer});
+    const first = "encoder.layers.{d}.feed_forward" ++ which_name ++ ".linear1";
+    const second = "encoder.layers.{d}.feed_forward" ++ which_name ++ ".linear2";
+    // Backends with fused epilogues run each projection in one operation.
+    if (config.attention_bias) fused: {
+        const act = try w.linearFused(normed, t, d, ff, first, .{layer}, .silu, 0) orelse break :fused;
+        defer cb.free(act);
+        if (try w.linearFused(act, t, ff, d, second, .{layer}, .scale, 0.5)) |out| return out;
+        const down = try w.linear(act, t, ff, d, true, second, .{layer});
+        defer cb.free(down);
+        return scale(cb, down, 0.5, t * d);
+    }
+    const up = try w.linear(normed, t, d, ff, config.attention_bias, first, .{layer});
     defer cb.free(up);
     const act = try cb.silu(up);
     defer cb.free(act);
-    const down = try w.linear(act, t, ff, d, config.attention_bias, "encoder.layers.{d}.feed_forward" ++ which_name ++ ".linear2", .{layer});
+    const down = try w.linear(act, t, ff, d, config.attention_bias, second, .{layer});
     defer cb.free(down);
     return scale(cb, down, 0.5, t * d);
 }
@@ -908,14 +944,20 @@ fn convolutionModule(cb: *const ComputeBackend, allocator: std.mem.Allocator, co
     // Pointwise conv to 2D channels, then GLU over the channel halves.
     const expanded = try w.linear(input, t, d, 2 * d, bias, "encoder.layers.{d}.conv.pointwise_conv1", .{layer});
     defer cb.free(expanded);
-    const glu = (try cb.gluRows(expanded, t, d)) orelse try gluSlices(cb, expanded, t, d);
-    defer cb.free(glu);
 
     // Depthwise conv over time with batch norm folded into its weights, then
     // SiLU.
     var span = if (w.clock) |clock| try clock.start() else null;
     const folded = if (cache) |owner| try owner.get(cb, allocator, config, w, layer) else try prepareDepthwise(cb, allocator, config, w, layer);
     defer if (cache == null) folded.deinit(cb);
+    // GLU, depthwise conv, batch norm and SiLU in one backend operation.
+    if (try cb.gatedDepthwiseSilu(expanded, folded.channel_major, folded.bias, t, d, folded.kernel)) |activated| {
+        defer cb.free(activated);
+        if (span) |*value| try value.charge("depthwise_ns");
+        return w.linear(activated, t, d, d, bias, "encoder.layers.{d}.conv.pointwise_conv2", .{layer});
+    }
+    const glu = (try cb.gluRows(expanded, t, d)) orelse try gluSlices(cb, expanded, t, d);
+    defer cb.free(glu);
     const padding = if (folded.time_major == null or folded.kernel == 1) null else if (cache) |owner|
         try owner.getPadding(cb, allocator, folded.kernel, d)
     else

@@ -3188,6 +3188,10 @@ pub const ComputeBackend = struct {
         /// Y = gelu(X @ W^T + bias). Backends may fuse projection,
         /// bias, and activation; callers fall back to linear + gelu.
         linearGelu: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT = null,
+        /// `silu(x · wᵀ + bias)` in one operation.
+        linearSilu: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!?CT = null,
+        /// `(x · wᵀ + bias) * scale` in one operation.
+        linearScaled: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize, scale: f32) anyerror!?CT = null,
 
         /// Y = X @ W^T + bias + residual. Backends may fuse projection,
         /// bias, and residual add; callers fall back to linear + add.
@@ -3208,6 +3212,10 @@ pub const ComputeBackend = struct {
         /// Depthwise causal conv1d over `[rows, dim]` with a `[kernel_size, dim]`
         /// weight and `kernel_size - 1` implicit left padding.
         depthwiseCausalConv1d: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, rows: usize, dim: usize, kernel_size: usize) anyerror!?CT = null,
+        /// The Conformer convolution core on time-major rows: a GLU over the
+        /// halves of `[rows, 2 * dim]`, a centered depthwise convolution
+        /// (`weight [dim, kernel_size]`, `bias [dim]`) and SiLU.
+        gatedDepthwiseSilu: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: usize, dim: usize, kernel_size: usize) anyerror!?CT = null,
         /// Full-sequence zero-state recurrence: packed Q/K/V, sigmoid beta,
         /// and exponential decay. Outputs F32 before gated normalization.
         depthwiseGatedDelta: ?*const fn (ctx: *anyopaque, request: *const DepthwiseGatedDeltaRequest) anyerror!CT = null,
@@ -5488,6 +5496,21 @@ pub const ComputeBackend = struct {
         out_dim: usize,
     ) !?CT {
         if (self.vtable.linearGelu) |f| return f(self.ptr, input, weight, bias, rows, in_dim, out_dim);
+        return null;
+    }
+
+    pub fn linearSilu(self: *const ComputeBackend, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize) !?CT {
+        if (self.vtable.linearSilu) |f| return f(self.ptr, input, weight, bias, rows, in_dim, out_dim);
+        return null;
+    }
+
+    pub fn linearScaled(self: *const ComputeBackend, input: CT, weight: CT, bias: CT, rows: usize, in_dim: usize, out_dim: usize, scale: f32) !?CT {
+        if (self.vtable.linearScaled) |f| return f(self.ptr, input, weight, bias, rows, in_dim, out_dim, scale);
+        return null;
+    }
+
+    pub fn gatedDepthwiseSilu(self: *const ComputeBackend, input: CT, weight: CT, bias: CT, rows: usize, dim: usize, kernel_size: usize) !?CT {
+        if (self.vtable.gatedDepthwiseSilu) |f| return f(self.ptr, input, weight, bias, rows, dim, kernel_size);
         return null;
     }
 

@@ -170,14 +170,35 @@ const Weights = struct {
         return self.cb.linear(activation, w, b, rows, in_dim, out_dim);
     }
 
-    fn layerNorm(self: *Weights, input: CT, dim: usize, pattern: []const u8, layer: usize) !CT {
+    /// `relu(x · wᵀ + bias)`, fused when the backend can.
+    fn linearRelu(self: *Weights, input: CT, rows: usize, in_dim: usize, out_dim: usize, pattern: []const u8, layer: usize) !CT {
+        if (self.cb.vtable.linearRelu != null) {
+            const w = try self.get(pattern, layer, ".weight");
+            defer self.cb.free(w);
+            const b = try self.get(pattern, layer, ".bias");
+            defer self.cb.free(b);
+            if (try self.cb.linearRelu(input, w, b, rows, in_dim, out_dim)) |out| return out;
+        }
+        const linear_out = try self.linear(input, rows, in_dim, out_dim, true, pattern, layer);
+        defer self.cb.free(linear_out);
+        return self.cb.relu(linear_out);
+    }
+
+    /// `LayerNorm(a + b)`, fused when the backend can.
+    fn addLayerNorm(self: *Weights, a: CT, b: CT, dim: usize, pattern: []const u8, layer: usize) !CT {
         const g = try self.get(pattern, layer, ".weight");
         defer self.cb.free(g);
-        const b = try self.get(pattern, layer, ".bias");
-        defer self.cb.free(b);
-        const uploaded = try self.resident(input);
+        const beta = try self.get(pattern, layer, ".bias");
+        defer self.cb.free(beta);
+        if (try self.cb.addLayerNormSum(a, b, g, beta, dim, layer_norm_eps)) |fused| {
+            self.cb.free(fused.sum);
+            return fused.normed;
+        }
+        const sum = try self.cb.add(a, b);
+        defer self.cb.free(sum);
+        const uploaded = try self.resident(sum);
         defer if (uploaded) |value| self.cb.free(value);
-        return self.cb.layerNorm(uploaded orelse input, g, b, dim, layer_norm_eps);
+        return self.cb.layerNorm(uploaded orelse sum, g, beta, dim, layer_norm_eps);
     }
 };
 
@@ -228,9 +249,7 @@ pub fn stepLogits(cb: *const ComputeBackend, allocator: std.mem.Allocator, confi
 
     const act1 = try cb.relu(x);
     defer cb.free(act1);
-    const dense = try w.linear(act1, rows, h, h, true, names.hidden, 0);
-    defer cb.free(dense);
-    const act2 = try cb.relu(dense);
+    const act2 = try w.linearRelu(act1, rows, h, h, names.hidden, 0);
     defer cb.free(act2);
     const logits = try w.linear(act2, rows, h, config.num_speakers, true, names.speakers, 0);
     defer cb.free(logits);
@@ -262,21 +281,15 @@ fn transformerLayer(cb: *const ComputeBackend, config: Config, w: *Weights, laye
     defer cb.free(context);
     const attn = try w.linear(context, rows, h, h, true, names.o, layer);
     defer cb.free(attn);
-    const sum1 = try cb.add(input, attn);
-    defer cb.free(sum1);
-    const x1 = try w.layerNorm(sum1, h, names.ln1, layer);
+    const x1 = try w.addLayerNorm(input, attn, h, names.ln1, layer);
     defer cb.free(x1);
 
     const inner: usize = config.sortformer.transformer_inner_size;
-    const up = try w.linear(x1, rows, h, inner, true, names.fc1, layer);
-    defer cb.free(up);
-    const act = try cb.relu(up);
+    const act = try w.linearRelu(x1, rows, h, inner, names.fc1, layer);
     defer cb.free(act);
     const down = try w.linear(act, rows, inner, h, true, names.fc2, layer);
     defer cb.free(down);
-    const sum2 = try cb.add(x1, down);
-    defer cb.free(sum2);
-    return w.layerNorm(sum2, h, names.ln2, layer);
+    return w.addLayerNorm(x1, down, h, names.ln2, layer);
 }
 
 test "sortformer store names reach the FastConformer tensors" {

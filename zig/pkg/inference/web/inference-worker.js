@@ -148,29 +148,6 @@ function toJsIndex(value, label) {
   return value >>> 0;
 }
 
-function readU32Params(memoryFn, ptr) {
-  return Array.from(new Uint32Array(memoryFn().buffer, toJsIndex(ptr, 'WASM pointer'), 8));
-}
-
-function reduceMessage(memoryFn, cmd, input, out, outLen, reduceCount, inRank, outRank, inputShapePtr, outShapePtr, reducedPtr, inStridesPtr, outStridesPtr, keptAxesPtr, reducedAxesPtr) {
-  return {
-    cmd,
-    input,
-    out,
-    outLen,
-    reduceCount,
-    inRank,
-    outRank,
-    inputShape: readU32Params(memoryFn, inputShapePtr),
-    outShape: readU32Params(memoryFn, outShapePtr),
-    reduced: readU32Params(memoryFn, reducedPtr),
-    inStrides: readU32Params(memoryFn, inStridesPtr),
-    outStrides: readU32Params(memoryFn, outStridesPtr),
-    keptAxes: readU32Params(memoryFn, keptAxesPtr),
-    reducedAxes: readU32Params(memoryFn, reducedAxesPtr),
-  };
-}
-
 function getGpuImports(memoryFn) {
   return {
     gpu_is_available: () => gpuSync({ cmd: 'is_available' }),
@@ -208,7 +185,16 @@ function getGpuImports(memoryFn) {
       gpuAsync({ cmd: 'matmul_transb', a, b, out, m, n, k });
     },
     gpu_matmul_transb_f16: (a, b, out, m, n, k) => gpuAsync({ cmd: 'matmul_transb_f16', a, b, out, m, n, k }),
-    gpu_modern_op: (input, indices, out, len, mode, dim, stride, offset, seq, theta) => gpuAsync({ cmd: 'modern_op', input, indices, out, len, mode, dim, stride, offset, seq, theta }),
+    gpu_kernel: (namePtr, nameLen, buffersPtr, bufferCount, paramsPtr, paramCount, x, y, z) => {
+      const bytes = memoryFn().buffer;
+      gpuAsync({
+        cmd: 'kernel',
+        name: TEXT_DECODER.decode(new Uint8Array(bytes, toJsIndex(namePtr, 'WASM pointer'), nameLen >>> 0)),
+        buffers: Array.from(new Uint32Array(bytes, toJsIndex(buffersPtr, 'WASM pointer'), bufferCount >>> 0)),
+        params: Array.from(new Uint32Array(bytes, toJsIndex(paramsPtr, 'WASM pointer'), paramCount >>> 0)),
+        groups: [x, y, z],
+      });
+    },
     gpu_conv1d_im2col: (input, out, len, channels, time, kernel, stride, padding, outTime, timeMajor) => gpuAsync({ cmd: 'conv1d_im2col', input, out, len, channels, time, kernel, stride, padding, outTime, timeMajor }),
     gpu_relative_attention: (qContent, qPosition, k, v, positions, out, seqLen, heads, headDim, scale) => gpuAsync({ cmd: 'relative_attention', qContent, qPosition, k, v, positions, out, seqLen, heads, headDim, scale }),
     gpu_attention_local: (q, k, v, mask, out, batch, seqLen, numHeads, headDim, window) => gpuAsync({ cmd: 'attention_local', q, k, v, mask, out, batch, seqLen, numHeads, headDim, window }),
@@ -285,53 +271,6 @@ function getGpuImports(memoryFn) {
       gpuAsync({ cmd: 'gelu', input, out, len });
     },
 
-    gpu_softmax: (input, out, rows, dim) => {
-      gpuAsync({ cmd: 'softmax', input, out, rows, dim });
-    },
-
-    gpu_log_softmax: (input, out, rows, dim) => {
-      gpuAsync({ cmd: 'log_softmax', input, out, rows, dim });
-    },
-
-    gpu_reduce_sum_last_dim: (input, out, rows, dim) => {
-      gpuAsync({ cmd: 'reduce_sum_last_dim', input, out, rows, dim });
-    },
-
-    gpu_reduce_max_last_dim: (input, out, rows, dim) => {
-      gpuAsync({ cmd: 'reduce_max_last_dim', input, out, rows, dim });
-    },
-
-    gpu_reduce_mean_last_dim: (input, out, rows, dim) => {
-      gpuAsync({ cmd: 'reduce_mean_last_dim', input, out, rows, dim });
-    },
-
-    gpu_reduce_sum: (input, out, outLen, reduceCount, inRank, outRank, inputShapePtr, outShapePtr, reducedPtr, inStridesPtr, outStridesPtr, keptAxesPtr, reducedAxesPtr) => {
-      gpuAsync(reduceMessage(memoryFn, 'reduce_sum', input, out, outLen, reduceCount, inRank, outRank, inputShapePtr, outShapePtr, reducedPtr, inStridesPtr, outStridesPtr, keptAxesPtr, reducedAxesPtr));
-    },
-
-    gpu_reduce_max: (input, out, outLen, reduceCount, inRank, outRank, inputShapePtr, outShapePtr, reducedPtr, inStridesPtr, outStridesPtr, keptAxesPtr, reducedAxesPtr) => {
-      gpuAsync(reduceMessage(memoryFn, 'reduce_max', input, out, outLen, reduceCount, inRank, outRank, inputShapePtr, outShapePtr, reducedPtr, inStridesPtr, outStridesPtr, keptAxesPtr, reducedAxesPtr));
-    },
-
-    gpu_reduce_mean: (input, out, outLen, reduceCount, inRank, outRank, inputShapePtr, outShapePtr, reducedPtr, inStridesPtr, outStridesPtr, keptAxesPtr, reducedAxesPtr) => {
-      gpuAsync(reduceMessage(memoryFn, 'reduce_mean', input, out, outLen, reduceCount, inRank, outRank, inputShapePtr, outShapePtr, reducedPtr, inStridesPtr, outStridesPtr, keptAxesPtr, reducedAxesPtr));
-    },
-
-    gpu_broadcast_in_dim: (input, out, outLen, outRank, inRank, targetShapePtr, inputShapePtr, axesPtr, outStridesPtr, inStridesPtr) => {
-      gpuAsync({
-        cmd: 'broadcast_in_dim',
-        input,
-        out,
-        outLen,
-        outRank,
-        inRank,
-        targetShape: readU32Params(memoryFn, targetShapePtr),
-        inputShape: readU32Params(memoryFn, inputShapePtr),
-        axes: readU32Params(memoryFn, axesPtr),
-        outStrides: readU32Params(memoryFn, outStridesPtr),
-        inStrides: readU32Params(memoryFn, inStridesPtr),
-      });
-    },
 
     gpu_matmul_transb_q4_0: (a, b, out, m, n, k) => {
       gpuAsync({ cmd: 'matmul_transb_q4_0', a, b, out, m, n, k });
@@ -591,15 +530,6 @@ self.onmessage = async (e) => {
             gpu_abs: () => {},
             gpu_erf: () => {},
             gpu_gelu: () => {},
-            gpu_softmax: () => {},
-            gpu_log_softmax: () => {},
-            gpu_reduce_sum_last_dim: () => {},
-            gpu_reduce_max_last_dim: () => {},
-            gpu_reduce_mean_last_dim: () => {},
-            gpu_reduce_sum: () => {},
-            gpu_reduce_max: () => {},
-            gpu_reduce_mean: () => {},
-            gpu_broadcast_in_dim: () => {},
             gpu_matmul_transb_q4_0: () => {},
             gpu_matmul_transb_q4_1: () => {},
             gpu_matmul_transb_q5_0: () => {},
@@ -658,7 +588,7 @@ self.onmessage = async (e) => {
             gpu_attention: () => {},
             gpu_attention_local: () => {},
             gpu_matmul_transb_f16: () => {},
-            gpu_modern_op: () => {},
+            gpu_kernel: () => {},
             gpu_conv1d_im2col: () => {},
             gpu_relative_attention: () => {},
             gpu_deberta_disentangled_attention: () => {},

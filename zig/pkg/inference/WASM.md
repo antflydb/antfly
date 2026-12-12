@@ -431,14 +431,20 @@ Without `-Dwebgpu=true`, the binary has no WebGPU imports and runs pure SIMD. Wi
 | `web/shaders/generated/tile_gemm_f32.wgsl`, `tile_gemm_f32_rows4.wgsl` | Matmul with B transposed, generated from the tile `Gemm` description (64×64 register tiles; 4×256 for a few rows) |
 | `web/shaders/generated/tile_flash_attention.wgsl`, `tile_flash_attention_decode.wgsl` | Generated flash attention (online softmax over key tiles) for every f32 attention: masks, local windows, causal, grouped KV, cached decode and cross attention |
 
-Activations, norms, and element-wise ops stay on WASM SIMD (faster than GPU round-trip for these sizes).
+Once a tensor lives on the GPU, activations, norms, slices, transposes, reductions and rope stay there too, through the generated kernels below; a tensor with only a host copy keeps them on WASM SIMD.
 
 **Generated kernels:** a WGSL kernel with a Metal or CUDA generator is generated too, into `web/shaders/generated/` (do not edit):
 
-- `zig build tile-kernel-codegen -- --write` lowers the `lib/tile` descriptions: the f32 GEMM, LayerNorm, RMSNorm, im2col, flash attention (every f32 attention entry point) and Parakeet's relative attention.
+- `zig build tile-kernel-codegen -- --write` lowers the `lib/tile` descriptions: the f32 GEMM, LayerNorm, RMSNorm, im2col, flash attention (every f32 attention entry point), Parakeet's relative attention, and:
+  - elementwise `tile_relu`, `tile_silu`, `tile_sigmoid`, `tile_gelu`, `tile_scale` and the GLU `tile_glu_rows`;
+  - `tile_copy`, a strided copy (rank up to 6) for slices, transposes and broadcasts;
+  - `tile_add_layer_norm` (residual add then LayerNorm, keeping the sum) and `tile_gated_depthwise_silu` (the Conformer convolution module's GLU, depthwise convolution with folded batch norm, and SiLU in one pass);
+  - row reductions `tile_softmax`, `tile_log_softmax`, `tile_row_sum`, `tile_row_max`, `tile_row_mean` (other axes are permuted last with `tile_copy` first);
+  - `tile_rope` (interleaved or half-split pairs), `tile_embed` (embedding lookup) and `tile_argmax` (greedy decoding reads back one index).
+- Every GEMM, f32 and quantized, ends in a runtime epilogue selected by a uniform: bias, bias+ReLU, bias+GELU, bias+SiLU, bias then scale, or bias plus a residual. The fused `linearRelu`, `linearGelu`, `linearSilu`, `linearScaled` and `linearAdd` ops use it.
 - `zig build quant-kernel-codegen -- --write` wraps each quant block recipe (`src/graph/quant_recipe.zig`, the arithmetic the Metal and CUDA quant kernels lower) in the tile `QuantGemm` and `QuantMmv` schedules, giving q4_0, q4_1, q5_0, q5_1, q8_0, q8_1, q8_k and q2_k..q6_k.
 
-The IQ, ternary, FP4 and i2_s/i8_s shaders have no recipe and remain hand-written, as do the Polar4/Turbo3 compressed-KV attention, DeBERTa attention, elementwise, softmax, reduction and broadcast shaders; `scripts/gen_mmv_shaders.py` derives their MMV variants. `zig build quant-kernel-codegen -- --emit-wgsl-fixtures <path>` writes blocks and their reference decode, and `QUANT_FIXTURES=<path> PLAYWRIGHT_CHANNEL=chrome node web/test-webgpu-quant-conformance.mjs` checks every generated GEMM and MMV against them on WebGPU; `PLAYWRIGHT_CHANNEL=chrome node web/test-webgpu-attention-conformance.mjs` checks each attention entry point against a float64 reference.
+Generated kernels dispatch through one import, `gpu_kernel(name, buffers, params, groups)`: storage buffers bind in order and the params words form the uniform after them. The IQ, ternary, FP4 and i2_s/i8_s shaders have no recipe and remain hand-written, as do the Polar4/Turbo3 compressed-KV attention, DeBERTa attention and the binary/unary elementwise shaders; `scripts/gen_mmv_shaders.py` derives their MMV variants. `zig build quant-kernel-codegen -- --emit-wgsl-fixtures <path>` writes blocks and their reference decode, and `QUANT_FIXTURES=<path> PLAYWRIGHT_CHANNEL=chrome node web/test-webgpu-quant-conformance.mjs` checks every generated GEMM and MMV against them on WebGPU; `PLAYWRIGHT_CHANNEL=chrome node web/test-webgpu-attention-conformance.mjs` checks each attention entry point against a float64 reference; `PLAYWRIGHT_CHANNEL=chrome node web/test-webgpu-kernel-conformance.mjs` checks the elementwise, copy, normalization, reduction, rope, embedding and argmax kernels and every GEMM epilogue.
 
 ### Synchronous GPU Downloads
 Worker-based architecture for correct synchronous GPU buffer reads.
@@ -881,6 +887,7 @@ Architecture code (`bert.zig`, `clip.zig`, `whisper.zig`, `clap.zig`, `florence.
 | `web/shaders/generated/tile_gemm_f32*.wgsl` | Generated register-tiled matmul with B transposed |
 | `web/shaders/generated/tile_flash_attention.wgsl`, `tile_flash_attention_decode.wgsl` | Generated flash attention for every f32 attention (mask, window, causal with a cached-decode offset, grouped KV, cross); no length limit, head size up to 256 |
 | `web/shaders/generated/quant_{gemm,mmv}_<format>.wgsl` | Generated quantized GEMM (64x64 register tiles) and MMV for q4_0, q4_1, q5_0, q5_1, q8_0, q8_1, q8_k and q2_k..q6_k |
+| `web/shaders/generated/tile_{copy,softmax,row_*,rope,embed,argmax,...}.wgsl` | Generated layout, reduction, normalization-epilogue and decoding kernels, dispatched through `gpu_kernel` |
 | `web/index.html` | Demo page with embedding + reranking UI |
 | `web/test-rerank-wasm.mjs` | E2E test: BERT tokenization + reranking |
 | `web/test-clip-wasm.mjs` | E2E test: CLIP text/image embedding + cosine similarity |

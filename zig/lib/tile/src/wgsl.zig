@@ -25,14 +25,27 @@
 //!
 //! | kernel             | bindings                                   | params                     | grid                              | threads |
 //! |--------------------|--------------------------------------------|----------------------------|-----------------------------------|---------|
-//! | GEMM `x · wᵀ`      | x f32, w f32, out f32, params              | m, n, k, pad               | ceil(n/tile_n), ceil(m/tile_m)    | `threads()` |
-//! | quantized GEMM     | x f32, w u32 (GGML blocks), out f32        | m, n, k, pad               | ceil(n/tile_n), ceil(m/tile_m)    | `threads()` |
-//! | quantized MMV      | x f32, w u32 (GGML blocks), out f32        | m, n, k, pad               | n, m                              | `threads` |
+//! | GEMM `x · wᵀ`      | x f32, w f32, bias, residual, out          | m, n, k, scale bits, epilogue, pad×3 | ceil(n/tile_n), ceil(m/tile_m) | `threads()` |
+//! | quantized GEMM     | x f32, w u32 (GGML blocks), bias, residual, out | as GEMM               | ceil(n/tile_n), ceil(m/tile_m)    | `threads()` |
+//! | quantized MMV      | x f32, w u32 (GGML blocks), bias, residual, out | as GEMM               | n, m                              | `threads` |
 //! | LayerNorm          | x, gamma, beta, out                        | rows, dim, eps bits, pad   | rows                              | `threads` |
 //! | RMSNorm            | x, gamma, out                              | rows, dim, eps bits, pad   | rows                              | `threads` |
 //! | im2col             | x, (binding 1 unused), out                 | len, channels, time, kernel, stride, pad, out_time, time_major | ceil(len/threads) split over x, y | `threads` |
 //! | relative attention | q_content, q_position, k, v, pos, out      | t, heads, width, scale     | ceil(t/queries), heads            | queries * keys |
 //! | flash attention    | q, k, v, mask u32, out                     | q_len, kv_len, heads, kv_heads, head_dim, scale, causal, window, has_mask | ceil(q_len/queries), heads, batch | queries * keys |
+//! | elementwise        | x, out                                     | len, dim, scale bits, pad  | ceil(len/threads) split over x, y | `threads` |
+//! | gated rows (GLU)   | x, out                                     | rows, dim, pad×2           | ceil(rows·dim/threads) over x, y  | `threads` |
+//! | strided copy       | x, out                                     | len, offset, pad×2, shape[8], strides[8] | ceil(len/threads) over x, y | `threads` |
+//! | add + LayerNorm    | a, b, gamma, beta, sum_out, out            | rows, dim, eps bits, pad   | rows split over x, y              | `threads` |
+//! | gated depthwise    | x, w, bias, out                            | rows, dim, kernel, pad     | ceil(rows·dim/threads) over x, y  | `threads` |
+//! | row reduction      | x, out                                     | rows, dim, pad×2           | rows split over x, y              | `threads` |
+//! | rope               | x, out                                     | len, dim, seq, interleaved, theta f32, pad×3 | ceil(len/threads) over x, y | `threads` |
+//! | embedding          | table, ids u32, out                        | rows, dim, pad×2           | ceil(rows·dim/threads) over x, y  | `threads` |
+//! | argmax             | x, out (index bits in out[0])              | offset, dim                | 1                                 | `threads` |
+//!
+//! Every GEMM ends in `antfly_epilogue(acc, row, col)`, a switch on
+//! `epilogue` (`GemmEpilogue`): one shader per schedule serves plain, bias,
+//! bias+ReLU/GELU/SiLU, bias then scale, and bias plus residual.
 //!
 //! The quantized schedules leave the block format to the caller, which
 //! supplies `antfly_dequant` (the inference quant recipes render it).
@@ -48,6 +61,8 @@
 const std = @import("std");
 const gpu = @import("gpu.zig");
 const gemm = @import("gemm.zig");
+const fexpr = @import("fexpr.zig");
+const vmath = @import("vmath.zig");
 const norm = @import("norm.zig");
 
 const fmt = std.fmt.comptimePrint;
@@ -99,14 +114,98 @@ pub const QuantMmv = struct {
     }
 };
 
-const quant_bindings =
-    \\struct Params { m: u32, n: u32, k: u32, pad: u32 };
-    \\
-    \\@group(0) @binding(0) var<storage, read> x: array<f32>;
-    \\@group(0) @binding(1) var<storage, read> w: array<u32>;
-    \\@group(0) @binding(2) var<storage, read_write> out: array<f32>;
-    \\@group(0) @binding(3) var<uniform> p: Params;
-    \\
+/// WGSL spellings of the tile expression helpers.
+const wgsl_source = fexpr.FExpr.Source{ .gelu = "antfly_tile_gelu", .silu = "antfly_tile_silu", .expand_silu = false };
+
+/// GEMM epilogues, chosen per call by `params.epilogue`: the accumulator,
+/// then bias with no activation, ReLU, GELU, SiLU, a scale and a residual.
+/// Every GEMM binds `bias` (per column) and `residual` (output-shaped);
+/// unused ones may be any buffer.
+pub const GemmEpilogue = enum(u32) { none, bias, bias_relu, bias_gelu, bias_silu, bias_scale, bias_residual };
+
+pub fn gemmEpilogueExpr(comptime which: GemmEpilogue) fexpr.FExpr {
+    const F = fexpr.FExpr;
+    const biased = comptime F.plus(.acc, .bias);
+    return comptime switch (which) {
+        .none => .acc,
+        .bias => biased,
+        .bias_relu => F.maxWith(biased, .{ .lit = 0 }),
+        .bias_gelu => F.geluOf(biased),
+        .bias_silu => F.siluOf(biased),
+        .bias_scale => F.times(biased, fexpr.operand("scale")),
+        .bias_residual => F.plus(biased, .residual),
+    };
+}
+
+/// `antfly_epilogue(acc, row, col)` selecting `gemmEpilogueExpr` by
+/// `p.epilogue`.
+fn gemmEpilogueFunction() []const u8 {
+    comptime {
+        @setEvalBranchQuota(200_000);
+        var cases: []const u8 = "";
+        for (@typeInfo(GemmEpilogue).@"enum".field_names, 0..) |field, index| {
+            const expr = gemmEpilogueExpr(@field(GemmEpilogue, field)).renderNative(wgsl_source, .{
+                .value = "acc",
+                .bias = "bias[col]",
+                .gate = "",
+                .residual = "residual[row * p.n + col]",
+                .scale = "bitcast<f32>(p.scale)",
+            }, null);
+            cases = cases ++ fmt("        case {d}u: {{ return {s}; }}\n", .{ index, expr });
+        }
+        return "fn antfly_epilogue(acc: f32, row: u32, col: u32) -> f32 {\n    switch p.epilogue {\n" ++ cases ++
+            "        default: { return acc; }\n    }\n}\n\n";
+    }
+}
+
+/// The bindings, params and helpers every GEMM shares.
+fn gemmBindings(comptime weight_type: []const u8) []const u8 {
+    return fmt(
+        \\struct Params {{ m: u32, n: u32, k: u32, scale: u32, epilogue: u32, pad0: u32, pad1: u32, pad2: u32 }};
+        \\
+        \\@group(0) @binding(0) var<storage, read> x: array<f32>;
+        \\@group(0) @binding(1) var<storage, read> w: array<{s}>;
+        \\@group(0) @binding(2) var<storage, read> bias: array<f32>;
+        \\@group(0) @binding(3) var<storage, read> residual: array<f32>;
+        \\@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+        \\@group(0) @binding(5) var<uniform> p: Params;
+        \\
+        \\
+    , .{weight_type}) ++ vmath.wgslHelpers() ++ "\n" ++ gemmEpilogueFunction();
+}
+
+/// Storage bindings an epilogue reads besides the accumulator, in binding
+/// order after the kernel's own inputs: a per-column `bias`, and `gate` and
+/// `residual` shaped like the output. A `named("scale")` operand is the
+/// params' last word, as f32 bits.
+fn epilogueOperands(comptime e: fexpr.FExpr) []const []const u8 {
+    comptime {
+        var names: []const []const u8 = &.{};
+        if (e.uses(.bias)) names = names ++ .{"bias"};
+        if (e.uses(.gate)) names = names ++ .{"gate"};
+        if (e.uses(.residual)) names = names ++ .{"residual"};
+        return names;
+    }
+}
+
+/// `inputs` then the epilogue operands, then `out` and the params uniform.
+fn bindings(comptime inputs: []const [2][]const u8, comptime e: fexpr.FExpr, comptime params: []const u8) []const u8 {
+    comptime {
+        var text: []const u8 = params ++ "\n\n";
+        var slot: u32 = 0;
+        for (inputs) |input| {
+            text = text ++ fmt("@group(0) @binding({d}) var<storage, read> {s}: array<{s}>;\n", .{ slot, input[0], input[1] });
+            slot += 1;
+        }
+        for (epilogueOperands(e)) |name| {
+            text = text ++ fmt("@group(0) @binding({d}) var<storage, read> {s}: array<f32>;\n", .{ slot, name });
+            slot += 1;
+        }
+        return text ++ fmt("@group(0) @binding({d}) var<storage, read_write> out: array<f32>;\n@group(0) @binding({d}) var<uniform> p: Params;\n\n", .{ slot, slot + 1 }) ++ vmath.wgslHelpers() ++ "\n";
+    }
+}
+
+const quant_byte_helpers =
     \\fn antfly_qk_byte(offset: u32) -> u32 {
     \\    return (w[offset >> 2u] >> ((offset & 3u) * 8u)) & 0xffu;
     \\}
@@ -120,6 +219,10 @@ const quant_bindings =
     \\}
     \\
 ;
+
+fn quantBindings() []const u8 {
+    return gemmBindings("u32") ++ quant_byte_helpers;
+}
 
 /// Flash attention over token rows with heads side by side, the tile
 /// `Attention` schedule (online softmax over key tiles; the score matrix is
@@ -165,7 +268,7 @@ pub fn renderQuantGemm(comptime g: QuantGemm) []const u8 {
         const cols_per = g.tile_n / g.reg_n;
         const a_per = g.tile_m * bk / g.threads();
         const b_per = g.tile_n * bk / g.threads();
-        return quant_bindings ++ fmt(
+        return quantBindings() ++ fmt(
             \\var<workgroup> xs: array<f32, {[xs]d}>;
             \\var<workgroup> ws: array<f32, {[wsz]d}>;
             \\
@@ -219,7 +322,7 @@ pub fn renderQuantGemm(comptime g: QuantGemm) []const u8 {
             \\        for (var j = 0u; j < {[rn]d}u; j++) {{
             \\            let gr = row0 + tr * {[rm]d}u + i;
             \\            let gc = col0 + tc * {[rn]d}u + j;
-            \\            if (gr < p.m && gc < p.n) {{ out[gr * p.n + gc] = acc[i * {[rn]d}u + j]; }}
+            \\            if (gr < p.m && gc < p.n) {{ out[gr * p.n + gc] = {[store]s}; }}
             \\        }}
             \\    }}
             \\}}
@@ -238,6 +341,7 @@ pub fn renderQuantGemm(comptime g: QuantGemm) []const u8 {
             .bk = bk,
             .bv = g.block_values,
             .bb = g.block_bytes,
+            .store = "antfly_epilogue(acc[i * " ++ fmt("{d}", .{g.reg_n}) ++ "u + j], gr, gc)",
             .ap = a_per,
             .bp = b_per,
         });
@@ -247,7 +351,7 @@ pub fn renderQuantGemm(comptime g: QuantGemm) []const u8 {
 pub fn renderQuantMmv(comptime v: QuantMmv) []const u8 {
     comptime {
         v.check();
-        return quant_bindings ++ fmt(
+        return quantBindings() ++ fmt(
             \\var<workgroup> partial: array<f32, {[threads]d}>;
             \\
             \\@compute @workgroup_size({[threads]d})
@@ -267,10 +371,10 @@ pub fn renderQuantMmv(comptime v: QuantMmv) []const u8 {
             \\        if (tid < stride) {{ partial[tid] += partial[tid + stride]; }}
             \\        workgroupBarrier();
             \\    }}
-            \\    if (tid == 0u) {{ out[row * p.n + col] = partial[0]; }}
+            \\    if (tid == 0u) {{ out[row * p.n + col] = {[store]s}; }}
             \\}}
             \\
-        , .{ .name = v.name, .threads = v.threads, .half = v.threads / 2, .bv = v.block_values, .bb = v.block_bytes });
+        , .{ .name = v.name, .threads = v.threads, .half = v.threads / 2, .bv = v.block_values, .bb = v.block_bytes, .store = "antfly_epilogue(partial[0], row, col)" });
     }
 }
 
@@ -454,19 +558,13 @@ pub fn renderRelativeAttention(comptime a: RelativeAttention) []const u8 {
 /// activations as separate operations.
 pub fn renderGemm(comptime g: gemm.Gemm) []const u8 {
     comptime {
-        if (g.epilogue != .acc) @compileError("WGSL GEMM lowers the plain accumulator epilogue only");
+        if (g.epilogue != .acc) @compileError("WGSL GEMMs choose their epilogue per call (GemmEpilogue)");
         if (g.threads() == 0 or g.threads() > 256) @compileError("WebGPU allows at most 256 threads per workgroup");
         if ((g.tile_m + g.tile_n) * g.tile_k * 4 > 16384) @compileError("tiles exceed 16 KiB of workgroup memory");
         @setEvalBranchQuota(100_000);
         const cols_per = g.tile_n / g.reg_n;
-        return header("the tile Gemm `" ++ g.name ++ "` (lib/tile/src/gemm.zig)") ++ fmt(
-            \\struct Params {{ m: u32, n: u32, k: u32, pad: u32 }};
-            \\
-            \\@group(0) @binding(0) var<storage, read> x: array<f32>;
-            \\@group(0) @binding(1) var<storage, read> w: array<f32>;
-            \\@group(0) @binding(2) var<storage, read_write> out: array<f32>;
-            \\@group(0) @binding(3) var<uniform> p: Params;
-            \\
+        return header("the tile Gemm `" ++ g.name ++ "` (lib/tile/src/gemm.zig)") ++
+            gemmBindings("f32") ++ fmt(
             \\var<workgroup> xs: array<f32, {[xs]d}>;
             \\var<workgroup> ws: array<f32, {[wsz]d}>;
             \\
@@ -513,7 +611,7 @@ pub fn renderGemm(comptime g: gemm.Gemm) []const u8 {
             \\        for (var j = 0u; j < {[rn]d}u; j++) {{
             \\            let gr = row0 + tr * {[rm]d}u + i;
             \\            let gc = col0 + tc * {[rn]d}u + j;
-            \\            if (gr < p.m && gc < p.n) {{ out[gr * p.n + gc] = acc[i * {[rn]d}u + j]; }}
+            \\            if (gr < p.m && gc < p.n) {{ out[gr * p.n + gc] = {[store]s}; }}
             \\        }}
             \\    }}
             \\}}
@@ -530,6 +628,7 @@ pub fn renderGemm(comptime g: gemm.Gemm) []const u8 {
             .rn = g.reg_n,
             .regs = g.reg_m * g.reg_n,
             .cp = cols_per,
+            .store = "antfly_epilogue(acc[i * " ++ fmt("{d}", .{g.reg_n}) ++ "u + j], gr, gc)",
         });
     }
 }
@@ -652,6 +751,324 @@ pub fn renderIm2col(comptime name: []const u8, comptime threads: u32) []const u8
     }
 }
 
+// ---------------------------------------------------------------------------
+// Elementwise, layout and row kernels. Every one binds its storage inputs in
+// order, then `out`, then the params uniform last, so one host dispatcher
+// runs them all (`gpu_kernel`).
+
+/// One expression per element: `out[i] = expr(value[i])` with an optional
+/// per-column `bias[i % dim]`, `gate[i]` and `residual[i]`, and a
+/// `named("scale")` call parameter. The grid is `ceil(len/threads)` groups
+/// split over x and y.
+pub const Elementwise = struct {
+    name: []const u8,
+    expr: fexpr.FExpr,
+    threads: u32 = 256,
+};
+
+pub fn renderElementwise(comptime e: Elementwise) []const u8 {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        const body = e.expr.renderNative(wgsl_source, .{
+            .value = "value[i]",
+            .bias = "bias[i % p.dim]",
+            .gate = "gate[i]",
+            .residual = "residual[i]",
+            .scale = "bitcast<f32>(p.scale)",
+        }, null);
+        return header("the tile Elementwise `" ++ e.name ++ "` (lib/tile/src/wgsl.zig)") ++
+            bindings(&.{.{ "value", "f32" }}, e.expr, "struct Params { len: u32, dim: u32, scale: u32, pad: u32 };") ++ fmt(
+            \\@compute @workgroup_size({[threads]d})
+            \\fn {[name]s}(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {{
+            \\    let i = gid.y * grid.x * {[threads]d}u + gid.x;
+            \\    if (i >= p.len) {{ return; }}
+            \\    out[i] = {[body]s};
+            \\}}
+            \\
+        , .{ .name = e.name, .threads = e.threads, .body = body });
+    }
+}
+
+/// A gated linear unit over the two halves of `[rows, 2 * dim]` rows:
+/// `out[r, c] = expr(x[r, c], gate = x[r, dim + c])`.
+pub fn renderGatedRows(comptime name: []const u8, comptime expr: fexpr.FExpr) []const u8 {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        const body = expr.renderNative(wgsl_source, .{
+            .value = "x[r * 2u * p.dim + c]",
+            .bias = "",
+            .gate = "x[r * 2u * p.dim + p.dim + c]",
+            .residual = "",
+            .scale = "",
+        }, null);
+        return header("the gated rows `" ++ name ++ "` (lib/tile/src/wgsl.zig)") ++
+            bindings(&.{.{ "x", "f32" }}, .acc, "struct Params { rows: u32, dim: u32, pad0: u32, pad1: u32 };") ++ fmt(
+            \\@compute @workgroup_size(256)
+            \\fn {[name]s}(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {{
+            \\    let i = gid.y * grid.x * 256u + gid.x;
+            \\    if (i >= p.rows * p.dim) {{ return; }}
+            \\    let r = i / p.dim;
+            \\    let c = i % p.dim;
+            \\    out[i] = {[body]s};
+            \\}}
+            \\
+        , .{ .name = name, .body = body });
+    }
+}
+
+/// The tile `Copy` layout kernel as a strided gather of up to six axes:
+/// output element (c0 .. c5) of shape `shape` reads
+/// `x[offset + sum(c_k * strides_k)]`. Slices, transposes and broadcasts
+/// (zero strides) are all such gathers.
+pub const max_copy_rank = 6;
+
+pub fn renderCopy(comptime name: []const u8) []const u8 {
+    comptime {
+        return header("the tile Copy layout `" ++ name ++ "` (lib/tile/src/layout.zig), strided") ++
+            bindings(&.{.{ "x", "f32" }}, .acc,
+                \\struct Params {
+                \\    len: u32, offset: u32, pad0: u32, pad1: u32,
+                \\    shape: array<vec4<u32>, 2>,
+                \\    strides: array<vec4<u32>, 2>,
+                \\};
+            ) ++ fmt(
+            \\@compute @workgroup_size(256)
+            \\fn {[name]s}(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {{
+            \\    let i = gid.y * grid.x * 256u + gid.x;
+            \\    if (i >= p.len) {{ return; }}
+            \\    var rest = i;
+            \\    var at = p.offset;
+            \\    for (var axis = 5; axis >= 0; axis--) {{
+            \\        let size = p.shape[axis / 4][axis % 4];
+            \\        at += (rest % size) * p.strides[axis / 4][axis % 4];
+            \\        rest /= size;
+            \\    }}
+            \\    out[i] = x[at];
+            \\}}
+            \\
+        , .{ .name = name });
+    }
+}
+
+/// The tile LayerNorm after a residual add: `sum = a + b` and
+/// `out = LayerNorm(sum)`, both written (the normalization epilogue).
+pub fn renderAddLayerNorm(comptime ln: norm.LayerNorm) []const u8 {
+    comptime {
+        checkNormThreads(ln.threads);
+        return header("the tile LayerNorm `" ++ ln.name ++ "` after a residual add (lib/tile/src/norm.zig)") ++ fmt(
+            \\struct Params {{ rows: u32, dim: u32, eps_bits: u32, pad: u32 }};
+            \\
+            \\@group(0) @binding(0) var<storage, read> a: array<f32>;
+            \\@group(0) @binding(1) var<storage, read> b: array<f32>;
+            \\@group(0) @binding(2) var<storage, read> gamma: array<f32>;
+            \\@group(0) @binding(3) var<storage, read> beta: array<f32>;
+            \\@group(0) @binding(4) var<storage, read_write> sum_out: array<f32>;
+            \\@group(0) @binding(5) var<storage, read_write> out: array<f32>;
+            \\@group(0) @binding(6) var<uniform> p: Params;
+            \\
+            \\var<workgroup> red: array<f32, {[threads]d}>;
+            \\
+            \\@compute @workgroup_size({[threads]d})
+            \\fn {[name]s}(@builtin(workgroup_id) group: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {{
+            \\    let row = group.y * grid.x + group.x;
+            \\    let base = row * p.dim;
+            \\    let live = row < p.rows;
+            \\    var s = 0.0;
+            \\    if (live) {{
+            \\        for (var c = tid; c < p.dim; c += {[threads]d}u) {{
+            \\            let v = a[base + c] + b[base + c];
+            \\            sum_out[base + c] = v;
+            \\            s += v;
+            \\        }}
+            \\    }}
+            \\{[sum]s}    let mean = sum / f32(p.dim);
+            \\    var q = 0.0;
+            \\    if (live) {{ for (var c = tid; c < p.dim; c += {[threads]d}u) {{ let d = a[base + c] + b[base + c] - mean; q += d * d; }} }}
+            \\{[sq]s}    if (!live) {{ return; }}
+            \\    let inv = inverseSqrt(sq / f32(p.dim) + bitcast<f32>(p.eps_bits));
+            \\    for (var c = tid; c < p.dim; c += {[threads]d}u) {{ out[base + c] = (a[base + c] + b[base + c] - mean) * inv * gamma[c] + beta[c]; }}
+            \\}}
+            \\
+        , .{ .name = ln.name, .threads = ln.threads, .sum = treeSum(ln.threads, "s", "sum"), .sq = treeSum(ln.threads, "q", "sq") });
+    }
+}
+
+/// The Conformer convolution module's core on time-major rows: a GLU over
+/// the halves of `x [rows, 2 * dim]`, a centered depthwise convolution of
+/// `kernel` taps (`w [dim, kernel]`, batch norm folded in, plus `bias`),
+/// then SiLU. Rows outside the recording read zero.
+pub fn renderGatedDepthwiseSilu(comptime name: []const u8) []const u8 {
+    comptime {
+        return header("the Conformer convolution core `" ++ name ++ "` (lib/tile/src/wgsl.zig)") ++
+            bindings(&.{ .{ "x", "f32" }, .{ "w", "f32" }, .{ "bias", "f32" } }, .acc, "struct Params { rows: u32, dim: u32, kernel: u32, pad: u32 };") ++ fmt(
+            \\@compute @workgroup_size(256)
+            \\fn {[name]s}(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {{
+            \\    let i = gid.y * grid.x * 256u + gid.x;
+            \\    if (i >= p.rows * p.dim) {{ return; }}
+            \\    let r = i32(i / p.dim);
+            \\    let c = i % p.dim;
+            \\    let half = i32((p.kernel - 1u) / 2u);
+            \\    var acc = bias[c];
+            \\    for (var j = 0u; j < p.kernel; j++) {{
+            \\        let t = r + i32(j) - half;
+            \\        if (t < 0 || t >= i32(p.rows)) {{ continue; }}
+            \\        let row = u32(t) * 2u * p.dim;
+            \\        let gated = x[row + c] / (1.0 + exp(-x[row + p.dim + c]));
+            \\        acc = fma(w[c * p.kernel + j], gated, acc);
+            \\    }}
+            \\    out[i] = antfly_tile_silu(acc);
+            \\}}
+            \\
+        , .{ .name = name });
+    }
+}
+
+/// Row reductions over the last axis, one workgroup per row (rows split
+/// over x and y): softmax, log-softmax, sum, max and mean.
+pub const RowReduce = enum { softmax, log_softmax, sum, max, mean };
+
+pub fn renderRowReduce(comptime name: []const u8, comptime kind: RowReduce) []const u8 {
+    comptime {
+        const threads = 256;
+        const finish = switch (kind) {
+            .softmax =>
+            \\    for (var c = tid; c < p.dim; c += 256u) { out[base + c] = exp(x[base + c] - mx) / total; }
+            ,
+            .log_softmax =>
+            \\    for (var c = tid; c < p.dim; c += 256u) { out[base + c] = x[base + c] - mx - log(total); }
+            ,
+            .sum => "    if (tid == 0u) { out[row] = total; }",
+            .max => "    if (tid == 0u) { out[row] = mx; }",
+            .mean => "    if (tid == 0u) { out[row] = total / f32(p.dim); }",
+        };
+        const needs_max = kind != .sum and kind != .mean;
+        const needs_sum = kind != .max;
+        const sum_value = if (kind == .softmax or kind == .log_softmax) "exp(x[base + c] - mx)" else "x[base + c]";
+        return header("the row reduction `" ++ name ++ "` (lib/tile/src/rows.zig)") ++
+            bindings(&.{.{ "x", "f32" }}, .acc, "struct Params { rows: u32, dim: u32, pad0: u32, pad1: u32 };") ++ fmt(
+            \\var<workgroup> red: array<f32, {[threads]d}>;
+            \\
+            \\@compute @workgroup_size({[threads]d})
+            \\fn {[name]s}(@builtin(workgroup_id) group: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {{
+            \\    let row = group.y * grid.x + group.x;
+            \\    let live = row < p.rows;
+            \\    let base = row * p.dim;
+            \\{[max]s}{[sum]s}    if (!live) {{ return; }}
+            \\{[finish]s}
+            \\}}
+            \\
+        , .{
+            .name = name,
+            .threads = threads,
+            .max = if (needs_max) fmt(
+                \\    var m = -3.402823e38;
+                \\    if (live) {{ for (var c = tid; c < p.dim; c += 256u) {{ m = max(m, x[base + c]); }} }}
+                \\    red[tid] = m;
+                \\    workgroupBarrier();
+                \\    for (var stride = 128u; stride > 0u; stride >>= 1u) {{
+                \\        if (tid < stride) {{ red[tid] = max(red[tid], red[tid + stride]); }}
+                \\        workgroupBarrier();
+                \\    }}
+                \\    let mx = red[0];
+                \\    workgroupBarrier();
+                \\
+            , .{}) else "",
+            .sum = if (needs_sum) fmt(
+                \\    var s = 0.0;
+                \\    if (live) {{ for (var c = tid; c < p.dim; c += 256u) {{ s += {[value]s}; }} }}
+                \\{[tree]s}
+            , .{ .value = sum_value, .tree = treeSum(threads, "s", "total") }) else "",
+            .finish = finish,
+        });
+    }
+}
+
+/// Rotary positions over `[rows, dim]` rows of `seq`-position sequences:
+/// rotate-half pairs (`d`, `d + dim/2`), or adjacent pairs with
+/// `interleaved`, at angle `pos / theta^(2 pair / dim)`.
+pub fn renderRope(comptime name: []const u8) []const u8 {
+    comptime {
+        return header("the rotary embedding `" ++ name ++ "` (lib/tile/src/wgsl.zig)") ++
+            bindings(&.{.{ "x", "f32" }}, .acc, "struct Params { len: u32, dim: u32, seq: u32, interleaved: u32, theta: f32, pad0: u32, pad1: u32, pad2: u32 };") ++ fmt(
+            \\@compute @workgroup_size(256)
+            \\fn {[name]s}(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {{
+            \\    let i = gid.y * grid.x * 256u + gid.x;
+            \\    if (i >= p.len) {{ return; }}
+            \\    let d = i % p.dim;
+            \\    let half = p.dim / 2u;
+            \\    let interleaved = p.interleaved != 0u;
+            \\    let pair = select(d % half, d / 2u, interleaved);
+            \\    let other = select(select(d + half, d - half, d >= half), d ^ 1u, interleaved);
+            \\    let negative = select(d < half, d % 2u == 0u, interleaved);
+            \\    let pos = (i / p.dim) / (p.len / (p.seq * p.dim));
+            \\    let angle = f32(pos) / pow(p.theta, 2.0 * f32(pair) / f32(p.dim));
+            \\    let rotated = x[i - d + other] * select(1.0, -1.0, negative);
+            \\    out[i] = x[i] * cos(angle) + rotated * sin(angle);
+            \\}}
+            \\
+        , .{ .name = name });
+    }
+}
+
+/// The tile `Embed` layout as a gather: `out[r, c] = table[ids[r], c]`.
+pub fn renderEmbed(comptime name: []const u8) []const u8 {
+    comptime {
+        return header("the tile Embed layout `" ++ name ++ "` (lib/tile/src/layout.zig)") ++
+            bindings(&.{ .{ "table", "f32" }, .{ "ids", "u32" } }, .acc, "struct Params { rows: u32, dim: u32, pad0: u32, pad1: u32 };") ++ fmt(
+            \\@compute @workgroup_size(256)
+            \\fn {[name]s}(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {{
+            \\    let i = gid.y * grid.x * 256u + gid.x;
+            \\    if (i >= p.rows * p.dim) {{ return; }}
+            \\    out[i] = table[ids[i / p.dim] * p.dim + i % p.dim];
+            \\}}
+            \\
+        , .{ .name = name });
+    }
+}
+
+/// The index of the largest value of the row starting at `offset`, as f32
+/// bits in `out[0]` (one workgroup; first index on ties, like the CPU).
+pub fn renderArgmax(comptime name: []const u8) []const u8 {
+    comptime {
+        return header("the row argmax `" ++ name ++ "` (lib/tile/src/rows.zig)") ++
+            bindings(&.{.{ "x", "f32" }}, .acc, "struct Params { offset: u32, dim: u32, pad0: u32, pad1: u32 };") ++ fmt(
+            \\var<workgroup> best_value: array<f32, 256>;
+            \\var<workgroup> best_index: array<u32, 256>;
+            \\
+            \\@compute @workgroup_size(256)
+            \\fn {[name]s}(@builtin(local_invocation_index) tid: u32) {{
+            \\    var value = -3.402823e38;
+            \\    var index = 0xffffffffu;
+            \\    for (var c = tid; c < p.dim; c += 256u) {{
+            \\        let v = x[p.offset + c];
+            \\        if (v > value || index == 0xffffffffu) {{ value = v; index = c; }}
+            \\    }}
+            \\    best_value[tid] = value;
+            \\    best_index[tid] = index;
+            \\    workgroupBarrier();
+            \\    for (var stride = 128u; stride > 0u; stride >>= 1u) {{
+            \\        if (tid < stride) {{
+            \\            let v = best_value[tid + stride];
+            \\            let j = best_index[tid + stride];
+            \\            if (j != 0xffffffffu && (v > best_value[tid] || (v == best_value[tid] && j < best_index[tid]) || best_index[tid] == 0xffffffffu)) {{
+            \\                best_value[tid] = v;
+            \\                best_index[tid] = j;
+            \\            }}
+            \\        }}
+            \\        workgroupBarrier();
+            \\    }}
+            \\    if (tid == 0u) {{ out[0] = bitcast<f32>(best_index[0]); }}
+            \\}}
+            \\
+        , .{ .name = name });
+    }
+}
+
+/// `1 / (1 + exp(-x))` over an operand.
+pub fn sigmoidOf(comptime x: fexpr.FExpr) fexpr.FExpr {
+    return fexpr.FExpr.dividedBy(.{ .lit = 1 }, fexpr.FExpr.plus(.{ .lit = 1 }, fexpr.FExpr.expOf(fexpr.FExpr.negated(x))));
+}
+
 test "wgsl lowerings render their entry points and respect WebGPU limits" {
     const g = comptime renderQuantGemm(.{ .name = "tile_gemm_q8_0", .block_values = 32, .block_bytes = 34 });
     try std.testing.expect(std.mem.indexOf(u8, g, "fn tile_gemm_q8_0(") != null);
@@ -661,6 +1078,21 @@ test "wgsl lowerings render their entry points and respect WebGPU limits" {
     const a = comptime renderRelativeAttention(.{ .name = "tile_relative_attention_128", .head_dim = 128 });
     try std.testing.expect(std.mem.indexOf(u8, a, "@workgroup_size(16, 16)") != null);
     try std.testing.expect(std.mem.indexOf(u8, a, "var o: array<f32, 8>") != null);
+    const silu = comptime renderElementwise(.{ .name = "tile_silu", .expr = fexpr.FExpr.siluOf(.acc) });
+    try std.testing.expect(std.mem.indexOf(u8, silu, "out[i] = antfly_tile_silu(value[i]);") != null);
+    const scaled = comptime renderElementwise(.{ .name = "tile_scale", .expr = fexpr.FExpr.times(.acc, fexpr.operand("scale")) });
+    try std.testing.expect(std.mem.indexOf(u8, scaled, "value[i] * bitcast<f32>(p.scale)") != null);
+    const f32_gemm = comptime renderGemm(.{ .name = "tile_gemm_f32" });
+    try std.testing.expect(std.mem.indexOf(u8, f32_gemm, "@binding(2) var<storage, read> bias") != null);
+    try std.testing.expect(std.mem.indexOf(u8, f32_gemm, "case 4u: { return antfly_tile_silu(acc + bias[col]); }") != null);
+    _ = comptime renderCopy("tile_copy");
+    _ = comptime renderAddLayerNorm(.{ .name = "tile_add_layer_norm", .threads = 256 });
+    _ = comptime renderGatedDepthwiseSilu("tile_gated_depthwise_silu");
+    _ = comptime renderGatedRows("tile_glu_rows", fexpr.FExpr.times(.acc, sigmoidOf(.gate)));
+    inline for (.{ RowReduce.softmax, .log_softmax, .sum, .max, .mean }) |kind| _ = comptime renderRowReduce("tile_" ++ @tagName(kind), kind);
+    _ = comptime renderRope("tile_rope");
+    _ = comptime renderEmbed("tile_embed");
+    _ = comptime renderArgmax("tile_argmax");
     const fa = comptime renderFlashAttention(.{ .name = "tile_flash_attention_decode", .queries = 1, .keys = 64 });
     try std.testing.expect(std.mem.indexOf(u8, fa, "@workgroup_size(64, 1)") != null);
     try std.testing.expect(std.mem.indexOf(u8, fa, "var o: array<f32, 4>") != null);

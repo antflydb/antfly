@@ -277,7 +277,7 @@
         imports.gpu_matmul_transb(cols2, weight2, proj2, 6, 2, 9);
         imports.gpu_add_broadcast(proj2, bias2, biased2, 12, 12, 2);
         imports.gpu_gelu(biased2, act2, 12);
-        imports.gpu_modern_op(act2, 0, transposed, 12, 5, 2, 3, 0, 0, 0);
+        runCopy(gpu, act2, transposed, 0, [2, 2, 3], [6, 1, 2]);
         if ((globalThis.__antflyInferenceDownloadCount ?? 0) !== downloadsBefore) throw new Error('convolution stem downloaded an intermediate');
         const first = geluReference(conv1dReference(input, w1, b1, 2, 2, 3, 5, 1, false));
         const expected = geluReference(conv1dReference(first, w2, b2, 2, 3, 2, 5, 2, true));
@@ -496,53 +496,34 @@
       gpu.freeBuffer(outId);
     }
 
-    async function runSoftmax(gpu, imports, name, fnName, input, rows, dim, expected) {
+    // Generated row kernel: one workgroup per row.
+    async function runRows(gpu, imports, kernel, input, rows, dim, expected) {
       const inputId = await uploadF32(gpu, imports, input);
       const outId = gpu.createBuffer(expected.length * Float32Array.BYTES_PER_ELEMENT);
-      imports[fnName](inputId, outId, rows, dim);
-      expectClose(name, await downloadF32(gpu, imports, outId, expected.length), expected);
+      gpu._runKernel(kernel, [inputId, outId], [rows, dim, 0, 0], [rows, 1, 1]);
+      expectClose(kernel, await downloadF32(gpu, imports, outId, expected.length), expected);
       gpu.freeBuffer(inputId);
       gpu.freeBuffer(outId);
     }
 
-    async function runReduce(gpu, imports, name, fnName, input, rows, dim, expected) {
-      const inputId = await uploadF32(gpu, imports, input);
-      const outId = gpu.createBuffer(expected.length * Float32Array.BYTES_PER_ELEMENT);
-      imports[fnName](inputId, outId, rows, dim);
-      expectClose(name, await downloadF32(gpu, imports, outId, expected.length), expected);
-      gpu.freeBuffer(inputId);
-      gpu.freeBuffer(outId);
+    // Generated strided copy: out[i] = x[offset + sum(index_axis * stride_axis)]
+    // over the output shape (rank up to 6, leading axes padded with 1).
+    function runCopy(gpu, inputId, outId, offset, shape, strides) {
+      const pad = (values, fill) => [...Array(6 - values.length).fill(fill), ...values, 0, 0];
+      const len = shape.reduce((a, b) => a * b, 1);
+      gpu._runKernel('tile_copy', [inputId, outId], [len, offset, 0, 0, ...pad(shape, 1), ...pad(strides, 0)], [Math.ceil(len / 256), 1, 1]);
     }
 
-    async function runGeneralReduce(gpu, imports, name, fnName, input, expected, params) {
+    // Reductions over non-trailing axes: permute the reduced axes last with
+    // the generated copy, then reduce rows (as kernelReduce does).
+    async function runPermutedReduce(gpu, imports, kernel, input, shape, strides, rows, dim, expected) {
       const inputId = await uploadF32(gpu, imports, input);
+      const permutedId = gpu.createBuffer(input.length * Float32Array.BYTES_PER_ELEMENT);
       const outId = gpu.createBuffer(expected.length * Float32Array.BYTES_PER_ELEMENT);
-      const ptrBase = 8192;
-      writeU32(ptrBase, params.inputShape);
-      writeU32(ptrBase + 32, params.outShape);
-      writeU32(ptrBase + 64, params.reduced);
-      writeU32(ptrBase + 96, params.inStrides);
-      writeU32(ptrBase + 128, params.outStrides);
-      writeU32(ptrBase + 160, params.keptAxes);
-      writeU32(ptrBase + 192, params.reducedAxes);
-      imports[fnName](
-        inputId,
-        outId,
-        expected.length,
-        params.reduceCount,
-        params.inRank,
-        params.outRank,
-        ptrBase,
-        ptrBase + 32,
-        ptrBase + 64,
-        ptrBase + 96,
-        ptrBase + 128,
-        ptrBase + 160,
-        ptrBase + 192,
-      );
-      expectClose(name, await downloadF32(gpu, imports, outId, expected.length), expected);
-      gpu.freeBuffer(inputId);
-      gpu.freeBuffer(outId);
+      runCopy(gpu, inputId, permutedId, 0, shape, strides);
+      gpu._runKernel(kernel, [permutedId, outId], [rows, dim, 0, 0], [rows, 1, 1]);
+      expectClose(`${kernel} permuted`, await downloadF32(gpu, imports, outId, expected.length), expected);
+      for (const id of [inputId, permutedId, outId]) gpu.freeBuffer(id);
     }
 
     async function runBroadcast(gpu, imports) {
@@ -557,14 +538,8 @@
       ];
       const inputId = await uploadF32(gpu, imports, input);
       const outId = gpu.createBuffer(expected.length * Float32Array.BYTES_PER_ELEMENT);
-      const ptrBase = 4096;
-      writeU32(ptrBase, [2, 3, 4, 1, 1, 1, 1, 1]);
-      writeU32(ptrBase + 32, [1, 1, 4, 1, 1, 1, 1, 1]);
-      writeU32(ptrBase + 64, [0, 1, 2, 0, 0, 0, 0, 0]);
-      writeU32(ptrBase + 96, [12, 4, 1, 1, 1, 1, 1, 1]);
-      writeU32(ptrBase + 128, [4, 4, 1, 1, 1, 1, 1, 1]);
-      imports.gpu_broadcast_in_dim(inputId, outId, expected.length, 3, 3, ptrBase, ptrBase + 32, ptrBase + 64, ptrBase + 96, ptrBase + 128);
-      expectClose('broadcast_in_dim', await downloadF32(gpu, imports, outId, expected.length), expected);
+      runCopy(gpu, inputId, outId, 0, [2, 3, 4], [0, 0, 1]);
+      expectClose('broadcast copy', await downloadF32(gpu, imports, outId, expected.length), expected);
       gpu.freeBuffer(inputId);
       gpu.freeBuffer(outId);
     }
@@ -613,7 +588,7 @@
       imports.gpu_gelu(normId, geluId, len);
       imports.gpu_matmul_transb(geluId, projWeightId, projId, rows, hidden, hidden);
       imports.gpu_add(projId, xId, residId, len);
-      imports.gpu_softmax(residId, softmaxId, rows, hidden);
+      gpu._runKernel('tile_softmax', [residId, softmaxId], [rows, hidden, 0, 0], [rows, 1, 1]);
       imports.gpu_matmul_transb(softmaxId, outWeightId, outId, rows, hidden, hidden);
       if ((globalThis.__antflyInferenceDownloadCount ?? 0) !== downloadsBefore) {
         throw new Error('resident transformer block downloaded before final output');
@@ -702,39 +677,16 @@
         await runUnary(gpu, imports, 'erf', 'gpu_erf', [-1, -0.5, 0.5, 1], [-0.8427006897, -0.5205000163, 0.5205000163, 0.8427006897], 2e-4);
 
         const softmaxInput = [1, 2, 3, 4, -1, 0, 1, 2];
-        await runSoftmax(gpu, imports, 'softmax', 'gpu_softmax', softmaxInput, 2, 4, softmaxReference(softmaxInput, 2, 4));
-        await runSoftmax(gpu, imports, 'log_softmax', 'gpu_log_softmax', softmaxInput, 2, 4, logSoftmaxReference(softmaxInput, 2, 4));
-        await runReduce(gpu, imports, 'reduce_sum_last_dim', 'gpu_reduce_sum_last_dim', softmaxInput, 2, 4, [10, 2]);
-        await runReduce(gpu, imports, 'reduce_max_last_dim', 'gpu_reduce_max_last_dim', softmaxInput, 2, 4, [4, 2]);
-        await runReduce(gpu, imports, 'reduce_mean_last_dim', 'gpu_reduce_mean_last_dim', softmaxInput, 2, 4, [2.5, 0.5]);
+        await runRows(gpu, imports, 'tile_softmax', softmaxInput, 2, 4, softmaxReference(softmaxInput, 2, 4));
+        await runRows(gpu, imports, 'tile_log_softmax', softmaxInput, 2, 4, logSoftmaxReference(softmaxInput, 2, 4));
+        await runRows(gpu, imports, 'tile_row_sum', softmaxInput, 2, 4, [10, 2]);
+        await runRows(gpu, imports, 'tile_row_max', softmaxInput, 2, 4, [4, 2]);
+        await runRows(gpu, imports, 'tile_row_mean', softmaxInput, 2, 4, [2.5, 0.5]);
         const reduceInput3d = Array.from({ length: 24 }, (_, i) => i + 1);
-        const reduceAxis1Params = {
-          reduceCount: 3,
-          inRank: 3,
-          outRank: 2,
-          inputShape: [2, 3, 4, 1, 1, 1, 1, 1],
-          outShape: [2, 4, 1, 1, 1, 1, 1, 1],
-          reduced: [0, 1, 0, 0, 0, 0, 0, 0],
-          inStrides: [12, 4, 1, 1, 1, 1, 1, 1],
-          outStrides: [4, 1, 1, 1, 1, 1, 1, 1],
-          keptAxes: [0, 2, 0, 0, 0, 0, 0, 0],
-          reducedAxes: [1, 0, 0, 0, 0, 0, 0, 0],
-        };
-        await runGeneralReduce(gpu, imports, 'reduce_sum_axis1', 'gpu_reduce_sum', reduceInput3d, [15, 18, 21, 24, 51, 54, 57, 60], reduceAxis1Params);
-        await runGeneralReduce(gpu, imports, 'reduce_max_axis1', 'gpu_reduce_max', reduceInput3d, [9, 10, 11, 12, 21, 22, 23, 24], reduceAxis1Params);
-        const reduceAxes02Params = {
-          reduceCount: 8,
-          inRank: 3,
-          outRank: 1,
-          inputShape: [2, 3, 4, 1, 1, 1, 1, 1],
-          outShape: [3, 1, 1, 1, 1, 1, 1, 1],
-          reduced: [1, 0, 1, 0, 0, 0, 0, 0],
-          inStrides: [12, 4, 1, 1, 1, 1, 1, 1],
-          outStrides: [1, 1, 1, 1, 1, 1, 1, 1],
-          keptAxes: [1, 0, 0, 0, 0, 0, 0, 0],
-          reducedAxes: [0, 2, 0, 0, 0, 0, 0, 0],
-        };
-        await runGeneralReduce(gpu, imports, 'reduce_mean_axes02', 'gpu_reduce_mean', reduceInput3d, [8.5, 12.5, 16.5], reduceAxes02Params);
+        // [2, 3, 4] reduced over axis 1 and over axes 0 and 2.
+        await runPermutedReduce(gpu, imports, 'tile_row_sum', reduceInput3d, [2, 4, 3], [12, 1, 4], 8, 3, [15, 18, 21, 24, 51, 54, 57, 60]);
+        await runPermutedReduce(gpu, imports, 'tile_row_max', reduceInput3d, [2, 4, 3], [12, 1, 4], 8, 3, [9, 10, 11, 12, 21, 22, 23, 24]);
+        await runPermutedReduce(gpu, imports, 'tile_row_mean', reduceInput3d, [3, 2, 4], [4, 12, 1], 3, 8, [8.5, 12.5, 16.5]);
         await runBroadcast(gpu, imports);
         await runResidentTransformerBlock(gpu, imports);
         await runConvolutionStem(gpu, imports);
