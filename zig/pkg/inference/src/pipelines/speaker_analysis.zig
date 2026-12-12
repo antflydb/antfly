@@ -624,7 +624,7 @@ const NeighborStub = struct {
 
 test "windowed sortformer embeddings stream and resume exactly like one pass" {
     const a = std.testing.allocator;
-    const pcm = try testAudio(a, 2 * sample_rate + 37);
+    const pcm = try testAudio(a, 2 * sample_rate + 197);
     defer a.free(pcm);
     var neighbors = NeighborStub{ .stub = try Stub.calibrated(a, pcm) };
     var config = testConfig();
@@ -725,4 +725,10 @@ test "live speakers advance on group-aligned packets before EOF" {
     try std.testing.expect(live.coveredMs() > 0);
     try live.finish();
     try std.testing.expectEqual(2000, live.coveredMs());
+    var bulk = try @import("live_speakers.zig").LiveSpeakers.init(a, testConfig(), stub.backend(), .offline, 2);
+    defer bulk.deinit();
+    try bulk.feed(pcm);
+    try std.testing.expect(bulk.pending.capacity < pcm.len);
+    try bulk.finish();
+    try std.testing.expectEqualSlices(Region, live.timeline.spans.items, bulk.timeline.spans.items);
 }

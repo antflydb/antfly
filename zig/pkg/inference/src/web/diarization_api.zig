@@ -308,14 +308,20 @@ test "browser diarization emits ongoing speech once and drops delivered history"
 
 /// Push 16 kHz mono PCM; returns JSON of regions that became final.
 pub fn pushStreamAlloc(allocator: std.mem.Allocator, handle: u32, pcm: []const f32) ![]u8 {
-    const stream = (try findStream(handle)).stream.?;
+    const slot = try findStream(handle);
+    // A failed backend step can leave the feature and speaker clocks apart.
+    errdefer closeStream(slot);
+    const stream = slot.stream.?;
     try stream.live.feed(pcm);
     return takeRegions(allocator, stream);
 }
 
 /// The stream ended: returns the remaining regions through the end.
 pub fn finishStreamAlloc(allocator: std.mem.Allocator, handle: u32) ![]u8 {
-    const stream = (try findStream(handle)).stream.?;
+    const slot = try findStream(handle);
+    // A failed backend step can leave the feature and speaker clocks apart.
+    errdefer closeStream(slot);
+    const stream = slot.stream.?;
     try stream.live.finish();
     return takeRegions(allocator, stream);
 }

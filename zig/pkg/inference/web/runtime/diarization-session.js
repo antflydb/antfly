@@ -154,16 +154,31 @@ export function diarize(abi, model, pcm, sampleRate, { profile = 'offline', maxS
  */
 export function openDiarizationStream(abi, model, { profile = 'low_latency', maxSpeakers = 8 } = {}) {
   const stream = abi.invoke('diarization_stream_open', [model.handle, profileId(profile), speakerLimit(maxSpeakers)]);
+  let closed = false;
+  function close() {
+    if (closed) return;
+    closed = true;
+    if (!abi.invalidated) abi.exports.diarization_stream_close(stream);
+  }
   return {
     push(pcm16k) {
-      return callJson(abi, 'diarization_stream_push_alloc', [stream, pcm16k, abi.size(pcm16k.length)]);
+      if (closed) throw new Error('Diarization stream is closed');
+      try {
+        return callJson(abi, 'diarization_stream_push_alloc', [stream, pcm16k, abi.size(pcm16k.length)]);
+      } catch (error) {
+        close();
+        throw error;
+      }
     },
     finish() {
-      return callJson(abi, 'diarization_stream_finish_alloc', [stream]);
+      if (closed) throw new Error('Diarization stream is closed');
+      try {
+        return callJson(abi, 'diarization_stream_finish_alloc', [stream]);
+      } finally {
+        close();
+      }
     },
-    close() {
-      if (!abi.invalidated) abi.exports.diarization_stream_close(stream);
-    },
+    close,
   };
 }
 

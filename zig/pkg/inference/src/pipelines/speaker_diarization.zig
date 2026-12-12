@@ -396,10 +396,19 @@ pub const Stream = struct {
     /// look-ahead is now complete.
     pub fn push(self: *Stream, embeds: []const f32) !void {
         if (embeds.len % self.hidden != 0) return error.InvalidInputShape;
-        try self.pending.appendSlice(self.allocator, embeds);
-        self.received += embeds.len / self.hidden;
+        // Copy only through the next scoring boundary. Appending a
+        // whole recording would shift its remaining suffix on every step.
         const chunk: usize = self.profile.chunk_length;
-        while (self.next + chunk + self.profile.right_context <= self.received) try self.runChunk(self.next + chunk, null);
+        var remaining = embeds;
+        while (remaining.len > 0) {
+            const boundary = self.next + chunk + self.profile.right_context;
+            const rows = @min(remaining.len / self.hidden, boundary - self.received);
+            const n = rows * self.hidden;
+            try self.pending.appendSlice(self.allocator, remaining[0..n]);
+            remaining = remaining[n..];
+            self.received += rows;
+            if (self.received == boundary) try self.runChunk(self.next + chunk, null);
+        }
     }
 
     /// Score the remaining frames with whatever look-ahead exists, keeping
@@ -428,12 +437,12 @@ pub const Stream = struct {
         defer self.allocator.free(logits);
         if (logits.len != rows * self.factor * s) return error.InvalidSpeakerCacheStep;
         const lookback = start - context_start;
-        try self.cache.update(input, rows, logits, self.silence, end - start, lookback);
 
         const first = (cached + lookback) * self.factor;
         var count = (end - start) * self.factor;
         if (total_frames) |limit| count = @min(count, limit -| self.emittedFrames());
         try self.probabilities.ensureUnusedCapacity(self.allocator, count * s);
+        try self.cache.update(input, rows, logits, self.silence, end - start, lookback);
         for (0..count) |i| {
             for (0..s) |speaker| self.probabilities.appendAssumeCapacity(sigmoid(logits[(first + i) * s + speaker]));
         }
@@ -586,6 +595,10 @@ test "streaming pushes match one offline pass" {
     const step = Step{ .context = &dummy, .run = Stub.run };
     var whole = try diarizeOffline(a, step, config, profile, &embeds, 23, 45, &silence, null);
     defer whole.deinit(a);
+    var bulk = try Stream.init(a, step, config, profile, &silence);
+    defer bulk.deinit();
+    for (0..16) |_| try bulk.push(&embeds);
+    try std.testing.expect(bulk.pending.capacity < embeds.len);
     var stream = try Stream.init(a, step, config, profile, &silence);
     defer stream.deinit();
     var at: usize = 0;

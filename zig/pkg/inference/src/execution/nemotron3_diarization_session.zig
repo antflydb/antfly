@@ -174,14 +174,13 @@ fn outputInfo(_: *anyopaque) []const TensorInfo {
 
 const Operation = enum { embed, step };
 
-fn operation(self: *const Owner, input: Tensor) !struct { op: Operation, rows: usize } {
-    const c = self.model.config;
+fn operation(c: model_config.Config, input: TensorInfo) !struct { op: Operation, rows: usize } {
     if (input.dtype != .f32 or input.shape.len != 2) return error.InvalidInputShape;
     const rows = std.math.cast(usize, input.shape[0]) orelse return error.InvalidInputShape;
     const width = std.math.cast(usize, input.shape[1]) orelse return error.InvalidInputShape;
     if (rows == 0) return error.InvalidInputShape;
     if (std.mem.eql(u8, input.name, "features")) {
-        if (width != c.num_mel_bins or rows % c.subsampling_factor != 0) return error.InvalidInputShape;
+        if (width != c.num_mel_bins) return error.InvalidInputShape;
         return .{ .op = .embed, .rows = rows };
     }
     if (std.mem.eql(u8, input.name, "embeds")) {
@@ -198,9 +197,8 @@ fn runGeometry(ptr: *anyopaque, inputs: SessionShape.ShapeInputs, _: usize) !?Se
     const self = owner(ptr);
     const input = inputs.get(0);
     const c = self.model.config;
-    if (input.shape.len != 2) return error.InvalidInputShape;
-    const rows = std.math.cast(usize, input.shape[0]) orelse return error.InvalidInputShape;
-    return try estimateRun(c, if (std.mem.eql(u8, input.name, "features")) .embed else .step, rows);
+    const selected = try operation(c, input);
+    return try estimateRun(c, selected.op, selected.rows);
 }
 
 fn estimateRun(c: model_config.Config, op: Operation, rows: usize) !SessionShape.RunGeometry {
@@ -208,8 +206,20 @@ fn estimateRun(c: model_config.Config, op: Operation, rows: usize) !SessionShape
     const d: usize = c.hidden_size;
     switch (op) {
         .embed => {
-            const groups = rows / @max(c.subsampling_factor, 1);
-            return .{ .sequence = groups, .output_bytes = try std.math.mul(usize, groups * d, f32_bytes), .workspace_bytes = try std.math.mul(usize, rows * c.num_mel_bins + groups * d, f32_bytes) };
+            // Sortformer closes at the exact mel length. Each stride-2
+            // convolution rounds up, including a partial final group.
+            const groups = try std.math.divCeil(usize, rows, c.subsampling_factor);
+            const output = try std.math.mul(usize, groups, d);
+            const padded = try std.math.mul(usize, groups, c.subsampling_factor);
+            var workspace = try std.math.add(usize, try std.math.mul(usize, padded, c.num_mel_bins), output);
+            if (c.encoder == .sortformer) {
+                // First convolution and its ReLU coexist. Subsequent
+                // depthwise and pointwise stages use smaller maps.
+                const spatial = try std.math.mul(usize, try std.math.divCeil(usize, rows, 2), try std.math.divCeil(usize, c.num_mel_bins, 2));
+                const map = try std.math.mul(usize, spatial, c.sortformer.subsampling_conv_channels);
+                workspace = try std.math.add(usize, workspace, try std.math.mul(usize, map, 2));
+            }
+            return .{ .sequence = groups, .output_bytes = try std.math.mul(usize, output, f32_bytes), .workspace_bytes = try std.math.mul(usize, workspace, f32_bytes) };
         },
         .step => {
             const frames = try std.math.mul(usize, rows, c.subsampling_factor);
@@ -234,7 +244,7 @@ fn run(ptr: *anyopaque, inputs: []const Tensor, a: Allocator) ![]Tensor {
 fn runWithControl(ptr: *anyopaque, inputs: []const Tensor, a: Allocator, control: Control) ![]Tensor {
     const self = owner(ptr);
     if (inputs.len != 1) return error.InvalidInputShape;
-    const selected = try operation(self, inputs[0]);
+    const selected = try operation(self.model.config, (SessionShape.ShapeInputs{ .tensors = inputs }).get(0));
     const values = inputs[0].asFloat32IfAligned() orelse return error.InvalidInputShape;
     try control.lockWithPoll(&self.gate, 250 * std.time.ns_per_us);
     defer self.gate.unlock();
@@ -244,11 +254,12 @@ fn runWithControl(ptr: *anyopaque, inputs: []const Tensor, a: Allocator, control
         .embed => .{ try arch.embed(&self.model.compute, a, c, values, selected.rows), "embeds", c.hidden_size },
         .step => .{ try arch.stepLogits(&self.model.compute, a, c, values, selected.rows), "logits", c.num_speakers },
     };
-    defer a.free(result);
+    errdefer a.free(result);
     try control.check();
     const output = try a.alloc(Tensor, 1);
     errdefer a.free(output);
-    output[0] = try Tensor.initFloat32(a, name, &.{ @intCast(result.len / width), @intCast(width) }, result);
+    const shape = try a.dupe(i64, &.{ @intCast(result.len / width), @intCast(width) });
+    output[0] = Tensor.adoptFloat32(a, name, shape, result);
     return output;
 }
 
@@ -261,4 +272,16 @@ test "nemotron3 diarization admission grows with the step length" {
     try std.testing.expectEqual(@as(usize, 684 * 8 * 8 * 4), long.output_bytes);
     const embed = try estimateRun(c, .embed, 128);
     try std.testing.expectEqual(@as(usize, 16 * 512 * 4), embed.output_bytes);
+}
+
+test "diarization session admits a partial Sortformer tail and budgets its convolution" {
+    const c = model_config.Config{ .encoder = .sortformer };
+    for ([_]usize{ 1, 7, 8, 9, 17 }) |rows| {
+        const selected = try operation(c, .{ .name = "features", .dtype = .f32, .shape = &.{ @intCast(rows), c.num_mel_bins } });
+        const geometry = try estimateRun(c, selected.op, selected.rows);
+        try std.testing.expectEqual(arch.embedFrames(c, rows) * c.hidden_size * 4, geometry.output_bytes);
+        const conv = ((rows + 1) / 2) * ((c.num_mel_bins + 1) / 2) * c.sortformer.subsampling_conv_channels;
+        try std.testing.expect(geometry.workspace_bytes >= 2 * conv * 4);
+    }
+    try std.testing.expectError(error.InvalidInputShape, operation(c, .{ .name = "features", .dtype = .f32, .shape = &.{ 7, 1 } }));
 }
