@@ -1583,6 +1583,29 @@ pub fn encodeHidden(cb: *const ComputeBackend, allocator: std.mem.Allocator, con
     return cb.toFloat32(encoded, allocator);
 }
 
+/// Fill the caches an encoder forward over `frames` feature frames reads,
+/// so the first forward makes the same backend calls as every later one.
+pub fn warmCaches(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, frames: usize, position_cache: *PositionCache, convolution_cache: *ConvolutionCache) !void {
+    const d: usize = config.hidden_size;
+    const t = config.encoderFrames(frames);
+    var w = Weights{ .cb = cb };
+    if (t != 0 and try position_cache.reserve(cb, t, config.num_hidden_layers, d)) {
+        errdefer position_cache.rollback(cb);
+        var positions = Positions{ .cache = position_cache, .t = t, .dim = d };
+        defer positions.deinit(cb);
+        for (0..config.num_hidden_layers) |layer| {
+            if (position_cache.layers[layer] != null) continue;
+            const projection = try positions.projected(cb, allocator, &w, layer);
+            projection.deinit(cb);
+        }
+        try position_cache.finish(cb);
+    }
+    for (0..config.num_hidden_layers) |layer| {
+        const folded = try convolution_cache.get(cb, allocator, config, &w, layer);
+        if (folded.time_major != null and folded.kernel != 1) _ = try convolution_cache.getPadding(cb, allocator, folded.kernel, d);
+    }
+}
+
 /// Greedy decoding of host hidden states `[t, hidden]` from `encodeHidden`
 /// on `cb`, which may be a different backend than the encoder's.
 pub fn decodeHidden(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, hidden: []const f32, t: usize, timing: *Timing, options: TranscribeOptions) ![]Token {

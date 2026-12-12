@@ -512,6 +512,12 @@ pub const Model = struct {
         }
     };
 
+    /// Fill the planned encoder's caches before its forward is recorded.
+    fn warm(self: *Model, allocator: std.mem.Allocator, frames: usize) !void {
+        if (self.session.active() == null) return;
+        try parakeet_arch.warmCaches(&self.session.forward, allocator, self.config, frames, &self.planned_positions, &self.planned_convolutions);
+    }
+
     pub const Encoded = struct {
         /// `[frames, hidden]` on the host.
         hidden: []f32,
@@ -524,6 +530,7 @@ pub const Model = struct {
     /// forward: from PCM when the model has a device front end, else from
     /// host features. Caller frees `hidden`.
     pub fn encodePcm(self: *Model, allocator: std.mem.Allocator, piece: []const f32, control: ?parakeet_arch.ExecutionControl) !Encoded {
+        if (self.frontend) |*frontend| try self.warm(allocator, frontend.frames(piece.len));
         if (self.frontend) |*frontend| {
             const frames = frontend.frames(piece.len);
             const start = platform.time.monotonicNs();
@@ -543,6 +550,7 @@ pub const Model = struct {
         const feature_start = platform.time.monotonicNs();
         var features = try features_mod.computeWithControl(allocator, self.config, piece, control);
         defer features.deinit(allocator);
+        try self.warm(allocator, features.frames);
         const encoder_start = platform.time.monotonicNs();
         const hidden = try self.session.run(plan_mod.key("parakeet-encoder", &.{features.frames}), Encode, Encode{ .model = self, .allocator = allocator, .input = features.data, .frames = features.frames, .pcm = false, .control = control });
         return .{

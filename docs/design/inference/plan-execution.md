@@ -116,6 +116,12 @@ for the native CPU backend.
   with extra outputs.
 - A recorded null from any optional eager entry is returned without flushing
   when the forward is guided.
+- Unguided forwards remember what each optional entry answered, by operator
+  and plain operands. An entry that declined is expected to decline again,
+  and one that answered is deferred as a node, so neither ends the segment.
+  A wrong "declined" only sends the caller down its fallback. A wrong
+  "answered" surfaces as `PlanDiverged` when the node runs; the entry is then
+  asked directly from that point on and `Session` reruns the forward.
 - `toFloat32` on a weight handle reads the backend directly and does not end
   the segment.
 - `adopt` gives caller-owned tensors a stable identity outside the forward's
@@ -153,9 +159,9 @@ On the native CPU backend the Nemotron 3 embedding and step forwards for 96
 feature frames are 900 nodes in 4 segments; 15.9 MB of activations fit a
 270 KB arena, and the arena serves all 1,509 allocations (19.0 MB) with no
 misses. Parakeet 0.6B on a 3 s clip: the arena serves 8,037 allocations
-(885 MB) from a 26.9 MB buffer with no misses. Its position and convolution
-caches fill during the first forwards of a key, so a key is guided from its
-third forward.
+(885 MB) from a 26.9 MB buffer with no misses. `warmCaches` fills its position and convolution caches before a
+key's first forward, so that forward records the steady-state calls and the
+second is guided. Six test forwards over two keys run in 13 segments.
 
 ## Verification
 
@@ -183,9 +189,8 @@ tested against a test double, not a device.
   point.
 - The arena covers host memory only. Device buffers still come from each
   backend's own pools.
-- Parakeet decoding (CTC and TDT) is eager, and unguided Parakeet forwards
-  still break segments at `addLayerNormSum`, `multiplyScalar`, `gluRows`,
-  `depthwiseCausalConv1d` and `relativeShiftAttention`.
+- Parakeet decoding (CTC and TDT) is eager: it makes a host decision per
+  token.
 - Whisper and the other architectures are not converted, and the
   `cb.kind()` checks in the converted encoders remain.
 - Entries inside `VTable.regions` are not deferred.

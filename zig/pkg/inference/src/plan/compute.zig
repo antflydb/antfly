@@ -224,6 +224,9 @@ pub const PlanCompute = struct {
     guide: ?[]const CallRecord = null,
     guide_ok: bool = false,
     plans: std.AutoHashMapUnmanaged(u64, []CallRecord) = .empty,
+    /// What optional entries answered, by operator and plain operands, so
+    /// an unguided forward need not end a segment to ask again.
+    outcomes: std.AutoHashMapUnmanaged(u64, Outcome) = .empty,
 
     eager_by_op: [op_count]u64 = @splat(0),
     profile_calls: [op_count]u64 = @splat(0),
@@ -255,6 +258,7 @@ pub const PlanCompute = struct {
         var it = self.plans.valueIterator();
         while (it.next()) |trace| allocator.free(trace.*);
         self.plans.deinit(allocator);
+        self.outcomes.deinit(allocator);
         var weight_it = self.weights.valueIterator();
         while (weight_it.next()) |handle| self.destroyHandle(handle.*);
         self.weights.deinit(allocator);
@@ -635,6 +639,31 @@ pub const PlanCompute = struct {
     }
 
     /// The recorded outcome of the call about to be made, while guided.
+    /// Whether an optional entry is expected to decline: the guide's answer,
+    /// else what the entry has answered for these plain operands in earlier
+    /// forwards. Null when it has to be asked. A wrong `true` only sends the
+    /// caller down its fallback; a wrong `false` surfaces as `PlanDiverged`
+    /// when the node runs and is not predicted again.
+    fn expectNull(self: *PlanCompute, sig: u64, shape: u64) ?bool {
+        if (self.guard(sig)) |recorded| return recorded;
+        if (self.key == null) return null;
+        return switch (self.outcomes.get(shape) orelse return null) {
+            .declined => true,
+            .answered => false,
+            .mixed => null,
+        };
+    }
+
+    fn learn(self: *PlanCompute, shape: u64, declined: bool) void {
+        const entry = self.outcomes.getOrPut(self.allocator, shape) catch return;
+        const seen: Outcome = if (declined) .declined else .answered;
+        if (!entry.found_existing) {
+            entry.value_ptr.* = seen;
+        } else if (entry.value_ptr.* != seen) {
+            entry.value_ptr.* = .mixed;
+        }
+    }
+
     fn guard(self: *PlanCompute, sig: u64) ?bool {
         const guide = self.guide orelse return null;
         if (!self.guide_ok) return null;
@@ -783,6 +812,26 @@ fn SliceChild(comptime T: type) type {
 }
 
 /// The helpers below walk one operand: a parameter, or a field of a request.
+const Outcome = enum { declined, answered, mixed };
+
+/// `hashOperand` without tensor identities: what a call looks like before
+/// its operands exist.
+fn hashShapeOperand(hasher: *std.hash.Wyhash, comptime T: type, value: T) void {
+    switch (comptime paramKind(T)) {
+        .tensor, .passthrough, .hidden => {},
+        .opt_tensor => hasher.update(&.{@intFromBool(value != null)}),
+        .tensors => hasher.update(std.mem.asBytes(&value.len)),
+        .opt_tensors => for (value) |maybe| hasher.update(&.{@intFromBool(maybe != null)}),
+        .plain => hashPlain(hasher, value),
+        .slice => hashSlice(hasher, value),
+        .opt_slice => if (value) |slice| hashSlice(hasher, slice) else hasher.update(&.{0}),
+        .request => {
+            const S = @typeInfo(T).pointer.child;
+            inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| hashShapeOperand(hasher, field_type, @field(value.*, field_name));
+        },
+    }
+}
+
 fn hashOperand(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime T: type, value: T) Error!void {
     switch (comptime paramKind(T)) {
         .tensor => hasher.update(std.mem.asBytes(&self.localId(try PlanCompute.handleOf(value)))),
@@ -1097,6 +1146,21 @@ fn Wrapper(comptime op: Op) type {
             return hasher.final();
         }
 
+        fn shapeKey(args: *const Args) u64 {
+            var hasher = std.hash.Wyhash.init(0x6f7574636f6d65 ^ @as(u64, @backingInt(op)));
+            inline for (1..info.param_types.len) |i| hashShapeOperand(&hasher, P(i), args[i]);
+            return hasher.final();
+        }
+
+        /// `eager`, remembering whether an optional entry declined.
+        fn ask(self: *PlanCompute, args: *const Args, sig: u64) R {
+            const result = eager(self, args, sig);
+            if (comptime fallible and @typeInfo(Payload(R)) == .optional) {
+                if (result) |value| self.learn(shapeKey(args), value == null) else |_| {}
+            }
+            return result;
+        }
+
         /// Arguments for the wrapped backend: handles become its tensors.
         fn translate(self: *PlanCompute, args: *const Args) !Args {
             var out = args.*;
@@ -1151,7 +1215,10 @@ fn Wrapper(comptime op: Op) type {
             const stored: *const Args = @ptrCast(@alignCast(node.args));
             const call_args = try translate(self, stored);
             const result = try @call(.auto, innerFn(self), call_args);
-            const value = if (comptime @typeInfo(Payload(R)) == .optional) result orelse return error.PlanDiverged else result;
+            const value = if (comptime @typeInfo(Payload(R)) == .optional) result orelse {
+                self.outcomes.put(self.allocator, shapeKey(stored), .mixed) catch {};
+                return error.PlanDiverged;
+            } else result;
             if (comptime @TypeOf(value) == CT) {
                 node.out.inner = value;
                 return;
@@ -1230,9 +1297,9 @@ fn Wrapper(comptime op: Op) type {
             }
             const sig = try signature(self, args);
             const nullable = comptime @typeInfo(Payload(R)) == .optional;
-            const recorded = self.guard(sig);
+            if (!nullable) _ = self.guard(sig);
             if (nullable) {
-                const null_result = recorded orelse return eager(self, args, sig);
+                const null_result = self.expectNull(sig, shapeKey(args)) orelse return ask(self, args, sig);
                 if (null_result) {
                     self.stats.predicted_null += 1;
                     try self.trace.append(self.allocator, .{ .sig = sig, .null_result = true });
@@ -1299,17 +1366,18 @@ fn Wrapper(comptime op: Op) type {
                         self.deferred_error = err;
                         return zero();
                     };
-                    const recorded = self.guard(sig);
-                    // An optional entry that declined when this forward was
-                    // recorded declines again without ending the segment.
-                    // Its caller takes the same fallback either way.
+                    // An optional entry that declined before declines again
+                    // without ending the segment. Its caller takes the same
+                    // fallback either way.
                     if (comptime fallible and @typeInfo(Payload(R)) == .optional) {
-                        if (recorded orelse false) {
+                        if (self.expectNull(sig, shapeKey(&args)) orelse false) {
                             self.stats.predicted_null += 1;
                             try self.trace.append(self.allocator, .{ .sig = sig, .null_result = true });
                             return null;
                         }
                     }
+                    if (comptime fallible and @typeInfo(Payload(R)) == .optional) return ask(self, &args, sig);
+                    _ = self.guard(sig);
                     return eager(self, &args, sig);
                 },
             }
