@@ -1819,6 +1819,7 @@ def assert_initial_placement(
     voter_rejoin=False,
     voter_replacement=None,
     verify_encrypted_replacement=None,
+    relational_replacement=False,
 ):
     processes = {}
     logs = {}
@@ -2276,6 +2277,35 @@ def assert_initial_placement(
                 voter_keyrings(voter),
             )
 
+        def require_relational_index_rows(endpoint, expected):
+            status, body = json_request(endpoint + "/db/v1/tables/placed", "GET")
+            assert status == 200, (status, body)
+            schema_version = json.loads(body)["schema"]["version"]
+            for key, row in expected.items():
+                deadline = time.monotonic() + 15
+                while True:
+                    status, body = json_request(
+                        endpoint + "/db/v1/tables/placed/rows/query",
+                        "POST",
+                        {
+                            "schema_version": schema_version,
+                            "index": "by_label",
+                            "fields": ["label", "count"],
+                            "lower": {"values": [row["label"]]},
+                            "upper": {"values": [row["label"]]},
+                            "limit": 2,
+                        },
+                    )
+                    if status not in (409, 503) or time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.2)
+                assert status == 200, (status, body)
+                hits = [json.loads(line) for line in body.splitlines()]
+                expected_columns = {"label": row["label"], "count": row["count"]}
+                assert [(hit["_id"], hit["row"]) for hit in hits] == [
+                    (key, expected_columns)
+                ], hits
+
         def catalog_snapshot():
             status, body = request(cluster, node, "POST", admin_route, {})
             assert status == 200, (status, body)
@@ -2639,6 +2669,12 @@ def assert_initial_placement(
                         body,
                     )
 
+                if relational_replacement:
+                    require_relational_index_rows(
+                        endpoint, {"first": batch["inserts"]["first"], "after": after}
+                    )
+                    continue
+
                 index_root = (
                     cluster.root
                     / f"data-{voter}"
@@ -2675,6 +2711,7 @@ def assert_initial_placement(
                     path.read_bytes()[-84:-79] == b"AFSR\x01" for path in segments
                 ), index_root
             markers = (marker.encode(), after["label"].encode())
+            markers += tuple(base64.b64encode(value) for value in markers)
             for path in reopened_envelopes:
                 if path.name == "change_journal":
                     continue  # Already covered by the primary scan.
@@ -2683,9 +2720,12 @@ def assert_initial_placement(
                     if file.is_file():
                         contents = file.read_bytes()
                         assert all(value not in contents for value in markers), file
+            index_kind = (
+                "relational secondary" if relational_replacement else "full-text"
+            )
             print(
-                "Authenticated ten recovered successor envelopes, queried protected text indexes, "
-                "and checked the local stores for both document markers.",
+                f"Authenticated ten successor envelopes, queried protected {index_kind} indexes, "
+                "and checked the local stores for both plaintext markers.",
                 flush=True,
             )
 
@@ -2837,6 +2877,9 @@ def assert_initial_placement(
                 }
                 for index in range(96)
             }
+            if relational_replacement:
+                for row in rows.values():
+                    row["label"] = secrets.token_hex(24)
             status, body = json_request(
                 fresh + batch_path,
                 "POST",
@@ -2921,6 +2964,14 @@ def assert_initial_placement(
                 assert status == 200 and all(
                     actual.get(name) == value for name, value in expected.items()
                 ), (key, status, body)
+            if relational_replacement:
+                lower, upper = min(rows), max(rows)
+                assert lower < split["split_key"] <= upper
+                for voter in quorum:
+                    require_relational_index_rows(
+                        recovered[voter]["api_url"],
+                        {key: rows[key] for key in (lower, upper)},
+                    )
             print(
                 "An epoch-2 shard split and both ranges recovered on cold quorums",
                 flush=True,
@@ -3087,6 +3138,12 @@ def assert_initial_placement(
                     status,
                     body,
                 )
+            if relational_replacement:
+                for voter in second_quorum:
+                    require_relational_index_rows(
+                        latest[voter]["api_url"],
+                        {"first": batch["inserts"]["first"], "after": after},
+                    )
             print(
                 "A second replacement survived cold recovery and a stale activation retry",
                 flush=True,
@@ -3406,6 +3463,17 @@ def assert_initial_placement(
                         }
                     },
                 }
+                if relational_replacement:
+                    schema["storage_mode"] = "relational"
+                    properties = schema["document_schemas"]["doc"]["schema"][
+                        "properties"
+                    ]
+                    properties.update(
+                        {"label": {"type": "string"}, "payload": {"type": "string"}}
+                    )
+                    schema["relational_indexes"] = [
+                        {"name": "by_label", "keys": [{"column": "label"}]}
+                    ]
                 status, body = request(
                     cluster,
                     node,
@@ -4537,7 +4605,12 @@ if __name__ == "__main__":
         "--verify-encrypted-replacement",
         type=Path,
         metavar="ANTFLY_CLI",
-        help="Authenticate local successor envelopes and verify encrypted text recovery with configured keyrings",
+        help="Authenticate local successor envelopes and verify encrypted index recovery with configured keyrings",
+    )
+    parser.add_argument(
+        "--relational-replacement",
+        action="store_true",
+        help="Use a relational table with an indexed column in the encrypted voter replacement drill",
     )
     qualification = parser.add_mutually_exclusive_group()
     qualification.add_argument(
@@ -4756,6 +4829,8 @@ if __name__ == "__main__":
         not args.quepaxa_data or args.metadata_backend != "quepaxa"
     ):
         parser.error("--voter-replacement requires QuePaxa metadata and data")
+    if args.relational_replacement and not args.verify_encrypted_replacement:
+        parser.error("--relational-replacement requires --verify-encrypted-replacement")
     if args.verify_encrypted_replacement and not args.voter_replacement:
         parser.error(
             "--verify-encrypted-replacement requires a voter replacement scenario"
@@ -4885,6 +4960,7 @@ if __name__ == "__main__":
                 verify_encrypted_replacement=args.verify_encrypted_replacement.resolve()
                 if args.verify_encrypted_replacement
                 else None,
+                relational_replacement=args.relational_replacement,
             )
             if args.voter_replacement:
                 print(

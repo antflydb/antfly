@@ -4355,10 +4355,19 @@ protected format. A voter with a missing admitted successor WAL stayed
 unable to vote. A second replacement recovered the original receipt, and
 both ranges recovered after splitting the first successor.
 
-Run the same document drill with the keyring settings above and the
-packaged role executables. The verifier creates per-node wrapping keys for
-fresh voters. The existing replacement options also exercise manual,
-repeated, and split scenarios.
+The same stripped package passed the relational variants of manual,
+automatic, and consecutive replacement, plus an online split after
+automatic replacement. The replacement recovered the original write
+receipt. Both surviving voters returned the pre- and post-replacement rows
+through the `by_label` secondary index after a cold restart. The drills checked the protected
+local stores for both markers in raw and base64 form. The second replacement
+recovered both index entries again. After a split, equality queries
+returned one indexed row from each recovered range.
+
+Run the drill with the keyring settings above and the packaged role
+executables. The verifier creates per-node wrapping keys for fresh voters.
+Add `--relational-replacement` to use the indexed relational table.
+The replacement options also exercise manual, repeated, and split scenarios.
 
 ```sh
 python3 zig/bench/consensus/hosted_catalog_recovery.py "$ANTFLY_METADATA" \
