@@ -441,6 +441,18 @@ const StreamEntries = struct {
     batch: std.ArrayList(store_mod.KVPair) = .empty,
     previous_key: []u8 = &.{},
 
+    lite_store: ?*@import("../storage/lite/docstore.zig").Store = null,
+    key_prefix: []const u8 = "",
+
+    pub fn prepareBatch(self: *StreamEntries, entries: []const store_mod.KVPair) !void {
+        const store = self.lite_store orelse return;
+        var page_size = store.file.header.page_size;
+        for (entries) |entry| {
+            page_size = @max(page_size, try store.file.pageSizeForDocumentWrite(self.key_prefix, entry.key, entry.value.len));
+        }
+        if (page_size > store.file.header.page_size) try store.widenPortableGeneration(page_size);
+    }
+
     fn discard(self: *StreamEntries, bytes: []const u8) void {
         std.crypto.secureZero(u8, @constCast(bytes));
         self.alloc.free(bytes);
@@ -528,12 +540,21 @@ fn populateImage(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite
 
 fn stageFreshLiteImage(alloc: std.mem.Allocator, backend: *h.lite_backend.Handle, ordinal: usize, image: Image, reader: *StreamEntries) !void {
     var opts: h.db_mod.OpenOptions = .{};
-    if (ordinal == 0) {
+    const key_prefix = if (ordinal == 0) root: {
         try backend.configureDbOpenOptions(&opts);
-    } else {
+        break :root null;
+    } else named: {
         const namespace = try @import("../storage/lite/embedded_catalog.zig").namespaceAlloc(alloc, image.id);
         defer alloc.free(namespace);
         try backend.configureDbOpenOptionsForNamespace(&opts, namespace);
+        break :named try backend.documentPrefixAlloc(alloc, namespace);
+    };
+    defer if (key_prefix) |prefix| alloc.free(prefix);
+    reader.lite_store = backend.native_docstore;
+    reader.key_prefix = key_prefix orelse "";
+    defer {
+        reader.lite_store = null;
+        reader.key_prefix = "";
     }
     // Passing the pointer borrows the physical store. Its generation key and
     // namespace prefix stay with the exclusive staging backend.

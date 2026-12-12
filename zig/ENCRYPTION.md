@@ -2313,9 +2313,25 @@ archive key leaves an existing destination intact. A separate drill
 exported an already-widened Lite file to AFE, removed the source file and
 writer key, and imported into an existing empty encrypted Lite file under
 an independent destination key. Point lookup and ranked search passed
-after removing the archive and its key. Adaptive sizing of SDK streaming
-imports still needs qualification.
+after removing the archive and its key.
 [Wide-key recovery drill](e2e/antfly/test_encrypted_volume_recovery.py)
+
+The streaming SDK path checks each batch before writing it to the
+unpublished Lite generation. When a key needs more room, it widens the
+encrypted generation while keeping the archive reader at its current
+position. The final authentication record must pass before Antfly activates
+indexes. If index activation needs wider pages, Antfly rebuilds from the
+authenticated records already staged on disk. A lease covers the resize
+copy so a later import can remove it after process loss.
+
+The Python SDK drill used the stripped macOS arm64 library
+`bf83952e3d49`. It recovered a named table with a 4,010-byte document ID
+that required wider primary pages and a second fixture with a 3,900-byte
+ID that required wider index pages. It verified earlier batches, point
+lookup, and ranked search after reopening with only the destination
+keyring. Archives whose records fit retained 4 KiB pages. A truncated
+authentication footer left the live destination byte-for-byte unchanged.
+[SDK streaming recovery drill](../py/packages/embedded/tests/test_file_encryption.py)
 
 ### Use independent Lite database and backup keys
 

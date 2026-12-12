@@ -52237,7 +52237,7 @@ pub const DB = struct {
             try entries.append(alloc, entry);
             bytes += entry.key.len + entry.value.len;
             if (bytes >= 1024 * 1024 or entries.items.len >= 1024) {
-                try store.putBatch(entries.items, &.{});
+                try stageEmbeddedImageBatch(store, reader, entries.items);
                 entries.clearRetainingCapacity();
                 _ = scratch.reset(.retain_capacity);
                 if (@hasDecl(@TypeOf(reader.*), "releaseBatch")) reader.releaseBatch();
@@ -52245,7 +52245,7 @@ pub const DB = struct {
             }
         }
         if (entries.items.len != 0) {
-            try store.putBatch(entries.items, &.{});
+            try stageEmbeddedImageBatch(store, reader, entries.items);
             if (@hasDecl(@TypeOf(reader.*), "releaseBatch")) reader.releaseBatch();
         }
         try portable_backup.validateCompleteEmbeddedDatabaseImageAlloc(alloc, store);
@@ -52260,6 +52260,11 @@ pub const DB = struct {
         const namespace = try doc_identity.loadOrInitNamespace(store, target_identity, true);
         if (!namespace.eql(target_identity)) return error.IdentityNamespaceMismatch;
         try portable_backup.fenceMissingRestoredContextAudiences(alloc, store, &.{}, .none);
+    }
+
+    fn stageEmbeddedImageBatch(store: *docstore_mod.DocStore, reader: anytype, entries: []const docstore_mod.KVPair) !void {
+        if (@hasDecl(@TypeOf(reader.*), "prepareBatch")) try reader.prepareBatch(entries);
+        try store.putBatch(entries, &.{});
     }
 
     /// Only install the restored schema and indexes after the complete archive

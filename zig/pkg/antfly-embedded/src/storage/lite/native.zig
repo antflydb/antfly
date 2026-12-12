@@ -2427,10 +2427,12 @@ const document_external_value_flag: u8 = 1 << 1;
 const document_namespace_link_flag: u8 = 1 << 2;
 const document_content_digest_flag: u8 = 1 << 3;
 
+const document_digest_key_marker = "\x00\x00__metadata__:";
+
 fn documentHeaderSize(indexed: bool, key: []const u8) usize {
     // The digest flag belongs to indexed v7. Legacy v3 must remain readable
     // by its original readers; fingerprints can hash those values on demand.
-    return if (indexed and std.mem.indexOf(u8, key, "\x00\x00__metadata__:") != null) 60 else 28;
+    return if (indexed and std.mem.indexOf(u8, key, document_digest_key_marker) != null) 60 else 28;
 }
 const namespace_directory_key = "\x00antfly.document_namespaces.v1";
 pub const secret_catalog_prefix = "\x00antfly.secrets.v1/";
@@ -20138,10 +20140,17 @@ pub const NativeFile = struct {
     }
 
     pub fn prepareVacuum(self: *NativeFile, cancel: ?*const maintenance.CancelToken) !VacuumImage {
-        return self.prepareCompactImage(self.path, null, cancel, null, self.header.page_size);
+        return self.prepareCompactImage(self.path, null, cancel, null, self.header.page_size, null);
     }
 
-    fn prepareCompactImage(self: *NativeFile, destination: []const u8, snapshot_sequence: ?u64, cancel: ?*const maintenance.CancelToken, rotated_key: ?*GenerationKey, page_size: u32) !VacuumImage {
+    pub fn prepareWiderPortableGeneration(self: *NativeFile, page_size: u32) !VacuumImage {
+        if (!validPageSize(page_size) or page_size <= self.header.page_size) return error.InvalidNativePageSize;
+        const resize_path = try portableResizePathAlloc(self.allocator, self.path);
+        defer self.allocator.free(resize_path);
+        return self.prepareCompactImage(self.path, self.committedSequence(), null, null, page_size, resize_path);
+    }
+
+    fn prepareCompactImage(self: *NativeFile, destination: []const u8, snapshot_sequence: ?u64, cancel: ?*const maintenance.CancelToken, rotated_key: ?*GenerationKey, page_size: u32, private_path: ?[]const u8) !VacuumImage {
         if (cancel) |token| try token.check();
 
         const io = self.runtimeIo();
@@ -20174,14 +20183,16 @@ pub const NativeFile = struct {
         var output_header = self.header;
         output_header.page_size = page_size;
         output_header.indexed_reclamation = self.header.indexed_reclamation or self.vacuum_target_indexed;
-        var random: [16]u8 = undefined;
-        try io.randomSecure(&random);
-        const basename = try std.fmt.allocPrint(self.allocator, ".aflite-compact-{x}", .{random});
-        defer self.allocator.free(basename);
-        const tmp_path = try std.fs.path.join(self.allocator, &.{ std.fs.path.dirname(destination) orelse ".", basename });
+        const tmp_path = if (private_path) |path| try self.allocator.dupe(u8, path) else compact: {
+            var random: [16]u8 = undefined;
+            try io.randomSecure(&random);
+            const basename = try std.fmt.allocPrint(self.allocator, ".aflite-compact-{x}", .{random});
+            defer self.allocator.free(basename);
+            break :compact try std.fs.path.join(self.allocator, &.{ std.fs.path.dirname(destination) orelse ".", basename });
+        };
         errdefer self.allocator.free(tmp_path);
-        errdefer deleteFilePath(io, tmp_path) catch {};
         var compact_file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
+        errdefer deleteFilePath(io, tmp_path) catch {};
         var compact_file_open = true;
         defer if (compact_file_open) compact_file.close(io);
         try compact_file.setLength(io, reserved_header_pages * @as(u64, page_size));
@@ -20697,12 +20708,12 @@ pub const NativeFile = struct {
         defer self.vacuum_workspace_limit = previous_limit;
         if (limit != std.math.maxInt(u64)) self.vacuum_workspace_limit = @min(previous_limit orelse limit, limit);
         const page_size = self.header.page_size;
-        const prepared = self.prepareCompactImage(dest_path, sequence, cancel, rotated_key, page_size) catch |err| retry: {
+        const prepared = self.prepareCompactImage(dest_path, sequence, cancel, rotated_key, page_size, null) catch |err| retry: {
             // Keep the source geometry for ordinary migrations. A record near
             // the plaintext limit may need a wider page once it carries a tag.
             // Retry only in the private image, still holding the same read view.
             if (err == error.PageTooLarge and self.page_cipher == null and rotated_key != null) {
-                if (nextPageSize(page_size)) |wider| break :retry self.prepareCompactImage(dest_path, sequence, cancel, rotated_key, wider);
+                if (nextPageSize(page_size)) |wider| break :retry self.prepareCompactImage(dest_path, sequence, cancel, rotated_key, wider, null);
             }
             break :retry err;
         };
@@ -20727,6 +20738,28 @@ pub const NativeFile = struct {
     pub fn maxPagePayloadBytes(self: *const NativeFile) usize {
         const reserved: usize = if (self.page_cipher != null) redo_log.FileCipher.overhead else 0;
         return @as(usize, @intCast(self.header.page_size)) - page_header_size - reserved;
+    }
+
+    pub fn pageSizeForDocumentWrite(self: *const NativeFile, prefix: []const u8, key: []const u8, value_len: usize) !u32 {
+        const key_len = prefix.len + key.len;
+        if (key_len > std.math.maxInt(u32) or value_len > std.math.maxInt(u32)) return error.RecordTooLarge;
+        // Externalizing the value only needs an eight-byte page reference.
+        const key_and_value = key_len + @min(value_len, 8);
+        if (key_and_value + 60 <= self.maxPagePayloadBytes()) return self.header.page_size;
+        // Namespace prefixes end in exactly one zero byte. The digest marker
+        // can also start at this final byte and continue into the logical key.
+        const at_prefix_boundary = prefix.len != 0 and std.mem.startsWith(u8, key, document_digest_key_marker[1..]);
+        const header_size_for_key = if (self.header.indexed_reclamation and at_prefix_boundary)
+            60
+        else
+            documentHeaderSize(self.header.indexed_reclamation, key);
+        const overhead = self.header.page_size - self.maxPagePayloadBytes();
+        const required = key_and_value + header_size_for_key + overhead;
+        var page_size = self.header.page_size;
+        while (required > page_size) {
+            page_size = nextPageSize(page_size) orelse return error.PageTooLarge;
+        }
+        return page_size;
     }
 
     fn requirePagePayloadCapacity(self: *NativeFile, payload_size: usize) !void {
@@ -28242,6 +28275,11 @@ fn headerChecksum(raw: []const u8) u32 {
 
 pub fn validPageSize(page_size: u32) bool {
     return page_size >= 4096 and page_size <= max_native_page_size and std.math.isPowerOfTwo(page_size);
+}
+
+/// Sibling of an unpublished restore, covered by the restore's writer lease.
+pub fn portableResizePathAlloc(allocator: Allocator, path: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}.resize", .{path});
 }
 
 pub fn nextPageSize(page_size: u32) ?u32 {

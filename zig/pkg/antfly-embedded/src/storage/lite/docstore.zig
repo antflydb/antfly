@@ -4051,7 +4051,7 @@ pub const Store = struct {
             .read_only = false,
             .resource_manager = opts.resource_manager,
             .maintenance_policy = policy,
-            .maintenance_start_suppressed = opts.externally_locked,
+            .maintenance_start_suppressed = opts.externally_locked or opts.writer_lock_marker.len != 0,
         };
         if (opts.ride_along_idle_ns) |idle_ns| result.ride_along_idle_ns = idle_ns;
         if (opts.redo_idle_checkpoint_ns) |idle_ns| result.redo_idle_checkpoint_ns = idle_ns;
@@ -6115,15 +6115,45 @@ pub const Store = struct {
         if (self.secret_store_uncertain) return error.OutcomeReconciliationRequired;
         if (self.file.checkpoint_publication_uncertain) try self.file.reconcilePublicationUncertainty();
         if (try self.file.hasSecretState()) return error.LiteImportTargetNotEmpty;
-        const old_bytes = (try self.file.file.stat(io)).size;
-        try self.admitPreparedGenerationAssumeLocked(&prepared.file, old_bytes);
+        return self.adoptPreparedFileAssumeLocked(&prepared.file, canonical_destination);
+    }
+
+    fn adoptPreparedFileAssumeLocked(self: *Store, prepared: *native.NativeFile, canonical_destination: ?[]const u8) !native.GenerationPublicationOutcome {
+        const old_bytes = (try self.file.file.stat(self.file.runtime())).size;
+        try self.admitPreparedGenerationAssumeLocked(prepared, old_bytes);
         const old_handle = self.file.file.handle;
         defer if (self.file.file.handle != old_handle) {
             self.retireReadGeneration(old_bytes);
             self.requestReassessment();
             self.maintenance_policy.assessed_retirement_bytes = self.file.retirement_activity_bytes;
         };
-        return self.file.replaceWithPreparedGenerationAt(&prepared.file, canonical_destination);
+        return self.file.replaceWithPreparedGenerationAt(prepared, canonical_destination);
+    }
+
+    /// Grow an unpublished portable restore in place. Existing runtime stores
+    /// still point to this Store, so the stream can resume with its next batch.
+    pub fn widenPortableGeneration(self: *Store, page_size: u32) !void {
+        self.forceDrainDurable();
+        var workspace = try self.reserveGenerationWorkspace();
+        defer workspace.deinit();
+        try self.reserveWriterSlot();
+        defer self.releaseWriterSlot();
+        const io = self.file.runtime();
+        self.generation_lock.lockUncancelable(io);
+        defer self.generation_lock.unlock(io);
+        lockStoreExclusive(self);
+        defer self.mutex.unlock();
+
+        try self.file.sync();
+        const previous_limit = self.file.vacuum_workspace_limit;
+        defer self.file.vacuum_workspace_limit = previous_limit;
+        if (workspace.options.max_storage_bytes != 0)
+            self.file.vacuum_workspace_limit = @min(previous_limit orelse std.math.maxInt(u64), workspace.options.max_storage_bytes);
+        var image = try self.file.prepareWiderPortableGeneration(page_size);
+        defer image.deinit();
+        if (try self.adoptPreparedFileAssumeLocked(&image.prepared, null) == .durability_unknown)
+            return error.DurabilityOutcomeUnknown;
+        self.file.page_payload_overflow.store(false, .release);
     }
 
     /// Refuse a predictably inadmissible rewrite before allocating/copying its

@@ -175,6 +175,62 @@ def test_keyring_requires_synchronous_lite_storage(require_native, tmp_path):
         assert not dest.exists()
 
 
+@pytest.mark.parametrize("key_bytes", [4010, 3900], ids=["primary", "full-text"])
+def test_streaming_archive_widens_encrypted_lite_for_named_table_keys(require_native, tmp_path, monkeypatch, key_bytes):
+    monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", "aes256-gcm")
+    monkeypatch.setenv("ANTFLY_LITE_WRITE_CIPHER", "aes256-gcm")
+    source = tmp_path / "legacy.aflite"
+    archive = tmp_path / "retained.afe"
+    damaged = tmp_path / "truncated.afe"
+    destination = tmp_path / "restored.aflite"
+    archive_key = write_ring(tmp_path / "archive.json")
+    file_key = write_ring(tmp_path / "file.json")
+    document_id = "z" * key_bytes
+    marker = "widekeycanary" + secrets.token_hex(12)
+    # Commit at least one primary batch before the named table needs larger pages.
+    early = {"body": secrets.token_hex(550 * 1024)}
+    with af.create(source) as db:
+        db.batch_json({"inserts": {"early": early}})
+        db.create_table("patients", {})
+        with db.open_table("patients") as patients:
+            patients.batch_json({"inserts": {document_id: {"note": marker}}})
+            if key_bytes == 3900:
+                patients.run_until_idle()
+                ranked = patients.search({"full_text_search": {"query": marker}})
+                assert ranked["responses"][0]["hits"]["hits"][0]["_id"] == document_id
+        assert db.status()["storage"]["page_size"] == 4096
+        db.backup_to_file(archive, keyring=archive_key)
+    source.unlink()
+    damaged.write_bytes(archive.read_bytes()[:-1])
+
+    with af.create(destination, file_keyring=file_key) as restored:
+        assert restored.status()["storage"]["page_size"] == 4096
+        before = destination.read_bytes()
+        with pytest.raises(af.errors.AntflyError):
+            restored.import_encrypted_file(damaged, keyring=archive_key)
+        assert destination.read_bytes() == before
+        assert not list(tmp_path.glob(".lite-*.portable-restore-*"))
+        assert restored.list_tables() == ["default"]
+        restored.import_encrypted_file(archive, keyring=archive_key)
+        assert restored.status()["storage"]["page_size"] == 8192
+        assert restored.lookup("early") == early
+
+    for path in (archive, damaged, archive_key):
+        path.unlink()
+    with pytest.raises(af.errors.AntflyError):
+        af.open_readonly(destination)
+    with af.open_readonly(destination, file_keyring=file_key) as reopened:
+        assert reopened.check()["valid"]
+        assert reopened.lookup("early") == early
+        with reopened.open_table("patients") as patients:
+            assert patients.lookup(document_id) == {"note": marker}
+            ranked = patients.search({"full_text_search": {"query": marker}})
+            assert ranked["responses"][0]["hits"]["hits"][0]["_id"] == document_id
+    ciphertext = destination.read_bytes()
+    assert marker.encode() not in ciphertext
+    assert early["body"][:64].encode() not in ciphertext
+
+
 @pytest.mark.parametrize(("cipher", "format_version"), [("aes256-gcm", 2), ("xchacha20-poly1305", 1)])
 def test_encrypted_multitable_archive_recovers_under_independent_keys(
     require_native, tmp_path, monkeypatch, cipher, format_version
@@ -241,6 +297,7 @@ def test_encrypted_multitable_archive_recovers_under_independent_keys(
                 target.import_encrypted_file(backup, keyring=tmp_path / "missing.json")
             assert target.list_tables() == ["default"]
             target.import_encrypted_file(backup, keyring=archive_key)
+            assert target.status()["storage"]["page_size"] == 4096
             assert scratch.read_bytes() == b"unchanged"
         destinations.append((dest, has_billing))
 

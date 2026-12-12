@@ -1570,7 +1570,16 @@ test "lite portable generation scavenging reaps stale data and lease-only crashe
     const active_lock = try std.fmt.allocPrint(allocator, "{s}.lock", .{active_data});
     defer allocator.free(active_lock);
 
+    const abandoned_resize = try @import("native.zig").portableResizePathAlloc(allocator, stale_data);
+    defer allocator.free(abandoned_resize);
+    const active_resize = try @import("native.zig").portableResizePathAlloc(allocator, active_data);
+    defer allocator.free(active_resize);
+
     const io = std.testing.io;
+    for ([_][]const u8{ abandoned_resize, active_resize }) |path| {
+        const image = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
+        image.close(io);
+    }
     {
         var data = try std.Io.Dir.cwd().createFile(io, stale_data, .{ .truncate = true });
         data.close(io);
@@ -1596,7 +1605,9 @@ test "lite portable generation scavenging reaps stale data and lease-only crashe
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, stale_data, .{}));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, stale_lock, .{}));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, lease_only_lock, .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, abandoned_resize, .{}));
     try std.Io.Dir.cwd().access(io, active_lock, .{});
+    try std.Io.Dir.cwd().access(io, active_resize, .{});
 }
 
 test "lite portable restore stages and publishes beside a symlink target" {

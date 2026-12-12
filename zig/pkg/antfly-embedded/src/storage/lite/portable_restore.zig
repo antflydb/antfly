@@ -164,6 +164,8 @@ pub fn importPreparedIntoLiteDb(
     return importStagedIntoLiteDb(allocator, db, lite_backend, root_identity, context, null, populate);
 }
 
+/// A supplied stage consumes and authenticates the input. Populate then reads
+/// the stored records and may run again if index activation needs wider pages.
 pub fn importStagedIntoLiteDb(
     allocator: Allocator,
     db: *db_mod.DB,
@@ -228,11 +230,37 @@ pub fn importStagedIntoLiteDb(
     try staged_backend.configureDbOpenOptions(&staged_opts);
     if (comptime @TypeOf(stage) != @TypeOf(null))
         try stage(context, allocator, &staged_backend, tmp_path, staged_opts);
-    var prepared = LiteDb{ .db = try db_mod.DB.open(allocator, tmp_path, staged_opts), .backend = staged_backend, .open_mode = .writer };
+    const can_reactivate = @TypeOf(stage) != @TypeOf(null);
+    var prepared = activated: while (true) {
+        const store = staged_backend.native_docstore.?;
+        store.file.page_payload_overflow.store(false, .release);
+        var candidate = LiteDb{
+            .db = db_mod.DB.open(allocator, tmp_path, staged_opts) catch |err| {
+                if (can_reactivate) {
+                    if (try widenAfterActivationOverflow(store, err)) continue;
+                }
+                return err;
+            },
+            .backend = staged_backend,
+            .open_mode = .writer,
+        };
+        const failure: ?anyerror = if (populate(context, allocator, &candidate)) |_| null else |err| err;
+        const overflow = store.file.page_payload_overflow.load(.acquire);
+        if (failure != null or (can_reactivate and overflow)) {
+            candidate.db.close();
+            staged_backend = candidate.backend;
+            // The streaming stage authenticated the archive before opening
+            // index runtimes. Activation can now retry from the stored image.
+            if (can_reactivate) {
+                if (try widenAfterActivationOverflow(store, failure)) continue;
+            }
+            return failure orelse error.PageTooLarge;
+        }
+        break :activated candidate;
+    };
     staged_backend_owned = false;
     var prepared_live = true;
     errdefer if (prepared_live) prepared.close();
-    try populate(context, allocator, &prepared);
     var prepared_runtime = try db.preparePortableRuntimeMetadata(
         prepared.db.core.store,
         prepared.db.core.identity_namespace,
@@ -257,6 +285,14 @@ pub fn importStagedIntoLiteDb(
         },
         PreparedGenerationAdoption.adopt,
     );
+}
+
+fn widenAfterActivationOverflow(store: *@import("docstore.zig").Store, failure: ?anyerror) !bool {
+    const page_error = if (failure) |err| err == error.PageTooLarge else false;
+    if (!page_error and !store.file.page_payload_overflow.load(.acquire)) return false;
+    const wider = @import("native.zig").nextPageSize(store.file.header.page_size) orelse return error.PageTooLarge;
+    try store.widenPortableGeneration(wider);
+    return true;
 }
 
 /// Copied verbatim from the now-deleted `writer_queue.zig`'s own
@@ -339,6 +375,12 @@ pub fn scavengePortableRestoreGenerations(
         if (!std.mem.eql(u8, &magic, portable_generation_lease_magic)) continue;
 
         try deleteFileIfExists(io, candidate);
+        const resize_path = try @import("native.zig").portableResizePathAlloc(allocator, candidate);
+        defer allocator.free(resize_path);
+        deleteFileIfExists(io, resize_path) catch |err| switch (err) {
+            error.NameTooLong => {},
+            else => return err,
+        };
         const region_path = try std.fmt.allocPrint(allocator, "{s}.aflite-lock", .{candidate});
         defer allocator.free(region_path);
         deleteFileIfExists(io, region_path) catch |err| switch (err) {
