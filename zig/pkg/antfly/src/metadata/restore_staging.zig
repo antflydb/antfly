@@ -1911,8 +1911,13 @@ pub fn isCatalogPopulationReplacement(plan: Plan, target: Target) bool {
     return plan.catalog_binding != null and target.replace != null and rows.image == .current;
 }
 
+pub fn preservesLogicalRelationId(plan: Plan, target: Target) bool {
+    return target.replace != null and target.schema_only_snapshot == null and
+        (target.empty_generation or target.rewrite != null or isCatalogPopulationReplacement(plan, target));
+}
+
 pub fn emptyGenerationDestinationFence(plan: Plan, target: Target, range: records.RangeRecord, handoff: GenerationHandoffRange, scope: @import("antfly_local_sources").storage_db_restore_staging_contract.Scope) !@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence {
-    const catalog_replacement = plan.catalog_binding != null and target.replace != null and scope.isCatalogCurrentPopulation();
+    const catalog_replacement = isCatalogPopulationReplacement(plan, target) and scope.isCatalogCurrentPopulation();
     if (!(target.empty_generation or target.rewrite != null or catalog_replacement) or range.group_id != handoff.target_group_id or
         handoff.source_group_id == 0 or !scope.target_namespace.eql(.{
         .table_id = target.table.table_id,

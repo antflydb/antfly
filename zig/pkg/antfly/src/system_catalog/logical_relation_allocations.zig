@@ -105,8 +105,7 @@ pub fn verifyDirectory(backing: A, reader: anytype, group: u64, rows: anytype, c
             const oid = binding.sql_relation_id orelse continue;
             try binding.validateLogicalRelationId();
             if (oid >= meta.next_id or binding.id != target.table.table_id or !std.mem.eql(u8, binding.storage_name, target.table.name)) return error.InvalidRestoreStaging;
-            const same_object = target.replace != null and target.schema_only_snapshot == null and
-                (target.empty_generation or target.rewrite != null or stages.isCatalogPopulationReplacement(job.plan, target));
+            const same_object = stages.preservesLogicalRelationId(job.plan, target);
             // A canceled independent destination still burned its allocation.
             // Same-object generation histories legitimately reuse one OID.
             if (!same_object and (try fresh_history.getOrPut(backing, oid)).found_existing) return error.InvalidRestoreStaging;
