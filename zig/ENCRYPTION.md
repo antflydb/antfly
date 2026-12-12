@@ -115,6 +115,13 @@ retained primary files for two sampled payloads. Neither payload appeared
 in those files. Two cold-restarted voters recovered all 96 documents
 across the split. The online merge released the source range and returned
 the original documents from the remaining ranges.
+Stripped package `510de5eb1b67` passed the Raft and encrypted QuePaxa
+split and merge drills. After the QuePaxa merge released its source and all
+three data voters were stopped, the drill authenticated separate primary
+and change-journal envelopes for both surviving ranges on every voter.
+Four sampled document markers were absent from their primary trees.
+After restarting all three voters, group-local reads recovered all four
+documents from their respective ranges on each voter.
 [Topology drills](e2e/antfly/test_backup_restore.py)
 
 Storage owners can use a caller-provided allocator for database work.

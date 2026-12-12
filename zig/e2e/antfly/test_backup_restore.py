@@ -3190,7 +3190,99 @@ both_replication_backends = _replication_backends()
 def test_three_by_three_automatically_admits_online_document_merge(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
 ) -> None:
-    _exercise_online_document_merge(three_by_three_backup_cluster)
+    cluster = three_by_three_backup_cluster
+    if cluster.backend != "quepaxa":
+        _exercise_online_document_merge(cluster)
+        return
+
+    terms = [secrets.token_hex(24) for _ in range(4)]
+    documents = {
+        "0:large": {"title": terms[0], "payload": "x" * (2 * 1024 * 1024)},
+        "0:small": {"title": terms[1]},
+        "8:base": {"title": terms[2]},
+        "z:untouched": {"title": terms[3]},
+    }
+    table = _exercise_online_document_merge(cluster, documents=documents)
+    merged = wait_until(
+        lambda: cluster.fully_replicated_topology(table, shard_count=2),
+        timeout_s=90,
+        interval_s=0.5,
+    )
+    assert merged is not None, cluster.debug_logs()
+
+    for process in cluster.data_procs:
+        process.kill()
+    for process in cluster.data_procs:
+        process.wait(timeout=10)
+
+    keyring = Path(cluster.process_env["ANTFLY_QUEPAXA_PRIMARY_KEYRING"])
+    key_id = json.loads(keyring.read_text())["active"]
+    markers = tuple(term.encode() for term in terms)
+    stores = set()
+    for node, volume in enumerate(cluster.data_volumes, start=4):
+        root = volume / f"data-{node}-replicas"
+        identity = (root / "root_identity.checkpoint").read_bytes()
+        assert identity.startswith(b"AFROOTI1") and len(identity) == 32
+        for group in merged[1]:
+            table_stores = _quepaxa_table_stores(root, group, identity)
+            for path, owner in table_stores:
+                verified = _verify_directory_key(
+                    cluster.cli_binary, path, owner, keyring, expected_id=key_id
+                )
+                assert verified["store_id"] not in stores, path
+                stores.add(verified["store_id"])
+            for path in table_stores[0][0].rglob("*"):
+                if path.is_file():
+                    contents = path.read_bytes()
+                    assert all(marker not in contents for marker in markers), path
+
+    for index in range(len(cluster.data_procs)):
+        cluster.restart_crashed_node(metadata=False, index=index)
+    table_id, groups = merged
+    snapshot = cluster.last_metadata_snapshots[0]
+    assert snapshot is not None
+    (physical_name,) = [
+        item["name"] for item in snapshot["tables"] if item["table_id"] == table_id
+    ]
+    ranges = [item for item in snapshot["ranges"] if item["table_id"] == table_id]
+    group_by_key = {}
+    for key in documents:
+        (group_by_key[key],) = [
+            item["group_id"]
+            for item in ranges
+            if item["start_key"] <= key
+            and (item["end_key"] is None or key < item["end_key"])
+        ]
+    assert set(group_by_key.values()) == groups
+
+    with requests.Session() as session:
+        session.headers.update(internal_service_headers())
+        for data_url in cluster.data_urls:
+            for key, expected in documents.items():
+                group = group_by_key[key]
+                url = (
+                    f"{data_url}/internal/v1/groups/{group}/tables/"
+                    f"{quote(physical_name, safe='')}/documents/{quote(key, safe='')}"
+                )
+
+                def row_matches():
+                    try:
+                        response = session.get(
+                            url, params={"read_consistency": "stale"}, timeout=5
+                        )
+                        if response.status_code != 200:
+                            return False
+                        row = response.json()
+                    except (requests.RequestException, ValueError):
+                        return False
+                    return all(
+                        row.get(field) == value for field, value in expected.items()
+                    )
+
+                assert wait_until(row_matches, timeout_s=30, interval_s=0.25), (
+                    f"group {group} row {key!r} unavailable locally at {data_url}\n"
+                    f"{cluster.debug_logs()}"
+                )
 
 
 @pytest.mark.parametrize("three_by_three_backup_cluster", [True], indirect=True)
