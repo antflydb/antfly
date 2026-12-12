@@ -35,6 +35,8 @@ const report_baseline = @import("store_report_baseline.zig");
 const report_update = @import("store_report_update.zig");
 const runtime_status_protocol = @import("runtime_status_protocol.zig");
 const transition_commit = @import("transition_commit.zig");
+const changefeed_metadata = @import("../api/changefeed_metadata.zig");
+const changefeed_control = @import("changefeed_control.zig");
 const AppliedCommand = @import("../common/replicated_write.zig").AppliedCommand;
 
 /// Retry the same immutable command after a lost prefix race. Each attempt
@@ -701,6 +703,26 @@ fn AdapterFor(comptime Group: type) type {
             return @import("restore_coordinator_control.zig").apply(session, a, input.command_json, request, input.progress_only);
         }
 
+        fn readChangefeed(raw: *anyopaque, a: std.mem.Allocator, id: changefeed_control.Id, request: operation.RequestContext) ![]u8 {
+            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
+            return changefeed_metadata.Port.fromService(&session).read(a, id, request);
+        }
+
+        fn changefeedAuthority(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext) !?changefeed_control.Stamp {
+            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
+            return changefeed_metadata.Port.fromService(&session).authority(a, request);
+        }
+
+        fn mutateChangefeed(raw: *anyopaque, a: std.mem.Allocator, write: changefeed_control.Write, request: operation.RequestContext) !void {
+            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
+            return retryUnapplied(&session, request, changefeed_control.mutateOnService, .{ a, write, request });
+        }
+
+        fn scanChangefeeds(raw: *anyopaque, a: std.mem.Allocator, query: changefeed_metadata.ScanRequest, request: operation.RequestContext) !changefeed_control.MaintenanceScan {
+            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
+            return changefeed_metadata.ScanPort.fromService(&session).scan(a, query, request);
+        }
+
         fn systemCatalog(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, unbound: @import("../system_catalog/server_call.zig").Call) ![]u8 {
             const reads = @import("../system_catalog/replicated_reads.zig");
             const operations = @import("../system_catalog/operations.zig");
@@ -1328,7 +1350,16 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .mutate_index_with_context = Adapter.mutateIndex,
         };
     };
-    return .{ .ptr = group, .vtable = &Dispatch.methods };
+    return .{ .ptr = group, .vtable = &Dispatch.methods, .changefeeds = .{
+        .ptr = group,
+        .read_fn = Adapter.readChangefeed,
+        .mutate_fn = Adapter.mutateChangefeed,
+        .authority_fn = Adapter.changefeedAuthority,
+    } };
+}
+
+pub fn changefeedScan(group: anytype) changefeed_metadata.ScanPort {
+    return .{ .ptr = group, .scan_fn = AdapterFor(@TypeOf(group.*)).scanChangefeeds };
 }
 
 /// Execute a catalog operation within the caller's deadline and join its task

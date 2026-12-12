@@ -3505,7 +3505,13 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
         try self.prepareRetainedScanRead(group, "", "", opts, .read_index);
         const proof = try capture(barrier.ptr, group);
-        if (proof.incarnation == 0 or proof.term == 0 or proof.applied_index == 0) return error.ReadUnavailable;
+        if (proof.applied_index == 0) return error.ReadUnavailable;
+        if (proof.quepaxa != null) {
+            switch (kind) {
+                .page, .bootstrap, .outcome, .grant => {},
+                else => return error.ChangefeedCapabilityUnsupported,
+            }
+        } else if (proof.incarnation == 0 or proof.term == 0) return error.ReadUnavailable;
         if (comptime kind == .outcome) {
             if (request.entry.term == 0 or request.entry.index == 0) return error.InvalidOrderedApplyReceipt;
             if (request.minimum_applied_index < request.entry.index) return error.InvalidHistoryAdmission;

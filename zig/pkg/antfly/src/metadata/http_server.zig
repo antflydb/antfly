@@ -2174,7 +2174,7 @@ pub const MetadataHttpServer = struct {
         try server.postWithBodyLimit(@import("../api/source_scope_metadata.zig").path, @import("../api/source_scope_metadata.zig").wire.max_request_bytes, httpx.Handler.bind(self, metadataSourceScopeCapture));
         const pg_publication = @import("pg_publication.zig");
         try server.postWithBodyLimit(pg_publication.path, pg_publication.max_transport_bytes, httpx.Handler.bind(self, metadataPgPublication));
-        try server.postWithBodyLimit(@import("../api/changefeed_metadata.zig").path, @import("../api/changefeed_metadata.zig").max_wire_bytes, httpx.Handler.bind(self, metadataChangefeedState));
+        try self.registerChangefeedState(server);
         try server.post(routes.Routes.internal_routing_change, httpx.Handler.bind(self, metadataRoutingChange));
         try server.post(routes.Routes.internal_routing_authority, httpx.Handler.bind(self, metadataRoutingChange));
         try server.post(routes.Routes.internal_await_route, httpx.Handler.bind(self, metadataAwaitRoute));
@@ -2996,6 +2996,11 @@ pub const MetadataHttpServer = struct {
             if (observed) |record| reply.record = record.value;
         }
         return ctx.json(reply);
+    }
+
+    pub fn registerChangefeedState(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        const feeds = @import("../api/changefeed_metadata.zig");
+        try server.postWithBodyLimit(feeds.path, feeds.max_wire_bytes, httpx.Handler.bind(self, metadataChangefeedState));
     }
 
     fn metadataChangefeedState(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {

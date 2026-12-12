@@ -43,6 +43,8 @@ const protocol = @import("../common/data_raft_protocol.zig");
 const shard_work = @import("quepaxa_work.zig");
 const local = @import("antfly_local_sources");
 const sql_locks = local.storage_pessimistic_lock_control;
+const history_entry = @import("history_control_entry.zig");
+const HistoryCommand = local.api_local_table_writes.table_write_source.history_consumer.Command;
 const TopologyCommand = local.storage_db_relational_integrity_topology_contract.Command;
 const InitialChildBootstrap = local.storage_db_relational_initial_child_publication.Bootstrap;
 const InitialChildMutation = struct {
@@ -275,6 +277,7 @@ pub const TableHost = struct {
         reads: ReadSafetyBarrier,
         writes: writes.RaftBatcher,
         identified_batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, u128) anyerror!void,
+        history_control: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, HistoryCommand, *?types.OrderedApplyReceipt) anyerror!void,
         work: Work,
         parent_generation: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, TopologyCommand, types.CancellationToken) anyerror!void,
         private_child: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata.MetadataClusterIncarnation, InitialChildBootstrap, operation.RequestContext, ?InitialChildMutation) anyerror!u64,
@@ -406,6 +409,7 @@ pub const TableHost = struct {
             .reads = table.readSafetyBarrier(),
             .writes = table.batcher(),
             .identified_batch = @TypeOf(table.*).batchIdentified,
+            .history_control = @TypeOf(table.*).submitHistoryControl,
             .work = table.workDispatch(),
             .parent_generation = @TypeOf(table.*).parentGeneration,
             .private_child = @TypeOf(table.*).privateChild,
@@ -572,6 +576,12 @@ pub const TableHost = struct {
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.StorageReadTemporarilyUnavailable;
         defer self.release(entry);
         try entry.writes.batchGroupRoutedWithCancellation(a, fence, table, req, cancellation);
+    }
+
+    pub fn submitHistoryControl(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, command: HistoryCommand, receipt: *?types.OrderedApplyReceipt) !void {
+        const entry = (try self.acquire(fence.route.group_id)) orelse return error.StorageReadTemporarilyUnavailable;
+        defer self.release(entry);
+        try entry.history_control(entry.writes.ptr, a, fence, table, command, receipt);
     }
 
     /// Only owner controls with a validated metadata decision call this.
@@ -1750,6 +1760,35 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             } else source.syncReplicatedBatchGroupLocalWithCancellation(a, group, table, req.sync_level, cancellation) catch |err| return visibilityError(err);
         }
 
+        fn submitHistoryControl(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, command: HistoryCommand, receipt: *?types.OrderedApplyReceipt) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            if (comptime !linked_storage) return error.ChangefeedCapabilityUnsupported;
+            if (!self.publicServing() or self.binding.native_first or self.binding.restore_binding != null or
+                self.binding.fk_reservation != null) return error.ChangefeedCapabilityUnsupported;
+            try fence.validate();
+            if (fence.route.execution != .raft or fence.protocol == metadata.CatalogRouteFence.decision_protocol or
+                fence.route.group_id != self.peer.log.config.group or fence.table_id != self.binding.table_id or
+                fence.metadata_group_id != self.binding.metadata_group or
+                !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
+                !std.mem.eql(u8, self.binding.table, table)) return error.TopologyChanged;
+            if (history_entry.requiredProtocol(command) > decoder_version) return error.ChangefeedCapabilityUnsupported;
+            const source = &self.apply.write_source;
+            const deadline = source.catalog.routeFenceDeadline(fence) orelse source.catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;
+            var clock = catalog.RoutingBudget.initIo(null, self.peer.io);
+            clock.deadline_ns = clock.deadlineFrom(source.catalog.budget(deadline));
+            const quorum: ConsensusWait = .{ .io = self.peer.io, .clock = clock, .cancellation = fence.admission_cancellation };
+            var waiter: WriteQueue.Waiter = .{ .work = .{
+                .req = .{},
+                .fence = fence,
+                .deadline = deadline,
+                .quorum = quorum,
+                .history_control = .{ .command = command, .receipt = receipt },
+            } };
+            if (!try self.write_queue.acquire(&waiter)) return error.ChangefeedCapabilityUnsupported;
+            defer self.write_queue.release(self.peer.io);
+            try self.submitRows(a, table, waiter.work, null);
+        }
+
         fn submitQueuedRows(self: *@This(), a: std.mem.Allocator, table: []const u8, first: QueuedRows) !void {
             var batch = RowBatch.init(first);
             self.write_queue.collect(self.peer.io, &batch, @min(self.max_local_batch, RowBatch.capacity));
@@ -1856,9 +1895,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     defer admission.deinit();
                     var routing = (try catalog.authoritativeTableRoutingSnapshot(a, source.catalog, table, deadline)) orelse return error.TopologyChanged;
                     defer routing.deinit(a);
-                    try self.checkRouting(a, table, fence, &routing, req, shared, work.merge != null);
+                    try self.checkRouting(a, table, fence, &routing, req, shared, work.merge != null, work.history_control != null);
                     if (work.merge) |private| try self.checkMergeAuthority(fence, &routing, req, private, deadline, cancellation);
-                    var owner = try self.preflightRows(a, req, fence, routing.snapshot.value, deadline, cancellation);
+                    var owner = try self.preflightRows(a, req, fence, routing.snapshot.value, deadline, cancellation, work.history_control == null);
                     defer if (owner) |*value| value.deinit(a);
                     if (work.identity) |identity| {
                         if (try self.peer.committedRequest(a, identity.id)) |original| {
@@ -1896,7 +1935,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     }
                     const active = try projection.raftBatchProtocolVersionForRequest(group);
                     if (active < row_protocol or active > decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
-                    const required = if (work.merge != null) @max(row_protocol, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req)) else writeProtocol(req);
+                    const required = if (work.history_control) |control|
+                        @max(row_protocol, history_entry.requiredProtocol(control.command))
+                    else if (work.merge != null)
+                        @max(row_protocol, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req))
+                    else
+                        writeProtocol(req);
                     // Consult the local projection of the prefix that will
                     // authorize the slot. The receiver may copy into a wider
                     // physical range before metadata publishes it.
@@ -1979,7 +2023,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         repair_prefix = true;
                         continue;
                     }
-                    encoded = try self.encodeRows(a, req, required, if (owner) |*value| value.view() else null);
+                    encoded = if (work.history_control) |control| try history_entry.encode(a, .{
+                        .table = table,
+                        .protocol = history_entry.requiredProtocol(control.command),
+                        .storage_owner = if (owner) |*value| value.view() else return error.ChangefeedCapabilityUnsupported,
+                        .history_control = .{ .command = control.command },
+                    }, active) else try self.encodeRows(a, req, active, if (owner) |*value| value.view() else null);
                     if (work.identity) |identity| {
                         const batch = encoded;
                         defer a.free(batch);
@@ -2021,6 +2070,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 };
                 defer a.free(encoded);
                 if (work.proposal_receipt) |receipt| receipt.* = .{ .term = work.work_token.?.configuration, .index = index };
+                if (work.history_control) |control| control.receipt.* = .{ .term = self.peer.log.config.epoch, .index = index };
                 if (req.sync_level == .propose) return;
                 while (true) {
                     self.peer.applyThrough(index, self.sink, self.max_entries) catch |err| switch (err) {
@@ -2037,6 +2087,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     };
                     break;
                 }
+                // The owner retains the typed control outcome, including a
+                // durable rejection, under this exact command and position.
+                if (work.history_control != null) return;
                 const result = self.peer.commandResult(index, id, encoded, self.sink) catch |err| return unknownWriteOutcome(group, index, .result, err);
                 if (result.rejection) |rejection| {
                     if (result.primary_effect_absent and (self.binding.native_first or
@@ -2050,12 +2103,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
         }
 
-        fn preflightRows(self: *@This(), a: std.mem.Allocator, req: types.BatchRequest, fence: metadata.CatalogRouteFence, snapshot: metadata.CatalogRoutingSnapshot, deadline: u64, cancellation: types.CancellationToken) !?KernelOwner.LoadedDescriptor {
+        fn preflightRows(self: *@This(), a: std.mem.Allocator, req: types.BatchRequest, fence: metadata.CatalogRouteFence, snapshot: metadata.CatalogRoutingSnapshot, deadline: u64, cancellation: types.CancellationToken, preflight_write: bool) !?KernelOwner.LoadedDescriptor {
             const table = self.binding.table;
             const source = &self.apply.write_source;
             const capabilities = source.catalog.vtable;
             const has_point = capabilities.linearizable_table_routing_snapshot != null or capabilities.table_routing_snapshot_with_budget != null;
-            if (req.row_policy_publication == null and (!linked_storage or !has_point)) {
+            if (preflight_write and req.row_policy_publication == null and (!linked_storage or !has_point)) {
                 try source.preflightDenseRepairWriteAdmission(fence.route.group_id, table);
                 if (req.writes.len != 0 or req.transforms.len != 0) try source.preflightGroupedSourceWriteAdmission(a, fence.route.group_id, table, req);
             }
@@ -2070,7 +2123,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (!observed.eql(.fromSnapshot(snapshot)) or owner.identity.table_id != fence.table_id or
                     owner.identity.shard_id != fence.route.identity_namespace.shard_id or owner.identity.range_id != fence.route.range_id or
                     owner.restore != null or owner.initial_child_bootstrap_json != null) return error.TopologyChanged;
-                if (has_point and req.row_policy_publication == null) try owner_source.preflightReplicatedWrite(a, fence.route.group_id, table, &owner, req, .{
+                if (has_point and preflight_write and req.row_policy_publication == null) try owner_source.preflightReplicatedWrite(a, fence.route.group_id, table, &owner, req, .{
                     .deadline_ns = deadline,
                     .deadline_io = source.catalog.budget(null).io,
                     .cancellation = cancellation,
@@ -2140,7 +2193,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             };
             var routing = (try catalog.authoritativeTableRoutingSnapshot(a, source.catalog, table, deadline)) orelse return error.TopologyChanged;
             defer routing.deinit(a);
-            try self.checkRouting(a, table, fence, &routing, .{}, false, false);
+            try self.checkRouting(a, table, fence, &routing, .{}, false, false, false);
             const source_range = try self.checkSplitAuthority(a, fence, &routing, command, deadline, context.cancellation, .{ .bootstrap = record.table_contract });
             const prefix = try quorum.run(.admission, ownedPredecessor, .{ self, token, random });
             if (cursor) |after| {
@@ -2262,7 +2315,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             };
             var routing = (try catalog.authoritativeTableRoutingSnapshot(a, source.catalog, table, deadline)) orelse return error.TopologyChanged;
             defer routing.deinit(a);
-            try self.checkRouting(a, table, fence, &routing, .{}, false, false);
+            try self.checkRouting(a, table, fence, &routing, .{}, false, false, false);
             const range = try self.checkSplitAuthority(a, fence, &routing, command, deadline, context.cancellation, .{ .replay = record.table_contract });
             const Capture = struct {
                 work: WorkObservation,
@@ -2456,7 +2509,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
         }
 
-        fn checkRouting(self: *@This(), a: std.mem.Allocator, table: []const u8, fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot, req: types.BatchRequest, grouped: bool, online_merge: bool) !void {
+        fn checkRouting(self: *@This(), a: std.mem.Allocator, table: []const u8, fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot, req: types.BatchRequest, grouped: bool, online_merge: bool, history_control: bool) !void {
             const group = self.peer.log.config.group;
             const record = catalog.findTableByName(routing.snapshot.value.tables, table) orelse return error.TopologyChanged;
             if (routing.has_dag or record.sql_persistence != null or record.sql_materialized_view_id != null or
@@ -2478,7 +2531,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const current = routing.fenceForRoute(fence.route);
             if (current.table_id != fence.table_id or current.metadata_group_id != fence.metadata_group_id or
                 !std.meta.eql(current.metadata_incarnation, fence.metadata_incarnation) or current.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
-            if (req.activate_range_tracking or artifactNamespace(req) != null or req.transaction != null or req.relational_topology != null or req.sql_lock != null or req.row_policy_publication != null) {
+            if (history_control or req.activate_range_tracking or artifactNamespace(req) != null or req.transaction != null or req.relational_topology != null or req.sql_lock != null or req.row_policy_publication != null) {
                 for (routing.ranges) |range| {
                     if (range.group_id == group and std.meta.eql(routing.routeForRange(range), fence.route)) break;
                 } else return error.TopologyChanged;
@@ -2629,11 +2682,12 @@ const QueuedRows = struct {
     proposal_receipt: ?*types.OrderedApplyReceipt = null,
     identity: ?RequestIdentity = null,
     merge: ?*const merge_write.Admission = null,
+    history_control: ?struct { command: HistoryCommand, receipt: *?types.OrderedApplyReceipt } = null,
 
     fn singleKey(self: QueuedRows) ?[]const u8 {
         const req = self.req;
         const fence = self.fence;
-        if (self.identity != null or self.work_token != null or req.sql_lock != null or req.transaction != null or req.relational_topology != null or req.sync_level != .write or req.timestamp_ns != 0 or req.commit_requires != null or
+        if (self.identity != null or self.work_token != null or self.history_control != null or req.sql_lock != null or req.transaction != null or req.relational_topology != null or req.sync_level != .write or req.timestamp_ns != 0 or req.commit_requires != null or
             req.row_policy_principal_proof.len != 0 or req.row_policy_database.len != 0 or req.row_policy_admitted_at_seconds != 0 or
             self.quorum.cancellation.check_fn != null or fence.admission_cancellation.check_fn != null or
             fence.native_participant != null or fence.admission_sql_relation_owner != null or

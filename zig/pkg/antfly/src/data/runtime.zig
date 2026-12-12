@@ -20031,7 +20031,11 @@ pub const DataServer = struct {
         fence.admission_cancellation = context.cancellation;
         const group = fence.route.group_id;
         if (comptime kind == .owner) try self.qualifyQuePaxaHistoryOwner(alloc, fence, table, context);
-        const observed: struct { local: bool, node: u64, leader: ?u64, hosted: bool } = blk: {
+        const quepaxa_history = kind == .control or kind == .page or kind == .bootstrap_page or kind == .grant;
+        const local_quepaxa = if (self.quepaxa_shards) |host| quepaxa_history and host.route(group) == .mounted else false;
+        const observed: struct { local: bool, node: u64, leader: ?u64, hosted: bool } = if (local_quepaxa)
+            .{ .local = true, .node = 0, .leader = null, .hosted = true }
+        else blk: {
             try self.lockHistoryRaftOwner(context);
             defer self.data_raft_mutex.unlock();
             const raft = self.data_raft orelse break :blk .{ .local = false, .node = 0, .leader = null, .hosted = false };
@@ -20068,7 +20072,7 @@ pub const DataServer = struct {
         const metadata = self.remote_metadata orelse return error.GroupLeaderUnavailable;
         const peers = try metadata.acquireControlReadGeneration(.{ .clock = clock, .cancellation = context.cancellation });
         defer peers.release();
-        const target = if (kind == .owner and self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group))
+        const target = if ((quepaxa_history or kind == .owner) and self.quepaxa_shards != null and peers.hasQuePaxaReadRoster(group))
             try peers.quepaxaHistoryProbeVoter(group, observed.node)
         else
             try peers.historyControlLeader(group, observed.node, observed.leader, observed.hosted);
@@ -20624,9 +20628,26 @@ pub const DataServer = struct {
         try context.ensureActive();
     }
 
-    /// Private local-leader submission. Known accepted controls preserve their
+    /// Private submission to the serving shard. Known accepted controls preserve their
     /// exact receipt on failure; RaftBatchWriteOutcomeUnknown is ambiguous.
     pub fn submitHistoryControlLocal(self: *DataServer, alloc: std.mem.Allocator, original_fence: antfly.metadata_api.CatalogRouteFence, table_name: []const u8, command: @import("antfly_local_sources").api_local_table_writes.table_write_source.history_consumer.Command) !HistorySubmission {
+        if (self.quepaxa_shards) |host| switch (host.route(original_fence.route.group_id)) {
+            .raft => {},
+            .unavailable => return error.GroupLeaderUnavailable,
+            .mounted => |mount| {
+                var receipt: ?antfly.db.types.OrderedApplyReceipt = null;
+                mount.submitHistoryControl(alloc, original_fence, table_name, command, &receipt) catch |err| {
+                    const position = receipt orelse return err;
+                    return .{ .entry = .{ .term = position.term, .index = position.index } };
+                };
+                const position = receipt orelse return error.RaftBatchWriteOutcomeUnknown;
+                const entry: NativeControlReceipt(.history) = .{ .term = position.term, .index = position.index };
+                return .{
+                    .entry = entry,
+                    .outcome = self.recoverHistoryControlLocal(alloc, original_fence, table_name, command, entry) catch null,
+                };
+            },
+        };
         return self.submitNativeControlLocal(alloc, original_fence, table_name, .history, command);
     }
     pub fn submitSourcePlanControlLocal(self: *DataServer, alloc: std.mem.Allocator, original_fence: antfly.metadata_api.CatalogRouteFence, table_name: []const u8, command: SourcePlanHttp.ControlRequest) !SourcePlanSubmission {

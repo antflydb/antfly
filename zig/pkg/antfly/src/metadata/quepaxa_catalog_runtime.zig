@@ -174,6 +174,8 @@ pub const Server = struct {
         try self.admin.registerTableRetirement(&self.http_server);
         try self.admin.registerScopeRetirement(&self.http_server);
         try self.admin.registerCatalogPublicationChecks(&self.http_server);
+        self.admin.changefeed_scan = catalog_http.changefeedScan(&host.voter.catalog);
+        try self.admin.registerChangefeedState(&self.http_server);
         try self.admin.registerCatalogHeads(&self.http_server);
         try self.admin.registerRuntimeTopology(&self.http_server);
         try self.admin.registerStatus(&self.http_server);
