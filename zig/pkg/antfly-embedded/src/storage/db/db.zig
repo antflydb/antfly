@@ -65878,7 +65878,14 @@ fn finishDerivedCatchUpSessionAsync(
             ctx.index_manager.abortDenseStreamingReplaySessionByName(index_ref.name);
         }
         catch_up_tracked = false;
-        const lifecycle_completed = try finishDenseCatchUpSessionTrackedAndFinalize(ctx, index_ref.name);
+        const lifecycle_completed = finishDenseCatchUpSessionTrackedAndFinalize(ctx, index_ref.name) catch |err| {
+            if (!@import("derived/catch_up_policy.zig").isRecoverableCoverageReadError(err)) return err;
+            // The failed replay session has already been rolled back. A
+            // transient read in projection finalization cannot make that
+            // cleanup fail or stop the next replay attempt.
+            scheduleNativeProjectionMaintenance(ctx);
+            return .{};
+        };
         if (lifecycle_completed) DB.notifyQueryVisibilityHook(ctx, .publish_blocking);
         return .{};
     }
@@ -123668,6 +123675,49 @@ test "db empty inline dense generation finalizes without scanning primary docume
     const checkpoint = try db.core.loadProjectionCheckpoint(alloc, config.name);
     try std.testing.expectEqual(apply_state.ProjectionStatus.clean, checkpoint.status);
     try std.testing.expectEqual(@as(u64, 4), checkpoint.generation);
+}
+
+test "db pending producer replay releases the dense session after a transient abort finalization read failure" {
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    const config: types.IndexConfig = .{
+        .name = "dense_idx",
+        .kind = .dense_vector,
+        .config_json = "{\"field\":\"embedding\",\"dims\":3}",
+    };
+    try db.addIndex(config);
+    try db.core.saveProjectionCheckpoint(config.name, .{
+        .applied_sequence = 0,
+        .status = .rebuilding,
+        .generation = 7,
+        .config_hash = types.indexConfigHash(config),
+    });
+
+    const Fault = struct {
+        fn fail(_: *AsyncContext) !void {
+            test_dense_target_after_coverage_capture = null;
+            return error.InputOutput;
+        }
+    };
+    const index_ref: index_manager_mod.ManagedIndexRef = .{ .name = config.name, .kind = .dense_vector };
+    const token = try beginDerivedCatchUpSessionAsync(db.async_context, index_ref);
+    test_dense_target_after_coverage_capture = Fault.fail;
+    defer test_dense_target_after_coverage_capture = null;
+    _ = try finishDerivedCatchUpSessionAsync(db.async_context, index_ref, token, 0, false);
+    try std.testing.expect(test_dense_target_after_coverage_capture == null);
+    try std.testing.expect(!db.hasActiveDenseBulkWork());
+
+    const next_token = try beginDerivedCatchUpSessionAsync(db.async_context, index_ref);
+    try std.testing.expect(next_token.value > token.value);
+    _ = try finishDerivedCatchUpSessionAsync(db.async_context, index_ref, next_token, 0, false);
+    try std.testing.expect(!db.hasActiveDenseBulkWork());
 }
 
 test "db dense target coverage reads one immutable primary commit epoch" {

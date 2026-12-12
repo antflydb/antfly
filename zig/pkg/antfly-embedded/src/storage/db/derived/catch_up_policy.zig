@@ -133,6 +133,10 @@ pub fn isRecoverableAdmissionError(err: anyerror) bool {
     };
 }
 
+pub fn isRecoverableCoverageReadError(err: anyerror) bool {
+    return err == error.InputOutput or isRecoverableAdmissionError(err);
+}
+
 pub fn recordRecoverableRetry(
     counters: *RecoverableRetryCounters,
     resource_manager: ?*resource_manager_mod.ResourceManager,
