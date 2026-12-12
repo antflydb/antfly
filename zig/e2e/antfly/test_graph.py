@@ -3425,25 +3425,34 @@ def test_stateful_join_reviewed_claims_to_graph(stateful_api, scoped):
     space = f"review_{time.time_ns()}"
     url = f"{root}/{space}"
 
-    def call(method, path, body=None, status=200):
-        response = api.s.request(
-            method,
-            path,
-            json=body,
-            headers={
-                "Idempotency-Key": f"review-{time.time_ns()}",
-                "x-antfly-database": database,
-            },
-            timeout=30,
-        )
-        assert response.status_code == status, response.text
-        return response.json()
+    def call(method, path, body=None, status=200, *, wait_for_storage=False):
+        headers = {
+            "Idempotency-Key": f"review-{time.time_ns()}",
+            "x-antfly-database": database,
+        }
+
+        def attempt():
+            response = api.s.request(
+                method, path, json=body, headers=headers, timeout=30
+            )
+            if wait_for_storage and response.status_code == 503:
+                assert response.json()["retryable"], response.text
+                return None
+            assert response.status_code == status, response.text
+            return response.json()
+
+        if wait_for_storage:
+            result = wait_until(attempt, timeout_s=30, interval_s=0.25)
+            assert result is not None, "memory space did not become ready"
+            return result
+        return attempt()
 
     call(
         "POST",
         root,
         {"space": space, "config": {"intake_screening": {"mode": "redact"}}},
         201,
+        wait_for_storage=True,
     )
     try:
         call(

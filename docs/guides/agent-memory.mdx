@@ -280,7 +280,7 @@ Point an agent at `/memory/v1/mcp/agent`. It lists a small toolset: `memory_brie
 
 ## Review claims and import history
 
-Use these routes relative to `/memory/v1/spaces/{space}`. Include an `Idempotency-Key` on mutations.
+Use these routes relative to `/memory/v1/spaces/{space}`. Include an `Idempotency-Key` on mutations. If creation returns a retryable 503 while the backing table starts, retry with the original body and key.
 
 - **Corroborate a claim.** Write the new evidence through `POST /observations`. Send the following body to `POST /assertions` to append an independent support set. Use the revision from `GET /memories/{id}`. A stale revision returns 409.
 
