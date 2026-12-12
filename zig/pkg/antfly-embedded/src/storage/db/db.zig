@@ -49325,6 +49325,16 @@ pub const DB = struct {
     };
 
     fn searchRequestWithAlgebraicDocFilterAlloc(self: *DB, req: types.SearchRequest) !AlgebraicDocFilterRequest {
+        if (builtin.is_test and req.filter_query_json.len != 0) if (db_query_search.passage_filter) |selection| {
+            try selection.bind(self, req);
+            if (!selection.preparing and selection.resolved != null) {
+                var next = req;
+                next.filter_query_json = "";
+                next.resolved_doc_filter = &selection.resolved.?;
+                next.resolved_doc_filter_owned = false;
+                return .{ .req = next };
+            }
+        };
         if (req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0) return .{ .req = req };
         // `_id` is the primary identity access path, not a user-provisioned
         // secondary index. Resolve a closed ID union directly even for callers
@@ -148144,6 +148154,26 @@ test "filtered passage page projects top 100 with bounded source reads" {
             continue;
         }
         std.debug.print("PASSAGE_PAGE callers={d} hits=100 db_ns={d} prepare_ns={d} dense_ns={d} projection_ns={d} wave_ns={d} warm={}\n", .{ width, slowest.elapsed, slowest.prepare, slowest.inner, slowest.projection, wave_ns, repetition != 0 });
+    }
+    if (frozen == null) {
+        const predicate = "{\"conjuncts\":[{\"term\":{\"tenant\":\"archive\"}},{\"numeric_range\":{\"field\":\"retention_years\",\"min\":7,\"inclusive_min\":true}}]}";
+        var vector: [768]f32 = @splat(0);
+        vector[1] = 1;
+        var req: types.SearchRequest = .{ .index_name = "vec", .primary_text_index_name = "text", .limit = 100, .filter_query_json = predicate, .fields = &.{"page"}, .include_all_fields = false, .dense = .{ .vector = &vector, .k = 100 } };
+        var selection = db_query_search.PassageFilter{ .arena = plan_arena.allocator(), .generation = db.core.denseIndex("vec").?.index, .predicate = predicate };
+        db_query_search.passage_filter = &selection;
+        defer db_query_search.passage_filter = null;
+        try std.testing.expectError(error.PassageFilterPrepared, db.search(a, req));
+        selection.preparing = false;
+        var hits = try db.search(a, req);
+        defer hits.deinit();
+        try std.testing.expectEqual(100, hits.hits.len);
+        for (hits.hits) |hit| {
+            const num = try std.fmt.parseInt(usize, hit.id[4..], 10);
+            try std.testing.expect(num % 2 == 0 and num % 16 != 0);
+        }
+        req.filter_query_json = "{\"term\":{\"tenant\":\"other\"}}";
+        try std.testing.expectError(error.InvalidCoverPredicate, db.search(a, req));
     }
     if (advice_mode != null) try Advice.verify();
 }

@@ -2013,3 +2013,86 @@ missed five seconds. These measurements cover the reopened scratch layout
 with payload redirection disabled. An earlier setup with sharing enabled
 failed its zero-redirect guard. Keep that setup failure outside the timed
 comparison. The scratch trees differ from the retained native layout.
+
+#### Locate the remaining 4-bit reads
+
+Use a separate repeat for tracing. On Linux collect device-wide
+`block:block_bio_queue` and `block:block_rq_issue` reads on the same capped
+device with the monotonic clock. Retain the private file extent inventory
+for the scratch tree before teardown. Match sectors to FIEMAP extents
+including the partition start offset and count only requests wholly
+contained in the corresponding file range. Separate source payloads from
+metadata with the verified source block directory. Keep a bucket for
+unmapped and cross-extent requests. Use the cold counter interval and
+check the shorter query execution interval independently.
+
+The trace repeat used the same 4-bit benchmark binary as the 4,881-read
+sample. It took 16.14 s and recorded 4,857 cgroup reads. A second repeat
+used native activation at retained sequence 2273 with sharing enabled and
+took 13.11 s. Neither trace had a concurrent recovery worker. Each returned
+the same ordered projected pages as the original 4-bit DB run.
+
+| File class | Rebuilt queued | Rebuilt issued | Rebuilt MB | Native shared queued | Native shared issued | Native shared MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Scratch HBC tables or native posting segments | 1,765 | 1,754 | 88.13 | 1,955 | 1,773 | 118.34 |
+| Exact float32 payload only | 1,445 | 1,445 | 5.92 | 582 | 564 | 3.67 |
+| Primary store | 1,059 | 1,056 | 27.66 | 819 | 815 | 22.69 |
+| Text index | 588 | 588 | 2.41 | 588 | 588 | 2.41 |
+| Unmapped or crossing extents | 0 | 0 | 0 | 6 | 4 | 0.34 |
+| Total | 4,857 | 4,843 | 124.13 | 3,950 | 3,744 | 147.46 |
+
+Queued counts and both layers' byte totals matched the cgroup in both
+traces. Six native queued reads (344,064 bytes) remain unclassified.
+`python3 scripts/bench/passage_io_trace.py wave.log wave.counter.json`
+checks the interval, extent errors and totals. It exits nonzero when
+attribution is incomplete. Primary store counts combine all uses of that
+store. The table changes two factors together, activation and sharing.
+
+Separate native controls isolate payload sharing. The DB-only Linux
+executable had SHA-256
+`68f0df67facdd7967b3edb7e617196f056e0050652ae4747cf7f26f3b01382be`.
+Both controls prepared the alias directory. With redirection off they took
+14.11 and 14.21 s for 4,235 and 4,257 reads. The two enabled waves redirected
+660 payloads each and took 13.11 and 13.31 s for 3,950 and 4,004 reads.
+The first enabled run included device tracing. The other did not.
+The 64 MiB residency trial charged 5,447,680 bytes at open and 67,047,424
+bytes after the cold wave. It took 13.41 s and 4,016 reads. Owner open
+including scratch reopen took 30.09 s and process peak RSS reached
+3,822,808 KiB. The residency trial did not improve first-wave latency.
+All five native trials preserved the 4-bit order and scoped recall.
+
+#### Covering control and treatment
+
+The corrected covering fixture (Linux SHA-256
+`4dab8fc45fb6bae01d098bfc297c5a7ce16d20b6ec371422ae889a02a2b5d9c5`)
+bound the original predicate before algebraic lowering and retained the
+resolved include and exclude sets under the frozen identity generation.
+The previous fixture stopped at preparation when lowering consumed the
+predicate. It supplied no measurement.
+
+Both arms built the same six filter selections and 290,936 projected rows.
+The ordinal and ID arrays accounted for 2,068,944 bytes and serialized
+pages for 21,230,289 bytes, excluding maps, allocator overhead and resolved
+sets. The control prepared these structures but served from the normal DB
+path. The treatment served all 800 projected pages from the cover in each
+wave. All ordered and scoped checks passed.
+
+| Arm | Preparation s | Prep reads | First wave s | Reads | Wave MB | Slowest s | Peak RSS KiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control | 4.62 | 1,007 | 7.90 | 2,391 | 122.01 | 7.70 | 3,822,852 |
+| Cover | 4.44 | 1,050 | 7.78 | 2,337 | 123.33 | 7.77 | 5,486,604 |
+
+Each row represents one run. Peak RSS includes the full rebuild. The
+profiled request spent 4.48 ms projecting pages in the control and 0.20 ms
+with the cover. Both warm waves issued zero reads. Preparation warmed the
+primary and text files in both arms. Counting preparation and the first
+wave together yields 3,398 versus 3,387 reads. The slowest caller did not
+improve. These results do not support a claim of faster cold serving from
+cover reuse.
+
+The older companion server at `a17ea4db15` performed startup and recovery
+in the original four precision trials. After resuming it, two runs caught
+up to 8560 within 180 seconds. Two remained at 8485. On one excluded
+startup the first acknowledged document returned 200, then four point
+probes returned 503 in both consistency modes. Neither the isolated native
+waves nor this older server measured the new opt-in replay pacing.
