@@ -40139,7 +40139,14 @@ const RemoteMetadataSource = struct {
                 }
                 return ctx.alloc.dupe(u8, bytes) catch return error.MetadataMutationOutcomeUnknown;
             }
-        }.call, .{ .alloc = alloc, .request = request, .input = input });
+        }.call, .{ .alloc = alloc, .request = request, .input = input }) catch |err| {
+            // Leader discovery can hit the local HTTP executor capacity limit
+            // before sending the mutation. The mutation transport separately
+            // reports possible delivery as MetadataMutationOutcomeUnknown.
+            if (input == .sql_sequence_mutate and err == error.ConcurrencyUnavailable)
+                return error.MetadataMutationNotApplied;
+            return err;
+        };
     }
 
     fn remoteCreateTable(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: antfly.public_api.tables.CreateTableRequest) !void {

@@ -210,11 +210,13 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
     try context.ensureActive();
     if (ddl.action == .drop and ddl.cascade and entry.value == .sequence)
         if (try beginRetirementIfNeeded(server, identity, context, allocators, request, cut.revision, receipt)) |outcome| return outcome;
-    const bytes = server.source.systemCatalog(a, private, .{ .sql_sequence_mutate = request }) catch null;
-    // A successful transport may still carry an exact known rejection.
-    // Every transport/decode/allocation/cancellation failure after entering
-    // mutation is ambiguous. Observe the SAME bound nonce once, within the
-    // original request budget; never prepare/re-propose or infer from names.
+    const bytes = server.source.systemCatalog(a, private, .{ .sql_sequence_mutate = request }) catch |err| switch (err) {
+        error.MetadataMutationNotApplied => return err,
+        else => null,
+    };
+    // A successful transport may still carry an exact known rejection. For
+    // an ambiguous outcome, observe the same nonce once within the request
+    // budget. The receipt identifies that operation even after a lost reply.
     var outcome = if (bytes) |value| recovery.decodeOutcome(a, value, request, cut.revision) else null;
     if (outcome == null) outcome = recovery.observe(server, identity, context, a, request, cut.revision);
     if (outcome) |known| {

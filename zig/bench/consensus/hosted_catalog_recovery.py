@@ -531,19 +531,24 @@ def observe_sql_catalog_operation(endpoint, receipt, timeout=25):
 
 
 def recover_sql_catalog_create(endpoint, receipt, deadline):
+    observations = Counter()
     while (remaining := deadline - time.monotonic()) > 0:
         try:
             recovered = observe_sql_catalog_operation(
                 endpoint, receipt, timeout=min(3, remaining)
             )
         except TimeoutError:
+            observations["unavailable"] += 1
             continue
-        if recovered["state"] == "committed":
+        state = recovered["state"]
+        if state == "committed":
             return recovered
-        assert recovered["state"] in ("unknown", "pending"), recovered
+        assert state in ("unknown", "pending"), state
+        observations[state] += 1
         time.sleep(min(0.5, max(0, deadline - time.monotonic())))
     raise AssertionError(
-        f"catalog CREATE outcome remained unknown for {receipt['name']}"
+        f"catalog CREATE outcome remained unknown for {receipt['name']} "
+        f"after receipt lookups: {dict(observations)}"
     )
 
 
@@ -572,6 +577,8 @@ def create_mixed_catalog_sequences(api, observer, names, ready):
             if not ddl_not_admitted(status, reply):
                 break
             outcomes["admission_retries"] += 1
+            if reply["code"] == "55P03":
+                outcomes["not_applied_retries"] += 1
             time.sleep(min(0.5, max(0, deadline - time.monotonic())))
         receipt = reply.get("catalog_receipt") or {}
         if status == 409 and receipt.get("state") == "unknown":
@@ -788,6 +795,7 @@ def measure_public_mixed_rows(
             "started_during_data": overlap,
             "committed_during_data": completed,
             "admission_retries": catalog_outcomes["admission_retries"],
+            "not_applied_retries": catalog_outcomes["not_applied_retries"],
             "dispatch_retries": catalog_outcomes["dispatch_retries"],
             "recovered_commit_receipts": catalog_outcomes["recovered_commit_receipts"],
         }

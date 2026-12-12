@@ -311,7 +311,8 @@ Add `--mixed-catalog-creates 32` to schedule 32 public SQL
 workload. All clients start at the same barrier. The data throughput clock
 stops when the data clients finish. The catalog report includes DDL latency,
 admission and dispatch retries, and how many statements started and committed
-during that data interval. If the catalog returns an uncertain receipt, the
+during that data interval. The admission retry count includes a separate
+count of replies that explicitly confirmed the statement was unapplied. If the catalog returns an uncertain receipt, the
 client observes its original recovery token through a second data voter.
 The lookup has its own 25-second budget and contributes to DDL latency.
 After the cold data check, the harness stops all metadata voters, reopens two
@@ -344,8 +345,22 @@ then timed out observing an uncertain DDL receipt on the writer. After moving
 receipt observation to a second voter, both QuePaxa runs passed at 338 and
 354 data ops/s. Each run confirmed all 32 creates during the data workload and
 verified them after cold recovery. Both Raft runs exhausted the lookup budget
-for an uncertain receipt. The 32-client runs provide no matched throughput
-result. [Per-trial results and executable digests](results/hosted-stack-catalog-load-2026-12-11-macos-arm64.jsonl)
+for an uncertain receipt.
+
+A diagnostic Raft run reproduced the failure and traced it to local
+concurrency saturation during metadata authority discovery, before the
+sequence mutation was sent. The client now receives a retryable SQL
+`55P03` for that definite non-admission. Errors after possible delivery
+still preserve the original recovery token.
+
+In two interleaved rerun pairs, QuePaxa completed both trials at 451.68 and
+452.20 data ops/s. One QuePaxa trial retried a `55P03` response and finished
+every catalog write. Raft completed the first trial at 326.10 data ops/s.
+All three passing trials confirmed 32 catalog creates during the timed data
+workload and verified them after a cold metadata restart. The second Raft
+trial still encountered an uncertain receipt, and all nine lookup attempts
+were unavailable. Only the first pair yielded a matched throughput comparison.
+[Per-trial results and executable digests](results/hosted-stack-catalog-load-2026-12-11-macos-arm64.jsonl)
 
 #### Earlier indexed and unindexed trials
 
