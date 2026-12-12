@@ -1859,3 +1859,40 @@ These results describe different ANN operating points. They cannot
 establish a ranking-preserving improvement, a cold-device speedup or the
 cost of a normal production rebuild. The membership overlap measures
 agreement with exhaustive cosine neighbors, not OfficeQA answer relevance.
+
+#### Scheduled cold-vector results
+
+Two rebuilds per setting ran in 1/4/4/1 order on the same 4-vCPU, 8-GiB
+Linux VM with a 300 read IOPS limit. The last of eight requests arrived
+at 4.011 s. The benchmark cleared HBC caches and verified the external
+payload was cold before each wave. All four warm repeats returned the
+same ordered IDs as their respective cold wave and issued zero device
+reads. All 64 queries returned 100 distinct, eligible members each.
+
+| Metric per eight-query wave | 1 bit | 4 bits |
+|---|---:|---:|
+| Exhaustive cosine recall@100 | 94.88% | 97.25% |
+| Exact reranks | 6,170 | 1,157 |
+| Cold wave | 27.65–27.78 s | 13.47–13.52 s |
+| Slowest cold search | 25.44–25.53 s | 13.15–13.21 s |
+| Device reads | 8,337–8,358 | 4,056–4,068 |
+| Device input | 63.93–64.34 MB | 127.75 MB |
+| Slowest warm search | 44.4–44.6 ms | 38.9–39.8 ms |
+| Tree preparation | 80.3–81.7 s | 162.5–165.6 s |
+
+Both four-bit runs passed the relative comparison. Device input nearly
+doubled and neither met the five-second goal. These fresh trees and the
+packed payload file differ from the retained DB generation. Compare arms
+within this experiment only. The trial used precomputed filter membership
+and did not time document projection, concurrent recovery or HTTP.
+
+#### Retained DB ordinal reuse
+
+With recovery paused during serving, the paired DB benchmark kept the
+one-bit tree, shared payload lookup, tenant filters and page projection.
+All 64 cold and warm results matched the ordered source oracle. In the
+single profiled request per cold wave, ordinal lookup took 3.20–3.60 s in
+the controls and 6.14–7.14 ms with reuse. Device reads fell from 4,957–4,984
+to 4,866–4,883. Wave time fell from 16.61–16.63 s to 16.20–16.31 s.
+Overlapping I/O means a reduction in one stage's elapsed time need not
+translate to an equal reduction for the whole wave.
