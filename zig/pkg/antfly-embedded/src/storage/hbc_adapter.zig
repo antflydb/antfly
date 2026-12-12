@@ -19958,6 +19958,7 @@ pub const HBCIndex = struct {
         /// Its immutable generation is pinned first and bandwidth is acquired
         /// only after routing, before candidate payloads are scanned.
         deferred_flat_bandwidth: bool = false,
+        ordered_flat_reads: bool = false,
         /// Tree routing interleaves selection and scoring. Reserve cumulative
         /// selected work progressively without changing that traversal order.
         progressive_tree_bandwidth: bool = false,
@@ -20367,7 +20368,10 @@ pub const HBCIndex = struct {
 
     /// Called only after exact selected-byte admission, while the transaction
     /// pins both the selected handles and their immutable backing mapping.
-    fn readSelectedInOrder(self: *HBCIndex, generation: *ExperimentalPostingReadGeneration, probes: []const vectorindex_search_types.FlatCentroidProbe, req: SearchRequest) !void {
+    pub fn readAdmittedFlatPostings(self: *HBCIndex, lease: *const SearchAdmissionLease, txn: anytype, probes: []const vectorindex_search_types.FlatCentroidProbe, req: SearchRequest) !void {
+        if (builtin.os.tag != .linux or !lease.ordered_flat_reads) return;
+        const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.PostingWalMutationStoreUnavailable;
+        if (lease.deferred_flat_bandwidth or lease.generation_identity != generation) return error.StalePublishedSnapshot;
         const root = experimentalPostingRootState(generation) orelse return;
         const dir = if (root.quantized_directory) |*q| q else return;
         const count = dir.pending.len;
@@ -20479,7 +20483,11 @@ pub const HBCIndex = struct {
         self.planAdjacentLeafReads(lease, generation, probes);
         lease.selected_scan_bytes = selected_bytes;
         try self.reserveSelectedScanBandwidth(lease, selected_bytes, req);
-        if (builtin.os.tag == .linux) try self.readSelectedInOrder(generation, probes, req);
+        if (builtin.os.tag == .linux) {
+            if (experimentalPostingRootState(generation)) |root| {
+                if (root.quantized_directory) |*dir| lease.ordered_flat_reads = dir.pending.len != 0;
+            }
+        }
         lease.deferred_flat_bandwidth = false;
     }
 

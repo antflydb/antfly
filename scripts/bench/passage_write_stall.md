@@ -2492,3 +2492,36 @@ acknowledged row before the old lease drains. The test then checks
 sequence coverage and tenant-filtered rankings in process and on reopen.
 The separate paused-open and restore tests exercise the public route
 and its consistency proof.
+
+#### Independent 4-bit scope check
+
+Capture a diagnostic with the refinement flag. Use the original
+member-to-document mapping, frozen question manifest and source rows.
+On the private host run
+
+```sh
+python3 scripts/bench/passage_scope_oracle.py --four-bit \
+  --shortlist-receipt CAPTURE MANIFEST MEMBERS.tsv QUESTIONS.json DOCUMENTS
+```
+
+This takes the expected shortlist sizes from each query's full rerank
+profile. Reusing 1-bit counts would reject the rebuilt workload. It
+rejects duplicate or missing candidates, checks the source vectors,
+tenant and predicate, and recomputes cosine ordering on the recorded
+shortlist. Compare the resulting digests with every timed wave.
+Exhaustive recall is a separate measurement.
+
+All eight source orderings matched the captured 4-bit DB results on
+1,157 candidate visits (1,127 distinct members). Overlap with exhaustive
+top 100 was 100, 100, 97, 96, 99, 97, 96 and 93. The opt-in Linux
+planner at `6c073ebe01` matched those digests on all 72 cold and warm
+responses across four eight-caller runs and four single-caller runs.
+No warm trial issued device reads. Without extra projection or filter
+preparation, the two eight-caller waves took 7.200–7.205 s versus
+10.709–11.400 s and 2,165–2,171 reads versus 3,216–3,427. A single
+caller took 3.405–3.406 s versus 5.104–5.115 s and 1,033–1,038 reads
+versus 1,546–1,548. Ordered reads increased traffic by about 5 MB for
+eight callers and 10 MB for one. This revision included ordered I/O
+in the scan admission clock. Its admission duration does not establish
+queue contention. Later builds charge this work to native leaf lookup
+and restrict it to the initial scoring frontier.

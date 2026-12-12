@@ -110,7 +110,22 @@ def build(plan, questions, members, source_files, packed, k=100):
     return digests
 
 
-def captured_plan(manifest, receipt):
+def four_bit_capture(manifest, receipt):
+    """Use measured rerank counts for the rebuilt index, retaining the frozen vectors."""
+    from passage_refinement_plan import plan, rankings
+
+    lines = receipt.read_text().splitlines()
+    ranked = rankings(lines)
+    _, counts = plan(lines)
+    if [q["ordinal"] for q in manifest] != list(range(8)):
+        raise ValueError("expected the frozen eight-query manifest")
+    rebuilt = [dict(q, candidates=counts[q["ordinal"]]["reranked"]) for q in manifest]
+    return captured_plan(rebuilt, receipt, strict=True), {
+        str(i): ranked[i, "false"][0] for i in range(8)
+    }
+
+
+def captured_plan(manifest, receipt, *, strict=False):
     ids = {q["ordinal"]: set() for q in manifest}
     if len(ids) != len(manifest) or not ids:
         raise ValueError("empty or duplicate manifest ordinal")
@@ -130,6 +145,11 @@ def captured_plan(manifest, receipt):
                     or any(type(i) is not int or not 0 <= i < 2**64 for i in batch)
                 ):
                     raise ValueError("invalid shortlist member")
+                if strict and (
+                    len(set(batch)) != len(batch)
+                    or not ids[int(match[1])].isdisjoint(batch)
+                ):
+                    raise ValueError("duplicate four-bit shortlist position")
                 ids[int(match[1])].update(batch)
             if line.strip() == "1 passed; 0 skipped; 0 failed; 0 leaked.":
                 success = True
@@ -137,11 +157,11 @@ def captured_plan(manifest, receipt):
         raise ValueError("incomplete shortlist capture")
     return {
         "queries": [
-            dict(
-                ordinal=q["ordinal"],
-                vector=q["vector"],
-                rows=[{"id": i} for i in sorted(ids[q["ordinal"]])],
-            )
+            {
+                "ordinal": q["ordinal"],
+                "vector": q["vector"],
+                "rows": [{"id": i} for i in sorted(ids[q["ordinal"]])],
+            }
             for q in manifest
         ]
     }
@@ -161,6 +181,11 @@ if __name__ == "__main__":
         type=Path,
         help="untimed Zig candidate capture for a frozen serving manifest",
     )
+    parser.add_argument(
+        "--four-bit",
+        action="store_true",
+        help="require full four-bit profile counts and verify ordered projected results",
+    )
     for arg in ("member_docs", "questions", "source_directory"):
         parser.add_argument(arg, type=Path)
     args = parser.parse_args()
@@ -175,7 +200,15 @@ if __name__ == "__main__":
     ]
     plan = json.loads(args.plan.read_text())
     files = sorted(args.source_directory.glob("*.jsonl"))
-    if args.shortlist_receipt:
+    if args.four_bit:
+        if not args.shortlist_receipt:
+            parser.error("--four-bit requires --shortlist-receipt")
+        capture, actual = four_bit_capture(plan, args.shortlist_receipt)
+        result = build(capture, questions, members, files, None)
+        if result != actual:
+            failures = sorted(i for i in actual if result.get(i) != actual[i])
+            raise ValueError(f"four-bit source ranking mismatch at ordinals {failures}")
+    elif args.shortlist_receipt:
         result = build(
             captured_plan(plan, args.shortlist_receipt), questions, members, files, None
         )

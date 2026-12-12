@@ -2834,6 +2834,7 @@ fn searchProfiledRequestAttempt(
     // the compact generation-owned centroid directory. Once the immutable
     // frontier is known, the adapter sums its authenticated per-posting costs
     // and obtains scan bandwidth before any candidate payload is touched.
+    var ordered_lookup_ns: u64 = 0;
     var prepared_flat_selection: ?spfresh_index.FlatCentroidSelection = null;
     const use_flat_routing = spfresh_index.usesFlatCentroidDirectoryAtCount(&self.config, published_snapshot.active_count);
     if (use_flat_routing) {
@@ -2868,6 +2869,23 @@ fn searchProfiledRequestAttempt(
             if (comptime @hasDecl(Index, "noteSearchAdmissionProfile")) {
                 self.noteSearchAdmissionProfile(&search_admission, &profile);
             }
+            // Cold reads are storage work. Exclude them from admission and
+            // setup, and never prefetch the missing-posting slack or future
+            // adaptive probe waves. Ordinary scoring owns any later reads.
+            if (comptime @hasDecl(Index, "readAdmittedFlatPostings")) {
+                if (search_admission.ordered_flat_reads) {
+                    const frontier = prepared_flat_selection.?.probes;
+                    const initial = if (self.config.flat_centroid_probe_count != 0)
+                        @min(search_width_usize, self.config.flat_centroid_probe_count)
+                    else
+                        search_width_usize;
+                    const limit = if (exhaustive_coverage) frontier.len else @min(initial, frontier.len);
+                    const lookup_start = now_fn_u64();
+                    try self.readAdmittedFlatPostings(&search_admission, &txn, frontier[0..limit], req);
+                    ordered_lookup_ns = elapsed_fn_u64(lookup_start);
+                    profile.native_leaf_lookup_ns += ordered_lookup_ns;
+                }
+            }
         }
     }
 
@@ -2887,7 +2905,7 @@ fn searchProfiledRequestAttempt(
     else
         try search_results.ApproxSearchResults.initCapacity(self.alloc, req.k, candidate_limit, candidate_limit);
     errdefer approx_results.deinit();
-    profile.setup_ns += elapsed_fn_u64(setup_start);
+    profile.setup_ns += elapsed_fn_u64(setup_start) -| ordered_lookup_ns;
 
     if (use_flat_routing) {
         const configured_probe_count = if (self.config.flat_centroid_probe_count != 0)
