@@ -1332,13 +1332,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 capture.decision = 0;
                 const assignment = (try projection.workAssignment(group)) orelse return;
                 if (assignment.generation > index) return error.InvalidShardWorkClaim;
-                const entry = (try self.peer.log.next(self.peer.alloc, assignment.generation - 1)) orelse return error.InvalidShardWorkClaim;
-                defer entry.content.deinit(self.peer.alloc);
-                if (entry.disposition != .execute or entry.slot.configuration != assignment.configuration or
-                    !std.mem.eql(u8, entry.content.bytes(), &assignment.claim.encode()))
-                    return error.InvalidShardWorkClaim;
+                const decision = (try self.peer.log.executedCommand(assignment.generation, &assignment.claim.encode())) orelse return error.InvalidShardWorkClaim;
+                if (decision.epoch != assignment.configuration) return error.InvalidShardWorkClaim;
                 capture.assignment = assignment;
-                capture.decision = entry.value;
+                capture.decision = decision.value;
             }
         };
 

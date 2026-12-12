@@ -1045,8 +1045,9 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 try std.testing.expectError(error.FileNotFound, dir.dir.access(std.testing.io, "lost-successor-83", .{}));
             }
         }
-        const second_replica = try Replica.open(&table_host, &peer_routes, options);
-        defer second_replica.deinit();
+        var second_replica = try Replica.open(&table_host, &peer_routes, options);
+        var second_serving = true;
+        defer if (second_serving) second_replica.deinit();
         try std.testing.expectError(error.ReplicaAlreadyOpen, Replica.open(&table_host, &peer_routes, options));
         try std.testing.expectError(error.LsmRootWriterAlreadyOpen, app.raft.storage.WalReplicaState.init(a, second_layout, .{}));
         var recipient = app.public_api.ProvisionedTableWriteSource.initWithBackendRuntime(root, catalog, null);
@@ -1300,6 +1301,32 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try projection.applyBatch(second_cfg.group, entry.index, payload);
             try std.testing.expectEqual(@as(u64, 3), try second_replica.appliedIndex());
         } else {
+            // The restart above replays the deliberately incomplete native
+            // apply. Compact only after both projections reach that cut.
+            second_replica.deinit();
+            second_serving = false;
+            {
+                var worker = std.Io.Threaded.init(a, .{ .stack_size = 32 * 1024 * 1024 });
+                defer worker.deinit();
+                const io = worker.io();
+                var compaction = try io.concurrent(Replica.compactOffline, .{ &table_host, options });
+                try compaction.await(io);
+                const voter_wal = @import("quepaxa/voter_wal.zig");
+                const replica_dir = try std.Io.Dir.cwd().openDir(io, options.root, .{});
+                defer replica_dir.close(io);
+                const selected = (try voter_wal.Generation.read(io, replica_dir)) orelse return error.MissingVoterWalGeneration;
+                try std.testing.expectEqual(@as(u64, 4), selected.snapshot.index);
+                const generation_dir = try selected.openDir(io, replica_dir);
+                defer generation_dir.close(io);
+                const parked = "snapshot-parked";
+                try std.Io.Dir.renamePreserve(generation_dir, voter_wal.snapshot_name, generation_dir, parked, io);
+                try std.testing.expectError(error.FileNotFound, Replica.open(&table_host, &peer_routes, options));
+                try std.testing.expectError(error.ReadUnavailable, table_host.readSafetyBarrier().waitReadSafe(second_cfg.group, "missing-compaction-snapshot"));
+                try std.Io.Dir.renamePreserve(generation_dir, parked, generation_dir, voter_wal.snapshot_name, io);
+            }
+            second_replica = try Replica.open(&table_host, &peer_routes, options);
+            second_serving = true;
+            try std.testing.expectEqual(@as(u64, 4), second_replica.log.compacted_snapshot.?.index);
             try second_replica.startFollowing();
             const suspended = try second_replica.mount.acquireWork(.none);
             try std.testing.expectEqual(@as(u64, 3), suspended.generation);

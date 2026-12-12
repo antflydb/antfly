@@ -1091,13 +1091,25 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return hash;
         }
 
+        pub const CommittedPosition = struct { epoch: u64, value: u256 };
+
         /// Return the original position and digest of a retained decision.
         /// A snapshot anchor has a prefix hash but no local decision record.
-        pub fn committedPosition(self: *const Self, index: u64) !struct { epoch: u64, value: u256 } {
+        pub fn committedPosition(self: *const Self, index: u64) !CommittedPosition {
             try self.checkReady();
             if (index <= self.baseIndex()) return error.SnapshotRequired;
             if (index > self.committed) return error.AppliedIndexAheadOfLog;
             return .{ .epoch = self.originalEpoch(index), .value = self.decisions.get(index).? };
+        }
+
+        /// Verify exact command bytes supplied by a projection against the
+        /// original executing decision, including after payload compaction.
+        pub fn executedCommand(self: *const Self, index: u64, bytes: []const u8) !?CommittedPosition {
+            const position = try self.committedPosition(index);
+            const payload = self.payloads.get(position.value).?;
+            if (payload.successor_epoch != 0 or self.first_requests.get(payload.request) != @as(?u64, index) or
+                digest(payload.request, bytes) != position.value) return null;
+            return position;
         }
 
         /// Walk a retained, committed prefix without reading the commands.

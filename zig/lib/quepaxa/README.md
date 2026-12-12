@@ -119,9 +119,17 @@ command at the snapshot cut, unresolved recorder transitions, and payloads
 already retained for other voters. An authenticated completion record covers
 every staged frame. Recovery checks the committed cut and requires a durable
 application checkpoint before accepting new votes. Old slots retain their
-decisions and reject delayed proposals. The
-host still needs atomic publication of the WAL and application image and a
-catch-up path for followers that need pruned bytes.
+decisions and reject delayed proposals. Shard work ownership verifies the
+projection's claim against its original decision digest, request, and epoch.
+That check survives compaction of the claim's payload.
+
+The data host can stage and verify a WAL and native snapshot for an offline
+single voter under its replica-root lock. It syncs both before replacing the
+generation pointer. Restart verifies the selected generation and its application
+checkpoint before publishing the peer and table routes. Startup fails closed
+when the selected generation is incomplete or missing. Multi-voter compaction
+still needs snapshot catch-up for lagging peers and support for retiring and
+reclaiming published WAL generations.
 
 ## Peer transport and application
 

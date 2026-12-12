@@ -323,6 +323,14 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     });
     quepaxa_wal_test.addImport("wal", wal_bench_wal_mod);
     quepaxa_wal_test.addImport("quepaxa", quepaxa_mod);
+    const voter_wal_mod = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/quepaxa/voter_wal.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    voter_wal_mod.addImport("antfly_runtime_fs", antfly_imports.runtime_fs);
+    voter_wal_mod.addImport("quepaxa", quepaxa_mod);
+    quepaxa_wal_test.addImport("quepaxa_voter_wal", voter_wal_mod);
     const run_quepaxa_wal_test = b.addRunArtifact(b.addTest(.{
         .root_module = quepaxa_wal_test,
         .filters = &.{"QuePaxa "},

@@ -150,6 +150,99 @@ test "QuePaxa compacted voter WAL preserves records across modeled power loss" {
     try std.testing.expectEqual(@as(?u64, 2), try voter.receipt(2, unsettled));
 }
 
+test "QuePaxa voter WAL publication selects a complete generation" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Generation = @import("quepaxa_voter_wal").Generation;
+    const voter_wal = @import("quepaxa_voter_wal");
+    const Log = qp.ReplicaLog(3, WAL);
+    const config: Log.Config = .{ .group = 7, .node = 1, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(root);
+    const original = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{root}, 0);
+    defer a.free(original);
+    const value = Log.digest(1, "before publication");
+    const next = Log.digest(2, "after publication");
+    var selected: Generation = undefined;
+    const key: [32]u8 = @splat(3);
+    {
+        var source_wal = try WAL.open(original, .{ .backend = .lsm });
+        defer source_wal.close();
+        var source = try Log.create(a, &source_wal, config);
+        defer source.deinit();
+        try source.catchUp(2, try source.slot(1), value, 1, "before publication");
+        const cut: qp.membership.Anchor = .{ .index = 1, .hash = try source.prefixHash(1) };
+        selected = try Generation.stage(io, tmp.dir, cut, cut);
+        const path = try selected.walPath(a, root);
+        defer a.free(path);
+        var candidate = try WAL.open(path, .{ .backend = .lsm });
+        defer candidate.close();
+        try std.testing.expectEqual(cut, try source.writeCompactedVoter(a, &candidate, .{ .snapshot = cut, .key = key }));
+        try std.testing.expectError(error.FileNotFound, selected.publish(io, tmp.dir));
+        try std.testing.expectEqual(@as(?Generation, null), try Generation.read(io, tmp.dir));
+    }
+    {
+        const generation_dir = try selected.openDir(io, tmp.dir);
+        defer generation_dir.close(io);
+        // The data host separately authenticates the native snapshot package.
+        const snapshot = try generation_dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true });
+        defer snapshot.close(io);
+        try snapshot.writeStreamingAll(io, "test snapshot");
+        try snapshot.sync(io);
+        try selected.publish(io, tmp.dir);
+    }
+    const reopened = (try Generation.read(io, tmp.dir)).?;
+    try std.testing.expectEqualDeep(selected, reopened);
+    const path = try reopened.walPath(a, root);
+    defer a.free(path);
+    {
+        var candidate = try WAL.open(path, .{ .backend = .lsm });
+        defer candidate.close();
+        var voter = try Log.recoverCompactedVoter(a, &candidate, config, reopened.cut, .{ .snapshot = reopened.snapshot, .key = key });
+        defer voter.deinit();
+        try voter.confirmCompactedApplication(reopened.snapshot);
+        try voter.catchUp(2, try voter.slot(2), next, 2, "after publication");
+    }
+    const successor = published: {
+        const replacement = try Generation.stage(io, tmp.dir, reopened.cut, reopened.snapshot);
+        try std.testing.expectError(error.FileNotFound, replacement.publish(io, tmp.dir));
+        try std.testing.expectEqualDeep(reopened, (try Generation.read(io, tmp.dir)).?);
+        var candidate = try WAL.open(path, .{ .backend = .lsm });
+        defer candidate.close();
+        var voter = try Log.recoverCompactedVoter(a, &candidate, config, reopened.cut, .{ .snapshot = reopened.snapshot, .key = key });
+        defer voter.deinit();
+        try std.testing.expectEqual(@as(?u64, 2), try voter.receipt(2, next));
+        try voter.confirmCompactedApplication(reopened.snapshot);
+        const later_cut: qp.membership.Anchor = .{ .index = 2, .hash = try voter.prefixHash(2) };
+        const later = try Generation.stage(io, tmp.dir, later_cut, later_cut);
+        const later_path = try later.walPath(a, root);
+        defer a.free(later_path);
+        {
+            var output = try WAL.open(later_path, .{ .backend = .lsm });
+            defer output.close();
+            try std.testing.expectEqual(later_cut, try voter.writeCompactedVoter(a, &output, .{ .snapshot = later_cut, .key = key }));
+        }
+        const dir = try later.openDir(io, tmp.dir);
+        defer dir.close(io);
+        const snapshot = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true });
+        defer snapshot.close(io);
+        try snapshot.writeStreamingAll(io, "later test snapshot");
+        try snapshot.sync(io);
+        try later.publish(io, tmp.dir);
+        break :published later;
+    };
+
+    try std.testing.expectEqualDeep(successor, (try Generation.read(io, tmp.dir)).?);
+    try tmp.dir.deleteTree(io, &successor.name());
+    const unavailable = (try Generation.read(io, tmp.dir)).?;
+    try std.testing.expectError(error.FileNotFound, unavailable.openDir(io, tmp.dir));
+    try tmp.dir.access(io, voter_wal.wal_name, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = voter_wal.selected_name, .data = "incomplete pointer" });
+    try std.testing.expectError(error.InvalidVoterWalGeneration, Generation.read(io, tmp.dir));
+}
+
 test "QuePaxa persists payload and initial consensus transition together" {
     const a = std.testing.allocator;
     const Log = qp.ReplicaLog(3, WAL);

@@ -31,6 +31,7 @@ const table = @import("quepaxa_table.zig");
 const TableApply = @import("runtime.zig").RaftTableApplyStateMachine;
 const Checkpoint = quepaxa.CheckpointedApply;
 const committedEntry = @import("../quepaxa/apply.zig").committedEntry;
+const voter_wal = @import("../quepaxa/voter_wal.zig");
 const linked_storage = @import("storage_source_options").control_only;
 
 pub const Router = quepaxa.Router(qp.wire);
@@ -224,6 +225,60 @@ pub fn Replica(comptime voters: usize) type {
             errdefer self.deinit();
             try self.publishServing(router);
             return self;
+        }
+
+        /// Rewrite an offline voter while holding the root lock. Reopen the
+        /// voter through normal startup even if publication returns an error.
+        pub fn compactOffline(host: *table.TableHost, options: Options) !void {
+            if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
+            // Multi-voter groups must be able to install a snapshot when a
+            // follower is missing entries that this rewrite can prune.
+            if (comptime voters != 1) return error.SnapshotCatchUpRequired;
+            if (options.mode != .recover or options.projection.no_sync)
+                return error.DurableCompactionRequired;
+            const self = try openReplica(host, options, null);
+            defer self.deinit();
+            const a = self.alloc;
+            const io = self.genesis.io;
+            const root = self.genesis.dir;
+            const cut: qp.membership.Anchor = .{ .index = self.log.committed, .hash = self.log.prefix_hash };
+            const applied = try self.checkpoint.appliedIndex(self.log.config.group);
+            if (applied == 0) return error.ApplicationSnapshotUnavailable;
+            const pin = try self.checkpoint.pinNativeSnapshot(a, &self.log, applied, staged_snapshot_limit);
+            defer pin.deinit();
+            const anchor: qp.membership.Anchor = .{ .index = pin.cut.index, .hash = pin.cut.prefix };
+            const generation = try voter_wal.Generation.stage(io, root, cut, anchor);
+            var publishing = false;
+            errdefer if (!publishing) root.deleteTree(io, &generation.name()) catch {};
+            const dir = try generation.openDir(io, root);
+            defer dir.close(io);
+            const key = self.peer.config.key;
+            {
+                const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .exclusive = true, .read = true });
+                defer file.close(io);
+                try pin.writeFile(io, file, key, staged_snapshot_limit);
+                try file.sync(io);
+            }
+            const path = try generation.walPath(a, options.root);
+            defer a.free(path);
+            const compaction = Peer.archiveCompaction(anchor, key);
+            {
+                var journal = try wal.WAL.open(path, wal.WalOptions{ .backend = .lsm });
+                defer journal.close();
+                const written = try self.log.writeCompactedVoter(a, &journal, compaction);
+                if (!std.meta.eql(written, cut)) return error.WrongPredecessorHistory;
+                try journal.sync(true);
+            }
+            {
+                var journal = try wal.WAL.open(path, wal.WalOptions{ .backend = .lsm, .read_only = true });
+                defer journal.close();
+                var log = try Log.recoverCompactedVoter(a, &journal, self.log.config, cut, compaction);
+                defer log.deinit();
+                try verifyVoterSnapshot(a, io, dir, &log, generation, key);
+                try self.checkpoint.confirmCompactedVoting(&log);
+            }
+            publishing = true;
+            try generation.publish(io, root);
         }
 
         /// Use a separate epoch directory and storage projection. Its local
@@ -445,15 +500,28 @@ pub fn Replica(comptime voters: usize) type {
                     input.application_snapshot == null and !try self.hasStagedSnapshot())
                     return error.IncompleteHandoff;
             }
-            const wal_path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{options.root}, 0);
+            const generation = try voter_wal.Generation.read(io, self.genesis.dir);
+            if (generation != null and self.genesis.pending) return error.InvalidReplicaEnrollment;
+            const generation_dir = if (generation) |selected| try selected.openDir(io, self.genesis.dir) else null;
+            defer if (generation_dir) |dir| dir.close(io);
+            if (generation_dir) |dir| {
+                const existing_wal = try dir.openDir(io, voter_wal.wal_name, .{ .follow_symlinks = false });
+                existing_wal.close(io);
+            }
+            const wal_path = if (generation) |selected|
+                try selected.walPath(a, options.root)
+            else
+                try std.fmt.allocPrintSentinel(a, "{s}/wal", .{options.root}, 0);
             defer a.free(wal_path);
             self.journal = try wal.WAL.open(wal_path.ptr, wal.WalOptions{ .backend = .lsm });
             errdefer self.journal.close();
-            const compacted = if (successor) |input|
+            const compacted = if (generation != null) null else if (successor) |input|
                 try self.selectCompactedSuccessor(input, config, peer_config, admitted)
             else
                 null;
-            if (compacted) |compaction| {
+            if (generation) |selected| {
+                self.log = try Log.recoverCompactedVoter(a, &self.journal, config, selected.cut, Peer.archiveCompaction(selected.snapshot, peer_config.key));
+            } else if (compacted) |compaction| {
                 const input = successor.?;
                 const plan = ready_cut.?.plan_digest;
                 self.log = Log.recoverCompactedSuccessor(a, &self.journal, config, plan, compaction) catch |err| recover: {
@@ -475,6 +543,8 @@ pub fn Replica(comptime voters: usize) type {
                 };
             }
             errdefer self.log.deinit();
+            if (generation) |selected|
+                try verifyVoterSnapshot(a, io, generation_dir.?, &self.log, selected, peer_config.key);
             if (ready_cut) |ready| try self.log.requirePredecessorPlan(a, ready.plan_digest);
             if (successor) |input| if (input.retained) |prior| {
                 if (!prior.application_quiesced or prior.mount.apply != options.apply)
@@ -543,7 +613,7 @@ pub fn Replica(comptime voters: usize) type {
                 if (try self.checkpoint.appliedIndex(config.group) < cut) return error.ApplyBudgetExhausted;
                 try self.validateProjection(options.projection);
             }
-            if (compacted != null) try self.checkpoint.confirmCompactedVoting(&self.log);
+            if (compacted != null or generation != null) try self.checkpoint.confirmCompactedVoting(&self.log);
             try self.genesis.finish(&self.log, &self.checkpoint);
             if (admission_dir) |dir| {
                 const file = try dir.createFile(io, marker, .{ .truncate = false });
@@ -578,6 +648,19 @@ pub fn Replica(comptime voters: usize) type {
             self.application_quiesced = false;
             self.successor_checkpoint = if (ready_cut) |cut| .{ .cut = cut, .member = authority.local_root } else null;
             return self;
+        }
+
+        fn verifyVoterSnapshot(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, log: *Log, generation: voter_wal.Generation, key: [32]u8) !void {
+            const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
+            defer file.close(io);
+            const length = try file.length(io);
+            if (length > staged_snapshot_limit) return error.SnapshotTooLarge;
+            const bytes = try a.alloc(u8, @intCast(length));
+            defer a.free(bytes);
+            if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.InvalidApplicationSnapshot;
+            const image = try Checkpoint.checkedNativeSnapshot(log, bytes, key, staged_snapshot_limit, generation.cut.index);
+            const anchor: qp.membership.Anchor = .{ .index = image.cut.index, .hash = image.cut.prefix };
+            if (!std.meta.eql(anchor, generation.snapshot)) return error.WrongApplicationHistory;
         }
 
         fn selectCompactedSuccessor(self: *Self, input: Successor, config: Log.Config, peer: Peer.Config, admitted: bool) !?Log.Compaction {

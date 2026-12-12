@@ -1213,6 +1213,7 @@ test "snapshot-compacted history authenticates receipts and retains replay after
     try std.testing.expectEqual(.duplicate, duplicate.disposition);
     try std.testing.expectEqual(2, duplicate.first_index);
     try std.testing.expectEqualStrings("repeat in the suffix", duplicate.content.bytes());
+    try std.testing.expect((try reopened.executedCommand(duplicate.slot.index, duplicate.content.bytes())) == null);
     const epoch_boundary = (try reopened.next(a, 2)).?;
     defer epoch_boundary.content.deinit(a);
     try std.testing.expectEqual(1, epoch_boundary.slot.configuration);
@@ -1294,6 +1295,10 @@ test "compacting an ordered voter preserves receipts and unresolved recorder sta
     try std.testing.expectEqual(@as(?u64, 1), try recovered.receipt(1, pruned));
     try std.testing.expectEqual(try Fingerprint.hash(command), try recovered.requestFingerprint(a, pruned, Fingerprint.hash));
     try std.testing.expectError(error.SnapshotRequired, recovered.fetch(a, pruned));
+    const executed = (try recovered.executedCommand(1, command)).?;
+    try std.testing.expectEqual(pruned, executed.value);
+    try std.testing.expectEqual(config.epoch, executed.epoch);
+    try std.testing.expect((try recovered.executedCommand(1, "changed command")) == null);
     var delayed = vote;
     delayed.slot = try recovered.slot(2);
     try std.testing.expectError(error.HistoricalSlot, recovered.record(delayed));
