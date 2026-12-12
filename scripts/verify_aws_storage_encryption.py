@@ -204,6 +204,257 @@ S3_KMS_ALGORITHMS = {"aws:kms", "aws:kms:dsse"}
 KMS_KEY_ARN = re.compile(r"arn:[^:]+:kms:[^:]+:[0-9]{12}:key/[^/\s]+")
 
 
+def complete_aws_listing(report, *fields):
+    if not isinstance(report, dict) or any(
+        report.get(name) for name in ("NextToken", "nextToken", "IsTruncated")
+    ):
+        raise VerificationError("incomplete AWS inventory listing")
+    present = [field for field in fields if field in report]
+    if len(present) != 1 or not isinstance(report[present[0]], list):
+        raise VerificationError("invalid AWS inventory listing")
+    return report[present[0]]
+
+
+def ebs_inventory_entries(rows, kind, id_field, key_field, associated_keys):
+    if not isinstance(rows, list):
+        raise VerificationError("expected an EBS inventory array")
+    entries = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise VerificationError("invalid EBS inventory entry")
+        identity, key = row[id_field], row[key_field]
+        associated = associated_keys(row)
+        if (
+            not isinstance(identity, str)
+            or not re.fullmatch(rf"{kind}-(?:[0-9a-f]{{8}}|[0-9a-f]{{17}})", identity)
+            or identity in entries
+            or (
+                key is not None
+                and (not isinstance(key, str) or not KMS_KEY_ARN.fullmatch(key))
+            )
+            or not isinstance(associated, list)
+            or any(
+                not isinstance(item, str) or not KMS_KEY_ARN.fullmatch(item)
+                for item in associated
+            )
+            or len(set(associated)) != len(associated)
+            or key in associated
+            or (associated and key is None)
+        ):
+            raise VerificationError("invalid or duplicate EBS resource or KMS key")
+        entries[identity] = (key, tuple(sorted(associated)))
+    return entries
+
+
+def ebs_retirement_inventory(raw, account, region):
+    document = json.loads(raw, object_pairs_hook=unique_fields)
+    if (
+        not isinstance(document, dict)
+        or document.keys()
+        != {"version", "account_id", "region", "volumes", "snapshots"}
+        or type(document["version"]) is not int
+        or document["version"] != 1
+        or (document["account_id"], document["region"]) != (account, region)
+    ):
+        raise VerificationError(
+            "expected a version 1 EBS inventory for the exact account and Region"
+        )
+
+    def rows(group, id_field, extra=()):
+        entries = document[group]
+        required = {id_field, "kms_key_arn"}
+        if not isinstance(entries, list) or any(
+            not isinstance(row, dict)
+            or not required <= row.keys() <= required.union(extra)
+            for row in entries
+        ):
+            raise VerificationError("invalid EBS retirement inventory entries")
+        return entries
+
+    return (
+        ebs_inventory_entries(
+            rows("volumes", "volume_id"),
+            "vol",
+            "volume_id",
+            "kms_key_arn",
+            lambda _: [],
+        ),
+        ebs_inventory_entries(
+            rows("snapshots", "snapshot_id", ("associated_kms_key_arns",)),
+            "snap",
+            "snapshot_id",
+            "kms_key_arn",
+            lambda row: row.get("associated_kms_key_arns", []),
+        ),
+    )
+
+
+def ebs_default_key(request, account, region):
+    configured = request("ec2", "get-ebs-default-kms-key-id")["KmsKeyId"]
+    if configured == "alias/aws/ebs":
+        # Describing a reserved alias directly can provision its AWS managed key.
+        aliases = complete_aws_listing(request("kms", "list-aliases"), "Aliases")
+        matches = [entry for entry in aliases if entry["AliasName"] == configured]
+        if len(matches) != 1:
+            raise VerificationError(
+                "could not resolve the AWS-managed EBS default key alias"
+            )
+        alias = matches[0]
+        arn = alias["AliasArn"].split(":", 5)
+        if (
+            len(arn) != 6
+            or arn[0] != "arn"
+            or arn[2:] != ["kms", region, account, configured]
+        ):
+            raise VerificationError("EBS default key alias is outside the audit scope")
+        target = alias.get("TargetKeyId")
+        if target is None:
+            return configured, None
+        if not isinstance(target, str) or not re.fullmatch(r"[0-9a-f-]+", target):
+            raise VerificationError("invalid AWS-managed EBS default key ID")
+        configured = ":".join(arn[:5]) + ":key/" + target
+        return alias["AliasArn"], configured
+    if not isinstance(configured, str) or not KMS_KEY_ARN.fullmatch(configured):
+        raise VerificationError("expected the immutable EBS default key ARN")
+    return configured, configured
+
+
+def verify_ebs_retirement(request, args):
+    if not re.fullmatch(r"[0-9]{12}", args.account_id) or any(
+        not KMS_KEY_ARN.fullmatch(key) for key in args.retiring_key
+    ):
+        raise VerificationError(
+            "expected a 12-digit account ID and immutable retiring KMS key ARNs"
+        )
+
+    observed = recovery_generation(Path(args.inventory).absolute())
+    raw = observed[0].read_bytes()
+    expected = ebs_retirement_inventory(raw, args.account_id, args.region)
+    retiring = set(args.retiring_key)
+    identity = request("sts", "get-caller-identity")
+    if (
+        identity["Account"] != args.account_id
+        or not identity["Arn"]
+        or not identity["UserId"]
+    ):
+        raise VerificationError(
+            "audit credentials do not match the expected AWS account"
+        )
+
+    def snapshot():
+        def live_rows(report, field, states, owner=None):
+            for row in complete_aws_listing(report, field):
+                if (
+                    row["State"] not in states
+                    or (owner is not None and row["OwnerId"] != owner)
+                    or type(row["Encrypted"]) is not bool
+                    or row["Encrypted"] != bool(row.get("KmsKeyId"))
+                ):
+                    raise VerificationError(
+                        "EBS resource state, owner or encryption metadata is unverified"
+                    )
+                yield {**row, "KmsKeyId": row.get("KmsKeyId")}
+
+        volumes = ebs_inventory_entries(
+            list(
+                live_rows(
+                    request("ec2", "describe-volumes", "--include-managed-resources"),
+                    "Volumes",
+                    {"available", "in-use"},
+                )
+            ),
+            "vol",
+            "VolumeId",
+            "KmsKeyId",
+            lambda _: [],
+        )
+        snapshots = ebs_inventory_entries(
+            list(
+                live_rows(
+                    request(
+                        "ec2", "describe-snapshots", "--owner-ids", args.account_id
+                    ),
+                    "Snapshots",
+                    {"completed"},
+                    args.account_id,
+                )
+            ),
+            "snap",
+            "SnapshotId",
+            "KmsKeyId",
+            lambda row: [
+                entry["KmsKeyId"] for entry in row.get("AssociatedKmsKeys", [])
+            ],
+        )
+        recycled_snapshots = complete_aws_listing(
+            request("ec2", "list-snapshots-in-recycle-bin"),
+            "Snapshots",
+            "SnapshotRecycleBinInfo",
+        )
+        recycled_volumes = complete_aws_listing(
+            request("ec2", "list-volumes-in-recycle-bin"), "Volumes"
+        )
+        if recycled_snapshots or recycled_volumes:
+            raise VerificationError(
+                "EBS Recycle Bin contains retained resources with unverified keys"
+            )
+        return (
+            volumes,
+            snapshots,
+            ebs_default_key(request, args.account_id, args.region),
+        )
+
+    volumes, snapshots, default = snapshot()
+    if (volumes, snapshots) != expected:
+        raise VerificationError(
+            "EBS inventory differs from observed volumes or snapshots"
+        )
+    if snapshot() != (volumes, snapshots, default):
+        raise VerificationError(
+            "EBS resources or the default key changed during verification"
+        )
+    confirmed = request("sts", "get-caller-identity")
+    if any(
+        confirmed[field] != identity[field] for field in ("Account", "Arn", "UserId")
+    ) or not current_generations([observed]):
+        raise VerificationError(
+            "EBS inventory or audit identity changed during verification"
+        )
+
+    def report(entries, id_field):
+        return [
+            {
+                id_field: resource_id,
+                "kms_key_arn": key,
+                "associated_kms_key_arns": list(associated),
+                "required_retiring_keys": sorted(
+                    retiring.intersection((key, *associated))
+                ),
+            }
+            for resource_id, (key, associated) in sorted(entries.items())
+        ]
+
+    volume_report = report(volumes, "volume_id")
+    snapshot_report = report(snapshots, "snapshot_id")
+    default_in_use = default[1] in retiring
+    in_use = default_in_use or any(
+        entry["required_retiring_keys"] for entry in (*volume_report, *snapshot_report)
+    )
+    return {
+        "status": "retirement_dependency" if in_use else "verified_clear",
+        "account_id": args.account_id,
+        "region": args.region,
+        "audit_principal": identity["Arn"],
+        "inventory_sha256": hashlib.sha256(raw).hexdigest(),
+        "retiring_keys": sorted(retiring),
+        "ebs_default_key_reference": default[0],
+        "ebs_default_kms_key_arn": default[1],
+        "ebs_default_uses_retiring_key": default_in_use,
+        "volumes": volume_report,
+        "snapshots": snapshot_report,
+    }
+
+
 def verify_bucket_key(audit, scope, bucket_key):
     defaults = audit("s3api", "get-bucket-encryption", *scope)
     rules = defaults["ServerSideEncryptionConfiguration"]["Rules"]
@@ -984,6 +1235,13 @@ def main(argv=None):
         "snapshot-key-arn",
     ):
         restore.add_argument("--" + flag, required=True)
+    ebs_retirement = modes.add_parser(
+        "ebs-retirement",
+        help="audit EBS volumes and owned snapshots in one account and Region",
+    )
+    ebs_retirement.add_argument("--account-id", required=True)
+    ebs_retirement.add_argument("--inventory", required=True, type=Path)
+    ebs_retirement.add_argument("--retiring-key", action="append", required=True)
     s3_scope = argparse.ArgumentParser(add_help=False)
     for flag in (
         "bucket",
@@ -1114,6 +1372,8 @@ def main(argv=None):
                 args.snapshot_owner,
                 args.snapshot_key_arn,
             )
+        elif args.mode == "ebs-retirement":
+            report = verify_ebs_retirement(audit, args)
         elif args.mode in ("s3-restore", "s3-retirement"):
 
             def recover(*operation):
@@ -1176,13 +1436,14 @@ def main(argv=None):
         subprocess.TimeoutExpired,
     ) as error:
         print(f"Storage encryption verification failed ({error})", file=sys.stderr)
-        if args.mode == "s3-retirement":
+        if args.mode in ("ebs-retirement", "s3-retirement"):
             print(json.dumps({"status": "unverified"}))
             return 2
         return 1
     print(json.dumps(report, sort_keys=True))
     return int(
-        args.mode == "s3-retirement" and report["status"] == "retirement_dependency"
+        args.mode in ("ebs-retirement", "s3-retirement")
+        and report["status"] == "retirement_dependency"
     )
 
 

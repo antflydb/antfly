@@ -209,6 +209,41 @@ python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile au
   --volume-key-arn "$VOLUME_KEY_ARN" --instance-id "$RECOVERY_INSTANCE"
 ```
 
+### Reconciling EBS keys before retirement
+
+Run the read-only `ebs-retirement` check for each AWS account and Region
+in the rollout. Supply the independently maintained version 1 inventory
+with top-level `version`, `account_id`, `region`, `volumes` and `snapshots`
+fields. Each volume entry has a `volume_id` and `kms_key_arn`. Each
+snapshot entry has a `snapshot_id`, `kms_key_arn`, and an optional
+`associated_kms_key_arns` list. Use full key ARNs and JSON `null` for an
+unencrypted resource. Include unattached volumes and owned snapshots in
+both standard and archive storage tiers. [Describe EBS volumes](https://docs.aws.amazon.com/cli/latest/reference/ec2/describe-volumes.html) · [Associated snapshot keys](https://docs.aws.amazon.com/ebs/latest/userguide/associated-kms-keys.html)
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
+  ebs-retirement --account-id "$ACCOUNT_ID" --inventory "$EBS_RETENTION_INVENTORY" \
+  --retiring-key "$RETIRED_KEY_ARN"
+```
+
+The command matches the inventory to EC2 twice under the same audit
+identity. It includes service-managed volumes, checks all primary and
+associated snapshot keys, and checks the Region's default EBS key. It
+returns 1 when one or more listed keys are still required, and 2 when the
+evidence is incomplete or changes during the audit. Recycle Bin entries
+also return 2 because the listings do not expose enough key evidence.
+The command leaves those resources untouched. [EBS default keys](https://docs.aws.amazon.com/ebs/latest/userguide/encryption-by-default.html) · [Snapshot Recycle Bin metadata](https://docs.aws.amazon.com/cli/latest/reference/ec2/list-snapshots-in-recycle-bin.html) · [Volume Recycle Bin metadata](https://docs.aws.amazon.com/cli/latest/reference/ec2/list-volumes-in-recycle-bin.html)
+
+An exit status of 0 clears the selected keys for the verified EC2
+inventory. Reconcile copies in other accounts and Regions, AWS Backup
+vaults, S3 archives, and Antfly's internal key dependencies before
+retiring a key. Keep resource lifecycle and key policy changes paused
+while collecting the evidence and applying the decision. Separately run
+the recovery drill to verify that the replacement instance can open the
+restored database. [AWS Backup vaults](https://docs.aws.amazon.com/aws-backup/latest/devguide/backup-vaults.html)
+
+### Inspecting retained S3 versions
+
 Use the S3 check on a newly written object in each artifact, manifest, WAL,
 progress and catalog destination, and on a retained backup version. Supply the
 full KMS key ARNs recorded in the bucket configuration and object metadata.

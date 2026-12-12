@@ -37,6 +37,272 @@ from verify_aws_storage_encryption import (
 
 
 class AwsEncryptionTest(unittest.TestCase):
+    def test_ebs_retirement_reconciles_account_inventory_and_all_key_references(self):
+        account = "123456789012"
+        region = "us-west-2"
+        kms = f"arn:aws:kms:{region}:{account}"
+        old, current, associated = (
+            f"{kms}:key/{name}" for name in ("old", "current", "associated")
+        )
+        aws_default = f"{kms}:key/0a10fe27-8074-4011-ab1f-29c8c37bb662"
+        volume_id, plaintext_id, snapshot_id = (
+            "vol-0123456789abcdef0",
+            "vol-0123456789abcdef1",
+            "snap-0123456789abcdef0",
+        )
+        identity = {
+            "Account": account,
+            "Arn": f"arn:aws:iam::{account}:role/audit",
+            "UserId": "audit",
+        }
+        inventory = {
+            "version": 1,
+            "account_id": account,
+            "region": region,
+            "volumes": [
+                {"volume_id": volume_id, "kms_key_arn": old},
+                {"volume_id": plaintext_id, "kms_key_arn": None},
+            ],
+            "snapshots": [
+                {
+                    "snapshot_id": snapshot_id,
+                    "kms_key_arn": current,
+                    "associated_kms_key_arns": [associated],
+                },
+            ],
+        }
+        volumes = [
+            {
+                "VolumeId": volume_id,
+                "State": "available",
+                "Encrypted": True,
+                "KmsKeyId": old,
+            },
+            {"VolumeId": plaintext_id, "State": "in-use", "Encrypted": False},
+        ]
+        snapshot = {
+            "SnapshotId": snapshot_id,
+            "OwnerId": account,
+            "State": "completed",
+            "StorageTier": "archive",
+            "Encrypted": True,
+            "KmsKeyId": current,
+            "AssociatedKmsKeys": [{"KmsKeyId": associated}],
+        }
+        command_args = {
+            ("sts", "get-caller-identity"): (),
+            ("ec2", "describe-volumes"): ("--include-managed-resources",),
+            ("ec2", "describe-snapshots"): ("--owner-ids", account),
+            ("ec2", "list-snapshots-in-recycle-bin"): (),
+            ("ec2", "list-volumes-in-recycle-bin"): (),
+            ("ec2", "get-ebs-default-kms-key-id"): (),
+            ("kms", "list-aliases"): (),
+        }
+        replies = {
+            ("sts", "get-caller-identity"): identity,
+            ("ec2", "describe-volumes"): {"Volumes": volumes},
+            ("ec2", "describe-snapshots"): {"Snapshots": [snapshot]},
+            ("ec2", "list-snapshots-in-recycle-bin"): {"Snapshots": []},
+            ("ec2", "list-volumes-in-recycle-bin"): {"Volumes": []},
+            ("ec2", "get-ebs-default-kms-key-id"): {"KmsKeyId": "alias/aws/ebs"},
+            ("kms", "list-aliases"): {
+                "Aliases": [
+                    {
+                        "AliasName": "alias/aws/ebs",
+                        "AliasArn": f"{kms}:alias/aws/ebs",
+                        "TargetKeyId": aws_default.rsplit("/", 1)[1],
+                    }
+                ]
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "ebs-retention.json"
+            raw = json.dumps(inventory)
+            argv = [
+                "--region",
+                region,
+                "--profile",
+                "observer",
+                "ebs-retirement",
+                "--account-id",
+                account,
+                "--inventory",
+                str(path),
+            ]
+
+            def run(
+                keys,
+                *,
+                changes=None,
+                second_pass=False,
+                manifest=raw,
+                replace_inventory=False,
+            ):
+                path.write_text(manifest)
+                changes = changes or {}
+                calls = {}
+
+                def request(
+                    actual_region, profile, service, operation, *arguments, timeout=90
+                ):
+                    self.assertEqual((actual_region, profile), (region, "observer"))
+                    command = (service, operation)
+                    self.assertEqual(arguments, command_args[command])
+                    calls[command] = calls.get(command, 0) + 1
+                    if (
+                        replace_inventory
+                        and command == ("sts", "get-caller-identity")
+                        and calls[command] == 2
+                    ):
+                        path.write_text(manifest + " ")
+                    if command in changes and (not second_pass or calls[command] == 2):
+                        return changes[command]
+                    return replies[command]
+
+                flags = [item for key in keys for item in ("--retiring-key", key)]
+                with (
+                    patch("verify_aws_storage_encryption.aws", side_effect=request),
+                    patch("builtins.print") as output,
+                ):
+                    status = main([*argv, *flags])
+                report = json.loads(output.call_args.args[0])
+                return status, report, calls
+
+            status, report, calls = run([old, associated, aws_default])
+            self.assertEqual((status, report["status"]), (1, "retirement_dependency"))
+            self.assertEqual(report["volumes"][0]["required_retiring_keys"], [old])
+            self.assertEqual(report["volumes"][1]["required_retiring_keys"], [])
+            self.assertEqual(
+                report["snapshots"][0]["required_retiring_keys"], [associated]
+            )
+            self.assertEqual(report["ebs_default_kms_key_arn"], aws_default)
+            self.assertTrue(report["ebs_default_uses_retiring_key"])
+            self.assertEqual(
+                report["inventory_sha256"], hashlib.sha256(raw.encode()).hexdigest()
+            )
+            self.assertEqual(calls, {command: 2 for command in command_args})
+
+            status, report, _ = run(
+                [f"{kms}:key/unused"],
+                changes={
+                    ("ec2", "describe-volumes"): {"Volumes": list(reversed(volumes))},
+                    ("ec2", "list-snapshots-in-recycle-bin"): {
+                        "SnapshotRecycleBinInfo": []
+                    },
+                },
+                second_pass=True,
+            )
+            self.assertEqual((status, report["status"]), (0, "verified_clear"))
+
+            for case, changes, second_pass in (
+                (
+                    "unlisted volume",
+                    {
+                        ("ec2", "describe-volumes"): {
+                            "Volumes": [
+                                *volumes,
+                                {**volumes[0], "VolumeId": "vol-0123456789abcdef2"},
+                            ]
+                        }
+                    },
+                    False,
+                ),
+                (
+                    "duplicate volume",
+                    {("ec2", "describe-volumes"): {"Volumes": [*volumes, volumes[0]]}},
+                    False,
+                ),
+                (
+                    "partial listing",
+                    {
+                        ("ec2", "describe-volumes"): {
+                            "Volumes": volumes,
+                            "NextToken": "more",
+                        }
+                    },
+                    False,
+                ),
+                (
+                    "foreign snapshot",
+                    {
+                        ("ec2", "describe-snapshots"): {
+                            "Snapshots": [{**snapshot, "OwnerId": "999999999999"}]
+                        }
+                    },
+                    False,
+                ),
+                (
+                    "pending snapshot",
+                    {
+                        ("ec2", "describe-snapshots"): {
+                            "Snapshots": [{**snapshot, "State": "pending"}]
+                        }
+                    },
+                    False,
+                ),
+                (
+                    "missing associated key",
+                    {
+                        ("ec2", "describe-snapshots"): {
+                            "Snapshots": [{**snapshot, "AssociatedKmsKeys": []}]
+                        }
+                    },
+                    False,
+                ),
+                (
+                    "recycled volume",
+                    {
+                        ("ec2", "list-volumes-in-recycle-bin"): {
+                            "Volumes": [{"VolumeId": volume_id}]
+                        }
+                    },
+                    False,
+                ),
+                (
+                    "recycled snapshot",
+                    {
+                        ("ec2", "list-snapshots-in-recycle-bin"): {
+                            "Snapshots": [{"SnapshotId": snapshot_id}]
+                        }
+                    },
+                    False,
+                ),
+                (
+                    "changed default",
+                    {("ec2", "get-ebs-default-kms-key-id"): {"KmsKeyId": current}},
+                    True,
+                ),
+                (
+                    "changed identity",
+                    {("sts", "get-caller-identity"): {**identity, "UserId": "other"}},
+                    True,
+                ),
+                (
+                    "wrong account",
+                    {
+                        ("sts", "get-caller-identity"): {
+                            **identity,
+                            "Account": "999999999999",
+                        }
+                    },
+                    False,
+                ),
+            ):
+                with self.subTest(case=case):
+                    status, report, _ = run(
+                        [old], changes=changes, second_pass=second_pass
+                    )
+                    self.assertEqual((status, report), (2, {"status": "unverified"}))
+
+            status, report, _ = run([old], replace_inventory=True)
+            self.assertEqual((status, report), (2, {"status": "unverified"}))
+            status, report, calls = run(
+                [old], manifest=json.dumps({**inventory, "region": "us-east-1"})
+            )
+            self.assertEqual((status, report), (2, {"status": "unverified"}))
+            self.assertFalse(calls)
+
     def test_s3_hybrid_tls_checks_scoped_write_and_read(self):
         writer = ("91235988-eb87-476a-ac2c-0cdc244e6dca", "writer-arn")
         recovery = ("abcde202-ba1a-467c-b4ba-f729d45ae521", "recovery-arn")

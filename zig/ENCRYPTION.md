@@ -5910,7 +5910,10 @@ and Colony's cloud copies and recovery permissions.
 
 The AWS deployment runbook includes read-only checks with JSON output for
 attached EBS volumes, snapshot-backed replacements, and pinned S3 recovery
-reads. The S3 check can verify the recovery workload's IAM role ID,
+reads. The EBS retirement audit reconciles an account and Region's active
+volumes and owned snapshots, including associated snapshot keys and the
+default EBS key. Recycle Bin resources block that audit until their keys
+can be accounted for. The S3 check can verify the recovery workload's IAM role ID,
 and the TLS evidence can verify the exact version requested. For a
 single-table portable AFE archive, `s3-restore` also authenticates the
 complete retained object, restores it to a protected Lite file, and
