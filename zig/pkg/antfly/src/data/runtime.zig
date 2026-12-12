@@ -13116,6 +13116,7 @@ pub const DataServer = struct {
         defer native_shutdown_arena.deinit();
         self.quiesceBackgroundWorkWithDeadline(deadline);
         if (self.quepaxa_shards) |host| {
+            host.drainSnapshotRepair();
             const groups = try host.mountedGroups(native_shutdown_arena.allocator());
             for (groups) |group| host.retire(group);
         }
@@ -29479,13 +29480,23 @@ pub const DataServer = struct {
             }
             _ = desired.remove(id);
         }
+        const snapshot_repair = host.snapshotRepairTarget();
         const catalog: antfly.metadata_api.CatalogIdentity = .{
             .metadata_group_id = snapshot.status.metadata_group_id,
             .metadata_incarnation = snapshot.status.metadata_incarnation orelse {
-                if (mounted.len == 0 and desired.count() == 0) return;
+                if (snapshot_repair == null and mounted.len == 0 and desired.count() == 0) return;
                 return error.MetadataSnapshotUnavailable;
             },
         };
+        if (snapshot_repair) |repair| {
+            const version = if (desired.get(repair.group)) |intent| intent.record.metadata_version else null;
+            if (version != @as(?u64, repair.placement_version) or !std.meta.eql(repair.catalog, catalog) or
+                retained.contains(repair.group) or findRangeByGroupId(snapshot.ranges, repair.group) == null)
+            {
+                if (authority == .observation) return error.MetadataReconciliationRequiresAuthority;
+                host.cancelSnapshotRepair(repair.group);
+            }
+        }
         const root = self.write_source.replica_root_dir;
         if (authority == .linearizable) try host.restoreHistory(root, registration.node_id, catalog);
         if (mounted.len == 0 and desired.count() == 0) return;
@@ -29533,6 +29544,7 @@ pub const DataServer = struct {
         while (it.next()) |entry| {
             const id = entry.key_ptr;
             try host.remember(id.*);
+            if (host.snapshotRepairRunning(id.*)) continue;
             const existing = host.mountedReplica(id.*);
             const public_range = findRangeByGroupId(snapshot.ranges, id.*);
             const needs_snapshot = existing != null and existing.?.publicServing() and existing.?.hasSnapshotHint() and
@@ -29561,7 +29573,10 @@ pub const DataServer = struct {
                 const restored = try remote.readSystemCatalogAtIdentity(a, .{}, .{ .quepaxa_replica_admission = request }, catalog);
                 assignment = try std.json.parseFromSliceLeaky(?placement.Admission, a, restored, .{});
             }
-            const admission = assignment orelse continue;
+            const admission = assignment orelse {
+                host.cancelSnapshotRepair(id.*);
+                continue;
+            };
             if ((retained_merge != null) != (admission.retained_range != null)) continue;
             const original_range = admission.retained_range orelse public_range;
             if (admission.genesis.group_id != id.*) return error.WrongReplicaPlacement;
@@ -29677,10 +29692,16 @@ pub const DataServer = struct {
                 .split_authority = self.status_source,
             };
             if (needs_snapshot) {
-                host.repairMountedSnapshot(id.*, table_host, options, .{}) catch |err|
+                host.scheduleSnapshotRepair(id.*, options) catch |err|
                     std.log.warn("QuePaxa snapshot catch-up deferred group_id={d} err={s}", .{ id.*, @errorName(err) });
-                if (host.mountedReplica(id.*) != null) continue;
+                // Even a fast transfer needs admission from a later round.
+                continue;
             }
+            const ready = host.finishSnapshotRepair(id.*, options) catch |err| blk: {
+                std.log.warn("QuePaxa snapshot catch-up deferred group_id={d} err={s}", .{ id.*, @errorName(err) });
+                break :blk true;
+            };
+            if (!ready) continue;
             const predecessor_path = if (successor) |active|
                 if (active.plan.predecessor_epoch == 1) layout.root_dir else try local_host.successorReplicaPath(a, layout.root_dir, active.plan.predecessor_epoch)
             else

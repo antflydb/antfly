@@ -2118,6 +2118,10 @@ const QuePaxaWorkHandoff = struct {
     const Network = struct {
         router: replicas.Router,
         isolated: std.atomic.Value(u64) = .init(0),
+        hold_snapshot: std.atomic.Value(bool) = .init(false),
+        snapshot_key: [32]u8 = undefined,
+        snapshot_entered: std.atomic.Value(bool) = .init(false),
+        release_snapshot: std.Io.Event = .unset,
 
         const Port = struct {
             network: *Network,
@@ -2128,6 +2132,14 @@ const QuePaxaWorkHandoff = struct {
                 const route = try @import("quepaxa").wire.routeHint(req.body);
                 const isolated = self.network.isolated.load(.acquire);
                 if (self.node == isolated or route.node == isolated) return error.ConnectionRefused;
+                if (self.network.hold_snapshot.load(.acquire)) {
+                    const Wire = @import("quepaxa").wire.Protocol(3);
+                    const frame = try Wire.decode(&self.network.snapshot_key, 1 << 20, req.body);
+                    if (frame.message == .voter_snapshot_chunk) {
+                        self.network.snapshot_entered.store(true, .release);
+                        try self.network.release_snapshot.wait(self.network.router.io);
+                    }
+                }
                 return self.network.router.executor().execute(alloc, req);
             }
 
@@ -2468,16 +2480,52 @@ const QuePaxaWorkHandoff = struct {
         // Make the compacted donor the only source while the follower
         // discovers that its first missing command has been pruned.
         network.isolated.store(members[1].node_id, .release);
-        lagging.replica = try Replica.open(lagging.table_host, &network.router, lagging_options);
-        lagging.host.publish(group, .{ .three = lagging.replica }, null);
-        try lagging.host.scheduleFollowing(.{ .three = lagging.replica });
-        const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(5) });
-        while (!lagging.replica.hasSnapshotHint()) {
-            if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, deadline)) return error.MissingSnapshotHint;
-            try io.sleep(.fromMilliseconds(1), .awake);
+        for ([_]bool{ true, false }) |superseded| {
+            lagging.replica = try Replica.open(lagging.table_host, &network.router, lagging_options);
+            lagging.host.publish(group, .{ .three = lagging.replica }, null);
+            try lagging.host.scheduleFollowing(.{ .three = lagging.replica });
+            const hint_deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(5) });
+            while (!lagging.replica.hasSnapshotHint()) {
+                if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, hint_deadline)) return error.MissingSnapshotHint;
+                try io.sleep(.fromMilliseconds(1), .awake);
+            }
+            if (superseded) {
+                network.snapshot_key = donor.replica.log.config.peerKey(donor_options.peer.key);
+                network.hold_snapshot.store(true, .release);
+            }
+            {
+                defer network.release_snapshot.set(io);
+                try lagging.host.scheduleSnapshotRepair(group, lagging_options);
+                try std.testing.expect(lagging.host.mountedReplica(group) == null);
+                if (superseded) {
+                    const transfer_deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(10) });
+                    while (!network.snapshot_entered.load(.acquire)) {
+                        if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, transfer_deadline)) return error.MissingSnapshotTransfer;
+                        try io.sleep(.fromMilliseconds(1), .awake);
+                    }
+                    try std.testing.expect(!try lagging.host.finishSnapshotRepair(group, lagging_options));
+                    network.hold_snapshot.store(false, .release);
+                }
+            }
+            const stage_deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(10) });
+            while (lagging.host.snapshotRepairRunning(group)) {
+                if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, stage_deadline)) return error.SnapshotStagingTimeout;
+                try io.sleep(.fromMilliseconds(1), .awake);
+            }
+            const root_dir = try std.Io.Dir.cwd().openDir(io, lagging_options.root, .{});
+            defer root_dir.close(io);
+            const Generation = @import("quepaxa/voter_wal.zig").Generation;
+            try std.testing.expectEqual(null, try Generation.read(io, root_dir));
+            if (superseded) {
+                var changed = lagging_options;
+                changed.authority.assignment.intent.record.metadata_version += 1;
+                try std.testing.expectError(error.WrongReplicaPlacement, lagging.host.finishSnapshotRepair(group, changed));
+                try std.testing.expectEqual(null, try Generation.read(io, root_dir));
+            } else {
+                try std.testing.expect(try lagging.host.finishSnapshotRepair(group, lagging_options));
+                try std.testing.expect((try Generation.read(io, root_dir)) != null);
+            }
         }
-        try lagging.host.repairMountedSnapshot(group, lagging.table_host, lagging_options, .{});
-        try std.testing.expect(lagging.host.mountedReplica(group) == null);
         network.isolated.store(0, .release);
         try std.testing.expectEqual(old_index, (try lagging.projection.latestBatch(group)).?.commit_index);
         // No donor is needed after the selection survives a cold open.

@@ -152,12 +152,15 @@ after native installation, and admits voting only after both agree with the
 WAL. When a scheduled follower requests a pruned entry, the donor can send an
 authenticated snapshot hint. Other followers can still advance the local
 prefix. Placement reconciliation checks current admission and probes the donor
-again before taking the lagging voter offline. It reopens the voter through
-normal startup after the attempt, which also resolves an ambiguous selection.
-Snapshot repair currently runs on the reconciliation worker. A subsequent
-offline compaction copies the restored voter's durable cursor and result
-journal into the new generation. Startup uses the existing projection and
-verifies the copied cursor before dropping the previous generation.
+again before taking the lagging voter offline. Each data host stages at most
+one repair in the background while reconciliation continues. A later
+reconciliation round rechecks the placement version and catalog incarnation
+before selecting the replacement WAL. The host reopens the voter through
+normal startup, which installs the selected native image and resolves any
+ambiguous selection. A subsequent offline compaction copies the restored
+voter's durable cursor and result journal into the new generation. Startup
+uses the existing projection and verifies the copied cursor before dropping
+the previous generation.
 
 ## Peer transport and application
 

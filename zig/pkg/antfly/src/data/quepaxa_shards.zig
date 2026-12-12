@@ -23,6 +23,9 @@ const resolver = @import("../replication/peer_resolver.zig");
 const history = @import("quepaxa_history_archives.zig");
 const CatalogIdentity = @import("../metadata/api.zig").CatalogIdentity;
 
+const operation = @import("antfly_local_sources").api_operation;
+const VoterWalGeneration = @import("../quepaxa/voter_wal.zig").Generation;
+
 pub fn successorReplicaPath(a: std.mem.Allocator, genesis_path: []const u8, epoch: u64) ![]const u8 {
     return std.fmt.allocPrint(a, "{s}-quepaxa-epoch-{d}", .{ genesis_path, epoch });
 }
@@ -102,6 +105,32 @@ pub const Host = struct {
     next_mount_generation: u64 = 1,
     history_archives: std.ArrayList(HistoryArchive) = .empty,
     history_catalog: ?CatalogIdentity = null,
+    // Reconciliation owns the slot. The worker only writes its result.
+    snapshot_repair: ?SnapshotRepair = null,
+    snapshot_tasks: std.Io.Group = .init,
+
+    pub const SnapshotRepairTarget = struct {
+        group: u64,
+        placement_version: u64,
+        catalog: CatalogIdentity,
+    };
+
+    const SnapshotRepair = struct {
+        target: SnapshotRepairTarget,
+        root_path: []const u8,
+        mounted: MountedReplica,
+        canceled: std.atomic.Value(bool) = .init(false),
+        ready: std.atomic.Value(bool) = .init(false),
+        result: anyerror!?VoterWalGeneration = null,
+
+        fn prepare(self: *SnapshotRepair, donor: u64) void {
+            const context: operation.RequestContext = .{ .cancellation = .fromAtomic(&self.canceled) };
+            self.result = switch (self.mounted) {
+                inline else => |opened| opened.prepareSnapshotCatchUp(self.root_path, donor, context),
+            };
+            self.ready.store(true, .release);
+        }
+    };
 
     const Mount = struct {
         replica: ?MountedReplica = null,
@@ -322,23 +351,87 @@ pub const Host = struct {
         };
     }
 
-    /// Called under the server's reconciliation lock with fresh admission.
-    /// A failed stage can leave either generation selected. Once the old
-    /// route is gone, the caller always uses normal open to resume recovery.
-    pub fn repairMountedSnapshot(self: *Host, group: u64, host: *table.TableHost, options: Replica.Options, context: @import("antfly_local_sources").api_operation.RequestContext) !void {
+    /// Reconciliation owns the repair slot and drains the previous routes.
+    /// Only the staged generation is writable until fresh admission selects it.
+    pub fn scheduleSnapshotRepair(self: *Host, group: u64, options: Replica.Options) !void {
+        if (self.snapshot_repair != null) return;
         const mounted = self.mountedReplica(group) orelse return;
-        switch (mounted) {
-            inline else => |opened| {
-                const R = @TypeOf(opened.*);
-                if (opened.placement_version != options.authority.assignment.intent.record.metadata_version)
-                    return error.WrongReplicaPlacement;
-                const donor = (try opened.snapshotRepairDonor(context)) orelse return;
-                var offline = self.replicaOptions(R, options);
-                offline.mode = .recover;
-                self.retire(group);
-                _ = try R.catchUpOffline(host, offline, donor, context);
-            },
+        if (!mounted.publicServing() or mounted.placementVersion() != options.authority.assignment.intent.record.metadata_version)
+            return error.WrongReplicaPlacement;
+        if (options.projection.no_sync or !options.projection.native_source_delegate)
+            return error.DurableCompactionRequired;
+        const donor = switch (mounted) {
+            inline else => |opened| (try opened.snapshotRepairDonor(.{})) orelse return,
+        };
+        const root_path = try self.alloc.dupe(u8, options.root);
+        errdefer self.alloc.free(root_path);
+        const detached = self.takeReplica(group).?;
+        errdefer detached.deinit();
+        switch (detached) {
+            inline else => |opened| opened.drainRoutes(),
         }
+        self.snapshot_repair = .{
+            .target = .{ .group = group, .placement_version = mounted.placementVersion(), .catalog = options.authority.catalog },
+            .root_path = root_path,
+            .mounted = detached,
+        };
+        errdefer self.snapshot_repair = null;
+        try self.snapshot_tasks.concurrent(self.io, SnapshotRepair.prepare, .{ &self.snapshot_repair.?, donor });
+    }
+
+    pub fn snapshotRepairTarget(self: *const Host) ?SnapshotRepairTarget {
+        return if (self.snapshot_repair) |*repair| repair.target else null;
+    }
+
+    pub fn snapshotRepairRunning(self: *const Host, group: u64) bool {
+        const repair = if (self.snapshot_repair) |*repair| repair else return false;
+        return repair.target.group == group and !repair.ready.load(.acquire);
+    }
+
+    /// Signal a revoked placement without holding up reconciliation on IO.
+    pub fn cancelSnapshotRepair(self: *Host, group: u64) void {
+        const repair = if (self.snapshot_repair) |*repair| repair else return;
+        if (repair.target.group != group) return;
+        repair.canceled.store(true, .release);
+        if (repair.ready.load(.acquire)) self.drainSnapshotRepair();
+    }
+
+    /// Publish only while the caller holds freshly checked placement admission.
+    /// A selector error may occur after replacement and requires normal open.
+    pub fn finishSnapshotRepair(self: *Host, group: u64, options: Replica.Options) !bool {
+        const repair = if (self.snapshot_repair) |*repair| repair else return true;
+        if (repair.target.group != group) return true;
+        if (!repair.ready.load(.acquire)) return false;
+        defer self.drainSnapshotRepair();
+        if (repair.canceled.load(.acquire)) return true;
+        if (repair.target.placement_version != options.authority.assignment.intent.record.metadata_version or
+            !std.meta.eql(repair.target.catalog, options.authority.catalog) or
+            !std.mem.eql(u8, repair.root_path, options.root))
+            return error.WrongReplicaPlacement;
+        if (options.projection.no_sync or !options.projection.native_source_delegate)
+            return error.DurableCompactionRequired;
+        const generation = (try repair.result) orelse return true;
+        // Once publication starts the selector may already refer to the files.
+        repair.result = null;
+        switch (repair.mounted) {
+            inline else => |opened| try generation.publish(self.io, opened.genesis.dir),
+        }
+        return true;
+    }
+
+    /// Join the repair before tearing down its transport or storage owner.
+    pub fn drainSnapshotRepair(self: *Host) void {
+        const repair = if (self.snapshot_repair) |*repair| repair else return;
+        repair.canceled.store(true, .release);
+        self.snapshot_tasks.cancel(self.io);
+        if (repair.result catch null) |generation| {
+            switch (repair.mounted) {
+                inline else => |opened| opened.genesis.dir.deleteTree(self.io, &generation.name()) catch {},
+            }
+        }
+        repair.mounted.deinit();
+        self.alloc.free(repair.root_path);
+        self.snapshot_repair = null;
     }
 
     pub fn scheduleFollowing(self: *Host, mounted: MountedReplica) !void {
@@ -553,6 +646,7 @@ pub const Host = struct {
 
     /// Call after stopping reconciliation and draining the listeners.
     pub fn deinit(self: *Host) void {
+        self.drainSnapshotRepair();
         var entries = self.groups.iterator();
         while (entries.next()) |entry| {
             if (entry.value_ptr.replica) |mounted| mounted.deinit();

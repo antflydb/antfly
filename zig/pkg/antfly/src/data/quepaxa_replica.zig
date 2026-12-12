@@ -286,24 +286,24 @@ pub fn Replica(comptime voters: usize) type {
             try generation.publish(io, root);
         }
 
-        /// Select a newer snapshot and WAL while the replica has no routes.
-        /// Normal open resumes installation from this local package before
-        /// committing any new votes or exposing the application.
-        pub fn catchUpOffline(host: *table.TableHost, options: Options, donor_node: u64, context: operation.RequestContext) !bool {
+        /// Stage a verified replacement under the detached replica's root
+        /// lock. Reconciliation decides whether it can still be selected.
+        pub fn prepareSnapshotCatchUp(self: *Self, root_path: []const u8, donor_node: u64, context: operation.RequestContext) !?voter_wal.Generation {
             if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
-            if (options.mode != .recover or options.projection.no_sync or !options.projection.native_source_delegate)
-                return error.DurableCompactionRequired;
-            const self = try openReplica(host, options, recoverySuccessor(options));
-            defer self.deinit();
+            std.debug.assert(self.registration == null);
+            if (self.log.sealed != null) return error.ConfigurationSealed;
             const a = self.alloc;
             const io = self.genesis.io;
             const root = self.genesis.dir;
             try context.ensureActive();
-            const donor = (try self.peer.voterSnapshotDonor(a, donor_node, context)) orelse return false;
-            if (donor.snapshot.index <= self.log.committed) return false;
+            const donor = (try self.peer.voterSnapshotDonor(a, donor_node, context)) orelse return null;
+            if (donor.snapshot.index <= self.log.committed) return null;
             const generation = try voter_wal.Generation.stageSnapshotInstall(io, root, donor.snapshot);
-            var publishing = false;
-            errdefer if (!publishing) root.deleteTree(io, &generation.name()) catch {};
+            errdefer {
+                const protection = io.swapCancelProtection(.blocked);
+                defer _ = io.swapCancelProtection(protection);
+                root.deleteTree(io, &generation.name()) catch {};
+            }
             const dir = try generation.openDir(io, root);
             defer dir.close(io);
             {
@@ -312,7 +312,7 @@ pub fn Replica(comptime voters: usize) type {
                 if (!try donor.history.downloadSnapshot(a, io, file)) return error.ApplicationSnapshotUnavailable;
                 try file.sync(io);
             }
-            const path = try generation.walPath(a, options.root);
+            const path = try generation.walPath(a, root_path);
             defer a.free(path);
             const key = self.peer.config.key;
             const compaction = Peer.archiveCompaction(donor.snapshot, key);
@@ -339,9 +339,7 @@ pub fn Replica(comptime voters: usize) type {
                 checkpoint.deinit();
             }
             try context.ensureActive();
-            publishing = true;
-            try generation.publish(io, root);
-            return true;
+            return generation;
         }
 
         fn recoverySuccessor(options: Options) ?Successor {
@@ -1031,14 +1029,19 @@ pub fn Replica(comptime voters: usize) type {
             return self.checkpoint.appliedIndex(self.log.config.group);
         }
 
-        pub fn deinit(self: *Self) void {
+        pub fn drainRoutes(self: *Self) void {
             self.follower.stop();
             if (self.registration) |registration| {
                 if (self.application_quiesced)
                     registration.peer.unmount() catch unreachable
                 else
                     registration.unmount() catch unreachable;
+                self.registration = null;
             }
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.drainRoutes();
             self.checkpoint.deinit();
             if (self.peer.voter_snapshot_dir) |dir| dir.close(self.peer.io);
             self.results.deinit();
