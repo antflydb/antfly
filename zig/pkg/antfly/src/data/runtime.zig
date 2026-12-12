@@ -5649,6 +5649,9 @@ fn isRetryableMetadataBootstrapError(err: anyerror) bool {
         // published. The fenced read is intentionally rejected; retrying the
         // next control round obtains a snapshot from the new cache generation.
         error.MetadataSnapshotHeadMismatch,
+        // Catalog refresh can race a restore owner publication during cold
+        // startup. Keep the stale descriptor fenced and recapture on retry.
+        error.StorageKernelOwnerStaleDescriptor,
         // A tagged hidden placement can outlive its private descriptor while
         // initial publication is canceled or its retirement is reconciled.
         // No new owner is admitted without the descriptor; keep established
@@ -49682,6 +49685,7 @@ fn consumerTests() type {
             try std.testing.expect(isRetryableMetadataBootstrapError(error.LeaderTransferInProgress));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.MetadataLinearizableReadTimeout));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.MetadataSnapshotHeadMismatch));
+            try std.testing.expect(isRetryableMetadataBootstrapError(error.StorageKernelOwnerStaleDescriptor));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.ReconcileLeaseNotHeld));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.ConnectionRefused));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.ConnectionTimedOut));
