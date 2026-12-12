@@ -26,12 +26,45 @@ from urllib.parse import quote
 
 import pytest
 import requests
-from conftest import E2E_BACKUP_CONNECTION
+from conftest import AUTH_BOOTSTRAP_PASSWORD, E2E_BACKUP_CONNECTION
 from helpers import wait_until
-from test_backup_restore import both_replication_backends
+from test_backup_restore import _replication_backends, both_replication_backends
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
 
 three_by_three_backup_cluster = _cluster_fixture
+
+
+def _committed_sql_catalog_receipt(cluster, session, origin, token):
+    def outcome():
+        response = session.post(
+            origin + "/sql/operations/status",
+            json={"recovery_token": token},
+            timeout=5,
+        )
+        if response.status_code in (404, 503, 504):
+            return None
+        response.raise_for_status()
+        result = response.json()
+        assert result["state"] != "rejected", result
+        return result if result["state"] == "committed" else None
+
+    result = wait_until(outcome, timeout_s=45)
+    assert result, cluster.debug_logs()
+    return result
+
+
+def _restart_cold_metadata_majority(cluster):
+    for process in cluster.metadata_procs:
+        process.kill()
+    for process in cluster.metadata_procs:
+        process.wait(timeout=10)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        restarts = [
+            pool.submit(cluster.restart_crashed_node, metadata=True, index=index)
+            for index in (1, 2)
+        ]
+        for restart in restarts:
+            restart.result()
 
 
 @both_replication_backends
@@ -193,22 +226,7 @@ def test_distributed_sql_type_catalog_survives_cold_majority(
             return response.json()
 
         def committed_receipt(origin, token):
-            def outcome():
-                response = session.post(
-                    origin + "/sql/operations/status",
-                    json={"recovery_token": token},
-                    timeout=5,
-                )
-                if response.status_code in (404, 503, 504):
-                    return None
-                response.raise_for_status()
-                result = response.json()
-                assert result["state"] != "rejected", result
-                return result if result["state"] == "committed" else None
-
-            result = wait_until(outcome, timeout_s=45)
-            assert result, cluster.debug_logs()
-            return result
+            return _committed_sql_catalog_receipt(cluster, session, origin, token)
 
         def created_identity(origin, token):
             receipt = committed_receipt(origin, token)
@@ -250,17 +268,7 @@ def test_distributed_sql_type_catalog_survives_cold_majority(
 
         original = observe(writer)
         assert original[0][0] != original[1][0]
-        for process in cluster.metadata_procs:
-            process.kill()
-        for process in cluster.metadata_procs:
-            process.wait(timeout=10)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            restarts = [
-                pool.submit(cluster.restart_crashed_node, metadata=True, index=index)
-                for index in (1, 2)
-            ]
-            for restart in restarts:
-                restart.result()
+        _restart_cold_metadata_majority(cluster)
         for origin in cluster.data_api_urls[1:]:
             assert observe(origin) == original
             for token, receipt in receipts.items():
@@ -277,6 +285,124 @@ def test_distributed_sql_type_catalog_survives_cold_majority(
             cluster.data_api_urls[1], """SELECT ('{"kind":"custom"}'::jsonb)::text"""
         )
         assert json.loads(result["rows"][0][0]) == {"kind": "custom"}, result
+        assert cluster.metadata_procs[0].poll() is not None
+
+
+@_replication_backends(auth_enabled=True)
+def test_distributed_sql_role_grants_and_revocation_survive_cold_majority(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    origin = cluster.data_api_urls[0]
+    username = "catalog_reader"
+    password = uuid.uuid4().hex
+    with requests.Session() as admin, requests.Session() as reader:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        reader.auth = (username, password)
+        created = admin.post(
+            f"{cluster.data_urls[0]}/auth/v1/users/{username}",
+            json={
+                "password": password,
+                "initial_policies": [
+                    {"resource": "*", "resource_type": "namespace", "type": "read"}
+                ],
+            },
+            timeout=10,
+        )
+        assert created.ok, (created.status_code, created.text, cluster.debug_logs())
+
+        def sql(session, statement):
+            return session.post(
+                origin + "/sql", json={"statement": statement}, timeout=20
+            )
+
+        def execute(statement):
+            def submit_once():
+                response = sql(admin, statement)
+                if response.status_code == 503:
+                    diagnostic = response.json()
+                    if (
+                        diagnostic.get("code") == "53300"
+                        and diagnostic.get("retryable") is True
+                        and diagnostic.get("message", "").startswith(
+                            "The relation catalog publication is not ready to authorize "
+                            "this DDL. No schema change was admitted."
+                        )
+                    ):
+                        return None
+                assert response.ok, (
+                    f"{statement}: {response.status_code} {response.text}\n"
+                    f"{cluster.debug_logs()}"
+                )
+                return response.json()
+
+            result = wait_until(submit_once, timeout_s=30)
+            assert result, (statement, cluster.debug_logs())
+            return result
+
+        def submit(statement):
+            receipt = execute(statement)["catalog_receipt"]
+            assert receipt["kind"] == "authorization", receipt
+            token = receipt["recovery_token"]
+            return token, _committed_sql_catalog_receipt(cluster, admin, origin, token)
+
+        def assert_denied():
+            response = sql(reader, "SELECT amount FROM acl_rows WHERE id = 1")
+            assert response.status_code == 403, (response.status_code, response.text)
+            assert response.json()["code"] == "42501", response.text
+
+        def assert_granted():
+            response = sql(reader, "SELECT amount FROM acl_rows WHERE id = 1")
+            assert response.ok, (
+                response.status_code,
+                response.text,
+                cluster.debug_logs(),
+            )
+            assert response.json()["rows"] == [["17"]], response.text
+
+        table = execute("CREATE TABLE acl_rows (id BIGINT PRIMARY KEY, amount BIGINT)")
+        cluster.table_ids["acl_rows"] = int(table["ddl_receipt"]["table_id"])
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology("acl_rows", shard_count=1),
+            timeout_s=90,
+        )
+        assert topology is not None, cluster.debug_logs()
+        if cluster.backend == "raft":
+            for group in sorted(topology[1]):
+                cluster.wait_for_group_leader(group)
+        execute("INSERT INTO acl_rows VALUES (1,17)")
+        assert_denied()
+
+        receipts = dict(
+            submit(statement)
+            for statement in (
+                "CREATE ROLE acl_select",
+                "GRANT SELECT ON acl_rows TO acl_select",
+                f"GRANT acl_select TO {username}",
+            )
+        )
+        assert_granted()
+
+        _restart_cold_metadata_majority(cluster)
+        assert_granted()
+        for token, receipt in receipts.items():
+            assert (
+                _committed_sql_catalog_receipt(cluster, admin, origin, token) == receipt
+            )
+        foreign = reader.post(
+            origin + "/sql/operations/status",
+            json={"recovery_token": next(iter(receipts))},
+            timeout=10,
+        )
+        assert foreign.status_code == 403, (foreign.status_code, foreign.text)
+
+        token, revocation = submit(f"REVOKE acl_select FROM {username}")
+        assert_denied()
+        _restart_cold_metadata_majority(cluster)
+        assert_denied()
+        assert (
+            _committed_sql_catalog_receipt(cluster, admin, origin, token) == revocation
+        )
         assert cluster.metadata_procs[0].poll() is not None
 
 

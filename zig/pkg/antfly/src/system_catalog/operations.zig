@@ -2987,6 +2987,29 @@ pub fn callBackupRestore(svc: anytype, alloc: std.mem.Allocator, context: operat
     };
 }
 
+pub fn callSqlAuthorization(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    return switch (input) {
+        .sql_authorization_mutate => |request| mutateSqlAuthorization(svc, alloc, context, request),
+        .sql_authorization_read => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            try request.validate();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.sqlAuthorizationRead(alloc, svc.metadata_group_id, request, context);
+        },
+        .sql_authorization_outcome => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            try request.validate();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.sqlAuthorizationOutcome(alloc, svc.metadata_group_id, request);
+        },
+        else => unreachable,
+    };
+}
+
 pub fn callSqlTypeCatalog(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
     return switch (input) {
         .sql_type_mutate => |request| mutateSqlType(svc, alloc, context, request),
@@ -3355,23 +3378,10 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             defer job.deinit();
             return std.json.Stringify.valueAlloc(alloc, job.value, .{});
         },
-        .sql_authorization_mutate => |request| mutateSqlAuthorization(svc, alloc, context, request),
-        .sql_authorization_read => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try request.validate();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlAuthorizationRead(alloc, svc.metadata_group_id, request, context);
-        },
-        .sql_authorization_outcome => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try request.validate();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlAuthorizationOutcome(alloc, svc.metadata_group_id, request);
-        },
+        .sql_authorization_mutate,
+        .sql_authorization_read,
+        .sql_authorization_outcome,
+        => callSqlAuthorization(svc, alloc, context, input),
         .sql_type_mutate,
         .sql_type_snapshot,
         .sql_type_bindings,

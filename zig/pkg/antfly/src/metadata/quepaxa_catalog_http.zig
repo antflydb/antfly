@@ -846,6 +846,8 @@ fn AdapterFor(comptime Group: type) type {
                     if (!supportsPreparedCatalogMutation(command.mutation, command.sql_view)) return error.UnsupportedOperation;
                     return retryUnapplied(&session, request, operations.mutateSqlCatalog, .{ a, request, command });
                 },
+                .sql_authorization_mutate => return retryUnapplied(&session, request, operations.callSqlAuthorization, .{ a, request, input }),
+                .sql_authorization_read, .sql_authorization_outcome => return operations.callSqlAuthorization(&session, a, request, input),
                 .sql_type_mutate,
                 .sql_cast_mutate,
                 .sql_routine_mutate,
