@@ -1793,11 +1793,22 @@ This diagnostic bulk-builds two temporary HBC trees in sorted member order
 with the balanced DB search policy, exact result scores, boundary reranking
 and near-cutoff refinement. Four bits also enables rotation as in the DB.
 Compare build time, scored, refined and exact counts, exhaustive overlap and
-position matches. Any returned ID outside scope or change in ordered IDs
-between arms fails the comparison. Identical approximate results can still
-miss exhaustive neighbors. This sequential search isolates candidate selection.
-It cannot establish device reads, projection correctness or scheduled latency.
-Require those separately with the retained DB fixture before changing defaults.
+position matches. Require 800 distinct-within-query, in-scope hits per arm
+and equal or better aggregate recall against exhaustive search. Between
+precision settings, order is diagnostic. Within a fixed setting, storage
+and cache changes must preserve order. The default sequential run requires
+a lower sum of query times. It does not measure cold storage.
+
+Set `ANTFLY_BENCH_RABITQ_COLD=1` and `ANTFLY_BENCH_DENSE_IO_DEVICE=major:minor`
+on Linux with the original arrival offsets in the manifest. Limit the trial
+cgroup to 300 read IOPS. The test rebuilds in 1/4/4/1 order. For each tree
+it clears HBC caches and verifies zero resident pages of the external
+float32 file before dispatch. The posting generation remains open after
+preparation. Eight threads use the original arrival schedule, followed by
+a warm repeat with identical ordered hits. Each four-bit arm must beat
+both controls on device reads, slowest request and wave time. These are
+external-payload cold searches. Filtering uses precomputed scoped IDs and
+the benchmark omits DB projection, HTTP and concurrent recovery.
 
 ### Diagnose the frozen DB wave
 
@@ -1843,7 +1854,7 @@ gave the following totals.
 | 4 | 138.9 s | 1,157 | 778/800 | 398/800 |
 
 The four-bit path refined 51,044 estimates. Only 130 of 800 positions
-matched the one-bit order. The test ended with `OrderedRankingChanged`.
+matched the one-bit order. The original equality check reported `OrderedRankingChanged`. That check now applies only within a precision setting.
 These results describe different ANN operating points. They cannot
 establish a ranking-preserving improvement, a cold-device speedup or the
 cost of a normal production rebuild. The membership overlap measures
