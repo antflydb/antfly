@@ -162,7 +162,7 @@ pub fn Protocol(comptime voters: usize) type {
             /// Decision digest for the immediately preceding slot in this epoch.
             predecessor: ?u256 = null,
         };
-        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry, decoder_probe, decoder_version, successor_plan_probe, lookup_range, learned_range, candidate_range, handoff_snapshot, handoff_image, handoff_snapshot_unavailable, handoff_snapshot_chunk, handoff_snapshot_piece, history_range, history_entries, compacted_history_lookup, compacted_history_entry, voter_history_lookup };
+        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry, decoder_probe, decoder_version, successor_plan_probe, lookup_range, learned_range, candidate_range, handoff_snapshot, handoff_image, handoff_snapshot_unavailable, handoff_snapshot_chunk, handoff_snapshot_piece, history_range, history_entries, compacted_history_lookup, compacted_history_entry, voter_history_lookup, voter_snapshot_info, voter_snapshot_chunk };
         pub const CompactedIdentity = union(enum(u8)) {
             unrecorded = 0,
             absent = 1,
@@ -204,10 +204,12 @@ pub fn Protocol(comptime voters: usize) type {
             compacted_history_lookup,
             compacted_history_entry: struct { epoch: u64, value: u256, request: u128, identity: CompactedIdentity },
             voter_history_lookup,
+            voter_snapshot_info,
+            voter_snapshot_chunk: SnapshotChunk,
 
             pub fn isRequest(self: Message) bool {
                 return switch (self) {
-                    .record, .learn, .fetch, .lookup, .read_probe, .candidate, .handoff_info, .history_lookup, .decoder_probe, .successor_plan_probe, .lookup_range, .candidate_range, .handoff_snapshot, .handoff_snapshot_chunk, .history_range, .compacted_history_lookup, .voter_history_lookup => true,
+                    .record, .learn, .fetch, .lookup, .read_probe, .candidate, .handoff_info, .history_lookup, .decoder_probe, .successor_plan_probe, .lookup_range, .candidate_range, .handoff_snapshot, .handoff_snapshot_chunk, .history_range, .compacted_history_lookup, .voter_history_lookup, .voter_snapshot_info, .voter_snapshot_chunk => true,
                     else => false,
                 };
             }
@@ -243,7 +245,7 @@ pub fn Protocol(comptime voters: usize) type {
                 .decoder_version => 2,
                 .handoff_snapshot => 4,
                 .handoff_image => |bytes| bytes.len,
-                .handoff_snapshot_chunk => |chunk| if (chunk.image_id == null) 20 else 52,
+                .handoff_snapshot_chunk, .voter_snapshot_chunk => |chunk| if (chunk.image_id == null) 20 else 52,
                 .handoff_snapshot_piece => |piece| try std.math.add(usize, 48, piece.bytes.len),
                 .lookup_range, .candidate_range, .history_range => 5,
                 .learned_range => |range| try std.math.add(usize, 1, range.bytes.len),
@@ -293,7 +295,7 @@ pub fn Protocol(comptime voters: usize) type {
                     if (limit == 0) return error.InvalidFrame;
                     try w.writeInt(u32, limit, .little);
                 },
-                .handoff_snapshot_chunk => |chunk| {
+                .handoff_snapshot_chunk, .voter_snapshot_chunk => |chunk| {
                     try chunk.validate();
                     try w.writeInt(u64, chunk.offset, .little);
                     try w.writeInt(u64, chunk.max_total, .little);
@@ -469,7 +471,7 @@ pub fn Protocol(comptime voters: usize) type {
                     break :blk .{ .handoff_image = package };
                 },
                 .handoff_snapshot_unavailable => .handoff_snapshot_unavailable,
-                .handoff_snapshot_chunk => blk: {
+                .handoff_snapshot_chunk, .voter_snapshot_chunk => blk: {
                     const offset = try r.int(u64);
                     const chunk: SnapshotChunk = .{
                         .offset = offset,
@@ -478,7 +480,7 @@ pub fn Protocol(comptime voters: usize) type {
                         .image_id = if (offset == 0) null else (try r.take(Mac.mac_length)).*,
                     };
                     try chunk.validate();
-                    break :blk .{ .handoff_snapshot_chunk = chunk };
+                    break :blk if (kind == .handoff_snapshot_chunk) .{ .handoff_snapshot_chunk = chunk } else .{ .voter_snapshot_chunk = chunk };
                 },
                 .handoff_snapshot_piece => blk: {
                     const piece: SnapshotPiece = .{
@@ -502,6 +504,7 @@ pub fn Protocol(comptime voters: usize) type {
                 .history_entry => .{ .history_entry = .{ .epoch = try r.int(u64), .content = try r.readContent() } },
                 .compacted_history_lookup => .compacted_history_lookup,
                 .voter_history_lookup => .voter_history_lookup,
+                .voter_snapshot_info => .voter_snapshot_info,
                 .compacted_history_entry => blk: {
                     const epoch = try r.int(u64);
                     const value = try r.int(u256);
@@ -531,6 +534,8 @@ pub fn Protocol(comptime voters: usize) type {
                 .decoder_probe => response.message == .decoder_version,
                 .successor_plan_probe => response.message == .ack,
                 .handoff_info => response.message == .history_bound,
+                .voter_snapshot_info => response.message == .handoff_snapshot_unavailable or
+                    (response.message == .history_bound and response.message.history_bound.index != 0),
                 .history_lookup => response.message == .history_entry,
                 .compacted_history_lookup, .voter_history_lookup => response.message == .history_entry or response.message == .compacted_history_entry,
                 .history_range => |range| response.message == .history_entries and
@@ -538,7 +543,7 @@ pub fn Protocol(comptime voters: usize) type {
                     response.message.history_entries.bytes.len <= range.max_bytes -| range_frame_overhead,
                 .handoff_snapshot => |limit| response.message == .handoff_snapshot_unavailable or
                     (response.message == .handoff_image and response.message.handoff_image.len <= limit),
-                .handoff_snapshot_chunk => |chunk| switch (response.message) {
+                .handoff_snapshot_chunk, .voter_snapshot_chunk => |chunk| switch (response.message) {
                     .handoff_snapshot_unavailable => true,
                     .handoff_snapshot_piece => |piece| piece.offset == chunk.offset and
                         piece.total <= chunk.max_total and piece.bytes.len <= chunk.limit and

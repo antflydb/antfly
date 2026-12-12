@@ -64,7 +64,7 @@ pub fn Client(comptime Log: type) type {
                     400, 403, 404 => return error.HandoffCompactedHistoryUnsupported,
                     else => {},
                 };
-                if (message == .handoff_snapshot or message == .handoff_snapshot_chunk) switch (response.status) {
+                if (message == .handoff_snapshot or message == .handoff_snapshot_chunk or message == .voter_snapshot_info or message == .voter_snapshot_chunk) switch (response.status) {
                     // An older donor can reject the unknown kind before or
                     // after it tries to authenticate the envelope.
                     400, 403, 404, 413 => return error.HandoffSnapshotUnsupported,
@@ -114,7 +114,7 @@ pub fn Client(comptime Log: type) type {
         /// native package against its own WAL before publishing it.
         pub fn downloadApplicationSnapshot(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, terminal: u64) !bool {
             if (self.max_bytes >= Wire.handoff_chunk_request_max_size) {
-                if (self.downloadChunks(a, io, file, terminal)) |downloaded| return downloaded else |err| switch (err) {
+                if (self.downloadChunks(a, io, file, terminal, .handoff_snapshot_chunk)) |downloaded| return downloaded else |err| switch (err) {
                     error.HandoffSnapshotUnsupported => {},
                     else => return err,
                 }
@@ -126,7 +126,34 @@ pub fn Client(comptime Log: type) type {
             return true;
         }
 
-        fn downloadChunks(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, terminal: u64) !bool {
+        pub fn voterSnapshotInfo(self: *const Self, a: std.mem.Allocator) !?Log.History {
+            var received = self.call(a, 1, .voter_snapshot_info) catch |err| switch (err) {
+                error.HandoffSnapshotUnsupported => return null,
+                else => return err,
+            };
+            defer received.response.deinit(a);
+            if (received.message == .handoff_snapshot_unavailable) return null;
+            const bound = received.message.history_bound;
+            if (!std.meta.eql(bound.incarnation, self.expected_incarnation)) return error.WrongPredecessorIncarnation;
+            return .{
+                .group = self.group,
+                .epoch = self.epoch,
+                .application = bound.application,
+                .incarnation = bound.incarnation,
+                .anchor = .{ .index = bound.index, .hash = bound.hash },
+                .snapshot_base = bound.snapshot_base,
+            };
+        }
+
+        pub fn downloadVoterSnapshot(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, index: u64) !bool {
+            if (self.max_bytes < Wire.handoff_chunk_request_max_size) return false;
+            return self.downloadChunks(a, io, file, index, .voter_snapshot_chunk) catch |err| switch (err) {
+                error.HandoffSnapshotUnsupported => false,
+                else => return err,
+            };
+        }
+
+        fn downloadChunks(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, terminal: u64, comptime kind: @typeInfo(Wire.Message).@"union".tag_type.?) !bool {
             var chunk: Wire.SnapshotChunk = .{
                 .offset = 0,
                 .max_total = Wire.max_handoff_snapshot_bytes,
@@ -134,7 +161,7 @@ pub fn Client(comptime Log: type) type {
             };
             var total: u64 = 0;
             while (true) {
-                var received = self.call(a, terminal, .{ .handoff_snapshot_chunk = chunk }) catch |err| {
+                var received = self.call(a, terminal, @unionInit(Wire.Message, @tagName(kind), chunk)) catch |err| {
                     if (err == error.HandoffSnapshotUnsupported and chunk.offset != 0) return error.IncompleteApplicationSnapshot;
                     return err;
                 };

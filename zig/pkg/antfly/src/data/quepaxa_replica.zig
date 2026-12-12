@@ -503,7 +503,7 @@ pub fn Replica(comptime voters: usize) type {
             const generation = try voter_wal.Generation.read(io, self.genesis.dir);
             if (generation != null and self.genesis.pending) return error.InvalidReplicaEnrollment;
             const generation_dir = if (generation) |selected| try selected.openDir(io, self.genesis.dir) else null;
-            defer if (generation_dir) |dir| dir.close(io);
+            errdefer if (generation_dir) |dir| dir.close(io);
             if (generation_dir) |dir| {
                 const existing_wal = try dir.openDir(io, voter_wal.wal_name, .{ .follow_symlinks = false });
                 existing_wal.close(io);
@@ -639,6 +639,7 @@ pub fn Replica(comptime voters: usize) type {
                 .transport = options.executor,
                 .config = peer_config,
                 .handoff_application = if (linked_storage) &self.checkpoint else null,
+                .voter_snapshot_dir = generation_dir,
             };
             self.mount = .{ .peer = &self.peer, .sink = &self.checkpoint, .apply = options.apply, .binding = binding, .max_local_batch = options.max_local_batch, .sql_lock_authorizer = options.sql_lock_authorizer, .split_authority = options.split_authority };
             self.follower = .{ .peer = &self.peer, .sink = &self.checkpoint, .idle_ms = 25, .entry_budget = self.mount.max_entries };
@@ -926,6 +927,7 @@ pub fn Replica(comptime voters: usize) type {
                     registration.unmount() catch unreachable;
             }
             self.checkpoint.deinit();
+            if (self.peer.voter_snapshot_dir) |dir| dir.close(self.peer.io);
             self.results.deinit();
             self.log.deinit();
             self.journal.close();

@@ -138,10 +138,12 @@ snapshot from an authenticated voter in the same ordered configuration. It
 checks the recipient's overlapping history, preserves payloads it holds outside
 the imported history, and writes the staged WAL at its identity. The snapshot
 covers every slot the recipient could have voted on. Donor recorder state is
-outside the stream. The peer HTTP history client uses the current configuration
-key and limits requests to the pinned cut. Automatic catch-up still needs the
-data host to fetch, install, and publish the application image with the staged
-WAL.
+outside the stream. Voters advertise the verified native image selected by
+their compacted WAL. The HTTP client uses the current configuration key and
+binds the history and snapshot chunks to the offered cut. The receiving voter
+verifies the image and durable outcomes against the staged WAL before voting.
+Automatic catch-up still needs the data host to install and publish the
+application image and staged WAL together.
 
 ## Peer transport and application
 

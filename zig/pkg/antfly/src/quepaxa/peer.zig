@@ -56,7 +56,27 @@ pub fn Peer(comptime Log: type) type {
                 if (index == 0 or index > self.upper) return error.WrongSlot;
                 return self.transfer.voterHistoryEntry(a, index);
             }
+
+            /// Fill a fresh spool. The recipient verifies the native image and
+            /// its outcomes against the independently staged consensus history.
+            pub fn downloadSnapshot(self: *const VoterHistoryClient, a: std.mem.Allocator, io: std.Io, file: std.Io.File) !bool {
+                return self.transfer.downloadVoterSnapshot(a, io, file, self.upper);
+            }
         };
+
+        pub const VoterSnapshotDonor = struct {
+            history: VoterHistoryClient,
+            snapshot: @FieldType(Log.Compaction, "snapshot"),
+        };
+
+        pub fn voterSnapshotDonor(self: *const Self, a: std.mem.Allocator, node: u64, context: operation.RequestContext) !?VoterSnapshotDonor {
+            var history = try self.voterHistoryClient(node, 1, context);
+            const offer = (try history.transfer.voterSnapshotInfo(a)) orelse return null;
+            if (offer.application != history.config.application or !std.meta.eql(offer.snapshot_base, history.config.snapshot_base))
+                return error.WrongApplicationHistory;
+            history.upper = offer.anchor.index;
+            return .{ .history = history, .snapshot = offer.anchor };
+        }
 
         pub fn voterHistoryClient(self: *const Self, node: u64, upper: u64, context: operation.RequestContext) !VoterHistoryClient {
             var donor = self.log.config;
@@ -106,6 +126,8 @@ pub fn Peer(comptime Log: type) type {
         transport: http.RequestExecutor,
         handoff_application: ?*Checkpoint = null,
         handoff_archive_dir: ?std.Io.Dir = null,
+        /// Borrowed from the mounted replica for the life of the peer route.
+        voter_snapshot_dir: ?std.Io.Dir = null,
         mutex: std.Io.Mutex = .init,
         transport_mutex: std.Io.Mutex = .init,
         handoff_archive_mutex: std.Io.Mutex = .init,
@@ -156,6 +178,11 @@ pub fn Peer(comptime Log: type) type {
                     else
                         self.handleHandoffChunk(a, req, &key, try Wire.tag(bytes), inherited);
                 },
+                .voter_snapshot_chunk => {
+                    const correlation = try Wire.tag(bytes);
+                    const file = try self.openVoterSnapshot(req.slot.index);
+                    return self.encodeSnapshotChunk(a, req, &key, correlation, req.message.voter_snapshot_chunk, file);
+                },
                 else => {},
             }
             var owned: ?Log.Content = null;
@@ -172,6 +199,12 @@ pub fn Peer(comptime Log: type) type {
                     .handoff_info => {
                         const h = if (inherited) try self.log.inheritedHistory() else try self.log.handoffInfo(a);
                         break :blk .{ .history_bound = .{ .index = h.anchor.index, .hash = h.anchor.hash, .application = h.application, .incarnation = h.incarnation, .snapshot_base = h.snapshot_base } };
+                    },
+                    .voter_snapshot_info => {
+                        if (req.slot.index != 1) return error.WrongSlot;
+                        const snapshot = (try self.voterSnapshotAnchor()) orelse break :blk .handoff_snapshot_unavailable;
+                        const config = self.log.config;
+                        break :blk .{ .history_bound = .{ .index = snapshot.index, .hash = snapshot.hash, .application = config.application, .incarnation = config.incarnation, .snapshot_base = config.snapshot_base } };
                     },
                     .history_lookup => {
                         const upper = if (inherited) (try self.log.inheritedHistory()).anchor.index else self.log.committed;
@@ -385,11 +418,31 @@ pub fn Peer(comptime Log: type) type {
         }
 
         fn handleHandoffChunk(self: *Self, a: std.mem.Allocator, req: Wire.Frame, key: *const [32]u8, correlation: @TypeOf(@as(Wire.Frame, undefined).correlation), inherited: bool) ![]u8 {
-            const chunk = req.message.handoff_snapshot_chunk;
+            return self.encodeSnapshotChunk(a, req, key, correlation, req.message.handoff_snapshot_chunk, try self.handoffArchive(a, req, inherited));
+        }
+
+        fn voterSnapshotAnchor(self: *Self) !?@FieldType(Log.Compaction, "snapshot") {
+            if (self.voter_snapshot_dir == null or self.log.sealed != null) return null;
+            _ = try self.log.voterHistoryConfig();
+            return self.log.compacted_snapshot;
+        }
+
+        fn openVoterSnapshot(self: *Self, index: u64) !?std.Io.File {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            const snapshot = (try self.voterSnapshotAnchor()) orelse return null;
+            if (snapshot.index != index) return null;
+            return self.voter_snapshot_dir.?.openFile(self.io, compaction_snapshot_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => null,
+                else => return err,
+            };
+        }
+
+        fn encodeSnapshotChunk(self: *Self, a: std.mem.Allocator, req: Wire.Frame, key: *const [32]u8, correlation: @TypeOf(@as(Wire.Frame, undefined).correlation), chunk: Wire.SnapshotChunk, archive: ?std.Io.File) ![]u8 {
             var owned: ?[]u8 = null;
             defer if (owned) |bytes| a.free(bytes);
             const message: Wire.Message = piece: {
-                const file = (try self.handoffArchive(a, req, inherited)) orelse break :piece .handoff_snapshot_unavailable;
+                const file = archive orelse break :piece .handoff_snapshot_unavailable;
                 defer file.close(self.io);
                 const total = try file.length(self.io);
                 const len = @min(chunk.limit, self.config.max_frame_bytes -| Wire.handoff_piece_overhead, total -| chunk.offset);

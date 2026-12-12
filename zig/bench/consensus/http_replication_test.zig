@@ -2282,6 +2282,80 @@ test "QuePaxa HTTP native snapshots resume installation against independently re
     defer a.free(bytes);
     try std.testing.expect(std.mem.indexOf(u8, bytes, Machine.manifest) != null);
     try std.testing.expectError(error.SnapshotTooLarge, source.captureNativeSnapshot(a, donor, rng.random(), 2, 32, bytes.len - 1));
+    {
+        try std.testing.expect((try receiver.voterSnapshotDonor(a, members[0], .{})) == null);
+        var image_dir = std.testing.tmpDir(.{});
+        defer image_dir.cleanup();
+        try image_dir.dir.writeFile(io, .{ .sub_path = Group.compaction_snapshot_name, .data = bytes });
+        const donor_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/staged-donor", .{image_dir.sub_path}, 0);
+        defer a.free(donor_path);
+        var donor_wal = try antfly.wal.WAL.open(donor_path, .{ .backend = .lsm });
+        defer donor_wal.close();
+        const anchor: @FieldType(Log.Compaction, "snapshot") = .{ .index = 2, .hash = try donor.log.prefixHash(2) };
+        const compaction = Group.archiveCompaction(anchor, donor.config.key);
+        const cut = try donor.log.writeCompactedVoter(a, &donor_wal, compaction);
+        var compacted = try Log.recoverCompactedVoter(a, &donor_wal, donor.log.config, cut, compaction);
+        defer compacted.deinit();
+        try source.confirmCompactedVoting(&compacted);
+        const full_log = donor.log;
+        donor.mutex.lockUncancelable(io);
+        donor.log = &compacted;
+        donor.voter_snapshot_dir = image_dir.dir;
+        donor.mutex.unlock(io);
+        defer {
+            donor.mutex.lockUncancelable(io);
+            donor.log = full_log;
+            donor.voter_snapshot_dir = null;
+            donor.mutex.unlock(io);
+        }
+
+        var offered = (try receiver.voterSnapshotDonor(a, members[0], .{})) orelse return error.MissingApplicationSnapshot;
+        try std.testing.expectEqual(anchor, offered.snapshot);
+        offered.history.transfer.max_bytes = Log.PeerProtocol.handoff_piece_overhead + 64;
+        var catchup = std.testing.tmpDir(.{});
+        defer catchup.cleanup();
+        const spool = try catchup.dir.createFile(io, "snapshot", .{ .read = true });
+        defer spool.close(io);
+        var wrong_cut = offered.history;
+        wrong_cut.upper += 1;
+        try std.testing.expect(!(try wrong_cut.downloadSnapshot(a, io, spool)));
+        try std.testing.expect(try offered.history.downloadSnapshot(a, io, spool));
+        const downloaded = try catchup.dir.readFileAlloc(io, "snapshot", a, .limited(limit));
+        defer a.free(downloaded);
+        try std.testing.expectEqualSlices(u8, bytes, downloaded);
+
+        const old_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/old", .{catchup.sub_path}, 0);
+        defer a.free(old_path);
+        var old_wal = try antfly.wal.WAL.open(old_path, .{ .backend = .lsm });
+        defer old_wal.close();
+        var lagging = try Log.create(a, &old_wal, receiver.log.config);
+        defer lagging.deinit();
+        const staged_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/wal", .{catchup.sub_path}, 0);
+        defer a.free(staged_path);
+        var staged = try antfly.wal.WAL.open(staged_path, .{ .backend = .lsm });
+        defer staged.close();
+        try lagging.writeCaughtUpVoter(a, &staged, &offered.history, compaction);
+        var recovered = try Log.recoverCompactedVoter(a, &staged, lagging.config, offered.snapshot, compaction);
+        defer recovered.deinit();
+        try std.testing.expectError(error.SnapshotRequired, recovered.readUpperBound());
+
+        var target_app: Machine = .{ .dir = catchup.dir };
+        const target_observer: Cursor.Observer = .{ .ptr = &target_app, .apply = Machine.apply, .rejection = Machine.rejection };
+        var initializing = try Cursor.openWithResults(io, catchup.dir, &recovered, target_app.machine(), .create, target_observer);
+        initializing.deinit();
+        try std.testing.expectError(error.InterruptedSnapshot, Cursor.restoreNativeSnapshot(io, catchup.dir, &recovered, target_app.machine(), target_observer, downloaded, donor.config.key, limit, offered.snapshot.index));
+        try std.testing.expectError(error.ApplicationSnapshotRecoveryRequired, Cursor.openWithResults(io, catchup.dir, &recovered, target_app.machine(), .recover, target_observer));
+        try std.testing.expectError(error.SnapshotRequired, recovered.readUpperBound());
+        target_app.fail_install = false;
+        try Cursor.restoreNativeSnapshot(io, catchup.dir, &recovered, target_app.machine(), target_observer, downloaded, donor.config.key, limit, offered.snapshot.index);
+        var finished = try Cursor.openWithResults(io, catchup.dir, &recovered, target_app.machine(), .recover, target_observer);
+        defer finished.deinit();
+        try finished.confirmCompactedVoting(&recovered);
+        try std.testing.expectEqual(offered.snapshot.index, try recovered.readUpperBound());
+        const rejected = (try recovered.committedRequest(2)) orelse return error.MissingApplicationResult;
+        try std.testing.expectError(error.IntentConflict, finished.checkResult(group_id, rejected.index, rejected.value, try recovered.prefixHash(rejected.index)));
+        try std.testing.expectEqual(fingerprint, try recovered.requestFingerprint(a, Log.digest(1, admitted), identity.fromAdmitted));
+    }
     var empty = try Cursor.openWithResults(io, target.dir, receiver.log, app.machine(), .create, observer);
     empty.deinit();
 
