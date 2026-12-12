@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import signal
 import subprocess
 import tempfile
@@ -38,6 +39,7 @@ from conftest import (
     internal_service_headers,
     lookup_key_path,
     maybe_preserve_tempdir,
+    resolve_binary_path,
     wait_for_server,
 )
 from helpers import wait_until
@@ -868,8 +870,22 @@ class MultiNodeScalingCluster:
         max_shard_size_bytes: int = 0,
         startup_deadline_at: float | None = None,
         tick_ms: int | None = 25,
+        backend: str = "raft",
+        replication_factor: int = 1,
+        metadata_binary: str | None = None,
+        data_binary: str | None = None,
     ):
         self.binary = binary
+        self.backend = backend
+        self.replication_factor = replication_factor
+        self.metadata_command_prefix = (
+            (metadata_binary,) if metadata_binary else (binary, "metadata")
+        )
+        self.data_command_prefix = (data_binary,) if data_binary else (binary, "data")
+        self.process_env = dict(os.environ)
+        if backend == "quepaxa":
+            self.catalog_incarnation = secrets.token_hex(16)
+            self.process_env["ANTFLY_QUEPAXA_PEER_KEY"] = secrets.token_hex(32)
         self.host = "127.0.0.1"
         self.tempdir = tempfile.TemporaryDirectory(prefix="antfly-zig-scaling-e2e-")
         self.root = Path(self.tempdir.name)
@@ -968,7 +984,7 @@ class MultiNodeScalingCluster:
                     for node in self.metadata_nodes
                 },
             },
-            "replication_factor": 1,
+            "replication_factor": self.replication_factor,
             "max_shard_size_bytes": self.max_shard_size_bytes,
             "max_shards_per_table": 64,
             "default_shards_per_table": 1,
@@ -1000,8 +1016,7 @@ class MultiNodeScalingCluster:
         for node in self.metadata_nodes:
             log = self._open_log(f"metadata-{node['id']}.log")
             command = [
-                self.binary,
-                "metadata",
+                *self.metadata_command_prefix,
                 "--config",
                 str(self.config_path),
                 "--id",
@@ -1018,11 +1033,28 @@ class MultiNodeScalingCluster:
                 "--snapshot-root-dir",
                 str(self.root / f"metadata-{node['id']}-snapshots"),
             ]
+            if self.backend == "quepaxa":
+                profile = self.root / f"metadata-{node['id']}-quepaxa.json"
+                profile.write_text(
+                    json.dumps(
+                        {
+                            "group": (1 << 63) | 1,
+                            "incarnation": self.catalog_incarnation,
+                            "mode": "provision",
+                            "initial_placement": True,
+                            "initial_placement_backend": "quepaxa",
+                            "repair_placements": True,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                command.extend(["--quepaxa-catalog", str(profile)])
             self.metadata_procs.append(
                 self.port_reservations.handoff_to(
                     (node["raft_port"], node["api_port"]),
                     lambda command=command, log=log: subprocess.Popen(
                         debuggable_command(command),
+                        env=self.process_env,
                         stdout=log,
                         stderr=subprocess.STDOUT,
                         cwd=REPO_ROOT,
@@ -1034,7 +1066,7 @@ class MultiNodeScalingCluster:
             if not wait_for_server(
                 url,
                 timeout=self.startup_timeout(30.0),
-                path="/metadata/v1/status",
+                path="/readyz" if self.backend == "quepaxa" else "/metadata/v1/status",
                 processes=[("metadata", proc)],
             ):
                 raise RuntimeError(
@@ -1088,8 +1120,7 @@ class MultiNodeScalingCluster:
         self.data_log_handles[node_id] = log
         self.data_log_paths[node_id] = self.root / log_name
         command = [
-            self.binary,
-            "data",
+            *self.data_command_prefix,
             "--config",
             str(self.config_path),
             "--api-host",
@@ -1113,11 +1144,16 @@ class MultiNodeScalingCluster:
             str(self.root / f"data-{node['id']}-replicas"),
             "--replica-catalog-path",
             str(self.root / f"data-{node['id']}-catalog.txt"),
+            "--snapshot-root-dir",
+            str(self.root / f"data-{node['id']}-snapshots"),
         ]
+        if self.backend == "quepaxa":
+            command.append("--quepaxa-data")
         proc = self.port_reservations.handoff_to(
             (node["api_port"], node["raft_port"]),
             lambda: subprocess.Popen(
                 debuggable_command(command),
+                env=self.process_env,
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 cwd=REPO_ROOT,
@@ -1285,22 +1321,12 @@ class MultiNodeScalingCluster:
 
     def metadata_snapshot(self, index: int | None = None) -> dict[str, Any]:
         if index is not None:
-            response = requests.get(
-                f"{self.metadata_urls[index]}/metadata/v1/admin/snapshot", timeout=10
-            )
-            response.raise_for_status()
-            payload = response.json()
-            assert isinstance(payload, dict)
-            return annotate_metadata_table_names(payload, self.live_data_api_urls)
+            return self.metadata_snapshot_from(index)
 
         last_error: Exception | None = None
-        for url in self.metadata_urls:
+        for peer_index in range(len(self.metadata_urls)):
             try:
-                response = requests.get(f"{url}/metadata/v1/admin/snapshot", timeout=5)
-                response.raise_for_status()
-                payload = response.json()
-                assert isinstance(payload, dict)
-                return annotate_metadata_table_names(payload, self.live_data_api_urls)
+                return self.metadata_snapshot_from(peer_index, timeout_s=5)
             except Exception as exc:
                 last_error = exc
         if last_error is not None:
@@ -1390,10 +1416,21 @@ class MultiNodeScalingCluster:
             json_body=json_body,
         )
 
-    def metadata_snapshot_from(self, index: int) -> dict[str, Any]:
-        response = requests.get(
-            f"{self.metadata_urls[index]}/metadata/v1/admin/snapshot", timeout=10
-        )
+    def metadata_snapshot_from(
+        self, index: int, *, timeout_s: float = 10
+    ) -> dict[str, Any]:
+        url = self.metadata_urls[index]
+        if self.backend == "quepaxa":
+            response = requests.post(
+                f"{url}/internal/v1/catalog/linearizable-snapshot",
+                json={},
+                headers=internal_service_headers(),
+                timeout=timeout_s,
+            )
+        else:
+            response = requests.get(
+                f"{url}/metadata/v1/admin/snapshot", timeout=timeout_s
+            )
         response.raise_for_status()
         payload = response.json()
         assert isinstance(payload, dict)
@@ -1627,9 +1664,12 @@ class MultiNodeScalingCluster:
         statuses: list[dict[str, Any]] = []
         for index, url in enumerate(self.metadata_urls):
             try:
-                response = requests.get(f"{url}/metadata/v1/status", timeout=5)
-                response.raise_for_status()
-                payload = response.json()
+                if self.backend == "quepaxa":
+                    payload = self.metadata_snapshot_from(index, timeout_s=5)["status"]
+                else:
+                    response = requests.get(f"{url}/metadata/v1/status", timeout=5)
+                    response.raise_for_status()
+                    payload = response.json()
                 assert isinstance(payload, dict)
                 statuses.append({"index": index, "url": url, "status": payload})
             except Exception as exc:
@@ -1845,6 +1885,27 @@ def compact_scaling_cluster(request: pytest.FixtureRequest) -> MultiNodeScalingC
         cluster.stop(test_failed=bool(report and report.failed))
 
 
+@pytest.fixture(params=["raft", "quepaxa"])
+def drain_scaling_cluster(request: pytest.FixtureRequest) -> MultiNodeScalingCluster:
+    backend = request.param
+    if backend == "quepaxa" and os.environ.get("ANTFLY_E2E_QUEPAXA") != "1":
+        pytest.skip("set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification")
+    metadata = os.environ.get("ANTFLY_E2E_METADATA_BIN")
+    data = os.environ.get("ANTFLY_E2E_DATA_BIN")
+    cluster = MultiNodeScalingCluster(
+        "antfly" if metadata and data else _scaling_antfly_binary(),
+        backend=backend,
+        replication_factor=3,
+        metadata_binary=resolve_binary_path(metadata) if metadata else None,
+        data_binary=resolve_binary_path(data) if data else None,
+    )
+    try:
+        yield cluster
+    finally:
+        report = getattr(request.node, "rep_call", None)
+        cluster.stop(test_failed=bool(report and report.failed))
+
+
 @pytest.fixture
 def split_scaling_cluster(request: pytest.FixtureRequest) -> MultiNodeScalingCluster:
     cluster = MultiNodeScalingCluster(
@@ -2052,11 +2113,14 @@ def _lookup_from_any_data_node(
     table_name: str,
     key: str,
     expected: dict[str, Any],
+    *,
+    consistency: str | None = None,
 ) -> dict[str, Any] | None:
     for api_url in cluster.live_data_api_urls:
         try:
             response = requests.get(
                 f"{api_url}{lookup_key_path(table_name, key)}",
+                params={"consistency": consistency} if consistency else None,
                 timeout=10,
             )
         except requests.RequestException:
@@ -2083,7 +2147,7 @@ def _insert_docs(
             api_urls = _data_api_urls_for_table(
                 cluster,
                 table_name,
-                require_all_group_leaders=True,
+                require_all_group_leaders=cluster.backend == "raft",
                 min_group_count=min_group_count,
             )
         except (AssertionError, requests.RequestException, ValueError):
@@ -2241,10 +2305,13 @@ def _assert_docs_readable(
     docs: dict[str, dict[str, Any]],
     *,
     timeout_s: float = 60.0,
+    consistency: str | None = None,
 ) -> None:
     for key, expected in docs.items():
         lookup = wait_until(
-            lambda: _lookup_from_any_data_node(cluster, table_name, key, expected),
+            lambda: _lookup_from_any_data_node(
+                cluster, table_name, key, expected, consistency=consistency
+            ),
             timeout_s=timeout_s,
             interval_s=0.5,
         )
@@ -2592,33 +2659,60 @@ def test_autoscaling_adds_data_node_and_assigns_placements(
 
 
 def test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads(
-    multi_node_scaling_cluster: MultiNodeScalingCluster,
+    drain_scaling_cluster: MultiNodeScalingCluster,
 ) -> None:
-    cluster = multi_node_scaling_cluster
+    cluster = drain_scaling_cluster
     table_name = f"scale_stop_{time.time_ns()}"
     cluster.create_table(table_name, num_shards=5)
+    timings = _ScalingPhaseTimings(f"{cluster.backend}_{table_name}")
+    group_ids = _wait_for_group_count(cluster, table_name, min_count=5)
+    ranges = [
+        record
+        for record in cluster.metadata_snapshot()["ranges"]
+        if int(record["group_id"]) in group_ids
+    ]
+    assert len(ranges) == 5, ranges
 
-    docs = {f"doc-{i:02d}": {"title": f"doc {i}", "rank": i} for i in range(12)}
+    def docs_in_every_range(phase: str) -> dict[str, dict[str, Any]]:
+        docs = {}
+        for record in ranges:
+            key = f"{record['start_key']}0-{phase}"
+            assert record["end_key"] is None or key < record["end_key"], record
+            docs[key] = {"phase": phase, "range": record["start_key"]}
+        return docs
+
+    docs = docs_in_every_range("before-drain")
     _insert_docs(cluster, table_name, docs, min_group_count=5)
 
-    group_ids = _wait_for_group_count(cluster, table_name, min_count=5)
-    initial_nodes = wait_until(
-        lambda: (
-            nodes
-            if len(nodes := _placed_nodes_for_groups(cluster, group_ids)) >= 5
-            else None
-        ),
-        timeout_s=60.0,
-        interval_s=0.5,
-    )
-    assert initial_nodes is not None, (
+    def serving_rosters(snapshot: dict[str, Any]) -> dict[int, set[int]]:
+        rosters: dict[int, set[int]] = {group: set() for group in group_ids}
+        for placement in snapshot["placement_intents"]:
+            record = placement["record"]
+            group = int(record["group_id"])
+            if group in rosters and placement["serving_state"] == "serving":
+                assert (record["bootstrap_mode"] == "quepaxa_genesis") == (
+                    cluster.backend == "quepaxa"
+                ), placement
+                rosters[group].add(int(record["local_node_id"]))
+        return rosters
+
+    def initial_rosters() -> dict[int, set[int]] | None:
+        rosters = serving_rosters(cluster.metadata_snapshot())
+        return rosters if all(len(nodes) == 3 for nodes in rosters.values()) else None
+
+    before = wait_until(initial_rosters, timeout_s=60.0, interval_s=0.5)
+    assert before is not None, (
         "table groups were not placed before node stop\n"
         f"snapshot: {cluster.metadata_snapshot()}\n"
         f"{cluster.debug_logs()}"
     )
 
-    node_to_stop = sorted(initial_nodes)[-1]
+    node_to_stop = max(
+        set().union(*before.values()),
+        key=lambda node: (sum(node in voters for voters in before.values()), node),
+    )
     cluster.request_node_shutdown(node_to_stop)
+    phase_started = time.monotonic()
     drained = _wait_node_drained_for_groups(cluster, node_to_stop, group_ids)
     assert drained is not None, (
         "drained node still owned table placements before stop\n"
@@ -2638,6 +2732,7 @@ def test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads(
         f"snapshot: {cluster.metadata_snapshot()}\n"
         f"{cluster.debug_logs()}"
     )
+    timings.record("drain_requested_to_safe_to_terminate", phase_started)
 
     cluster.stop_data_node(node_to_stop)
     cluster.finalize_node_shutdown(node_to_stop)
@@ -2652,7 +2747,24 @@ def test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads(
         f"snapshot: {cluster.metadata_snapshot()}\n"
         f"{cluster.debug_logs()}"
     )
-    _assert_docs_readable(cluster, table_name, docs)
+
+    def replicated_after_removal() -> bool:
+        snapshots = _all_metadata_snapshots(cluster)
+        if snapshots is None:
+            return False
+        rosters = [serving_rosters(snapshot) for snapshot in snapshots]
+        return all(roster == rosters[0] for roster in rosters) and all(
+            len(nodes) == 3 and node_to_stop not in nodes
+            for nodes in rosters[0].values()
+        )
+
+    assert wait_until(replicated_after_removal, timeout_s=60.0, interval_s=0.5), (
+        cluster.debug_logs()
+    )
+    _assert_docs_readable(cluster, table_name, docs, consistency="read_index")
+    fresh_docs = docs_in_every_range("after-drain")
+    _insert_docs(cluster, table_name, fresh_docs, min_group_count=5)
+    _assert_docs_readable(cluster, table_name, fresh_docs, consistency="read_index")
 
 
 def test_autoscaling_finalizes_shard_split_from_size_threshold(
