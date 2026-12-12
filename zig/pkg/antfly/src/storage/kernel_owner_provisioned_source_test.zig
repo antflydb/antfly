@@ -2085,7 +2085,7 @@ test "ordered history routed pages retain real images and discard failed final f
     var applied = false;
     for (0..100) |_| {
         owners.applyPreparedTimestampedBatchGroupLocalAtRaftEntry(a, 7, "docs", descriptor, .{ .source_producer = .ordinary, .writes = &.{.{ .key = "one", .value = "{\"v\":1}" }} }, 1, 2, 1_700_000_000_000_000_000) catch |err| switch (err) {
-            error.StorageBusy, error.WriterLocked => {
+            error.StorageBusy, error.WriterLocked, error.RaftApplyWriterUnavailable => {
                 try std.testing.io.sleep(.fromMilliseconds(2), .awake);
                 continue;
             },
@@ -3174,9 +3174,9 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
     };
     {
         const time = @import("antfly_platform").time;
-        const entry = owner_source.entries.items[0];
-        entry.exclusive_active = true;
-        defer entry.exclusive_active = false;
+        var exclusive = try owner_source.exclusiveLeaseForTest(7001);
+        defer exclusive.deinit();
+        const entry = exclusive.entry;
         const started = time.monotonicNs();
         try Admission.expectTimeout(owner_source.readSource().queryGroupLocal(alloc, 7001, "articles", .{
             .execution_deadline_ns = started + 20 * std.time.ns_per_ms,
@@ -3203,7 +3203,14 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
     // Registry contention must use the same interruptible wait, not a spin lock
     // that prevents the request from reaching its cancellation checks.
     {
-        try std.testing.expect(owner_source.mutex.tryLock());
+        // Let the status publisher finish any current registry visit.
+        // Start the request budget only after this fixture owns the lock.
+        const clock = @import("antfly_platform").time;
+        const until = clock.monotonicNs() +| std.time.ns_per_s;
+        while (!owner_source.mutex.tryLock()) {
+            if (clock.monotonicNs() >= until) return error.TestRegistryBusy;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
         defer owner_source.mutex.unlock();
         try Admission.expectTimeout(owner_source.readSource().queryGroupLocal(alloc, 7001, "articles", .{
             .execution_deadline_ns = @import("antfly_platform").time.monotonicNs() + 20 * std.time.ns_per_ms,
@@ -3211,12 +3218,19 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
     }
 
     // Background publication uses only existing owners and does not open a DB.
-    const owner_count = (try owner_source.maintenanceSource().maintenanceSnapshot(false)).owner_count;
-    write_source.publishCachedWriterRuntimeStatusesBestEffort(alloc);
-    try std.testing.expectEqual(owner_count, (try owner_source.maintenanceSource().maintenanceSnapshot(false)).owner_count);
     {
-        var published = (try snapshot_cache.snapshot(alloc, "articles")).?;
+        const owner_count = owner_source.ownerCountForTest();
+        const misses = owner_source.cacheStats().miss_count;
+        const clock = @import("antfly_platform").time;
+        const until = clock.monotonicNs() +| std.time.ns_per_s;
+        var published = while (clock.monotonicNs() < until) {
+            write_source.publishCachedWriterRuntimeStatusesBestEffort(alloc);
+            if (try snapshot_cache.snapshot(alloc, "articles")) |observed| break observed;
+            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+        } else return error.ExpectedResidentGroupObservation;
         defer published.deinit(alloc);
+        try std.testing.expectEqual(owner_count, owner_source.ownerCountForTest());
+        try std.testing.expectEqual(misses, owner_source.cacheStats().miss_count);
         try std.testing.expectEqual(@as(usize, 1), published.items.len);
         try std.testing.expectEqual(@as(u64, 7001), published.items[0].group_id);
         try std.testing.expectEqual(@import("antfly_local_sources").api_runtime_status.RuntimeStatusFreshness.fresh, published.items[0].metadata.freshness);
@@ -3244,8 +3258,18 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
         var status_catalog = Catalog{ .include_cold_group = true };
         var status_source = kernel_owner_source.ProvisionedKernelOwnerSource.init(alloc, status_root, status_catalog.iface(), read_gate.alreadyReadSafeBarrier());
         defer status_source.deinit();
-        _ = try status_source.reconcileTableGroup(7001, "articles");
-        var partial_status = (try status_source.writeSource().localRuntimeStatuses(alloc, "articles")) orelse return error.ExpectedResidentGroupObservation;
+        // Both the reconciliation turn and observation are nonblocking.
+        // Require a real resident observation before injecting contention.
+        const clock = @import("antfly_platform").time;
+        const until = clock.monotonicNs() +| std.time.ns_per_s;
+        while ((try status_source.reconcileTableGroup(7001, "articles")).state == .busy) {
+            if (clock.monotonicNs() >= until) return error.TestServingReconcileDidNotComplete;
+            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        var partial_status = while (clock.monotonicNs() < until) {
+            if (try status_source.writeSource().localRuntimeStatuses(alloc, "articles")) |observed| break observed;
+            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+        } else return error.ExpectedResidentGroupObservation;
         defer partial_status.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 1), partial_status.items.len);
         try std.testing.expectEqual(@as(u64, 7001), partial_status.items[0].group_id);
@@ -3443,13 +3467,23 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
     try std.testing.expect(!write_source.finishExpiredAutoBulkIngestBestEffort());
     try std.testing.expectEqual(@as(u64, 0), write_source.autoBulkIngestStatsBestEffort().open_entries);
     try std.testing.expectEqual(@as(usize, 1), owner_source.ownerCountForTest());
-    const structural = (try owner_source.writeSource().reconcileTableGroupLocal(
-        7001,
-        "articles",
-        null,
-        false,
-    )).?;
-    try std.testing.expect(structural.state == .complete);
+    // Background work from bulk ingest can briefly hold the DB apply lock.
+    const reconcile_clock = @import("antfly_platform").time;
+    const reconcile_deadline = reconcile_clock.monotonicNs() +| std.time.ns_per_s;
+    while (true) {
+        const structural = (try owner_source.writeSource().reconcileTableGroupLocal(
+            7001,
+            "articles",
+            null,
+            false,
+        )) orelse return error.MissingTable;
+        if (structural.state != .busy) {
+            try std.testing.expectEqual(.complete, structural.state);
+            break;
+        }
+        if (reconcile_clock.monotonicNs() >= reconcile_deadline) return error.TestServingReconcileDidNotComplete;
+        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
     try std.testing.expectEqual(@as(usize, 1), owner_source.ownerCountForTest());
 
     var replicated_descriptor = try owner_source.loadDescriptor(alloc, 7001, "articles");

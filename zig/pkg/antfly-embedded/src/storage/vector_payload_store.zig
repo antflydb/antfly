@@ -556,7 +556,9 @@ pub const Store = struct {
         // Positional batches retain a read lease outside SourceLock. Copying
         // every segment's metadata for each bounded batch makes lease creation
         // grow with the entire table instead of the requested vectors.
-        if (self.shared_catalog or self.usesPublishedReads()) try opened.shareSegmentCatalog();
+        if (self.shared_catalog or self.usesPublishedReads()) {
+            try opened.prepareSourceSegmentCatalog(if (opened == &self.opened) null else &self.opened);
+        }
         // Even without published readers, the first writer needs a successor.
         try opened.shareRecoveredWal();
     }
@@ -2779,6 +2781,12 @@ pub const Store = struct {
         return self.collectStepWithPolicy(primary, budget_bytes, true);
     }
 
+    // Taking DB.apply cannot complete another owner's checkpoint or resolve a
+    // pending primary commit. Recheck all these fences inside the actual step.
+    fn collectionOwnerBusyLocked(self: *const Store) bool {
+        return self.checkpoint_running or self.retiring != null or self.stats.unresolved_primary_commits != 0;
+    }
+
     /// A periodic mark with no known garbage may wait for a gap between
     /// readers. Actual debt and a collection already in progress keep their
     /// normal admission, including persisted reclaim deadlines.
@@ -2791,7 +2799,9 @@ pub const Store = struct {
             self.background_admission_deferred_ns = null;
             return .idle;
         }
-        if (self.poisoned or self.collection != null or self.marking != null or self.retiring != null or
+        if (self.poisoned) return .required;
+        if (self.migration_retention.load(.acquire) or self.collectionOwnerBusyLocked()) return .opportunistic;
+        if (self.collection != null or self.marking != null or
             self.obsolete_debt != 0 or self.garbage_deadline_seconds != null or
             self.stats.unreferenced_payload_bytes_at_collection != 0) return .required;
         // Even an audit with no previously recorded debt eventually runs
@@ -2853,11 +2863,9 @@ pub const Store = struct {
         if (self.read_only) return error.ReadOnly;
         if (self.poisoned) return error.VectorPayloadStorePoisoned;
         if (self.migration_retention.load(.acquire)) return false;
-        if (self.checkpoint_running or self.retiring != null) {
-            self.stats.collection_deferrals += 1;
-            return false;
-        }
-        if ((self.collection == null and self.marking == null and self.active_sessions.load(.acquire) != 0) or self.stats.unresolved_primary_commits != 0) {
+        if (self.collectionOwnerBusyLocked() or
+            (self.collection == null and self.marking == null and self.active_sessions.load(.acquire) != 0))
+        {
             self.stats.collection_deferrals += 1;
             return false;
         }
@@ -7402,6 +7410,17 @@ test "background collection admission preserves debt and bounds audit deferral" 
     try std.testing.expect(store.backgroundCollectionAdmission() == .required);
     store.obsolete_debt = 0;
     store.garbage_deadline_seconds = 1;
+    try std.testing.expect(store.backgroundCollectionAdmission() == .required);
+    store.checkpoint_running = true;
+    try std.testing.expect(store.backgroundCollectionAdmission() == .opportunistic);
+    store.checkpoint_running = false;
+    store.stats.unresolved_primary_commits = 1;
+    try std.testing.expect(store.backgroundCollectionAdmission() == .opportunistic);
+    store.stats.unresolved_primary_commits = 0;
+    store.migration_retention.store(true, .release);
+    try std.testing.expect(store.backgroundCollectionAdmission() == .opportunistic);
+    store.migration_retention.store(false, .release);
+    // Debt regains fair exclusive admission as soon as it can be serviced.
     try std.testing.expect(store.backgroundCollectionAdmission() == .required);
     store.garbage_deadline_seconds = null;
     store.garbage_max_age_ns = 0;

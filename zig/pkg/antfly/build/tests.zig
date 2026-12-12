@@ -5339,17 +5339,45 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     dense_index_lifecycle_regression_step.dependOn(&run_dense_index_repair_status_tests.step);
     dense_index_lifecycle_regression_step.dependOn(&run_dense_index_repair_runtime_tests.step);
 
+    const rabitq_tests = b.addTest(.{
+        .root_module = antfly_test_mod,
+        .filters = &.{"frozen passage RaBitQ rebuild compares scoped top 100"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, rabitq_tests, "install-passage-rabitq-bench", "Build the scoped HBC precision comparison", "passage-rabitq-bench");
     const passage_page_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "filtered passage page projects top 100", "cold numeric range proof contention" },
+        .filters = &.{ "cold reverse ordinal misses", "db dense filter hydration only looks up required hit ordinals", "sorted local passage probes reuse a compressed block within the batch", "flat routed search leaves the unrelated upper tree cold", "filtered passage page projects top 100", "cold numeric range proof contention", "typed doc values coverage admission honors cancellation deadline and contention", "typed doc values coverage retries a failed", "eight cold proof readers", "contended immutable proof" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, passage_page_tests, "install-filtered-passage-bench", "Install the filtered passage query reproducer", "filtered-passage-bench");
     b.step("antfly-filtered-passage-test", "Measure eight filtered dense page queries against a reopened database")
         .dependOn(&addFilteredTestRunArtifact(b, passage_page_tests).step);
+    const passage_replacement_tests = b.addTest(.{
+        .root_module = antfly_test_mod,
+        .filters = &.{ "passage replacement times final acknowledgement", "passage replacement distinguishes a prior primary acknowledgement", "dense metadata prefetch includes legacy ordinal" },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, passage_replacement_tests, "install-passage-replacement-bench", "Install the standalone dense catch-up benchmark", "passage-replacement-bench");
+    const insert_route_tests = b.addTest(.{
+        .root_module = antfly_test_mod,
+        .filters = &.{ "coalesced batch insert keeps routed child nodes", "coalesced batch insert routes writes with quantized child scores" },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, insert_route_tests, "install-hbc-insert-route-bench", "Install the replacement batch routing benchmark", "hbc-insert-route-bench");
+    b.step("antfly-hbc-insert-route-test", "Check exact and quantized replacement batch routing")
+        .dependOn(&addFilteredTestRunArtifact(b, insert_route_tests).step);
+    const split_matrix_tests = b.addTest(.{
+        .root_module = antfly_test_mod,
+        .filters = &.{"five qualification-sized leaf splits"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, split_matrix_tests, "install-split-matrix-bench", "Install just the replacement split matrix benchmark", "split-matrix-bench");
+    b.step("antfly-split-matrix-test", "Exercise external vector loads for five replacement leaf splits")
+        .dependOn(&addFilteredTestRunArtifact(b, split_matrix_tests).step);
     const cold_split_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "replay matrix reads exact native base", "dense split matrix reads inline primary", "dense vector block physical order", "independent maintenance", "cold dense ordinal fills", "dense bulk-ingest populates primary ordinal", "dense mapping commit failure rolls back", "resident writer resumes derived embeddings", "document write progresses while vector writer waits for WAL capacity", "owner schema reconciliation yields group admission", "prepared owner schema permits a durable vector write", "dense replacement publishes a vector acknowledged", "native member bindings preserve updates deletes old readers and restart", "detached posting metadata batch survives mutations tombstones and index destruction", "hbc external rerank completes saved locations before metadata fallback", "cold exact advice merges adjacent pages", "adaptive reads detect cold pages", "read dispatch profiling preserves request ownership", "bounded read workers process every request once", "adaptive read cost and available work", "cold algebraic schema reconciliation shares unchanged catalog", "idle graph directory discovery", "dense scoped snapshot keeps two tenant rankings", "DB query snapshot activates for public single-dense", "query snapshot eligibility declines residual", "idle artifact metadata maintenance admits new readers", "db apply fences wait through their borrowed runtime", "idle sparse compaction leaves shared admission", "sparse compaction discovery requires a full cohort", "posting WAL restart replays repeated base and quantized patches", "partitioned posting WAL recovery preserves patch order", "immutable posting delta embeds exact centroid replacements", "native posting initial acceleration is distinct" },
+        .filters = &.{ "streaming split vector workspace", "replay matrix reads exact native base", "dense split matrix reads inline primary", "dense vector block physical order", "independent maintenance", "cold dense ordinal fills", "dense bulk-ingest populates primary ordinal", "dense mapping commit failure rolls back", "resident writer resumes derived embeddings", "document write progresses while vector writer waits for WAL capacity", "owner schema reconciliation yields group admission", "prepared owner schema permits a durable vector write", "dense replacement publishes a vector acknowledged", "native member bindings preserve updates deletes old readers and restart", "detached posting metadata batch survives mutations tombstones and index destruction", "hbc external rerank completes saved locations before metadata fallback", "cold exact advice merges adjacent pages", "adaptive reads detect cold pages", "read dispatch profiling preserves request ownership", "bounded read workers process every request once", "adaptive read cost and available work", "cold algebraic schema reconciliation shares unchanged catalog", "idle graph directory discovery", "dense scoped snapshot keeps two tenant rankings", "DB query snapshot activates for public single-dense", "query snapshot eligibility declines residual", "idle artifact metadata maintenance admits new readers", "dense search bandwidth admission is FIFO and work weighted", "db apply fences wait through their borrowed runtime", "idle sparse compaction leaves shared admission", "sparse compaction discovery requires a full cohort", "posting WAL restart replays repeated base and quantized patches", "partitioned posting WAL recovery preserves patch order", "immutable posting delta embeds exact centroid replacements", "native posting initial acceleration is distinct" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-cold-split-test", "Check dense maintenance reads and replay generation fences")
@@ -7738,6 +7766,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     b.step("antfly-cold-storage-test", "Check sealed WAL recovery and foreground writes during checkpoint staging")
         .dependOn(&addFilteredTestRunArtifact(b, cold_storage_tests).step);
+    const retained_split_bench = b.addTest(.{
+        .root_module = native_vector_store_test_mod,
+        .filters = &.{"retained split matrix native lookup benchmark"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, retained_split_bench, "install-retained-split-bench", "Install read-only retained vector split lookup benchmark", "retained-split-bench");
     const checkpoint_bench = b.addTest(.{
         .root_module = native_vector_store_test_mod,
         .filters = &.{ "source checkpoint foreground write latency benchmark", "durable passage writes during vector reads benchmark", "cold mapped exact candidate latency benchmark", "cold posting directory traversal benchmark" },

@@ -240,6 +240,15 @@ Run `zig build antfly-filtered-passage-test` from `zig/`. The fixture creates tw
 
 On Linux the fixture asks the kernel to evict its own clean files before reopen. For a storage-constrained run, build `install-filtered-passage-bench` with the same Linux target as the posting benchmark and run `filtered-passage-bench` in its limited-I/O container. `PASSAGE_PAGE` reports elapsed DB time for the slowest caller, preparation of its dense request, the inner dense search, and the projected-read portion of that search. The small fixture measures the database entry point used by the local query provider and exercises bounded hydration independently of HTTP transport, the OfficeQA corpus and the full Antfly executable.
 
+For a first query and its immediate warm repeat, run the installed test binary once per caller count. Each invocation seeds and reopens a fresh 256-row database. Every caller verifies all 100 ordered IDs and projected pages against the fixture oracle. `db_ns` is the slowest individual DB request. `wave_ns` runs from releasing the ready threads to the last DB return, excluding subsequent oracle checks.
+
+```sh
+for callers in 1 8; do
+  ANTFLY_BENCH_PASSAGE_CALLERS=$callers ./zig-out/bin/filtered-passage-bench --suite-filter "filtered passage page projects top 100" --require-no-skips
+done
+```
+
+
 ### Recovery publication and filtered projection on the matched VM
 
 ReleaseFast revision `ccbac02b20` and the build-reservation revision `9894d80da0` produced identical binaries (SHA-256 `88a61626cc0bb2165e634d458b56284c047e22853d5ed22aced69f2e3f9b9501`). One replay ran on the retained VM. Both 128-document preflight batches returned the expected 404s and the previously acknowledged control document returned 200.
@@ -605,3 +614,2479 @@ In the first retained eight-reader control wave on `68a5102737`, failed query 8 
 Score the retained eight-reader cold receipts with `python3 scripts/bench/passage_cold_wave.py --control control-first.jsonl control-last.jsonl --candidate candidate-first.jsonl candidate-last.jsonl`. Each file must contain the same eight distinct cold ordinals and measure completion from simultaneous release. The report shows every wave, pooled request p95, correctness, and whether both candidate maxima fall below the observed control ranges. An incomplete or incorrect control cannot establish a timing improvement on equal work. The absolute candidate gate is reported independently.
 
 For an independent exact-ranking check, run `python3 scripts/bench/passage_rerank_oracle.py plan.json posting.f32 trial-*.log`. Add `--ordinal N` for a one-caller receipt. The oracle reads each frozen candidate from its packed reference location and independently computes cosine distance, sorts by distance and member ID, and verifies the candidate count and score digest for every cold and warm wave. On the retained eight queries (5,766 candidates total, 376–899 per query), all 64 per-query observations across four native and packed trials matched. In-memory substitutions of a wrong digest, a missing ordinal and a duplicate ordinal each failed verification. This verifies exact reranking within the frozen candidate sets. Candidate generation and tenant enforcement use separate query-path checks.
+
+#### Paired cold and bounded lifecycle controls on 6719e02ff6
+
+In control/candidate/candidate/control order, independent eight-query cold waves finished in 15.34/16.30/34.08/14.93 s. All controls and the first candidate wave returned eight correct rankings. The second candidate wave returned HTTP 200 and the correct tenant scope for ordinal 288, but its ranking changed. Its profile had no native filter candidates and reranked 5,256 members from 28,800 approximate candidates. In every matching execution of that ordinal the native filter had 34,722 candidates and reranked 871 from 900. On this candidate, transient contention loading a numeric witness or typed-column proof could decline filter pushdown. The local regression now holds the witness lock and requires an expiring request to honor its deadline. Cold callers can join proof initialization before choosing their candidate set. The profiled divergence identifies the lost filter path; the receipt does not name the contended proof. In the first correct candidate wave, the slowest request used 5.31 s for rerank metadata and 10.85 s for vector reads. The largest owner-admission waits in the two candidate waves were 2 and 33 ms. Across 1,000 sequential warmed requests per revision, all rankings matched. Candidate p95/p99 were 17.7/18.6 ms and control p95/p99 were 16.2/17.5 ms.
+
+On the same VM, all 1,024 supplied-vector rows acknowledged in 32 batches. Batch p95/max were 1.248/1.638 s. All 376 scheduled active reads through catch-up returned the expected tenant and projection with zero skips and errors, at p95/p99/max 0.152/0.254/0.387 s. The replacement started at target 8757, reached applied/target 8790/8790 at 152.74 s after acknowledgement, showed the last row by ID at 149.18 s and ranked it first at 175.37 s. The server recorded 182 publication refusals due to other owner leases during the diagnostic. The trial passed continued serving and warm search, and missed the write-p95, cold correctness/latency and freshness targets.
+
+The standalone payload-only replay used the same native candidate locations and checked every ordered score digest against the independent oracle. At 300 read IOPS, one broad cold caller took 1.64–1.85 s and eight broad cold callers took 17.53–17.81 s. With one candidate per query the cold eight-reader waves took 0.35–10.35 ms. These are storage-fixture results on the capped device. The VM server measurements include separate metadata, owner and projection work.
+
+### Reproduce the cold payload tail without the paper corpus
+
+The standalone Zig scorer takes about a minute to exercise the known-slow control. The public seed reproduces the eight qualification candidate counts, 768 float32 coordinates per vector and 5,307 distinct vectors across 5,766 requests. It randomizes values, candidate overlap positions and file offsets. The sparse control reads one candidate per caller. The runner uses the same first caller in every wave, evicts the file before each cold wave, immediately repeats warm, and checks every ordered score digest against a separate Python implementation after timing.
+
+Build only the scorer with the repository Zig toolchain. Run the following on Linux inside a cgroup with the fixture data device limited to 300 read IOPS. Set `DATA_DEVICE` to its major:minor from `io.max`. Use fresh directories on that device.
+
+```sh
+zig build-exe zig/bench/vectors/retained_payload.zig -OReleaseFast -lc -femit-bin=/tmp/passage-scorer
+python3 scripts/bench/passage_rerank_fixture.py "$DATA_DIR/fixture"
+python3 scripts/bench/passage_rerank_replay.py /tmp/passage-scorer "$DATA_DIR/fixture" "$DATA_DIR/receipts" --device "$DATA_DEVICE" --require-slow-control
+```
+
+Pass `--wave opening` to the fixture generator to exercise the first eight scheduled qualification queries' shortlist shapes. The opening wave has 5,316 candidate occurrences, 5,020 distinct members and two query vectors. Readers 0 and 2 share 148 members, as do readers 1 and 5. All other pairs are disjoint. Member IDs, payloads and offsets are synthetic. This isolates rerank payload contention. The scheduled DB replay exercises metadata, document projection and arrival spacing, and the public HTTP trial also includes admission and recovery.
+
+The known-bad gate requires both eight-reader cold waves to exceed five seconds, the same caller to slow by over 2× relative to both solo runs, and 3,500–8,500 device reads per broad wave. Sparse cold and broad warm controls must finish under one second with at most 16 reads apiece. Use the flag only to validate the control. For an optimization, compare the receipts for the same seed, device and limit, including the slowest caller, total wave, bytes and exact rankings. These timings isolate vector payload I/O. The filtered-plan DB test, owner-admission test and scheduled replacement trial cover different parts of the qualification.
+
+On local Linux with four CPUs and the 300-IOPS cap, the broad cold waves took 17.69 and 17.70 s, with 5,307 reads and 37,957,632 bytes each. The first caller took 1.68–1.75 s alone and 11.29–11.49 s under contention. Warm broad waves took 4.52–4.90 ms and read zero bytes from the device. All 72 cold and warm ordered score digests matched the independent oracle.
+
+### Replacement publication after an apply lease ends
+
+Run `zig test zig/pkg/antfly/src/api/owner_apply_pins.zig` from the repository root. The test holds a preparation pin and a reader while apply publishes two releases. Publication must decline while a live reader or apply pin remains, succeed after the final release, and leave the preparation pin intact when the control worker accounts for releases a second time. Restoring the previous user-count-only check fails the final promotion assertion. The linked owner regression is selected by `-Dstorage-owner-source-test-filter=startup promotion accounts` on the `antfly-storage-owner-source-test` target. The qualification trace reported other owner leases but did not distinguish live leases from released pins awaiting accounting.
+
+The public scorer also records Linux process peak RSS after each wave. On a repeat the cold eight-caller waves took 17.68–17.69 s with peak scorer RSS of 3.37–3.38 MiB. The solo broad controls peaked at 1.37 MiB. Each process runs cold followed by warm, so the warm high-water mark includes the cold phase. Filesystem page cache and server memory are outside this measure.
+
+The status-only replacement diagnostic on `6719e02ff6` sampled 8790/8822 through 39.3 s after acknowledgement, then observed 8822/8822 at 40.0 s. In the earlier search-and-status diagnostic, 244 samples retained 8757/8790 through 152.2 s and one observed 8790/8790 at 152.7 s. Neither series exposed an intervening applied sequence. These endpoints constrain when convergence became observable. They do not establish whether replay, checkpoint publication or status refresh consumed that interval.
+
+The cold-wave scorer records the ordinal and duration of each unsuccessful request. It distinguishes transport and HTTP failures, errors inside a successful HTTP envelope, tenant mismatch and ranking mismatch where the receipt records tenant scope separately. Replaying the previous receipt identified ordinal 288 as a query-status-200 ranking mismatch after 34.08 s. The wave failed correctness and latency.
+
+An optimistic payload-only diagnostic used the independent cosine oracle to select the best 100 candidates for each of the eight queries *before* timing. It then read those vectors from their original scattered offsets in original candidate order and scored them with Zig. With the public seed and 300 read IOPS, two waves took 2.59–2.61 s and issued 782 device reads each. All 32 cold/warm score digests matched. The frozen real candidate lists had 779 distinct winners across 272 native files, spanning 1,364 pages in 771 disjoint runs (4 KiB pages). The real page counts describe file layout. The timed winner-only result is synthetic and excludes winner selection, metadata and serving. It motivates measuring physical locality or exact reconstruction alongside candidate pruning.
+
+### Independently verify the frozen rerank windows
+
+Run `python3 scripts/bench/passage_scope_oracle.py PLAN PACKED_VECTORS MEMBER_DOCS_TSV QUESTIONS_JSON SOURCE_DOCUMENTS_DIR > oracle.json` beside the private inputs. Pass `--oracle oracle.json` to `passage_cold_wave.py` for receipts containing ordered response digests. The verifier reconstructs each candidate's tenant-specific document key, checks the structured predicate and exact source-vector bytes, and independently scores the frozen shortlist. It hashes the top 100 document IDs and projected pages. It measures exact ordering within that shortlist. ANN recall against the entire corpus requires a separate exhaustive reference.
+
+On the eight frozen queries, all 5,766 candidate occurrences passed source-vector and tenant/predicate checks. The eight independently computed digests matched the earlier correct API receipts when ties in float32 distance were ordered by document key. For ordinal 240, ranking by unrounded double-precision distance changed the digest. The gate reports any new response divergence independently of the historical comparison.
+
+An exhaustive cosine scan of the eligible source vectors found 796 of the 800 frozen top-100 results in the global top 100 across these eight queries. The per-query overlaps, in ordinal order, were 100, 100, 99, 100, 99, 99, 99 and 100. This checks ANN retrieval against source vectors. OfficeQA relevance recall uses separate judgments.
+
+On the four-wave matched trial of `0525924c5a`, the candidate returned all 16 source-verified cold rankings. The two eight-request waves finished in 0.570 s and 1.504 s. The first control timed out on all eight requests at 180 s and the last control returned eight correct rankings in 0.358 s. The absolute cold gate passed. The paired improvement gate failed. The server containers had no explicit cgroup read-IOPS limit. The standalone 300-IOPS numbers describe a separate device condition.
+
+The first control spent about 154 s in owner admission. During that interval the replacement group's open took 152.68 s, including 60.25 s in table storage and 91.38 s loading indexes. The serving group's later reopen took 0.108 s. With write-stall tracing enabled, `cold_wait_begin` and `cold_wait_end` now identify the requested and blocking groups. The physical owner's begin/end events describe its recovery and admission modes.
+
+On the same candidate, the 32-batch status-only run acknowledged all 1,024 rows (batch p95 608 ms, max 652 ms). After the final acknowledgement, dense collection for sequence 8854 finished at 60.55 s. The worker reported 59.17 s in apply and 1 ms collecting records. Capture finish reported persisted progress at 62.10 s and the status endpoint observed equality at 62.27 s. The last vector ranked first at 148.36 s. These measurements identify worker apply as the dominant delay before equality in this run. The broad query started after status convergence.
+
+The standalone cold-owner wave holds replacement open throughout a one-reader and an eight-reader interleaving. Only the serving owner completes. Restoring a global reservation makes the first serving request select the paused replacement as its blocker. This tests the admission dependency without waiting for a client timeout. It does not reproduce the physical open duration or establish the historical opener's mode.
+
+A second 32-batch diagnostic on the same runtime observed sequence equality after 13.78 s and broad rank one after 30.78 s. In the final worker apply, five non-root leaf splits involved 856 input members. Of 7.447 s in splitting, 7.439 s went to the external matrix loader and 1 ms to matrix metadata lookup. Run `ANTFLY_BENCH_METRICS=1 zig build antfly-split-matrix-test` from `zig/`. The retained loader reported five generation attempts, 834 native vectors, zero rejected generations and zero source fallback batches. The fixture opens a file-backed immutable generation and loads 834 permuted vectors in five groups, checking those counters and every coordinate at its original destination. With metrics enabled, the loader separately times native location resolution and payload ordering, reading and transformation. The per-group counts are synthetic. File placement, cache residency and device contention affect elapsed time.
+
+Build the test executable with `zig build install-split-matrix-bench` and run `zig-out/bin/split-matrix-bench` for repeated measurements. On Linux, set `ANTFLY_BENCH_SPLIT_COLD=1` to evict only the fixture's mapped blocks, verify zero resident pages with mincore, then run the same five splits twice. Wave 0 starts cold and wave 1 follows immediately. Both verify all 834 vectors. Set `ANTFLY_BENCH_DENSE_IO_DEVICE` to the device's major:minor to record cgroup reads and bytes for each wave. A failed residency check invalidates the cold run. Set `ANTFLY_BENCH_SPLIT_COSINE=1` to run the production cosine transform on the same file layout and member order. The default squared-L2 control uses the production transform too. Both verify every output component after timing against the analytic result for the input vector.
+
+The stopped replacement group's CURRENT manifests identify 128 shards per plane. Its artifact-reference directory names 384 segments and its float32 payload store names 2,944. A matrix lookup can therefore traverse both the artifact directory and the digest-keyed payload directory. The split benchmark defaults to both planes, using a single compacted base per plane and 128 shards. Set `ANTFLY_BENCH_SPLIT_DIRECT=1` for the single-plane control at the same shard count. The fixture preserves key indirection and destination ordering. The retained delta history and observed 7.44-second wait require separate verification.
+
+On the matched VM the two-plane compacted fixture took 34.5 and 48.3 ms cold (851 device reads each). Its direct controls took 28.3 and 33.8 ms (721 reads each). The four immediate warm repeats took 0.51–0.68 ms and issued zero device reads. Every vector matched in all eight waves. Compact synthetic generations did not reproduce the 7.439 s external load.
+
+For an offline storage comparison, build `zig build install-retained-split-bench`. On Linux set `ANTFLY_BENCH_SPLIT_TABLE` to a read-only mount of a **stopped disposable** table-db directory and `ANTFLY_BENCH_SPLIT_PLAN` to a JSON array of 834 objects. Each object carries a hexadecimal artifact `key` and the independently computed `sha256` of its 768 little-endian float32 coordinates. Run `zig-out/bin/retained-split-bench --require-no-skips`. It opens both CURRENT/WAL cuts read-only, evicts their immutable blocks, checks residency, and records location and payload times separately for a cold wave and warm repeat. Each group uses the production storage lookup, physical ordering and exact decode functions. It checks all output hashes outside timing. Sampled artifact keys exercise the real storage geometry. The retained trace did not record the exact membership of its five splits.
+
+The first retained-file trial verified 907,767 evicted pages and all 834 sampled vector checksums on both waves. The cold lookup took 6.105 s (0.798 s locating vectors, 5.307 s ordering and reading payloads). The cgroup issued 24,159 reads totaling 98,955,264 bytes for 2,562,048 bytes of requested coordinates. The warm repeat took 4.17 ms with zero device reads. The benchmark container needed permission to observe Linux page residency on its read-only mount. A run that fails this check produces no cold timing. Set `ANTFLY_BENCH_SPLIT_RANDOM_PAYLOAD=1` to test random-access advice on the benchmark's private mappings of the source blocks.
+
+Four subsequent retained cold waves used the same 24,159 device reads and 98,955,264 bytes each. Default mapping advice took 856 and 891 ms. Random payload advice took 953 and 914 ms. Across the four waves, location resolution consumed 806–894 ms and payload access consumed 50–59 ms. The first 6.105-second sample and these later samples all began with zero guest block pages resident. Host storage residency was uncontrolled. The experiment supplied no evidence for changing production read-ahead. Set `ANTFLY_BENCH_SPLIT_SOURCE_DIRECTORY=1` to build the existing digest location directory before eviction and compare the same requests. The receipt records the cost of building the entire directory and its allocated slot capacity.
+
+The counterbalanced default/directory/directory/default comparison returned all 834 expected checksums in every cold and warm wave. Cold times in run order were 4.127 s, 0.419 s, 0.370 s and 0.954 s. Both default trials issued 24,159 reads (98,955,264 bytes). Both directory trials issued 10,875 (44,544,000 bytes), a 55% reduction. Directory construction took 66–86 ms under the observed host cache conditions, before eviction and timing. It held 1,114,915 digests in 2,097,152 allocated slots. This measures the value of directing a lookup to its source segment. A default production policy still needs a bounded memory cost and generation-safe behavior during updates and retirement.
+
+A 1,706,848-byte segment membership filter checks only the stored hash of each index row, including tombstones. It can skip segments that cannot contain the requested hash. Positive probes retain the normal version, key, deletion and payload checks. On the same 834 members, two filtered runs issued 11,248 physical reads / 46,071,808 bytes and took 454 and 414 ms cold. The two controls issued 24,159 reads / 98,955,264 bytes and took 4.045 s and 980 ms. The filtered warm repeats took 3.1–3.2 ms. All outputs matched. Construction took 3.8–4.2 ms before guest cache eviction. Set `ANTFLY_BENCH_SPLIT_MEMBERSHIP=cold-build` to charge construction to the first cold wave instead of preparing it before eviction. The production source store now prepares the filter during admission of shared, multi-segment catalogs. It shares one filter across WAL-only updates. A physical successor copies filter slices for retained blocks and builds slices for newly validated blocks. Existing unfiltered blocks keep ordinary lookup across that transition. A filter that exceeds the 4 MiB catalog limit, or cannot be allocated, leaves authoritative lookup available. Use `ANTFLY_BENCH_SPLIT_MEMBERSHIP=admission` to exercise this path in the retained benchmark.
+
+On `cb19777916`, the production catalog-admission path built the 1,706,848-byte filter in 5.5–5.8 ms following block validation. Its two cold waves took 363 and 394 ms, with 11,248 device reads each. The controls took 3.876 s and 732 ms, with 24,159 reads each. Every cold and warm coordinate checksum passed. A separate regression in the same executable kept the old reader pinned across a deletion and reinsertion, verified both cuts, and verified catalog sharing on a WAL-only successor. These measurements cover storage lookup. They exclude HTTP admission, HBC traversal and continued serving during a real replacement.
+
+For a matched-VM negative control, run the unoptimized retained split benchmark with `--require-no-skips`, the device counter enabled, and `ANTFLY_BENCH_SPLIT_REQUIRE_SLOW_CONTROL=1`. After checking every coordinate digest on both waves, it requires at least 10,000 cold device reads, 16 bytes read per requested byte, a cold wave of at least 500 ms and ten times the warm latency, and zero warm device reads. These fixture-specific floors leave margin below both observed controls (24,159 reads, 38.6 bytes per requested byte, 732 ms and 3.876 s). Apply the flag only to the control. Use ordinary counterbalanced trials to measure improvements. This checks the replacement split loader; the serving-owner interleaving and frozen HTTP query waves exercise separate qualification symptoms.
+
+For paired HTTP receipts, pass `--check-warm` and the independent `--oracle` to `passage_cold_wave.py`. Each start must then include a correct warm repeat of the same frozen queries. The report includes each repeat’s slowest request and wave time. The 1,000-request warm p95/p99 gate requires its own longer measurement.
+
+The first eight-reader cold wave on `68a5102737` had one outer HTTP 503. Ordinal 288 failed after 72.971 s. The serving shard logged one failed kernel query in that wave (query 8) and one public read error, `StorageReadTemporarilyUnavailable`. From the first read-gate event, owner admission started at 0.09 ms, kernel query started at 72,953.89 ms, and the error occurred at 72,957.54 ms. Almost the entire delay therefore preceded kernel execution. The trace preserves the normalized error only. It does not identify the underlying storage error or establish that the admission delay caused the 503. The eight timeouts on the separate `6719e02ff6` control are a different observation.
+
+To isolate the cost of looking through multiple source generations without private data, set `ANTFLY_BENCH_SPLIT_SOURCE_DELTAS` to 0, 1 or 22 on the standalone split-matrix benchmark. The 22-delta case has the same source generation count as the retained replacement shard. Each checkpoint adds 834 unrelated, digest-keyed vectors while all 834 requested vectors stay in the base. This deliberately exercises negative probes through the whole source history. For a nonzero delta count, add `ANTFLY_BENCH_SPLIT_FILTER_SOURCE=1` to enable the production catalog filter. Record the emitted segment count and use the existing verified Linux cold/warm and device-counter options for timing. The synthetic files are smaller than the retained shard, and timing excludes fixture creation and catalog admission.
+
+On the local Debug build, one delta produced 256 source segments. Twenty-two produced 2,941, compared with 2,944 on the retained shard. Both filtered and ordinary lookups decoded every coordinate into its expected position over all five splits. These checks ran after fixture creation with no cold-cache reset.
+
+On local Linux (four CPUs, 8 GiB), both 22-delta controls issued 3,855 cold device reads for 15,790,080 bytes. With the production source filter, both runs issued 911 reads for 3,731,456 bytes. Without an IOPS cap, control elapsed times were 234 and 253 ms and filtered elapsed times were 54 and 345 ms. The compacted base alone issued 851 reads in 39 ms.
+
+Under a cgroup limit of 300 read IOPS on the fixture device, the control/filter/filter/control cold waves took 12.774, 2.979, 2.975 and 12.777 s, with the same device counts. Each warm repeat issued zero device reads and took 1.95–3.98 ms. All four runs checked all 834 vectors in their expected matrix slots. These measurements reproduce the replacement worker’s source lookup amplification with public synthetic input. They do not measure a serving query or identify the production device’s IOPS limit.
+
+To reproduce this comparison, build `install-split-matrix-bench` in ReleaseFast and set `ANTFLY_BENCH_SPLIT_SOURCE_DELTAS=22`, `ANTFLY_BENCH_SPLIT_COLD=1`, `ANTFLY_BENCH_METRICS=1` and `ANTFLY_BENCH_DENSE_IO_DEVICE` to the capped device’s major:minor. Confirm `riops=300` for that device in `/sys/fs/cgroup/io.max`. Start a fresh process per trial, run `split-matrix-bench --require-no-skips`, and set `ANTFLY_BENCH_SPLIT_FILTER_SOURCE=1` only for the two middle trials.
+
+Ordinal 288 in the historical 503 used the numeric `retention_years` predicate. A two-record Zig control on the exact `68a5102737` query implementation held the immutable numeric range directory lock and called `searchQueryCanUseSnapshot`. It returned `StorageReadTemporarilyUnavailable` while held, then selected the indexed plan and returned the one matching document after release. All ten control repetitions reproduced the outcome (median 25 ms including process startup). The public HTTP handler maps that error to 503. On the fixed backport, `antfly-filtered-passage-test` passed all six cases, including the bounded wait on this exact predicate and eight callers joining proof initialization. This establishes a reproducible cause consistent with the recorded kernel failure. The historical trace lacked the originating proof operation. The separately measured 72.95 s preceding kernel execution was an admission wait.
+
+#### Matched bounded trial on `cb19777916`
+
+The eight-reader candidate cold waves completed in 0.347 and 0.467 s (pooled request p95 0.466 s). Controls took 0.615 and 0.285 s. All ordered scoped results and warm repeats matched. The absolute eight-reader gate passed; the control and candidate ranges overlapped. The solo candidate cold starts took 0.131 and 2.173 s against 0.132 and 0.076 s for the controls. On the slow solo request, kernel execution began at 2.058 s, with 109 ms in the DB. Two recorded waits for the replacement shard consumed 648 ms and 356 ms. A third wait for the serving shard consumed 93 ms. Both replacement opens were ordinary shared startup inspections; these three explicit waits cover only part of the admission interval. The 1,000 sequential warm candidate requests all matched, with p95/p99 of 15.7/16.8 ms.
+
+All 1,024 supplied vectors acknowledged in 32 batches (p95/max 0.419/0.530 s). All 110 scheduled active reads succeeded with zero skips and p95/p99/max 0.150/0.153/0.153 s. After the final acknowledgement the unique row was first found by targeted search at 42.29 s, the first witnessed applied/target equality was at 47.69 s, and broad search returned the row at rank one at 47.86 s. There were zero targeted, broad or status probe errors. The 2 s targeted and 10 s catch-up goals were missed. In the instrumented mutation summary, finding leaves took 21.69 s and splitting leaves took 13.80 s. The split counters included 4.02 s of matrix metadata lookup and 9.75 s of external loading. These clocks are nested. This is a bounded trial; the final retained-corpus replay remains gated on cold and freshness results.
+
+An initial attempt exited during candidate startup because the staged executable had mode 0700 and the inference worker ran as UID 10001. The reported pair started fresh after changing the staged binary to 0755 and verifying its original checksum. The initial attempt is excluded.
+
+### Closing serving owner and replacement routing
+
+The bounded qualification on `cb19777916` recorded a 2.173 s solo request, with 2.058 s before kernel execution and waits attributed to an unrelated replacement shard. The trace identifies the blocking shard but omits the serving owner's state. Run the linked owner regression from `zig/`:
+
+```sh
+zig build antfly-storage-owner-source-test '-Dstorage-owner-source-test-filter=query joins cold owner recovery'
+```
+
+For the inner iteration run the actual reservation selector directly, without linking the storage kernel:
+
+```sh
+zig test --dep antfly_platform -Mroot=pkg/antfly/src/api/cold_owner_open.zig -Mantfly_platform=lib/platform/src/root.zig -lc
+```
+
+It checks that all eight admission attempts select teardown while the replacement remains open and that same-path exclusion survives. Both branches passed all five standalone tests. A cached local invocation took 0.126 s. Restoring peer-first priority in a fault-injected control failed the closing-owner case by returning replacement group 9. The linked case pauses a replacement open, then pauses the serving owner's close. Releasing only the close must allow the serving shard to reopen and answer before the replacement resumes. The test distinguishes waiting on the closing owner from joining the unrelated opener by checking the actual admission result. Its timeout is a deadlock guard.
+
+The same qualification recorded 21.685 s finding leaves for 1,024 supplied 768-dimensional vectors, with 2,048 quantized decisions and zero exact child scores. Run the small routing regression by default or opt into its seeded 8,192-row tree and 1,024-vector transaction:
+
+```sh
+zig build antfly-hbc-insert-route-test
+zig build install-hbc-insert-route-bench --release=fast
+ANTFLY_BENCH_HBC_INSERT_ROUTE=1 ANTFLY_BENCH_HBC_INSERT_REOPEN=1 ./zig-out/bin/hbc-insert-route-bench --suite-filter "coalesced batch insert routes writes with quantized child scores"
+```
+
+Compare child centroid handle acquisitions, exact scores, routing time and the digest of final leaf assignments and eight top-20 rankings across binaries. The quantized-only fixture requires zero child centroid handles. The exact fallback fixture forces cache eviction and checks that exact routing still loads stable handles. The scaled index is smaller than the 1.12-million-row replacement and uses synthetic vectors. A matched retained trial is needed to measure its effect on time to first visibility and convergence.
+
+With the original index still open, the scaled control on `cb19777916` (counter instrumentation only) made 2,048 quantized decisions, computed zero exact scores and acquired 272 child centroid handles. The lazy-loading variant acquired zero. Both returned SHA-256 `b0de1c8eebb13d12efba3537114cb053504ba23cf05b2ab28fd997dbe453001b` for ordered leaf assignments and rankings. Its paired routing times were 44.4/35.3 ms on control and 52.4/52.5 ms with lazy loading during concurrent compilation. This establishes the excess acquisitions and does not establish a latency improvement. Setting `ANTFLY_BENCH_HBC_INSERT_REOPEN=1` closes and reopens the index before routing, clearing process-owned index caches. The operating-system page cache may remain warm.
+
+Retaining the parent's quantized routing data for the batch reduced handle acquisitions from one per decision to one per visited internal node (17). The same 2,048 decisions and all digests matched on both branches. In two control/fixed/fixed/control series, routing after reopening took 37.1/36.8/30.8/237.7 ms and routing immediately after building took 39.1/14.9/9.1/64.3 ms. These clocks cover leaf selection only. Concurrent compilation affected timings, particularly the final reopened control. The zero redundant centroid loads and one parent handle per visited internal node are deterministic regression checks.
+
+On the matched 4-vCPU Linux VM (8 GiB configured), an isolated container per invocation ran the same ReleaseFast control/fixed/fixed/control series. After index reopen the leaf-selection times were 29.71/3.48/3.39/28.55 ms. Immediately after building they were 30.35/4.92/5.09/31.12 ms. All eight matched the placement and ranking digest above. Each control then failed the zero-redundant-load assertion with 272 handles, as intended. Both configurations used the same disk and CPU allocation. This isolates routing cost; it does not measure document visibility, full-corpus replacement, or physical cold reads.
+
+#### Matched bounded trial on `32ac372b8c`
+
+All frozen cold and warm rankings matched the scoped oracle. The two candidate solo cold requests took 0.093/0.070 s against 0.695/0.585 s on control. The eight-reader candidate waves completed in 0.439/0.272 s against 14.271/1.033 s on control (candidate pooled request p95 0.438 s). Both widths passed the absolute and relative gates in this series. Candidate eight-reader waves issued 5,110/5,693 device reads for 56.6/59.8 MiB; peak container memory was 2,117/2,127 MiB. The 1,000 subsequent warm candidate queries had zero errors, p95 15.7 ms and p99 16.8 ms.
+
+All 1,024 supplied-vector writes acknowledged in batches of 32 (batch p95 414 ms, maximum 437 ms). All 71 scheduled active-index reads during replacement succeeded with the expected tenant and projection, zero skips, p95 149 ms and maximum 153 ms. Fifteen overlapped writes. The new vector first appeared in the targeted query at 24.23 s, the replacement reached 8950/8950 at 25.12 s, and broad search returned rank one at 27.99 s. The three probe streams recorded zero errors. The 2 s targeted and 10 s convergence goals remain unmet.
+
+The 1,024-row apply took 19.31 s. Leaf selection took 4.43 s for 2,048 quantized decisions across 77 internal nodes, with 77 parent handles and zero child centroid handles. Six leaf splits took 8.11 s including 2.25 s resolving matrix metadata and 5.33 s loading external vectors. All 994 external vectors came from the native generation. Location resolution took 4 ms; the remaining native loader time includes physical ordering, payload access and transformation. The previous bounded transaction had eight splits and a different marker and starting index state. These are observed phase times, not an isolated estimate of production speedup.
+
+In that receipt the first and last of the 32 foreground row-pipeline completions were 7.495 s apart. The log records 17 full-text applies and one dense apply. Relative to the final row-pipeline completion, the dense worker finished at +24.228 s and reported 23.738 s elapsed; its 1,024-row HBC mutation finished at +24.162 s and reported 19.307 s elapsed. The implied starts of the profiled apply and HBC mutation were +0.490 s and +4.855 s respectively. Using the client's final acknowledgement instead, the profiled apply began about 0.52 s later (host and VM wall clocks). The apply timer starts after dense admission and the check that the batch affects the index. It does not timestamp worker wake-up, source capture or admission to replay. These are server phase boundaries. The freshness gates use the client's final acknowledgement. A fixture that times only routing or a leaf split omits both the accumulated batch and time before HBC mutation.
+
+Run `zig build install-passage-replacement-bench` from `zig/`, then `./zig-out/bin/passage-replacement-bench --require-no-skips`. This DB-level fixture prepares synthetic 768-dimensional payloads before timing, writes 32 batches of 32 with write acknowledgement while a known-positive reader queries a separate active DB, and leaves the normal replacement worker running. It reports the first observed targeted projected hit, applied sequence reaching the final target, and broad rank one from the final batch acknowledgement. The default starts with one indexed row. Set `ANTFLY_BENCH_REPLACEMENT_SEED_ROWS=8192` to prepopulate a larger tree before the timed writes. Both modes first require the tracked row to be absent. On the matched hardware, set `ANTFLY_BENCH_REQUIRE_FRESHNESS=1` to fail the executable if targeted visibility exceeds 2 s, or sequence catch-up or broad rank one exceeds 10 s after the final acknowledgement. With metrics or freshness gates enabled, the fixture opens both databases and issues searches with the process allocator. The default correctness run uses the leak-checking test allocator. The receipt records the allocator mode. The measured milestones are emitted before applying the thresholds. Three independent probes start from the same acknowledgement timestamp so a slow broad search leaves targeted lookup and sequence polling free to proceed. The retained VM trial exercises a populated index, tenant credentials and HTTP scheduling.
+
+For that same retained apply, the derived-worker profile charged 23,733 of 23,738 ms to embedding application, which includes coverage accounting. From 04:56:54 through 04:57:07 UTC on December 11 the lagging shard recorded nine startup publication refusals for other owner leases and five for group admission. Refusals also continued during HBC mutation. They cannot be added to the measured apply duration. Enable `ANTFLY_BENCH_METRICS=1` to emit one `antfly_bench_dense_prepare` record per completed preparation. The fields distinguish source preload, ordinal and mapping lookups, metadata presence checks, and item assembly before HBC insertion. All phase clocks are outside the per-row loop.
+
+The first local Debug run of the one-seed DB fixture acknowledged all 1,024 rows and completed 1,304 known-positive reads during dispatch. From the final acknowledgement it observed the projected targeted hit at 155 ms, sequence 33 at 155 ms, and broad rank one at 276 ms. Those probes ran sequentially on this revision. Dispatch itself took 331 s under concurrent compilation; samples showed the test allocator unwinding allocation stacks during writes and reads. This one-seed control did not reproduce the retained post-acknowledgement delay. In separate ReleaseFast split fixtures on macOS, squared-L2 and cosine loaded the 834 vectors in 1.33 and 1.21 ms respectively and checked every coordinate. Neither run established cold page residency.
+
+On the matched 4-vCPU/8-GiB VM, the original one-seed synthetic fixture observed targeted visibility at 170 ms, catch-up at 350 ms and broad rank one at 350 ms. With 8,192 extra seeds it found the final row at 126 ms and reached the target at 207 ms, yet failed to observe broad rank one within 90 s. That diagnostic requested a single unfiltered neighbor. The retained HTTP protocol requests 100 tenant-filtered neighbors and checks the first hit. The Zig fixture now uses the same broad width, indexes two tenants, and checks the tenant and projected page of every returned hit. The historical synthetic miss is evidence about the original one-neighbor search.
+
+The retained dispatch generates its 1,024 supplied vectors as independent normalized uniform draws in 768 dimensions and writes a single tenant. The initial synthetic control used two nonzero axes per ordinary row and an orthogonal marker. The fixture now generates deterministic normalized uniform vectors and assigns every timed write to the tracked tenant, while the prepopulated population spans two tenants. The fixture uses Zig's PRNG and a fixed seed per row; the retained driver uses Python's PRNG. This matches the input distribution while keeping the fixture independent of private data.
+
+In the retained trial a single HBC batch inserted all 1,024 rows into a tree with 1,119,235 active vectors and 10,153 nodes. In the synthetic streaming run on an initially one-row tree the worker was already applying subsets of the writes before dispatch finished. For a backlog control use `ANTFLY_BENCH_REPLACEMENT_BACKLOG=1`. This pauses only the replacement dense worker before dispatch, verifies its sequence stayed fixed through the final acknowledgement, and resumes it immediately. The active reader and the text worker continue. The ordinary streaming run and backlog control report the applied sequence at acknowledgement. Compare actual HBC batch sizes and trees as well as time after acknowledgement; a paused worker creates a known backlog but does not reproduce the production scheduling cause.
+
+On the stopped retained split fixture, `ANTFLY_BENCH_SPLIT_PREFETCH=1` tests Linux WILLNEED advice for the next 16 known float32 locations in physical order, merging adjacent pages within a file. Compare identical 834-member plans and catalog settings with the flag absent, including the immediate warm repeat. Inspect checksum equality, cold and warm payload time, device reads and bytes. This flag affects only the offline split benchmark.
+
+With 8,192 prepopulated rows and dense normalized inputs, both same-revision streaming and paused-worker cases on the matched VM actually issued one 1,024-row HBC transaction. Each routed through one internal node to 67 leaf groups, and each HBC transaction took 12 ms. The streaming and accumulated runs reached targeted visibility at 187/158 ms, sequence catch-up at 163/156 ms and broad rank one at 196/164 ms. Both passed all projection checks while reads overlapped writes. The retained worker routed through 77 internal nodes to 605 leaf groups, spent 19.31 s in HBC and had a much larger file working set.
+
+On Linux, set `ANTFLY_BENCH_REPLACEMENT_COLD_REOPEN=1` to close only the seeded replacement DB, flush and evict its private fixture files, verify zero resident pages per file with mincore, then reopen it before dispatch. The receipt records reopen time separately. Set `ANTFLY_BENCH_DENSE_IO_DEVICE` to the cgroup device's major:minor in both warm and cold controls for aggregate reads and bytes from dispatch through freshness polling. The control measures cold start of the replacement DB; its open may bring files back into cache before the writes.
+
+On the stopped retained files the demand/prefetch/prefetch/demand trials read 57,380,864 device bytes each and verified all 834 vector hashes cold and warm. Cold physical reads were 14,009/13,400/13,400/14,009. Cold payload times were 3.459 s/5.45 ms/5.19 ms/52.9 ms, with host residency uncontrolled. Unconditional advice increased warm payload time from 0.67 ms to 1.34–1.41 ms. The split loader therefore starts with demand reads, samples elapsed time over small windows, and issues bounded advice only after observing slow consumption. Use `ANTFLY_BENCH_SPLIT_PREFETCH=adaptive` for the same policy in the retained fixture. The receipt reports the number of advised windows on both cold and warm passes.
+
+On the matched VM at `d0e17ca8ec`, the two demand controls took 477 and 500 ms for the 834-member split wave. Adaptive advice took 451 and 446 ms. Payload consumption fell from 51–52 ms to 7.3–7.5 ms. Location lookup still took 426–448 ms across the four runs. Demand issued 14,009 physical reads and adaptive issued 13,423, each transferring 57,380,864 bytes. Both adaptive cold runs advised 55 windows. All warm repeats issued zero device reads and advised zero windows. Every vector matched its frozen hash. Use payload time to assess the advice mechanism and total wave time to assess its contribution to split loading.
+
+The separate synthetic production-loader check loaded 834 cosine vectors from five leaf groups across 22 deltas in 20.6 ms cold and 0.71 ms warm. Its smaller working set exercises the cold/warm path, but neither that check nor the retained split wave reproduces the entire 24.2-second post-acknowledgement visibility delay. The bounded serving trial measures that deadline independently while polling the active index, replacement sequence and last acknowledged vector.
+
+For a routing fan-out control on the small populated replacement, also set `ANTFLY_BENCH_REPLACEMENT_COMPACT_TREE=1`. It uses eight children per internal node and a 16-member leaf target on the replacement only. Pair it with the default topology using the same seed count, backlog mode and cold-reopen setting. Compare actual routed internal nodes, touched leaves, splits and HBC duration before interpreting freshness. Smaller leaves also change split costs. This experiment varies tree shape while keeping source vectors and the active reader fixed.
+
+On the local Mac in Debug, the default and compact trees applied the same 1,024-row backlog. The default routed through 1 internal node and 67 leaf groups with 4 leaf splits. The compact tree visited 146 internal nodes and 422 leaf groups with 84 splits. HBC insertion took 133/416 ms, targeted visibility 400/677 ms, sequence catch-up 610/1,259 ms and broad rank one 651/1,441 ms (default/compact). The active reader verified 96/93 requests during writes. Both runs passed. The retained slow transaction visited 77 internal nodes and 605 leaf groups with six splits. Increasing fan-out substantially on the small warm dataset still left visibility below two seconds. These single-host measurements establish coverage of the routing paths; the two tree shapes have different split rates and the host cache was warm.
+
+#### Matched bounded trial on `d0e17ca8ec`
+
+All 1,024 writes acknowledged. During replacement, 93 of 93 scheduled active reads returned their expected tenant and page, with p95 154 ms and no skips. The separate 1,000 warm queries passed (p95 20.35 ms, p99 21.56 ms). The last acknowledged vector appeared at 34.78 s, the sequence caught up at 37.19 s, and broad rank one appeared at 40.27 s. The freshness gates failed. Dense apply split into 64- and 960-row batches. The latter spent 3.71 s checking existing metadata and reverse mappings (including transaction acquisition), then 30.19 s in HBC. Leaf splits took 18.34 s, with 1,509 native split vectors loaded and 9.88 s spent consuming payloads. The earlier run used one 1,024-row HBC batch. Neither run isolates the production effect of adaptive advice.
+
+All frozen cold and warm rankings matched. Single-reader control waves took 0.101/0.438 s and candidate waves took 2.493/0.076 s. Eight-reader control waves took 13.855/0.332 s and candidate waves took 0.348/0.290 s. Both widths missed the comparison against the fastest control repetition. Only the singleton also missed the absolute latency gate. Its trace recorded 2.273 s from entering descriptor acquisition to joining an in-flight open of the requested group, then 0.107 s waiting for that open and 0.110 s in the kernel. The trace did not identify what occupied the first interval.
+
+On the matched VM at `25ae08d474`, the cold-reopen default and compact trees touched 67 and 422 leaf groups. The 1,024-row transactions took 13 and 30 ms in HBC. From final acknowledgement, targeted visibility took 280 and 382 ms, catch-up took 196 and 321 ms, and broad rank one took 293 and 394 ms. Both passed. Device reads from dispatch through freshness were 37 (909,312 bytes) and 40 (921,600 bytes). This fixture evicts before open and dispatch. Even with deeper routing it incurred little device I/O during replay compared with the retained split workload.
+
+To isolate payload consumption on the frozen 834-member plan, build `install-retained-split-bench` and point `ANTFLY_BENCH_SPLIT_PLAN`, `ANTFLY_BENCH_SPLIT_TABLE` and `ANTFLY_BENCH_DENSE_IO_DEVICE` at the private plan, stopped read-only table and measured device. Run the following on Linux, first with the prefetch variable unset, then twice with `ANTFLY_BENCH_SPLIT_PREFETCH=adaptive`, then once more with it unset.
+
+```sh
+ANTFLY_BENCH_SPLIT_LOCATIONS_READY=1 ANTFLY_BENCH_SPLIT_MEMBERSHIP=admission \
+  ./zig-out/bin/retained-split-bench --test-filter 'retained split matrix native lookup benchmark' --require-no-skips
+```
+
+This mode resolves all immutable locations before evicting the mapped files. On the matched VM at `045c292004`, cold payload times in run order were 2,222 / 8.97 / 9.13 / 50.04 ms. Demand issued 1,445 device reads and adaptive issued 856, each transferring 5,918,720 bytes. Both adaptive runs advised 55 cold windows and zero warm windows. All immediate repeats had zero device reads and every vector digest matched. The controls show considerable host-cache variability despite verified guest eviction. These measurements isolate the loader with known locations and exclude HBC mutation and owner admission.
+
+For the stale-owner close race, run `zig build antfly-storage-owner-source-test "-Dstorage-owner-source-test-filter=query joins cold owner recovery after stale descriptor close"` from `zig/`. The test pauses physical close, starts an unrelated root open, then permits the close to finish while keeping that open paused. With the original lifecycle-wide lock restored, the isolated control failed at the five-second `finished_close` wait. With state-only reacquisition after teardown, both branches passed all eight owner-recovery cases. The timeout detects an ordering dependency; it does not measure normal teardown latency. The earlier retained trace did not identify this as the cause of its 2.27-second admission interval.
+
+The standalone replacement benchmark uses the same dimension- and resource-dependent split workspace limit as the server. The ring-eviction unit test overrides its own live workspace capacity. Older standalone binaries used an eight-entry test limit unless launched with `ANTFLY_BENCH_SPLIT_PRODUCTION_BUDGET=1`. This includes the stable-plan small controls on fd08ec95cd. Account for that difference when comparing payload reuse and device reads.
+
+With backlog mode and the cgroup device configured, `passage_replay_io` counts physical reads and bytes from just before worker release through completion of the three probes. To validate a known-bad control, set `ANTFLY_BENCH_MIN_REPLAY_DEVICE_READS` to a floor established on the same device and workload. The benchmark fails if the control stays too warm to exercise that signature. Leave the floor unset on candidate runs, where fewer reads can be a genuine improvement. These counters include concurrent probes and other I/O charged to the cgroup.
+
+On macOS the Debug fixture with 8,192 seeds, compact topology and paused replay passed on both branches with each budget. The final transaction loaded 1,198 native vectors with the eight-entry test cap and 1,196 with the server budget. Across four runs targeted visibility took 618–632 ms and broad rank one took 1.32–1.40 s. Varying the cache budget alone did not reproduce the retained freshness delay. Requiring replay device reads with no device configured failed with `MissingBenchmarkDevice`.
+
+#### Matched bounded trial on `045c292004`
+
+Eight-reader candidate waves took 234 and 245 ms against 14.35 s and 554 ms on control. Solo candidate waves took 82 and 250 ms against 90 and 76 ms. All ordered rankings matched. Both widths passed the absolute targets. The solo comparison missed the relative gate. Its 250 ms request spent 245 ms in the kernel and 0.10 ms before kernel entry. The 1,000 warm queries returned zero errors (p95 19.9 ms, p99 21.1 ms).
+
+All 1,024 writes acknowledged. Batch p95 was 565 ms against the 500 ms target, with a 633 ms maximum. All 378 scheduled active reads returned the expected scoped projection, including 18 overlapping writes. Read p95 was 149 ms. Targeted visibility took 32.33 s and sequence equality took 32.88 s. The 1,024-row worker apply took 8.73 s, beginning about 23.6 s after the final acknowledgement. Two replacement queries remained in the kernel until just before the apply. The timings establish overlap. Apply included 0.36 s checking presence and 7.78 s in HBC, including 2.85 s resolving split metadata and 4.66 s consuming native payloads.
+
+The broad rank-one check had an invalid uniqueness assumption. Three bounded trials reused a volume and supplied identical coordinates under different IDs. A separate read after timing returned the three trial markers at ranks one through three, all scoring 1.0000001192092896 with correct projected contents. The newest marker ranked third. Prior broad rank-one times on this shared volume depend on tie order. The 180 s of I/O collected in the last post-ack interval includes continued polling after catch-up.
+
+Use `bounded_supplied_batches(template, seed)` to generate deterministic 32-by-32 supplied batches before measurement. Its final marker and each document ID are bound to the float32 coordinates and tenant. Pass the first dispatched ID through `preflight_absent_ids` in `run_http` to reject a partially applied prior trial. The final marker is checked automatically. For paired timings restore independent copies of the same frozen starting snapshot, including its index state. Keep the seed fixed across arms. The ID check detects earlier writes from this generator; old nonce-based trials require a clean restore or explicit checks of their recorded marker IDs.
+
+A bounded diagnostic on the same executable used a new fixed seed and coordinate-derived IDs. It accumulated on the previously used volume, so it is a correctness and phase diagnostic. All 1,024 writes acknowledged and 52/52 scheduled active reads succeeded (p95 148 ms). The marker ranked first after 18.98 s, appeared by targeted lookup after 19.15 s and the applied sequence reached target after 19.43 s. Independent concurrent probes can observe these milestones in any order. Write p95 was 570 ms. All three replacement probes recorded zero errors. From the post-ack device sample through completion the cgroup issued 3,805 reads for 73,961,472 bytes. The initial sample spanned 42 ms just after acknowledgement and includes all cgroup activity.
+
+In the standalone matched-VM fixture both workspace budgets issued **36 reads for 851,968 bytes** from worker release through the probes. The eight-entry and server-budget runs reached broad rank one at 447 and 402 ms respectively. Even with a cold reopen and 8,192 seeds this fixture did not reproduce the retained replay I/O. With metrics enabled, `antfly_bench_dense_session` now reports monotonic boundaries for session registration, replay admission, index apply guard acquisition, sidecar capture and streaming-session startup. These clocks precede the previously reported worker apply and exclude the executor's time before invoking the session callback.
+
+To exercise the replacement shard's existing tree in the standalone binary, mount a stopped OfficeQA `table-db` read-only and set `ANTFLY_BENCH_REPLACEMENT_FROZEN_SHARD` to that directory. Run the binary from a scratch filesystem with room for the shard and its writes. It copies the regular files into its test directory, opens that copy with the persisted identity, and uses the existing `vec` and `full_text_index_v0` indexes. The active reader uses its small known-positive database. Omit synthetic seed rows and the compact-tree override. Use `ANTFLY_BENCH_REPLACEMENT_BACKLOG=1`, `ANTFLY_BENCH_REPLACEMENT_COLD_REOPEN=1`, and the scratch device for I/O accounting. Compare the final HBC transaction's `active_before`, split counts and phase times with the retained HTTP run. The DB-level binary excludes routing, API policy and owner publication.
+
+On the matched VM with the frozen shard copied to the guest root disk, the standalone ReleaseFast binary evicted 1,404,513 file pages and reopened the copy in 1.55 s. The final 1,024-row transaction started with 1,123,331 active vectors, split five leaves, and took 332 ms in HBC. All writes acknowledged and 359 active reads completed during dispatch. From the final acknowledgement, targeted visibility took 937 ms, sequence equality 799 ms and broad rank one 4.49 s. The interval starting at worker release issued 18,872 device reads for 257,265,664 bytes, including concurrent probes. Every returned page and tenant in the successful broad result was checked against the primary document for its exact ID after sampling. A wrong-page negative control also runs in the local test. Existing passage IDs are opaque to the projection oracle.
+
+This reproduces seconds of cold broad-query latency with the real populated tree. The standalone fixture still reaches the marker substantially earlier than the 19 s HTTP diagnostic, which used different supplied vectors, the VM data disk, and the server ownership and routing paths. Its ten splits loaded 1,649 native vectors in 7.40 s; this standalone workload loaded 839 in 8.2 ms. Device read counts and the complete apply interval should be compared alongside the payload-only timer.
+
+In a second, read-only cold campaign on `045c292004`, each width ran candidate/control/control/candidate followed by control/candidate/candidate/control. All 16 cold waves and their warm repeats matched the scoped oracle. Candidate singleton waves ranged from 0.386 to 1.729 s against 0.124–0.311 s on control. The first eight-caller candidate wave took 20.19 s. The other three took 0.19–0.52 s, and all four control waves took 0.30–0.66 s. The repeat failed both relative gates and the eight-caller absolute gate. Order matters when interpreting the earlier 234/245 ms candidate waves.
+
+In the 20.19 s wave all eight calls succeeded; the container issued 30,198 reads for 1,372,930,048 bytes. The slowest request (ordinal 144) had 376 rerank candidates. It spent 8.31 s resolving rerank metadata, 4.73 s reading vector artifacts and 4.23 s loading projected documents. It requested 1,152,000 bytes of mapped vector payload. The device total covers concurrent requests and background activity. The first attempt at cold setup found residual pages and stopped before timing. On retry, residual files were synced and eviction was rechecked before admitting each wave.
+
+For identical replacement inputs, use `write_bounded_plan(path, batches)` from `passage_lifecycle.py` before dispatch. Set `ANTFLY_BENCH_REPLACEMENT_WRITES` to the saved plan. The Zig binary submits each supplied document under the same key in the same batch order, and takes the replacement probe's tenant, page, ID and coordinates from the last document. Both arms check for prior application before dispatch. The original synthetic replacement used the archive tenant; the bounded HTTP trial used public. This option preserves that distinction when comparing broad lookup and split routing.
+
+The equal-input pair started at 1,123,331 vectors and 10,184 nodes. With the same 32 batches of 32 both arms ended at 1,124,355 vectors and 10,190 nodes, did six native matrix loads and fetched exactly 1,003 split vectors. Native payload consumption took 11.2 ms in Zig and 11.7 ms through HTTP. From final acknowledgement the standalone test observed targeted/sequence/broad-rank-one milestones at 0.88/0.75/6.06 s. HTTP observed them at 1.36/3.76/3.23 s. HTTP acknowledged 1,024 writes at batch p95 302 ms, served all 20 scheduled reads (p95 140 ms), and recorded zero replacement probe errors. It passed the bounded lifecycle gate on this repetition. Post-ack device counts were 17,827 reads for 245,207,040 bytes in Zig and 5,513 reads for 109,072,384 bytes during HTTP. The Zig copy ran on the guest root disk first; copying from the data disk can warm its backing storage before HTTP. Equal inputs reproduced the split workload in both arms without reproducing the earlier 19 s HTTP delay.
+
+For the frozen serving-side DB comparison, create the manifest from the question inputs, an eight-caller HTTP receipt, and the independently generated scoped oracle. Build `install-filtered-passage-bench` for Linux. Mount the stopped serving shard as the read-only lower directory of a private overlay and give each run a writable scratch upper directory for DB marker housekeeping. A private writable copy also works. Point the example at the merged mount and run it at widths eight and one in separate processes. Each runs a cold wave followed immediately by its warm repeat.
+
+```sh
+python3 scripts/bench/passage_serving_plan.py questions.json cold-wave.jsonl scoped-oracle.json db-queries.json
+ANTFLY_BENCH_FROZEN_SERVING_SHARD=/frozen/table-db \
+ANTFLY_BENCH_FROZEN_SERVING_QUERIES=/private/db-queries.json \
+ANTFLY_BENCH_PASSAGE_CALLERS=8 ANTFLY_BENCH_DENSE_IO_DEVICE=253:16 \
+  ./filtered-passage-bench --suite-filter 'filtered passage page projects top 100' --require-no-skips
+```
+
+The direct query uses the tenant predicate enforced by the HTTP policy and the question's additional filter. It checks the native eligible count, rerank count and ordered digest of all 100 ID/page pairs. The receipt records per-caller DB, metadata, artifact and projection time, plus whole-wave device reads and bytes. API authorization and owner admission are measured in the separate HTTP trial.
+
+On the matched 4-vCPU/8-GiB VM, the standalone frozen eight-query wave took 17.94 s cold and 31.7 ms warm. Cold device counters recorded 10,883 reads for 122,380,288 bytes. Warm counters recorded zero reads. Ordinal 144, the slowest caller in the 20.19 s HTTP wave, took 16.81 s in the direct DB call, including 6.27 s resolving metadata, 3.84 s reading vector artifacts and 5.60 s loading projected documents. The direct wave's slowest caller was ordinal 288. All eight matched their expected eligible counts, rerank counts and ordered 100 ID/page pairs. A separately launched single-caller control took 339 ms cold on ordinal 0. Replacing its expected digest produced `OrderedSourceOracleMismatch`.
+
+Use the eight-caller wave to iterate on the multi-second storage tail without building the server. Record cold setup, wave order and the immediate warm repeat for each comparison; verified guest eviction still permits variation in the host cache. A fast control wave alone cannot establish a speedup. The HTTP run separately covers admission, scheduling, authorization and HTTP failures.
+
+Set `ANTFLY_BENCH_PASSAGE_INFLIGHT=2` with eight callers to measure whether limiting concurrent DB searches relieves cold-device contention. All eight threads arrive before the release barrier. Each permit covers the DB call. The receipt separates waiting for a permit, DB service and completion from the common release. The whole-wave clock includes queueing. Leaving the option unset uses the ordinary unconstrained path. Counterbalance both orders across fresh processes, use identical queries and compare the warm repeats. Linux verifies eviction of selected immutable files with `mincore` before DB open, reports the number of pages checked, and records the process peak RSS in KiB after each wave. DB open can populate some of those pages. For physical ordering trials compare `ANTFLY_SOURCE_VECTOR_PHYSICAL_RERANK_ORDER=0` and `1`; the ordered batch and request counters show where the policy was exercised.
+
+In an uncapped guest-storage pilot, eight simultaneous DB searches finished in 13.82, 0.68, 0.72 and 0.73 s. With at most two DB searches running, the same eight arrivals finished in 0.81, 0.67, 0.70 and 0.81 s. Every cold wave read 113,197,056 bytes. All cold and warm rankings matched. The immediate warm waves took 29–34 ms with eight in flight and 49–51 ms with two. The pilot requested file eviction and measured device reads; it predates the residency check. The overlapping cold ranges and slower warm results give no basis for a production two-query limit.
+
+On the same VM, with a container limit of 1,500 read IOPS on the data disk, all 16 cold waves below verified eviction of 261,591 guest immutable-file pages before DB open. Every wave returned its eight expected ordered top-100 projections. All immediate warm waves issued zero device reads. Cold times include queueing from simultaneous release. Peak RSS is for the benchmark process after the cold wave.
+
+| Policy | Four cold wave times (s) | Pooled cold p95 (s) | Warm wave range (ms) | Peak RSS range (MiB) |
+|---|---|---:|---:|---:|
+| Eight DB searches | 17.09, 7.45, 7.37, 7.41 | 14.99 | 29–55 | 570–572 |
+| Two DB searches | 7.33, 7.06, 7.21, 7.12 | 7.21 | 50–81 | 564–565 |
+| Eight, physical ordering disabled | 7.22, 7.22, 7.52, 7.65 | 7.52 | 52–54 | 571–572 |
+| Eight, physical ordering enabled | 7.58, 7.50, 7.48, 7.57 | 7.57 | 33–52 | 568–571 |
+
+All cold waves read exactly 113,197,056 device bytes. Physical ordering enabled issued 10,735–10,800 reads versus 10,488–10,659 disabled. Those two arms tested the configuration switch on the same binary; they predated the per-wave ordered-batch counter. Neither policy reached the five-second maximum. The IOPS limit gives a repeatable slow control for storage experiments and does not reproduce every source of the original server delay.
+
+For a read-footprint analysis with the production cosine scorer, build `zig build -Doptimize=ReleaseFast vector-projection-bounds-bench` from `zig/`. Run `zig-out/bin/vector_projection_bounds_bench --retained plan.json posting.f32` with the native-placement plan described above. It encodes each candidate using the production FP16 encoder, checks its certified distance interval against its authoritative float32 score, and retains any candidate whose lower distance bound is at most the 100th smallest upper bound. The oracle checks every exact top-100 member including boundary ties.
+
+On the eight captured lists, 1,471 of 5,766 candidates survived (145–218 per query). Their authoritative native locations covered 2,469 distinct 4-KiB file pages versus 9,158 for the full set. A separate flat projection file, using the captured packed order with 1,548 bytes per row for the half coordinates, scale and two norm bounds, would itself touch 5,833 pages. Together that model touches 8,302 pages, about 9% fewer than exact-only. These are file offsets, not timed device operations. The estimate assumes known locations and excludes directory, projection-fetch and publication overhead. Placing or reading the certificates cheaply matters more than the survivor count alone suggests.
+
+For a private-data-free correctness control of the certificate analysis, generate the public fixture with `python3 scripts/bench/passage_rerank_fixture.py /tmp/passage-fixture --packed-copy`. Pass its `broad.json` or `sparse.json` and `packed.f32` to `--retained`. The optional file stores the same 768 float32 values at a densely numbered offset for each member. Native storage offsets still match the scattered synthetic workload. With the default seed the broad control retains 966 of 5,766 occurrences and the sparse control retains all eight single candidates. The smaller public packed file has a different page footprint from the 115,540-payload retained layout.
+
+### Isolate the posting-directory and exact-payload costs
+
+Use the frozen DB wave above for the qualification latency gate. The standalone posting experiment below holds the candidate lists fixed to identify storage costs inside exact reranking. It omits traversal, DB admission, document projection and HTTP. Compare both wave completion and the slowest caller at widths one and eight.
+
+```sh
+vector_projection_bounds_bench --build-posting-plane source.afqd vectors.f32 members.json bounded.afqd
+vector_projection_bounds_bench --measure-posting-plane source.afqd vectors.f32 broad.json exact 8 native random
+vector_projection_bounds_bench --measure-posting-plane bounded.afqd vectors.f32 broad.json bounded 8 native random
+```
+
+Supply the original immutable AFQD directory and a packed little-endian float32 payload file. The build manifest contains `postings` in directory order and `members` as unique [member ID, packed byte offset] pairs. The query manifest contains eight queries with `ordinal`, a 768-coordinate `vector` and `rows`. Each row identifies its `id`, posting ID `leaf`, member `slot`, `packed_offset`, native file index `file` and byte `offset`. Native placement resolves file indexes against the manifest's `paths` array (slot zero is reserved). Use a private read-only mount for native files and a separate destination for the new directory.
+
+Run sparse and broad lists, widths 1 and 8, with exact/bounded/bounded/exact order in fresh Linux processes. Compare `packed_file` and `native` placement, and `normal` and `random` kernel advice. Native mode verifies coordinates byte-for-byte against the packed source before eviction. Each worker checks the leaf/member association. The benchmark compares every ordered top-100 ID and float32 score against exhaustive scoring of the packed input. Cold setup checks guest residency. Each cold and immediate warm wave emits per-query timings, a wave duration, peak process RSS and before/after cgroup device counters. Peak RSS includes setup. Record the kernel, device limit and physical bytes with timings. Native file offsets include persisted WAL payloads for some members; the server can also serve those vectors from memory.
+
+On the retained eight broad lists, adding the production FP16 certificates grew the posting directory from 43,559,872 to 495,091,200 bytes. With packed authoritative vectors and normal kernel advice at 1,500 read IOPS, exact-only waves took 1.98–1.99 s and issued 3,021–3,025 reads. Bounded waves scored 1,471 of 5,766 candidates but took 2.87–2.89 s and issued 4,425–4,428 reads. Sparse eight-caller reads grew from 16 to 31. Ordered results agreed and warm repeats issued zero reads.
+
+In the direct DB wave on the same capped guest, positional payload reads took 7.21–7.35 s across four eight-caller cold waves, compared with 7.29–17.79 s for mapped reads. Peak RSS fell from 569–575 MiB to 535–536 MiB. Every cold and warm scoped top-100 agreed with the independent oracle. Both modes exceeded the five-second maximum. The posting-only times and the direct DB times measure different parts of the same request.
+
+Using native payload locations on the matched guest reproduced a larger tail. With random advice, exact-only broad waves took 6.93–6.94 s (10,446–10,447 reads, 61.8 MB). With normal advice they took 3.26–3.29 s (5,020–5,022 reads, 470–471 MB). The bounded directory took 7.65–7.68 s with random advice and 3.25 s with normal advice. Normal advice on the first sparse exact eight-caller wave read 1.21 MB versus 0.21 MB with random advice. Both the posting directory and the payload mappings received the selected advice. This comparison measures their combined effect. It does not establish that a global advice change would improve the application under replacement traffic.
+
+To compare complete receipts, run `python3 scripts/bench/passage_posting_waves.py --device 253:16 packed-results native-random-results native-normal-results`. Each input directory must contain the 16 cold/warm log pairs named `{sparse,broad}-{1,8}-{1,2,3,4}-{exact,bounded}.log` for the trial order above. The scorer rejects missing trials and inconsistent ordered digests. Across these 48 pairs the native and packed rankings agreed. A final eight-caller pass with the inline exhaustive oracle verified the native random-advice results in both modes. Altering a known member's posting slot made the negative control fail with `MemberMismatch`.
+
+### Public cold-tail control
+
+On Linux, generate the public fixture in the filesystem where the benchmark will run. Use the data disk's cgroup limit of 1,500 read IOPS for the slow control. With Docker, set `--device-read-iops /dev/vda:1500` if the data device is vda and confirm the major/minor and limit in `/sys/fs/cgroup/io.max`. Use a Linux volume or the container filesystem. Each benchmark invocation verifies eviction and checks its ordered results against exhaustive scoring.
+
+```sh
+python3 scripts/bench/passage_rerank_fixture.py /tmp/passage-fixture --packed-copy
+cd /tmp/passage-fixture
+vector_projection_bounds_bench --synthetic-posting-directory packed.f32 source.afqd
+vector_projection_bounds_bench --build-posting-plane source.afqd packed.f32 members.json bounded.afqd
+for trial in 1 2; do
+  vector_projection_bounds_bench --measure-posting-plane source.afqd packed.f32 broad.json exact 8 native random > "control-$trial.log" 2>&1
+done
+python3 "$REPO/scripts/bench/passage_posting_waves.py" --cold-control --device 254:0 control-1.log control-2.log
+```
+
+Use the actual device in the scorer. The negative control requires all eight broad exact lists, unchanged ordered scores, a slowest caller exceeding five seconds, at least 5,000 physical reads, and a warm repeat within 300 ms with no physical reads. This verifies that a candidate is being tested against a reproducibly slow storage control. It does not assign server qualification latency to storage alone.
+
+With the default seed on a local four-vCPU Docker container, two cold random-advice waves took 6.21 and 6.17 s, issuing 9,310 and 9,309 reads for the same 38,719,488 bytes. Immediate warm repeats took 5.2 and 2.0 ms with zero reads. With normal advice the two cold waves took 3.48 and 3.58 s and correctly failed the slow-control signature. Across a separate broad/sparse, one/eight, packed/native, exact/bounded matrix, all 32 cold and warm waves matched exhaustive scoring. The synthetic directory has 5,307 unique vectors in postings of up to 128 members, with the measured qualification candidate counts and overlap. It exercises the rerank I/O mechanism without gated data or a server build.
+
+### Attribute read-ahead in the database wave
+
+Use `ANTFLY_BENCH_PASSAGE_MAPPING_ADVICE=control|posting|vector|both` on the frozen Linux DB fixture. The test-only switch enables normal kernel read-ahead for immutable posting segments (.afps), vector block files (.afvb), or both, from mapping creation onward. The control preserves the point-read advice. Each enabled family must record an actual mapping call, and control families must record zero. Each wave measures DB open separately. To isolate the corresponding families in the posting-only executable, pass `posting_normal` or `vector_normal` in its advice argument.
+
+On the 4-vCPU/8-GiB guest capped at 1,500 read IOPS, two trials per arm at each width ran in forward and reverse order. Each evicted 261,591 pages before DB open. Every scoped ranking in the 16 cold waves and their immediate warm repeats matched. Warm repeats issued zero device reads.
+
+| Families using normal read-ahead | One caller cold (s) | Eight callers cold (s) | Eight-caller reads | Eight-caller device MB |
+|---|---:|---:|---:|---:|
+| Control | 4.126–4.128 | 7.393–7.439 | 10,619–10,643 | 113.2 |
+| Posting | 2.351–2.364 | 5.615–5.761 | 7,925–8,015 | 110.8 |
+| Vector | 4.124–4.125 | 7.368–7.494 | 10,560–10,588 | 171.0–172.6 |
+| Both | 2.259–2.370 | 5.611–5.683 | 7,873–8,005 | 167.3–168.5 |
+
+Posting-only saved roughly 2,600 device reads at both widths and transferred slightly fewer bytes during the wave. DB open read 293.7 MB on posting-only versus 291.3 MB on control. The first observed eight-caller opens took 1.49 and 1.53 s respectively. Opening accounted for almost all of the small change in query bytes, but only about 0.04 s of the time difference. The vector-only change increased traffic without a repeatable latency gain. Each posting-enabled process applied normal advice to eight posting mappings; each vector-enabled process applied it to 640 vector mappings. The best DB arms still missed the absolute cold gates.
+
+On the same native candidate lists, the isolated exact-payload benchmark selected a different winner. Its first broad vector-only trial took 3.34 s and read 470.4 MB. Posting-only took 6.95 s and read 61.6 MB. In its first sparse eight-caller trial, vector-only read 1.21 MB versus 0.21 MB for posting-only. All four advice modes returned the same ordered results in all paired sparse/broad, cold/warm, one/eight trials. The retained directory was derived from the same SHA-256-verified 86,637,219-byte base segment present in the direct DB fixture. The fixture also contains seven smaller immutable posting segments. Use the isolated executable to identify component costs and the direct DB wave to decide whether an optimization helps the query.
+
+To inspect which immutable posting pages become resident, run the following on Linux. Both the observer and the benchmark must see the same underlying segment files. The observer reads and checks each AFPS v4 footer and index before benchmark eviction, then samples page residency when the foreground process emits the eviction, DB-open and wave-completion markers. For a containerized run, its command can be `docker start -a CONTAINER` if the observer can read the same volume on the guest.
+
+```sh
+python3 scripts/bench/passage_posting_residency.py "$ANTFLY_BENCH_FROZEN_SERVING_SHARD" \
+  ./filtered-passage-bench --suite-filter 'filtered passage page projects top 100' --require-no-skips
+```
+
+In the matched control, all posting pages were nonresident at the eviction marker. Across eight segment files, 199 of 11,211 pages containing only quantized data were resident at the open marker. After one frozen query, 10,776 were resident. Eight simultaneous queries reached the same count. Both widths also reached all 1,959 centroid pages and all 2,645 pages shared between entry families. Vector-directory residency rose from 2,430 of 5,807 pages with one query to 5,782 with eight. The two independent trials per width reproduced these counts. Each observer sample runs after receipt of a log line and can overlap the next phase. Counts include demand and kernel read-ahead. Use fault stacks to identify the initiating operation.
+
+The repeated singleton profile resolves the caller behind most demand faults on the baseline. Linux perf recorded user major faults with DWARF call chains on the benchmark process and its threads. Inside the query interval (excluding 30 ms at either boundary), 2,093 of 2,237 samples included `pinUpperTreeCache`. Its eager node reads triggered 1,632 base-record checksum faults, 412 quantized-record checksum faults and 49 state/other posting faults. Each verified immutable row was correct. The wasted work came from traversing the tree to populate a cache after flat routing had selected its own posting frontier. These are process faults; device operation counts also include positional I/O and read-ahead.
+
+The routing regression runs as `filtered-passage-bench --suite-filter 'flat routed search leaves the unrelated upper tree cold' --require-no-skips`. It builds a multi-level tree with 16 vectors, searches the same point through each route, verifies the nearest ID, and checks the contents of the upper-tree caches. Flat routing can still use its selected posting caches. Hierarchical routing must pin its root.
+
+The direct DB benchmark verified the routing change on the matched 4-vCPU, 8-GiB guest with a 1,500-read-IOPS limit. Each cell used four independently evicted waves, followed by an immediate warm repeat. The same frozen requests returned the expected ordered, tenant-scoped top 100 in every arm. Cold p95 uses nearest rank over requests measured from wave release. The single-caller p95 therefore equals the slowest of four observations.
+
+| Callers | Cold request p95, control → fixed | Slowest fixed wave | Physical reads per cold wave, control → fixed |
+|---|---|---|---|
+| 1 | 4.23 → 1.54 s | 1.54 s | 6,070–6,083 → 2,116–2,130 |
+| 8 | 7.40 → 5.46 s | 5.46 s | 10,456–10,540 → 7,506–7,589 |
+
+All warm repeats issued zero device reads. At eight callers the fixed process peaked at 489–491 MiB, down from 570–573 MiB. The eight-caller fixture still exceeds the 2 s cold p95 and 5 s maximum gates. It provides a failing control for the remaining concurrent tail. The public synthetic fixture above isolates storage contention. The direct DB fixture additionally exercises routing, filtering, scoring and document projection. HTTP errors, time before DB entry, and replacement progress require their own serving probes.
+
+For each frozen query, join `passage_frozen_phases` and `passage_frozen_query` by ordinal and warm flag within the same wave. The numeric profile includes DB-access wait, HBC admission and leaf scoring, rerank read time and document lookup. Some intervals nest and workers overlap. Use the release-to-completion clock for the request latency gate. Keep instrumented fault traces separate from the unprofiled timing receipts.
+
+To compare a query in isolation with the same query under eight-way contention, set `ANTFLY_BENCH_PASSAGE_CALLERS=1` and pass a single-element JSON array containing its original manifest entry. Preserve its ordinal, vector, filter, expected digest and candidate counts. Evict between singleton invocations. A full eight-entry manifest with one caller still selects the first query.
+
+Eight independent single-query cold starts on the matched VM took 1.49–2.11 s. All eight source-oracle comparisons passed. With the same requests arriving together, releasing scan bandwidth before reranking cut the longest scan admission interval from 4.12–4.47 s to 1.43–1.47 s. A rerank permit then delayed at least one caller by 1.79–2.00 s per wave. Across four repetitions per arm, the whole wave finished in 5.31–5.40 s with default admission and 5.29–5.38 s with phase admission. The ranges overlap. Keep these results separate from instrumented runs.
+
+In one instrumented posting-read-ahead wave, 517 recorded major faults occurred inside the whole-section checksum in the mapped segment reader. Joining the sampled addresses to mapped files and their immutable section directories identified eight distinct threads faulting inside the same 530,949-byte document ordinal section. Eight also faulted in the same 344,039-byte typed-value section. The perf recording dropped events. These counts establish concurrent access to the same section, but the sample cannot estimate the fraction of request latency spent there.
+
+Run `zig test pkg/antfly-embedded/src/common/section_checksum.zig -lc` from `zig/` for the immutable checksum regression. The fixture holds the first checksum calculation open, waits for the second reader to contend, and checks the number of calculations and the result seen by each reader for valid and damaged bytes. Restoring the previous unlocked verification path makes the counting assertion fail with two calculations.
+
+The instrumented eight-caller wave also exposed repeated positional reads from the local LSM sorted-batch path. On the busiest file descriptor, the control trace contained 55,916 read entries over 807 distinct offset/length pairs (372.5 MB requested). Of those, 55,450 stacks passed through the sorted snapshot directory lookup and direct compressed-prefix block lookup. With posting read-ahead the same path accounted for 61,039 of 61,654 sampled reads. Kernel page caching, tracing overhead and lost events prevent converting these counts to storage latency or physical bytes.
+
+Run `filtered-passage-bench --suite-filter 'sorted local passage probes reuse a compressed block within the batch' --require-no-skips` to exercise that LSM path with in-memory storage. The unmodified reader loaded one compressed block 24 times for 24 sorted hits. The changed reader loaded it twice: a direct prefix lookup for the first key and a decoded block for subsequent keys. At most one block stays pinned by the batch between lookups. Its returned values remain owned by the probe. The regression also checks a missing key, a newer deletion and a newer value. Corpus speedup must be measured independently.
+
+Across 32 independently evicted database waves comparing checksum coalescing with its parent, all ordered scoped results matched. Default mapping eight-caller p95 was 5.430 s before and 5.432 s after. With posting read-ahead it was 5.211 s before and 5.216 s after. The single-reader change was within 6 ms for both policies. Checksum coalescing removed duplicate work in the regression without a measurable improvement to the end-to-end cold tail.
+
+To check whether local LSM batch reuse reduces logical reads in the retained fixture, wrap each binary in the same Linux shell. Start a new process for each trial. The shell waits for the benchmark child before reading its counters, which include DB open, the cold and warm waves, shutdown, and the shell's own activity. Keep the existing per-wave device counters and source-oracle checks. Kernel page-cache hits count toward process reads and can leave device I/O unchanged.
+
+```sh
+sh -c '
+  "$@"
+  rc=$?
+  while read -r name value; do
+    case "$name" in rchar:|syscr:) echo "process_io ${name%:}=$value";; esac
+  done < "/proc/$$/io"
+  exit "$rc"
+' sh ./filtered-passage-bench --suite-filter 'filtered passage page projects top 100' --require-no-skips
+```
+
+On the two local Debug builds containing batch-local block reuse, the paused replacement acknowledged all 1,024 supplied rows while its applied sequence remained at 1. Main completed 54 overlapping known-positive reads. After the last acknowledgement it observed the targeted result at 461 ms, sequence 33 at 487 ms and broad rank one at 507 ms. The v0.3.x build completed 59 overlapping reads and observed those milestones at 472, 509 and 520 ms. Both used the synthetic one-seed fixture and a process allocator on macOS. The retained Linux trial separately measures cold reopen and catch-up on the populated replacement shard.
+
+Score standalone receipts against the same absolute and relative cold gates as the HTTP trial. Save the SHA-256 of the actual frozen input at dispatch and keep it with the campaign receipts. Each Zig test checks its ordered scoped digest internally. The scorer verifies input identity, per-query ordinals and counts, cold eviction, the immediate warm repeat, device I/O, process peak RSS and release-to-completion times. It exits unsuccessfully when any cold latency target or the comparison against control variability fails.
+
+```sh
+python3 scripts/bench/passage_cold_wave.py --width 8 \
+  --zig-plan queries.json --zig-input-receipt input.sha256 \
+  --control control-w8-*-control.log --candidate control-w8-*-fixed.log
+```
+
+For batch-local LSM block reuse, the four default-advice waves per revision on the 1,500-IOPS fixture all matched the ordered source oracle. Single-caller p95 fell from 1.528 s to 1.438 s. Eight-caller p95 fell from 5.408 s to 5.102 s. Every candidate wave finished before the fastest control at each width. At eight callers the physical read counts overlapped (7,445–7,558 control, 7,497–7,559 candidate), and peak RSS was 488–493 MiB across both arms. All eight-caller candidate waves exceeded five seconds. The original qualification container had no Docker read-IOPS or bandwidth cap. Its I/O configuration is a separate comparison.
+
+With posting read-ahead, eight-caller cold p95 fell from 5.143 s to 4.746 s after batch reuse. Each of the four candidate waves met the 5 s maximum (4.740–4.849 s); the 2 s p95 gate remained open. The one-caller p95 was 1.356 s before and 1.360 s after, with overlapping trial ranges.
+
+The process accounting comparison used default mapping advice and four eight-caller repetitions per revision. Each invocation included DB open, a cold wave, its immediate warm repeat and shutdown. Reads fell from 238,247–238,248 to 8,797–8,804 calls and from 1.718 GB to 188.47–188.51 MB of logical input. The wrapper calibration added exactly 1,000 reported read calls for a child running 1,000 4-KiB reads. Every cold and warm projection matched in both arms. The much smaller change in physical reads explains why the logical reduction alone is insufficient to meet the capped cold latency target.
+
+The standalone replacement benchmark emits `passage_write_acks` with one monotonic duration for each of the 32 `sync_level=write` batches, in dispatch order. Each clock starts immediately before the DB call and ends when it returns. Set `ANTFLY_BENCH_REQUIRE_WRITE_LATENCY=1` to require p95 ≤500 ms and maximum ≤2 s. Set `ANTFLY_BENCH_REQUIRE_FRESHNESS=1` separately to enforce the replacement visibility and convergence targets. For this sample size nearest-rank p95 is the 31st sorted observation and p99 is the maximum. These are direct DB acknowledgements; the bounded HTTP trial additionally includes client, policy and owner dispatch time.
+
+For the qualification-tail reproduction, add `--require-control-tail-s 40` to the eight-caller command. This threshold tests for the observed 42 s class of delay. Every control wave must return the correct results and contain a request taking at least 40 s. A pass still requires checking the same phase in the per-request trace. Four uncapped VM control waves with the frozen queries and retained serving shard took just 0.697–0.777 s at their slowest. Candidate waves took 0.180–0.764 s. All rankings matched. This isolates the direct search path but leaves the full serving tail unexplained. Guest eviction leaves host caching uncontrolled. Compare these receipts with a bounded public-endpoint run during replacement, capturing pre-DB admission, search, projection, and HTTP failures separately before attributing the original delay.
+
+The a17ea4db15 serving-only receipt puts all eight longest requests in the opening wave (ordinals 0–7, 38.238–42.310 s). The requests started over a 4.011 s interval and used two distinct query vectors across six distinct scopes. The mixed eight-query fixture above includes only ordinal 0 from that wave. On the retained serving shard, a separate standalone diagnostic issued the original eight simultaneously. A first planner-count calibration reached 12.216 s and intentionally failed count verification; it supplies no ranking evidence. With counts frozen, both control waves (0.670 and 0.680 s) and both candidate waves (0.187 and 0.188 s) reproduced every historical ordered top-100 projection, cold and warm. Cold guest reads fell from 10,431–10,550 to 6,491–6,495 and input from 112.3 MB to 83.6 MB. Host cache state was uncontrolled. Historical ranking concordance is a differential check; the source-derived oracle still covers the separate mixed wave. These runs omit the original dispatch offsets and concurrent replacement recovery and do not pass the 40 s reproduction gate.
+
+A separate retained replacement trial used 32 batches of 32 fresh supplied vectors on a disposable copy. The applied sequence was 9078 at final acknowledgement and reached 9110 in the same process 0.650 s later. The targeted vector was visible by 0.781 s and ranked first in broad search by 2.689 s. The concurrent direct-DB probe completed 450 known-positive reads. Total write time was 4.999 s; that binary predates per-batch acknowledgement timing.
+
+A frozen manifest can include `arrival_offset_ns` per query to replay the original dispatch schedule. The first offset is zero and subsequent offsets are nondecreasing. The default releases all callers together. The Zig receipt records planned and actual dispatch for every caller against a common monotonic release clock. The scorer counts dispatch lateness toward the individual latency and reports whole-wave duration separately, including the scheduled spacing.
+
+Use `passage_serving_plan.py --arrival-receipt control-reads.jsonl` with the matching source-verified wave inputs to freeze offsets. It joins by ordinal, checks the historical top-100 projection digest and scope, and rejects incomplete or out-of-order schedules. The original opening wave covered 43 s of available guest counters with 318 completed reads/s, 3.10 MiB/s, 56.2 ms per read, 95.4% device busy time and 48.8% full I/O stalls. Four host samples inside that interval spanned 31 s with unchanged swap usage, zero additional pageouts or swapouts and no Zig compiler. These are whole-machine measurements. A replay throttled to a similar read rate needs separate phase attribution.
+
+During the a17ea4db15 opening wave, 44 replacement-shard publication attempts reported `other_owner_leases`. The interval from `prepare_schema` to that decision totaled 3.78 ms across all 44 attempts (median 0.079 ms, maximum 0.167 ms). The three serving-shard `phase=error` events in the same interval followed `kernel_query` by 0.285–0.983 s. The original receipt lacks their error names; all eight scheduled opening requests succeeded. With tracing enabled, the owner now records the returned error name on its terminal error event for correlation with kernel and client receipts.
+
+Set `ANTFLY_BENCH_PASSAGE_EVICT_PRIMARY=1` on the retained Linux fixture to evict and verify the serving shard's primary table and segment files in addition to posting and vector files before DB open. The fixture reports the number of verified primary pages. Use `ANTFLY_BENCH_CAPTURE_SHORTLIST=1` in a separate untimed invocation to collect per-query internal member IDs. Run `passage_scope_oracle.py --shortlist-receipt diagnostic.log queries.json member-doc.tsv source-queries.json source-documents` to independently recompute the scoped top 100 over that ANN shortlist. The timing scorer rejects shortlist-capture receipts.
+
+The original eight arrivals were replayed twice per binary with their measured offsets. Each revision returned every historical ordered top-100 projection in both cold and warm waves. Nearest-rank cold p95 at this sample size is the maximum of the 16 requests.
+
+| Scheduled direct DB wave | Historical control p95 | Candidate p95 |
+|---|---:|---:|
+| Original uncapped VM I/O settings, posting and vector pages evicted | 2.255 s | 0.111 s |
+| 320 read IOPS, same eviction | 31.864 s | 19.002 s |
+| 320 read IOPS, additional verified eviction of 28 primary tables and four segment files | 38.414 s | 25.731 s |
+
+For the last row, control maxima were 38.218 and 38.414 s, and candidate maxima were 25.718 and 25.731 s. In the first control, query 0 spent 2.101 s loading projections, compared with 0.006 s when only postings and vectors were evicted and 2.709 s in qualification. Its metadata phase took 9.268 s compared with 21.418 s in qualification. This controlled reproduction isolates a multi-second projection delay and an I/O-sensitive dense tail. Both the 40 s historical gate and candidate performance targets remain open. The explicit throttle is an experiment matching historical aggregate read rate; the original VM had no such configured limit.
+
+For the historical opening wave, independent enumeration across 118,524 source pages reproduced all eight eligible counts. Exact search over the full eligible corpus agreed with six ordered top-100 digests. In a separate untimed Zig invocation, the eight ANN shortlists contained 521, 521, 872, 789, 503, 872, 789 and 449 members (5,020 distinct across the wave). The source oracle mapped each member back to its document, checked its tenant and predicate, and recomputed its cosine distance from the frozen source vector. All eight resulting ordered top-100 digests matched qualification. This verifies ranking and scope on the ANN shortlist while keeping exhaustive retrieval agreement separately visible.
+
+The committed primary-cold mode independently verified 76,119 primary pages nonresident on each of two matched candidate runs. Slowest caller DB time was 25.614 and 25.610 s. The historical ReleaseFast server on the later retained snapshot served all 32 public requests with the expected rankings across two cold/warm pairs. Cold scheduled maxima were 1.678 and 0.304 s with no configured IOPS limit. Query 0 spent 21–22 ms resolving metadata in these two cold waves.
+
+Starting the same historical binary from a copy-on-write view of the original pre-qualification volume produced a different result. The initial acknowledged-document request timed out before the search schedule began. A separate untimed document probe succeeded during the same server run. The serving shard's DB open took 38.021 s. The replacement shard reported 53.670 s opening its source-vector store. Its three-segment posting activation reported 65.057 s materializing WAL and 29.902 s loading delta scan blocks. The host applied both checksum-verified vector-block corrections to the disposable overlay. These measurements use the historical server; the timed HTTP tail on that starting state remains unmeasured by this bounded attempt.
+
+Pass the independent source-oracle output as `--oracle shortlist-oracle.json` alongside `--zig-plan` and `--zig-input-receipt` when scoring the frozen opening wave. The scorer requires an exact match of ordinals and ordered digests before evaluating the timings.
+
+In the original a17ea4db15 qualification, the serving and replacement DB-open profiles both completed before the opening wave. The replacement completed 8.03 s before arrival zero. Its status immediately before serving reported an active backfill with applied sequence 8485 and target 8560. Startup activation timing from a separate run cannot attribute I/O in this historical search window.
+
+### Charge directory prewarming to cold open
+
+Use `ANTFLY_BENCH_PRIME_VECTOR_DIRECTORY=1` on the frozen Linux DB fixture to touch the mapped base vector directory in 512 KiB windows during open. The diagnostic rejects a directory larger than 32 MiB. Compare the default and prewarmed arms with primary eviction enabled, using the same scheduled wave. Include open time and device reads in both totals.
+
+On the matched VM at 320 read IOPS, priming the 23,788,411-byte directory cut opening query 0's metadata time from 8.11–8.38 s to 5.8–6.3 ms in the eight-reader runs. The full cold wave fell from 25.50–25.70 s to 23.01 s, and open plus wave fell from 53.32–53.62 s to 51.02–51.13 s. Each arm ran twice. Cold search still issued 7,373–7,383 device reads after priming. For a single reader, open plus wave improved from 36.92–37.02 s to 36.33–36.43 s while transferring an additional 13.8 MB and using about 13 MiB more peak RSS. These results cover one shard with a base directory under a calibrated device limit.
+
+### Reproduce cold serving and document readiness separately
+
+Two bounded starts of historical revision `a17ea4db15` used independent writable overlays of the original replacement state, with the original preflight and the first eight recorded arrivals. On the first start the replacement reported one fresh group at 8485/8560. All eight ordered, scoped results matched. Cold requests took 58.02–63.66 s. Ordinal zero spent 61.97 s inside the DB request, including 19.91 s in rerank metadata and 8.52 s reading vector artifacts. These two stages are included in the DB time. The server container issued 14,507 reads on the data device during the cold wave, including concurrent recovery.
+
+On the second start the acknowledged document returned 200, but the replacement reported zero fresh groups and one missing group. All 128 lookups in the first absent-document batch returned 503. Preflight stopped before issuing any timed query. This repeats the public symptom and group-status signature on `4652a32681`. A missing group in the status response is an observation. The HTTP status alone does not identify which owner or routing operation failed.
+
+Two separate standalone candidate runs used the frozen serving shard, a second container running the historical replacement, and an uncapped data device. From before invocation to after its warm repeat the replacement advanced from 8485/8560 to 8560/8560 both times. The scheduled cold waves took 4.157 and 4.208 s. The slowest requests took 1.863 and 2.00015 s. The benchmark container issued 8,468 and 8,496 data-device reads in cold search and zero on warm repeat. All 32 ordered projections matched. This interval includes opening the serving shard and the warm repeat, so the two sequence samples cannot establish the instant replacement caught up relative to an individual cold query.
+
+During a separate historical start we sampled one missing group while the public index-status endpoint itself returned 200. The previously acknowledged document and a known-absent key each returned HTTP 503 after 5.04 s, both with code `storage_read_temporarily_unavailable` and `retryable=true`. When the replacement instead reported applied/target 8485/8560, 32 interleaved present reads returned their correct contents and all 96 absent reads returned 404 across two independent starts.
+
+The paused-dense-open owner regression exercises both explicitly stale and default public document reads with two tenant API keys. The default requests must invoke the read-index barrier. An injected barrier timeout on the absent key must propagate before storage can report absence. The fixture supplies a controlled group proof; it does not recreate a missing live-group report.
+
+In the uncapped matched standalone control/fixed/fixed/control comparison, each admitted start observed a nonzero replacement backlog after a successful primary lookup. Three starts were excluded before timing. The two historical cold waves issued 11,837 and 12,067 data-device reads and completed in 6.887 and 8.450 s. The candidate issued 8,552 and 8,194 reads and completed in 4.332 and 6.100 s. Candidate cold p95 was 4.946 s; all 32 cold queries matched their ordered scoped oracle. In the slower candidate repetition, ordinal 2 spent 2.22 s reading vector artifacts, 0.70 s locating vectors and 0.89 s loading projected documents. On the last historical warm repeat the device served 1,116 reads (4,571,136 bytes), failing the zero-device-read warm control.
+
+For public point reads, enable `ANTFLY_BENCH_WRITE_STALL_TRACE=1` to log an underlying read-barrier, owner-admission or kernel-lookup error before it is mapped to an HTTP response. The readiness retry records its first transient error and changes of normalized reason. Normal missing-key returns do not emit owner errors. Run the paused-owner test above with the trace enabled; its injected barrier failure should emit `phase=read_barrier consistency=read_index err=ReadIndexTimeout`. A trace of that injected fault verifies diagnostic coverage. It does not attribute the historical 503.
+
+### Isolate repeated exact-vector payloads in the opening wave
+
+The captured 5,316 candidate occurrences refer to 5,020 member IDs. Joining each ID to its document, current source artifact and verified float32 payload on the retained shard yielded 2,987 distinct payloads. Each of 2,033 identical pairs occupies separate physical locations. No query contains two members with the same payload; the overlap is across queries. The native windows span 8,468 distinct 4 KiB pages. Redirecting each identical pair to its lexicographically first native location would span 5,153 pages. These page counts cover vector payloads alone.
+
+For a public comparison, generate the fixture with `--wave opening --opening-payload-sharing`. The ordinary and `shared-` plans use the same synthetic document IDs, query vectors, candidate order and exact payload bytes. Only the native addresses of byte-identical partners change. Use `passage_rerank_replay.py` with and without `--shared-locations` and separate receipt directories. Both layouts are scored against the original member-by-member oracle.
+
+In two local Linux eight-reader waves per layout at 300 read IOPS, distinct locations took 16.68–16.71 s and 5,020 physical reads. Shared locations took 9.90–9.99 s and 2,987 reads. The first query alone issued 521 reads for either layout. Across broad and sparse, one and eight readers, all 144 ordered score digests agreed with the independent reference. This isolates redundant payload I/O under a fixed device limit. It does not measure a production format change or a public HTTP response.
+
+Of the 2,033 equal-payload pairs on the retained source checkpoint, 1,852 crossed files within the same generation and 181 were in one file. Sharing identical payloads only within each file would still touch 8,319 pages across the wave. The standalone Zig regression redirects a member first to identical bytes in another file, then to different bytes at a valid address. It requires the first redirect to preserve the ordered digest, the second to change it, and the independently addressed packed control to keep its original digest.
+
+Add `--opening-arrivals` to the replay command to issue eight callers at the recorded opening offsets (0 through 4.011 s). Each receipt includes intended arrival, actual dispatch, service time and latency from intended arrival. The scorer checks every offset. The single-caller control still starts immediately. For scheduled warm and sparse waves, use the slowest response to check the one-second control threshold because the recorded arrivals alone span four seconds.
+
+At 300 read IOPS with the recorded schedule, two broad native waves took 16.71 s each and their slowest responses took 14.58 s. Both shared-location waves took 9.90–9.91 s and their slowest responses took 7.47–7.48 s. The native and shared waves still issued 5,020 and 2,987 device reads respectively. Staggering requests reproduced the payload penalty seen with simultaneous dispatch.
+
+### Attribute the time outside exact vector loading
+
+On the original-state public cold start, ordinal 0 returned in 63.66 s. Its DB request took 61.97 s, including 50.83 s in the HBC search call. Exact vector loading accounted for 28.43 s of that call (19.91 s metadata and 8.52 s payload). This leaves 22.40 s inside the HBC call outside the vector-load timer. The request visited 1,212 leaves and checked 137,347 filter candidates. These counts alone cannot attribute the remaining wall time to traversal.
+
+The standalone frozen-wave receipt and the public dense profile expose the index's own total (`hbc_index_search_ns`), setup, root load and entire rerank duration. Compare the outer HBC call with the index total to locate overhead outside the index's measured search. Compare whole rerank with vector loading to locate time within reranking. Setup, root load and rerank are subintervals of index search; the worker wall counter can accumulate overlapping time from concurrent readers. These fields reuse clocks already collected by profiled search.
+
+The original-state public server opened the serving shard in writer mode with index workers enabled. Its last open completed 5.29 s before the first cold arrival. The standalone frozen fixture historically opened the same shard in query-readonly mode with workers disabled. To compare these paths, set `ANTFLY_BENCH_PASSAGE_OWNER_MODE=readonly` or `writer` on the filtered-passage executable. Both explicit modes copy the frozen directory to fresh scratch before eviction and timing. Writer mode enables index workers and optional runtimes. Mount the stopped source read-only and run from scratch on the measured data device with space for a full serving shard. Compare open and wave times separately, and verify every ordered projection. The writer arm exercises in-process workers; it does not instantiate the distributed owner registry.
+
+### Reproduce post-open point-read unavailability
+
+Two bounded public starts on `b06ab4eaf8` diverged. One served all 64 present/absent probes correctly under default and stale consistency. On the other, the replacement owner finished physical open in 1.883 s, then reconciliation logged `child_fence_deferred` and entered `release_preparation_pin`. Over the next 496 s, 62 attempts to read an acknowledged document returned 503. The typed point errors were `owner_admission` with `StorageBusy` or `Timeout`. The child-fence check can defer either for a busy apply lock or a durable child fence. The receipt does not distinguish them.
+
+Run the owner-source regression filtered to `startup reconciliation keeps an admitted busy owner`. It exercises lease release after a successful owner promotion followed by a retryable storage result, reads the acknowledged row through the same owner, and checks that the idle transient owner can still retire. It separately exercises rejection before promotion and failure after admission. On a matched run, `retry_prepared_owner` identifies this specific transition; `antfly_stall_owner_close` brackets physical teardown.
+
+Set `ANTFLY_BENCH_PASSAGE_PUBLIC_PROFILE_MIX=1` to replay the qualification’s request mix. Ordinal zero requests a dense profile. Other callers use ordinary DB search and verify the same ordered IDs and page projections. Their receipts report elapsed and queue time only. The default profiles all callers for phase attribution. Compare the two modes in separate cold processes on the same schedule and owner mode.
+
+The qualification has two distinct cold-read observations. At 300 device IOPS, eight broad callers using the retained candidate addresses took 16.44–16.92 s per wave and issued 4,952–4,953 reads. The standalone synthetic control took 16.68–16.71 s. Sharing addresses for identical payload bytes reduced retained waves to 9.85–9.86 s and 2,977–2,978 reads. Repeat the one-caller and sparse controls alongside the broad wave. A single broad reader needed 521 reads with either addressing scheme.
+
+With the recorded arrival schedule and no artificial IOPS limit, the native payload-only control still issued 4,956 reads, but the slowest caller finished in 76–79 ms. One cold public wave took 18.53 s for its slowest request. For qualification, require the known-bad DB or public-path control to reproduce the slow request under matched startup activity and attribute its time before crediting an end-to-end fix. Record per-caller latency separately from wave completion because the scheduled arrivals themselves span four seconds.
+
+Use the host-timestamped request intervals to align both public control runs with the server trace. The slower cold wave overlapped 38 publication refusals with reason `other_owner_leases` across two shards, 19 on the serving shard. Seven kernel searches finished within about 0.6 s of one another after staggered arrivals. The faster cold wave overlapped zero publication refusals and issued more device reads (8,073 versus 5,733). Across the entire slower trial, the 52 refused attempts spent a cumulative 0.86 s between entering schema preparation and declining admission. This timing motivates a control with overlapping startup work and a matching quiet control. It does not attribute the 18.5-second request to time spent in the publication callback.
+
+A scheduled standalone run at `047f6eb926` reproduced clustered completion beside an independently running historical replacement. All eight cold top-100 projections matched. Requests completed 14.44–14.86 s after release despite arriving over 4.01 s. The warm repeat’s slowest DB call took 12.7 ms. The serving container issued 8,093 device reads cold and zero warm. The replacement container issued 21,698 reads across the enclosing observation interval, which also included setup and the warm wave.
+
+The slowest DB call took 14.47 s. Its HBC search took 3.80 s (including 3.72 s of reranking), document ordinal lookup 5.20 s, and projected document reads 5.25 s. In contrast, ordinal 3 spent 9.31 s on vector artifacts and 0.20 s on document ordinals. Compare matched callers across runs. Averaging these phases across the eight obscures two different slow paths. In profiled waves, `doc_ordinal_vector_lookup_ns` measures the vector-ID mapping callback including visibility checks, and `doc_ordinal_fallback_lookup_ns` covers the remaining document-key lookups. The corresponding ID counts identify which path actually ran.
+
+Run the standalone case `cold reverse ordinal misses batch sorted current and legacy keys` to exercise cache misses in vector-ID to document-ordinal resolution. It checks that one sorted current-format read and one legacy read return the correct ordinal to each original result slot. It includes repeated IDs, a prefilled slot, an absent mapping, and malformed metadata. The retained wave is required to measure the contribution of this change to cold search latency.
+
+In the standalone replacement benchmark, `overlapping_reads` counts successful known-positive reads that started after dispatch began and finished by the final observed acknowledgement. Preflight and worker-resume activity are outside that count. The active DB contains two documents with identical vector coordinates and different tenants. Before dispatch and after convergence, each tenant filter must retrieve its own projected page and return zero hits for the other tenant’s ID. The fixture rejects a nonempty targeted response containing a different ID and a broad response containing the marker twice. A broad response containing the marker once below rank one continues polling. Public API-key authorization is exercised in the matched HTTP trial.
+
+The cold-wave scorer measures the predecessor tail from dispatch through the HTTP response, or within the Zig DB call. An artificially late client dispatch can fail the arrival-latency gate but cannot establish a slow server control. `completion_spread_s` gives the interval between the first and last completed requests in each wave. Compare it to the frozen arrival offsets when investigating clustered completions.
+
+The ranked-page reverse-ordinal regression uses an actual LSM read transaction over a closed and reopened compressed table in memory. It requests 100 keys from a 6,400-row table in a fixed permuted ranking with the local block cache disabled. The scalar control loaded table blocks 100 times in each pattern. Batching loaded blocks twice for a contiguous set of keys and 28 times for keys spaced 64 rows apart. Both patterns returned all 100 ordinals in rank order. These are logical table-block loads. The paired retained trial records physical reads and request time separately.
+
+Two retained public startup trials on `c9227e7f1d` (Linux ReleaseFast binary SHA-256 `f2eb2f39fdd26ce8232dfa0ae10796593dd25beb8be50bf0483a9d1cf2b4a8ce`) returned 128/128 correct default and stale present/absent responses. Each initial acknowledged-row probe returned HTTP 200 on its first attempt. From container start to the first content-verified default read, the two observations took 9.60 s and 3.79 s. From first document probe to verified contents they took 0.804 s and 0.096 s. The second trial exercised `retry_prepared_owner` on the replacement shard, with 1.04 microseconds between entering and leaving preparation-pin release. On the historical failing start that interval was 538.73 s, and 66 initial probes returned HTTP 503. The earlier quiet startup also succeeded, which is why verification requires observing the deferred-owner branch.
+
+On Wolfspider the standalone Zig control at `ee7fc91e66` ran the same first frozen query on two fresh starts during active replacement. With eight scheduled callers it took 10.501 s, including 3.983 s locating rerank metadata and 3.565 s reading vector artifacts. With one caller it took 0.516 s. The eight-caller cold wave finished in 10.566 s and issued 8,103 physical reads. Its warm repeat issued zero reads and the slowest DB call took 12.7 ms. These two starts reproduce contention sensitivity. They do not independently reproduce the qualification's 42 s maximum or establish a candidate improvement. Background replacement activity varied between starts.
+
+The Zig receipt scorer reports the ordinal and recorded phase profile of the longest DB call for each wave. A null profile means the caller was unprofiled or the receipt predates phase instrumentation. Compare that caller's phases with the qualification trace before attributing the delay. The wave clock includes the full arrival schedule.
+
+During the original opening wave, while all eight HTTP requests were outstanding, 38 guest samples covered 37.04 s. The device completed 11,172 reads (302/s) at 66.9 ms per read and average queue depth 20.7. I/O full pressure was 49.1%. This is an observed service rate. The fresh-start control with active replacement later sustained 9,471 reads/s over four sampled seconds and its slowest search took 417 ms.
+
+At a verified 300 read IOPS on the isolated search container, the scheduled eight-reader control/fixed/fixed/control waves took 24.60/21.50/21.51/21.52 s. The candidate batches reverse document-ordinal lookups. Device reads were 7,389/6,441/6,452/6,437. Every ordered projection matched on cold and warm repeats. The two candidate waves overlapped the closing control and exceeded the cold latency goal. These runs isolate device service rate from replacement work and used the same retained serving files across fresh processes.
+
+In a historical public wave, caller 1 spent 1.922 s waiting for DB access and 4.457 s reading vector payloads in a 7.049 s request. An exclusive artifact-metadata maintenance operation queued behind a reader, waited 2.439 s, and held the lock for 37 microseconds. The retained trace leaves its repair reason unresolved. The local `idle artifact metadata maintenance admits new readers` regression covers direct drain and scheduled entry with an existing shared reader. A predecessor run timed out on the direct path. Genuine contended maintenance now labels its exclusive admission by repair reason.
+
+The isolated 300-IOPS run evicted vector and posting files on every start. Its launcher omitted `ANTFLY_BENCH_PASSAGE_EVICT_PRIMARY`, so primary projection data could remain resident between starts. The closing control and both candidates read the same number of bytes. For fully cold standalone trials, set `ANTFLY_BENCH_PASSAGE_EVICT_PRIMARY=1` on every invocation. The Zig receipt scorer reports the verified primary page count and rejects comparisons that mix the fixture's primary eviction modes. If a companion launcher evicts primary files before server start, keep its separate residency receipt and report the timing of that eviction.
+
+In the shared-device 300-IOPS opening wave, the first candidate's caller 0 spent 22.70 s in `hbc_scan_admission_wait_ns`. That interval includes looking up posting costs and obtaining scan bandwidth. The new `hbc_scan_bandwidth_queue_ns` records only enqueue-to-grant time for selected scan bandwidth, accumulated across reservations on this search. Immediate grants add zero. Compare the counters on the same caller before changing scan concurrency. The historical interval alone cannot identify how long the caller spent in the permit queue.
+
+### Isolated scan-bandwidth and rerank admission on the frozen opening wave
+
+On the matched 4-vCPU/8-GiB VM, one ReleaseFast standalone binary ran the eight frozen queries with their recorded arrival offsets, a 300-read-IOPS device cap, and verified eviction of 76,119 primary-store pages before every open. These runs had no concurrent recovery. Each query was profiled. The candidate enabled `ANTFLY_EXPERIMENT_PHASE_ADMISSION` on the same binary. Times below are seconds. Each pair lists independent cold starts in execution order within that arm.
+
+| Mode | Slowest request | Wave elapsed | Largest scan-bandwidth queue wait | Largest rerank admission wait | Device reads |
+|---|---:|---:|---:|---:|---:|
+| Default | 26.42 / 26.40 | 26.71 / 26.50 | 17.59 / 17.49 | 0 / 0 | 8,005 / 7,967 |
+| Separate scan and rerank admission | 26.29 / 27.10 | 26.90 / 27.60 | 3.28 / 3.21 | 7.99 / 9.00 | 8,069 / 8,272 |
+
+All cold and warm top-100 rankings matched the independent scoped oracle. Warm repeats issued zero device reads. The solo default request took 9.80 s and issued 2,947 reads with no scan-bandwidth queue wait. The phase counters identify two distinct costs. Separating admission shortened the scan queue, but both candidate waves took longer to finish than either control. Keep the default admission policy. At this cap, 8,000 operations consume about 27 seconds of device budget. Reaching a five-second wave requires substantially fewer operations under the same cap. Both controls missed the historical 40-second tail threshold. This fixture isolates the storage and admission costs of executing the queries after database open.
+
+### Reproduce opening-query posting traversal without the server
+
+Each of the eight frozen opening queries reported 1,212 native leaf hits. The earlier broad storage fixture drew 64 leaves with replacement. Set `ANTFLY_BENCH_POSTING_PLANE=posting`, `ANTFLY_BENCH_POSTING_OPENING_EFFORT=1`, and `ANTFLY_BENCH_POSTING_CALLERS=1|8` on the standalone posting benchmark above. The synthetic opening case draws 1,212 distinct leaves from 2,624 per caller. The sparse control draws one. The captured-order option below also preserves the order and overlap between callers.
+
+Use `ANTFLY_BENCH_POSTING_VERIFICATION=fresh|fresh_demand|validated`. Each arm verifies zero resident file pages with mincore before first access. The fresh arm uses production bounded read-ahead while verifying checksums. Fresh demand performs the same verification with demand paging. The validated arm first reads and checks the exact request sequence, then evicts the file again while retaining the generation's verification state. The receipt reports preparation time and device I/O separately. All arms check the posting code against the requested leaf on cold and warm reads.
+
+| Local Linux fixture, 300 read IOPS | One caller, cold wave | Eight callers, cold wave | Device reads, one / eight |
+|---|---:|---:|---:|
+| Fresh | 4.10–4.21 s | 8.80–8.81 s | 1,246 / 2,643 |
+| Fresh demand | 17.70–17.82 s | 33.39–33.51 s | 5,328 / 10,034 |
+| Validated, then evicted | 4.20–4.29 s | 9.80 s | 1,276 / 2,955–2,961 |
+
+With fresh verification, both paging policies read identical bytes at each width (21,823,488 / 41,099,264). All immediate warm repeats issued zero device reads. The fresh sparse eight-caller wave issued 26 reads and completed in 101–108 ms. The retained solo DB search spent 4.27 s loading native leaves. These synthetic runs reproduce its traversal width and latency scale. They isolate the benefit of coalescing reads and show the cost of serving cold data even after integrity verification.
+
+For a private capture, enable `ANTFLY_BENCH_CAPTURE_SHORTLIST=1` on the untimed eight-query frozen DB diagnostic. Run `python3 scripts/bench/passage_posting_plan.py capture.log slots.json`, then mount the resulting plan and set `ANTFLY_BENCH_POSTING_OPENING_PLAN=/path/to/slots.json`. The extractor checks each ordered visit count against the cold query profile, requires eight successful cold and warm queries and rejects contradictory slot assignments. The small benchmark uses those slots in its generated directory. Actual payload sizes and physical addresses remain properties of the retained data.
+
+The frozen visit capture included 9,226 base-directory hits and 470 hits in 73 distinct single-posting delta directories. Ordinals 0–1 had one traversal order and 2–7 had another. The orders shared 992 of 1,212 postings. The extractor assigns each singleton its own fixture directory, so a delta's slot zero cannot alias slot zero in the base. The generated fixture preserves base slot, request order, repeated singleton identities and cross-caller overlap. It synthesizes leaf contents and delta placement. All 16 cold and warm ranked projections passed the source oracle during the untimed DB capture.
+
+Set `ANTFLY_BENCH_POSTING_VERIFICATION=adjacent` to test read-ahead on access. The benchmark groups adjacent selected entries of the same base directory into spans of at most 128 KiB and checks each posting in its original request order. Sparse callers and singleton delta readers retain their ordinary reads. The exported native base had 2,624 entries of 9,856–23,296 bytes, with no separate projection payloads.
+
+| Matched VM, captured order, 300 read IOPS | Default wave | Adjacent wave | Default / adjacent physical reads | Bytes read in either arm |
+|---|---:|---:|---:|---:|
+| One broad caller | 4.30–5.08 s | 2.00–2.01 s | 1,304 / 616 | 20,983,808 |
+| Eight broad callers | 5.40–5.51 s | 3.80–4.11 s | 1,617–1,656 / 1,140–1,244 | 24,584,192 |
+| Eight sparse callers | 2–105 ms | 2–92 ms | 10–11 / 10–11 | 73,728 |
+
+Each range spans four cold waves per arm. Every immediate warm repeat issued zero device reads. Eight-caller broad warm wave time peaked at 3.64 ms in both arms. This experiment times posting access and checksums. The retained DB and HTTP gates also charge for filter preparation, exact reranking, document projection, admission and concurrent recovery.
+
+For the retained DB comparison, set `ANTFLY_EXPERIMENT_ADJACENT_LEAF_READS=1` on the filtered-passage executable. The Linux experiment plans hints from the selected flat frontier on its pinned immutable base. It skips singleton deltas, already verified leaves, and entries with independent projection checksums. As each planned posting is visited, it can reserve a bounded hint for adjacent selected base entries. Queries retain their original probe order, cancellation checks and integrity checks. The per-request profile reports issued hints and charged bytes as `hbc_native_adjacent_leaf_hints` and `hbc_native_adjacent_leaf_hint_bytes`. These counters measure accepted advice. The cgroup read counters measure device operations. The default policy stays in use unless the experiment is enabled.
+
+To compare cross-query hints, keep the adjacent-leaf experiment on in both arms
+and set `ANTFLY_BENCH_SHARED_POSTING_HINTS=1` only for the pooled arm of the
+filtered-passage benchmark. Each eligible query registers its selected cold base
+leaves with the pinned directory. Outstanding selections retire with the query.
+The benchmark prints `passage_shared_posting_registered` for each registration.
+Check that the pooled trials exercised this path. Compare scheduled cold wave
+time, slowest caller, physical reads and bytes, and every ordered scoped result.
+Use warm and sparse runs as controls.
+
+Use `--qualification-opening` on the eight-caller Zig comparison when checking the historical public opening. Supply the frozen manifest, its input receipt and the independent scoped oracle. This requires the staggered opening ordinals, verified primary eviction, only ordinal zero profiled, and a successful request lasting at least 40 s in each control. Inspect that request's phase evidence separately. Solo and isolated component runs remain diagnostic controls.
+
+### Same supplied writes on the bounded HTTP and standalone DB paths
+
+On the matched VM, a bounded HTTP run on 768aec55f6 and two standalone
+DB controls built from fd08ec95cd used the same frozen 32 batches of 32
+supplied vectors and stable marker. Times below start at the final write
+acknowledgement and end at the first successful observation.
+
+| Path | Targeted hit | Applied sequence caught up | Broad rank one |
+|---|---:|---:|---:|
+| Standalone, one initial row | 0.710 s | 0.762 s | 0.763 s |
+| Standalone, 8,192 extra seed rows | 0.294 s | 0.215 s | 0.300 s |
+| Public endpoint, retained replacement shard | 8.168 s | 8.294 s | 8.166 s |
+
+These are single observations with different initial storage and runtime
+paths. Both small controls passed the two-second targeted-visibility gate.
+Neither reproduced the public miss. The public run verified 31 scheduled
+active reads with zero skips and 153 ms maximum rounded up. Its last dense
+worker batch applied 64 documents in 931 ms, including 904 ms loading
+vectors for a leaf split. Seven replacement maintenance attempts reported
+other owner leases during the interval. Those observations do not establish
+who held a lease or whether it blocked the normal worker. For attribution,
+time the interval from the last acknowledgement to entry into the final
+apply callback separately from callback execution and probe completion.
+
+The public trace separates two simultaneous replacement queries. One held
+shared apply access for 6.345 s while searching. Scheduled source GC waited
+6.344 s for exclusive access and held it for about 54 µs. The second
+query spent 5.753 s waiting for DB access and 123 µs executing after
+admission. The GC wait overlapped the broad search. Attribution of the
+remaining time to worker scheduling needs a separate measurement.
+
+The standalone fixture emits one `passage_freshness_probe` receipt per
+probe with its first dispatch offset after acknowledgement, attempt count,
+first and maximum service time, last completed miss and first completed
+match. These distinguish a slow request from repeated quick misses.
+
+The isolated retained serving shard also exercised adjacent leaf read-ahead
+through the DB entry point, using the same Linux executable on both sides,
+all callers profiled, verified primary eviction and a 300-IOPS cap. Each
+arm had two cold starts and immediate warm repeats. The source oracle
+matched all ordered scoped projections, including the warm repeats.
+
+| Callers | Control / adjacent cold p95 | Control / adjacent wave | Control / adjacent device reads |
+|---|---:|---:|---:|
+| One | 9.807 / 7.599 s | 9.805–9.807 / 7.511–7.599 s | 2,939–2,942 / 2,261–2,271 |
+| Eight | 26.406 / 24.411 s | 26.692 / 24.500–24.701 s | 7,996–8,017 / 7,368–7,395 |
+
+For eight callers, each arm read 112.68–112.80 MB and every warm repeat
+issued zero device reads. On the slowest caller, ordinal zero, leaf lookup
+fell from 5.16–5.18 s to 3.37–3.38 s. Rerank vector loading still took
+14.70–14.79 s with the change. The controlled improvement exceeds the
+observed trial ranges, but neither width met the 2 s cold p95 gate.
+This component comparison ran without concurrent recovery.
+
+To exercise the scheduled maintenance that queued for exclusive DB access
+in the public freshness trace, repeat the standalone replacement trial with
+`ANTFLY_BENCH_REPLACEMENT_MAINTENANCE=1`. Both arms retain autonomous vector
+replay. The added arm registers the independent maintenance owner on the
+replacement DB after its final open, runs its production callbacks, and
+requires a completed repair turn by the end of the probes. Its turn count
+and maximum duration cover the whole repair callback. Enable
+`ANTFLY_BENCH_WRITE_STALL_TRACE=1` to attribute a wait specifically to GC.
+
+On the cold retained replacement shard, the 1,024 stable supplied vectors
+were applied together with 1,124,355 existing vectors. A standalone control
+on fd08ec95cd took 49.55 s to return the targeted hit, 49.44 s to observe
+sequence convergence and 52.26 s for broad rank one. Its worker spent
+10.12 s checking 2,048 possible metadata IDs, then 34.36 s inserting into
+611 leaf groups with eight splits. This used the older eight-entry split
+workspace, disposable VM root storage, and no independent maintenance owner.
+The public stable-marker run applied eight smaller groups and observed
+targeted visibility at 8.17 s. Both missed the two-second target.
+
+Native mutation metadata reads now resolve staged replacements and deletes
+before batching unresolved IDs against the same pinned base used by point
+lookups. Set `ANTFLY_BENCH_SCALAR_MUTATION_METADATA=1` in the standalone
+executable for the historical writer lookup on an otherwise identical
+binary. Compare the presence timer, device counters and freshness probes
+with the same split-workspace budget. Read-only queries retain their own
+generation, including during an uncommitted write.
+
+For a single-writer storage control, run `source-vector-checkpoint-bench`
+with suite filter `cold posting directory traversal benchmark` on Linux.
+Set `ANTFLY_BENCH_POSTING_READS=1`, `ANTFLY_BENCH_POSTING_CALLERS=1`,
+`ANTFLY_BENCH_POSTING_DELTAS=4`, and `ANTFLY_BENCH_POSTING_PRESENCE`
+to `scalar` or `batched`. Each cold and warm pass checks 2,048 interior
+misses, half sequential and half dispersed, with identical IDs and
+synthetic directory contents. Cold passes verify zero resident pages
+across the base and deltas. The retained DB trial additionally exercises
+the writer overlay, reads primary mappings and inserts the vectors.
+
+#### Calibrating the replacement metadata fixture
+
+On the matched VM at 300 read IOPS, four cold repetitions of 2,048 absent
+IDs over a base and four immutable deltas took 6.89–6.91 s with scalar lookup
+and 4.99–5.01 s with batched lookup. Device reads fell from 2,071 to 1,506
+at the same 17,883,136 bytes. This isolates one operation seen in the
+retained replacement trace. The retained standalone control took about 50 s
+to expose the acknowledged vector and also spent time inserting into leaves.
+
+Set `ANTFLY_BENCH_POSTING_PRESENCE=resident_filter` to compare against a
+prebuilt base membership filter. The fixture checks all 293,888 inserted keys
+for false negatives and still consults newer deltas first. The filter occupied
+440,848 bytes, needed 3,091,264 temporary bytes for hashes, and sent 27 of
+2,048 absent IDs to the base directory. Four cold repetitions took 4.49–4.93 s
+(1,367 reads, 5,861,376 bytes). This experiment measures a resident filter.
+Persisting it, opening it on restart, and looking up positive rerank candidates
+require separate measurements.
+
+#### Scheduled cleanup behind a retained reader
+
+In the bounded public trial a broad query held shared DB admission for
+6.345 s. Scheduled source GC waited 6.344 s for exclusive admission, held it
+for 54 µs, and a targeted probe spent 5.753 s waiting to enter. The trace
+identified the queued owner but did not record its source-store preconditions.
+
+The cold split suite exercises the same admission ordering with a shared reader,
+an expired GC deadline, and a checkpoint held open. A scheduled cleanup turn
+must finish its inspection and leave a second reader able to enter while the
+first remains pinned. The cold storage suite checks that the same debt regains
+required admission once the checkpoint completes. This models one cause of
+unproductive exclusive admission. Attribution of an individual public retry
+requires a trace from that request.
+
+Removing the owner-fence admission check makes the DB regression time out
+while the original reader is held. The other 44 cold-split tests passed in
+that control. With the check present all 45 passed on both branches.
+
+The standalone replacement test emits `passage_active_reader` after joining
+the known-positive reader. It records completed queries, maximum service
+time, and the terminal error. The fixture checks the reader outcome before
+applying the write and replacement latency gates so a slow replacement cannot
+hide a concurrent reader failure.
+
+#### Retained autonomous replacement with scalar and batched metadata lookup
+
+The matched VM ran both settings of the same standalone binary (SHA-256
+`64df4df792d43c67dfad47125a35fad16494584793bcd2b365ac915aa5f43d59`)
+on independent cold scratch copies on the VM root device. Each started at
+1,124,355 active vectors, accepted the same 1,024 supplied rows in 32 batches,
+and advanced to sequence 9110. Each reached broad rank one and then failed
+the two-second targeted freshness gate.
+
+| Observation | Scalar lookup | Batched lookup |
+|---|---:|---:|
+| Foreground batch p95 / maximum | 3.922 / 13.353 s | 0.040 / 0.046 s |
+| First dispatch to final acknowledgement | 19.883 s | 0.872 s |
+| Final acknowledgement to targeted / sequence / broad rank one | 20.029 / 22.253 / 35.470 s | 50.782 / 50.666 / 53.595 s |
+| First dispatch to broad rank one | 55.353 s | 54.467 s |
+| Worker group sizes | 32, 448, 544 | 1,024 |
+| Device reads / bytes | 15,263 / 224,370,688 | 14,906 / 226,791,424 |
+
+The autonomous worker overlapped much more replay with foreground writes in
+the scalar run. The pair establishes that the retained freshness delay recurs.
+One run per setting with different group sizes cannot isolate a latency
+benefit from the lookup change. In the batched run, presence checks accounted
+for 7.09 s and HBC insertion for 38.85 s. Compare fixed worker group sizes
+when attributing performance to lookup or insertion.
+
+#### Scattered replacement insertions
+
+In the retained 1,024-row transaction, 611 routed leaf groups included
+184 coalesced groups containing 597 items. Each of the remaining 427 groups
+contained one item and followed scalar insertion. The profile recorded
+13.49 s finding leaves, including the initial batch route.
+
+Add `ANTFLY_BENCH_HBC_SCATTERED_INSERTS=1` to the scaled, reopened HBC
+insert-routing command above. It inserts 128 vectors into the same 8,192-row
+tree. The fixture requires the batch to reach at least 64 leaves and reports
+the number of scalar routes, insert time, and a digest covering placements
+and eight ordered top-20 rankings. The baseline reached 94 leaves with 66
+scalar routes. A prototype skipped opening the original destination for each
+singleton before its scalar route. The placement and ranking digest matched
+in all four control/candidate/candidate/control runs. Local insert times were
+623/627/625/614 ms. This experiment used a reopened index with the OS page
+cache available. The prototype was discarded.
+
+#### Shared-recovery eight-caller opening
+
+The scorer reports `db_open_before_wave` separately from scheduled request
+latency. In control/adjacent/adjacent/control order, the same standalone binary
+read the same frozen shard with the original arrival offsets, verified primary
+eviction, public profiling mix, and a historical replacement sharing the
+300-read-IOPS device limit. A startup with zero live groups was excluded
+before the four timed starts.
+
+| Observation | Control starts | Adjacent-read starts |
+|---|---:|---:|
+| Open before dispatch (s) | 88.27, 76.02 | 67.32, 52.18 |
+| Slowest dispatched DB request (s) | 47.42, 33.70 | 29.90, 32.99 |
+| Eight-request wave (s) | 47.72, 33.80 | 30.41, 33.28 |
+| Cold wave device reads | 7,891, 7,963 | 7,192, 7,260 |
+| Ordinal zero leaf lookup (s) | 12.71, 7.47 | 4.36, 6.05 |
+| Ordinal zero rerank metadata (s) | 13.09, 9.29 | 10.89, 11.32 |
+
+All 64 cold and warm responses matched the scoped oracle. Warm waves issued
+zero device reads; maximum warm service across all starts was 46 ms.
+Both candidate waves finished below both control waves with similar bytes
+read (112.8–113.1 MB across arms) and peak process RSS (480–482 MiB).
+Cold candidate p95 was 32.99 s. The second control missed the 40 s tail
+threshold, and the candidate missed both absolute latency targets.
+Replacement device counters bracket open and both query waves; they cannot
+attribute the difference between controls to I/O during an individual query.
+
+For a subsequent shared-device trial, bind-mount the recovery container's
+cgroup `io.stat` read-only into the benchmark and set
+`ANTFLY_BENCH_RECOVERY_IO_STAT` to its mount path. The Zig fixture samples
+the selected `ANTFLY_BENCH_DENSE_IO_DEVICE` immediately before releasing
+the callers and after joining them. The scorer reports this delta under
+`concurrent_recovery_io` for cold and warm waves. The peer must have an
+accounted device row before the wave. Missing peer measurements are null.
+
+Scalar insertion still reroutes singleton groups against the current mutation
+transaction. It now borrows cached routing nodes while copying child IDs or
+scoring centroids, releasing the lease before descent. The focused test warms
+an exact route, disallows further allocations, and requires the same leaf.
+Restoring node cloning fails the test with `OutOfMemory`.
+
+On the reopened 128-insert scattered fixture, all four runs performed 66
+scalar routes and matched the original placement and ranking digest. Leaf
+selection took 24.76/23.61/23.13/24.77 ms in control/borrow/borrow/control
+order. Entire inserts took 625/640/632/634 ms. This demonstrates an
+allocation-free cached route; it does not establish an end-to-end speedup.
+
+#### Verifying the qualification symptoms in isolation
+
+The metadata fixture verifies eviction with `mincore` before each cold start.
+Set `ANTFLY_BENCH_METADATA_QUERY_ORDER=1` to sort candidate references once
+per query within the lookup timer. Both modes issue at most 128 IDs per call
+and check every returned value against the manifest. On the public fixture
+above, four cold starts per shape ran in control/change/change/control order.
+With eight broad callers, wave time was 1.73–1.80 s versus 1.30 s and physical
+reads were 534–535 versus 384–395, with 21.95–22.00 MB read. One broad caller
+issued 143 versus 96 reads. Sparse waves retained the same device footprint
+(one read for one caller, eight for eight). All warm waves issued zero device
+reads. A deliberately incorrect expected value failed both modes. These
+measurements isolate directory access. Use the shared-recovery opening test
+above for ranked query latency, and public requests for HTTP availability.
+
+In the matched fixed-backlog diagnostic both insertion modes received the same
+1,024 supplied vectors in one recovery group. Scalar/batched write p95 was
+336/424 ms, but last acknowledgement to targeted visibility took 59.53/57.82 s
+and broad rank one took 62.56/60.88 s. Both correctly failed the two-second
+visibility gate. From first dispatch to broad rank one the times were
+65.57/66.33 s. A write-only benchmark would miss this delay entirely.
+
+#### Previously acknowledged row on the replacement shard
+
+On the historical `c254a7ed42` replay, the continuing reader queried
+`rows[0]` on the replacement table. Preflight verified the primary document.
+It did not verify a dense hit for that ID before writes to rows 1–16,384.
+At 235.521 s the reader had accumulated all 406 failures and zero successes.
+At 237.610 s it had three successes. Both samples still reported applied
+sequence 8485. The aggregate exception omits which response check failed.
+
+Set `ANTFLY_BENCH_READ_REPLACEMENT_SEED=1` on the standalone replacement
+benchmark to keep reading a previously indexed row on the same shard through
+writes and catch-up. On a retained copy, supply the private historical row
+as `ANTFLY_BENCH_REPLACEMENT_READER_ROW` (JSON fields `id`, `tenant`, `page`,
+`vec`). The reader checks the scoped ID and projected contents before the
+first batch and on every subsequent read. On synthetic one-seed main/backport
+Debug runs with replay paused during writes, 39/31 reads completed within
+dispatch, and the last acknowledged vector ranked first at 525/512 ms.
+
+On the retained metadata-only shortlists, query-wide ordering gave eight-caller
+cold waves of 2.40–2.51 s versus 2.41–2.51 s with the existing window order.
+All four read 23,605,248 bytes. The single-caller broad cases issued 268 reads
+in both arms. Eight-caller sparse waves issued three reads in both arms.
+These results do not support changing production metadata ordering.
+
+#### Negative metadata lookups during replacement
+
+In the fixed 1,024-write backlog, 2,048 metadata checks and memo population
+took 7.24/7.72 s in scalar/batched mode. The 1,024 reverse mapping checks
+took 5.4/7.6 ms. The standalone posting fixture can isolate these misses:
+set `ANTFLY_BENCH_POSTING_PRESENCE=resident_layer_filters` with four deltas
+and one caller. Each immutable delta gets a membership filter built from all
+its row hashes, including deletions. A probe that may hit any delta goes
+through ordinary newest-first resolution. The fixture checks every stored
+hash before eviction. Filters remain resident in this experiment.
+
+On local Linux with a 300-IOPS limit, the base-filter control took 4.50–7.09 s
+and issued 1,367 reads / 5,861,376 bytes. Adding the four delta filters took
+0.98–1.31 s and issued 295 reads / 1,470,464 bytes across four cold samples.
+The delta filters occupied 220,456 bytes total. These times exclude filter
+construction and cover absent IDs only. A production decision also needs
+positive lookup costs and generation-open measurements on the retained shard.
+
+To compile just this test from `zig/` without the database or server:
+
+```sh
+zig test -OReleaseFast -target aarch64-linux-musl -lc --test-no-exec \
+  --test-filter 'cold posting directory traversal benchmark' \
+  --dep antfly_vectorindex --dep antfly_platform \
+  -Mroot=pkg/antfly-embedded/src/storage/posting_directory_reads_bench.zig \
+  --dep antfly_hash --dep antfly_vector --dep antfly_platform \
+  -Mantfly_vectorindex=lib/vectorindex/src/mod.zig \
+  --dep protobuf --dep antfly_tile -Mantfly_vector=lib/vector/src/mod.zig \
+  -Mprotobuf=lib/protobuf/src/root.zig -Mantfly_tile=lib/tile/src/mod.zig \
+  -Mantfly_hash=lib/hash/src/mod.zig -Mantfly_platform=lib/platform/src/root.zig \
+  -femit-bin=/tmp/posting-reads -fstrip
+```
+
+Set `ANTFLY_BENCH_POSTING_MIXED_PRESENCE=1` for a control containing 512
+base values, 512 replacements, 512 deletions and 512 misses at four layers.
+It verifies each metadata value or absence at its original input position.
+With the same local 300-IOPS limit the base-filter control took 4.49–4.51 s
+and issued 1,356 reads / 8,810,496 bytes. The per-delta resolver used by
+the retained benchmark took 2.09–2.10 s and issued 630 reads / 5,836,800
+bytes across four cold samples. All warm samples used zero device reads.
+The single-delta scalar and base-only controls also passed the value checks.
+
+For the retained standalone DB comparison, set
+`ANTFLY_BENCH_DELTA_METADATA_FILTER=1`. During its existing authenticated
+delta-index scan the test executable records metadata updates and deletions
+in generation-owned filters, subject to a 1 MiB total budget per root.
+It publishes the filters only after a complete scan. A missing filter falls
+back to the ordinary lookup. The lookup resolves mutable writes first and
+processes immutable generations newest first. Check the
+`passage_delta_metadata_filter` receipt to establish the filter was active,
+and include DB-open time when comparing total latency.
+
+On the stopped pre-write image, two isolated starts of historical binary
+`c254a7ed42` reproduced the old checker's failure before inserting any new
+rows. After a successful primary lookup, the scoped dense query returned
+HTTP and inner status 200 with zero hits 111 and 110 times. Its first
+verified hit arrived at 71.34 and 71.21 s, respectively. Both runs sampled
+applied/target 8485/8560 through their first three verified hits. The second
+start also checked the same API key against the primary document and a
+structured ID-and-tenant query without embeddings. Both returned the expected
+page while dense lookup returned zero hits even with only the ID predicate.
+This reproduces delayed dense visibility for the acknowledged seed; the old
+aggregate receipt cannot identify the response to each of its 406 failures.
+
+The standalone test `passage replacement distinguishes a prior primary
+acknowledgement from a searchable seed` uses three two-dimensional rows.
+It pauses dense replay, acknowledges the pending row, waits for the text
+index, checks the acknowledged primary directly, and requires a zero-hit
+scoped dense lookup. A previously searchable row remains visible and a
+foreign-tenant row with the same coordinates remains excluded. Resuming the
+worker makes the pending row searchable in the same process. Both branches
+passed. Ten backport repetitions took 1.40–1.68 s each including process
+startup. This reproduces the visibility distinction independently of storage
+latency and HTTP routing.
+
+The strict `--qualification-opening` scorer checks the cause-specific
+signature on ordinal zero in **each historical control**. The public trace
+recorded 61.97 s in the DB, including 19.91 s locating metadata and 8.52 s
+reading vector artifacts. The diagnostic thresholds are 40 s DB time,
+10 s metadata and 4 s artifact time on that same caller, with physical reads
+during the wave. These rounded lower bounds allow variation. Each receipt
+reports all three times. A different slow caller, a stalled client or a long
+admission wait alone cannot establish reproduction of this rerank symptom.
+The candidate retains the separate absolute latency and correctness gates.
+
+A third historical public start checked a separately selected searchable row
+on the same replacement index with the same tenant key. All 110 probes for
+that row matched its projection while the acknowledged marker had 107 empty
+dense responses before its first verified hit at 68.45 s.
+
+Two more starts on the same pre-write snapshot compared the default dense
+replay item limit with 256 items per window. Both started at 8485/8560.
+Times are from the probe origin to the end of the first verified marker
+request and the first sample at target, respectively.
+
+| Historical replay window | First marker hit | First sample at 8560 | Verified previously searchable row |
+| --- | ---: | ---: | ---: |
+| Default (25,000 items) | 33.25 s | 38.00 s | 61/61 |
+| 256 items | 109.19 s | 109.19 s | 167/167 |
+
+The default logged one 9,600-vector shared mutation. With the 256-item cap
+the applied sequence advanced through intermediate values while the marker
+remained absent. Smaller publications made progress observable but delayed
+this marker and completion in this pair. These are one historical start
+per arm without new writes. They give no basis for reducing the default.
+
+A synthetic cold-reopen negative control used the fixed-backlog Linux binary
+(SHA-256 `64df4df792d43c67dfad47125a35fad16494584793bcd2b365ac915aa5f43d59`)
+on the matched VM, with 8,192 existing vectors and 32 batches of 32 new
+vectors. With repair enabled and replay paused during writes, eviction covered
+11,564 pages. Reopen took 51 ms. Between worker release and the final probes,
+the container issued 29 physical reads for 823,296 bytes. The retained batch
+control evicted 1,410,991 pages, reopened in 34.96 s and issued 15,914 reads
+for 239,886,336 bytes in the corresponding interval. Both clocks include probe
+I/O. With `ANTFLY_BENCH_MIN_REPLAY_DEVICE_READS=15000`, the synthetic run
+correctly failed `ReplayDeviceReadSignatureMissing` despite reaching broad
+rank one at 193 ms. Use the data disk's cgroup device number (253:16 on this
+VM). Its mounted partition (253:17) produced no usable counter.
+
+For the three eligible peer-I/O trials, the serving and recovery cgroups
+together issued 12,322, 8,880 and 10,683 reads during their 41.148, 29.603
+and 35.607 s cold waves. That is 299.45–300.03 reads/s at the configured
+300-IOPS cap. Between the two primed repetitions, serving added 181 reads
+and recovery added 1,622. Their combined increase of 1,803 operations at
+300/s accounts for the six-second difference in wave duration. Even the
+smaller primed wave charged 6,339 reads to serving alone. At the measured
+steady rate, those reads take about 21.1 s with the entire device budget;
+five seconds allows about 1,500 operations across both cgroups. This
+quantifies the fixed-rate fixture. It does not establish a device limit for
+uncapped deployment or the critical path of an individual request.
+
+### Opening-wave device attribution with recovery paused
+
+On the retained 4-vCPU, 8-GiB VM, prime the 23.8 MB vector directory, pause
+the recovery peer and run the eight frozen arrivals under the shared 300
+read-IOPS limit. In one 21.409 s cold wave, the serving cgroup recorded 6,439
+reads and 89,391,104 bytes. Recovery recorded zero reads. All eight ordered
+top-100 ID and page projections matched their scoped oracle. The immediate
+warm wave required zero serving reads.
+
+Record disk-wide Linux `block_rq_issue` read events, including kernel worker
+threads. Match their sectors to immutable-file extents using the partition
+start offset. For binaries emitting `passage_io_interval`, use the monotonic
+counter boundaries to reconcile accounting and the release/last-response
+boundaries to isolate query execution. This historical binary used a window
+reconstructed from the cold-wave duration and timestamped output.
+
+| Storage file class | Issued read requests | Bytes |
+|---|---:|---:|
+| Immutable source-vector blocks | 3,841 | 26,357,760 |
+| Dense posting segments | 935 | 33,665,024 |
+| Primary store | 929 | 26,959,872 |
+| Text index | 587 | 2,404,352 |
+| Total | 6,292 | 89,387,008 |
+
+Issued requests and cgroup reads differ by 147 operations and one 4 KiB
+page in aggregate bytes. The file classification measures device traffic.
+Primary-store reads can serve multiple query stages. The task-scoped trace
+captured only 1,448 issued requests in a separate wave and substantially
+underrepresented source-vector reads.
+
+Source-vector blocks accounted for 61% of issued operations. The earlier
+address-sharing control above shows how much duplicate payload access can
+cost on these candidates. A full DB comparison must retain each key's artifact
+identity and test the same ordered results, including sparse and warm controls.
+Even eliminating all source-vector I/O in the traced wave leaves 2,451 issued
+reads across the other files, above a five-second budget at 300 read IOPS.
+
+Within each source block, verify the entry-directory CRC and translate the
+issued sector range back to logical file offsets. All 3,841 source-block reads
+fell entirely within float32 vector bytes. None crossed a key or directory
+region. Source-vector metadata misses cannot explain this portion of the wave.
+
+| Recovery during opening | Cold wave (s) | Serving reads | Recovery reads | First observed catch-up from dispatch (s) |
+|---|---:|---:|---:|---:|
+| Paused | 21.42 | 6,433 | 0 | 191.24 |
+| Active | 34.18 | 6,406 | 3,844 | 184.94 |
+| Active | 38.70 | 6,393 | 5,217 | 181.95 |
+| Paused | 21.80 | 6,528 | 0 | 218.10 |
+
+These four eligible starts each verified eight cold and eight warm scoped
+rankings. Pausing covered DB open and both waves. After the warm repeat,
+recovery resumed on the same capped device. Each run reached 8560/8560 from
+8485/8560. Catch-up times include opening and status sampling. The separate
+traced run above is outside this counterbalanced series. In a separate startup
+attempt the acknowledged document returned ten HTTP 503 responses before
+timing. The historical log provided no underlying error code for those probes.
+
+For cold DB optimization trials, score repeated independent starts with
+`passage_cold_wave.py --require-fewer-reads` and the frozen plan, input receipt
+and scoped oracle. The highest candidate serving read count must fall below
+the lowest successful control count. The qualification-opening mode also
+enforces this comparison alongside its correctness and latency checks.
+
+#### Bounded freshness and recovery I/O controls
+
+The retained replacement trial used 32 batches of 32 supplied 768-dimensional
+vectors. It held the worker until the final write acknowledgement, then released
+it and independently polled the applied sequence, targeted visibility, and
+broad rank one. Both runs used binary SHA-256
+`610634410c9c634b1654f6a37063aae8180887d5ecaf00165f7fc4f08cb081a7`
+and plan SHA-256
+`fc8bea839cef84e266d70d77969b063f789afaa57369918656e82471b1462190`.
+The filter arm enabled the experimental delta-metadata membership filter and
+DB-open profiling. Each arm ran once.
+
+| Observation | Control | Filter |
+|---|---:|---:|
+| Write p95 over 32 batches (ms) | 293 | 184 |
+| Applied sequence reached target after last ack (s) | 54.206 | 62.467 |
+| First targeted match after last ack (s) | 54.339 | 62.590 |
+| First broad rank one after last ack (s) | 57.265 | 65.393 |
+| Device reads during replay and concurrent probes | 14,393 | 14,392 |
+| Bytes read during that window | 210,046,976 | 210,046,976 |
+
+Both runs advanced from 9078 at acknowledgement to 9110 in the same process.
+Each recorded 31 known-positive reads during dispatch and verified 100
+projected hits. Both missed the two-second targeted and ten-second convergence
+and broad-search targets. The control's longest targeted request took 90 ms.
+Its last miss completed 54.329 s after acknowledgement. Loading vectors for
+leaf splits took 10.61 s and 10.18 s respectively across the insertion batch.
+Stage timings can nest.
+
+Two additional eight-query starts capped the competing recovery process at
+60 read IOPS during DB open and the cold and warm waves. Both retained the
+shared 300-read-IOPS parent cap after recovery's child cap was released.
+
+| Cold wave (s) | Serving reads | Recovery reads | Catch-up from dispatch (s) |
+|---:|---:|---:|---:|
+| 25.61 | 6,432 | 1,263 | 172.18 |
+| 26.51 | 6,738 | 1,218 | 176.70 |
+
+Across the paused, unrestricted and 60-IOPS starts all 96 cold and warm
+answers matched the scoped oracle. These durations cover the tested cap
+schedule. Sustained throttling through convergence requires another trial.
+
+The DB wave scorer records `alias_preparation` on the cold wave for trials
+using `ANTFLY_BENCH_PASSAGE_PAYLOAD_ALIAS`. Both arms build the same mapping
+before cache eviction. Compare their query I/O using `physical_reads` and
+report the absolute preparation time, I/O, and process peak RSS separately.
+Earlier receipts without preparation counters report those values as null.
+The control must have zero redirects. A shared cold wave must redirect at
+least one exact read.
+
+For a standalone Linux preparation comparison, set
+`ANTFLY_BENCH_DENSE_IO_DEVICE` to the mapped file's backing device in the
+benchmark cgroup and run the following from `zig/`.
+
+```sh
+zig test -lc -O ReleaseFast pkg/antfly-embedded/src/storage/benchmark_payload_aliases.zig --test-filter 'cold payload alias preparation'
+```
+
+The fixture checks zero resident pages before each scan and checks the
+representative row for every 768-dimensional payload. On local ARM64 Linux,
+the two point-advice controls took 306 and 304 ms with 12,288 physical reads
+each. Normal read-ahead took 14 and 12 ms with 25 and 19 reads. All four read
+48 MiB and identified the same 8,192 duplicates. This isolates the generation
+scan on one synthetic file. The frozen DB trial includes opening multiple
+files, validating vectors and executing queries. Its original binary used
+point advice during preparation in both arms.
+
+#### Shared exact payloads through the retained DB search path
+
+The matched 4-vCPU, 8-GiB VM ran the same ReleaseFast benchmark at
+`2a91ba349a` in control/shared/shared/control order. Each eligible start
+paused recovery and retained the 300-read-IOPS parent cap. The independent
+source oracle checked the ordered tenant-scoped top 100 and their projections
+for all 64 cold and warm responses. Every warm wave issued zero device reads.
+The controls built the same alias table and redirected zero reads.
+
+| Arm | Cold reads | Cold wave (s) | Slowest request (s) | Preparation (s) | Preparation reads | Process peak through preparation (KiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| Control | 6,618 | 22.01 | 21.91 | 563.65 | 169,060 | 930,996 |
+| Shared | 5,048 | 16.80 | 16.71 | 565.67 | 169,698 | 896,684 |
+| Shared | 5,051 | 16.90 | 16.59 | 550.76 | 165,190 | 931,060 |
+| Control | 6,688 | 22.30 | 22.12 | 550.81 | 165,190 | 930,936 |
+
+All starts found 170,009 duplicate rows across 512 files. Both shared runs
+used fewer physical reads and finished sooner than both controls. The
+five-second cold-wave target remains unmet. The fixture computed the alias
+table before evicting pages and dispatching queries. This measures the cost
+of constructing an in-memory alias table on an existing frozen generation.
+It does not measure a persisted generation format or eliminate bytes on disk.
+
+### Physical reads after exact-payload sharing
+
+On the matched 4-vCPU, 8-GiB VM, one additional traced eight-query shared wave on `2a91ba349a` took 17.11 s from dispatch to the last response. Recovery stayed paused during serving. The serving cgroup charged 5,120 reads and 78,548,992 bytes. The device issued 4,949 reads for the same byte total in the execution interval. These counters observe different layers. The immediate warm wave charged zero reads. The companion reached applied = target = 8560 at the sample 167.10 s after the wave.
+
+| Physical location | Device reads | Bytes |
+|---|---:|---:|
+| Entirely inside exact float32 vector payloads | 2,367 | 15,724,544 |
+| Dense posting segments | 1,020 | 33,665,024 |
+| Primary store | 974 | 26,750,976 |
+| Text index | 588 | 2,408,448 |
+
+The exact-vector requests covered 2,165 disjoint sector runs without rereading any sectors. Packing identical payloads once at immutable generation creation is the next placement experiment. Compare against the shared-address reader, using the entire generation to choose byte-verified representatives and their order before opening the frozen queries. Preserve independent artifact identity, member versions, tenant visibility, and ordered score digests. Measure generation write/open time, memory, total disk footprint and sparse and broad waves at widths one and eight. Even removing all 2,367 vector requests would leave 2,582 device requests, about 8.6 s at a sustained 300 IOPS.
+
+Of the primary-store accesses, issue-time stacks identified 634 projection reads, 77 constraint vector-ID reads and 58 result-ordinal reads. Overall 3,109 of 4,949 device issues lacked a classifiable stack. The physical extent map accounts for all 4,949. The 3.30 s profiled ordinal lookup therefore does not establish that ordinal mapping dominates physical I/O. For the 989 reads wholly inside quantized posting leaves, grouping adjacent same-file extents in offline 10 ms windows with a 128 KiB limit produced 731 reads at the same byte count. This is a placement and scheduling opportunity, not a measured latency reduction.
+
+The retained input-order packed fixture contains 115,540 unique 768-float payloads for 290,936 members. Across the eight opening broad queries, byte-verifying all 5,316 candidate visits against the original coordinates gave 3,853 distinct 4 KiB file pages for the packed layout and 5,153 for shared addresses in scattered files. One broad caller touched 671 and 918 pages respectively. Eight sparse callers touched 11 and 14 pages. These are distinct virtual file pages. The scheduled standalone ABBA measures actual device reads, latency, warm repeats and ordered scores.
+
+#### Coalescing cold posting reads across current queries
+
+Use `ANTFLY_BENCH_POSTING_VERIFICATION=shared_adjacent` with the standalone posting fixture and its captured opening plan. Compare with `adjacent` on the same binary. The candidate pools the selected base slots of arriving broad callers on one pinned reader. A caller claims a contiguous span under the planner lock and issues the bounded mapping hint after releasing it. Leaf consumption remains in the query's original order. Sparse single-slot readers bypass the scheduler. Report eight-caller broad and sparse cold/warm device operations, bytes, slowest caller and completion time, plus a one-caller broad control. The 989-to-761 operation estimate is an offline 1 ms grouping model.
+
+The ordered-score companion uses `--measure-posting-plane` with modes `exact_adjacent` and `exact_shared_adjacent`. With the synthetic directory, eight callers, packed payloads and random kernel advice, the two modes matched exhaustive scoring on all 64 broad/sparse cold/warm query observations per branch. Substituting an incorrect member ID made the candidate fail with `MemberMismatch`. This checks ranking on the synthetic fixture. Physical reads on the captured traversals and end-to-end scoped rankings on the matched database have separate gates.
+
+On a separate local Linux VM capped at 300 read IOPS, eight simultaneous synthetic broad callers consumed 41,099,264 bytes in each cold wave. Across the ABBA, per-query hints took 5.201–5.298 s and 1,561–1,571 device reads. Cross-query hints took 2.086–2.1065 s and 615–635 reads. All eight sparse cold waves issued 26 reads for 229,376 bytes. Broad warm waves issued zero reads and the slowest caller stayed below 0.7 ms in both arms. These waves use seeded synthetic leaf permutations and simultaneous release. The matched captured-slot comparison runs separately.
+
+The frozen input-order writer on Wolfspider's macOS host took 18.18 s from reading membership and decoding the inputs through exact byte comparison and fsync of the packed file, member directory and enclosing directory. Its 290,936 logical members reference 115,540 distinct payloads. Payloads used 354,938,880 bytes and the fixed-width member/offset directory used 4,654,976 bytes. Peak process RSS was 275,431,424 bytes. Independent readback verified every member and equality of the entire packed file with the input-order control. These sizes cover the experimental payload plane and member offsets. Production generation publication and other index components have separate costs.
+
+Each of the eight opening queries had distinct float32 payloads within its own candidate list. Across queries, the 5,020 distinct members referenced 2,987 distinct payloads. Redirecting identical bytes changed the first caller's payload footprint from 921 to 918 distinct 4 KiB file pages, while the eight-caller union fell from 8,468 to 5,153 pages. On these frozen lists, sharing therefore exploits overlap between queries. The one-caller comparison separately measures physical locality and service time.
+
+All 588 text-segment device reads in the shared execution window were 4 KiB. Matching their sector ranges to the checksummed section directories of four immutable AFSM segments located 281 wholly within system document ordinals, 184 within the retention-years typed values, 115 within the tenant inverted index and eight across section boundaries. These regions support the scoped structured query. Issue-time user stacks were unavailable for these 588 operations, so the requesting function and the share spent on validation versus retrieval remain unresolved.
+
+#### Public packed-generation control
+
+Generate the fixture on the timed Linux filesystem with `python3 scripts/bench/passage_rerank_fixture.py FIXTURE --wave opening --opening-payload-sharing --packed-copy --packed-generation-payloads 115540`. This retains the 5,020 logical members and 2,987 distinct exact payloads of the synthetic opening shortlists. It scatters those payloads at seeded positions among 115,540 materialized vector slots. The other slots contain synthetic finite float32 vectors. Placement uses generation members before inspecting query order. The production input-order layout is a separate experiment on the private matched VM.
+
+Run the standalone `retained_payload.zig` binary at 300 read IOPS. For each of `broad` and `sparse`, use widths eight and one and arm order shared, packed, packed, shared. Pass `FIXTURE/shared-SHAPE.json native` or `FIXTURE/packed-SHAPE.json posting`, followed by `--opening-arrivals` for width eight or `0` for width one. Write stdout and stderr to `RECEIPTS/SHAPE-WIDTH-TRIAL-ARM.log` using zero-based trial numbers. Score all waves with `python3 scripts/bench/passage_packed_comparison.py RECEIPTS FIXTURE FIXTURE/packed.f32 --device MAJOR:MINOR`. The scorer verifies 144 cold/warm query observations against the original per-member file.
+
+On local Linux at 300 read IOPS, both broad eight-caller shared-address controls issued 2,987 physical reads for 21,426,176 bytes and finished in 9.908–9.909 s. Packed trials issued 2,964 and 2,965 reads for 18,182,144 bytes and finished in 9.804 and 9.811 s. The slowest shared callers took 7.470 and 7.477 s; the packed callers took 7.474 and 7.374 s. The packed layout passed the read-count and wave-time gates but missed the strict slowest-caller gate. Both sparse eight-caller arms issued eight reads. The single broad caller issued 521 shared or 520 packed reads. All 144 ordered observations matched the independent oracle and all warm waves issued zero reads. This uniformly scattered synthetic layout reduced bytes by 15% but read operations by less than 1%. The retained layout preserves actual input order and requires its own measurement.
+
+### Check RaBitQ precision before timing a new generation
+
+Build a fresh HBC tree for each precision. Reopening an existing tree retains
+its persisted bit width. Keep inputs private and use the same frozen source
+membership, original float32 payloads and scheduled query vectors for both.
+
+```sh
+umask 077
+mkdir "$fixture"
+cp "$packed" "$fixture/unique.f32"
+python3 scripts/bench/passage_rabitq.py "$manifest" "$questions" "$members" \
+  "$member_docs" "$documents" "$fixture/unique.f32" "$fixture/fixture.json"
+(cd zig && zig build install-passage-rabitq-bench -Doptimize=ReleaseFast)
+ANTFLY_BENCH_RABITQ_INPUT="$fixture" zig/zig-out/bin/passage-rabitq-bench
+```
+
+Use the array of eight frozen requests, source questions, posting member
+offset JSON, member-to-document TSV and source JSONL directory in that order.
+The generator checks every source vector and reconstructs each tenant filter.
+It computes an exhaustive float64 cosine top 100 over the eligible float32
+vectors, breaking ties by member ID.
+
+This diagnostic bulk-builds two temporary HBC trees in sorted member order
+with the balanced DB search policy, exact result scores, boundary reranking
+and near-cutoff refinement. Four bits also enables rotation as in the DB.
+Compare build time, scored, refined and exact counts, exhaustive overlap and
+position matches. Require 800 distinct-within-query, in-scope hits per arm
+and equal or better aggregate recall against exhaustive search. Between
+precision settings, order is diagnostic. Within a fixed setting, storage
+and cache changes must preserve order. The default sequential run requires
+a lower sum of query times. It does not measure cold storage.
+
+Set `ANTFLY_BENCH_RABITQ_COLD=1` and `ANTFLY_BENCH_DENSE_IO_DEVICE=major:minor`
+on Linux with the original arrival offsets in the manifest. Limit the trial
+cgroup to 300 read IOPS. The test rebuilds in 1/4/4/1 order. For each tree
+it clears HBC caches and verifies zero resident pages of the external
+float32 file before dispatch. The posting generation remains open after
+preparation. Eight threads use the original arrival schedule, followed by
+a warm repeat with identical ordered hits. Each four-bit arm must beat
+both controls on device reads, slowest request and wave time. These are
+external-payload cold searches. Filtering uses precomputed scoped IDs and
+the benchmark omits DB projection, HTTP and concurrent recovery.
+
+### Diagnose the frozen DB wave
+
+The standalone filtered passage test accepts these independent controls.
+
+* `ANTFLY_BENCH_PASSAGE_THREAD_IO=1` records Linux input sectors converted to
+  bytes and major faults on the request thread. Search includes routing and
+  posting reads, excluding nested reranking. Identity covers result ordinal
+  resolution. Projection covers the two batch hydration paths. Remaining
+  work, including filter preparation, is grouped under other. Worker I/O and
+  kernel readahead can be charged elsewhere. Use the isolated device counter
+  for physical operation counts. These byte counters cannot count commands.
+* `ANTFLY_BENCH_PASSAGE_COVER_KEYS` names a private JSON array of all document
+  keys on a frozen read-only shard. The fixture uses the DB projector to
+  materialize page-only responses once, retaining the same open owner until
+  both waves finish. Missing keys fail the experiment. Report preparation
+  time, memory, reads and bytes separately. Building the cover warms primary
+  files, so compare only to an equivalently prepared control. This experimental
+  in-memory view has no persistence or live invalidation mechanism.
+* `ANTFLY_EXPERIMENT_INTERACTIVE_REPLAY=1` limits unforced dense replay to a
+  single window of at most 1 MiB of source data per turn when the resource
+  manager has active queries. An indivisible record may exceed this budget.
+  This is a work quantum, not an IOPS limit. Forced drains retain their
+  existing policy. Compare catch-up time alongside serving latency.
+
+The forward ordinal hint is request-local. A mapped primary-only filter may
+retain at most 65,536 ordinals. For pages up to 1,024 hits, reverse misses
+can be joined against the forward cache under its mutation epoch. A missing
+mapping or changed epoch falls back to the snapshot lookup. Live-document
+checks still run against the requested identity generation.
+
+#### Retained-shard precision diagnostic
+
+On the 4-vCPU, 8-GiB VM, the eight frozen 768-dimensional requests selected
+25,344–34,722 of 290,936 members each. Both arms used fresh external HBC
+trees and the same verified in-memory source. Preparation includes an
+explicit quantized rebuild and posting publication. One trial per setting
+gave the following totals.
+
+| Bits | Preparation | Exact reranks | Exhaustive top-100 overlap | Same position as exhaustive |
+|---|---:|---:|---:|---:|
+| 1 | 77.6 s | 6,170 | 759/800 | 83/800 |
+| 4 | 138.9 s | 1,157 | 778/800 | 398/800 |
+
+The four-bit path refined 51,044 estimates. Only 130 of 800 positions
+matched the one-bit order. The original equality check reported `OrderedRankingChanged`. That check now applies only within a precision setting.
+These results describe different ANN operating points. They cannot
+establish a ranking-preserving improvement, a cold-device speedup or the
+cost of a normal production rebuild. The membership overlap measures
+agreement with exhaustive cosine neighbors, not OfficeQA answer relevance.
+
+#### Scheduled cold-vector results
+
+Two rebuilds per setting ran in 1/4/4/1 order on the same 4-vCPU, 8-GiB
+Linux VM with a 300 read IOPS limit. The last of eight requests arrived
+at 4.011 s. The benchmark cleared HBC caches and verified the external
+payload was cold before each wave. All four warm repeats returned the
+same ordered IDs as their respective cold wave and issued zero device
+reads. All 64 queries returned 100 distinct, eligible members each.
+
+| Metric per eight-query wave | 1 bit | 4 bits |
+|---|---:|---:|
+| Exhaustive cosine recall@100 | 94.88% | 97.25% |
+| Exact reranks | 6,170 | 1,157 |
+| Cold wave | 27.65–27.78 s | 13.47–13.52 s |
+| Slowest cold search | 25.44–25.53 s | 13.15–13.21 s |
+| Device reads | 8,337–8,358 | 4,056–4,068 |
+| Device input | 63.93–64.34 MB | 127.75 MB |
+| Slowest warm search | 44.4–44.6 ms | 38.9–39.8 ms |
+| Tree preparation | 80.3–81.7 s | 162.5–165.6 s |
+
+Both four-bit runs passed the relative comparison. Device input nearly
+doubled and neither met the five-second goal. These fresh trees and the
+packed payload file differ from the retained DB generation. Compare arms
+within this experiment only. The trial used precomputed filter membership
+and did not time document projection, concurrent recovery or HTTP.
+
+#### Retained DB ordinal reuse
+
+With recovery paused during serving, the paired DB benchmark kept the
+one-bit tree, shared payload lookup, tenant filters and page projection.
+All 64 cold and warm results matched the ordered source oracle. In the
+single profiled request per cold wave, ordinal lookup took 3.20–3.60 s in
+the controls and 6.14–7.14 ms with reuse. Device reads fell from 4,957–4,984
+to 4,866–4,883. Wave time fell from 16.61–16.63 s to 16.20–16.31 s.
+Overlapping I/O means a reduction in one stage's elapsed time need not
+translate to an equal reduction for the whole wave.
+
+#### Compare fresh precision settings through the DB
+
+Use the same private inputs as the isolated precision benchmark above.
+Add `--db-inputs "$scoped"` to the generator command and place an identical
+copy of `unique.f32` in the new private directory. Keep the source shard
+read-only. Run the filtered passage test with the same frozen manifest and
+device counters on each invocation. Set `ANTFLY_BENCH_DB_REBUILD="$scoped"`
+and `ANTFLY_BENCH_DB_BITS` to 1, 4, 4 and 1 in that order. Use a fresh
+process and scratch directory each time and pause the recovery companion.
+The harness refuses a writer and requires the DB's external vector loader.
+
+Preparation builds an HBC tree with the real document keys and the original
+external float32 vectors, closes the tree, and checks file eviction before
+reopening it. The test briefly substitutes the reopened tree in the private
+read-only owner before starting query threads. The normal DB path evaluates
+the filters, loads exact vectors from the retained shard and projects pages.
+The scratch tree uses its own cache. Report build time, scratch file bytes,
+DB open including the original tree and scratch reopen, and process peak RSS
+including preparation separately from cold and warm wave times. This design
+measures search configuration. It does not measure online index publication.
+
+Each returned page must hash with the requesting tenant to the returned
+document key. The key must map to a distinct eligible member of the frozen
+source. Compare the 100 hits with the scoped exhaustive oracle. Require the
+same ordered ID and page digest on cold and warm waves and across repeats
+of a given setting. Preserve the original fixed-digest check for storage
+changes. A precision change may alter the shortlist and order. Require
+nondecreasing mean recall and report all eight per-query differences.
+For example, score four ordered receipt paths from the repository root with
+
+```sh
+PYTHONPATH=scripts/bench python3 - "$manifest" "$inputs_receipt" "$a1" "$b1" "$b2" "$a2" <<'PY'
+import json, sys
+from pathlib import Path
+from passage_cold_wave import load_db_plan
+from passage_rabitq import compare_db
+manifest, receipt, *logs = map(Path, sys.argv[1:])
+print(json.dumps(compare_db(logs, load_db_plan(manifest, receipt)), indent=2))
+PY
+```
+
+Record the read count, bytes and slowest caller for each wave. Both 4-bit
+runs must beat both 1-bit runs on reads, slowest caller and completion time
+to claim a repeatable latency improvement. Report the five-second target
+separately. Only one query in the public profile mix provides a candidate
+count. Do not extrapolate that count to the wave.
+
+#### Native serving controls for a frozen rebuilt index
+
+Set `ANTFLY_BENCH_DB_NATIVE=1` with the precision inputs above on the
+read-only Linux fixture. This publishes **only the scratch generation** at
+the retained posting generation's covered source sequence. Reopen and
+activate it against that same sequence before binding it to the private
+owner. The ordinary DB gate, including document eligibility, page identity
+and scoped cosine recall, still applies. Keep the ordered ID and projection
+digest fixed across all storage arms of the same precision.
+
+* Compare `ANTFLY_BENCH_PASSAGE_PAYLOAD_ALIAS=control` and `shared` with
+  identical alias preparation, native activation and directory priming.
+  The shared trial must redirect actual payloads. Keep the corresponding
+  native 4-bit control as the baseline for measuring sharing.
+* Set `ANTFLY_BENCH_DB_PIN_BYTES=67108864` on one native generation to
+  charge page-rounded memory for the mapped centroid directory and posting
+  index first. Previously verified quantized entries compete for the remaining
+  space on reuse. The generation releases its locks at teardown. Set the
+  Linux memlock limit high enough for the requested budget. A failed lock
+  invalidates the sample. Report the open time, pin charges at open and
+  after both waves, physical bytes and process peak RSS. The budget applies
+  to locked mappings of the fixture. Heap allocations, other indexes and
+  unpinned file cache contribute to overall memory use separately.
+* Compare `ANTFLY_BENCH_DB_FILTER_COVER=control` and `use` on the same
+  immutable owner. Both prepare the distinct predicates through the DB's
+  native resolver. Only the latter reuses the selection and ordinal hints.
+  Pass a private JSON array of all document keys in key order through
+  `ANTFLY_BENCH_PASSAGE_COVER_KEYS` in both arms. Set
+  `ANTFLY_BENCH_DB_COVER_CONTROL=1` on the control only. Both arms pay
+  for normal page projection in batches of 256 before dispatch. Report
+  that time and I/O separately. This evaluates a fixed set of predicates
+  and a page-only projection in memory. Mutable data and policy changes
+  require lifecycle support before such a cover can serve live requests.
+* `ANTFLY_EXPERIMENT_INTERACTIVE_REPLAY=1` on a server with a shared
+  resource manager gives each background dense worker one bounded window
+  under foreground demand. After advancing, the worker yields its scheduler
+  slot for up to four times the work duration, capped at 50 ms. Explicit
+  drains bypass pacing and fresh notifications can accelerate dispatch.
+  Measure foreground reads, recovery reads and time to convergence together.
+  The delay is a per-worker scheduling experiment. It provides no fixed
+  device IOPS reservation. Separate processes require device-level controls.
+
+#### Matched DB precision results on December 11
+
+The v0.3.x DB benchmark at `9ecf46b0bd` (SHA-256
+`26afc908f85e5afebf4d09ac3a139afc074e99906c818198ee1394f1a59fc317`)
+ran the same eight scheduled queries through the filter, DB external vector
+loaders and page projection, twice cold and twice warm per precision. The
+companion was paused throughout each wave on the 4-vCPU, 8-GiB VM at
+300 read IOPS. Each query returned 100 distinct eligible documents with correct pages. Within a precision the ordered digests matched across
+cold, warm and both builds. The retained source had 290,936 members.
+
+| Rebuild | Top-100 overlap | Cold reads | Cold MB | Wave s | Slowest s | Warm max ms | Build s | Scratch MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 bit A | 759/800 | 12,413 | 138.64 | 41.33 | 39.55 | 90.9 | 170.1 | 516.84 |
+| 4 bits A | 778/800 | 4,881 | 124.08 | 16.30 | 16.10 | 76.6 | 184.9 | 738.57 |
+| 4 bits B | 778/800 | 4,863 | 123.48 | 16.21 | 16.02 | 79.8 | 178.6 | 738.57 |
+| 1 bit B | 759/800 | 12,416 | 138.65 | 41.42 | 39.17 | 89.1 | 169.6 | 516.84 |
+
+Every warm wave issued zero device reads. Peak process RSS including
+preparation was about 2.56 GiB for 1 bit and 2.47 GiB for 4 bits. Owner
+open plus scratch reopen took 30.41–30.62 s outside the wave. The first
+profiled request reported 554 and 145 rerank candidates respectively.
+Across precisions the changes in correct hits by query were +4, +4, +6,
+−2, +5, +6, −2 and −2. Both 4-bit runs cleared the relative gates. Both
+missed five seconds. These measurements cover the reopened scratch layout
+with payload redirection disabled. An earlier setup with sharing enabled
+failed its zero-redirect guard. Keep that setup failure outside the timed
+comparison. The scratch trees differ from the retained native layout.
+
+#### Locate the remaining 4-bit reads
+
+Use a separate repeat for tracing. On Linux collect device-wide
+`block:block_bio_queue` and `block:block_rq_issue` reads on the same capped
+device with the monotonic clock. Retain the private file extent inventory
+for the scratch tree before teardown. Match sectors to FIEMAP extents
+including the partition start offset and count only requests wholly
+contained in the corresponding file range. Separate source payloads from
+metadata with the verified source block directory. Keep a bucket for
+unmapped and cross-extent requests. Use the cold counter interval and
+check the shorter query execution interval independently.
+
+The trace repeat used the same 4-bit benchmark binary as the 4,881-read
+sample. It took 16.14 s and recorded 4,857 cgroup reads. A second repeat
+used native activation at retained sequence 2273 with sharing enabled and
+took 13.11 s. Neither trace had a concurrent recovery worker. Each returned
+the same ordered projected pages as the original 4-bit DB run.
+
+| File class | Rebuilt queued | Rebuilt issued | Rebuilt MB | Native shared queued | Native shared issued | Native shared MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Scratch HBC tables or native posting segments | 1,765 | 1,754 | 88.13 | 1,955 | 1,773 | 118.34 |
+| Exact float32 payload only | 1,445 | 1,445 | 5.92 | 582 | 564 | 3.67 |
+| Primary store | 1,059 | 1,056 | 27.66 | 819 | 815 | 22.69 |
+| Text index | 588 | 588 | 2.41 | 588 | 588 | 2.41 |
+| Unmapped or crossing extents | 0 | 0 | 0 | 6 | 4 | 0.34 |
+| Total | 4,857 | 4,843 | 124.13 | 3,950 | 3,744 | 147.46 |
+
+Queued counts and both layers' byte totals matched the cgroup in both
+traces. Six native queued reads (344,064 bytes) remain unclassified.
+`python3 scripts/bench/passage_io_trace.py wave.log wave.counter.json`
+checks the interval, extent errors and totals. It exits nonzero when
+attribution is incomplete. Primary store counts combine all uses of that
+store. The table changes two factors together, activation and sharing.
+
+Separate native controls isolate payload sharing. The DB-only Linux
+executable had SHA-256
+`68f0df67facdd7967b3edb7e617196f056e0050652ae4747cf7f26f3b01382be`.
+Both controls prepared the alias directory. With redirection off they took
+14.11 and 14.21 s for 4,235 and 4,257 reads. The two enabled waves redirected
+660 payloads each and took 13.11 and 13.31 s for 3,950 and 4,004 reads.
+The first enabled run included device tracing. The other did not.
+The 64 MiB residency trial charged 5,447,680 bytes at open and 67,047,424
+bytes after the cold wave. It took 13.41 s and 4,016 reads. Owner open
+including scratch reopen took 30.09 s and process peak RSS reached
+3,822,808 KiB. The residency trial did not improve first-wave latency.
+All five native trials preserved the 4-bit order and scoped recall.
+
+#### Covering control and treatment
+
+The corrected covering fixture (Linux SHA-256
+`4dab8fc45fb6bae01d098bfc297c5a7ce16d20b6ec371422ae889a02a2b5d9c5`)
+bound the original predicate before algebraic lowering and retained the
+resolved include and exclude sets under the frozen identity generation.
+The previous fixture stopped at preparation when lowering consumed the
+predicate. It supplied no measurement.
+
+Both arms built the same six filter selections and 290,936 projected rows.
+The ordinal and ID arrays accounted for 2,068,944 bytes and serialized
+pages for 21,230,289 bytes, excluding maps, allocator overhead and resolved
+sets. The control prepared these structures but served from the normal DB
+path. The treatment served all 800 projected pages from the cover in each
+wave. All ordered and scoped checks passed.
+
+| Arm | Preparation s | Prep reads | First wave s | Reads | Wave MB | Slowest s | Peak RSS KiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control | 4.62 | 1,007 | 7.90 | 2,391 | 122.01 | 7.70 | 3,822,852 |
+| Cover | 4.44 | 1,050 | 7.78 | 2,337 | 123.33 | 7.77 | 5,486,604 |
+
+Each row represents one run. Peak RSS includes the full rebuild. The
+profiled request spent 4.48 ms projecting pages in the control and 0.20 ms
+with the cover. Both warm waves issued zero reads. Preparation warmed the
+primary and text files in both arms. Counting preparation and the first
+wave together yields 3,398 versus 3,387 reads. The slowest caller did not
+improve. These results do not support a claim of faster cold serving from
+cover reuse.
+
+The older companion server at `a17ea4db15` performed startup and recovery
+in the original four precision trials. After resuming it, two runs caught
+up to 8560 within 180 seconds. Two remained at 8485. On one excluded
+startup the first acknowledged document returned 200, then four point
+probes returned 503 in both consistency modes. Neither the isolated native
+waves nor this older server measured the new opt-in replay pacing.
+
+### Distinguishing posting hints from full-section reads
+
+In the native shared trace above, the 1,773 issued posting requests
+occupied 97 contiguous device ranges after sorting. This is an upper
+bound on locality. Different callers may need neighboring blocks at
+different times. The 588 issued text reads were all 4 KiB. Intersecting
+them with the four segment directories showed complete coverage of the
+four document ordinal columns (1,163,764 bytes), along with inverted and
+typed-value sections. The requests span section boundaries.
+
+Run the same native 4-bit shared DB fixture with the following benchmark
+switches. Keep the arrival schedule, filters, projection and device limit
+fixed. The scratch owner lacks the ordinary DB resource manager, so the
+production adjacent-leaf switch alone does not exercise that path.
+
+| Treatment | Additional benchmark settings |
+| --- | --- |
+| Baseline | None |
+| Narrow grouping | `ANTFLY_BENCH_DB_POSTING_LIMIT=131072` |
+| Wider grouping | `ANTFLY_BENCH_DB_POSTING_LIMIT=262144` |
+| Shared selections | Wider grouping and `ANTFLY_BENCH_SHARED_POSTING_HINTS=1` |
+| Mapped text checksums | `ANTFLY_BENCH_TEXT_CRC_HINTS=1` |
+| Combined | Wider grouping and mapped text checksums |
+
+Only selected neighboring cold leaves qualify. Text hints run inside
+the existing checksum gate on local mapped sections that require a full
+CRC. The remote selective posting path retains its bypass. Both paths
+charge the same 1 MiB budget and fall back to demand reads if full.
+`passage_posting_groups` and `passage_text_hints` count accepted advice
+calls, which can include resident pages. Check actual reads separately
+and reject a claimed treatment effect if no advice was issued. Compare
+cold and warm ordered results with the frozen 4-bit reference and scoped
+exhaustive overlap. Include preparation time, wave and slowest-caller
+latency, bytes and peak RSS. These switches are test-only.
+
+### Selective verification of mapped v5 text segments
+
+`ANTFLY_EXPERIMENT_MAPPED_TEXT_PAGES=1` opts newly opened local file
+mappings into page verification. Segment metadata and the page-checksum
+directory are checked on open. Ordinal lookups and cursors, scoped inverted
+readers and scoped typed values verify the 64 KiB pages they access,
+including partial pages and pages shared across sections. A query can
+therefore detect corruption in neighboring bytes on its page. A distant
+untouched page is outside the guarantee for that query.
+
+The reader owns one validation byte per page and eight independent
+checksum gates. Concurrent users of the same immutable generation share
+successful and failed checks. Validation uses the process-wide mapped
+read-ahead budget. Unrestricted section access retains the section CRC.
+V4 falls back to whole sections. Native and remote capabilities retain
+their own validation paths. No on-disk conversion is required.
+
+For an explicit integrity scan, pin a v5 mapped reader and call
+`SegmentReader.checkMappedIntegrity(allocator)`. This reopens metadata,
+checks every payload page with fresh validation state and checks the
+section CRCs. Call it outside the timed request path. The scan has no
+background schedule and does not repair or replace a damaged file.
+
+Run the `mapped v5` Zig tests for corrupt touched and untouched pages,
+the full scan, generation isolation and v4 fallback. In the frozen DB
+fixture keep `ANTFLY_BENCH_TEXT_CRC_HINTS=1` fixed in both arms, leave
+posting grouping off, and toggle only the mapped page experiment. The
+`passage_text_pages` counter reports successful entries into the checksum
+hash routine, including attempts on corrupt pages. Require nonzero cold
+activity, no revalidation in an identical warm wave, and compare ordered
+results, device requests, bytes and memory. Count metadata/open I/O
+separately. The selective path may cost more when an access touches
+nearly every page of many small sections.
+
+### Matched 4-bit read-ahead trials
+
+Each trial rebuilt a scratch index with shared exact payloads on the
+four-vCPU, 8 GiB Linux VM capped at 300 reads/s. All eight scheduled
+queries reproduced the ordered 800 scoped results and projections on
+both passes. Warm passes issued zero physical reads. RSS includes
+preparation. MB is decimal. Cold read totals use cgroup counters before
+device merging.
+
+| Treatment in run order | Prep s | Cold reads | MB | Wave s | Slowest s | Warm max ms | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 175.8 | 4215 | 152.79 | 14.378 | 14.378 | 65.2 | 4235 |
+| Wider | 182.4 | 4510 | 150.60 | 15.022 | 15.020 | 49.8 | 4190 |
+| Combined | 177.3 | 3095 | 147.59 | 10.306 | 10.223 | 52.1 | 3733 |
+| Text | 185.1 | 3275 | 146.90 | 10.913 | 10.912 | 58.2 | 3733 |
+| Narrow | 179.7 | 4009 | 146.79 | 13.309 | 13.214 | 68.4 | 2847 |
+| Shared selections | 178.8 | 3481 | 147.56 | 11.603 | 11.603 | 50.5 | 3733 |
+| Combined | 188.5 | 3574 | 147.84 | 11.902 | 11.902 | 53.8 | 4235 |
+| Wider | 180.8 | 4600 | 147.09 | 15.303 | 15.303 | 51.2 | 3733 |
+| Baseline | 184.3 | 4043 | 146.82 | 13.415 | 13.412 | 55.1 | 3733 |
+
+In the first baseline and first combined traces, issued text-index
+requests fell from 588 to 21 for the same 2,408,448 bytes. Wider
+grouping alone lost to both controls and narrow grouping issued no
+grouped hints. The single text trial falls between the combined trials.
+
+On Linux, `ANTFLY_EXPERIMENT_MAPPED_TEXT_CRC=1` enables the same bounded
+read-ahead for mapped sections that still need a complete checksum.
+It operates independently of page verification. Both are off by default.
+
+### Whole-section and selective checks on the same scheduled queries
+
+The ABBA trial used the same VM, 4-bit reference and shared exact
+payloads. Both arms used bounded whole-section read-ahead. Only B
+enabled mapped v5 page validation. Posting grouping was off. The DB
+fixture binary had SHA-256
+`297f12d2733feb238bb720aed43222d9e4242bed7601dba7524a97b670db08d8`.
+This experiment preceded the correction to avoid copying atomic section
+state in the page-view lookup. It measures the DB fixture with recovery
+paused, outside HTTP and the full replay. All 64 cold and warm responses
+matched. The warm waves issued zero physical reads.
+
+| Arm | Prep s | Open s | Open reads | Open MB | Cold reads | Cold MB | Wave s | Slowest s | Warm max ms | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 177.4 | 30.13 | 9047 | 395.32 | 3142 | 151.76 | 10.424 | 10.420 | 65.7 | 4235 |
+| B | 176.1 | 30.03 | 9036 | 395.16 | 3168 | 147.57 | 10.595 | 10.424 | 64.9 | 3002 |
+| B | 174.5 | 30.02 | 9035 | 395.16 | 3392 | 147.42 | 11.302 | 11.207 | 68.0 | 3333 |
+| A | 173.8 | 30.00 | 9037 | 395.32 | 3334 | 152.00 | 11.122 | 10.999 | 65.4 | 4220 |
+
+Both B trials validated 42 pages cold and zero warm. The first pair's
+block traces account for all cgroup reads and bytes at queue time.
+Device merging reduced the totals to 3,046 and 3,054 issued requests.
+
+| File class | A issued reads | B issued reads |
+| --- | ---: | ---: |
+| Native posting files | 1605 | 1647 |
+| Primary store | 803 | 800 |
+| Exact vector bytes | 556 | 554 |
+| Text index | 22 | 53 |
+| Unassigned or crossing extents | 60 | 0 |
+
+Text traffic increased from 2,412,544 to 2,859,008 bytes. Neither page
+trial beat both controls. Keep selective verification experimental.
+The corrupt-tail ordinal test verifies sparse access separately.
+Both traces show 118,341,632 unique posting bytes and zero duplicate
+bytes, spread over 100 and 97 contiguous sector runs after sorting.
+Those counts bound potential locality. They do not establish which
+ranges can be combined as queries arrive.
+
+### Startup status under a cold open
+
+On diagnostic build `a17ea4db15`, eight serialized starts issued two
+status checks per start before probing documents. Four first responses
+reported a missing group. Three took 26.23–32.72 s. All 636 subsequent
+point probes returned correct responses. Seven internal admission
+timeouts were recorded across those starts. These trials did not
+reproduce the historical public 503 responses.
+
+The focused owner test checks a local status cache miss with the dense
+open paused. The observer can borrow an already resident sibling and
+leaves an opening owner to the recovery report. The report distinguishes
+missing, recovering and primary-readable recovering groups. Only the
+regular readiness checks can establish queryability.
+
+### Which refinement rows actually participate?
+
+On a 768-dimensional index, Antfly stores a 96-byte sign code and,
+when configured for 4-bit refinement, a separate 384-byte extended code
+plus two float32 factors. The extended plane consumes 392 bytes per
+row. The existing reader checks the extended bytes in the candidate
+CRC even when the score never crosses the refinement cutoff.
+
+For a private diagnostic, repeat the native 4-bit frozen DB wave with
+`ANTFLY_BENCH_CAPTURE_SHORTLIST=1` and
+`ANTFLY_BENCH_CAPTURE_REFINEMENT=1`. Keep the trace and plan private.
+Capture adds logging to the scoring path and invalidates elapsed times.
+Use the ordered digests and exhaustive overlap from a separate successful
+4-bit reference. The parser checks that all eight cold and warm responses
+match, native leaf visits agree with the profile, each posting has a
+consistent shape, and every refinement event reconciles with the
+independent HBC counter. It rejects fallback scans.
+
+```sh
+python3 scripts/bench/passage_refinement_plan.py CAPTURE REFERENCE PLAN.json
+cd zig
+zig test -OReleaseFast -target aarch64-linux-musl -lc --test-no-exec \
+  --test-filter 'independent refinement block trace replay' \
+  --dep antfly_hash --dep antfly_vectorindex --dep antfly_platform \
+  -Mroot=pkg/antfly-embedded/src/storage/refinement_blocks_bench.zig \
+  --dep antfly_hash --dep antfly_vector --dep antfly_platform \
+  -Mantfly_vectorindex=lib/vectorindex/src/mod.zig \
+  --dep protobuf --dep antfly_tile -Mantfly_vector=lib/vector/src/mod.zig \
+  -Mprotobuf=lib/protobuf/src/root.zig -Mantfly_tile=lib/tile/src/mod.zig \
+  -Mantfly_hash=lib/hash/src/mod.zig -Mantfly_platform=lib/platform/src/root.zig \
+  -femit-bin=/tmp/refinement-blocks -fstrip
+```
+
+Run the binary in the isolated Linux cgroup with the device cap.
+Set `ANTFLY_BENCH_DENSE_IO_DEVICE` to its major:minor pair and
+`ANTFLY_BENCH_REFINEMENT_PLAN` to the JSON path. Vary
+`ANTFLY_BENCH_REFINEMENT_KIB` over 4, 16, 64 and 256. Use
+`ANTFLY_BENCH_REFINEMENT_MODE=eager` for every visited leaf,
+`selective` for the exact refinement decisions or `sparse` for
+the first selected row per caller. Set `ANTFLY_BENCH_ONE=1` for a
+one-caller control. Otherwise eight threads start simultaneously.
+
+The prototype packs synthetic records for the visited union in slot
+order and omits unvisited slots. It uses the trace to coalesce each
+caller's known ranges up to 256 KiB, then checks row identities in
+scoring order. This is an optimistic I/O experiment. It excludes sign
+codes, projection, live selection cost and HTTP. The sparse control is
+a sensitivity test. It does not represent a new tenant predicate.
+The separate DB digest check covers the original scoring path only.
+
+The cold pass requires zero initial resident pages and verifies each
+touched block once across readers. The warm pass must hash zero bytes.
+`REFINE_PLAN` records the SHA-256 of the exact JSON bytes and the
+projected column. The replay verifier requires the matching plan and
+refinement column in every receipt.
+`REFINE_HASH` measures an additional resident CRC pass. Cold verification
+time includes faults and is summed across threads. RSS includes fixture
+creation. Report validation state bytes separately from process peak.
+
+#### Filter membership and resident columns
+
+The refinement flag enables shortlist tracing and full profiles for all
+callers. Each leaf reports a mask for every 64 physical rows, including
+empty masks, after all predicates. To check these against the filter
+counters and actual refinement decisions, run
+
+```sh
+python3 scripts/bench/passage_eligibility_plan.py CAPTURE REFERENCE ELIGIBLE.json
+```
+
+The summary counts both query visits and the union of touched rows.
+Only the union estimates bytes the device could avoid on a cold wave.
+The last group of each posting can be short. The 1,000,000-row control
+treats each observed leaf as one group. To generate an I/O plan that
+charges all rows in each nonempty group, add `--charge-subgroups N`
+with N equal to 16, 32, 64 or 128. Use a fresh output file per run.
+The expansion affects synthetic reads only. It must never grant access.
+
+Use the same Linux replay with the eligibility file and
+`ANTFLY_BENCH_COLUMN=directory` (12 bytes per row for ordinal and offset)
+or `ANTFLY_BENCH_COLUMN=sign` (96 bytes). Compare eager and selective
+4 KiB reads. Set `ANTFLY_BENCH_REFINEMENT_SHARED=1` to read the union
+with up to four workers fetching adjacent ranges up to 256 KiB each.
+The union is known at dispatch in this fixture. Set
+`ANTFLY_BENCH_PIN_COLUMN=1` only for the resident trials. Allow at
+least 64 MiB locked memory. The fixture separately charges the initial
+load and verification, then unlocks and evicts the column and repeats
+the cold pass. It models a compact column over the visited union,
+excluding the cost of building that column and the unvisited rows.
+
+#### Scheduled DB control
+
+Repeat the native 4-bit wave with no capture flags. Keep bounded text
+CRC hints and payload sharing on for both arms. Add
+`ANTFLY_BENCH_DB_ORDERED_READS=1` and
+`ANTFLY_BENCH_DB_POSTING_LIMIT=262144` for the ordered arm. Each
+caller discovers its own selected slots after scan bandwidth admission.
+The pinned directory coordinates claims on cold slots across readers.
+At most four 256 KiB buffers are active per directory. Positional reads
+populate the page cache. The normal mapped reader verifies each entry
+and scoring retains probe order. Sparse frontiers, oversized entries,
+overlays and warm hits retain demand access. Compare device counters,
+not the number of positional calls. Verify scoped projected results
+and ordered digests before using timings.
+
+#### Matched 4-bit observations
+
+Of 1,628,734 row visits across eight queries, 51,044 triggered extended
+scoring. The 47,369 distinct refined rows represented 22.3% of the
+212,159 distinct rows visited. In the compact model they touched 79.6%
+of the 83.17 MB refinement plane even at 4 KiB granularity.
+
+| Block KiB | Selective MB | Independent reads | Shared reads |
+| ---: | ---: | ---: | ---: |
+| 4 | 66.17 | 11,472 | 2,237 |
+| 16 | 79.82 | 2,744 | 366 |
+| 64 | 82.51 | 1,764 | 319 |
+| 256 | 83.17 | 2,304 | 318 |
+
+In a separate 64 KiB control, shared reads took 1.017 and 1.024 s
+versus 5.408 and 5.817 s for independent callers at equal byte counts.
+These timings cover only the synthetic plane with simultaneous starts.
+The shared eager pass needed 318 reads. Separating the refinement plane
+alone offers little benefit for these broad queries.
+
+#### How much can a filter skip?
+
+The eight frozen queries admitted 153,801 of 1,628,734 row visits.
+Together they admitted 122,495 distinct positions out of 212,159.
+Per-query work and the shared device footprint diverge sharply.
+
+| Rows per group | Row visits avoided | Distinct rows avoided | Share of distinct rows |
+| ---: | ---: | ---: | ---: |
+| 16 | 363,638 | 856 | 0.40% |
+| 32 | 133,046 | 232 | 0.11% |
+| 64 | 31,076 | 40 | 0.02% |
+| 128 | 18,404 | 40 | 0.02% |
+| Whole leaf | 2,016 | 0 | 0% |
+
+All 1,263 visited leaves had a match for at least one caller. Even
+selecting individual eligible positions touched every 4 KiB sign-code
+block in the compact replay. Every group size cost 78 reads and
+20,369,408 bytes, equal to reading the entire sign plane.
+
+The compact ordinal and offset model needed 10 reads and 2,547,712
+bytes. Pinning that column cost 10 reads at load and saved 10 on the
+first query wave. Pinning the sign plane cost 78 reads and 223–225 ms
+at load. Both pinned columns took zero reads during serving and returned
+to their original counts after eviction. These are independent synthetic
+replays. The sign replay does not rescore or change refinement decisions.
+
+In separate DB runs, a 64 MiB budget charged 5,447,680 bytes initially
+for centroids and navigation, rising to 67.03–67.04 MB after serving.
+The two waves took 10.90–11.38 s and 3,254–3,299 reads versus
+10.42–11.12 s and 3,142–3,334 reads on their unpinned controls. Both
+pinned runs saved about 5 MB of device traffic. Neither demonstrated
+a repeatable latency benefit. Their opens took 30.1–32.7 s.
+
+#### Scheduled database results
+
+These are two trials per configuration on the same 4-vCPU, 8-GiB
+Linux VM at 300 read IOPS. The standalone DB binary used the v0.3.x
+test code from `200531d0e9` (binary SHA-256
+`c8eccd5caf5ca86be35c9fe0e4d95e3f20c42844d31fac0ca4a8b90d1b7510da`).
+The eight arrivals spanned about four seconds. All 192 cold and warm
+responses matched both frozen 4-bit references on ordered IDs, page
+projections and overlap with the scoped exhaustive results. Every warm
+wave took zero device reads.
+
+| Preparation and use | Posting reads | Cold reads | Cold MB | Wave s | Slowest request s | Warm max ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| None extra | Default | 3,196–3,404 | 146.9–147.3 | 10.61–11.30 | 10.52–11.22 | 65–70 |
+| None extra | Ordered | 2,159–2,161 | 150.9–151.9 | 7.200–7.204 | 6.41–7.02 | 65.7–66.3 |
+| Prepare only | Default | 2,277–2,323 | 122.0 | 7.55–8.94 | 7.55–8.65 | 67–69 |
+| Prepare and use | Default | 2,363–2,401 | 122.0 | 7.86–7.96 | 7.55–7.75 | 53–56 |
+| Prepare only | Ordered | 1,367–1,369 | 127.5–127.9 | 4.54–4.56 | 3.75–3.83 | 64–72 |
+| Prepare and use | Ordered | 1,345–1,370 | 126.9–127.1 | 4.48–4.54 | 3.45–3.53 | 52–56 |
+
+Three separate four-run sequences alternated controls and experiments
+in ABBA order. The first compared ordinary and ordered reads. The second
+compared preparation alone with combined reuse and ordering. The third
+compared preparation plus ordering with preparation plus reuse.
+Use the filter and projection controls together as described above.
+Only reuse trials served all 800 projections per wave from the cover.
+
+All trials shared the native rebuild, payload sharing, vector directory
+priming and bounded text CRC hints. Wave times exclude opening the DB
+(29.9–30.1 s) and preparing the native generation (169.8–181.2 s).
+Process peak RSS including setup was 3.03–3.66 GiB. Extra preparation
+resolved six predicates (2.07 MB) and loaded page projections for
+290,936 keys (21.23 MB payload). It cost 440 reads and 1.55–3.16 s
+per prepared trial and warmed data even when reuse was disabled.
+
+Charging that extra work to the combined waves gives 1,785 and 1,810
+reads and 6.04 and 6.11 s. Reuse reduced warm maxima, but cold read
+counts overlapped the prepared, reuse-disabled controls. Ordering was
+the repeatable cold improvement without knowing future predicates.
+It traded a few additional MB for fewer operations. The five-second
+target remains open without extra preparation. These trials exercised
+a frozen, read-only shard without live recovery or HTTP.
+
+A separate replay with SHA-256 plan checks validated all 16 configurations
+per strategy. The selective 64 KiB wave needed 319 shared reads in 1.018 s
+and 1,521 independent reads in 5.012 s, both at 82,509,824 bytes. The
+sparse control needed two shared reads at every size with the same bytes
+as independent reads at that size. Larger blocks still amplified sparse
+traffic from 12 KiB at 4 KiB to 512 KiB at 256 KiB.
+
+#### Generation-scoped ordered read path
+
+On Linux set `ANTFLY_EXPERIMENT_ORDERED_POSTING_READS=1` before
+opening the generation. Omit both `ANTFLY_BENCH_DB_ORDERED_READS`
+and `ANTFLY_BENCH_DB_POSTING_LIMIT` to exercise the same setup used
+outside the benchmark. The experiment defaults off. It changes neither
+the posting format nor the decision to refine or rerank a candidate.
+
+Each enabled mapped directory reserves a claim per slot at open, up to
+1,048,576 slots. Allocation failure or a larger directory keeps the
+ordinary mapped path. After scan admission, each broad caller builds
+a private bitmap of selected cold slots for this generation. Four
+workers per directory can each use one 256 KiB scratch buffer. A shared
+limit of eight buffers bounds scratch space across generations. A
+caller encountering global pressure falls back to mapped access.
+Contending readers check request cancellation before waiting, on each
+wake and at most 10 ms apart while parked. An in-flight synchronous
+read can take longer. Completion releases claims before waking readers.
+The original mapping remains authoritative if a backing file is
+replaced or its descriptor cannot be retained.
+
+Run the vectorindex test filtered to `ordered posting reads coordinate`.
+It checks cancellation, a failed read, the unselected gap between two
+runs, eight overlapping callers, reuse without further reads, a
+single-slot bypass and corruption in another generation.
+
+For the serving gate run `zig build antfly-storage-owner-source-test`
+from `zig/`. In the staged configuration test, an owner lease acquired
+before the write must remain readable after acknowledgement. Its
+presence must defer exclusive promotion. A new reader verifies the
+acknowledged row before the old lease drains. The test then checks
+sequence coverage and tenant-filtered rankings in process and on reopen.
+The separate paused-open and restore tests exercise the public route
+and its consistency proof.
+
+#### Independent 4-bit scope check
+
+Capture a diagnostic with the refinement flag. Use the original
+member-to-document mapping, frozen question manifest and source rows.
+On the private host run
+
+```sh
+python3 scripts/bench/passage_scope_oracle.py --four-bit \
+  --shortlist-receipt CAPTURE MANIFEST MEMBERS.tsv QUESTIONS.json DOCUMENTS
+```
+
+This takes the expected shortlist sizes from each query's full rerank
+profile. Reusing 1-bit counts would reject the rebuilt workload. It
+rejects duplicate or missing candidates, checks the source vectors,
+tenant and predicate, and recomputes cosine ordering on the recorded
+shortlist. Compare the resulting digests with every timed wave.
+Exhaustive recall is a separate measurement.
+
+All eight source orderings matched the captured 4-bit DB results on
+1,157 candidate visits (1,127 distinct members). Overlap with exhaustive
+top 100 was 100, 100, 97, 96, 99, 97, 96 and 93. The opt-in Linux
+planner at `6c073ebe01` matched those digests on all 72 cold and warm
+responses across four eight-caller runs and four single-caller runs.
+No warm trial issued device reads. Without extra projection or filter
+preparation, the two eight-caller waves took 7.200–7.205 s versus
+10.709–11.400 s and 2,165–2,171 reads versus 3,216–3,427. A single
+caller took 3.405–3.406 s versus 5.104–5.115 s and 1,033–1,038 reads
+versus 1,546–1,548. Ordered reads increased traffic by about 5 MB for
+eight callers and 10 MB for one. This revision included ordered I/O
+in the scan admission clock. Its admission duration does not establish
+queue contention. Later builds charge this work to native leaf lookup
+and restrict it to the initial scoring frontier.
+
+#### Initial-wave planner verification
+
+The v0.3.x standalone Linux DB test at `c6f9fc645c` used binary
+SHA-256 `27744833248ece49b254b8156a7f414a6943bdec1444f8350cee234781ae2d79`.
+The paired trials changed only the ordered posting flag within each
+width. They used the same frozen predicates, public profiling mix,
+4-bit index, shared exact payloads, primed vector directory and bounded
+text checksums as the previous comparison. No filter or projection
+cover was prepared. Results are ranges across two trials in ABBA order
+for each width on the 300-read-IOPS VM.
+
+| Callers | Read path | Device reads | MB | Wave s | Slowest s | Warm max ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 8 | Control | 3,234–3,409 | 146.91–146.93 | 10.706–11.302 | 10.700–11.302 | 50.5–67.2 |
+| 8 | Ordered | 2,161–2,179 | 150.47–150.64 | 7.200–7.207 | 6.303–6.406 | 48.4–53.6 |
+| 1 | Control | 1,545–1,548 | 129.65 | 5.105–5.113 | 5.105–5.113 | 28.3–29.3 |
+| 1 | Ordered | 1,023–1,024 | 138.37 | 3.403–3.410 | 3.403–3.410 | 28.4–28.5 |
+
+All 72 cold and warm responses matched the source oracle. Warm device
+reads were zero. Process peak RSS including rebuild was 3,100–3,136 MiB.
+On the slowest ordered request in each eight-caller trial, scan admission
+took under 0.4 ms, native leaf lookup took 2.39–2.40 s, exact artifact
+access took 0.97–0.98 s and projection took 2.60–2.70 s. These elapsed
+times include device contention. The single-caller warm samples cannot
+establish a p95. The timed runs cover the DB path on a frozen generation.
+They exclude HTTP, concurrent recovery and restart.
+
+A separate traced repeat completed in 7.197 s. Over both the counter
+and execution intervals, the device queue matched cgroup accounting
+at 2,156 reads and 150,048,768 bytes. The issue trace had 2,126
+operations and the same byte count. The 30-operation difference
+was confined to posting and vector files. Use the queue counts for
+comparisons to the cgroup gate.
+
+| File class | Queued | Issued | Bytes |
+| --- | ---: | ---: | ---: |
+| Primary store | 803 | 803 | 22,413,312 |
+| Rebuilt native postings | 735 | 723 | 121,556,992 |
+| Exact vector payloads | 597 | 579 | 3,670,016 |
+| Text index | 21 | 21 | 2,408,448 |
+
+Per-thread counters attributed 18,231,296 bytes to projection and
+zero bytes to identity resolution. They do not associate each individual
+block request with its caller. Treat the 803 reads as a file-class total.
+The primary path already sorts keys and calls `getManySorted` once per
+batch. To isolate projection, compare the same filters and ordered hits
+with and without stored fields, keeping presence and policy checks
+equivalent. Do not credit the savings to a covering layout until it also
+returns correct projected values under updates and deletes.
+
+#### Projection reuse versus primary warming
+
+A final ABBA control on the same binary kept ordered posting reads on
+and omitted filter preparation. Both arms loaded all 290,936 page
+projections before dispatch using the private key list. The control
+kept the prepared data alive but served zero hits from it. The reuse
+arm served all 800 hits per wave from it. All 64 cold and warm query
+responses matched the independent digests. Warm waves issued zero
+reads.
+
+| Trial | Preparation reads | Preparation s | Wave reads | Wave s | Preparation plus wave s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control 1 | 349 | 1.378 | 1,415 | 4.626 | 6.004 |
+| Reuse 1 | 349 | 1.294 | 1,409 | 5.005 | 6.299 |
+| Reuse 2 | 355 | 1.340 | 1,430 | 4.768 | 6.108 |
+| Control 2 | 349 | 1.351 | 1,429 | 4.768 | 6.119 |
+
+Preparation read 51,228,672 bytes for 21,230,289 bytes of projected
+values. Warming alone accounted for most of the gain relative to the
+unprepared 7.20 s ordered wave. Reuse did not consistently improve
+on warmed primary reads. This experiment includes neither a persisted
+cover nor maintenance of mutable projected fields. It supports testing
+bounded primary read grouping before adding a second copy of projected
+values. All four combined times still exceed five seconds.
+
+#### Primary data range replay
+
+Use the standalone Zig test to isolate grouping from ranking, document
+decoding and query admission. From the timed guest block trace select
+issued reads wholly inside immutable primary table data blocks. Match
+the device and time interval to the DB counters. Use file extents and
+the table index to exclude metadata and cross-section requests. Assign
+consecutive integer IDs to extents and issuing threads in encounter
+order. Write a JSON array of rows in issue order. Each row contains
+`[extent_id, offset_bytes_in_extent, length_bytes, ns_since_first_issue, thread_id]`.
+Use 4 KiB alignment, up to 64 extents, 1 MiB per request, 65,536 rows
+and 512 MiB total extent high-water marks. Keep the plan private.
+For a small input, use `[[0,0,4096,0,0],[0,8192,4096,10,1]]`.
+
+```sh
+cd zig
+zig test -lc -OReleaseFast --test-filter 'primary ' \
+  --dep antfly_platform -Mroot=pkg/antfly-embedded/src/storage/primary_ranges_bench.zig \
+  -Mantfly_platform=lib/platform/src/root.zig \
+  --test-no-exec -femit-bin=/tmp/primary-ranges
+export ANTFLY_BENCH_PRIMARY_TRACE=/path/to/plan.json
+export ANTFLY_BENCH_DENSE_IO_DEVICE=253:16  # replace with fixture device
+/tmp/primary-ranges
+ANTFLY_BENCH_PRIMARY_SPARSE=1 /tmp/primary-ranges
+ANTFLY_BENCH_PRIMARY_REVERSE=1 /tmp/primary-ranges
+```
+
+Run on an isolated Linux cgroup with 4 KiB pages and a 300 read IOPS
+cap. The fixture writes synthetic pages stamped with their addresses,
+checks eviction before each policy and immediately repeats warm. It
+checks addresses, demand coverage and device bytes against distinct
+pages. A single synchronous reader drains the plan as fast as possible.
+Trace times define grouping and recent demand only. Reversing changes
+policy order. Sparse mode takes every 32nd original issue.
+
+The traced ordered wave supplied 793 of 803 primary requests across
+four extents and twelve issuing threads. Four index reads and six
+cross-section reads were excluded. The input SHA-256 was
+`431b77c9b7f6edf58fd00695f6afc7fb7838894aa5d8c04cc54469d50f1a8978`.
+Both policy orders gave identical cold device counts and zero warm I/O.
+
+| Grouping | Reads | MB | Replay s |
+| --- | ---: | ---: | ---: |
+| Original demand | 793 | 15.05 | 2.588–2.601 |
+| Recent demand, 64 KiB extension | 762 | 21.63 | 2.487–2.507 |
+| Three requests in a 1 MiB region | 473 | 32.87 | 1.509–1.591 |
+| 1 ms bucket, adjacent only | 750 | 15.05 | 2.488–2.504 |
+| 10 ms bucket, 64 KiB gap | 538 | 18.89 | 1.784–1.789 |
+| Whole wave, 16 KiB gap | 415 | 16.82 | 1.296–1.389 |
+| Whole wave, 128 KiB gap | 74 | 37.25 | 0.188–0.200 |
+
+The three-request policy uses one second of history and credits each
+extent up to three speculative bytes per requested byte with a 4 MiB
+balance cap. Its log field `gap` gives region size in KiB. It preserved
+all 25 sparse reads and 471,040 bytes, but more than doubled broad
+traffic. The bucket, thread and whole-wave policies see future demand
+and omit collection delays. Their timings bound opportunities in this
+fixture only. A DB implementation should measure ranges known when
+each sorted batch arrives before introducing speculative reads.
+
+#### Projection batch opportunities
+
+Set `ANTFLY_BENCH_PROJECTION_TRACE=1` on a separate Linux test run
+with device counters. The trace brackets sorted document probes and
+records synchronous table block loads and async point block submissions
+on the caller thread. Each record carries a batch ID, monotonic time,
+hashed file name, byte offset and length. Keep the log and plans private.
+A submission may hit the kernel page cache. Index loading, worker-thread
+reads and unrelated DB activity fall outside these two hooks.
+
+```sh
+python3 scripts/bench/passage_projection_ranges.py DB.log --plan submissions.json
+python3 scripts/bench/passage_projection_ranges.py DB.log --batch-clock --plan batches.json
+```
+
+The parser selects the cold execution interval using release and final
+response timestamps. Both plans round ranges out to 4 KiB pages. The
+last field replaces the synthetic range fixture's issuing thread with
+a batch ID. The second plan moves each submission to the beginning of
+its batch and keeps submission order within a batch. Feed it to the
+primary range replay above. The `thread` arm now groups a single probe's
+ranges and the time buckets group by batch arrival. These plans use the
+observed misses after the fact. A real reader must obtain the table
+index, check memtables and filters, resolve overlapping runs and retain
+the correct read generation before using those offsets.
+
+The diagnostic binary SHA-256 was
+`d59ca896201eaeef459c93aa0903ae234b84ea974883578c3151e1ff059bd492`.
+The scheduled 4-bit ordered DB wave took 7.201 s and 2,154 reads.
+The eight cold and eight warm rankings and projected results passed the
+scoped checks. All 800 cold submissions were synchronous across two
+files. Each query used one sorted batch of 100 keys. The first batch's
+first block submission came 505 ms after its start. Six other batches
+started within 1.7 ms of one another. These observations come from a
+single traced run.
+
+The synthetic batch-clock plan SHA-256 was
+`0f6eb3e5eff3982b51fc84eeff330f6182eeff0accd31b631ffe7bd44e701a4f`.
+The following replay uses a 64 KiB gap for grouping and caps each span
+at 1 MiB. Device counts repeated in reverse policy order.
+
+| Scope | Logical calls | Device reads | Device MB | Replay s |
+| --- | ---: | ---: | ---: | ---: |
+| Demand | 800 | 717 | 10.01 | 2.313–2.392 |
+| Single batch | 660 | 606 | 13.09 | 1.990–2.077 |
+| 1 ms bucket | 502 | 471 | 15.79 | 1.573–1.591 |
+| 10 ms bucket | 357 | 348 | 18.98 | 1.086–1.196 |
+| Whole wave | 186 | 186 | 21.43 | 0.581–0.589 |
+
+All five arms retained 25 reads and 372,736 bytes on the sparse sample
+and zero warm device reads. Timings exclude planning and waiting for
+other batches. The 10 ms model nearly doubled cold traffic, and the
+first probe spent substantial time before submitting its first block.
+Prefer measuring the overlap of ready block offsets before introducing
+a waiting period. These measurements do not establish an end-to-end
+speedup or a reason to delay isolated readers.
+
+#### Live grouping of projection reads
+
+Run the same 4-bit ordered DB benchmark with the projection trace
+disabled. Alternate control, grouped, grouped, control in separate
+processes at each width. Only the grouped runs set
+`ANTFLY_BENCH_PROJECTION_GAP_KIB=64`. This Linux test-only switch
+accepts a maximum gap of 128 KiB. Use the standalone command below to
+check generation matching, the span cap, contention, retry and interleaving.
+
+```sh
+cd zig
+zig test -lc --test-filter 'projection ranges' --dep antfly_platform \
+  -Mroot=pkg/antfly-embedded/src/storage/projection_ranges.zig \
+  -Mantfly_platform=lib/platform/src/root.zig
+```
+
+A sorted probe of 16–128 keys starts with ordinary reads. After a
+synchronous read takes at least 1 ms, the probe uses pinned table
+indexes, key bounds and filters to register candidate block offsets.
+Other probes can claim forward ranges for the same backend, generation,
+run and file. The registry holds at most 16 lists and each caller
+retains at most two lists. A busy or full registry falls back to demand.
+No delay is added to collect callers. Each widened read spans at most
+256 KiB and runs outside the registry lock. Only the requested block
+goes into the existing decode and checksum path. The kernel caches
+the remaining pages. Failed widened reads retry the original range.
+The planner makes no key visibility decisions.
+
+The original prototype retained one table at a time. The trace showed
+7–47 file visits per query across two interleaved tables. With a limit
+of four registrations, the first prototype widened just 27–28 requests
+per wave. Its two waves took 7.108–7.109 s within the control range
+of 7.095–7.199 s. Retaining both tables raised that to 113–115 widened
+requests. The following results use the two-table v0.3.x standalone
+binary with SHA-256
+`bbbcad35731b47f77a26e6ece37ae55091060dff0cb061ff4498a74d96aba02b`.
+
+| Callers | Grouping | Device reads | MB | Wave s | Slowest s | Warm max ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 8 | Off | 2,145–2,162 | 149.93–150.25 | 7.100–7.202 | 6.325–6.335 | 51.9–56.5 |
+| 8 | On | 1,995–2,012 | 154.14–154.23 | 6.619–6.714 | 5.906–5.990 | 52.1–55.6 |
+| 1 | Off | 1,029–1,036 | 138.37 | 3.407–3.614 | 3.407–3.614 | 15.4–29.3 |
+| 1 | On | 1,007–1,012 | 138.96 | 3.313–3.487 | 3.313–3.487 | 16.6–17.1 |
+
+All 72 cold and warm responses matched the scoped checks and the
+independent ordered digests. Every warm wave issued zero device reads
+and the planner widened zero warm requests. Native preparation took
+166–181 s outside the wave. Peak process RSS including preparation
+was 2,856–2,887 MiB for eight-caller controls and approximately
+3,100 MiB with grouping. Single-caller controls reached 3,450 MiB.
+These peaks cannot isolate incremental serving memory. The single
+caller's latency ranges overlap, and these runs exclude active recovery.
+Both cold targets remain open. The experiment leaves production
+defaults unchanged.
+
+#### Wider ordered posting reads and memory during dispatch
+
+On Linux with ordered posting reads enabled, set
+`ANTFLY_BENCH_WIDE_POSTINGS=1` in the test binary to raise the per-read
+limit from 256 KiB to 1 MiB. The four-worker directory and eight-buffer
+process limits still apply. At most 8 MiB of temporary read buffers
+can be active in the wide arm. The planner still stops at an unselected
+slot and authenticates each selected entry. Run the standalone check
+with `zig build lib-vectorindex-test -Dtest-filter="ordered posting reads"`.
+The 5,000-entry case requires fewer calls with equal byte counts and
+checks that the unused slot remains unverified.
+
+Set `ANTFLY_BENCH_WAVE_RSS=1` in both arms to record Linux
+`/proc/self/status` immediately outside the device-counter interval.
+The receipt parser returns `resident_kib.before` and `resident_kib.after`
+with current RSS, anonymous, file-backed and lifetime peak readings.
+These snapshots cannot measure transient allocations within a wave.
+
+The v0.3.x Linux DB binary had SHA-256
+`d0acf96f08d98179b9df09136094b974157da40f25a3927a3f883210ccbbb852`.
+The VM reported a 1,280 KiB maximum request size. The same 4-bit
+ordered workload used a 64 KiB projection gap and a 300 read IOPS cap.
+For each width the trial order was 256 KiB, 1 MiB, 1 MiB, 256 KiB.
+
+| Callers | Span | Posting calls | Device reads | Wave s | Slowest s | Warm max ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 8 | 256 KiB | 682 | 2,002–2,077 | 6.922–7.098 | 6.294–6.903 | 57.3–67.5 |
+| 8 | 1 MiB | 215–216 | 1,553–1,565 | 5.207–5.416 | 3.794–4.314 | 55.0–63.5 |
+| 1 | 256 KiB | 636 | 996–1,019 | 3.406–3.762 | 3.406–3.762 | 15.5–29.1 |
+| 1 | 1 MiB | 176 | 493–500 | 1.600–1.720 | 1.600–1.720 | 16.5–20.6 |
+
+Posting calls read 112,586,176 bytes at width eight and 108,039,424
+at width one in every trial. Total cold device traffic at width eight
+was 153.58–159.90 MB for controls and 151.84–153.29 MB for wide reads.
+At width one it was 138.96 and 137.61 MB respectively. Native generation
+preparation took 167–177 s outside the wave. All eight lifetime peaks
+were already reached before dispatch. Cold RSS increased 177.5–178.5 MiB
+on eight-caller controls and 175.7–177.1 MiB on wide reads. File-backed
+growth accounted for 126.9–127.8 MiB across the four runs.
+
+A second eight-caller sequence fixed posting spans at 1 MiB and set
+`ANTFLY_BENCH_PROJECTION_GAP_KIB` to 64, 128, 128 and 64. The new
+64 KiB controls took 6.049–6.232 s with 1,513–1,519 reads. The 128 KiB
+runs took 6.128–6.483 s with 1,426–1,444 reads. They increased traffic
+from 150.58–153.00 to 156.51–158.92 MB. The profiled first request
+spent 3.07–3.24 s projecting fields on the 128 KiB runs. Both larger
+gaps fell below 1,500 reads without meeting the five-second target.
+Keep these sequences separate given the variation between controls.
+
+All 136 cold and warm responses across the twelve trials matched the
+independent ordered and scoped checks, with the same exhaustive overlap
+per ordinal. Warm device reads were zero. Two singleton repeats cannot
+establish warm p95. These runs exclude concurrent recovery and HTTP.
+
+#### Cold projection and document presence
+
+Use the 1 MiB ordered read configuration above with the 64 KiB
+projection gap, cold primary eviction and two waves. Set
+`ANTFLY_BENCH_COLD_PROJECTION` to `control`, `use`, `use`, `control`
+for each width. Run the same sequence with
+`ANTFLY_BENCH_IMAGE_PRESENCE=1` in both arms. Leave the filter and
+prepared projection covers off.
+
+Both arms build the same private image from the frozen primary before
+eviction. It stores exact keys and page projections for 290,936 rows
+in 42,177,685 bytes. The presence variant also checks each key against
+the primary before sealing. The benchmark checks primary and dense
+sequences on reopen, then verifies eviction of all 10,298 image pages.
+The control continues to read primary storage. The use arm pays for
+loading and verifying the entire image on first access. Only the
+presence variant can also satisfy the ordinary document existence
+check from that image. This requires the pinned owner, index, primary
+sequence, exact key and projected bytes to match. Scoped filtering
+remains active. The fixture assumes an immutable source throughout.
+It does not model concurrent publication, mutation or eviction.
+
+The Linux v0.3.x binaries had SHA-256
+`cb0ce419f422f701f965ef6c3050a8ef25513cd782d943dca57cd57da87c2596`
+for projection only and
+`f13158862dcb1047bd5f7c8538d6c7c0ccfb2b80a884a7787300b331ce83c2df`
+for the additional presence check.
+
+Each comparison below has its own two controls. All rows used the same
+4-vCPU, 8-GiB VM at 300 read IOPS. Time includes the first image load.
+The two eight-query repeats used the same four-second arrival schedule.
+
+| Image contents used | Callers | Control reads | Image reads | Control wave s | Image wave s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Page | 8 | 1,509–1,630 | 1,688–1,689 | 5.492–5.496 | 5.768–6.221 |
+| Page | 1 | 503–504 | 556–564 | 1.702–2.599 | 1.882–2.190 |
+| Page and presence | 8 | 1,546–1,568 | 960–979 | 5.197–5.206 | 4.478–4.487 |
+| Page and presence | 1 | 494 | 445–447 | 1.793–2.098 | 1.789–2.024 |
+
+Page projection alone retained a second primary lookup for presence.
+With both lookups covered, the slowest of eight requests took
+2.603–2.713 s versus 3.803–3.906 s. Cold traffic rose to 172.72–174.47 MB
+from 152.28–152.83 MB. Cold RSS growth rose to 210.9–211.4 MiB from
+175.3–175.4 MiB. First load took 0.511–1.317 s. Warm maxima were
+49.5–50.4 ms versus 50.6–54.1 ms. The single-caller variant read
+170.35 MB versus 137.55–137.61 MB. Its latency overlapped controls
+and missed the one-second goal.
+
+The presence series spent 24.09–24.73 s and 6,886–6,892 reads preparing
+the image outside the wave. Native preparation took another 170–180 s.
+Across both series all 144 cold and warm responses matched the scoped
+ordered reference and projected pages. Warm waves issued zero device
+reads. These DB trials exclude HTTP and concurrent recovery. A production
+design would need bounded residency, invalidation and publication tied
+to the authoritative primary read view.
+
+#### Startup reader contention and retirement controls
+
+Run `ANTFLY_BENCH_WRITE_STALL_TRACE=1 zig build antfly-storage-owner-source-test`
+from `zig/`. For focused iterations, use `-Dstorage-owner-source-test-filter=`
+with one of these substrings.
+
+* `startup reconciliation keeps an admitted busy owner` exercises the
+  former retirement decision after a shared inspection. The final peer
+  starts closing the primary. Pausing that close makes a lone lookup
+  exhaust the five-second transition budget with StorageBusy. The test
+  checks that the lookup encountered closing and neither saturation nor
+  a transient storage response. It repeats with a current descriptor and
+  an actual promotion refusal due to a live peer. After release, the same
+  transient primary still returns the acknowledged marker. A changed
+  generation blocks promotion even with a peer present. An exact retry
+  can promote and the idle owner can retire.
+* `query joins cold owner recovery and reads its acknowledged document`
+  first verifies successful tenant-scoped reads. The negative control
+  holds eight opening callbacks and checks that the ninth request returns
+  HTTP 503 with storage_read_temporarily_unavailable and Retry-After 1.
+  A new request releases the borrowers only after observing saturation.
+  The original eight reads and both tenant probes must then succeed while
+  dense recovery remains paused. A failed consistency proof has a
+  separate group-leader response.
+
+For a failed admission, `antfly_stall_point_wait` reports the initial
+and last wait reasons and counts encounters with a closing owner, full
+borrower pool or transient opening read. Counts measure retries by one
+lookup. The coordinator can already have completed the read barrier
+before invoking the local storage lookup with stale consistency.
+`retry_shared_owner` identifies a deferred publication that preserved an
+exact shared owner. The next publication repeats the catalog and
+descriptor checks. It cannot reuse a partially prepared generation.
+
+In seven historical starts with 503s and paired replacement DB open
+timestamps, the writer opened twice, 7.45–80.00 seconds apart. The
+ten-503 start recorded a competing lease before the gap. The original
+logs lack per-request closing counters. A second open alone cannot
+identify the cause. In eight later traced diagnostic starts, all 648
+public probes were correct despite 22 internal owner admission
+timeouts. Neither injected failure identifies an individual historical
+HTTP failure conclusively.
+
+#### Matched HTTP trial on `bc16ec69f2`
+
+The Linux aarch64 ReleaseFast executable had SHA-256
+`26108012b7dba25bda987f8a73bdd942bd67692c6fedc664820d9b68a5f578ee`.
+Both starts used a fresh writable overlay on the same retained lower
+volume, 4 vCPUs, 8 GiB, the same deterministic plan
+`fc8bea839cef84e266d70d77969b063f789afaa57369918656e82471b1462190`
+and 32 sequential HTTP batches of 32 supplied vectors at write sync.
+The active and replacement probes used scoped API keys. The batch
+writer used administrator Basic authentication. No cache eviction or
+per-container IOPS limit was set between runs. The second start could
+reuse lower-file pages. This was a diagnostic pair, separate from the
+300-IOPS scheduled 4-bit DB trials. Neither server used the test-only
+projection image. The first run included five seconds of process-wide
+major-fault sampling during replacement.
+
+| Measurement | First | Repeat |
+| --- | ---: | ---: |
+| Acknowledged rows | 1,024 | 1,024 |
+| Dispatch through final acknowledgement (s) | 13.85 | 8.84 |
+| Acknowledged rows/s | 73.9 | 115.8 |
+| Batch p95 / p99 / max (ms) | 753 / 1,018 / 1,018 | 830 / 1,176 / 1,176 |
+| Verified active reads during writes | 27 | 17 |
+| Verified active arrivals through convergence | 262/262 | 23/23 |
+| Active arrival p95 / p99 / max (ms) | 155 / 1,310 / 2,310 | 154 / 155 / 155 |
+| First targeted hit after last ack (s) | 100.37 | 0.61 |
+| Applied reached target after last ack (s) | 112.45 | 0.74 |
+| Broad rank one after last ack (s) | 117.40 | 2.71 |
+| Slowest broad replacement lookup (s) | 64.37 | 1.14 |
+| Lower device reads after ack through completion | 21,620 | 634 |
+| Lower device MB in that window | 320.52 | 11.99 |
+| Restart to first correct authorized document (s) | 1.92 | 1.96 |
+
+Both processes advanced from 9078 to 9110/9110 before restart with
+zero skipped arrivals, query errors or observed scope violations.
+The probes checked one known-positive active hit throughout. Ordinary
+misses before replacement visibility count toward freshness latency.
+Both failed the 500 ms batch p95 gate. Only the repeat met the
+2 s targeted and 10 s sequence and broad gates. On restart, two and
+five transport attempts respectively preceded the first correct read.
+After that read each start passed 252 checks over twelve seconds.
+Both tenants saw the expected page and tenant for their own key and
+404 for foreign and absent keys in both consistency modes. Neither
+run recorded a shared-owner retention event, so these outcomes cannot
+establish a causal effect of the new retirement rule.
+
+The first start spent 106.13 s opening 3,072 source-vector blocks,
+versus 0.030 s on repeat. A maintenance open had already hit its
+deadline. Applying the 1,024-row dense replay window took 91.09 s
+versus 0.182 s. The first broad request spent 64.36 s inside kernel
+query execution. During a five-second sample, 162 of 170 process
+major faults mapped to posting files and eight to vector blocks.
+This sample includes concurrent replay and cannot allocate those
+faults to a single query. The first run had thirteen apply waits over
+200 ms, all with one shared reader observed at queue time. Its slowest
+write waited 872 ms for apply. The two slowest repeat writes spent
+731 and 1,067 ms respectively in the source WAL sync interval. The
+identity of the shared reader remains unverified.
+
+#### Cold source-vector admission
+
+From `zig/`, run the local negative controls with
+
+```sh
+zig test -lc --test-filter 'metadata admission fences' \
+  --dep vector_block -Mroot=pkg/antfly-embedded/src/storage/vector_admission_bench.zig \
+  --dep antfly_hash -Mvector_block=lib/vectorindex/src/vector_block.zig \
+  -Mantfly_hash=lib/hash/src/mod.zig
+```
+
+For the retained Linux fixture replace the filter with
+`'source block admission'` and add `-target aarch64-linux-musl -Ofast
+-fstrip --test-no-exec -femit-bin=/tmp/af-block-admit`. Set
+`ANTFLY_BENCH_BLOCK_DIR` to the read-only source-vectors directory,
+`ANTFLY_BENCH_DENSE_IO_DEVICE` to the cgroup device and
+`ANTFLY_BENCH_WAVE_RSS=1`. Use a private writable working directory on
+the same device for the temporary metadata image. The image contains
+private source keys. Allow at least one descriptor per block plus 32.
+The fixture caps each native file at 16 MiB and the image at 256 MiB.
+
+The control opens the reader on the original mappings. The candidate
+reads a sequential image in chunks of up to 1 MiB. It checks each
+block's SHA-256 against the in-memory preparation record and scatters
+its header, key spans, index and footer into one reusable scratch
+buffer per recovery lane. This accommodates interleaved keys. Both
+paths validate the resulting view with the ordinary vector block
+reader, check generation, shard, covered sequence and admission CRC,
+and compare a sampled vector location per nonempty vector block.
+After timing, the fixture verifies those payloads against the native
+files. No scratch reader is retained. The local test exercises both
+key layouts, tombstones, a changed generation, a damaged image and
+a damaged native payload.
+
+The same Linux executable built on both branches (SHA-256
+`ef54790e4c0520de149775accb7765ce7a9198c979f87daf6d92986c548bf7f9`).
+The 4-vCPU, 8-GiB VM capped device reads at 300 IOPS. Directory
+enumeration, file opens, mapping and image preparation together took
+2.001 s with zero device reads from an already cached source. Each
+subsequent cold pass verified eviction of 911,354 pages across the
+3,072 files (3,582,711,144 bytes) and image (143,962,496 bytes).
+Warm validation immediately followed each cold pass.
+
+| Layout | Cold s | Reads | Device MB | Warm ms |
+| --- | ---: | ---: | ---: | ---: |
+| Native | 61.898 | 8,183 | 880.70 | 9.61 |
+| Sequential | 1.269 | 197 | 143.97 | 113.18 |
+| Sequential | 0.738 | 196 | 143.97 | 110.90 |
+| Native | 59.662 | 8,183 | 880.70 | 7.82 |
+
+All four warm passes issued zero device reads. All 3,072 sampled
+payloads verified. The process retained the same image buffer in both
+arms. RSS after eviction was about 148 MiB and lifetime peak RSS
+including preparation was 634 MiB. Warm sequential validation still
+copies and authenticates the image. Its extra cost argues for reusing
+validated metadata within a pinned generation.
+
+This isolates validation on existing mappings. The experiment excludes
+manifest and WAL processing, live query execution and publication.
+A new image built by scanning cold blocks would still pay the native
+read cost. A serving implementation would need to emit metadata at
+generation build time, bind it to the manifest, preserve lazy payload
+checks and retain a verified native fallback. No production format or
+readiness behavior changed.
+
+#### Lookups through a retained metadata view
+
+The current fixture uses the same commands as the admission experiment.
+To reproduce the earlier scratch-buffer run, use `0f8c0f9745` on main or
+`88c9ea7fb3` on v0.3.x. The new binary on both branches had SHA-256
+`db39b2f2e38073de1d9fd16dcc2961fb495ec682be6a1f92f7726950f4af421c`.
+
+The compact reader borrows the native mapping for payloads and the
+sequential image for keys and indexes. It keeps the original index
+and footer bytes. Key offsets in the image must form an exact contiguous
+partition in index order. Admission checks the original key CRCs,
+hashes, order, shard, native offsets, sequence, generation and descriptor
+checksum. The fixture also checks each image slice against a SHA-256
+digest retained since preparation. The native control uses the same
+reader code with no auxiliary slice.
+
+Preparation took 1.899 s with a cached source. The new image used
+139,473,268 bytes. Each cold pass verified eviction of 910,258 pages.
+The VM, read limit and trial order were unchanged. Each admission was
+followed by a separately timed scan of all 1,122,307 identities,
+resolving each key at its sequence and revision. The scan checks each
+returned vector row against its original index position.
+
+| Layout | Cold s | Reads | Device MB | Warm ms | Lookup after cold admission (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native | 62.461 | 8,183 | 880.70 | 8.91 | 18.67 |
+| Compact | 1.601 | 187 | 139.48 | 109.63 | 18.22 |
+| Compact | 0.716 | 186 | 139.48 | 109.61 | 18.07 |
+| Native | 59.179 | 8,183 | 880.70 | 8.99 | 18.92 |
+
+All eight scans and all four warm admissions issued zero device reads.
+The last phase used compact readers to retrieve one live vector per
+block, checking all 3,072 payload CRCs and native byte addresses.
+Cold RSS after admission was 134 MiB for compact and 620 MiB for native.
+Both arms retained the same anonymous image buffer. The native RSS
+increase came from file-backed pages. The warm compact arm rereads,
+hashes and validates the whole image on every open. The per-row scan
+reuses the admitted reader. These measurements do not include publishing
+the image with a new generation or serving overlapping HTTP queries.
+The ordinary store still opens native files.

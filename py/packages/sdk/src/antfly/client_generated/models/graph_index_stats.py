@@ -94,7 +94,11 @@ class GraphIndexStats:
             reported_groups (int | Unset):
             fresh_groups (int | Unset):
             stale_groups (int | Unset):
-            missing_groups (int | Unset):
+            recovering_groups (int | Unset): Expected local groups opening storage without an index report. Check
+                milestones.queryable.reached for index serving.
+            primary_readable_recovering_groups (int | Unset): Subset of recovering groups offering primary document lookup
+                subject to normal authorization and consistency checks.
+            missing_groups (int | Unset): Expected groups with neither an index report nor an observed local recovery.
             unknown_remote_groups (int | Unset):
             resolution (GraphIndexStatsResolution | Unset): Artifact resolution replay diagnostics.
             promotion (GraphIndexStatsPromotion | Unset): Artifact promotion replay diagnostics.
@@ -154,6 +158,8 @@ class GraphIndexStats:
     reported_groups: int | Unset = UNSET
     fresh_groups: int | Unset = UNSET
     stale_groups: int | Unset = UNSET
+    recovering_groups: int | Unset = UNSET
+    primary_readable_recovering_groups: int | Unset = UNSET
     missing_groups: int | Unset = UNSET
     unknown_remote_groups: int | Unset = UNSET
     resolution: GraphIndexStatsResolution | Unset = UNSET
@@ -287,6 +293,10 @@ class GraphIndexStats:
 
         stale_groups = self.stale_groups
 
+        recovering_groups = self.recovering_groups
+
+        primary_readable_recovering_groups = self.primary_readable_recovering_groups
+
         missing_groups = self.missing_groups
 
         unknown_remote_groups = self.unknown_remote_groups
@@ -412,6 +422,10 @@ class GraphIndexStats:
             field_dict["fresh_groups"] = fresh_groups
         if stale_groups is not UNSET:
             field_dict["stale_groups"] = stale_groups
+        if recovering_groups is not UNSET:
+            field_dict["recovering_groups"] = recovering_groups
+        if primary_readable_recovering_groups is not UNSET:
+            field_dict["primary_readable_recovering_groups"] = primary_readable_recovering_groups
         if missing_groups is not UNSET:
             field_dict["missing_groups"] = missing_groups
         if unknown_remote_groups is not UNSET:
@@ -591,6 +605,10 @@ class GraphIndexStats:
 
         stale_groups = d.pop("stale_groups", UNSET)
 
+        recovering_groups = d.pop("recovering_groups", UNSET)
+
+        primary_readable_recovering_groups = d.pop("primary_readable_recovering_groups", UNSET)
+
         missing_groups = d.pop("missing_groups", UNSET)
 
         unknown_remote_groups = d.pop("unknown_remote_groups", UNSET)
@@ -674,6 +692,8 @@ class GraphIndexStats:
             reported_groups=reported_groups,
             fresh_groups=fresh_groups,
             stale_groups=stale_groups,
+            recovering_groups=recovering_groups,
+            primary_readable_recovering_groups=primary_readable_recovering_groups,
             missing_groups=missing_groups,
             unknown_remote_groups=unknown_remote_groups,
             resolution=resolution,

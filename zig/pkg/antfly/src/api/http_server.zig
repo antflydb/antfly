@@ -13449,6 +13449,7 @@ pub const ApiHttpServer = struct {
         var arena_impl = std.heap.ArenaAllocator.init(alloc);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
+        if (self.table_reads) |source| source.observeOpeningGroups(table_name, table.table_id, &local_statuses);
         const body = (try indexes_api.encodeSingleIndex(
             arena,
             &snapshot,
@@ -17950,6 +17951,10 @@ pub const ApiHttpServer = struct {
                 => {
                     const terminal_error = if (err == error.StorageKernelOwnerStaleDescriptor) error.StorageReadTemporarilyUnavailable else err;
                     const now_ns = clock.nowNs();
+                    if ((!retrying or terminal_error != last_readiness_error) and db_mod.types.write_stall_trace.enabled())
+                        std.log.info("antfly_stall_lookup phase=readiness_retry consistency={s} err={s} elapsed_ns={d}", .{
+                            @tagName(consistency), @errorName(err), now_ns -| start_ns,
+                        });
                     if (retryDeadlineExpired(retry_deadline_ns, now_ns)) return error.DeadlineExceeded;
                     const sleep_ns = boundedRetrySleepNs(retry_deadline_ns, now_ns, start_ns, retry_timeout_ns, retry_poll_ns) orelse return terminal_error;
                     if (sleep_ns == 0) return error.DeadlineExceeded;
@@ -19790,6 +19795,7 @@ pub const ApiHttpServer = struct {
         var dag_arena = std.heap.ArenaAllocator.init(alloc);
         defer dag_arena.deinit();
         var dag_queries: indexes_api.DagStatusQueries = .{ .arena = dag_arena.allocator() };
+        if (self.table_reads) |source| source.observeOpeningGroups(table_name, table.table_id, &local_statuses);
         const physical = (indexes_api.encodeIndexListWithDagStatus(
             alloc,
             snapshot,
@@ -19947,6 +19953,7 @@ pub const ApiHttpServer = struct {
         defer if (!alias_admission) {
             if (local_statuses) |*status| status.deinit(self.alloc);
         };
+        if (self.table_reads) |source| source.observeOpeningGroups(table_name, table.table_id, &local_statuses);
         const body = indexes_api.encodeSingleIndexLookupForTable(
             alloc,
             snapshot,

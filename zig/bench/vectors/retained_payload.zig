@@ -21,6 +21,8 @@ const dimensions = 768;
 const vector_bytes = dimensions * @sizeOf(f32);
 const Row = struct { id: u64, file: usize, offset: u64, packed_offset: u64 };
 const Query = struct { ordinal: usize, vector: []const f32, rows: []const Row };
+// Relative dispatch times from the first eight public qualification requests.
+const opening_offsets_ns = [_]u64{ 0, 507116079, 1077898026, 1632941008, 2248468876, 2866024971, 3379991055, 4010811806 };
 const Plan = struct { paths: []const []const u8, queries: []const Query };
 const Read = struct {
     file: usize,
@@ -47,6 +49,9 @@ const Worker = struct {
     io: std.Io,
     gate: *std.Io.Event,
     ready: *std.atomic.Value(u32),
+    release_ns: *const u64,
+    offset_ns: u64 = 0,
+    dispatched_ns: u64 = 0,
     digest: [32]u8 = undefined,
     elapsed: u64 = 0,
     ops: usize = 0,
@@ -55,11 +60,22 @@ const Worker = struct {
     fn run(self: *@This()) void {
         _ = self.ready.fetchAdd(1, .release);
         self.gate.waitUncancelable(self.io);
-        const start = now(self.io);
+        const deadline = self.release_ns.* + self.offset_ns;
+        while (true) {
+            const current = now(self.io);
+            if (current >= deadline) {
+                self.dispatched_ns = current;
+                break;
+            }
+            self.io.sleep(.fromNanoseconds(deadline - current), .awake) catch |err| {
+                self.failure = err;
+                return;
+            };
+        }
         self.read() catch |err| {
             self.failure = err;
         };
-        self.elapsed = now(self.io) - start;
+        self.elapsed = now(self.io) - self.dispatched_ns;
     }
     fn read(self: *@This()) !void {
         const alloc = std.heap.smp_allocator;
@@ -113,12 +129,30 @@ const Worker = struct {
         hash.final(&self.digest);
     }
 };
-fn ioStat(io: std.Io, alloc: std.mem.Allocator) ![]u8 {
-    const file = try std.Io.Dir.cwd().openFile(io, "/sys/fs/cgroup/io.stat", .{});
+pub fn readPseudoFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     var buf: [4096]u8 = undefined;
     var reader = file.readerStreaming(io, &buf);
     return reader.interface.allocRemaining(alloc, .limited(65536));
+}
+fn peakRssBytes(status: []const u8) !u64 {
+    var lines = std.mem.tokenizeScalar(u8, status, '\n');
+    while (lines.next()) |line| {
+        const value = std.mem.cutPrefix(u8, line, "VmHWM:") orelse continue;
+        var fields = std.mem.tokenizeAny(u8, value, " \t");
+        const kib = try std.fmt.parseUnsigned(u64, fields.next() orelse return error.InvalidProcStatus, 10);
+        if (!std.mem.eql(u8, fields.next() orelse return error.InvalidProcStatus, "kB") or fields.next() != null)
+            return error.InvalidProcStatus;
+        return try std.math.mul(u64, kib, 1024);
+    }
+    return error.MissingPeakRss;
+}
+
+test "peak resident bytes use the process high water mark" {
+    try std.testing.expectEqual(12 * 1024, try peakRssBytes("VmRSS:\t6 kB\nVmHWM:\t12 kB\n"));
+    try std.testing.expectError(error.MissingPeakRss, peakRssBytes("VmRSS:\t6 kB\n"));
+    try std.testing.expectError(error.InvalidProcStatus, peakRssBytes("VmHWM: 12 MB"));
 }
 pub fn main(init: std.process.Init) !void {
     const alloc = init.arena.allocator();
@@ -128,7 +162,7 @@ pub fn main(init: std.process.Init) !void {
     const packed_layout = std.mem.eql(u8, args[2], "posting");
     if (!packed_layout and !std.mem.eql(u8, args[2], "native")) return error.BadLayout;
     const data = try std.Io.Dir.cwd().readFileAlloc(io, args[1], alloc, .limited(16 * 1024 * 1024));
-    const plan = try std.json.parseFromSliceLeaky(Plan, alloc, data, .{});
+    const plan = try std.json.parseFromSliceLeaky(Plan, alloc, data, .{ .ignore_unknown_fields = true });
     if (plan.queries.len != 8) return error.BadPlan;
     const files = try alloc.alloc(std.Io.File, plan.paths.len);
     if (plan.paths.len == 0) return error.BadPlan;
@@ -153,7 +187,13 @@ pub fn main(init: std.process.Init) !void {
     }
     // Select by frozen ordinal so the one-caller control uses the exact
     // query and candidate set submitted in the corresponding eight-caller wave.
-    const selected = if (args.len == 4) selected: {
+    const scheduled = args.len == 4 and std.mem.eql(u8, args[3], "--opening-arrivals");
+    if (scheduled) {
+        for (plan.queries, 0..) |q, ordinal| {
+            if (q.ordinal != ordinal) return error.InvalidOpeningOrdinals;
+        }
+    }
+    const selected = if (args.len == 4 and !scheduled) selected: {
         const ordinal = try std.fmt.parseUnsigned(usize, args[3], 10);
         var found: ?usize = null;
         for (plan.queries, 0..) |query, i| {
@@ -167,6 +207,7 @@ pub fn main(init: std.process.Init) !void {
     for ([_]bool{ false, true }) |warm| {
         var gate: std.Io.Event = .unset;
         var ready = std.atomic.Value(u32).init(0);
+        var release_ns: u64 = 0;
         var workers: [8]Worker = undefined;
         var threads: [8]std.Thread = undefined;
         var started: usize = 0;
@@ -175,21 +216,24 @@ pub fn main(init: std.process.Init) !void {
             for (threads[0..started]) |t| t.join();
         }
         for (workers[0..selected.len], threads[0..selected.len], selected) |*w, *thread, q| {
-            w.* = .{ .query = q, .files = files, .packed_layout = packed_layout, .io = io, .ready = &ready, .gate = &gate };
+            w.* = .{ .query = q, .files = files, .packed_layout = packed_layout, .io = io, .ready = &ready, .gate = &gate, .release_ns = &release_ns, .offset_ns = if (scheduled) opening_offsets_ns[q.ordinal] else 0 };
             thread.* = try std.Thread.spawn(.{}, Worker.run, .{w});
             started += 1;
         }
         while (ready.load(.acquire) != selected.len) std.atomic.spinLoopHint();
-        const before = try ioStat(io, alloc);
-        const start = now(io);
+        const before = try readPseudoFile(io, alloc, "/sys/fs/cgroup/io.stat");
+        release_ns = now(io);
         gate.set(io);
         for (threads[0..started]) |t| t.join();
         started = 0;
-        const wave = now(io) - start;
-        const after = try ioStat(io, alloc);
+        const wave = now(io) - release_ns;
+        const after = try readPseudoFile(io, alloc, "/sys/fs/cgroup/io.stat");
         std.debug.print("WAVE warm={} ns={d}\nBEFORE\n{s}AFTER\n{s}", .{ warm, wave, before, after });
+        const status = try readPseudoFile(io, alloc, "/proc/self/status");
+        std.debug.print("MEMORY peak_rss_bytes={d}\n", .{try peakRssBytes(status)});
         for (workers[0..selected.len]) |w| {
             if (w.failure) |err| return err;
+            std.debug.print("ARRIVAL ordinal={d} planned_ns={d} actual_ns={d} response_ns={d}\n", .{ w.query.ordinal, w.offset_ns, w.dispatched_ns - release_ns, w.dispatched_ns - release_ns - w.offset_ns + w.elapsed });
             std.debug.print("QUERY ordinal={d} n={d} ns={d} ops={d} bytes={d} sha={x}\n", .{ w.query.ordinal, w.query.rows.len, w.elapsed, w.ops, w.bytes, w.digest });
         }
     }
@@ -234,7 +278,8 @@ test "candidate offsets preserve exact ranking across files, ties and read waves
     expected.final(&digest);
     var gate: std.Io.Event = .unset;
     var ready = std.atomic.Value(u32).init(0);
-    var worker: Worker = .{ .query = .{ .ordinal = 0, .rows = &rows, .vector = &query }, .files = &files, .packed_layout = false, .io = io, .gate = &gate, .ready = &ready };
+    var release_ns: u64 = 0;
+    var worker: Worker = .{ .query = .{ .ordinal = 0, .rows = &rows, .vector = &query }, .files = &files, .packed_layout = false, .io = io, .gate = &gate, .ready = &ready, .release_ns = &release_ns };
     for ([_]bool{ false, true }) |packed_layout| {
         worker.packed_layout = packed_layout;
         try worker.read();
@@ -249,17 +294,37 @@ test "candidate offsets preserve exact ranking across files, ties and read waves
     }
     for (&copies, &threads, 0..) |*copy, *thread, i| {
         copy.packed_layout = i % 2 == 0;
+        copy.offset_ns = i * std.time.ns_per_ms;
         thread.* = try std.Thread.spawn(.{}, Worker.run, .{copy});
         started += 1;
     }
     while (ready.load(.acquire) != copies.len) std.atomic.spinLoopHint();
+    release_ns = now(io);
     gate.set(io);
     for (threads) |thread| thread.join();
     started = 0;
     for (copies) |copy| {
         if (copy.failure) |err| return err;
+        try std.testing.expect(copy.dispatched_ns >= release_ns + copy.offset_ns);
         try std.testing.expectEqual(digest, copy.digest);
     }
+    // IDs three slots apart have identical payloads at different native
+    // addresses. They must remain separate results even when they share bytes.
+    try std.testing.expect(rows[0].file != rows[3].file);
+    rows[0].file = rows[3].file;
+    rows[0].offset = rows[3].offset;
+    worker.packed_layout = false;
+    try worker.read();
+    try std.testing.expectEqual(digest, worker.digest);
+    // Redirect just that member to another valid payload. Its identity,
+    // packed reference and every other member must remain unchanged.
+    rows[0].file = rows[1].file;
+    rows[0].offset = rows[1].offset;
+    try worker.read();
+    try std.testing.expect(!std.mem.eql(u8, &digest, &worker.digest));
+    worker.packed_layout = true;
+    try worker.read();
+    try std.testing.expectEqual(digest, worker.digest);
     // A single valid but incorrectly located vector must invalidate the receipt.
     rows[0].packed_offset = rows[1].packed_offset;
     try worker.read();

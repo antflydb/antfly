@@ -161,6 +161,15 @@ pub const RetainedSegment = union(enum) {
         return if (self == .shared) self.shared.payload.isMapped() else self == .mapped;
     }
 
+    /// Borrows the artifact while the caller pins this generation.
+    pub fn borrowMapping(self: RetainedSegment) ?@import("../segment_source.zig").MappedArtifact {
+        return switch (self) {
+            .mapped => |m| m,
+            .shared => |v| v.payload.borrowMapping(),
+            .heap => null,
+        };
+    }
+
     pub fn mappedBytes(self: RetainedSegment) ?[]align(std.heap.page_size_min) u8 {
         return switch (self) {
             .mapped => |artifact| artifact.bytes,

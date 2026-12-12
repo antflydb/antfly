@@ -46,12 +46,27 @@ pub const Directory = struct {
     }
 };
 
+pub var benchmark_validated_pages = std.atomic.Value(usize).init(0);
+
+const MappedPageCrc = struct {
+    pub fn hash(bytes: []const u8) u32 {
+        var hint = @import("antfly_vectorindex").mapped_checksum_read.advise(bytes);
+        defer hint.release();
+        if (@import("builtin").is_test) _ = benchmark_validated_pages.fetchAdd(1, .monotonic);
+        return Crc32.hash(bytes);
+    }
+};
+
 pub const PagedSource = struct {
     allocator: Allocator,
     original: source_mod.Source,
     directory: Directory,
     validations: []std.atomic.Value(u8),
     owns_validations: bool = true,
+    // Only a caller retaining an immutable local file mapping may opt in.
+    // Other contiguous sources include ordinary heap memory.
+    mapped: bool = false,
+    page_gates: [8]@import("common/section_checksum.zig").SectionChecksum = @splat(.{}),
     mutex: std.atomic.Mutex = .unlocked,
     io_mutex: std.atomic.Mutex = .unlocked,
     buffer: []u8 = &.{},
@@ -136,6 +151,20 @@ pub const PagedSource = struct {
     }
     fn readPage(self: *PagedSource, index: usize, within: usize, out: []u8) !void {
         const state = &self.validations[index];
+        if (self.original == .contiguous) {
+            const start = index * page_size;
+            const bytes = self.original.contiguous[start..@min(start +| page_size, @as(usize, @intCast(self.directory.offset)))];
+            if (state.load(.acquire) != 1) {
+                const expected = self.original.contiguous[@as(usize, @intCast(self.directory.offset)) + index * 4 ..][0..4];
+                const gate = &self.page_gates[index % self.page_gates.len];
+                if (self.mapped)
+                    try gate.verify(state, MappedPageCrc, bytes, std.mem.readInt(u32, expected, .big))
+                else
+                    try gate.verify(state, Crc32, bytes, std.mem.readInt(u32, expected, .big));
+            }
+            @memcpy(out, bytes[within..][0..out.len]);
+            return;
+        }
         if (state.load(.acquire) == 2) return error.CrcMismatch;
         if (self.copyCached(index, within, out)) return;
         const offset = @as(u64, index) * page_size;
@@ -148,17 +177,6 @@ pub const PagedSource = struct {
         if (self.copyCached(index, within, out)) return;
         if (state.load(.acquire) == 1) return self.readVerified(offset, @intCast(@min(page_size, self.directory.offset - offset)), within, out);
         const length: usize = @intCast(@min(page_size, self.directory.offset - offset));
-        if (self.original == .contiguous) {
-            const bytes = self.original.contiguous[@intCast(offset)..][0..length];
-            const expected = self.original.contiguous[@intCast(self.directory.offset + @as(u64, index) * 4)..][0..4];
-            if (Crc32.hash(bytes) != std.mem.readInt(u32, expected, .big)) {
-                state.store(2, .release);
-                return error.CrcMismatch;
-            }
-            state.store(1, .release);
-            @memcpy(out, bytes[within..][0..out.len]);
-            return;
-        }
         // Only an explicit fused capability guarantees authentication and
         // delivery share the provider's cache/traversal. A checksum callback
         // alone may bypass that cache and duplicate cold and warm reads.
