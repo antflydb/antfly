@@ -619,8 +619,17 @@ const REQUEST_PARAMS = [
   "order",
   "aggregations",
   "trace",
-  "request",
+  "mode",
 ];
+
+/** The parameter that says a request was written as JSON. The JSON itself is never in the address. */
+const MODE_PARAM = "mode";
+
+/**
+ * Parameters an older address held a request's JSON in. They are not read,
+ * and are taken out of the address.
+ */
+export const SEARCH_OLD_PARAMS = ["request"];
 
 /** The result's own views, as the address names them. The first is the default, and "Raw" follows them. */
 export const SEARCH_VIEWS = [
@@ -637,12 +646,14 @@ export function readSearchView(params: URLSearchParams): SearchView {
   return view === "table" ? "table" : "list";
 }
 
-/** The parameters that hold a request. A request that was run always names `q` or `request`. */
+/**
+ * The parameters that hold a request. A request that was run always names `q`,
+ * or `mode=json` for one written as JSON, whose JSON stays on the page.
+ */
 export function searchParamsOfDraft(draft: SearchDraft): URLSearchParams {
   const params = new URLSearchParams();
   if (draft.mode === "json") {
-    const parsed = parseTableQueryRequest(draft.json);
-    params.set("request", parsed ? JSON.stringify(parsed) : draft.json);
+    params.set(MODE_PARAM, "json");
     return params;
   }
   const { form } = draft;
@@ -673,16 +684,22 @@ function parseJson(text: string | null): unknown {
   }
 }
 
+/** True when the address names a request written as JSON. */
+export function namesJsonRequest(params: URLSearchParams): boolean {
+  return params.get(MODE_PARAM) === "json";
+}
+
 /**
  * The request an address holds, or null for an address that holds none: the
- * page as it is before the first run.
+ * page as it is before the first run. An address that names a request written
+ * as JSON takes it from `json`, the JSON that was run on the page, and is
+ * null without it.
  */
-export function readSearchDraft(params: URLSearchParams): SearchDraft | null {
-  const request = params.get("request");
-  if (request !== null) {
-    const parsed = parseTableQueryRequest(request);
-    return { mode: "json", json: parsed ? requestJson(parsed) : request };
-  }
+export function readSearchDraft(
+  params: URLSearchParams,
+  json: string | null = null
+): SearchDraft | null {
+  if (namesJsonRequest(params)) return json === null ? null : { mode: "json", json };
   if (!params.has("q")) return null;
   const order = params.getAll("order").map((entry) => {
     const at = entry.lastIndexOf(":");
@@ -741,6 +758,49 @@ export function withLiveIndexes(form: SearchForm, indexes: IndexStatus[]): Searc
 }
 
 // Requests.
+
+/**
+ * The parts of a request that only read the table's own documents and
+ * indexes. A semantic or hybrid search embeds its query with the embedder its
+ * index is configured with.
+ */
+const READ_ONLY_PARTS = new Set([
+  "table",
+  "full_text_search",
+  "full_text_index",
+  "semantic_search",
+  "indexes",
+  "filter_prefix",
+  "filter_query",
+  "exclusion_query",
+  "aggregations",
+  "fields",
+  "hierarchy",
+  "highlight",
+  "limit",
+  "offset",
+  "order_by",
+  "search_effort",
+  "search_after",
+  "search_before",
+  "distance_under",
+  "distance_over",
+  "count",
+  "profile",
+  "timeout_ms",
+]);
+
+/**
+ * True when a request only reads the server's own tables and indexes, so it
+ * may run when the page opens from a link, a reload or the history. A request
+ * with any other part, such as a generator, an answer step, a reranker, an
+ * evaluation or a model or connection of its own, waits for the person.
+ */
+export function searchOnlyReadsServer(request: SearchRequest): boolean {
+  return Object.entries(request).every(
+    ([part, value]) => value === undefined || READ_ONLY_PARTS.has(part)
+  );
+}
 
 /** The key the result of one request is kept under in the query cache. */
 export function searchQueryKey(apiUrl: string, table: string, request: string) {

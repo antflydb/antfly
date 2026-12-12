@@ -1,6 +1,6 @@
 /**
  * What the pages of the model playground share: a model run at the inference address in use,
- * the address that holds an experiment, the drafts kept in this browser, the
+ * the address parameters every page reads, the drafts kept in this browser, the
  * models a page may run, and the sentences a page shows when a run fails or
  * no model is there to run.
  *
@@ -16,7 +16,7 @@ import {
   sharedRequestError,
   statusOfError,
 } from "@/lib/api-request";
-import { draftKey } from "@/lib/drafts";
+import { draftKey, draftStore } from "@/lib/drafts";
 import { downloadCommand, type Model, type ModelType } from "@/lib/models";
 import { formatSearchTime } from "@/lib/search";
 
@@ -183,78 +183,16 @@ export function toolErrorMessage(words: ToolFailureWords, error: unknown): strin
   }
 }
 
-// The address.
-
-/** The most characters of a request's texts the address holds. */
-export const TEXT_ADDRESS_LIMIT = 2000;
+// Drafts.
 
 function toolDraftKey(tool: ModelTool, part: string): string {
   return draftKey(`playground.${tool}.${part}`);
 }
 
-/**
- * Puts the texts of a request in the address, each under `name`. Texts longer
- * together than the address holds are kept whole in this browser, and the
- * address holds the start of each and their length together.
- */
-export function writeAddressTexts(
-  params: URLSearchParams,
-  tool: ModelTool,
-  name: string,
-  texts: string[]
-): void {
-  const length = texts.reduce((sum, text) => sum + text.length, 0);
-  if (length <= TEXT_ADDRESS_LIMIT) {
-    for (const text of texts) params.append(name, text);
-    return;
-  }
-  try {
-    localStorage.setItem(toolDraftKey(tool, `address-${name}`), JSON.stringify(texts));
-  } catch {
-    // A browser that keeps nothing still has the start of each text in the address.
-  }
-  const each = Math.max(1, Math.floor(TEXT_ADDRESS_LIMIT / Math.max(1, texts.length)));
-  for (const text of texts) params.append(name, text.slice(0, each));
-  params.set(`${name}-length`, `${length}`);
-}
-
-/**
- * The texts the address holds under `name`, and whether they are whole. When
- * the address holds the start of longer texts, the texts this browser kept
- * are taken when they are the same texts. Otherwise the starts are given, and
- * `whole` is false: a page loads them into the form and does not run them.
- */
-export function readAddressTexts(
-  params: URLSearchParams,
-  tool: ModelTool,
-  name: string
-): { texts: string[]; whole: boolean } {
-  const starts = params.getAll(name);
-  const lengthText = params.get(`${name}-length`);
-  if (lengthText === null) return { texts: starts, whole: true };
-  const length = Number(lengthText);
-  try {
-    const kept = JSON.parse(localStorage.getItem(toolDraftKey(tool, `address-${name}`)) ?? "null");
-    if (
-      Array.isArray(kept) &&
-      kept.length === starts.length &&
-      kept.every((text, at) => typeof text === "string" && text.startsWith(starts[at] ?? "")) &&
-      kept.reduce((sum: number, text: string) => sum + text.length, 0) === length
-    ) {
-      return { texts: kept as string[], whole: true };
-    }
-  } catch {
-    // Fall through to the starts of the texts.
-  }
-  return { texts: starts, whole: false };
-}
-
-// Drafts.
-
 /** The form a page's person filled in and did not run, as this browser kept it. */
 export function readDraft<Form>(tool: ModelTool): Partial<Form> | null {
   try {
-    const kept = JSON.parse(localStorage.getItem(toolDraftKey(tool, "draft")) ?? "null");
+    const kept = JSON.parse(draftStore().getItem(toolDraftKey(tool, "draft")) ?? "null");
     return kept && typeof kept === "object" && !Array.isArray(kept)
       ? (kept as Partial<Form>)
       : null;
@@ -265,7 +203,7 @@ export function readDraft<Form>(tool: ModelTool): Partial<Form> | null {
 
 export function keepDraft<Form>(tool: ModelTool, form: Form): void {
   try {
-    localStorage.setItem(toolDraftKey(tool, "draft"), JSON.stringify(form));
+    draftStore().setItem(toolDraftKey(tool, "draft"), JSON.stringify(form));
   } catch {
     // A browser that keeps nothing has no draft.
   }
@@ -273,7 +211,51 @@ export function keepDraft<Form>(tool: ModelTool, form: Form): void {
 
 export function clearDraft(tool: ModelTool): void {
   try {
-    localStorage.removeItem(toolDraftKey(tool, "draft"));
+    draftStore().removeItem(toolDraftKey(tool, "draft"));
+  } catch {
+    // Nothing was kept.
+  }
+}
+
+/** The key of a draft entered for one connection. */
+function boundDraftKey(tool: ModelTool, connection: string): string {
+  return toolDraftKey(tool, `draft.${encodeURIComponent(connection)}`);
+}
+
+/**
+ * The draft of a page, when it was entered for the destination the page opens
+ * with: each connection keeps its own, and when the address names a model the
+ * draft must be for that model. A draft entered for another connection or
+ * model is not filled in.
+ */
+export function boundDraft<Form>(
+  tool: ModelTool,
+  connection: string,
+  model: string
+): Partial<Form> | null {
+  try {
+    const kept = JSON.parse(draftStore().getItem(boundDraftKey(tool, connection)) ?? "null");
+    if (!kept || typeof kept !== "object" || Array.isArray(kept)) return null;
+    if (model && (kept as { model?: unknown }).model !== model) return null;
+    return kept as Partial<Form>;
+  } catch {
+    return null;
+  }
+}
+
+/** Keeps the draft of a page for the connection it was entered for. */
+export function keepBoundDraft<Form>(tool: ModelTool, connection: string, form: Form): void {
+  try {
+    draftStore().setItem(boundDraftKey(tool, connection), JSON.stringify(form));
+  } catch {
+    // A browser that keeps nothing has no draft.
+  }
+}
+
+/** Lets the draft of a page for one connection go. */
+export function clearBoundDraft(tool: ModelTool, connection: string): void {
+  try {
+    draftStore().removeItem(boundDraftKey(tool, connection));
   } catch {
     // Nothing was kept.
   }

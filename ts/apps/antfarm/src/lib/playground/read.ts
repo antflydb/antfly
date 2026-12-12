@@ -250,14 +250,20 @@ export function readRawRequest(asked: ReadAsked, images: ReadImage[]): string {
 
 // The address.
 
+/** Parameters an older address held the prompt in. They are not read, and are taken out of the address. */
+export const READ_OLD_PARAMS = ["prompt"];
+
+/**
+ * The settings of a run, in the address. The images and the prompt are never
+ * in it: the prompt stays in the form and its draft.
+ */
 export function readParams(form: ReadForm): URLSearchParams {
   const params = new URLSearchParams();
   if (form.model === APPLE_OCR_READER) {
     params.set("level", form.level);
     params.set("lang", form.languages);
-  } else {
-    if (form.prompt) params.set("prompt", form.prompt);
-    if (form.maxTokens) params.set("max", form.maxTokens);
+  } else if (form.maxTokens) {
+    params.set("max", form.maxTokens);
   }
   params.set("images", `${form.images}`);
   return params;
@@ -265,15 +271,18 @@ export function readParams(form: ReadForm): URLSearchParams {
 
 /**
  * The settings of the run an address holds, or null when it holds none. The
- * address of a run names how many images it read.
+ * address of a run names how many images it read. The prompt is the one of
+ * `held`, or the one the reader starts with when no form is held or it holds
+ * a prompt the page filled in.
  */
-export function readReadForm(params: URLSearchParams): ReadForm | null {
+export function readReadForm(params: URLSearchParams, held: ReadForm | null): ReadForm | null {
   const images = Number(params.get("images"));
   if (!params.has("images") || !Number.isInteger(images) || images < 1) return null;
   const initial = defaultReadForm();
+  const model = params.get(MODEL_PARAM) ?? "";
   return {
-    model: params.get(MODEL_PARAM) ?? "",
-    prompt: params.get("prompt") ?? "",
+    model,
+    prompt: autoPrompt(model, held?.prompt ?? ""),
     maxTokens: params.get("max") ?? "",
     level: params.get("level") === "fast" ? "fast" : "accurate",
     languages: params.get("lang") ?? initial.languages,

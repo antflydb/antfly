@@ -29,6 +29,7 @@ import {
   searchErrorMessage,
   searchKind,
   searchModels,
+  searchOnlyReadsServer,
   searchParamsOfDraft,
   searchPath,
   searchRefusalData,
@@ -206,6 +207,45 @@ describe("the request of the form", () => {
   });
 });
 
+describe("a request that only reads the server", () => {
+  it("is any request the form builds: full-text, semantic and hybrid", () => {
+    const form = (patch: Partial<SearchForm>) =>
+      requestOfForm({ ...emptySearchForm(), ...patch }, CONTEXT).request;
+    expect(searchOnlyReadsServer(form({ query: "river" }))).toBe(true);
+    expect(searchOnlyReadsServer(form({ query: "river", vectorIndexes: ["by_meaning"] }))).toBe(
+      true
+    );
+    expect(
+      searchOnlyReadsServer({
+        full_text_search: { query: "river" },
+        semantic_search: "river",
+        indexes: ["by_meaning"],
+        filter_query: { term: "a", field: "title" },
+        order_by: [{ field: "title", desc: true }],
+        aggregations: {},
+        profile: true,
+        limit: 3,
+      })
+    ).toBe(true);
+  });
+
+  it("is not a request with a generator, an answer, a reranker, an evaluation or a part it does not know", () => {
+    const base = { full_text_search: { query: "river" }, limit: 3 };
+    for (const part of [
+      { generator: { provider: "openai", model: "gpt-4.1" } },
+      { answer: { generator: { provider: "ollama", model: "m" } } },
+      { reranker: { provider: "ollama", model: "mock-rerank" } },
+      { rerank: [{ model: "mock-rerank" }] },
+      { evaluate: { judge: { provider: "openai", model: "m" } } },
+      { embedding_template: "{{query}}" },
+      { foreign_sources: { orders: {} } },
+      { something_new: true },
+    ]) {
+      expect(searchOnlyReadsServer({ ...base, ...part } as never)).toBe(false);
+    }
+  });
+});
+
 describe("a request written as JSON", () => {
   it("is taken up by the form when the form sends the same request back", () => {
     const request = {
@@ -277,10 +317,19 @@ describe("the request in the address", () => {
     expect(readSearchDraft(new URLSearchParams("q="))?.mode).toBe("form");
   });
 
-  it("holds a request written as JSON", () => {
-    const params = searchParamsOfDraft({ mode: "json", json: '{\n  "limit": 2\n}' });
-    expect(params.get("request")).toBe('{"limit":2}');
-    expect(readSearchDraft(params)).toEqual({ mode: "json", json: '{\n  "limit": 2\n}' });
+  it("names a request written as JSON, and never holds its JSON", () => {
+    const json = '{"full_text_search": {"query": "marker-search-json"}}';
+    const params = searchParamsOfDraft({ mode: "json", json });
+    expect(params.toString()).toBe("mode=json");
+    expect(params.toString()).not.toContain("marker-search-json");
+    expect(readSearchDraft(params, null)).toBeNull();
+    expect(readSearchDraft(params, json)).toEqual({ mode: "json", json });
+  });
+
+  it("ignores the JSON an older address held", () => {
+    const params = new URLSearchParams(`request=${encodeURIComponent('{"limit":2}')}`);
+    expect(readSearchDraft(params, null)).toBeNull();
+    expect(searchRequestKey(params)).toBe("");
   });
 
   it("tells two requests apart without the view", () => {

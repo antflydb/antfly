@@ -16,6 +16,7 @@ import {
   type EvalSet,
   type EvaluationOptions,
   type EvaluationRow,
+  evalSetsStorageKey,
   evaluateItem,
   evaluationCannotGoOn,
   failedEvaluationRow,
@@ -23,10 +24,10 @@ import {
   removeEvalItem,
 } from "@/lib/eval-sets";
 
-/** Every eval set this browser keeps, by name. Reading storage does not wait. */
+/** Every eval set this browser keeps for the person using it, by name. Reading storage does not wait. */
 export function useEvalSets(): { sets: EvalSet[] } {
   const query = useQuery({
-    queryKey: EVAL_SETS_QUERY_KEY,
+    queryKey: [...EVAL_SETS_QUERY_KEY, evalSetsStorageKey()],
     queryFn: () => readEvalSets(),
     initialData: readEvalSets,
     // Another tab can change the sets, so a page that is opened reads them again.

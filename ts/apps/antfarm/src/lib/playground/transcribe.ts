@@ -180,11 +180,6 @@ export function transcribeParams(form: TranscribeForm): URLSearchParams {
   return params;
 }
 
-/** An address never holds a run: the audio is not in it. */
-export function readTranscribeRun(): null {
-  return null;
-}
-
 /** The settings an address holds, loaded into the form, or null when it holds none. */
 export function readTranscribeForm(params: URLSearchParams): TranscribeForm | null {
   const source = params.get("source");
