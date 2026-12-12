@@ -3259,3 +3259,47 @@ controls on visibility. Both compact runs spent over 96% of replay
 apply time loading split vectors. A useful next control would replay
 the same split membership and payload locations with bounded grouped
 reads, checking every exact vector and the resulting partitions.
+
+#### Split payload capture and isolated replay
+
+In all four `be32b3c7bb` processes the matrix loader accepted eight
+generation lookups and read 1,334 vectors without fallback. Native
+location resolution took 4.7–7.5 ms. Native payload reads took
+6.51–14.52 s despite 73–75 adaptive advice windows. The earlier
+834-member plan sampled identities independently of the split.
+Use a separate untimed run to recover the actual ordered loads.
+
+1. On a private disposable copy, enable `ANTFLY_BENCH_METRICS=1` and
+   `ANTFLY_BENCH_SPLIT_CAPTURE=1` together for the 1,024-write trial.
+   Keep the logs private. They contain linkable artifact-key digests.
+   Verify the matrix summary has eight attempts, zero rejections,
+   1,334 generation vectors and zero fallbacks for a single replay.
+2. Run `python3 scripts/bench/passage_split_capture.py TABLE LOG PLAN`
+   against the stopped original table directory, with Python 3.12.
+   The output must be a new private file. The reader checks the load
+   sequence, resolves the keys against native records and hashes the
+   exact source bytes. Never publish the plan, which contains raw keys.
+3. Use the retained split binary with `ANTFLY_BENCH_SPLIT_PLAN`,
+   `ANTFLY_BENCH_SPLIT_TABLE`, `ANTFLY_BENCH_DENSE_IO_DEVICE`,
+   `ANTFLY_BENCH_SPLIT_MEMBERSHIP=admission`,
+   `ANTFLY_BENCH_SPLIT_LOCATIONS_READY=1` and
+   `ANTFLY_BENCH_SPLIT_PREFETCH=series`. The binary opens once,
+   retaining locations across four cold/warm pairs. It verifies
+   eviction before every cold arm and checks all matrix slots after
+   each pass. Set `ANTFLY_BENCH_WAVE_RSS=1` for memory snapshots.
+   Only payload I/O and decoding are in scope. This replay excludes
+   partitioning, concurrent recovery, publication and HTTP.
+
+The control uses the production cold detector with 16-vector advice.
+The wide experiment uses that detector, then advises remaining entries
+in the current 64-vector wave and subsequent waves of that same load.
+Both retain the same physical sorting and the same destination slots.
+
+A preliminary 834-member replay used four separate processes on the
+4-vCPU, 8-GiB VM without a container read limit. In control, wide,
+wide, control order the cold passes took 5.418, 5.352, 5.277 and
+4.822 s. The controls issued 856 device reads each. Wider windows
+issued 839 each. All transferred 5,918,720 bytes and verified all
+834 vectors. Warm repeats took 0.83–1.15 ms with zero device reads.
+The time difference was within control variation. Keep the wider
+policy experimental.
