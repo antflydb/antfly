@@ -5651,8 +5651,13 @@ and Colony's cloud copies and recovery permissions.
 The AWS deployment runbook includes read-only checks with JSON output for
 attached EBS volumes, snapshot-backed replacements, and pinned S3 recovery
 reads. The S3 check can verify the recovery workload's IAM role ID,
-and the TLS evidence can verify the exact version requested. Use those
-records alongside the Antfly restore result.
+and the TLS evidence can verify the exact version requested. For a
+single-table portable AFE archive, `s3-restore` also authenticates the
+complete retained object, restores it to a protected Lite file, and
+verifies a known document. The stripped macOS arm64 CLI `eece128058355`
+passed this drill with simulated S3 and STS responses. Production
+recovery role qualification and native repository cluster drills remain
+deployment gates.
 [Storage verification runbook](../docs/reference/s3-storage.md)
 
 Upgrades from upstream preserve data Raft protocol 80 for split

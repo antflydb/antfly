@@ -13,9 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import json
 import os
+import secrets
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from verify_aws_storage_encryption import (
@@ -665,3 +670,216 @@ class AwsEncryptionTest(unittest.TestCase):
             self.assertEqual(
                 json.loads(output.call_args.args[0])["recovery_role_id"], role_id
             )
+
+    @unittest.skipUnless(
+        os.environ.get("ANTFLY_BIN"), "requires the packaged Antfly CLI"
+    )
+    def test_pinned_s3_restore_reopens_real_protected_lite(self):
+        cli = Path(os.environ["ANTFLY_BIN"]).resolve()
+        role_id = "AROAEXAMPLERECOVERY"
+        identity = {
+            "Arn": "arn:aws:sts::123456789012:assumed-role/recovery/restore-job",
+            "Account": "123456789012",
+            "UserId": f"{role_id}:restore-job",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scratch = root / "scratch"
+            scratch.mkdir()
+            marker = secrets.token_hex(24)
+            document = {"z": marker, "a": "café"}
+            document_hash = hashlib.sha256(
+                json.dumps(
+                    document, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+                ).encode()
+            ).hexdigest()
+
+            def new_keyring(name):
+                path = root / f"{name}.json"
+                path.touch(mode=0o600)
+                path.write_text(
+                    json.dumps(
+                        {
+                            "active": name,
+                            "keys": [{"id": name, "key": secrets.token_hex(32)}],
+                        }
+                    )
+                )
+                return path
+
+            writer, archive_keyring, file_keyring = map(
+                new_keyring, ("writer", "archive", "destination")
+            )
+            source = root / "source.aflite"
+            backup = root / "retained.afe"
+            write = root / "write.json"
+            write.write_text(json.dumps({"inserts": {"canary": document}}))
+            for command in (
+                ("init", source),
+                ("batch", source, "--file", write),
+                (
+                    "backup",
+                    source,
+                    "--out",
+                    backup,
+                    "--keyring",
+                    archive_keyring,
+                    "--cipher",
+                    "aes256-gcm",
+                ),
+            ):
+                subprocess.run(
+                    [
+                        str(cli),
+                        "lite",
+                        "--file-keyring",
+                        str(writer),
+                        *map(str, command),
+                    ],
+                    capture_output=True,
+                    check=True,
+                    cwd=root,
+                    timeout=30,
+                )
+            retained = backup.read_bytes()
+            digest = hashlib.sha256(retained).hexdigest()
+            for path in (source, writer, backup, write):
+                path.unlink()
+
+            def run(
+                drill_archive,
+                *,
+                archive_hash=digest,
+                row_hash=document_hash,
+                version="v2",
+            ):
+                argv = [
+                    "--region",
+                    "us-west-2",
+                    "--profile",
+                    "audit",
+                    "s3-restore",
+                    "--bucket",
+                    "backups",
+                    "--bucket-owner",
+                    "123456789012",
+                    "--object-key",
+                    "retained.afe",
+                    "--version-id",
+                    "v2",
+                    "--bucket-key-arn",
+                    "current",
+                    "--object-key-arn",
+                    "historical",
+                    "--recovery-role-id",
+                    role_id,
+                    "--antfly",
+                    str(cli),
+                    "--archive-keyring",
+                    str(archive_keyring),
+                    "--file-keyring",
+                    str(file_keyring),
+                    "--scratch-dir",
+                    str(scratch),
+                    "--archive-sha256",
+                    archive_hash,
+                    "--archive-size",
+                    str(len(retained)),
+                    "--document-key",
+                    "canary",
+                    "--document-sha256",
+                    row_hash,
+                ]
+                read = {
+                    "ContentLength": len(drill_archive),
+                    "VersionId": version,
+                    "ETag": '"etag"',
+                    "ServerSideEncryption": "aws:kms",
+                    "SSEKMSKeyId": "historical",
+                }
+
+                def fake_aws(
+                    region, profile, service, operation, *arguments, timeout=90
+                ):
+                    self.assertEqual(region, "us-west-2")
+                    if operation == "get-caller-identity":
+                        self.assertIsNone(profile)
+                        return identity
+                    if operation == "get-bucket-encryption":
+                        self.assertEqual(profile, "audit")
+                        return {
+                            "ServerSideEncryptionConfiguration": {
+                                "Rules": [
+                                    {
+                                        "ApplyServerSideEncryptionByDefault": {
+                                            "SSEAlgorithm": "aws:kms",
+                                            "KMSMasterKeyID": "current",
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    self.assertEqual(service, "s3api")
+                    self.assertIsNone(profile)
+                    self.assertEqual(
+                        arguments[arguments.index("--version-id") + 1], "v2"
+                    )
+                    if operation == "head-object":
+                        return {**read, "VersionId": "v2"}
+                    self.assertEqual(operation, "get-object")
+                    self.assertNotIn("--range", arguments)
+                    self.assertEqual(
+                        arguments[arguments.index("--if-match") + 1], '"etag"'
+                    )
+                    destination = Path(arguments[-1])
+                    self.assertEqual(destination.parent.parent, scratch.resolve())
+                    self.assertEqual(destination.parent.stat().st_mode & 0o777, 0o700)
+                    destination.write_bytes(drill_archive)
+                    return read
+
+                with (
+                    patch("verify_aws_storage_encryption.aws", side_effect=fake_aws),
+                    patch("builtins.print") as output,
+                ):
+                    status = main(argv)
+                self.assertEqual(list(scratch.iterdir()), [])
+                message = output.call_args.args[0]
+                self.assertNotIn(marker, message)
+                return status, message
+
+            status, message = run(retained)
+            self.assertEqual(status, 0, message)
+            report = json.loads(message)
+            self.assertEqual(report["version"], "v2")
+            self.assertEqual(report["verified_recovery_bytes"], len(retained))
+            self.assertEqual(
+                report["archive"],
+                {
+                    "sha256": digest,
+                    "cipher": "aes256-gcm",
+                    "wrapping_key_id": "archive",
+                },
+            )
+            self.assertEqual(
+                report["lite_restore"],
+                {
+                    "document_sha256": document_hash,
+                    "file_key_required": True,
+                },
+            )
+
+            damaged = retained[:-1] + bytes([retained[-1] ^ 1])
+            for invalid, options, error in (
+                (damaged, {}, "could not authenticate"),
+                (
+                    retained,
+                    {"archive_hash": "0" * 64},
+                    "differs from the retained inventory",
+                ),
+                (retained, {"row_hash": "0" * 64}, "document differs"),
+                (retained, {"version": "v3"}, "object changed"),
+            ):
+                with self.subTest(error=error):
+                    status, message = run(invalid, **options)
+                    self.assertEqual(status, 1, message)
+                    self.assertIn(error, message)

@@ -238,6 +238,37 @@ version ID. Pass the report's version to `s3-tls --recovery-version-id` so
 a read of the current object cannot stand in for the retained version.
 [CloudTrail data events for S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-logging-s3-info.html)
 
+### Restoring a retained portable backup
+
+Run `s3-restore` inside the isolated recovery workload with an encrypted
+scratch volume and the production recovery role. Colony supplies the S3
+version, ciphertext size and SHA-256 from the retained backup inventory.
+The operator supplies an Antfly binary, the archive recovery keyring,
+the destination Lite file keyring, and the expected digest for a known
+document from the backup. Compute the document digest from the trusted
+expected JSON object with Python's
+`json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True)`
+encoded as UTF-8.
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
+  s3-restore --bucket "$BUCKET" --bucket-owner "$ACCOUNT_ID" --object-key "$OBJECT" \
+  --version-id "$VERSION" --bucket-key-arn "$CURRENT_KEY_ARN" \
+  --object-key-arn "$RETAINED_KEY_ARN" --recovery-role-id "$RECOVERY_ROLE_ID" \
+  --archive-size "$ARCHIVE_BYTES" --archive-sha256 "$ARCHIVE_SHA256" \
+  --antfly "$ANTFLY_BIN" --archive-keyring "$ARCHIVE_KEYRING" \
+  --file-keyring "$LITE_FILE_KEYRING" --scratch-dir "$ENCRYPTED_SCRATCH" \
+  --document-key "$CANARY_KEY" --document-sha256 "$CANARY_SHA256"
+```
+
+The command authenticates the exact S3 version, restores its single-table
+AFE archive to an encrypted Lite file, and checks that the file requires
+its keyring and contains the expected document. Save the JSON report
+with the recovery drill. The command removes its staged files on exit.
+Use the separate cluster restore drill for native repositories and
+clustered recovery. Correlate the pinned S3 read and any KMS unwrap with
+the provider event checks when collecting post-quantum transport evidence.
+
 ## Running
 
 ```console
