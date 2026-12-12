@@ -6823,6 +6823,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/memory/v1/spaces/{space}/join": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["joinMemoryClaims"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/memory/v1/spaces": {
         parameters: {
             query?: never;
@@ -6849,7 +6865,7 @@ export interface paths {
         get: operations["getMemorySpace"];
         put: operations["putMemorySpace"];
         post?: never;
-        delete?: never;
+        delete: operations["deleteMemorySpace"];
         options?: never;
         head?: never;
         patch: operations["configureMemorySpace"];
@@ -17543,6 +17559,11 @@ export interface components {
             enum?: string[];
             /** @enum {string} */
             dtype?: "str" | "list";
+            /**
+             * @description Only admit choices mentioned literally in the input for GLiNER boundary extraction. Requires choices or enum.
+             * @default false
+             */
+            require_literal?: boolean;
             choices?: string[];
             description?: string;
             threshold?: components["schemas"]["ExtractionProbability"];
@@ -22679,6 +22700,24 @@ export interface components {
              * @description Total number of edges in the graph
              */
             total_edges?: number;
+            /** @description Cumulative relation skips during materialization since each shard opened its graph index. Replays may repeat a skip or later resolve it. Each skipped relation counts once at its first failing endpoint. */
+            dropped_relations?: {
+                /**
+                 * Format: uint64
+                 * @description Endpoint has no matching mention or usable document reference.
+                 */
+                unmatched?: number;
+                /**
+                 * Format: uint64
+                 * @description Repeated mention text without a unique exact span match.
+                 */
+                ambiguous?: number;
+                /**
+                 * Format: uint64
+                 * @description Matched mention awaiting a canonical document identity.
+                 */
+                unresolved?: number;
+            };
             /** @description True while ownership cleanup is pending on any observed shard. Counts are physical upper bounds until cleanup completes; serving adjacency already enforces ownership. */
             counts_pending?: boolean;
             /** @description Count of edges per edge type */
@@ -29396,6 +29435,8 @@ export interface components {
                  * @enum {string}
                  */
                 reconciliation?: "explicit" | "deterministic" | "model";
+                /** @default false */
+                prefer_authority?: boolean;
             };
             intake_screening?: components["schemas"]["MemoryIntakeScreening"];
             models?: {
@@ -29696,6 +29737,11 @@ export interface components {
             reconciliation_reason?: string | null;
         };
         MemoryObservationRequest: {
+            /**
+             * Format: int64
+             * @default null
+             */
+            recorded_at?: number | null;
             /** @default false */
             scoped_evidence_ids?: boolean;
             /** @default null */
@@ -29813,7 +29859,23 @@ export interface components {
             }[];
         };
         MemoryAssertionRequest: {
-            assertions: components["schemas"]["MemoryAssertion"][];
+            assertions?: components["schemas"]["MemoryAssertion"][];
+            /** @default null */
+            append_support?: {
+                id: string;
+                /** Format: uint64 */
+                expected_revision: number;
+                evidence: {
+                    id: string;
+                    /** @default null */
+                    span?: {
+                        /** Format: uint32 */
+                        start: number;
+                        /** Format: uint32 */
+                        end: number;
+                    } | null;
+                }[];
+            } | null;
         };
         MemoryCorrection: {
             id: string;
@@ -29853,6 +29915,11 @@ export interface components {
             detail?: string;
         };
         MemoryRecallRequest: {
+            /**
+             * @default null
+             * @enum {string|null}
+             */
+            lifecycle?: "active" | "disputed" | "superseded" | "retracted" | null;
             /** @default null */
             graph?: {
                 entity_seeds?: string[];
@@ -31939,6 +32006,8 @@ export interface components {
                          * @enum {string}
                          */
                         reconciliation?: "explicit" | "deterministic" | "model";
+                        /** @default false */
+                        prefer_authority?: boolean;
                     };
                     intake_screening?: {
                         /**
@@ -32133,6 +32202,8 @@ export interface components {
                          * @enum {string}
                          */
                         reconciliation?: "explicit" | "deterministic" | "model";
+                        /** @default false */
+                        prefer_authority?: boolean;
                     };
                     intake_screening?: {
                         /**
@@ -32507,6 +32578,34 @@ export interface components {
             /** Format: uint64 */
             config_generation: number;
         };
+        MemoryJoinRequest: {
+            table: string;
+            query: {
+                [key: string]: unknown;
+            };
+            /** @description Traversal name to join on node keys instead of hit IDs. */
+            graph?: string;
+            claims?: components["schemas"]["MemoryRecallRequest"];
+        };
+        MemoryJoinResult: {
+            claims: components["schemas"]["MemoryRecordPage"];
+            result: {
+                [key: string]: unknown;
+            };
+            matches: {
+                row: number;
+                claim: number;
+            }[];
+        };
+        MemoryDeleteSpaceRequest: {
+            /** Format: uint64 */
+            expected_revision: number;
+            /** Format: uint64 */
+            table_id: number;
+        };
+        MemoryDeleteSpaceResult: {
+            deleted: boolean;
+        };
         MemoryCreateSpaceRequest: {
             space: string;
             config?: components["schemas"]["MemorySpaceConfig"];
@@ -32519,6 +32618,8 @@ export interface components {
             code: string;
             error: string;
             retryable: boolean;
+            evidence_id?: string;
+            detector?: string;
         };
         ChangefeedCursor: string;
         ChangefeedError: {
@@ -49856,6 +49957,120 @@ export interface operations {
             };
         };
     };
+    joinMemoryClaims: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Catalog scope for this memory space. */
+                "X-Antfly-Database"?: string;
+                /** @description Catalog scope for this memory space. */
+                "X-Antfly-Namespace"?: string;
+                /** @description Catalog scope for this memory space. */
+                "X-Antfly-Memory-Branch"?: string;
+            };
+            path: {
+                space: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemoryJoinRequest"];
+            };
+        };
+        responses: {
+            /** @description Accepted durable operation or requested memory result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryJoinResult"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+        };
+    };
     createMemorySpace: {
         parameters: {
             query?: never;
@@ -50114,6 +50329,122 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MemoryOperation"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+            /** @description Memory validation, authorization, concurrency, capability, or execution error. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryError"];
+                };
+            };
+        };
+    };
+    deleteMemorySpace: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Catalog scope for this memory space. */
+                "X-Antfly-Database"?: string;
+                /** @description Catalog scope for this memory space. */
+                "X-Antfly-Namespace"?: string;
+                /** @description Catalog scope for this memory space. */
+                "X-Antfly-Memory-Branch"?: string;
+                /** @description Stable per-principal operation key. Conflicting reuse returns 409. */
+                "Idempotency-Key": string;
+            };
+            path: {
+                space: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemoryDeleteSpaceRequest"];
+            };
+        };
+        responses: {
+            /** @description Accepted durable operation or requested memory result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryDeleteSpaceResult"];
                 };
             };
             /** @description Memory validation, authorization, concurrency, capability, or execution error. */
@@ -55249,6 +55580,7 @@ export interface operations {
             query?: {
                 cursor?: string;
                 limit?: number;
+                lifecycle?: "active" | "disputed" | "superseded" | "retracted";
                 subject?: string;
                 predicate?: string;
                 scope?: string;

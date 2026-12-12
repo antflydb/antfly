@@ -3502,7 +3502,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .sql_sequence_counter_mutate,
         .sql_sequence_counter_outcome,
         => callSqlSequence(svc, alloc, context, input),
-        .native_memory_create => |request| blk: {
+        .native_memory_table => |request| blk: {
             if (!context.setting_admin) return error.Forbidden;
             var admitted = context;
             admitted.native_service = .memory;

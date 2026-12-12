@@ -294,6 +294,11 @@ components:
             - str
             - list
             x-go-type-skip-optional-pointer: false
+          require_literal:
+            type: boolean
+            default: false
+            description: Only admit choices mentioned literally in the input for GLiNER boundary extraction. Requires choices or enum.
+            x-go-type-skip-optional-pointer: false
           choices:
             type: array
             minItems: 2

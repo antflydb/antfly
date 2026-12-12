@@ -503,7 +503,12 @@ const Work = struct {
     fn choices(self: *Work, b: usize, structure_index: usize, field_index: usize, q: usize) !EnumChoices {
         const field = self.schemas[b].schema.structures[structure_index].fields[field_index];
         const allowed = try self.allocator.alloc(bool, field.choices.len);
-        for (field.choices, allowed) |choice, *valid| valid.* = try self.validateValue(field.validators, choice);
+        if (field.require_literal) {
+            var options = self.options.enum_limits;
+            options.control = self.options.control;
+            try restrictLiteralChoices(self.allocator, self.prepared.samples[b].original_text, field.choices, allowed, options);
+        } else @memset(allowed, true);
+        for (field.choices, allowed) |choice, *valid| valid.* = valid.* and try self.validateValue(field.validators, choice);
         const pairs = try self.allocator.alloc(ops.Span, field.choices.len);
         defer self.allocator.free(pairs);
         const found = try self.allocator.alloc(bool, field.choices.len);
@@ -2881,4 +2886,20 @@ test "gliner microbatch record row shape rejection preserves healthy peer" {
         var failing = Stub{ .backend_failure = err };
         try std.testing.expectError(err, runScored(a, &config, &prepared, &schemas, scores, failing.scorer(), .{ .independent_rows = .{ .errors = &errors } }));
     }
+}
+
+fn restrictLiteralChoices(a: Allocator, text: []const u8, choices: []const []const u8, allowed: []bool, options: literals.Options) !void {
+    @memset(allowed, false);
+    const mentions = try literals.findLiteralMentions(a, text, choices, options);
+    defer a.free(mentions);
+    for (mentions) |mention| allowed[mention.choice] = true;
+}
+
+test "gliner boundary literal choice fields abstain without a mention" {
+    var allowed: [2]bool = undefined;
+    const choices = &.{ "customer", "pilot" };
+    try restrictLiteralChoices(std.testing.allocator, "Which export format?", choices, &allowed, .{});
+    try std.testing.expectEqualSlices(bool, &.{ false, false }, &allowed);
+    try restrictLiteralChoices(std.testing.allocator, "The pilot is live.", choices, &allowed, .{});
+    try std.testing.expectEqualSlices(bool, &.{ false, true }, &allowed);
 }

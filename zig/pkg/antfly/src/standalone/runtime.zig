@@ -3340,9 +3340,9 @@ const LocalStandaloneMetadata = struct {
 
     fn systemCatalogAdmitted(ptr: *anyopaque, alloc: std.mem.Allocator, context: antfly.public_api.operation.RequestContext, unbound: @import("../system_catalog/server_call.zig").Call, receiving_context: antfly.public_api.operation.RequestContext) anyerror![]u8 {
         const call = try unbound.requireCommandFence(context.sql_command_fence);
-        if (call == .native_memory_create) {
+        if (call == .native_memory_table) {
             if (!context.setting_admin or context.native_service != .memory) return error.Forbidden;
-            var request = call.native_memory_create;
+            var request = call.native_memory_table;
             request.mutation.native_service = .memory;
             return systemCatalogAdmitted(ptr, alloc, context, .{ .mutate = request }, receiving_context);
         }
@@ -4896,7 +4896,7 @@ const LocalStandaloneMetadata = struct {
                 return self.replaceRelationLocked(alloc, context, .{ .guard = request.guard, .expected = before, .replacement = after });
             },
             .relation_replace => |request| return self.replaceRelationLocked(alloc, context, request),
-            .native_memory_create => unreachable,
+            .native_memory_table => unreachable,
             .mutate, .sql_catalog_prepare => {
                 if (call == .sql_catalog_prepare and (call.sql_catalog_prepare.request.mutation.kind == .collation or call.sql_catalog_prepare.security_label != null)) {
                     if (!context.setting_admin) return error.Forbidden;
@@ -20084,7 +20084,7 @@ test "system catalog native memory ownership provisions privately and survives s
     defer a.free(path);
     var backend = try antfly.db.background_runtime.BackendRuntimeHandle.init(a, .{});
     defer backend.deinit();
-    const create: @import("../system_catalog/server_call.zig").Call = .{ .native_memory_create = .{ .mutation = .{ .action = .create, .kind = .table, .name = "memory_team" }, .physical_name = "table:memory-test", .create_table_json = "{\"num_shards\":1}" } };
+    const create: @import("../system_catalog/server_call.zig").Call = .{ .native_memory_table = .{ .mutation = .{ .action = .create, .kind = .table, .name = "memory_team" }, .physical_name = "table:memory-test", .create_table_json = "{\"num_shards\":1}" } };
     {
         var metadata = try LocalStandaloneMetadata.init(a, 1, 1, "http://localhost", ".", path, backend.ptr(), null, .local);
         defer metadata.deinit();
@@ -20110,6 +20110,10 @@ test "system catalog native memory ownership provisions privately and survives s
     try std.testing.expectEqual(system_catalog.ServiceOwner.memory, definitions.value.tables[0].?.query_definition.?.native_service.?);
     try std.testing.expectError(error.Forbidden, source.systemCatalog(a, .{}, .{ .resolve_many = .{ .targets = &.{.{ .table = "memory_team" }}, .include_query_definitions = true } }));
     try std.testing.expectError(error.Forbidden, source.systemCatalog(a, .{}, .{ .mutate = .{ .mutation = .{ .action = .rename, .kind = .table, .name = "memory_team", .new_name = "public_copy" } } }));
+    const drop: @import("../system_catalog/server_call.zig").Call = .{ .native_memory_table = .{ .mutation = .{ .action = .drop, .kind = .table, .name = "memory_team", .expected_resource_id = parsed.value.table_id } } };
+    try std.testing.expectError(error.Forbidden, source.systemCatalog(a, .{}, drop));
+    const dropped = try source.systemCatalog(a, .{ .setting_admin = true, .native_service = .memory }, drop);
+    defer a.free(dropped);
 }
 
 test "system catalog resolver curation standalone record commits retain large destination definitions" {

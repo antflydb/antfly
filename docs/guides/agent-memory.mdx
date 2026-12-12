@@ -278,6 +278,37 @@ explicit application/operator calls, and transcript ingestion is never implicit.
 
 Point an agent at `/memory/v1/mcp/agent`. It lists a small toolset: `memory_brief`, `memory_recall`, `memory_observe`, `memory_correct`, `memory_forget`, `memory_outcome`, `memory_get` and `memory_explain`. The tool descriptions say what memory is for rather than prescribing rules. Writes on this endpoint don't need an `idempotency_key`: when one is omitted, Antfly derives it from the tool arguments, so an identical retry replays the first result. Operators and curators use `/memory/v1/mcp`, which lists every action, including proposals, lineage, evaluation, pins and consolidation. The full contract, covering evidence and temporal policy, identity and supersession judging, provenance, and recorded explanations, is in [MEMORY.md](https://github.com/antflydb/antfly/blob/main/zig/MEMORY.md).
 
+## Review claims and import history
+
+Use these routes relative to `/memory/v1/spaces/{space}`. Include an `Idempotency-Key` on mutations.
+
+- **Corroborate a claim.** Write the new evidence through `POST /observations`. Send the following body to `POST /assertions` to append an independent support set. Use the revision from `GET /memories/{id}`. A stale revision returns 409.
+
+```json
+{"append_support":{"id":"pilot","expected_revision":4,"evidence":[{"id":"follow-up"}]}}
+```
+
+- **Protect reviewed claims.** Set `features.reconciliation` to `deterministic` and `features.prefer_authority` to true. Configure `source_rules` with trusted principals and higher authority for reviewed sources. For overlapping actual claims on a single-valued predicate, higher authority wins in either ingestion order. An explicit retraction also suppresses later restatements of the same value in the same group at equal or lower authority. Correct the withdrawn claim to active to lift that restriction.
+- **Replay a backfill.** An administrator can set `recorded_at` on an observation, in Unix milliseconds up to the server time. Import observations chronologically. The timestamp applies to newly recorded evidence and synchronous assertion history. Existing evidence and later background processing retain their own recording times. Use `valid_from` for when a fact became true and `known_at` for what the system knew.
+- **Build a review queue.** Use `GET /memories?lifecycle=disputed` or set `lifecycle` on recall. Set `include_history=true` for superseded or retracted claims. Listing rejects unknown and repeated query parameters. Follow `next_cursor` to continue.
+- **Change the ontology.** Changing a predicate only rebuilds claims using changed predicates. Transitions are atomic and subject to work limits of 256 affected claims per canonical group and 4,096 total.
+- **Screen incoming notes.** Set `intake_screening.mode` to `redact` to replace detected secrets before persistence, or `reject` to decline the write. When a rejected observation has a safe evidence ID, the response can identify the evidence and detector category. Protected identifiers cannot be redacted.
+- **Delete a space.** An administrator can send `DELETE /memory/v1/spaces/{space}` with `{"expected_revision":17,"table_id":42}` using the actual values from the space state. Omit the branch header. Deletion fences new writes before dropping the backing table. If interrupted, retry with the original identifiers.
+
+### Join claims to table or graph results
+
+Send a read-only `POST /join`. The server evaluates each side with the caller's permissions. This example matches visible customer claims to document IDs.
+
+```json
+{
+  "table": "customers",
+  "query": {"limit": 50},
+  "claims": {"predicate": "stage", "lifecycle": "active", "limit": 100}
+}
+```
+
+For a traversal, include `graph_queries` in the query and set the top-level `graph` to the traversal name. Match subjects to node keys within a single key namespace. The response contains both pages and up to 4,096 matching pairs of zero-based indexes. Each `claim` indexes `claims.items` and each `row` indexes `result.hits.hits` or `result.graph_results[name].nodes`. Page the two inputs independently. They are separate reads and can observe different revisions. Direct SQL access to the private backing table remains disabled.
+
 ## Tradeoffs
 
 Keep the brief small. If an agent needs more than a screen of context every session, pin less and let it recall the rest. Consolidation reports are suggestions: an inferred claim may be right, and a duplicate may be an intended restatement in a different scope.

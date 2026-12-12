@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 from attrs import define as _attrs_define
 
 from ..models.memory_recall_request_kind import MemoryRecallRequestKind
+from ..models.memory_recall_request_lifecycle import MemoryRecallRequestLifecycle
 from ..models.memory_recall_request_missing_relationship import MemoryRecallRequestMissingRelationship
 from ..models.memory_recall_request_relationship import MemoryRecallRequestRelationship
 from ..types import UNSET, Unset
@@ -22,6 +23,7 @@ T = TypeVar("T", bound="MemoryRecallRequest")
 class MemoryRecallRequest:
     """
     Attributes:
+        lifecycle (MemoryRecallRequestLifecycle | Unset):
         graph (MemoryRecallRequestGraphType0 | None | Unset):
         query (str | Unset):
         relationship (MemoryRecallRequestRelationship | Unset):
@@ -45,6 +47,7 @@ class MemoryRecallRequest:
         utility_weight (float | Unset):  Default: 0.0.
     """
 
+    lifecycle: MemoryRecallRequestLifecycle | Unset = UNSET
     graph: MemoryRecallRequestGraphType0 | None | Unset = UNSET
     query: str | Unset = UNSET
     relationship: MemoryRecallRequestRelationship | Unset = UNSET
@@ -70,6 +73,10 @@ class MemoryRecallRequest:
     def to_dict(self) -> dict[str, Any]:
         from ..models.memory_recall_request_embedding_model_type_0 import MemoryRecallRequestEmbeddingModelType0
         from ..models.memory_recall_request_graph_type_0 import MemoryRecallRequestGraphType0
+
+        lifecycle: str | Unset = UNSET
+        if not isinstance(self.lifecycle, Unset):
+            lifecycle = self.lifecycle.value
 
         graph: dict[str, Any] | None | Unset
         if isinstance(self.graph, Unset):
@@ -177,6 +184,8 @@ class MemoryRecallRequest:
         field_dict: dict[str, Any] = {}
 
         field_dict.update({})
+        if lifecycle is not UNSET:
+            field_dict["lifecycle"] = lifecycle
         if graph is not UNSET:
             field_dict["graph"] = graph
         if query is not UNSET:
@@ -228,6 +237,12 @@ class MemoryRecallRequest:
         from ..models.memory_recall_request_graph_type_0 import MemoryRecallRequestGraphType0
 
         d = dict(src_dict)
+        _lifecycle = d.pop("lifecycle", UNSET)
+        lifecycle: MemoryRecallRequestLifecycle | Unset
+        if isinstance(_lifecycle, Unset):
+            lifecycle = UNSET
+        else:
+            lifecycle = MemoryRecallRequestLifecycle(_lifecycle)
 
         def _parse_graph(data: object) -> MemoryRecallRequestGraphType0 | None | Unset:
             if data is None:
@@ -395,6 +410,7 @@ class MemoryRecallRequest:
         utility_weight = d.pop("utility_weight", UNSET)
 
         memory_recall_request = cls(
+            lifecycle=lifecycle,
             graph=graph,
             query=query,
             relationship=relationship,

@@ -14,6 +14,7 @@ from ..types import UNSET, Unset
 if TYPE_CHECKING:
     from ..models.graph_index_stats_algebraic_graph import GraphIndexStatsAlgebraicGraph
     from ..models.graph_index_stats_async_indexing import GraphIndexStatsAsyncIndexing
+    from ..models.graph_index_stats_dropped_relations import GraphIndexStatsDroppedRelations
     from ..models.graph_index_stats_edge_types import GraphIndexStatsEdgeTypes
     from ..models.graph_index_stats_promotion import GraphIndexStatsPromotion
     from ..models.graph_index_stats_resolution import GraphIndexStatsResolution
@@ -47,6 +48,9 @@ class GraphIndexStats:
             milestones (IndexMilestones | Unset):
             error (str | Unset): Error message if stats could not be retrieved
             total_edges (int | Unset): Total number of edges in the graph
+            dropped_relations (GraphIndexStatsDroppedRelations | Unset): Cumulative relation skips during materialization
+                since each shard opened its graph index. Replays may repeat a skip or later resolve it. Each skipped relation
+                counts once at its first failing endpoint.
             counts_pending (bool | Unset): True while ownership cleanup is pending on any observed shard. Counts are
                 physical upper bounds until cleanup completes; serving adjacency already enforces ownership.
             edge_types (GraphIndexStatsEdgeTypes | Unset): Count of edges per edge type
@@ -114,6 +118,7 @@ class GraphIndexStats:
     milestones: IndexMilestones | Unset = UNSET
     error: str | Unset = UNSET
     total_edges: int | Unset = UNSET
+    dropped_relations: GraphIndexStatsDroppedRelations | Unset = UNSET
     counts_pending: bool | Unset = UNSET
     edge_types: GraphIndexStatsEdgeTypes | Unset = UNSET
     rebuilding: bool | Unset = UNSET
@@ -196,6 +201,10 @@ class GraphIndexStats:
         error = self.error
 
         total_edges = self.total_edges
+
+        dropped_relations: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.dropped_relations, Unset):
+            dropped_relations = self.dropped_relations.to_dict()
 
         counts_pending = self.counts_pending
 
@@ -332,6 +341,8 @@ class GraphIndexStats:
             field_dict["error"] = error
         if total_edges is not UNSET:
             field_dict["total_edges"] = total_edges
+        if dropped_relations is not UNSET:
+            field_dict["dropped_relations"] = dropped_relations
         if counts_pending is not UNSET:
             field_dict["counts_pending"] = counts_pending
         if edge_types is not UNSET:
@@ -431,6 +442,7 @@ class GraphIndexStats:
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.graph_index_stats_algebraic_graph import GraphIndexStatsAlgebraicGraph
         from ..models.graph_index_stats_async_indexing import GraphIndexStatsAsyncIndexing
+        from ..models.graph_index_stats_dropped_relations import GraphIndexStatsDroppedRelations
         from ..models.graph_index_stats_edge_types import GraphIndexStatsEdgeTypes
         from ..models.graph_index_stats_promotion import GraphIndexStatsPromotion
         from ..models.graph_index_stats_resolution import GraphIndexStatsResolution
@@ -485,6 +497,13 @@ class GraphIndexStats:
         error = d.pop("error", UNSET)
 
         total_edges = d.pop("total_edges", UNSET)
+
+        _dropped_relations = d.pop("dropped_relations", UNSET)
+        dropped_relations: GraphIndexStatsDroppedRelations | Unset
+        if isinstance(_dropped_relations, Unset):
+            dropped_relations = UNSET
+        else:
+            dropped_relations = GraphIndexStatsDroppedRelations.from_dict(_dropped_relations)
 
         counts_pending = d.pop("counts_pending", UNSET)
 
@@ -634,6 +653,7 @@ class GraphIndexStats:
             milestones=milestones,
             error=error,
             total_edges=total_edges,
+            dropped_relations=dropped_relations,
             counts_pending=counts_pending,
             edge_types=edge_types,
             rebuilding=rebuilding,

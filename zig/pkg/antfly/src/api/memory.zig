@@ -19,7 +19,7 @@ const std = @import("std");
 const local = @import("antfly_local_sources");
 pub const memory = local.memory_service;
 pub const engine = local.memory_engine;
-pub const Route = struct { action: memory.Action, space: []const u8, id: []const u8 = "" };
+pub const Route = struct { join: bool = false, delete_space: bool = false, action: memory.Action, space: []const u8, id: []const u8 = "" };
 
 pub fn route(method: []const u8, path: []const u8) !Route {
     const prefix = "/memory/v1/spaces/";
@@ -28,8 +28,13 @@ pub fn route(method: []const u8, path: []const u8) !Route {
     var parts = std.mem.splitScalar(u8, tail, '/');
     const space = parts.next() orelse return error.MemoryRouteNotFound;
     if (space.len == 0) return error.MemoryRouteNotFound;
+    if (std.mem.eql(u8, method, "DELETE")) {
+        if (parts.next() != null) return error.MethodNotAllowed;
+        return .{ .space = space, .action = .configure, .delete_space = true };
+    }
     const resource = parts.next() orelse return .{ .space = space, .action = if (std.mem.eql(u8, method, "GET")) .inspect else if (std.mem.eql(u8, method, "PATCH")) .configure else if (std.mem.eql(u8, method, "PUT")) .create else return error.MethodNotAllowed };
     const id = parts.next();
+    if (std.mem.eql(u8, resource, "join") and id == null and std.mem.eql(u8, method, "POST")) return .{ .space = space, .action = .list, .join = true };
     if (std.mem.eql(u8, resource, "memories")) {
         if (id == null and !std.mem.eql(u8, method, "GET")) return error.MethodNotAllowed;
         if (id == null) return .{ .space = space, .action = .list };
@@ -204,6 +209,7 @@ test "memory route separates native operations and rejects unknown paths" {
 }
 
 pub const Request = struct {
+    delete_space: bool = false,
     branch: []const u8 = "",
     database: []const u8 = "default",
     namespace: []const u8 = "public",
@@ -220,4 +226,61 @@ test "native memory routes expose access usage and reviewed consolidation" {
     try std.testing.expectEqualStrings("a", usage.id);
     try std.testing.expectEqual(memory.Action.prepare_consolidation, (try route("POST", "/memory/v1/spaces/team/consolidation-proposals")).action);
     try std.testing.expectError(error.MethodNotAllowed, route("GET", "/memory/v1/spaces/team/accesses"));
+}
+
+pub const Join = struct {
+    table: []const u8,
+    query: std.json.Value,
+    graph: ?[]const u8 = null,
+    claims: memory.types.Recall = .{},
+};
+
+fn member(value: std.json.Value, name: []const u8) !std.json.Value {
+    if (value != .object) return error.InvalidMemoryRequest;
+    return value.object.get(name) orelse error.InvalidMemoryRequest;
+}
+
+/// Inner join two already authorized pages. Keep each input once, even when
+/// several documents or paths refer to the same claim.
+pub fn joinPages(a: std.mem.Allocator, claims: []const u8, result: []const u8, graph: ?[]const u8) ![]u8 {
+    const page = try std.json.parseFromSliceLeaky(std.json.Value, a, claims, .{});
+    const envelope = try std.json.parseFromSliceLeaky(std.json.Value, a, result, .{});
+    if (envelope != .object) return error.InvalidMemoryRequest;
+    const query = if (envelope.object.get("responses")) |responses| blk: {
+        if (responses != .array or responses.array.items.len != 1) return error.InvalidMemoryRequest;
+        break :blk responses.array.items[0];
+    } else envelope;
+    const rows = if (graph) |op| try member(try member(try member(query, "graph_results"), op), "nodes") else try member(try member(query, "hits"), "hits");
+    const items = try member(page, "items");
+    if (rows != .array or items != .array) return error.InvalidMemoryRequest;
+    var subjects: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .empty;
+    for (items.array.items, 0..) |item, i| {
+        const subject = try member(try member(item, "assertion"), "subject");
+        if (subject != .string) return error.InvalidMemoryRequest;
+        const entry = try subjects.getOrPut(a, subject.string);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(a, i);
+    }
+    const Match = struct { row: usize, claim: usize };
+    var matches: std.ArrayList(Match) = .empty;
+    for (rows.array.items, 0..) |row, index| {
+        const id = try member(row, if (graph == null) "_id" else "key");
+        if (id != .string) return error.InvalidMemoryRequest;
+        const indices = subjects.get(id.string) orelse continue;
+        if (indices.items.len > 4096 - matches.items.len) return error.MemoryWorkLimit;
+        for (indices.items) |i| try matches.append(a, .{ .row = index, .claim = i });
+    }
+    return std.json.Stringify.valueAlloc(a, .{ .claims = page, .result = query, .matches = matches.items }, .{});
+}
+
+test "native memory joins keep parallel graph paths and multiple visible claims" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try joinPages(arena.allocator(),
+        \\{"items":[{"assertion":{"subject":"a"}},{"assertion":{"subject":"a"}}]}
+    ,
+        \\{"responses":[{"graph_results":{"links":{"nodes":[{"key":"a"},{"key":"b"},{"key":"a"}]}}}]}
+    , "links");
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), result, .{});
+    try std.testing.expectEqual(4, parsed.object.get("matches").?.array.items.len);
 }

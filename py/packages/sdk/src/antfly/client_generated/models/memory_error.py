@@ -6,6 +6,8 @@ from typing import Any, TypeVar
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
+from ..types import UNSET, Unset
+
 T = TypeVar("T", bound="MemoryError_")
 
 
@@ -16,11 +18,15 @@ class MemoryError_:
         code (str):
         error (str):
         retryable (bool):
+        evidence_id (str | Unset):
+        detector (str | Unset):
     """
 
     code: str
     error: str
     retryable: bool
+    evidence_id: str | Unset = UNSET
+    detector: str | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -29,6 +35,10 @@ class MemoryError_:
         error = self.error
 
         retryable = self.retryable
+
+        evidence_id = self.evidence_id
+
+        detector = self.detector
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
@@ -39,6 +49,10 @@ class MemoryError_:
                 "retryable": retryable,
             }
         )
+        if evidence_id is not UNSET:
+            field_dict["evidence_id"] = evidence_id
+        if detector is not UNSET:
+            field_dict["detector"] = detector
 
         return field_dict
 
@@ -51,10 +65,16 @@ class MemoryError_:
 
         retryable = d.pop("retryable")
 
+        evidence_id = d.pop("evidence_id", UNSET)
+
+        detector = d.pop("detector", UNSET)
+
         memory_error = cls(
             code=code,
             error=error,
             retryable=retryable,
+            evidence_id=evidence_id,
+            detector=detector,
         )
 
         memory_error.additional_properties = d

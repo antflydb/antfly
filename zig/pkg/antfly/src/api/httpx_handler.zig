@@ -1885,6 +1885,7 @@ pub const AntflyApiHandler = struct {
             try root_server.post(path, memory_handler);
             try root_server.put(path, memory_handler);
             try root_server.patch(path, memory_handler);
+            try root_server.delete(path, memory_handler);
         }
         if (include_contextual) {
             try self.registerContextualRoutes(root_server, include_probes);
@@ -2538,7 +2539,7 @@ pub const AntflyApiHandler = struct {
         module.memory.types.validateId(name) catch |err| return memoryFailure(ctx, err);
         var query_body: std.json.ObjectMap = .empty;
         if (ctx.request.method == .GET) {
-            inline for (.{ "cursor", "start", "subject", "predicate", "scope", "task", "environment", "kind", "relationship", "target_id", "missing_relationship" }) |field| if (try ctx.queryDecoded(field)) |decoded| {
+            inline for (.{ "lifecycle", "cursor", "start", "subject", "predicate", "scope", "task", "environment", "kind", "relationship", "target_id", "missing_relationship" }) |field| if (try ctx.queryDecoded(field)) |decoded| {
                 try query_body.put(a, field, .{ .string = decoded });
             };
             inline for (.{ "limit", "valid_at", "known_at", "token_budget" }) |field| if (ctx.query(field)) |v| {
@@ -2550,6 +2551,15 @@ pub const AntflyApiHandler = struct {
                 try query_body.put(a, field, .{ .bool = std.mem.eql(u8, v, "true") });
             };
         }
+        if (selected.action == .list and !selected.join) {
+            var fields = std.mem.tokenizeScalar(u8, ctx.request.uri.query orelse "", '&');
+            var count: usize = 0;
+            while (fields.next()) |pair| {
+                if (!query_body.contains(std.mem.sliceTo(pair, '='))) return memoryFailure(ctx, error.InvalidMemoryRequest);
+                count += 1;
+            }
+            if (count != query_body.count()) return memoryFailure(ctx, error.InvalidMemoryRequest);
+        }
         const body = if (create) |input| try std.json.Stringify.valueAlloc(a, input.config, .{}) else if (ctx.request.method == .GET) try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = query_body }, .{}) else raw_body;
         const body_value = switch (try parseJsonBody(std.json.Value, a, body, .{ .parse_numbers = false })) {
             .value => |value| value,
@@ -2557,17 +2567,30 @@ pub const AntflyApiHandler = struct {
         };
         const identifier = (try decodePathParamOrBadRequest(ctx, selected.id)) orelse return ctx.text("invalid memory id");
         defer ctx.allocator.free(identifier);
+        const join = if (selected.join) switch (try parseJsonBody(module.Join, a, body, .{})) {
+            .value => |value| value,
+            .invalid => |problem| return memoryInvalidJson(ctx, problem),
+        } else null;
         var response = try self.api_server.executeMemoryService(name, .{
             .branch = ctx.header("x-antfly-memory-branch") orelse "",
             .database = ctx.header("x-antfly-database") orelse "default",
             .namespace = ctx.header("x-antfly-namespace") orelse "public",
             .action = selected.action,
+            .delete_space = selected.delete_space,
             .id = identifier,
-            .body = body_value,
+            .body = if (join) |input| try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, input.claims, .{}), .{}) else body_value,
             .idempotency_key = ctx.header("idempotency-key") orelse "",
         }, identity, tableMutationContext(ctx, &identity));
         defer response.deinit(self.api_server.alloc);
         if (response.status == 503 or response.status == 429) try ctx.setHeader("Retry-After", "1");
+        if (response.status == 200) if (join) |input| {
+            var cancellation = requestCancellation(ctx);
+            var result = try self.api_server.handlePublicTableQueryWithContentTypeCancellation(input.table, try std.json.Stringify.valueAlloc(a, input.query, .{}), "application/json", identity, &cancellation);
+            defer result.deinit(self.api_server.alloc);
+            if (result.status != 200) return jsonResponse(ctx, result.status, result.body);
+            const joined = module.joinPages(a, response.body, result.body, input.graph) catch |err| return memoryFailure(ctx, err);
+            return jsonResponse(ctx, 200, joined);
+        };
         return jsonResponse(ctx, response.status, response.body);
     }
 
@@ -25439,6 +25462,21 @@ test "native memory HTTP and MCP share persistent storage and private provenance
     defer accepted.deinit();
     if (accepted.status.code != 200) std.debug.print("memory HTTP: {s}\n", .{accepted.body orelse ""});
     try std.testing.expectEqual(@as(u16, 200), accepted.status.code);
+    for ([_][]const u8{ "lifecycle=disputed", "typo=disputed", "lifecycle=active&lifecycle=disputed" }, 0..) |query, index| {
+        const list_url = try std.fmt.allocPrint(a, "{s}/memory/v1/spaces/team/memories?{s}", .{ base, query });
+        defer a.free(list_url);
+        var listed = try requestWithRetry(&client, threaded.io(), .GET, list_url, "", &.{}, 20);
+        defer listed.deinit();
+        try std.testing.expectEqual(@as(u16, if (index == 0) 200 else 400), listed.status.code);
+        try std.testing.expect(std.mem.indexOf(u8, listed.body.?, "Terraform") == null);
+    }
+    var screened = try requestWithRetry(&client, threaded.io(), .POST, url,
+        \\{"evidence":[{"id":"sensitive-note","source_id":"note","source_version":"1","text":"password=synthetic-fixture"}]}
+    , &.{ .{ "content-type", "application/json" }, .{ "idempotency-key", "reject-batch" } }, 20);
+    defer screened.deinit();
+    try std.testing.expectEqual(@as(u16, 400), screened.status.code);
+    try std.testing.expect(std.mem.indexOf(u8, screened.body.?, "sensitive-note") != null);
+    try std.testing.expect(std.mem.indexOf(u8, screened.body.?, "synthetic-fixture") == null);
     const feed_url = try std.fmt.allocPrint(a, "{s}/memory/v1/spaces/team/changes?start=beginning&limit=16", .{base});
     defer a.free(feed_url);
     var feed = try requestWithRetry(&client, threaded.io(), .GET, feed_url, "", &.{}, 20);
@@ -25852,7 +25890,7 @@ test "native memory catalog ownership denies generic and batched data admission"
     try std.testing.expectError(error.Forbidden, source.systemCatalog(a, .{}, .{ .resolve = .{ .table = "memory_team" } }));
     try std.testing.expectError(error.Forbidden, source.systemCatalog(a, .{}, .{ .resolve_many = .{ .targets = &.{.{ .table = "memory_team" }} } }));
     try std.testing.expectError(error.Forbidden, source.systemCatalog(a, .{}, .{ .query_definition = "memory_team" }));
-    try std.testing.expectError(error.Forbidden, source.systemCatalog(a, .{}, .{ .native_memory_create = .{ .mutation = .{ .action = .create, .kind = .table, .name = "memory_other" } } }));
+    try std.testing.expectError(error.Forbidden, source.systemCatalog(a, .{}, .{ .native_memory_table = .{ .mutation = .{ .action = .create, .kind = .table, .name = "memory_other" } } }));
     try std.testing.expectError(error.Forbidden, source.systemCatalog(a, .{}, .{ .mutate = .{ .mutation = .{ .action = .create, .kind = .table, .name = "memory_other", .native_service = .memory } } }));
     const native = try source.systemCatalog(a, .{ .native_service = .memory }, .{ .resolve = .{ .table = "memory_team" } });
     defer a.free(native);
