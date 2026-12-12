@@ -227,7 +227,10 @@ primary envelopes, each primary manifest and run, and the classified
 projection and vector artifacts, including committed WAL records named
 by authenticated controls. Backup inspection reports the HBC posting
 `AUTHORITY` marker under `projection_ciphers.cipher_free_controls` after
-verifying its MAC with the captured directory key. A listed cipher found
+verifying its MAC with the captured directory key. A native shard with a
+coordinator export receipt reports `export_receipt_verified` when that
+receipt has the expected format and accounts for the extra bytes in the
+verified shard tree. The receipt has no payload cipher. A listed cipher found
 in any checked component blocks retirement even when other artifacts remain
 unclassified. If the scan finds no listed cipher and some artifacts remain
 unclassified, the copy is unverified. The report includes

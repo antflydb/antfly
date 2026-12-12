@@ -3776,6 +3776,10 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 assert wrapping["ciphertext_size_bytes"] == exported.stat().st_size
                 assert wrapping["wrapping_key_id"] == "inspection"
                 (primary,) = inspection["source"]["native_primary_protection"]
+                assert (
+                    primary["export_receipt_verified"]
+                    == (archived.parent / "backup-seal-receipt.json").is_file()
+                ), inspection
                 assert wrapping["cipher"] == "aes256-gcm"
                 assert primary["group_id"] == shard["group_id"]
                 assert primary["wrapping_key_id"] == "journal"

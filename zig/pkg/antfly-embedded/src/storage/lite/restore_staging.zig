@@ -393,6 +393,7 @@ fn inspectAfb(allocator: Allocator, io: std.Io, input_path: []const u8, archive:
                     .indexes_json = manifest.indexes_json,
                     .native_primary_owner = expected_owner,
                     .native_group_id = shard.group_id,
+                    .native_verified_tree_bytes = shard.artifact_size_bytes,
                 });
             }
             if (native_owners) |*owners| {
@@ -448,7 +449,12 @@ fn preflightFileDigest(io: std.Io, source: std.Io.File, size: u64, options: pref
 pub const InspectionCatalogs = struct {
     native_primary_owner: ?[]const u8 = null,
     native_group_id: ?u64 = null,
-    native_snapshot: ?struct { root: []const u8, manifest: *const native_backup.Manifest } = null,
+    native_verified_tree_bytes: ?u64 = null,
+    native_snapshot: ?struct {
+        root: []const u8,
+        manifest: *const native_backup.Manifest,
+        manifest_bytes: u64,
+    } = null,
     indexes_json: []const u8 = "",
     replication_sources_json: []const u8 = "",
 };
@@ -520,7 +526,7 @@ pub const StoreInspection = struct {
         const primary = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ root, native_backup.primary_lsm_directory_name }, 0);
         defer a.free(primary);
         var native_catalogs = catalogs;
-        native_catalogs.native_snapshot = .{ .root = root, .manifest = manifest.value() };
+        native_catalogs.native_snapshot = .{ .root = root, .manifest = manifest.value(), .manifest_bytes = raw.len };
         try self.inspectNativePrimary(primary, manifest.value().primary.artifact_version, native_catalogs);
     }
 
@@ -588,10 +594,18 @@ pub const StoreInspection = struct {
                 try native_backup.inspectMountedProjectionCiphers(a, io, snapshot.root, snapshot.manifest, protection, self.options.cancellation)
             else
                 .{};
+            const export_receipt_verified = if (catalogs.native_snapshot) |snapshot|
+                if (catalogs.native_verified_tree_bytes) |tree_bytes|
+                    try native_backup.inspectExportReceipt(a, io, snapshot.root, snapshot.manifest, snapshot.manifest_bytes, tree_bytes)
+                else
+                    false
+            else
+                false;
             if (self.report.native_cipher_unclassified_artifacts) |*remaining| {
                 // The native shard manifest, envelope, and sealed LSM manifest
                 // accompany the run files just counted from the mounted cut.
-                const classified = ciphers.aes256_gcm_runs + ciphers.chacha20_poly1305_runs + projection_ciphers.total() + 3;
+                const classified = ciphers.aes256_gcm_runs + ciphers.chacha20_poly1305_runs + projection_ciphers.total() +
+                    3 + @as(u64, @intFromBool(export_receipt_verified));
                 remaining.* = std.math.sub(u64, remaining.*, classified) catch return error.InvalidNativeBackupManifest;
             }
             const key_id = try a.dupe(u8, view.key_id);
@@ -606,6 +620,7 @@ pub const StoreInspection = struct {
                 },
                 .checkpoint_ciphers = ciphers,
                 .projection_ciphers = projection_ciphers,
+                .export_receipt_verified = export_receipt_verified,
             });
         }
     }
@@ -2432,8 +2447,41 @@ test "backup preflight requires the trusted owner and key for a managed native p
     // Two sealed LSM manifests and at least one immutable text segment.
     try std.testing.expect(receipt.projection_ciphers.aes256_gcm_artifacts >= 3);
     try std.testing.expectEqual(receipt.projection_ciphers.total(), receipt.projection_ciphers.aes256_gcm_artifacts);
+    try std.testing.expect(!receipt.export_receipt_verified);
     try std.testing.expectEqual(@as(u64, 1), report.shards);
     try std.testing.expectEqual(@as(u64, 1), report.documents);
+
+    var bare = try backups_api.directoryArtifactIntegrityAllocCancellable(a, io, snapshot, .none);
+    defer bare.deinit(a);
+    const seal = @import("../db/native_backup_seal.zig");
+    const handle: seal.Handle = .{
+        .fence = .{
+            .transition_id = 1,
+            .attempt = 1,
+            .peer_group_id = 9,
+            .owner_group_id = 9,
+            .role = .backup_snapshot,
+            .namespace = .{ .table_id = 1, .shard_id = 9, .range_id = 1 },
+            .catalog_digest = @splat(2),
+        },
+        .digest = @splat(3),
+    };
+    const classified = 3 + receipt.projection_ciphers.total() + receipt.checkpoint_ciphers.aes256_gcm_runs;
+    for ([_]bool{ true, false }) |valid| {
+        try seal.recordExport(a, io, snapshot, handle, bare.size_bytes + @intFromBool(!valid));
+        var tree = try backups_api.directoryArtifactIntegrityAllocCancellable(a, io, snapshot, .none);
+        defer tree.deinit(a);
+        var export_report: preflight.Report = .{ .allocator = a, .native_cipher_unclassified_artifacts = classified + 1 };
+        defer export_report.deinit();
+        var export_stores = StoreInspection.init(a, io, stores.options, &export_report);
+        try export_stores.inspectNativeShard(snapshot, .{
+            .native_primary_owner = expected,
+            .native_group_id = 9,
+            .native_verified_tree_bytes = tree.size_bytes,
+        });
+        try std.testing.expectEqual(valid, export_report.native_primary_protection.items[0].export_receipt_verified);
+        try std.testing.expectEqual(@as(u64, @intFromBool(!valid)), export_report.native_cipher_unclassified_artifacts.?);
+    }
 }
 
 test "backup preflight rejects conflicting native primary owner bindings" {

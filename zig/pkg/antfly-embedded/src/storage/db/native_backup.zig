@@ -1666,6 +1666,32 @@ pub fn inspectMountedProjectionCiphers(alloc: Allocator, io: Io, root: []const u
     return result;
 }
 
+/// The caller has verified the archive's shard tree and byte count. Recognize
+/// the optional coordinator metadata only when it accounts for the difference
+/// between that count and the declared generation.
+pub fn inspectExportReceipt(alloc: Allocator, io: Io, root: []const u8, manifest: *const Manifest, manifest_bytes: u64, tree_bytes: u64) !bool {
+    const seal = @import("native_backup_seal.zig");
+    if (findArtifact(manifest, seal.export_receipt_name) != null) return false;
+    const dir = try std.Io.Dir.cwd().openDir(io, root, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    const file = dir.openFile(io, seal.export_receipt_name, .{ .follow_symlinks = false, .allow_directory = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer file.close(io);
+    const stat = try file.stat(io);
+    var buffer: [seal.max_export_receipt_bytes]u8 = undefined;
+    if (stat.kind != .file or stat.size > buffer.len) return false;
+    const encoded = buffer[0..@intCast(stat.size)];
+    if (try file.readPositionalAll(io, encoded, 0) != encoded.len) return error.SourceFileChanged;
+    const generation_bytes = try declaredGenerationBytes(manifest, manifest_bytes);
+    seal.validateExportEnvelope(alloc, encoded, generation_bytes, tree_bytes) catch |err| switch (err) {
+        error.BackupArtifactIntegrityMismatch => return false,
+        else => return err,
+    };
+    return true;
+}
+
 fn validateCompleteInventory(
     alloc: Allocator,
     io: Io,
@@ -1695,11 +1721,9 @@ fn validateCompleteInventory(
                     // above and every other undeclared file remains rejected.
                     const receipt_path = try std.fs.path.join(alloc, &.{ root, entry.path });
                     defer alloc.free(receipt_path);
-                    const receipt = try readFileAlloc(alloc, io, receipt_path, 4096);
+                    const receipt = try readFileAlloc(alloc, io, receipt_path, seal.max_export_receipt_bytes);
                     defer alloc.free(receipt);
-                    var generation_bytes = manifest_bytes;
-                    for (manifest.artifacts) |artifact|
-                        generation_bytes = try std.math.add(u64, generation_bytes, artifact.size_bytes);
+                    const generation_bytes = try declaredGenerationBytes(manifest, manifest_bytes);
                     const tree_bytes = try std.math.add(u64, generation_bytes, receipt.len);
                     try seal.validateExportEnvelope(alloc, receipt, generation_bytes, tree_bytes);
                     continue;
