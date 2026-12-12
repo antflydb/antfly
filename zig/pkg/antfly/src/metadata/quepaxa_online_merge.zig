@@ -27,6 +27,7 @@ const Allocator = std.mem.Allocator;
 const ApiHttpClient = @import("../api/http_client.zig").ApiHttpClient;
 const http = @import("antfly_local_sources").common_http_http_common;
 const api = @import("api.zig");
+const data_protocol = @import("../common/data_raft_protocol.zig");
 
 pub const Routes = driver.Routes;
 const work_routing = @import("../replication/shard_work_routing.zig");
@@ -298,19 +299,23 @@ fn findOwner(snapshot: *const api.AdminSnapshot, table_id: u64, group: u64, reta
     const incarnation = snapshot.status.metadata_incarnation orelse return error.MetadataSnapshotUnavailable;
     for (peers) |peer| {
         try context.ensureActive();
-        const placement: work_routing.Request = .{
+        var placement: work_routing.Request = .{
             .metadata_group = snapshot.status.metadata_group_id,
             .metadata_incarnation = incarnation,
             .table_id = table_id,
             .node = peer.placement.record.local_node_id,
             .placement_version = peer.placement.record.metadata_version,
             .retained_merge = retained_merge,
+            .minimum_decoder_version = if (peer.placement.peer_node_ids.len == 5) data_protocol.quepaxa_five_voter_merge_decoder_version else null,
         };
         const token = client.fetchShardWorkOwner(peer.endpoint, group, placement, context) catch |err| switch (@as(anyerror, err)) {
             error.Canceled, error.Cancelled, error.OutOfMemory, error.Forbidden, error.OnlineSourceScopeChanged => return err,
             else => continue,
         };
         if (token.node != peer.placement.record.local_node_id or token.group != group) return error.OnlineSourceScopeChanged;
+        // The capability constrains discovery. Fenced operations use the
+        // returned placement and token without extending their wire format.
+        placement.minimum_decoder_version = null;
         return .{ .uri = peer.endpoint, .work = .{ .placement = placement, .token = token.encode() } };
     }
     return error.GroupLeaderUnavailable;

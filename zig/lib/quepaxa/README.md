@@ -449,6 +449,14 @@ Upgraded owners check the five-voter merge capability across their group
 before admission. The merge process test cold-starts three of five data voters
 after cutover, drops the first successful donor-release reply, and verifies
 that the donor is retired and the merged rows remain readable.
+With upgraded metadata, worker discovery asks for the five-voter merge
+capability. The rolling data test verifies that a pending merge remains in
+prepare while one previous data executable is still serving. After all voters
+upgrade, the merge copies the write acknowledged during the upgrade.
+Set `ANTFLY_E2E_PREVIOUS_MERGE_DATA_BIN` to a stripped five-voter data binary
+from before merge support and select
+`test_five_voter_merge_waits_for_rolling_data_upgrade` in
+[the online merge recovery suite](../../e2e/antfly/test_online_merge_recovery.py).
 Five-voter live replacement requires three signed readiness receipts from the
 successor roster. The process test verifies that the drained voter loses work
 authority, checks the sealed predecessor archive, and recovers the activated

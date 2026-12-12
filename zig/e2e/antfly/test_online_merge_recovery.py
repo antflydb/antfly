@@ -22,12 +22,14 @@ case interrupts all advertised owner Raft links while leaving processes alive.
 """
 
 import json
+import os
 import subprocess
 import threading
 import time
 from collections import deque
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import quote
 
 import pytest
@@ -224,6 +226,9 @@ class OwnerLinkFault:
         self.failed_owner_responses = deque(maxlen=128)
         self.owner_progress = deque(maxlen=32)
         self.merge_progress = deque(maxlen=32)
+        self.merge_work_discoveries = deque(maxlen=64)
+        self.merge_admission_responses = deque(maxlen=32)
+        self.previous_data_nodes = set()
         self.owner_timings = {}
         self.status_delay_s = 0.0
 
@@ -248,6 +253,10 @@ class OwnerLinkFault:
     def observe_response(self, index, body, response):
         with self.lock:
             path = body.get("_fault_path", "")
+            if path.endswith("/quepaxa/work-owner") and body.get(
+                "minimum_decoder_version"
+            ):
+                self.merge_work_discoveries.append((index, path, response.status_code))
             if "/internal/" in path and hasattr(response, "elapsed"):
                 operation = body.get("operation", {})
                 label = path.rsplit("/", 1)[-1]
@@ -287,6 +296,12 @@ class OwnerLinkFault:
                 except ValueError:
                     pass
             operation = body.get("operation")
+            if (
+                path.endswith("/online-merge-io")
+                and isinstance(operation, dict)
+                and "admission" in operation
+            ):
+                self.merge_admission_responses.append((path, response.status_code))
             if (
                 response.status_code == 200
                 and path.endswith("/online-merge-io")
@@ -1104,6 +1119,16 @@ def owner_link_fault(request, monkeypatch):
     options = params.get("three_by_three_backup_cluster")
     data_voters = options.get("data_voters", 3) if isinstance(options, dict) else 3
     upstreams = [None] * (data_voters * (2 if proxy_raft else 1))
+    previous = None
+    if request.param == "rolling-release":
+        previous = os.environ.get("ANTFLY_E2E_PREVIOUS_MERGE_DATA_BIN")
+        if previous is None:
+            pytest.skip(
+                "set ANTFLY_E2E_PREVIOUS_MERGE_DATA_BIN to a stripped five-voter build before merge support"
+            )
+        previous = Path(previous).resolve()
+        assert previous.is_file(), previous
+        fault.previous_data_nodes.update(range(data_voters))
 
     def handler(index):
         is_owner = index < data_voters
@@ -1239,6 +1264,8 @@ def owner_link_fault(request, monkeypatch):
                 "--api-advertise-url",
                 urls[index],
             ]
+            if index in fault.previous_data_nodes:
+                result[0] = str(previous)
             if proxy_raft:
                 raft_index = index + data_voters
                 upstreams[raft_index] = (
@@ -1638,6 +1665,101 @@ def test_online_merge_recovers_cold_donor_after_cutover(
         after_accept=interrupt,
         offline_data_after_accept=tuple(range(restarted, data_voters)),
     )
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [backups._quepaxa_backend(test_id="quepaxa-five", data_voters=5)],
+    indirect=True,
+)
+@pytest.mark.parametrize("owner_link_fault", ["rolling-release"], indirect=True)
+def test_five_voter_merge_waits_for_rolling_data_upgrade(
+    faulted_merge_cluster, owner_link_fault
+):
+    cluster = faulted_merge_cluster
+    fault = owner_link_fault
+
+    def after_accept(cluster, table_id, donor, receiver, table_name, documents):
+        def transition():
+            for view in cluster.metadata_snapshots(request_timeout_s=3):
+                if view is None:
+                    continue
+                for record in view["merge_transitions"]:
+                    if (
+                        int(record["table_contract"]["table_id"]) == table_id
+                        and int(record["donor_group_id"]) == donor
+                        and int(record["receiver_group_id"]) == receiver
+                    ):
+                        return record
+            return None
+
+        def old_work_rejected():
+            with fault.lock:
+                return any(
+                    status == 400
+                    and path.endswith(f"/groups/{donor}/quepaxa/work-owner")
+                    for _, path, status in fault.merge_work_discoveries
+                )
+
+        def require_queued():
+            record = wait_until(transition, timeout_s=15, interval_s=0.25)
+            assert (
+                record and record["phase"] == "prepare" and record.get("online") is None
+            ), record
+
+        def upgrade(index):
+            process = cluster.data_procs[index]
+            process.kill()
+            process.wait(timeout=10)
+            fault.previous_data_nodes.remove(index)
+            cluster.restart_crashed_node(metadata=False, index=index)
+
+        assert wait_until(old_work_rejected, timeout_s=30, interval_s=0.1), (
+            cluster.debug_logs()
+        )
+        require_queued()
+        for index in range(4):
+            upgrade(index)
+            require_queued()
+
+        # Observe a new attempt after the fourth upgraded mount is ready.
+        with fault.lock:
+            fault.merge_work_discoveries.clear()
+            fault.merge_admission_responses.clear()
+
+        def last_previous_voter_blocks_admission():
+            with fault.lock:
+                return any(
+                    index == 4 and status == 400 and f"/groups/{donor}/" in path
+                    for index, path, status in fault.merge_work_discoveries
+                ) or any(
+                    status == 503 and f"/groups/{donor}/" in path
+                    for path, status in fault.merge_admission_responses
+                )
+
+        assert wait_until(
+            last_previous_voter_blocks_admission, timeout_s=30, interval_s=0.1
+        ), cluster.debug_logs()
+        during_upgrade = {
+            "0:during-upgrade": {"title": "acknowledged during the upgrade"}
+        }
+        with requests.Session() as session:
+            response = backups._batch_cluster_docs_when_writable(
+                cluster, session, table_name, inserts=during_upgrade
+            )
+        assert response is not None and response["inserted"] == 1, response
+        documents.update(during_upgrade)
+        require_queued()
+        upgrade(4)
+        assert wait_until(fault.observed, timeout_s=90, interval_s=0.1), (
+            cluster.debug_logs()
+        )
+        record = wait_until(transition, timeout_s=15, interval_s=0.25)
+        assert record and record["online"]["phase"] == "release", record
+        fault.heal()
+        return record["online"]
+
+    backups._exercise_online_document_merge(cluster, after_accept=after_accept)
 
 
 @pytest.mark.parametrize(

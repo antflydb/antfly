@@ -9712,6 +9712,9 @@ pub const DataServer = struct {
     pub fn resolveQuePaxaShardWork(ptr: *anyopaque, group: u64, request: @import("../replication/shard_work_routing.zig").Request, context: antfly.public_api.operation.RequestContext) !@import("quepaxa_table.zig").WorkToken.Encoded {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try context.ensureActive();
+        if (request.minimum_decoder_version) |required| {
+            if (required > @import("quepaxa_table.zig").decoder_version) return error.ApplicationDecoderUnavailable;
+        }
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
         const host = self.quepaxa_shards orelse return error.GroupLeaderUnavailable;

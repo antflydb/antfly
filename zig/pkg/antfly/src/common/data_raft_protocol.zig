@@ -83,6 +83,8 @@ pub const batch_split_finalize_ack_protocol_version: u16 = 80;
 pub const batch_split_cancel_protocol_version: u16 = 81;
 /// Version 82 qualifies the private split destination's typed apply results.
 pub const batch_split_destination_protocol_version: u16 = 82;
+/// QuePaxa peers can serve immutable artifacts from a five-voter donor.
+pub const quepaxa_five_voter_merge_decoder_version: u16 = 83;
 pub const batch_protocol_version: u16 = batch_split_destination_protocol_version;
 pub const maximum_decodable_batch_protocol_version: u16 = batch_protocol_version;
 pub const batch_split_origin_enrollment_protocol_version: u16 = 54;
