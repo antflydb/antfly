@@ -87,13 +87,17 @@ test("Embed ranks the sample by similarity and keeps its choices in the address"
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText('"embedding"');
   await expect(page).toHaveURL(/view=raw/);
 
-  // Opening the address again shows the request from the draft, and it runs when asked.
+  // Opening the address again shows the request from the draft kept for this
+  // connection and model, and sends nothing until the person runs it.
+  const sent = api.sent.length;
   await page.reload();
   await expect(content(page).getByRole("textbox", { name: "Query" })).not.toHaveValue("");
   await expect(content(page).getByRole("textbox", { name: "Document 6" })).not.toHaveValue("");
+  await page.waitForTimeout(400);
+  expect(api.sent).toHaveLength(sent);
   await content(page).getByRole("button", { name: "Embed documents" }).click();
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText('"embedding"');
-  expect(api.sent.length).toBeGreaterThan(1);
+  expect(api.sent.length).toBeGreaterThan(sent);
   await content(page).getByRole("radio", { name: "Table" }).click();
   await expect(content(page).getByRole("button", { name: "Copy documents" })).toBeVisible();
 

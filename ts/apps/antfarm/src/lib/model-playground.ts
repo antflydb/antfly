@@ -217,6 +217,50 @@ export function clearDraft(tool: ModelTool): void {
   }
 }
 
+/** The key of a draft entered for one connection. */
+function boundDraftKey(tool: ModelTool, connection: string): string {
+  return toolDraftKey(tool, `draft.${encodeURIComponent(connection)}`);
+}
+
+/**
+ * The draft of a page, when it was entered for the destination the page opens
+ * with: each connection keeps its own, and when the address names a model the
+ * draft must be for that model. A draft entered for another connection or
+ * model is not filled in.
+ */
+export function boundDraft<Form>(
+  tool: ModelTool,
+  connection: string,
+  model: string
+): Partial<Form> | null {
+  try {
+    const kept = JSON.parse(draftStore().getItem(boundDraftKey(tool, connection)) ?? "null");
+    if (!kept || typeof kept !== "object" || Array.isArray(kept)) return null;
+    if (model && (kept as { model?: unknown }).model !== model) return null;
+    return kept as Partial<Form>;
+  } catch {
+    return null;
+  }
+}
+
+/** Keeps the draft of a page for the connection it was entered for. */
+export function keepBoundDraft<Form>(tool: ModelTool, connection: string, form: Form): void {
+  try {
+    draftStore().setItem(boundDraftKey(tool, connection), JSON.stringify(form));
+  } catch {
+    // A browser that keeps nothing has no draft.
+  }
+}
+
+/** Lets the draft of a page for one connection go. */
+export function clearBoundDraft(tool: ModelTool, connection: string): void {
+  try {
+    draftStore().removeItem(boundDraftKey(tool, connection));
+  } catch {
+    // Nothing was kept.
+  }
+}
+
 // Connections and models.
 
 /** The connection every server has: its own inference server. */

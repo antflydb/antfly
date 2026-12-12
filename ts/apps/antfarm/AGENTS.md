@@ -69,7 +69,7 @@ is in `ANTFARM.md`; workspace conventions are in `ts/AGENTS.md`.
   `src/pages/graph-index/`). A table's explorers are the pages to copy from for a
   workbench that runs a model at the inference address: `src/lib/explorers.ts`,
   `src/hooks/use-explorers.ts`, `src/pages/explorers/`, with `useAddressForm` for a form
-  that follows the request in the address.
+  that follows the request in the address and sends it only when the person runs it.
 - A request goes through `@antfly/sdk`, or through `apiRequest` in
   `src/lib/api-request.ts` where the SDK has no method (secrets) or its method throws a
   refusal without its HTTP status (users). A refusal carries its HTTP status. A request a

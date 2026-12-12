@@ -1020,7 +1020,8 @@ export interface WorkbenchRun {
   how?: string;
   /**
    * The request the form holds now, as text. A workbench that runs without
-   * the button runs when this changes and nothing is needed.
+   * the button runs when this changes and nothing is needed, once the person
+   * has changed something on the page. The request it opens with is not run.
    */
   request?: string;
   /** True while the request runs. The button then reads "Cancel request". */
@@ -1119,6 +1120,9 @@ export interface WorkbenchPageProps {
 
 /** How long a workbench that runs as the person types waits after the last change. */
 const TYPING_PAUSE_MS = 400;
+
+/** Keys that move the focus or hold a modifier, and change nothing in a request. */
+const QUIET_KEYS = new Set(["Tab", "Shift", "Control", "Alt", "Meta", "Escape", "CapsLock"]);
 
 /**
  * True when the element with the focus keeps Cmd+Enter or Ctrl+Enter for
@@ -1287,17 +1291,33 @@ export function WorkbenchPage({
   }, []);
 
   // A workbench that runs without the button runs when its request changes
-  // and nothing is needed: at once for a field, after a pause for typing.
+  // and nothing is needed: at once for a field, after a pause for typing. It
+  // runs only once the person has changed something on the page in this
+  // visit. The request it opens with, from a link, a reload or the history,
+  // is never sent by opening the page.
   const automatic = on !== "button" && !replaced && !needs && !run.unavailableReason;
   const request = run.request;
-  const ran = useRef<string | undefined>(undefined);
+  const ran = useRef<string | undefined>(request);
+  const changed = useRef(false);
+  const [changes, setChanges] = useState(0);
+  const personChanged = () => {
+    if (changed.current) return;
+    changed.current = true;
+    setChanges((count) => count + 1);
+  };
   // A page that turns the button back on, and later runs without it again,
   // runs what the form holds at that moment.
+  const wasButton = useRef(on === "button");
   useEffect(() => {
-    if (on === "button") ran.current = undefined;
+    if (on === "button") wasButton.current = true;
+    else if (wasButton.current) {
+      wasButton.current = false;
+      ran.current = undefined;
+    }
   }, [on]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a first change by the person is a reason to look again
   useEffect(() => {
-    if (!automatic || request === undefined || ran.current === request) return;
+    if (!automatic || !changed.current || request === undefined || ran.current === request) return;
     const start = () => {
       ran.current = request;
       shortcut.current.onRun();
@@ -1308,7 +1328,7 @@ export function WorkbenchPage({
     }
     const timer = setTimeout(start, TYPING_PAUSE_MS);
     return () => clearTimeout(timer);
-  }, [automatic, on, request]);
+  }, [automatic, on, request, changes]);
 
   // A double click on the run button starts one run and does not stop it:
   // the second click of a double click (its `detail` counts the clicks) is
@@ -1436,6 +1456,7 @@ export function WorkbenchPage({
       ? {
           ...action,
           onSelect: () => {
+            personChanged();
             setResets((count) => count + 1);
             action.onSelect?.();
           },
@@ -1445,7 +1466,14 @@ export function WorkbenchPage({
   const [onlySample] = samples;
   const loadSample =
     samples.length === 0 ? null : samples.length === 1 && onlySample ? (
-      <Button type="button" variant="outline" onClick={onlySample.onSelect}>
+      <Button
+        type="button"
+        variant="outline"
+        onClick={() => {
+          personChanged();
+          onlySample.onSelect();
+        }}
+      >
         Load sample
       </Button>
     ) : (
@@ -1459,7 +1487,10 @@ export function WorkbenchPage({
           {samples.map((sample) => (
             <DropdownMenuItem
               key={sample.name}
-              onSelect={sample.onSelect}
+              onSelect={() => {
+                personChanged();
+                sample.onSelect();
+              }}
               className="flex-col items-start gap-0.5"
             >
               <span>{sample.name}</span>
@@ -1544,6 +1575,16 @@ export function WorkbenchPage({
       aria-label="Request"
       onSubmit={handleSubmit}
       onKeyDown={handleKeyDown}
+      // What the person does in the request, including in a menu or list of
+      // options it opens, is a change of theirs. Assistive technology may
+      // press a control with a click alone.
+      onPointerDownCapture={personChanged}
+      onClickCapture={personChanged}
+      onKeyDownCapture={(event) => {
+        if (!QUIET_KEYS.has(event.key)) personChanged();
+      }}
+      onInputCapture={personChanged}
+      onChangeCapture={personChanged}
       // The page says what is wrong with a field in its own words, at the field.
       noValidate
       className="flex min-w-0 flex-col items-start gap-6"

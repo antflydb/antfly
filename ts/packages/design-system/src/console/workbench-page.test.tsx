@@ -1257,6 +1257,9 @@ describe("WorkbenchPage frame", () => {
 describe("WorkbenchPage that runs without the button", () => {
   afterEach(() => vi.useRealTimers());
 
+  /** A change the person makes in the request, as typing in its field does. */
+  const change = () => fireEvent.input(screen.getByRole("textbox", { name: "Query" }));
+
   it("runs when a field changes, and shows a status line where the button would be", () => {
     const onRun = vi.fn();
     const auto = (request: string, needs?: string) =>
@@ -1270,6 +1273,7 @@ describe("WorkbenchPage that runs without the button", () => {
     expect(line).toHaveTextContent("Enter text to chunk.");
     expect(onRun).not.toHaveBeenCalled();
 
+    change();
     rerender(auto("size=200"));
     expect(onRun).toHaveBeenCalledTimes(1);
     expect(line).toHaveTextContent("This page runs when a field changes.");
@@ -1282,10 +1286,53 @@ describe("WorkbenchPage that runs without the button", () => {
     expect(line).toHaveTextContent("Running.");
   });
 
-  it("runs a request it opens with, so a link restores the experiment", () => {
+  it("never runs the request it opens with, from a link, a reload or the history", () => {
+    vi.useFakeTimers();
     const onRun = vi.fn();
-    render(page({ run: { on: "change", request: "size=200" }, onRun }));
+    const { rerender } = render(page({ run: { on: "change", request: "size=200" }, onRun }));
+    act(() => vi.advanceTimersByTime(1000));
+    expect(onRun).not.toHaveBeenCalled();
+    rerender(page({ run: { on: "typing", request: "size=200" }, onRun }));
+    act(() => vi.advanceTimersByTime(1000));
+    expect(onRun).not.toHaveBeenCalled();
+    // A change the page makes by itself, as a list that loads fills a field, does not run either.
+    rerender(page({ run: { on: "change", request: "size=200&model=first" }, onRun }));
+    act(() => vi.advanceTimersByTime(1000));
+    expect(onRun).not.toHaveBeenCalled();
+    // Moving the focus changes nothing.
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Query" }), { key: "Tab" });
+    rerender(page({ run: { on: "change", request: "size=300" }, onRun }));
+    act(() => vi.advanceTimersByTime(1000));
+    expect(onRun).not.toHaveBeenCalled();
+  });
+
+  it("starts running once the person changes something, in a field, a sample or a reset", () => {
+    const onRun = vi.fn();
+    const samples = [{ name: "short", onSelect: vi.fn() }];
+    const auto = (request: string) =>
+      page({
+        run: { on: "change", request },
+        onRun,
+        samples,
+        reset: { label: "Reset request", onSelect: vi.fn() },
+      });
+    const { rerender, unmount } = render(auto("a"));
+    fireEvent.click(screen.getByRole("button", { name: "Load sample" }));
+    rerender(auto("sample"));
     expect(onRun).toHaveBeenCalledTimes(1);
+    unmount();
+
+    const fresh = vi.fn();
+    const again = (request: string) =>
+      page({
+        run: { on: "change", request },
+        onRun: fresh,
+        reset: { label: "Reset request", onSelect: vi.fn() },
+      });
+    const second = render(again("a"));
+    fireEvent.click(screen.getByRole("button", { name: "Reset request" }));
+    second.rerender(again(""));
+    expect(fresh).toHaveBeenCalledTimes(1);
   });
 
   it("runs as the person types, once, after a short pause", () => {
@@ -1296,6 +1343,7 @@ describe("WorkbenchPage that runs without the button", () => {
     expect(document.querySelector('[data-slot="workbench-run"]')).toHaveTextContent(
       "This page runs as you type."
     );
+    change();
     rerender(typing("an"));
     rerender(typing("ant"));
     act(() => vi.advanceTimersByTime(300));
@@ -1367,6 +1415,8 @@ describe("WorkbenchPage that runs without the button", () => {
     const { rerender } = render(button());
     act(() => vi.advanceTimersByTime(500));
     expect(onRun).not.toHaveBeenCalled();
+    // The person turns on what makes the page run without the button.
+    change();
     rerender(typing());
     expect(screen.queryByRole("button", { name: "Run search" })).not.toBeInTheDocument();
     act(() => vi.advanceTimersByTime(500));
@@ -1376,6 +1426,15 @@ describe("WorkbenchPage that runs without the button", () => {
     rerender(typing());
     act(() => vi.advanceTimersByTime(500));
     expect(onRun).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not run when it switches from the button before the person has changed anything", () => {
+    vi.useFakeTimers();
+    const onRun = vi.fn();
+    const { rerender } = render(page({ run: { label: "Run search", request: "a" }, onRun }));
+    rerender(page({ run: { on: "typing", request: "a" }, onRun }));
+    act(() => vi.advanceTimersByTime(500));
+    expect(onRun).not.toHaveBeenCalled();
   });
 
   it("refuses a run button, another step, or no request", () => {

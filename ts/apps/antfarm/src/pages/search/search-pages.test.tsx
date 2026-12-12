@@ -1,7 +1,8 @@
 import { AntflyClient } from "@antfly/sdk";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { useNavigate } from "react-router-dom";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { renderConsole } from "@/test-support/console";
+import { renderConsole, testQueryClient } from "@/test-support/console";
 import { fakeTablesServer } from "@/test-support/fake-tables";
 import { SearchComponentPage } from "./SearchComponentPage";
 import { SearchPage } from "./SearchPage";
@@ -125,6 +126,28 @@ async function ready() {
   return screen.findByRole("button", { name: "Run search" });
 }
 
+/** Presses Run search once the page lets it be pressed. */
+async function runSearch() {
+  const run = (await ready()) as HTMLButtonElement;
+  await waitFor(() => expect(run.disabled).toBe(false));
+  fireEvent.click(run);
+}
+
+/** Waits a moment, long enough for a search the page sent by itself to arrive. */
+function moment() {
+  return new Promise((resolve) => setTimeout(resolve, 300));
+}
+
+/** A button that goes back in the history, as the browser's does. */
+function Back() {
+  const navigate = useNavigate();
+  return (
+    <button type="button" onClick={() => navigate(-1)}>
+      Go back
+    </button>
+  );
+}
+
 describe("Search", () => {
   it("says what running shows, then runs a full-text search and keeps it in the address", async () => {
     const server = fakeTablesServer({ docs: DOCS });
@@ -147,18 +170,23 @@ describe("Search", () => {
     await waitFor(() => expect(searches(server)).toHaveLength(2));
   });
 
-  it("restores the request from the address and runs it", async () => {
+  it("fills the request in from the address, and runs it only when asked", async () => {
     const server = fakeTablesServer({ docs: DOCS });
     const filter = JSON.stringify({ must: { conjuncts: [{ term: "river", field: "title" }] } });
-    renderConsole(
-      ROUTES,
-      `/tables/docs/search?q=cold&limit=1&fields=title&filter=${encodeURIComponent(filter)}&order=words:desc&trace=1&view=table`
-    );
-    await screen.findByRole("table", { name: "Results" });
+    const at = `/tables/docs/search?q=cold&limit=1&fields=title&filter=${encodeURIComponent(filter)}&order=words:desc&trace=1&view=table`;
+    renderConsole(ROUTES, at);
+    await ready();
     expect((screen.getByLabelText("Query") as HTMLInputElement).value).toBe("cold");
     expect((screen.getByLabelText("Limit") as HTMLInputElement).value).toBe("1");
     expect((screen.getByLabelText("Fields to return") as HTMLInputElement).value).toBe("title");
     expect((screen.getByLabelText("Term") as HTMLInputElement).value).toBe("river");
+    await moment();
+    expect(searches(server)).toHaveLength(0);
+    expect(screen.queryByRole("table", { name: "Results" })).toBeNull();
+
+    await runSearch();
+    await screen.findByRole("table", { name: "Results" });
+    expect(address()).toBe(at);
     expect(searches(server)).toEqual([
       {
         full_text_search: { query: "cold" },
@@ -174,6 +202,7 @@ describe("Search", () => {
   it("runs a semantic search over the vector index the address names, with no offset", async () => {
     const server = fakeTablesServer({ docs: DOCS });
     renderConsole(ROUTES, "/tables/docs/search?q=water&index=by_meaning&index=gone&offset=3");
+    await runSearch();
     await screen.findByRole("list", { name: "Results" });
     expect(searches(server)).toEqual([
       { semantic_search: "water", indexes: ["by_meaning"], limit: 10 },
@@ -330,6 +359,7 @@ describe("Search", () => {
   it("says a search matched nothing", async () => {
     fakeTablesServer({ docs: { ...DOCS, documents: [] } });
     renderConsole(ROUTES, "/tables/docs/search?q=nothing");
+    await runSearch();
     expect(await screen.findByText("No documents match this search.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Copy results" })).toBeNull();
   });
@@ -343,6 +373,7 @@ describe("Search", () => {
         : undefined
     );
     renderConsole(ROUTES, "/tables/docs/search?q=river&order=title:desc");
+    await runSearch();
     expect(await screen.findByText("Unable to run this search")).toBeTruthy();
     expect(
       screen.getByText(
@@ -398,6 +429,7 @@ describe("Search", () => {
   it("keeps the request when the view changes, and names the view in the address", async () => {
     fakeTablesServer({ docs: DOCS });
     renderConsole(ROUTES, "/tables/docs/search?q=river");
+    await runSearch();
     await screen.findByRole("list", { name: "Results" });
     fireEvent.click(screen.getByRole("radio", { name: "Raw" }));
     const request = await screen.findByRole("group", { name: "Request" });
@@ -528,6 +560,7 @@ describe("Search", () => {
     URL.revokeObjectURL = () => {};
     const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
     renderConsole(ROUTES, "/tables/docs/search?q=water&index=by_meaning");
+    await runSearch();
     await screen.findByRole("list", { name: "Results" });
     expect(screen.getByText("Documents")).toBeTruthy();
     expect(screen.getByText("2 of 2")).toBeTruthy();
@@ -547,6 +580,7 @@ describe("Search", () => {
   it("keeps the fields chosen and the order across runs", async () => {
     fakeTablesServer({ docs: DOCS });
     renderConsole(ROUTES, "/tables/docs/search?q=river");
+    await runSearch();
     await screen.findByRole("list", { name: "Results" });
     expect(screen.getByRole("combobox", { name: "Sort results by" }).textContent).toContain(
       "Relevance"
@@ -597,6 +631,7 @@ describe("Search", () => {
   it("shows the trace under the documents", async () => {
     fakeTablesServer({ docs: DOCS });
     renderConsole(ROUTES, "/tables/docs/search?q=river&trace=1");
+    await runSearch();
     await screen.findByRole("list", { name: "Results" });
     expect(
       screen.getByRole("checkbox", { name: "Include a trace of how the search was run" })
@@ -607,11 +642,54 @@ describe("Search", () => {
   it("resets the request to an empty form", async () => {
     fakeTablesServer({ docs: DOCS });
     renderConsole(ROUTES, "/tables/docs/search?q=river");
+    await runSearch();
     await screen.findByRole("list", { name: "Results" });
     fireEvent.click(screen.getByRole("button", { name: "Reset request" }));
     await waitFor(() => expect(address()).toBe("/tables/docs/search"));
     expect((screen.getByLabelText("Query") as HTMLInputElement).value).toBe("");
     expect(screen.getByText("Run the search to see the documents it matches.")).toBeTruthy();
+  });
+
+  it("fills an earlier request in when the history goes back to it, and runs it only when asked", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    // A result nothing shows is let go at once, so a search the page runs is sent.
+    const client = testQueryClient();
+    client.setDefaultOptions({
+      queries: { ...client.getDefaultOptions().queries, gcTime: 0 },
+    });
+    renderConsole(
+      {
+        "/tables/:tableName/search": (
+          <>
+            <SearchPage />
+            <Back />
+          </>
+        ),
+      },
+      "/tables/docs/search",
+      client
+    );
+    await ready();
+    fireEvent.change(screen.getByLabelText("Query"), { target: { value: "river" } });
+    await runSearch();
+    await waitFor(() => expect(searches(server)).toHaveLength(1));
+    fireEvent.change(screen.getByLabelText("Query"), { target: { value: "hill" } });
+    await runSearch();
+    await waitFor(() => expect(searches(server)).toHaveLength(2));
+    expect(address()).toBe("/tables/docs/search?q=hill");
+
+    fireEvent.click(screen.getByRole("button", { name: "Go back" }));
+    await waitFor(() => expect(address()).toBe("/tables/docs/search?q=river"));
+    await waitFor(() =>
+      expect((screen.getByLabelText("Query") as HTMLInputElement).value).toBe("river")
+    );
+    await moment();
+    expect(searches(server)).toHaveLength(2);
+
+    await runSearch();
+    await waitFor(() => expect(searches(server)).toHaveLength(3));
+    expect(searches(server)[2]).toEqual({ full_text_search: { query: "river" }, limit: 10 });
+    expect(address()).toBe("/tables/docs/search?q=river");
   });
 
   it("offers a retry when the table's indexes cannot be loaded", async () => {
@@ -726,6 +804,11 @@ describe("Search component", () => {
       ROUTES,
       `/tables/docs/search/component?component=${encodeURIComponent(JSON.stringify({ searchFields: "title" }))}`
     );
+    // A link fills the form in, and the preview is built once the person changes something.
+    await screen.findByRole("heading", { level: 1, name: "Search component" });
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(part("Antfly")).toBeNull();
+    fireEvent.click(screen.getByLabelText("Show facets"));
     // The address takes the whole component the form builds from it.
     await waitFor(() => expect(address()).toContain("showFacets"));
     const query = await screen.findByLabelText("Preview query");
@@ -758,6 +841,9 @@ describe("Search component", () => {
       ROUTES,
       `/tables/docs/search/component?component=${encodeURIComponent(component)}`
     );
+    fireEvent.change(await screen.findByLabelText("Search fields"), {
+      target: { value: "title, words" },
+    });
     await waitFor(() => expect(part("Antfly")).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: "Reset component" }));
     await waitFor(() => expect(address()).toBe("/tables/docs/search/component"));
@@ -777,10 +863,17 @@ describe("Search component", () => {
       ROUTES,
       `/tables/docs/search/component?component=${encodeURIComponent(component)}&view=code`
     );
+    // The form is filled in from the address, and nothing is built until the person changes something.
+    await waitFor(() =>
+      expect((screen.getByLabelText("Result limit") as HTMLInputElement).value).toBe("7")
+    );
+    expect(screen.getByText("A semantic search has no pages.")).toBeTruthy();
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(screen.queryByRole("group", { name: "React code" })).toBeNull();
+    fireEvent.change(screen.getByLabelText("Result limit"), { target: { value: "8" } });
     const code = await screen.findByRole("group", { name: "React code" });
     expect(code.textContent).toContain('semanticIndexes={["by_meaning"]}');
-    expect((screen.getByLabelText("Result limit") as HTMLInputElement).value).toBe("7");
-    expect(screen.getByText("A semantic search has no pages.")).toBeTruthy();
+    expect(code.textContent).toContain("limit={8}");
   });
 
   it("says a table has no vector index for a semantic component", async () => {

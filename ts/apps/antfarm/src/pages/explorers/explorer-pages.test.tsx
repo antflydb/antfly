@@ -68,6 +68,18 @@ function address(): string {
   return screen.getByTestId("address").textContent ?? "";
 }
 
+/** Presses a run button once the page lets it be pressed. */
+async function press(name: string) {
+  const button = (await screen.findByRole("button", { name })) as HTMLButtonElement;
+  await waitFor(() => expect(button.disabled).toBe(false));
+  fireEvent.click(button);
+}
+
+/** Waits a moment, long enough for a request the page sent by itself to arrive. */
+function moment() {
+  return new Promise((resolve) => setTimeout(resolve, 300));
+}
+
 /** A server of one table, whose models answer from `inference`. */
 function server(
   table: FakeTable = DOCS,
@@ -137,6 +149,7 @@ describe("Embedding explorer", () => {
   it("shows each score as a bar with its number, and the facts of what ran", async () => {
     server();
     renderConsole(ROUTES, "/tables/docs/explore/embeddings?q=insects&index=by_meaning&limit=10");
+    await press("Run search");
     const table = await screen.findByRole("table", { name: "Documents nearest the query" });
     const bars = within(table).getAllByRole("progressbar");
     expect(bars).toHaveLength(2);
@@ -152,6 +165,7 @@ describe("Embedding explorer", () => {
   it("shows each document's raw scores when asked, without a run", async () => {
     const { fake } = server();
     renderConsole(ROUTES, "/tables/docs/explore/embeddings?q=insects&index=by_meaning&limit=10");
+    await press("Run search");
     await screen.findByRole("table", { name: "Documents nearest the query" });
     const sent = fake.sent("POST", "/db/v1/tables/docs/query").length;
     expect(screen.queryByRole("group", { name: "Raw scores of doc-0" })).toBeNull();
@@ -165,6 +179,7 @@ describe("Embedding explorer", () => {
   it("shows the request and the response as Raw, and keeps the view in the address", async () => {
     server();
     renderConsole(ROUTES, "/tables/docs/explore/embeddings?q=insects&index=by_meaning&limit=10");
+    await press("Run search");
     await screen.findByRole("table", { name: "Documents nearest the query" });
     expect(screen.getByRole("button", { name: "Copy documents" })).toBeTruthy();
     fireEvent.click(screen.getByRole("radio", { name: "Raw" }));
@@ -194,13 +209,30 @@ describe("Embedding explorer", () => {
         : undefined
     );
     renderConsole(ROUTES, "/tables/docs/explore/embeddings?q=insects&index=by_meaning&limit=10");
+    await press("Run search");
     expect(await screen.findByText("Unable to run this search")).toBeTruthy();
     expect(screen.getByText(/still building/)).toBeTruthy();
+  });
+
+  it("fills the request in from the address, and runs it only when asked", async () => {
+    const { fake } = server();
+    renderConsole(ROUTES, "/tables/docs/explore/embeddings?q=insects&index=by_meaning&limit=10");
+    await waitFor(() =>
+      expect((screen.getByLabelText("Query") as HTMLInputElement).value).toBe("insects")
+    );
+    await moment();
+    expect(fake.sent("POST", "/db/v1/tables/docs/query")).toHaveLength(0);
+    expect(screen.queryByRole("table", { name: "Documents nearest the query" })).toBeNull();
+    await press("Run search");
+    await screen.findByRole("table", { name: "Documents nearest the query" });
+    expect(fake.sent("POST", "/db/v1/tables/docs/query")).toHaveLength(1);
+    expect(address()).toBe("/tables/docs/explore/embeddings?q=insects&index=by_meaning&limit=10");
   });
 
   it("empties the form and the address on Reset request", async () => {
     server();
     renderConsole(ROUTES, "/tables/docs/explore/embeddings?q=insects&index=by_meaning&limit=10");
+    await press("Run search");
     await screen.findByRole("table");
     fireEvent.click(screen.getByRole("button", { name: "Reset request" }));
     await waitFor(() => expect(address()).toBe("/tables/docs/explore/embeddings"));
@@ -273,6 +305,8 @@ describe("Reranking explorer", () => {
       ROUTES,
       "/tables/docs/explore/reranking?q=honey&model=mock-rerank&limit=10&step=rerank&view=table"
     );
+    await press("Search documents");
+    await press("Rerank results");
     const table = await screen.findByRole("table", { name: "Reranked documents" });
     const rows = within(table).getAllByRole("row");
     expect(rows[1]?.textContent).toContain("Up 1");
@@ -290,6 +324,7 @@ describe("Reranking explorer", () => {
   it("asks for the search again when its fields changed after it ran", async () => {
     server();
     renderConsole(ROUTES, "/tables/docs/explore/reranking?q=honey&model=mock-rerank&limit=10");
+    await press("Search documents");
     await screen.findByRole("region", { name: "Search order" });
     fireEvent.change(screen.getByRole("textbox", { name: "Query" }), {
       target: { value: "nests" },
@@ -304,6 +339,7 @@ describe("Reranking explorer", () => {
     models.reranker = [];
     server({ ...DOCS, indexes: { full_text_index_v0: { type: "full_text" } } });
     renderConsole(ROUTES, "/tables/docs/explore/reranking?q=honey&limit=10");
+    await press("Search documents");
     await screen.findByRole("region", { name: "Search order" });
     expect(screen.getByText("Choose a reranking model.")).toBeTruthy();
     expect(screen.getByText(/lists no reranking model/)).toBeTruthy();
@@ -319,6 +355,8 @@ describe("Reranking explorer", () => {
       ROUTES,
       "/tables/docs/explore/reranking?q=honey&model=mock-rerank&limit=10&step=rerank"
     );
+    await press("Search documents");
+    await press("Rerank results");
     expect(await screen.findByText("Unable to rerank these results")).toBeTruthy();
     expect(screen.getByText(/public inference is turned off/)).toBeTruthy();
     expect(screen.getByText(/public_inference\.enabled/)).toBeTruthy();
@@ -332,8 +370,34 @@ describe("Reranking explorer", () => {
       ROUTES,
       "/tables/docs/explore/reranking?q=honey&model=mock-rerank&limit=10&step=rerank"
     );
+    await press("Search documents");
     expect(await screen.findAllByText("The search found no documents to rerank.")).toBeTruthy();
     expect(asked).toHaveLength(0);
+  });
+
+  it("fills both steps in from the address, and runs neither until asked", async () => {
+    const { fake, asked } = server();
+    renderConsole(
+      ROUTES,
+      "/tables/docs/explore/reranking?q=honey&model=mock-rerank&limit=10&field=body&step=rerank"
+    );
+    await waitFor(() =>
+      expect((screen.getByRole("textbox", { name: "Query" }) as HTMLInputElement).value).toBe(
+        "honey"
+      )
+    );
+    await moment();
+    expect(fake.sent("POST", "/db/v1/tables/docs/query")).toHaveLength(0);
+    expect(asked).toHaveLength(0);
+    expect(screen.queryByRole("region", { name: "Search order" })).toBeNull();
+    await press("Search documents");
+    await screen.findByRole("region", { name: "Search order" });
+    expect(fake.sent("POST", "/db/v1/tables/docs/query")).toHaveLength(1);
+    expect(asked).toHaveLength(0);
+    await press("Rerank results");
+    await screen.findByRole("region", { name: "Reranked order" });
+    expect(asked).toHaveLength(1);
+    expect(asked[0]?.body.query).toBe("honey");
   });
 });
 
@@ -439,6 +503,7 @@ describe("Chunking explorer", () => {
   it("loads a found document's text into the form to change it", async () => {
     server();
     renderConsole(ROUTES, "/tables/docs/explore/chunking?q=insects&documents=2&model=fixed");
+    await press("Find documents");
     fireEvent.click(await screen.findByRole("button", { name: "Edit the text of doc-1" }));
     expect((screen.getByRole("textbox", { name: "Text" }) as HTMLTextAreaElement).value).toBe(
       "Bees make honey.\n\nBees"
@@ -470,6 +535,8 @@ describe("Chunking explorer", () => {
       ROUTES,
       "/tables/docs/explore/chunking?q=insects&documents=1&model=fixed&target=500&overlap=50&separator=paragraph&chunks=50&step=chunk&pick=doc-0"
     );
+    await press("Find documents");
+    await press("Chunk documents");
     await waitFor(() =>
       expect(document.querySelector("mark")?.textContent).toBe("chunk 1Ants buil")
     );
@@ -509,6 +576,8 @@ describe("Chunking explorer", () => {
       ROUTES,
       "/tables/docs/explore/chunking?q=insects&documents=1&model=fixed&step=chunk&pick=doc-0"
     );
+    await press("Find documents");
+    await press("Chunk documents");
     expect(await screen.findByText("Unable to chunk these documents")).toBeTruthy();
     expect(screen.getByText(/target_tokens too small/)).toBeTruthy();
     expect(screen.getByRole("list", { name: "Documents found" })).toBeTruthy();

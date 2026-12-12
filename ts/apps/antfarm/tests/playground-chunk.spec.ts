@@ -73,14 +73,18 @@ test("Chunk text cuts a sample with the fixed chunker and keeps its settings in 
   );
   await expect(page).toHaveURL(/view=raw/);
 
-  // Opening the address again shows the text from the draft, and it runs when asked.
+  // Opening the address again shows the text from the draft kept for this
+  // connection and model, and sends nothing until the person runs it.
+  const sent = api.sent.length;
   await page.reload();
   await expect(content(page).getByRole("textbox", { name: "Text" })).not.toHaveValue("");
+  await page.waitForTimeout(400);
+  expect(api.sent).toHaveLength(sent);
   await content(page).getByRole("button", { name: "Chunk text" }).click();
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText(
     '"start_char"'
   );
-  expect(api.sent.length).toBeGreaterThan(1);
+  expect(api.sent.length).toBeGreaterThan(sent);
   await content(page).getByRole("radio", { name: "Text" }).click();
   await expect(content(page).getByRole("button", { name: "Copy chunks" })).toBeVisible();
 
@@ -203,8 +207,11 @@ test("Chunk text keeps a long text as a draft in the browser, and none of it in 
   expect(page.url()).not.toContain("aaa");
   expect(new URL(page.url()).searchParams.has("text-length")).toBe(false);
 
+  const sent = api.sent.length;
   await page.reload();
   await expect(content(page).getByRole("textbox", { name: "Text" })).toHaveValue(long);
+  await page.waitForTimeout(400);
+  expect(api.sent).toHaveLength(sent);
   await content(page).getByRole("button", { name: "Chunk text" }).click();
   await expect(
     content(page).getByRole("list", { name: "Chunks of the text" }).getByRole("listitem")

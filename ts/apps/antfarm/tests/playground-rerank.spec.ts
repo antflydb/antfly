@@ -65,13 +65,16 @@ test("Rerank scores the sample against its query and keeps its choices in the ad
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText('"score"');
   await expect(page).toHaveURL(/view=raw/);
 
-  // Opening the address again shows the request from the draft, and it runs when asked.
+  // Opening the address again shows the request from the draft kept for this
+  // connection and model, and sends nothing until the person runs it.
   await page.reload();
   await expect(content(page).getByRole("textbox", { name: "Query" })).not.toHaveValue("");
   await expect(content(page).getByRole("textbox", { name: "Document 6" })).not.toHaveValue("");
+  await page.waitForTimeout(400);
+  expect(api.sent).toHaveLength(1);
   await content(page).getByRole("button", { name: "Rerank documents" }).click();
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText('"score"');
-  expect(api.sent.length).toBeGreaterThan(1);
+  expect(api.sent).toHaveLength(2);
   await content(page).getByRole("radio", { name: "Table" }).click();
   await expect(content(page).getByRole("button", { name: "Copy documents" })).toBeVisible();
 
@@ -159,6 +162,39 @@ test("Rerank runs on the connection and model the address names", async ({ page 
   await expect(
     content(page).getByRole("table", { name: "Documents in the model's order" })
   ).toHaveCount(0);
+  expect(api.errors).toEqual([]);
+});
+
+test("Rerank fills in a draft only for the connection and model it was entered for", async ({
+  page,
+}) => {
+  const api = await installPlaygroundApi(page, {
+    models: { rerankers },
+    lab: { rerankers: [{ name: "lab-rerank", inputs: ["text"] }] },
+    operations: { rerank: (body, route) => route.fulfill({ json: scoreInReverse(body) }) },
+  });
+  await page.goto("/playground/rerank?model=mock-rerank&connection=local-inference");
+  await fillRequest(page, "plants", ["leaves"]);
+
+  // An address that names another connection opens without the draft, and sends nothing.
+  await page.goto("/playground/rerank?model=lab-rerank&connection=lab");
+  await expect(content(page).getByRole("combobox", { name: "Connection" })).toContainText("Lab");
+  await expect(content(page).getByRole("textbox", { name: "Document 1" })).toHaveValue("");
+  await expect(content(page).getByRole("textbox", { name: "Query" })).toHaveValue("");
+
+  // The address of the connection and model it was entered for fills it in, and runs nothing until asked.
+  await page.goto("/playground/rerank?model=mock-rerank&connection=local-inference");
+  await expect(content(page).getByRole("textbox", { name: "Document 1" })).toHaveValue("leaves");
+  await expect(content(page).getByRole("textbox", { name: "Query" })).toHaveValue("plants");
+  await page.waitForTimeout(400);
+  expect(api.sent).toEqual([]);
+  await content(page).getByRole("button", { name: "Rerank documents" }).click();
+  await expect(
+    content(page).getByRole("table", { name: "Documents in the model's order" }).getByRole("row")
+  ).toHaveCount(2);
+  expect(api.sent.map((sent) => [sent.connection, sent.body.model])).toEqual([
+    ["local-inference", "mock-rerank"],
+  ]);
   expect(api.errors).toEqual([]);
 });
 

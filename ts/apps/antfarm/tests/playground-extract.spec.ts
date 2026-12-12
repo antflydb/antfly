@@ -116,12 +116,16 @@ test("Extract marks the entities of a sample, filters them without a run, and ke
   await content(page).getByRole("radio", { name: "Raw" }).click();
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText('"label"');
 
-  // Opening the address again shows the text from the draft, and it runs when asked.
+  // Opening the address again shows the text from the draft kept for this
+  // connection and model, and sends nothing until the person runs it.
+  const sent = api.sent.length;
   await page.reload();
   await expect(content(page).getByRole("textbox", { name: "Text" })).toHaveValue(/Cupertino/);
+  await page.waitForTimeout(400);
+  expect(api.sent).toHaveLength(sent);
   await content(page).getByRole("button", { name: "Extract entities" }).click();
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText('"label"');
-  expect(api.sent.length).toBeGreaterThan(1);
+  expect(api.sent.length).toBeGreaterThan(sent);
 
   // A label is added and removed with the keyboard and buttons.
   await content(page).getByRole("textbox", { name: "New label" }).fill("Event");

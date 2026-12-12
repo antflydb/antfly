@@ -2,7 +2,7 @@ import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetDraftsForTest } from "@/lib/drafts";
-import { keepDraft, type ModelTool } from "@/lib/model-playground";
+import { keepBoundDraft, type ModelTool } from "@/lib/model-playground";
 import { defaultChunkForm } from "@/lib/playground/chunk";
 import { defaultEmbedForm, embedDocument } from "@/lib/playground/embed";
 import { defaultExtractForm, EXTRACT_SAMPLES, withSample } from "@/lib/playground/extract";
@@ -86,6 +86,8 @@ const ROUTES: Record<string, ReactNode> = {
 };
 
 const SECRET = "marker-playground-secret";
+/** The inference connection the pages use. */
+const CONNECTION = "local-inference";
 
 function address(): string {
   return screen.getByTestId("address").textContent ?? "";
@@ -210,7 +212,7 @@ const PAGES: TextPage[] = [
 describe.each(PAGES)("$name playground", (page) => {
   it("runs the text of the form, and the address after the run holds none of it", async () => {
     const { requests } = inference();
-    keepDraft(page.tool, page.draft());
+    keepBoundDraft(page.tool, CONNECTION, page.draft());
     renderConsole(ROUTES, page.path);
     const run = await screen.findByRole("button", { name: new RegExp(`^${page.run}`) });
     await waitFor(() => expect((run as HTMLButtonElement).disabled).toBe(false));
@@ -232,6 +234,61 @@ describe.each(PAGES)("$name playground", (page) => {
     expect(fieldValues()).not.toContain(SECRET);
     expect(requests.filter((request) => request.method === "POST")).toHaveLength(0);
   });
+
+  it("fills in the draft kept for the connection in use", async () => {
+    inference();
+    keepBoundDraft(page.tool, CONNECTION, page.draft());
+    renderConsole(ROUTES, page.path);
+    await screen.findByRole("button", { name: new RegExp(`^${page.run}`) });
+    await waitFor(() => expect(fieldValues()).toContain(SECRET));
+  });
+
+  it("does not fill in a draft kept for another connection", async () => {
+    inference();
+    keepBoundDraft(page.tool, "other-inference", page.draft());
+    renderConsole(ROUTES, page.path);
+    await screen.findByRole("button", { name: new RegExp(`^${page.run}`) });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(fieldValues()).not.toContain(SECRET);
+  });
+});
+
+describe("Rerank playground draft and address", () => {
+  const draft = () => ({
+    ...defaultRerankForm(),
+    model: "mock-rerank",
+    query: "plants",
+    documents: [rerankDocument(`${SECRET} document`)],
+  });
+
+  it("does not fill in a draft kept for another model than the address names", async () => {
+    inference();
+    keepBoundDraft("rerank", CONNECTION, draft());
+    renderConsole(
+      ROUTES,
+      `/playground/rerank?q=plants&model=other-rerank&connection=${CONNECTION}`
+    );
+    await screen.findByRole("button", { name: /^Rerank documents/ });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(fieldValues()).not.toContain(SECRET);
+  });
+
+  it("fills in the draft for the connection and model the address names, and runs nothing until asked", async () => {
+    const { requests } = inference();
+    keepBoundDraft("rerank", CONNECTION, draft());
+    renderConsole(ROUTES, `/playground/rerank?q=plants&model=mock-rerank&connection=${CONNECTION}`);
+    const run = await screen.findByRole("button", { name: /^Rerank documents/ });
+    await waitFor(() => expect(fieldValues()).toContain(SECRET));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(requests.filter((request) => request.method === "POST")).toHaveLength(0);
+    await waitFor(() => expect((run as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(run);
+    await waitFor(() =>
+      expect(requests.some((request) => request.path === "/ai/v1/rerank")).toBe(true)
+    );
+    const sent = requests.find((request) => request.path === "/ai/v1/rerank");
+    expect(JSON.stringify(sent?.body)).toContain(SECRET);
+  });
 });
 
 describe("Read image playground", () => {
@@ -242,5 +299,11 @@ describe("Read image playground", () => {
     await waitFor(() => expect(address()).not.toContain(SECRET));
     expect(address()).toContain("max=32");
     expect(fieldValues()).not.toContain(SECRET);
+  });
+
+  it("says the address holds the settings of a read before anything is run", async () => {
+    stubApi(() => undefined);
+    renderConsole(ROUTES, "/playground/read?max=32&images=2&model=mock-reader");
+    expect(await screen.findByText(/holds the settings of a read of 2 images/)).toBeTruthy();
   });
 });

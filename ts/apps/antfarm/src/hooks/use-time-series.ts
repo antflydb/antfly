@@ -47,6 +47,9 @@ export function useTimeSeries(
     enabled: table !== "" && request !== null,
     // A query answers once. It is asked again when it is run again, or by the refresh.
     staleTime: Number.POSITIVE_INFINITY,
+    // A result no page shows is let go, so a request the person runs again
+    // after the history returns to it is asked again.
+    gcTime: 0,
     retry: false,
     refetchInterval: refresh && request !== null ? REFRESH_EVERY : false,
   });

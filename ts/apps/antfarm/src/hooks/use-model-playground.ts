@@ -14,13 +14,13 @@ import { useInferenceConnection } from "@/hooks/use-api-connection";
 import { useConnectedModels, useSelectedInferenceModels } from "@/hooks/use-connections";
 import type { ApiConnection } from "@/lib/api-request";
 import {
+  boundDraft,
   CONNECTION_PARAM,
-  clearDraft,
-  keepDraft,
+  clearBoundDraft,
+  keepBoundDraft,
   MODEL_PARAM,
   type ModelTool,
   modelsTaking,
-  readDraft,
   toolConnections,
   toolQueryKey,
 } from "@/lib/model-playground";
@@ -105,9 +105,11 @@ export interface ToolFormBase {
 /**
  * The form of a page. The address holds the choices of the request that was
  * run, never its texts, and the form follows it, as an explorer's does. The
- * page starts from the draft this browser kept, with the choices the address
- * holds, and a `model` in the address is chosen. What is filled in is kept as
- * the draft. "Reset request" lets the draft go.
+ * page starts from the draft this browser kept, when it was entered for the
+ * same connection and the model the address names, with the choices the
+ * address holds, and a `model` in the address is chosen. Nothing runs until
+ * the person runs it. What is filled in is kept as the draft. "Reset request"
+ * lets the draft go.
  */
 export function useToolForm<Form extends ToolFormBase>({
   tool,
@@ -140,11 +142,13 @@ export function useToolForm<Form extends ToolFormBase>({
   const [params] = useSearchParams();
   const { inferenceConnectionId } = useApiConfig();
   const named = params.get(MODEL_PARAM) ?? "";
+  // The connection the page opens with: the one the address names, or the one in use.
+  const destination = params.get(CONNECTION_PARAM) ?? inferenceConnectionId;
   const start = useCallback((): Form => {
-    const kept = draft ? readDraft<Form>(tool) : null;
+    const kept = draft ? boundDraft<Form>(tool, destination, named) : null;
     const form = { ...initial(), ...(kept ?? {}) } as Form;
     return named ? { ...form, model: named } : form;
-  }, [draft, tool, initial, named]);
+  }, [draft, tool, initial, named, destination]);
   const writeAll = useCallback(
     (form: Form) => {
       const next = write(form);
@@ -163,16 +167,20 @@ export function useToolForm<Form extends ToolFormBase>({
     strip,
   });
   const { form } = address;
+  // The form the page opened with is not kept over the draft, which may be
+  // another destination's. A form changed since is kept, with its connection.
+  const opened = useRef(form);
   useEffect(() => {
-    if (draft) keepDraft(tool, form);
-  }, [draft, tool, form]);
+    if (!draft || form === opened.current) return;
+    keepBoundDraft(tool, inferenceConnectionId, form);
+  }, [draft, tool, form, inferenceConnectionId]);
   return {
     ...address,
     /** Runs what the form holds: the address takes its choices, with its model and connection. */
     submit: (refetch: () => void) => address.submit(refetch, writeAll(form)),
     /** Empties the form and the address, and lets the draft go. */
     reset: () => {
-      clearDraft(tool);
+      clearBoundDraft(tool, inferenceConnectionId);
       address.reset();
     },
     /** The connection the address ran on, or null when it names none. */
@@ -214,6 +222,9 @@ export function useToolRun<Request, Result>(
     enabled: asked !== null,
     // A request answers once. It is asked again when the person runs it again.
     staleTime: Number.POSITIVE_INFINITY,
+    // A result no page shows is let go, so a request the person runs again
+    // after the history returns to it is asked again.
+    gcTime: 0,
     retry: false,
   });
   return {
