@@ -22,6 +22,7 @@ const checkpoint = @import("../../data/storage/managed_apply_snapshot.zig");
 const projection = @import("../../data/storage/raft_apply_store.zig");
 const record = local.common_secret_record;
 const directory_key = local.common_directory_key;
+const lsm_wal = local.storage_lsm_backend_wal;
 const A = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
@@ -76,6 +77,7 @@ pub const OrdinaryInput = struct {
     directory_keyring: []const u8,
     transfer_keyring: ?[]const u8,
     max_bytes: u64,
+    audit_wal_ciphers: bool = false,
 };
 
 pub const Input = struct {
@@ -85,6 +87,7 @@ pub const Input = struct {
     field_keyring: []const u8,
     transfer_keyring: []const u8,
     max_bytes: u64,
+    audit_wal_ciphers: bool = false,
 };
 
 pub const PrimaryInput = struct {
@@ -145,6 +148,12 @@ const Member = struct {
     sha256: [32]u8,
 };
 
+const WalCipherEvidence = struct {
+    segments: usize = 0,
+    aes256_gcm_records: u64 = 0,
+    xchacha20_poly1305_records: u64 = 0,
+};
+
 const Paths = struct {
     const wal = "raft-log/state-wal";
     const sentinel = "managed-apply/data-apply-store";
@@ -154,6 +163,10 @@ const Paths = struct {
 
     fn init(a: A, group: u64) !Paths {
         return .{ .apply_group = try std.fmt.allocPrint(a, "managed-apply/data-apply-groups/group-{d}", .{group}) };
+    }
+
+    fn owners(self: Paths) [3][]const u8 {
+        return .{ wal, sentinel, self.apply_group };
     }
 };
 
@@ -195,7 +208,9 @@ pub fn verify(alloc: A, io: std.Io, input: Input) ![]u8 {
             .transfer_keyring = input.transfer_keyring,
         },
         .remaining = input.max_bytes,
+        .wal_ciphers = if (input.audit_wal_ciphers) .{} else null,
     };
+    defer scan.deinit();
     try scan.auditOwnerDirectories(root, desc.group, desc.wal_owner, apply_scope, directories.provider());
     try scan.auditManifest(root, desc.base_cut.cut(desc.group, cohort_digest), .{ .scope = transfer_scope, .provider = transfer.provider() });
     try scan.walk(root, "");
@@ -224,6 +239,7 @@ pub fn verify(alloc: A, io: std.Io, input: Input) ![]u8 {
         .descriptor = desc,
         .wrappers = scan.wrappers.items,
         .files = scan.members.items.len,
+        .wal_ciphers = scan.wal_ciphers,
     }, .{});
 }
 
@@ -260,7 +276,10 @@ pub fn verifyOrdinary(alloc: A, io: std.Io, input: OrdinaryInput) ![]u8 {
         .expected_snapshots = try inventorySnapshots(a, desc.snapshots),
         .snapshot_keys = snapshot_keys,
         .remaining = input.max_bytes,
+        .wal_ciphers = if (input.audit_wal_ciphers) .{} else null,
     };
+    defer scan.deinit();
+    if (input.audit_wal_ciphers) try scan.auditOwnerDirectories(root, desc.group, desc.wal_owner, apply_scope, directories.provider());
     // Walk these paths relative to the retained node directory. Anything
     // under the scoped trees that lacks a known format fails the scan.
     for ([_][]const u8{ "raft-log", "managed-apply", "snapshots" }) |name| {
@@ -268,7 +287,7 @@ pub fn verifyOrdinary(alloc: A, io: std.Io, input: OrdinaryInput) ![]u8 {
         defer dir.close(io);
         try scan.walk(dir, name);
     }
-    try scan.auditOwnerDirectories(root, desc.group, desc.wal_owner, apply_scope, directories.provider());
+    if (!input.audit_wal_ciphers) try scan.auditOwnerDirectories(root, desc.group, desc.wal_owner, apply_scope, directories.provider());
     const digest = try scan.finishDigest(root, before, "antfly/raft/retained-ordinary-state/v1\x00");
     return std.json.Stringify.valueAlloc(alloc, .{
         .format = "raft_ordinary_state",
@@ -276,6 +295,7 @@ pub fn verifyOrdinary(alloc: A, io: std.Io, input: OrdinaryInput) ![]u8 {
         .descriptor = desc,
         .wrappers = scan.wrappers.items,
         .files = scan.members.items.len,
+        .wal_ciphers = scan.wal_ciphers,
     }, .{});
 }
 
@@ -314,12 +334,26 @@ const Scan = struct {
     members: std.ArrayList(Member) = .empty,
     directories: std.ArrayList(struct { path: []const u8, stat: std.Io.Dir.Stat }) = .empty,
     visited: usize = 0,
+    wal_ciphers: ?WalCipherEvidence = null,
+    wal_keys: [3]?lsm_wal.Protection = @splat(null),
+
+    fn deinit(self: *Scan) void {
+        for (&self.wal_keys) |*owner| if (owner.*) |*key| {
+            key.deinit();
+        };
+    }
 
     fn auditOwnerDirectories(self: *Scan, root: std.Io.Dir, group: u64, wal_owner: []const u8, apply_scope: [16]u8, provider: record.KeyProvider) !void {
         const apply_keys: projection.ManagedApplyKeys = .{ .node_scope = apply_scope, .io = self.io, .provider = provider };
-        try self.auditDirectoryKey(root, Paths.wal, "consensus_wal", .{ .owner = wal_owner, .io = self.io, .provider = provider });
-        try self.auditDirectoryKey(root, Paths.sentinel, "apply_sentinel", try apply_keys.directory(self.a, null));
-        try self.auditDirectoryKey(root, self.paths.apply_group, "apply_group", try apply_keys.directory(self.a, group));
+        const keys = [_]directory_key.Managed{
+            .{ .owner = wal_owner, .io = self.io, .provider = provider },
+            try apply_keys.directory(self.a, null),
+            try apply_keys.directory(self.a, group),
+        };
+        const roles = [_][]const u8{ "consensus_wal", "apply_sentinel", "apply_group" };
+        for (self.paths.owners(), roles, keys, &self.wal_keys) |path, role, managed, *wal_key| {
+            try self.auditDirectoryKey(root, path, role, managed, wal_key);
+        }
     }
 
     fn finishDigest(self: *Scan, root: std.Io.Dir, before: std.Io.Dir.Stat, domain: []const u8) ![32]u8 {
@@ -349,12 +383,13 @@ const Scan = struct {
         return hash.finalResult();
     }
 
-    fn auditDirectoryKey(self: *Scan, root: std.Io.Dir, path: []const u8, role: []const u8, managed: directory_key.Managed) !void {
+    fn auditDirectoryKey(self: *Scan, root: std.Io.Dir, path: []const u8, role: []const u8, managed: directory_key.Managed, wal_key: *?lsm_wal.Protection) !void {
         const member = try std.fs.path.join(self.a, &.{ path, directory_key.basename });
         const encoded = try self.readMember(root, member, directory_key.max_envelope_bytes);
         var material = try directory_key.open(self.a, managed, encoded);
         defer material.deinit();
         if (material.index_format != .primary) return error.UnsupportedSnapshotFormat;
+        if (self.wal_ciphers != null) wal_key.* = lsm_wal.Protection.initForManaged(self.io, &material);
         try self.wrappers.append(self.a, .{ .role = role, .wrapping_key_id = (try record.decode(encoded)).key_id, .path = member });
     }
 
@@ -409,10 +444,10 @@ const Scan = struct {
 
     fn allowsDirectory(self: *const Scan, path: []const u8) bool {
         if (oneOf(path, &.{ "raft-log", "managed-apply", "managed-apply/data-apply-groups", "managed-apply/snapshot-spool", "snapshots", "snapshots/retained" })) return true;
-        for ([_][]const u8{ Paths.wal, Paths.sentinel, self.paths.apply_group }) |base| {
+        for (self.paths.owners()) |base| {
             if (std.mem.eql(u8, path, base)) return true;
             if (childOf(path, base)) |suffix| {
-                if (oneOf(suffix, &.{ "runs", "wal" })) return true;
+                if (oneOf(suffix, &.{ "runs", "wal", "wal/replay" })) return true;
             }
         }
         return false;
@@ -423,13 +458,15 @@ const Scan = struct {
         if (std.mem.eql(u8, path, Paths.manifest)) return;
 
         const cut = self.expected_snapshots.fetchRemove(path);
+        var wal_member: ?WalMember = null;
         if (cut == null and !std.mem.eql(u8, path, Paths.primary)) {
-            for ([_][]const u8{ Paths.sentinel, Paths.wal, self.paths.apply_group }) |base| {
+            for (self.paths.owners(), 0..) |base, owner| {
                 if (childOf(path, base)) |child| {
                     if (oneOf(child, &.{ "writer.lock", "wal.lock", directory_key.basename })) {
                         return;
                     }
-                    if (knownLsmFile(child)) break;
+                    wal_member = try WalMember.parse(child, owner);
+                    if (wal_member != null or knownLsmFile(child)) break;
                     return error.UnsupportedSnapshotFormat;
                 }
             } else return error.UnsupportedSnapshotFormat;
@@ -440,10 +477,24 @@ const Scan = struct {
         const stat = try self.beginMember(file);
         const sha = if (cut) |expected|
             try self.auditSnapshot(expected.key, expected.value, stat.size)
+        else if (wal_member != null and self.wal_ciphers != null)
+            try self.auditWal(file, stat.size, wal_member.?)
         else
             try hashFile(self.io, file, stat.size);
         if (!sameVersion(stat, try file.stat(self.io))) return error.SourceFileChanged;
         try self.members.append(self.a, .{ .path = path, .stat = stat, .sha256 = sha });
+    }
+
+    fn auditWal(self: *Scan, file: std.Io.File, size: u64, member: WalMember) ![32]u8 {
+        const key = if (self.wal_keys[member.owner]) |*protection| protection else return error.InvalidManagedApplyIdentity;
+        var buffer: [64 * 1024]u8 = undefined;
+        var input = file.reader(self.io, &buffer);
+        const evidence = try lsm_wal.verifyRetainedSegment(self.scratch, &input.interface, size, key, member.lane, member.segment);
+        const counts = &self.wal_ciphers.?;
+        counts.segments += 1;
+        counts.aes256_gcm_records += evidence.aes256_gcm_records;
+        counts.xchacha20_poly1305_records += evidence.xchacha20_poly1305_records;
+        return evidence.sha256;
     }
 
     fn auditSnapshot(self: *Scan, path: []const u8, expected: CutIdentity, size: u64) ![32]u8 {
@@ -519,9 +570,23 @@ fn knownLsmFile(path: []const u8) bool {
         return numbered(name, ".checkpoint") or numbered(name, ".journal");
     }
     if (childOf(path, "runs")) |name| return numbered(name, ".tbl");
-    if (childOf(path, "wal")) |name| return numbered(name, ".log");
     return false;
 }
+
+const WalMember = struct {
+    owner: usize,
+    lane: lsm_wal.Lane,
+    segment: u64,
+
+    fn parse(path: []const u8, owner: usize) !?WalMember {
+        const replay = childOf(path, "wal/replay");
+        const name = replay orelse childOf(path, "wal") orelse return null;
+        if (!numbered(name, ".log")) return null;
+        const segment = std.fmt.parseInt(u64, name[0 .. name.len - ".log".len], 10) catch return error.UnsupportedSnapshotFormat;
+        if (segment == 0) return error.UnsupportedSnapshotFormat;
+        return .{ .owner = owner, .lane = if (replay != null) .changefeed else .main, .segment = segment };
+    }
+};
 
 fn validateSnapshotPath(a: A, path: []const u8, cut: CutIdentity) !void {
     if (std.mem.startsWith(u8, path, snap_prefix ++ "retained/")) {
@@ -617,6 +682,53 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
     try std.testing.expectEqual(@as(usize, 6), parsed.value.files);
     try std.testing.expectEqual(@as(usize, 3), parsed.value.wrappers.len);
     for (parsed.value.wrappers, owners) |wrapper, owner| try std.testing.expectEqualStrings(owner.key, wrapper.wrapping_key_id);
+
+    var memory = local.storage_lsm_backend_storage_io.MemoryStorage.init(a);
+    defer memory.deinit();
+    const storage = memory.storage();
+    const memory_root = "/retained-consensus";
+    try storage.createDirPath(memory_root);
+    var wal_key = lsm_wal.Protection.initForManaged(io, &material);
+    defer wal_key.deinit();
+    var state: local.storage_lsm_backend_state.State = .{};
+    defer state.deinit(a);
+    try state.upsert(a, .{}, "record", "value", false);
+    for ([_]@TypeOf(wal_key.write_suite){ .xchacha20_poly1305, .aes256_gcm }, 1..) |suite, sequence| {
+        wal_key.setWriteSuite(suite);
+        _ = try lsm_wal.appendStateWithOptions(storage, a, memory_root, &state, true, .{ .protection = &wal_key });
+        _ = try lsm_wal.appendReplay(storage, a, memory_root, sequence, "value", true, .{ .protection = &wal_key });
+    }
+    try tmp.dir.createDirPath(io, "node-4/raft-log/state-wal/wal/replay");
+    const main_segment = "wal/00000000000000000001.log";
+    const replay_segment = "wal/replay/00000000000000000001.log";
+    const main_wire = try storage.readFileAlloc(a, memory_root ++ "/" ++ main_segment, 4096);
+    defer a.free(main_wire);
+    const replay_wire = try storage.readFileAlloc(a, memory_root ++ "/" ++ replay_segment, 4096);
+    defer a.free(replay_wire);
+    try tmp.dir.writeFile(io, .{ .sub_path = "node-4/raft-log/state-wal/" ++ main_segment, .data = main_wire });
+    try tmp.dir.writeFile(io, .{ .sub_path = "node-4/raft-log/state-wal/" ++ replay_segment, .data = replay_wire });
+
+    const EvidenceReport = struct { sha256: []const u8, wal_ciphers: ?WalCipherEvidence };
+    const key_only = try verifyOrdinary(a, io, input);
+    defer a.free(key_only);
+    const key_report = try std.json.parseFromSlice(EvidenceReport, a, key_only, .{ .ignore_unknown_fields = true });
+    defer key_report.deinit();
+    var audit_input = input;
+    audit_input.audit_wal_ciphers = true;
+    const audited = try verifyOrdinary(a, io, audit_input);
+    defer a.free(audited);
+    const audit_report = try std.json.parseFromSlice(EvidenceReport, a, audited, .{ .ignore_unknown_fields = true });
+    defer audit_report.deinit();
+    try std.testing.expectEqualStrings(key_report.value.sha256, audit_report.value.sha256);
+    try std.testing.expect(key_report.value.wal_ciphers == null);
+    try std.testing.expectEqual(WalCipherEvidence{
+        .segments = 2,
+        .aes256_gcm_records = 2,
+        .xchacha20_poly1305_records = 2,
+    }, audit_report.value.wal_ciphers.?);
+    replay_wire[replay_wire.len - 1] ^= 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = "node-4/raft-log/state-wal/" ++ replay_segment, .data = replay_wire });
+    try std.testing.expectError(error.AuthenticationFailed, verifyOrdinary(a, io, audit_input));
 
     const extra = "node-4/snapshots/state-27-2.snap";
     try tmp.dir.writeFile(io, .{ .sub_path = extra, .data = "unknown snapshot" });

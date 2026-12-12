@@ -466,8 +466,13 @@ files, symlinks, and incomplete snapshot lists fail the audit.
 
 This evidence checks wrapping-key dependencies and pins the retained
 ciphertext bytes. Use a cold recovery drill to verify WAL replay and
-protected reads. Whole-generation cipher retirement remains unverified
-pending per-frame cipher inspection.
+protected reads. Pass `--audit-wal-ciphers` to either Raft generation
+verifier to authenticate each retained WAL record in the consensus, apply
+sentinel, and apply-group directories. The `wal_ciphers` report counts
+segments and records encrypted with AES-256-GCM or XChaCha20-Poly1305.
+A damaged or incomplete WAL frame fails that scan. Whole-generation
+cipher retirement still requires inspection of the other retained
+artifacts.
 
 For an ordinary managed replica, account for both locations beneath the
 store's replica root. Consensus, apply data and local snapshots are under
