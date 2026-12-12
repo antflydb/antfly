@@ -57584,6 +57584,7 @@ fn storeRuntimeStatusRecordVersion(record: metadata.StoreRecord) ?u16 {
         if (status.schema_epoch != 0) return runtime_status_protocol.schema_epoch_record_version;
     }
     if (record.relational_topology_protocol_version != 0 or record.schema_reader.known() or runtime_status_protocol.requiresFramedIndexStatus(record.runtime_statuses)) return runtime_status_protocol.framed_index_record_version;
+    if (runtime_status_protocol.hasGraphRelationDrops(record.runtime_statuses)) return runtime_status_protocol.framed_index_record_version;
     if (record.dense_native_storage_protocol_version != 0 or
         storeHasDenseNativeStorageStatus(record) or
         storeHasVectorProjectionStatus(record))
@@ -60361,7 +60362,7 @@ fn runtimeGroupStatusRecordVersion(record: metadata.RuntimeGroupStatusReport) u1
                 version = @max(version, runtime_status_protocol.artifact_source_failure_status_record_version);
             }
         }
-        if (index.source_replay.len != 0 or index.graph_counts_pending) {
+        if (index.source_replay.len != 0 or index.graph_counts_pending or index.graph_relation_drops.any()) {
             version = @max(version, runtime_status_protocol.framed_index_status_record_version);
         }
         if (index.repair_status != null) {
@@ -60899,7 +60900,15 @@ fn appendRuntimeIndexStatusRecordBody(
         // Optional field 1: graph counts are physical upper bounds while
         // ownership retirement is pending. Old readers skip the extension.
         const producer_extension_len: u32 = if (record.source_replay.len == 0) 0 else @intCast(8 + record.source_replay.len);
-        try appendInt(alloc, out, u32, (if (record.graph_counts_pending) @as(u32, 7) else 0) + producer_extension_len);
+        try appendInt(alloc, out, u32, (if (record.graph_counts_pending) @as(u32, 7) else 0) + producer_extension_len + @as(u32, if (record.graph_relation_drops.any()) 30 else 0));
+        if (record.graph_relation_drops.any()) {
+            // Optional field 3. Older readers skip the framed payload.
+            try appendInt(alloc, out, u16, 3);
+            try appendInt(alloc, out, u32, 24);
+            try appendInt(alloc, out, u64, record.graph_relation_drops.unmatched);
+            try appendInt(alloc, out, u64, record.graph_relation_drops.ambiguous);
+            try appendInt(alloc, out, u64, record.graph_relation_drops.unresolved);
+        }
         if (record.graph_counts_pending) {
             try appendInt(alloc, out, u16, 1);
             try appendInt(alloc, out, u32, 1);
@@ -61077,6 +61086,7 @@ fn readRuntimeIndexStatusRecordBody(
             return error.InvalidMetadataTransitionEncoding;
     } else .legacy;
     var graph_counts_pending = false;
+    var graph_relation_drops: @import("antfly_local_sources").common_index_repair_status.GraphRelationDrops = .{};
     if (version >= runtime_status_protocol.framed_index_status_record_version) {
         const extensions_len = try readInt(encoded, pos, u32);
         const extensions_end = std.math.add(usize, pos.*, extensions_len) catch
@@ -61095,6 +61105,12 @@ fn readRuntimeIndexStatusRecordBody(
             if (field_id == 1) {
                 if (field_len != 1 or encoded[pos.*] > 1) return error.InvalidMetadataTransitionEncoding;
                 graph_counts_pending = encoded[pos.*] == 1;
+            }
+            if (field_id == 3) {
+                if (field_len != 24) return error.InvalidMetadataTransitionEncoding;
+                graph_relation_drops.unmatched = try readInt(encoded, pos, u64);
+                graph_relation_drops.ambiguous = try readInt(encoded, pos, u64);
+                graph_relation_drops.unresolved = try readInt(encoded, pos, u64);
             }
             if (field_id == 2) {
                 const producer_count = try readInt(encoded[0..field_end], pos, u16);
@@ -61116,6 +61132,7 @@ fn readRuntimeIndexStatusRecordBody(
         .term_count = term_count,
         .edge_count = edge_count,
         .graph_counts_pending = graph_counts_pending,
+        .graph_relation_drops = graph_relation_drops,
         .node_count = node_count,
         .root_node = root_node,
         .publication_target_count = publication_target_count,
@@ -72040,6 +72057,32 @@ test "metadata runtime index status codec rejects unreleased profiles" {
     );
 }
 
+test "metadata runtime status graph drops select framed store transport on their own" {
+    const a = std.testing.allocator;
+    var indexes = [_]metadata.RuntimeIndexStatusReport{.{ .name = "graph", .kind = "graph", .graph_relation_drops = .{ .unresolved = 3 } }};
+    var statuses = [_]metadata.RuntimeGroupStatusReport{.{ .group_id = 2, .indexes = &indexes }};
+    const record: metadata.StoreRecord = .{ .store_id = 7, .node_id = 9, .runtime_statuses = &statuses };
+    const bytes = try encodeStoreRecord(a, record);
+    defer a.free(bytes);
+    var pos: usize = 0;
+    const decoded = try readStoreRecord(a, bytes, &pos);
+    defer metadata_table_manager.freeStore(a, decoded);
+    try std.testing.expectEqual(bytes.len, pos);
+    try std.testing.expectEqual(@as(u64, 3), decoded.runtime_statuses[0].indexes[0].graph_relation_drops.unresolved);
+
+    runtime_status_protocol.projectGraphRelationDrops(&statuses, true, runtime_status_protocol.framed_index_status_record_version);
+    const current_json = try std.json.Stringify.valueAlloc(a, indexes[0], .{});
+    defer a.free(current_json);
+    try std.testing.expect(std.mem.indexOf(u8, current_json, "\"graph_relation_drops\"") != null);
+
+    // An old leader has a strict JSON reader. A downgraded report must
+    // omit the field entirely so it can still refresh the store heartbeat.
+    runtime_status_protocol.projectGraphRelationDrops(&statuses, false, runtime_status_protocol.framed_index_status_record_version);
+    const legacy_json = try std.json.Stringify.valueAlloc(a, indexes[0], .{});
+    defer a.free(legacy_json);
+    try std.testing.expect(std.mem.indexOf(u8, legacy_json, "\"graph_relation_drops\"") == null);
+}
+
 test "metadata runtime index status graph count uncertainty survives framed persistence" {
     const alloc = std.testing.allocator;
     var encoded = std.ArrayListUnmanaged(u8).empty;
@@ -72049,11 +72092,15 @@ test "metadata runtime index status graph count uncertainty survives framed pers
         .kind = "graph",
         .edge_count = 12,
         .graph_counts_pending = true,
+        .graph_relation_drops = .{ .unmatched = 4, .ambiguous = 5, .unresolved = 6 },
     }, runtime_status_protocol.current_record_version);
     var pos: usize = 0;
     const decoded = try readRuntimeIndexStatusRecord(alloc, encoded.items, &pos, runtime_status_protocol.current_record_version);
     defer metadata_table_manager.freeRuntimeIndexStatusReport(alloc, decoded);
     try std.testing.expect(decoded.graph_counts_pending);
+    try std.testing.expectEqual(@as(u64, 4), decoded.graph_relation_drops.unmatched);
+    try std.testing.expectEqual(@as(u64, 5), decoded.graph_relation_drops.ambiguous);
+    try std.testing.expectEqual(@as(u64, 6), decoded.graph_relation_drops.unresolved);
     try std.testing.expectEqual(@as(u64, 12), decoded.edge_count);
     try std.testing.expectEqual(encoded.items.len, pos);
     encoded.items[encoded.items.len - 1] = 2;

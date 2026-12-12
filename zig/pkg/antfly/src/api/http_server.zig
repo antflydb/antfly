@@ -9492,6 +9492,7 @@ pub const ApiHttpServer = struct {
                 .term_count = index.term_count,
                 .edge_count = index.edge_count,
                 .graph_counts_pending = index.graph_counts_pending,
+                .graph_relation_drops = index.graph_relation_drops,
                 .node_count = index.node_count,
                 .root_node = index.root_node,
                 .publication_target_count = index.publication_target_count,

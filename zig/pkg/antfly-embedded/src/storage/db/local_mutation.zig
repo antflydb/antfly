@@ -372,8 +372,6 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const appendPrecomputedCoverageOutcomeMutations = materialization.appendPrecomputedCoverageOutcomeMutations;
         pub const appendPrecomputedEmbeddingCoverageOutcomes = materialization.appendPrecomputedEmbeddingCoverageOutcomes;
         pub const appendPreparedGraphEdgeArtifactWrite = materialization.appendPreparedGraphEdgeArtifactWrite;
-        pub const appendRelationItemsFromPath = materialization.appendRelationItemsFromPath;
-        pub const appendRelationValueItems = materialization.appendRelationValueItems;
         pub const appendReplicationBatchMutationCommitLockedContext = commit.appendReplicationBatchMutationCommitLockedContext;
         pub const appendReplicationEncodedBatchMutationCommitLockedContext = commit.appendReplicationEncodedBatchMutationCommitLockedContext;
         pub const appendReplicationEncodedBatchMutationCommitLockedContextStrict = commit.appendReplicationEncodedBatchMutationCommitLockedContextStrict;

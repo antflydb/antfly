@@ -123,6 +123,14 @@ antfly index wait --table docs --index knowledge --until complete --timeout 10m
 
 On an Apple silicon laptop both waits return in under 30 seconds for these three documents. The `entities` table now holds one document per entity, such as `{"canonical_name": "Raft", "entity_type": "protocol"}`.
 
+Check `status.dropped_relations` on `GET /db/v1/tables/docs/indexes/knowledge` to see which relations the graph skipped. Readiness tells you whether indexing has caught up. A ready index can still have skipped relations.
+
+- `unmatched` means an endpoint had no matching entity or usable document reference.
+- `ambiguous` means the same text appeared more than once and the endpoint's `start` and `end` did not identify exactly one mention. Provide an `entity_index` or an exact span in the same units as the entity.
+- `unresolved` means a mention matched but lacked a canonical key. Resolver replay can add this edge later.
+
+Each render counts a skipped relation once, at the first endpoint that failed. These counters accumulate while each shard's index is open and reset when it reopens. Replaying a document can count the same skip again. Reprocess existing artifacts to recover edges that were skipped before span matching was available.
+
 ### 5. Search, Then Walk the Graph
 
 `$hits` seeds a traversal from the hybrid search hits, so one request returns the matching sections and the entities they mention:
