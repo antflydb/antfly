@@ -24,7 +24,7 @@ pub const Response = struct {
     status: u16,
     body: []const u8,
     json: bool = true,
-    metadata_mutation_outcome: ?enum { unknown } = null,
+    metadata_mutation_outcome: ?metadata_authority.MutationOutcome = null,
     metadata_mutation_not_admitted: bool = false,
     pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
         alloc.free(self.body);

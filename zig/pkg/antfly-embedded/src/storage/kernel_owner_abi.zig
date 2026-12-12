@@ -83,7 +83,12 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 141 distinguishes deferred graph installation from an admitted write plan.
 /// Reconciliation returns whether a durably advanced repair is ready for another slice.
 // The immutable state header and DB maintenance owners have new lifetime metadata.
-pub const abi_version: u32 = 147;
+// Version 144 adds replica-local repair controls and the storage-owner table point projection.
+// Version 145 adds the committed work assignment for a QuePaxa data shard.
+// Version 146 carries pre-compute artifact work authority across the owner ABI.
+// Version 147 holds a recovery context for one transaction record across the owner ABI.
+// Version 148 combines startup publication fencing with replica-local repair controls.
+pub const abi_version: u32 = 148;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -126,10 +131,17 @@ pub const WalOpenResult = extern struct {
     next_lsn: u64 = 1,
 };
 
+/// Values 0 and 1 retain the original reposition flag encoding. Older
+/// owners reject unknown modes before appending.
+pub const WalAppendMode = enum(u8) { ordinary = 0, positioned = 1, synced = 2, synced_pair = 3, synced_triple = 4, _ };
+
 pub const WalAppendRequest = extern struct {
     version: u32 = abi_version,
-    reposition_if_empty: u8 = 0,
+    mode: WalAppendMode = .ordinary,
     _reserved0: [3]u8 = @splat(0),
+    // For grouped appends, this is the first frame length in bytes.
+    // A synced_triple prefixes the concatenated frames with a little-endian
+    // u64 containing the second frame length.
     expected_next_lsn: u64 = 1,
     data: BorrowedBytes = .{},
 };
@@ -581,6 +593,9 @@ pub const MetadataProjectionKind = enum(u32) {
     /// acceptance intent. No ASVI frame is escaped into a JSON envelope.
     schema_validation_preflight = 82,
     verify_query_catalog_indexes = 83,
+    catalog_table_definition = 84,
+    next_active_split_transition = 85,
+    shard_placement_intents = 86,
 };
 
 pub const MetadataHABindRequest = extern struct {
@@ -699,6 +714,26 @@ pub const DataApplyBatchRequest = extern struct {
     entries: BorrowedBytes = .{},
 };
 
+/// Inspect or publish one committed identified data entry. The serialized
+/// Raft apply lane owns the entry between these two calls.
+pub const DataApplyIdentifiedRequest = extern struct {
+    version: u32 = abi_version,
+    operation: u8 = 0,
+    result: [5]u8 = @splat(0),
+    _reserved: [6]u8 = @splat(0),
+    group_id: u64 = 0,
+    term: u64 = 0,
+    index: u64 = 0,
+    entry: BorrowedBytes = .{},
+};
+
+pub const DataApplyIdentifiedResult = extern struct {
+    version: u32 = abi_version,
+    decision: u8 = 0,
+    result: [5]u8 = @splat(0),
+    _reserved: [2]u8 = @splat(0),
+};
+
 pub const DataApplySnapshotRequest = extern struct {
     version: u32 = abi_version,
     _reserved0: u32 = 0,
@@ -708,8 +743,10 @@ pub const DataApplySnapshotRequest = extern struct {
 };
 
 pub const DataApplyPrepareSnapshotRequest = extern struct {
+    pub const retain_source_history: u32 = 1;
+
     version: u32 = abi_version,
-    _reserved0: u32 = 0,
+    flags: u32 = 0,
     group_id: u64 = 0,
     applied_index: u64 = 0,
 };
@@ -766,6 +803,15 @@ pub const DataApplyProjectionKind = enum(u32) {
     merge_membership = 9,
     /// Raw retained normal entry; after_sequence=index, through_sequence=term.
     committed_normal_entry = 10,
+    quepaxa_work_assignment = 11,
+    /// after_sequence=cut, through_sequence=completed apply, after_key=plan digest.
+    verify_raft_return_receipts = 12,
+    /// after_key=bounded return receipt lookup envelope.
+    raft_return_receipt = 13,
+    /// Verify the same receipt set and the published native primary.
+    verify_native_raft_return = 14,
+    /// after_sequence=cut, after_key=approved import origin.
+    verify_native_raft_import = 15,
 };
 
 /// One bounded projection read. Fields unused by `kind` must remain zero.
@@ -934,6 +980,10 @@ pub const TransactionRecoveryCleanupFn = *const fn (
 /// Distributed control callbacks retained by a live owner for transaction
 /// recovery. Callback byte slices are borrowed only for each synchronous call.
 pub const TransactionRecoveryCompletionFn = *const fn (?*anyopaque, BorrowedBytes) callconv(.c) Status;
+/// On success a null context skips the record. Otherwise mutation callbacks
+/// receive the scoped context until close_scope_fn releases it.
+pub const TransactionRecoveryOpenScopeFn = *const fn (?*anyopaque, u64, BorrowedBytes, *?*anyopaque) callconv(.c) Status;
+pub const TransactionRecoveryCloseScopeFn = *const fn (*anyopaque) callconv(.c) void;
 
 pub const TransactionRecoveryConfig = extern struct {
     enabled: u8 = 0,
@@ -952,6 +1002,9 @@ pub const TransactionRecoveryConfig = extern struct {
     cleanup_transaction_fn: ?TransactionRecoveryCleanupFn = null,
     resolve_external_participant_fn: ?TransactionRecoveryResolveExternalFn = null,
     enqueue_completion_fn: ?TransactionRecoveryCompletionFn = null,
+    completion_ctx: ?*anyopaque = null,
+    open_scope_fn: ?TransactionRecoveryOpenScopeFn = null,
+    close_scope_fn: ?TransactionRecoveryCloseScopeFn = null,
 };
 
 /// One candidate entity borrowed for a synchronous resolution callback.
@@ -1131,6 +1184,14 @@ pub const ArtifactDispatchReceipt = extern struct {
     }
 };
 
+/// Opaque copy of the assignment observed by the server. An all-zero value
+/// signals a shard whose producer follows the existing Raft admission path.
+pub const ArtifactWorkToken = [104]u8;
+pub const ArtifactWorkHooks = extern struct {
+    acquire: ?*const fn (?*anyopaque, u64, *ArtifactWorkToken) callconv(.c) Status = null,
+    enqueue: ?*const fn (?*anyopaque, u64, *const [24]u8, BorrowedBytes, *const ArtifactWorkToken, *ArtifactDispatchReceipt) callconv(.c) Status = null,
+};
+
 pub const RuntimeHooksConfig = extern struct {
     artifact_publication_ctx: ?*anyopaque = null,
     /// Zero means queue admission only. Native producers must observe their
@@ -1151,6 +1212,7 @@ pub const RuntimeHooksConfig = extern struct {
     coordinated_ttl_enqueue_fn: ?CoordinatedTtlEnqueueFn = null,
     /// Context-source dependencies across groups and tables (Raft owners).
     context: ContextHooksConfig = .{},
+    artifact_work: ArtifactWorkHooks = .{},
 };
 
 /// Unspecified legacy callers retain the persisted table policy. Explicit
@@ -1790,6 +1852,7 @@ pub const RepairControls = extern struct {
     estimated_candidate_bytes: u64 = 0,
     max_activation_gap_sequences: u64 = 200,
     max_convergence_rounds: u32 = 32,
+    replica_local_only: u8 = 0,
     max_activation_pause_ms: u64 = 250,
 };
 
@@ -2266,10 +2329,26 @@ pub extern fn antfly_metadata_apply_store_apply_batch(
     store: ?*anyopaque,
     request: *const MetadataApplyBatchRequest,
 ) callconv(.c) Status;
+pub extern fn antfly_metadata_apply_store_enroll_quepaxa_group(
+    store: ?*anyopaque,
+    request: *const MetadataApplyGroupRequest,
+) callconv(.c) Status;
+pub extern fn antfly_metadata_apply_store_apply_quepaxa_entry(
+    store: ?*anyopaque,
+    request: *const MetadataApplyBatchRequest,
+    prior: *const [32]u8,
+    next: *const [32]u8,
+) callconv(.c) Status;
 pub extern fn antfly_metadata_apply_store_build_snapshot(
     store: ?*anyopaque,
     request: *const MetadataApplyGroupRequest,
     out_snapshot: *OwnedBytes,
+) callconv(.c) Status;
+pub extern fn antfly_metadata_apply_store_install_quepaxa_snapshot(
+    store: ?*anyopaque,
+    request: *const MetadataApplySnapshotRequest,
+    prior: ?*const [32]u8,
+    next: *const [32]u8,
 ) callconv(.c) Status;
 pub extern fn antfly_metadata_apply_store_install_snapshot(
     store: ?*anyopaque,
@@ -2335,6 +2414,12 @@ pub extern fn antfly_data_apply_store_close(store: ?*anyopaque) callconv(.c) voi
 pub extern fn antfly_data_apply_store_apply_batch(
     store: ?*anyopaque,
     request: *const DataApplyBatchRequest,
+) callconv(.c) Status;
+
+pub extern fn antfly_data_apply_store_identified_entry(
+    store: ?*anyopaque,
+    request: *const DataApplyIdentifiedRequest,
+    out_result: *DataApplyIdentifiedResult,
 ) callconv(.c) Status;
 
 pub extern fn antfly_data_apply_store_build_snapshot(
@@ -2610,6 +2695,23 @@ pub extern fn antfly_storage_owner_artifact_publication_history(
     request: *const JsonOperationRequest,
     out_response: *OwnedBytes,
 ) callconv(.c) Status;
+pub const SplitImportProgress = extern struct {
+    transition_id: u64 = 0,
+    attempt_epoch: u64 = 0,
+    source_group_id: u64 = 0,
+    destination_group_id: u64 = 0,
+    sequence: u64 = 0,
+    complete: u8 = 0,
+    _reserved: [7]u8 = @splat(0),
+};
+
+pub extern fn antfly_storage_owner_split_import_progress(
+    owner: ?*anyopaque,
+    expected_start: BorrowedBytes,
+    expected_end: BorrowedBytes,
+    out_progress: *SplitImportProgress,
+) callconv(.c) Status;
+
 pub extern fn antfly_storage_owner_split_history_policy(
     owner: ?*anyopaque,
     out_response: *OwnedBytes,
@@ -2675,6 +2777,12 @@ pub extern fn antfly_storage_owner_source_artifact_json(
     out: *OwnedBytes,
 ) Status;
 
+pub extern fn antfly_data_apply_store_begin_staged_group(
+    store: ?*anyopaque,
+    request: *const DataApplyGroupRequest,
+    out_transition: *?*anyopaque,
+) Status;
+
 pub extern fn antfly_storage_owner_online_merge_io_json(
     owner: ?*anyopaque,
     request: *const ControlledJsonOperationRequest,
@@ -2691,6 +2799,12 @@ pub extern fn antfly_storage_backup_pin_reclaim_json(
     context: ?*anyopaque,
     request: *const BackupPinReclaimRequest,
     out_response: *OwnedBytes,
+) callconv(.c) Status;
+
+pub extern fn antfly_storage_snapshot_prepare_import(
+    request: *const SnapshotPrepareRequest,
+    origin: *const [32]u8,
+    out_snapshot: *?*anyopaque,
 ) callconv(.c) Status;
 
 pub extern fn antfly_storage_snapshot_prepare(
@@ -3019,4 +3133,5 @@ test "metadata schema preflight appends after published projection ordinals" {
     try std.testing.expectEqual(@as(u32, 80), @backingInt(MetadataProjectionKind.native_root_producer_cohort));
     try std.testing.expectEqual(@as(u32, 81), @backingInt(MetadataProjectionKind.native_root_producer_cohort_sealed));
     try std.testing.expectEqual(@as(u32, 82), @backingInt(MetadataProjectionKind.schema_validation_preflight));
+    try std.testing.expectEqual(@as(u32, 84), @backingInt(MetadataProjectionKind.catalog_table_definition));
 }

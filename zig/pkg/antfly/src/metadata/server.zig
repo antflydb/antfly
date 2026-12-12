@@ -63,6 +63,9 @@ pub const MetadataServerConfig = struct {
 };
 
 pub const MetadataServerDeps = struct {
+    /// Optional, separately provisioned group for a fresh agent job namespace.
+    /// The caller mounts all voting peers and outlives the public server.
+    agent_job_group: ?@import("agent_placement.zig").Mount = null,
     /// When online merge is available, an injected request executor
     /// must honor the private online-I/O 32MiB response limit. The owned shared
     /// executor is configured automatically by MetadataServer.init.
@@ -178,6 +181,17 @@ pub const MetadataServer = struct {
         deps: MetadataServerDeps,
     ) !MetadataServer {
         const online_capabilities = try onlineMergeCapabilities(cfg);
+        const host = cfg.http.http.host;
+        const metadata_group = host.metadata_group_id orelse return error.MissingMetadataGroupId;
+        if (host.replica_root_dir) |root| {
+            var startup_io = std.Io.Threaded.init(alloc, .{});
+            defer startup_io.deinit();
+            try @import("agent_placement.zig").open(alloc, startup_io.io(), .{
+                .root = root,
+                .catalog = host.replica_catalog_path,
+                .snapshots = cfg.http.http.transport.snapshot.root_dir,
+            }, metadata_group, if (deps.agent_job_group) |group| try group.scope() else null, if (deps.agent_job_group) |group| group.mode else .recover);
+        } else if (deps.agent_job_group != null) return error.MissingAgentPlacement;
         const svc = try alloc.create(service.MetadataHttpService);
         errdefer alloc.destroy(svc);
         var service_cfg = cfg.service;
@@ -225,6 +239,7 @@ pub const MetadataServer = struct {
         }
         svc.* = try service.MetadataHttpService.init(alloc, http_config, deps.http, service_cfg);
         errdefer svc.deinit();
+        svc.agent_job_mount = deps.agent_job_group;
         // This is deliberately a runtime conditional so the production build
         // typechecks the complete adapter even for unsupported deployments.
         // The service has its final heap address, and its Raft host owns the
@@ -489,6 +504,7 @@ pub const MetadataServer = struct {
                 if (storage.connection != null and storage.bucket != null)
                     svc.installCdcLakeOwner(.{ .ptr = public_http_server, .resolve = resolveCdcLakeOptions });
             }
+            if (deps.agent_job_group != null) try public_http_server.attachAgentJobGroup(ConfirmedAgentGroup.binding(svc));
             try public_http_server.attachReplicatedRestoreJobStore(metadataRestoreJobPersistence(svc));
             public_http_server.bindIncomingGraphRoutes(public_read_source.source());
 
@@ -1179,6 +1195,7 @@ const MetadataAdminMux = struct {
 
 fn metadataRestoreJobPersistence(svc: *service.MetadataHttpService) restore_jobs.ReplicatedPersistence {
     return restore_jobs.ReplicatedPersistence.fromLocal(svc, .{
+        .work_authority = .{ .acquire = metadataJobAcquire, .publish = metadataJobPublish },
         .job_state = .{ .get = metadataJobStateGet, .scan = metadataJobStateScan, .cas = metadataJobStateCas },
         .delete_matching = metadataRestoreJobDeleteMatching,
         .create = metadataRestoreJobCreate,
@@ -2039,8 +2056,10 @@ test "metadata server can expose admin listener endpoints" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
+                    .native_raft_return => return error.ReplicaAdmissionRejected,
                     .fetch_snapshot => .persisted,
                 },
             };
@@ -2472,10 +2491,43 @@ test "metadata public api server carries auth and restore configuration" {
     try std.testing.expectError(error.NotLeader, metadataRestoreJobGet(server.svc, std.testing.allocator, logical_key));
 }
 
+// Check the source metadata decision before dispatching through the native
+// API boundary. Workers still present their original destination token.
+const ConfirmedAgentGroup = struct {
+    const jobs = @import("job_state.zig");
+    fn binding(svc: *service.MetadataHttpService) jobs.FencedAgentGroup {
+        return .{
+            .persistence = jobs.Persistence.fromLocal(svc, .{ .get = get, .scan = scan, .cas = cas }),
+            .work_methods = jobs.GroupWorkAuthority.adapt(.{ .acquire = acquire, .publish = publish }),
+        };
+    }
+
+    fn resolve(raw: *anyopaque) !jobs.FencedAgentGroup {
+        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(raw));
+        return svc.confirmedAgentGroup();
+    }
+    fn get(raw: *anyopaque, a: std.mem.Allocator, key: []const u8) !?[]u8 {
+        return (try resolve(raw)).persistence.get(a, key);
+    }
+    fn scan(raw: *anyopaque, a: std.mem.Allocator, after: ?[]const u8) ![]u8 {
+        return (try resolve(raw)).persistence.scan(a, after);
+    }
+    fn cas(raw: *anyopaque, key: []const u8, expected: ?[]const u8, value: []const u8, term: u64) !bool {
+        return (try resolve(raw)).persistence.compareExchange(key, expected, value, term);
+    }
+    fn acquire(raw: *anyopaque) !jobs.WorkToken {
+        return (try resolve(raw)).workAuthority().acquire();
+    }
+    fn publish(raw: *anyopaque, token: jobs.WorkToken, key: []const u8, expected: ?[]const u8, value: []const u8) !bool {
+        return (try resolve(raw)).workAuthority().publish(token, key, expected, value);
+    }
+};
+
 fn metadataJobStateGet(ptr: *anyopaque, a: std.mem.Allocator, key: []const u8) !?[]u8 {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
     if (svc.localMetadataLeadershipTerm() == null) return error.NotLeader;
     try svc.ensureLinearizableRead();
+    if (@import("job_state.zig").isAgentStateKey(key)) try svc.requireRaftAgentNamespace();
     return (svc.projectedStore() orelse return error.MissingMetadataStore).getJobState(a, svc.metadata_group_id, key);
 }
 fn metadataJobStateScan(ptr: *anyopaque, a: std.mem.Allocator, after: ?[]const u8) ![]u8 {
@@ -2486,14 +2538,23 @@ fn metadataJobStateScan(ptr: *anyopaque, a: std.mem.Allocator, after: ?[]const u
 }
 fn metadataJobStateCas(ptr: *anyopaque, key: []const u8, expected: ?[]const u8, value: []const u8, term: u64) !bool {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    if (@import("job_state.zig").isDeletion(key, value)) {
-        // Decoder admission refuses the proposal until every voter decodes it.
-        _ = try svc.proposeTransitionCommandAndWaitAppliedInTerm(.{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = expected orelse return false } }, term);
-        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-        const remaining = try store.getJobState(svc.alloc, svc.metadata_group_id, key);
-        defer if (remaining) |bytes| svc.alloc.free(bytes);
-        return remaining == null;
-    }
+    if (@import("job_state.zig").isAgentStateKey(key)) return error.NotLeader;
+    return metadataJobCas(svc, key, expected, value, term, null);
+}
+
+fn metadataJobAcquire(ptr: *anyopaque) !@import("job_state.zig").WorkToken {
+    const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+    return svc.acquireJobWork();
+}
+
+fn metadataJobPublish(ptr: *anyopaque, token: @import("job_state.zig").WorkToken, key: []const u8, expected: ?[]const u8, value: []const u8) !bool {
+    const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+    return metadataJobCas(svc, key, expected, value, token.generation, token);
+}
+
+fn metadataJobCas(svc: *service.MetadataHttpService, key: []const u8, expected: ?[]const u8, value: []const u8, term: u64, token: ?@import("job_state.zig").WorkToken) !bool {
+    const deletion = @import("job_state.zig").isDeletion(key, value);
+    if (deletion and expected == null) return false;
     if (expected == null and std.mem.startsWith(u8, key, "documents/")) {
         var scratch = std.heap.ArenaAllocator.init(svc.alloc);
         defer scratch.deinit();
@@ -2503,11 +2564,15 @@ fn metadataJobStateCas(ptr: *anyopaque, key: []const u8, expected: ?[]const u8, 
         defer if (existing) |bytes| svc.alloc.free(bytes);
         if (existing == null and @import("job_state.zig").active(state) and try current.getJobOwnerCount(svc.alloc, svc.metadata_group_id, state.owner) >= @import("job_state.zig").max_active_per_owner) return error.TooManyActiveJobs;
     }
-    _ = try svc.proposeTransitionCommandAndWaitAppliedInTerm(.{ .compare_and_set_job_state = .{ .key = key, .expected_hash = expected orelse "", .value = value } }, term);
+    const command: metadata_storage.TransitionCommand = if (deletion)
+        .{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = expected.? } }
+    else
+        .{ .compare_and_set_job_state = .{ .key = key, .expected_hash = expected orelse "", .value = value } };
+    _ = if (token) |grant| try svc.publishJobCommand(command, grant) else try svc.proposeTransitionCommandAndWaitAppliedInTerm(command, term);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const current = (try store.getJobState(svc.alloc, svc.metadata_group_id, key)) orelse return std.mem.startsWith(u8, key, "privacy/") and std.mem.eql(u8, value, "\x00");
+    const current = (try store.getJobState(svc.alloc, svc.metadata_group_id, key)) orelse return deletion or std.mem.startsWith(u8, key, "privacy/") and std.mem.eql(u8, value, "\x00");
     defer svc.alloc.free(current);
-    return std.mem.eql(u8, current, value);
+    return !deletion and std.mem.eql(u8, current, value);
 }
 
 test "metadata SQL session routing uses issuer IDs and orchestration endpoints" {

@@ -344,6 +344,15 @@ pub const StateMachine = struct {
             committed_entries: []const core.Entry,
             read_states: []const core.ReadState,
         ) anyerror!void,
+        /// Optional entry-ordered apply when the delegate also owns a
+        /// projection that needs the primary command's result.
+        apply_ready_with_projection: ?*const fn (
+            ptr: *anyopaque,
+            group_id: core.types.GroupId,
+            snapshot: ?core.types.Snapshot,
+            committed_entries: []const core.Entry,
+            read_states: []const core.ReadState,
+        ) anyerror!void = null,
         /// True only for failures whose retained task can be safely replayed.
         /// Deferral must not publish apply/read completion. Other groups and
         /// persisted transport may continue while this group's task is held.

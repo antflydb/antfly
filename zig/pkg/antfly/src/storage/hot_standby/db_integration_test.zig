@@ -79,25 +79,25 @@ const types = @import("antfly_local_sources").storage_db_types;
 const waitForAtomicFlag = engine.test_support.waitForAtomicFlag;
 const durable_outbox = @import("antfly_local_sources").storage_db_durable_outbox;
 
-const hot_standby_write_gate_adapter = @import("write_gate.zig");
+const hot_standby_write_gate_adapter = @import("../../replication/hot_standby/write_gate.zig");
 
-const hot_standby_sync_wait = @import("sync_wait.zig");
+const hot_standby_sync_wait = @import("../../replication/hot_standby/sync_wait.zig");
 
 const hot_standby_publisher_adapter = @import("db_commit.zig");
 
-const hot_standby_commit_gate_mod = @import("commit_gate.zig");
+const hot_standby_commit_gate_mod = @import("../../replication/hot_standby/commit_gate.zig");
 
-const hot_standby_fencing_mod = @import("fencing.zig");
+const hot_standby_fencing_mod = @import("../../replication/hot_standby/fencing.zig");
 
-const hot_standby_primary_mod = @import("primary.zig");
+const hot_standby_primary_mod = @import("../../replication/hot_standby/primary.zig");
 
 const hot_standby_public_gate_state_mod = @import("public_gate_state.zig");
 
-const hot_standby_session_mod = @import("session.zig");
+const hot_standby_session_mod = @import("../../replication/hot_standby/session.zig");
 
-const hot_standby_standby_mod = @import("standby.zig");
+const hot_standby_standby_mod = @import("../../replication/hot_standby/standby.zig");
 
-const hot_standby_write_gate_mod = @import("write_gate.zig");
+const hot_standby_write_gate_mod = @import("../../replication/hot_standby/write_gate.zig");
 
 const HotStandbyPrimaryProgressSyncWait = hot_standby_sync_wait.HotStandbyPrimaryProgressSyncWait;
 

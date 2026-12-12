@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-const hot_standby_write_gate_adapter = @import("hot_standby/write_gate.zig");
+const hot_standby_write_gate_adapter = @import("../replication/hot_standby/write_gate.zig");
 const hot_standby_publisher_adapter = @import("hot_standby/db_commit.zig");
 const std = @import("std");
 const abi = @import("kernel_owner_abi");
@@ -1893,17 +1893,33 @@ test "opaque WAL preserves durable operations and exact failure identity" {
     try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_wal_admit_append_bytes(wal.handle, abi.abi_version - 1, 5));
     try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_storage_wal_admit_append_bytes(null, abi.abi_version, 5));
     try std.testing.expectEqual(@as(u64, 1), try wal.append("alpha"));
-    try std.testing.expectEqual(@as(u64, 2), try wal.append("beta"));
-    try std.testing.expectEqual(@as(u64, 2), wal.lastLsn());
+    var rejected: abi.WalAppendResult = .{};
+    try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_storage_wal_append(wal.handle, &.{ .mode = @fromBackingInt(255) }, &rejected));
+    try std.testing.expectEqual(@as(u64, 0), rejected.assigned_lsn);
+    try std.testing.expectEqual(@as(u64, 2), try wal.appendSynced("beta"));
+    try std.testing.expectEqual(@as(u64, 3), try wal.appendSyncedPair("payload", "vote"));
+    try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_storage_wal_append(wal.handle, &.{
+        .mode = .synced_triple,
+        .expected_next_lsn = 0,
+        .data = .fromSlice("\xff\xff\xff\xff\xff\xff\xff\xff"),
+    }, &rejected));
+    try std.testing.expectEqual(@as(u64, 0), rejected.assigned_lsn);
+    try std.testing.expectEqual(@as(u64, 5), try wal.appendSyncedTriple("decision", "next payload", "next vote"));
+    try std.testing.expectEqual(@as(u64, 7), wal.lastLsn());
 
     const entries = try wal.iterateFrom(std.testing.allocator, 1);
     defer {
         for (entries) |entry| std.testing.allocator.free(@constCast(entry.data));
         std.testing.allocator.free(entries);
     }
-    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expectEqual(@as(usize, 7), entries.len);
     try std.testing.expectEqualStrings("alpha", entries[0].data);
     try std.testing.expectEqualStrings("beta", entries[1].data);
+    try std.testing.expectEqualStrings("payload", entries[2].data);
+    try std.testing.expectEqualStrings("vote", entries[3].data);
+    try std.testing.expectEqualStrings("decision", entries[4].data);
+    try std.testing.expectEqualStrings("next payload", entries[5].data);
+    try std.testing.expectEqualStrings("next vote", entries[6].data);
 
     const second = (try wal.readAt(std.testing.allocator, 2)).?;
     defer std.testing.allocator.free(@constCast(second.data));
@@ -1916,7 +1932,8 @@ test "opaque WAL preserves durable operations and exact failure identity" {
     try std.testing.expectEqual(@as(u64, 2), try wal.append("gamma"));
     const stats = wal.statsSnapshot();
     try std.testing.expectEqual(@as(u64, 3), stats.append_calls);
-    try std.testing.expectEqual(@as(u64, 3), stats.logical_entries);
+    try std.testing.expectEqual(@as(u64, 2), stats.append_batch_calls);
+    try std.testing.expectEqual(@as(u64, 8), stats.logical_entries);
     try std.testing.expectError(error.Overflow, wal.truncateAfter(std.math.maxInt(u64)));
 
     const bootstrap_z = try std.testing.allocator.dupeSentinel(u8, bootstrap_path, 0);
@@ -1936,6 +1953,9 @@ test "opaque WAL preserves durable operations and exact failure identity" {
     defer read_only.close();
     try std.testing.expectError(error.ReadOnly, read_only.admitAppendBytes(5));
     try std.testing.expectError(error.ReadOnly, read_only.append("rejected"));
+    try std.testing.expectError(error.ReadOnly, read_only.appendSynced("rejected"));
+    try std.testing.expectError(error.ReadOnly, read_only.appendSyncedPair("rejected", "vote"));
+    try std.testing.expectError(error.ReadOnly, read_only.appendSyncedTriple("decision", "rejected", "vote"));
 
     try std.testing.expectError(
         error.UnsupportedKernelWalOptions,
@@ -4085,7 +4105,7 @@ test "opaque metadata HA callback preserves lost ack replay and full checkpoint 
     cleanup(root);
     defer cleanup(root);
     try std.Io.Dir.cwd().createDirPath(io, root);
-    const primary_mod = @import("hot_standby/primary.zig");
+    const primary_mod = @import("../replication/hot_standby/primary.zig");
     var primary = try primary_mod.Primary.open(alloc, root ++ "/ha.log", root ++ "/slots", .{ .cluster_id = 7, .shard_id = 0, .table_id = 0, .timeline_id = 1, .epoch = 1 }, .{});
     defer primary.close();
     var target = try metadata_apply_client.RaftApplyStore.init(alloc, .{ .root_dir = root ++ "/target" });
@@ -4165,7 +4185,7 @@ test "opaque metadata standby acknowledgement cannot retire an outbox across pro
     cleanup(root);
     defer cleanup(root);
     try std.Io.Dir.cwd().createDirPath(std.testing.io, root);
-    const primary_mod = @import("hot_standby/primary.zig");
+    const primary_mod = @import("../replication/hot_standby/primary.zig");
     const gate_mod = @import("hot_standby/public_gate_state.zig");
     var primary = try primary_mod.Primary.open(alloc, root ++ "/standby.log", root ++ "/slots", .{ .cluster_id = 7, .shard_id = 0, .table_id = 0, .timeline_id = 1, .epoch = 1 }, .{});
     defer primary.close();

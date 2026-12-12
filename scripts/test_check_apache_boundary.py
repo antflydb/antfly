@@ -28,7 +28,8 @@ import check_apache_boundary as boundary
 class ApacheBoundaryTests(unittest.TestCase):
     def test_server_hot_standby_owners_use_apache(self):
         owners = boundary.server_only_sources()
-        self.assertIn("storage/hot_standby/primary.zig", owners)
+        self.assertIn("replication/hot_standby/primary.zig", owners)
+        self.assertIn("storage/hot_standby/db_commit.zig", owners)
         self.assertIn("storage/metadata_hot_standby_port.zig", owners)
         for owner in owners:
             with self.subTest(owner=owner):

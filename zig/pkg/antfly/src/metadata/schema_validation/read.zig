@@ -355,6 +355,7 @@ pub fn ownerReadHttpFailure(status: u16, body: []const u8) ?anyerror {
         error.MetadataReplicationPending,              error.MetadataIncarnationMismatch,          error.StoreRootEnrollmentChanged,
         error.IndexOwnerReceiptChanged,                error.Forbidden,                            error.CatalogPublicationProofPending,
         error.NotLeader,                               error.DeadlineExceeded,                     error.Cancelled,
+        error.UnsupportedOperation,
     }) |err| if (status == local.system_catalog_domain.httpStatus(err) and std.mem.eql(u8, body, @errorName(err))) return err;
     return null;
 }

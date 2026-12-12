@@ -78,7 +78,12 @@ pub const batch_dag_constraint_protocol_version: u16 = 78;
 pub const batch_document_reader_provenance_protocol_version: u16 = 79;
 /// Source finalization rejects an unacknowledged delta in log order.
 pub const batch_split_finalize_ack_protocol_version: u16 = 80;
-pub const batch_protocol_version: u16 = batch_split_finalize_ack_protocol_version;
+/// Version 81 can fence a canceled split attempt even before prepare has
+/// reached the source. Older peers cannot interpret the cancel command.
+pub const batch_split_cancel_protocol_version: u16 = 81;
+/// Version 82 qualifies the private split destination's typed apply results.
+pub const batch_split_destination_protocol_version: u16 = 82;
+pub const batch_protocol_version: u16 = batch_split_destination_protocol_version;
 pub const maximum_decodable_batch_protocol_version: u16 = batch_protocol_version;
 pub const batch_split_origin_enrollment_protocol_version: u16 = 54;
 pub const batch_split_history_seed_protocol_version: u16 = 53;

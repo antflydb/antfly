@@ -15,6 +15,8 @@
 
 const std = @import("std");
 
+pub const MutationOutcome = enum { unknown, not_applied };
+
 /// Metadata operations that lost their linearizable authority may be retried
 /// against the current leader. Keep this classification shared so embedded,
 /// public HTTP, and metadata HTTP paths expose the same availability contract.

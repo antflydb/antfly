@@ -31,6 +31,10 @@ pub const TransitionPhase = enum {
     finalized,
     rolling_back,
     rolled_back,
+
+    pub fn allowsSplitReplay(self: TransitionPhase) bool {
+        return self == .replay_deltas or self == .cutover_pending or self == .finalizing;
+    }
 };
 
 pub const TransitionIdentity = struct {

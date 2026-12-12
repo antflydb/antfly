@@ -977,6 +977,14 @@ pub fn captureSnapshot(alloc: std.mem.Allocator, source: anytype) !AdminSnapshot
 }
 
 pub fn captureSnapshotWithBudget(alloc: std.mem.Allocator, source: anytype, budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget) !AdminSnapshot {
+    var snapshot = try captureSnapshotProjection(alloc, source, budget);
+    errdefer freeSnapshot(alloc, source, &snapshot);
+    try finishSnapshot(alloc, &snapshot, budget);
+    return snapshot;
+}
+
+/// Copy the authoritative records while the caller holds its read fence.
+pub fn captureSnapshotProjection(alloc: std.mem.Allocator, source: anytype, budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget) !AdminSnapshot {
     try budget.checkpoint();
     const SourceType = @TypeOf(source);
     const SourceDeclType = switch (@typeInfo(SourceType)) {
@@ -1037,8 +1045,6 @@ pub fn captureSnapshotWithBudget(alloc: std.mem.Allocator, source: anytype, budg
         snapshot.extension_dependencies = try source.listProjectedExtensionDependencies(alloc);
     }
     try budget.checkpoint();
-    snapshot.replication_source_action_hints = try deriveReplicationSourceActionHints(alloc, snapshot.tables, snapshot.replication_source_statuses);
-    try budget.checkpoint();
     snapshot.split_transitions = try source.listProjectedSplitTransitions(alloc);
     snapshot.merge_transitions = try source.listProjectedMergeTransitions(alloc);
     if (@hasDecl(SourceDeclType, "observeSplitTransition")) {
@@ -1047,6 +1053,14 @@ pub fn captureSnapshotWithBudget(alloc: std.mem.Allocator, source: anytype, budg
     if (@hasDecl(SourceDeclType, "observeMergeTransition")) {
         snapshot.merge_observations = try captureMergeObservations(alloc, source, snapshot.merge_transitions);
     }
+    try budget.checkpoint();
+    return snapshot;
+}
+
+/// Derive presentation data from the owned projection after releasing the read fence.
+pub fn finishSnapshot(alloc: std.mem.Allocator, snapshot: *AdminSnapshot, budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget) !void {
+    try budget.checkpoint();
+    snapshot.replication_source_action_hints = try deriveReplicationSourceActionHints(alloc, snapshot.tables, snapshot.replication_source_statuses);
     const merged_split_observations = try cloneSplitRuntimeObservations(alloc, snapshot.split_observations);
     defer if (merged_split_observations.len > 0) alloc.free(merged_split_observations);
     const merged_merge_observations = try cloneMergeRuntimeObservations(alloc, snapshot.merge_observations);
@@ -1065,7 +1079,6 @@ pub fn captureSnapshotWithBudget(alloc: std.mem.Allocator, source: anytype, budg
         merged_merge_observations,
     );
     try budget.checkpoint();
-    return snapshot;
 }
 
 pub fn freeSnapshot(alloc: std.mem.Allocator, source: anytype, snapshot: *AdminSnapshot) void {

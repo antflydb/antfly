@@ -1,0 +1,4759 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise catalog provisioning and recovery in the production metadata executable."""
+
+import argparse
+import base64
+import hashlib
+import hmac
+import json
+import math
+import os
+import secrets
+import signal
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier, BoundedSemaphore
+
+from hosted_agent_recovery import MetadataCluster
+
+
+LOST_PREPARED_REPLY = (
+    "database-prepared-lost-reply",
+    "database-prepared-rollback-lost-reply",
+)
+PREPARED_COMMIT = ("database-prepared-commit", "database-prepared-lost-reply")
+PREPARED_DATABASE_RETIREMENT = (
+    "database-prepared",
+    "database-prepared-commit",
+    *LOST_PREPARED_REPLY,
+)
+FORCED_DATABASE_RETIREMENT = ("database-force", *PREPARED_DATABASE_RETIREMENT)
+DATABASE_RETIREMENT = ("database", *FORCED_DATABASE_RETIREMENT)
+SCOPE_RETIREMENT = ("schema", *DATABASE_RETIREMENT)
+
+
+def service_token(credentials):
+    def encode(blob):
+        return base64.urlsafe_b64encode(blob).rstrip(b"=")
+
+    now = int(time.time())
+    header = {"alg": "HS256", "typ": "JWT"}
+    payload = {
+        "iss": credentials["ANTFLY_INTERNAL_SERVICE_ISSUER"],
+        "sub": "antfly-node",
+        "aud": "antfly-internal-v1",
+        "principal_kind": "service",
+        "admin": True,
+        "iat": now,
+        "exp": now + 60,
+    }
+    message = b".".join(encode(json.dumps(part).encode()) for part in (header, payload))
+    key = credentials["ANTFLY_INTERNAL_SERVICE_SECRET"].encode()
+    signature = hmac.new(key, message, hashlib.sha256).digest()
+    return (message + b"." + encode(signature)).decode()
+
+
+def setting_grant(credentials, query, purpose):
+    expiry = int(time.time()) + 60
+    key = hmac.digest(
+        credentials["ANTFLY_SETTING_AUTHORITY_SECRET"].encode(),
+        b"antfly/sql-setting-authority/key/v1",
+        "sha256",
+    )
+    payload = (
+        b"sql-setting-catalog-v1"
+        + credentials["ANTFLY_SETTING_AUTHORITY_ISSUER"].encode()
+        + b"\x00"
+        + purpose.encode()
+        + expiry.to_bytes(8, "little", signed=True)
+        + hashlib.sha256(json.dumps(query).encode()).digest()
+    )
+    mac = hmac.new(key, payload, hashlib.sha256).hexdigest()
+    return f"v1:{expiry}:{mac}"
+
+
+def request(cluster, node, method, path, body=None, *, signed=True, headers=None):
+    uri = cluster.cluster[str(node)]["orchestration_url"] + path
+    headers = {"Content-Type": "application/json", **(headers or {})}
+    if signed:
+        headers["X-Antfly-Trusted-Principal"] = service_token(cluster.credentials)
+    # A background catalog transition can win the exact-prefix race.
+    # Retry only when the server proves this mutation had no effect.
+    deadline = time.monotonic() + 10
+    while True:
+        status, payload, response_headers = json_response(
+            uri, method, body, headers=headers
+        )
+        if (
+            status != 503
+            or response_headers.get("X-Antfly-Raft-Mutation-Outcome")
+            != "not-applied-v1"
+            or time.monotonic() >= deadline
+        ):
+            return status, payload
+        time.sleep(0.1)
+
+
+def json_request(uri, method, body=None, *, headers=None, timeout=8):
+    status, payload, _ = json_response(
+        uri, method, body, headers=headers, timeout=timeout
+    )
+    return status, payload
+
+
+def json_response(uri, method, body=None, *, headers=None, timeout=8):
+    data = json.dumps(body).encode() if body is not None else None
+    outgoing = urllib.request.Request(
+        uri,
+        data=data,
+        headers=headers or {"Content-Type": "application/json"},
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(outgoing, timeout=timeout) as res:
+            return res.status, res.read(), res.headers
+    except urllib.error.HTTPError as err:
+        return err.code, err.read(), err.headers
+
+
+def quepaxa_applied_index(checkpoint):
+    encoded = checkpoint.read_bytes()
+    assert len(encoded) == 92 and encoded[:4] == b"QPC2", checkpoint
+    return int.from_bytes(encoded[20:28], "little")
+
+
+def mixed_index_label(count):
+    if count == 0:
+        return "queuedindexseed"
+    return "queuedindexodd" if count % 2 else "queuedindexeven"
+
+
+def assert_mixed_index(reader, keys, count):
+    expected = {mixed_index_label(count): set(keys)}
+    for stale in (mixed_index_label(0), mixed_index_label(count + 1)):
+        expected[stale] = set()
+    deadline = time.monotonic() + 35
+    for label, expected_keys in expected.items():
+        while True:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, (label, expected_keys)
+            status, body = json_request(
+                reader + "/db/v1/tables/placed/query",
+                "POST",
+                {
+                    "full_text_index": "full_text_index_v0",
+                    "full_text_search": {"match": label, "field": "label"},
+                    "fields": ["label"],
+                    "limit": len(keys),
+                },
+                timeout=min(remaining, 8),
+            )
+            if status == 200:
+                query = json.loads(body)["responses"][0]
+                if query["status"] == 200:
+                    hits = (query.get("hits") or {}).get("hits", [])
+                    if {hit["_id"] for hit in hits} == expected_keys:
+                        assert all(hit["_source"]["label"] == label for hit in hits), (
+                            hits
+                        )
+                        break
+            time.sleep(0.2)
+
+
+REQUEST_DISPATCH_UNAVAILABLE = (
+    b'{"error":"REQUEST_DISPATCH_UNAVAILABLE","message":"request was not dispatched"}'
+)
+
+
+def assert_mixed_document(reader, key, count, indexed, *, cold=False, admission=None):
+    deadline = time.monotonic() + 8
+    retries = Counter()
+    uri = reader + f"/db/v1/tables/placed/documents/{key}?consistency=read_index"
+    while True:
+        if admission is not None:
+            assert admission.acquire(timeout=max(0, deadline - time.monotonic())), (
+                key,
+                count,
+                retries,
+            )
+        try:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, (key, count, retries)
+            status, body = json_request(uri, "GET", timeout=remaining)
+        finally:
+            if admission is not None:
+                admission.release()
+        if status != 503:
+            assert status == 200, (status, body)
+            document = json.loads(body)
+            assert document["count"] == count, (key, document)
+            if indexed:
+                assert document["label"] == mixed_index_label(count), (
+                    key,
+                    document,
+                )
+            return retries
+        if body == REQUEST_DISPATCH_UNAVAILABLE:
+            retries["dispatch"] += 1
+        elif cold:
+            retries["cold_unavailable"] += 1
+        else:
+            try:
+                problem = json.loads(body)
+            except ValueError as err:
+                raise AssertionError((key, status, body)) from err
+            assert (
+                problem.get("code") == "storage_read_temporarily_unavailable"
+                and problem.get("retryable") is True
+            ), (status, problem)
+            retries["storage_unavailable"] += 1
+        time.sleep(0.01)
+
+
+def measure_public_mixed_rows(
+    writer,
+    readers,
+    protocol,
+    clients,
+    iterations,
+    *,
+    metadata_backend="quepaxa",
+    checkpoint=None,
+    profile="custom_schema",
+    write_admission_limit=None,
+    read_concurrency=None,
+):
+    table_path = "/db/v1/tables/placed"
+    batch_url = writer + table_path + "/batch"
+    keys = [f"mixed-{index:06d}" for index in range(clients)]
+    indexed = profile == "default_full_text"
+    assignments = [(key, index % len(readers)) for index, key in enumerate(keys)]
+    admissions = [
+        BoundedSemaphore(read_concurrency) if read_concurrency is not None else None
+        for _ in readers
+    ]
+
+    def write(payload):
+        deadline = time.monotonic() + 35
+        retries = 0
+        dispatch_retries = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, (payload, retries)
+            status, body, headers = json_response(
+                batch_url, "POST", {"sync_level": "write", **payload}, timeout=remaining
+            )
+            # This response comes from the write admission gate before dispatch.
+            # Retrying an ambiguous error could increment the document twice.
+            if status == 429 and body == b"write capacity exhausted":
+                assert headers.get("Retry-After") == "1", (status, body, headers)
+                retries += 1
+                time.sleep(min(1, max(0, deadline - time.monotonic())))
+                continue
+            if status == 503 and body == REQUEST_DISPATCH_UNAVAILABLE:
+                dispatch_retries += 1
+                time.sleep(min(0.01, max(0, deadline - time.monotonic())))
+                continue
+            assert status == 201, (status, body)
+            result = json.loads(body)
+            assert result["status"] == "committed", result
+            return result, retries, dispatch_retries
+
+    for key, voter in assignments:
+        document = {"count": 0}
+        if indexed:
+            document["label"] = mixed_index_label(0)
+        result, _, _ = write({"inserts": {key: document}})
+        assert result["inserted"] == 1, result
+        assert_mixed_document(readers[voter], key, 0, indexed)
+
+    ready = Barrier(clients + 1)
+
+    def run_client(key, voter):
+        operations = [{"op": "$inc", "path": "count", "value": 1}]
+        if indexed:
+            operations.append(
+                {"op": "$set", "path": "label", "value": mixed_index_label(0)}
+            )
+        batch = {"transforms": [{"key": key, "operations": operations}]}
+
+        writes = []
+        reads = []
+        write_retries = 0
+        dispatch_retries = 0
+        read_retries = Counter()
+        ready.wait()
+        for count in range(1, iterations + 1):
+            if indexed:
+                operations[1]["value"] = mixed_index_label(count)
+            begin = time.monotonic_ns()
+            result, retries, rejected = write(batch)
+            writes.append(time.monotonic_ns() - begin)
+            write_retries += retries
+            dispatch_retries += rejected
+            assert result["transformed"] == 1, result
+            begin = time.monotonic_ns()
+            read_retries.update(
+                assert_mixed_document(
+                    readers[voter], key, count, indexed, admission=admissions[voter]
+                )
+            )
+            reads.append(time.monotonic_ns() - begin)
+        return writes, reads, write_retries, dispatch_retries, read_retries
+
+    first_index = quepaxa_applied_index(checkpoint) if checkpoint else None
+    with ThreadPoolExecutor(max_workers=clients) as pool:
+        futures = [pool.submit(run_client, key, voter) for key, voter in assignments]
+        begin = time.monotonic_ns()
+        ready.wait()
+        results = [future.result() for future in futures]
+        elapsed = time.monotonic_ns() - begin
+    slots = (
+        {"applied_slots": quepaxa_applied_index(checkpoint) - first_index}
+        if checkpoint
+        else {}
+    )
+    read_retries = Counter()
+    for _, _, _, _, retries in results:
+        read_retries.update(retries)
+
+    def summarize(samples):
+        samples = sorted(samples)
+        return {
+            "count": len(samples),
+            "p50_ms": round(samples[math.ceil(len(samples) * 0.50) - 1] / 1e6, 3),
+            "p99_ms": round(samples[math.ceil(len(samples) * 0.99) - 1] / 1e6, 3),
+        }
+
+    if indexed:
+        for reader in readers:
+            assert_mixed_index(reader, keys, iterations)
+    for key, voter in assignments:
+        assert_mixed_document(readers[voter], key, iterations, indexed)
+    print(
+        json.dumps(
+            {
+                "data_backend": protocol,
+                "metadata_backend": metadata_backend,
+                "default_schema": profile != "custom_schema",
+                "default_full_text": indexed,
+                "clients": clients,
+                "pairs_per_client": iterations,
+                "write_admission_limit_override": write_admission_limit,
+                "read_concurrency_limit": read_concurrency,
+                "read_voters": len(readers),
+                "operations_per_s": round(2 * clients * iterations * 1e9 / elapsed, 2),
+                "updates": summarize(
+                    sample for writes, _, _, _, _ in results for sample in writes
+                ),
+                "strong_reads": summarize(
+                    sample for _, reads, _, _, _ in results for sample in reads
+                ),
+                "write_admission_retries": sum(
+                    retries for _, _, retries, _, _ in results
+                ),
+                "write_dispatch_retries": sum(
+                    retries for _, _, _, retries, _ in results
+                ),
+                "strong_read_retries": sum(read_retries.values()),
+                "strong_read_dispatch_retries": read_retries["dispatch"],
+                "strong_read_storage_unavailable_retries": read_retries[
+                    "storage_unavailable"
+                ],
+                **slots,
+            }
+        ),
+        flush=True,
+    )
+    return keys
+
+
+def await_ready(cluster, nodes, expected=200):
+    pending = set(nodes)
+    deadline = time.monotonic() + 90
+    while pending and time.monotonic() < deadline:
+        for node in list(pending):
+            if cluster.processes[node].poll() is not None:
+                raise AssertionError(
+                    f"Node {node} exited\n{cluster.logs[node].read_text()}"
+                )
+            try:
+                if (
+                    request(cluster, node, "GET", "/readyz", signed=False)[0]
+                    == expected
+                ):
+                    pending.remove(node)
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                pass
+        if pending:
+            time.sleep(0.1)
+    assert not pending, {node: cluster.logs[node].read_text() for node in pending}
+
+
+def assert_definition_changes(cluster, node, table, admin_route, head, other_node=None):
+    def current():
+        status, body = request(cluster, node, "POST", admin_route, {})
+        assert status == 200, (status, body)
+        return next(
+            record
+            for record in json.loads(body)["tables"]
+            if record["name"] == table.rsplit("/", 1)[-1]
+        )
+
+    before = current()
+    version = json.loads(before["schema_json"] or "{}").get("version", 0)
+    headers = {
+        "X-Antfly-Schema-Mutation-Mode": "replace",
+        "X-Antfly-Expected-Schema-Version": str(version),
+    }
+    schema_route = table + "/schema:mutate"
+
+    def schema(field):
+        return {
+            "default_type": "doc",
+            "document_schemas": {
+                "doc": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {field: {"type": "string"}},
+                    }
+                }
+            },
+        }
+
+    status, body = request(
+        cluster,
+        node,
+        "POST",
+        schema_route,
+        schema("category"),
+        signed=False,
+        headers=headers,
+    )
+    assert status in (401, 403), (status, body)
+    with ThreadPoolExecutor(max_workers=2) as submit:
+        writes = [
+            submit.submit(
+                request,
+                cluster,
+                voter,
+                "POST",
+                schema_route,
+                schema(field),
+                headers=headers,
+            )
+            for voter, field in ((node, "category"), (other_node or node, "title"))
+        ]
+        responses = [write.result() for write in writes]
+    assert sorted(status for status, _ in responses) == [200, 409], responses
+    applied = next(json.loads(body) for status, body in responses if status == 200)
+    assert applied["version"] == version + 1, applied
+    updated = current()
+    assert updated["schema_json"] == applied["schema_json"], updated
+
+    replacement = {**updated, "description": "qualified catalog definition"}
+    definition_route = table + "/definition:stamped"
+    status, body = request(
+        cluster,
+        node,
+        "PUT",
+        definition_route,
+        {"expected": updated, "definition": replacement},
+    )
+    assert status == 202, (status, body)
+    stamp = json.loads(body)
+    for field in ("metadata_group_id", "metadata_incarnation"):
+        assert stamp[field] == head[field], stamp
+    assert stamp["index"] > 0 and stamp["term"] > 0, stamp
+    status, body = request(
+        cluster,
+        node,
+        "PUT",
+        definition_route,
+        {
+            "expected": updated,
+            "definition": {**replacement, "description": "stale edit"},
+        },
+    )
+    assert status == 409, (status, body)
+    final = current()
+    assert final["description"] == replacement["description"], final
+    index = table + "/indexes/metadata_text"
+    status, body = request(cluster, node, "PUT", index, {"type": "full_text"})
+    assert status == 202, (status, body)
+    indexed = current()
+    authored_index = json.loads(indexed["indexes_json"])["metadata_text"]
+    for name in ("table-routing-snapshot", "linearizable-table-routing-snapshot"):
+        status, body = request(
+            cluster,
+            node,
+            "POST",
+            "/internal/v2/catalog/" + name,
+            {"table_name": indexed["name"]},
+        )
+        assert status == 200, (status, body)
+        owner = json.loads(body)["tables"][0]
+        assert owner["table_id"] == indexed["table_id"], owner
+        assert json.loads(owner["schema_json"]) == json.loads(indexed["schema_json"]), (
+            owner
+        )
+        assert json.loads(owner["indexes_json"])["metadata_text"] == authored_index, (
+            owner
+        )
+    progress = {
+        "table_id": indexed["table_id"],
+        "node_id": 99,
+        "schema_version": json.loads(indexed["schema_json"])["version"],
+    }
+    status, body = request(
+        cluster, node, "POST", "/internal/v1/schema-progress/batch", [progress]
+    )
+    assert status == 200, (status, body)
+    status, body = request(cluster, node, "POST", admin_route, {})
+    assert status == 200, (status, body)
+    assert progress in json.loads(body)["schema_progresses"], body
+
+    status, body = request(cluster, node, "DELETE", index)
+    assert status == 204, (status, body)
+    final = current()
+    assert "metadata_text" not in json.loads(final["indexes_json"])
+    return final
+
+
+def catalog_call(cluster, voter, query, *, retryable=False, expected_status=200):
+    headers = {}
+    purpose = None
+    if "fk_initial_create_status" in query:
+        purpose = "read"
+    elif any(
+        call in query
+        for call in (
+            "store_root_enroll",
+            "store_root_enrollment_status",
+            "sql_sequence_snapshot",
+            "sql_sequence_counter_mutate",
+            "sql_sequence_counter_outcome",
+            "table_retirement_queue",
+            "table_retirement_owner_work",
+            "scope_retirement_work",
+            "sql_prepared_read",
+            "sql_lock_read",
+            "restore_coordinator_read",
+            "restore_coordinator_progress",
+            "restore_coordinator_receipt",
+            "restore_coordinator_apply",
+            "backup_cohort_read",
+            "backup_cohort_first",
+            "backup_cohort_write",
+            "reserve_quepaxa_successor",
+            "quepaxa_replacement_candidate",
+            "quepaxa_successor_plan",
+            "record_quepaxa_successor_readiness",
+            "quepaxa_successor_ready_cut",
+            "activate_quepaxa_successor",
+        )
+    ):
+        purpose = "admin"
+    if purpose:
+        headers["X-Antfly-Setting-Grant"] = setting_grant(
+            cluster.credentials, query, purpose
+        )
+    deadline = time.monotonic() + 10
+    while True:
+        status, body = request(
+            cluster,
+            voter,
+            "POST",
+            "/internal/v1/system-catalog",
+            query,
+            headers={
+                "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+                **headers,
+            },
+        )
+        if not (
+            "store_root_enroll" in query
+            and status == 500
+            and body == b"MetadataMutationNotApplied"
+            and time.monotonic() < deadline
+        ):
+            break
+        time.sleep(0.1)
+    if retryable and status == 503:
+        return None
+    assert status == expected_status, (voter, status, body)
+    return json.loads(body) if status == 200 else body
+
+
+def start_catalog_voter(
+    cluster,
+    voter,
+    metadata_backend,
+    mode,
+    placement_backend,
+    *,
+    binary=None,
+    reconcile_successors=False,
+    repair_placements=False,
+    repair_failed_stores=False,
+    automatic_split_bytes=None,
+):
+    if metadata_backend == "quepaxa":
+        cluster.start(
+            voter,
+            mode,
+            binary=binary,
+            catalog=True,
+            initial_placement=True,
+            placement_backend=placement_backend,
+            reconcile_successors=reconcile_successors,
+            repair_placements=repair_placements,
+            repair_failed_stores=repair_failed_stores,
+            automatic_split_bytes=automatic_split_bytes,
+        )
+    else:
+        cluster.start(voter, binary=binary)
+
+
+def restart_catalog_majority(
+    cluster, placement_backend="quepaxa", *, metadata_backend="quepaxa"
+):
+    for voter in (2, 3):
+        cluster.stop(voter)
+    for voter in (2, 3):
+        start_catalog_voter(
+            cluster, voter, metadata_backend, "recover", placement_backend
+        )
+    await_ready(cluster, (2, 3))
+    if metadata_backend == "raft":
+        await_raft_metadata_leader(cluster)
+
+
+def ddl_not_admitted(status, reply):
+    message = reply.get("message", "")
+    before_catalog_submission = reply.get("code") == "53300" and message.startswith(
+        (
+            "A consistent SQL statement read is temporarily unavailable.",
+            "The relation catalog publication is not ready to authorize this DDL. No schema change was admitted.",
+            "The metadata cluster is not yet ready for coordinated catalog publication. No schema change was admitted.",
+        )
+    )
+    superseded = reply.get("code") == "55P03" and message.startswith(
+        "The database was busy with competing work; the statement was not applied."
+    )
+    return (
+        status == 503
+        and (before_catalog_submission or superseded)
+        and reply.get("retryable") is True
+        and reply.get("transaction_status") == "idle"
+        and all(
+            reply.get(field) is None
+            for field in (
+                "transaction_id",
+                "mutation_outcome",
+                "admission_outcome",
+                "status",
+                "ddl_receipt",
+                "catalog_receipt",
+            )
+        )
+    )
+
+
+def assert_public_sql_sequence_recovery(cluster, apis):
+    api, survivor, peer = (apis[node] + "/db/v1/sql" for node in (100, 101, 102))
+
+    def mutate(endpoint, statement, timeout=25):
+        status, body = json_request(
+            endpoint, "POST", {"statement": statement}, timeout=timeout
+        )
+        return status, json.loads(body)
+
+    sequence = "qualification_counter"
+
+    def sequence_ddl(endpoint, statement):
+        deadline = time.monotonic() + 25
+        while True:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, statement
+            status, reply = mutate(endpoint, statement, timeout=remaining)
+            if not ddl_not_admitted(status, reply):
+                break
+            time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+        assert status == 200 and reply["catalog_receipt"]["state"] == "committed", (
+            status,
+            reply,
+        )
+
+    def next_value(endpoint):
+        status, reply = mutate(endpoint, f"SELECT nextval('{sequence}')")
+        assert status == 200 and len(reply["rows"]) == 1, (status, reply)
+        return int(reply["rows"][0][0])
+
+    sequence_ddl(api, f"CREATE SEQUENCE {sequence} START 100 INCREMENT 3 CACHE 1")
+    assert next_value(peer) == 100
+    assert next_value(survivor) == 103
+    snapshot = catalog_call(
+        cluster,
+        2,
+        {
+            "sql_sequence_snapshot": {
+                "targets": [{"table": sequence}],
+                "include_counters": True,
+            }
+        },
+    )
+    entry = snapshot["entries"][0]
+    counter = {
+        "target": entry["target"],
+        "namespace_id": entry["namespace_id"],
+        "sequence_id": entry["value"]["sequence"]["id"],
+        "incarnation": snapshot["incarnation"],
+        "request": {
+            "expected": entry["counter"],
+            "request_id": list(secrets.token_bytes(16)),
+            "operation": {"set": {"value": 103, "called": True}},
+        },
+    }
+    receipt = catalog_call(cluster, 2, {"sql_sequence_counter_mutate": counter})
+    assert receipt["success"]["state"]["revision"] == entry["counter"]["revision"] + 1
+    cluster.stop(1)
+    restart_catalog_majority(cluster)
+    assert (
+        catalog_call(cluster, 3, {"sql_sequence_counter_outcome": counter}) == receipt
+    )
+    assert next_value(survivor) == 106
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(next_value, (peer, survivor))) == [109, 112]
+    assert (
+        catalog_call(cluster, 2, {"sql_sequence_counter_outcome": counter}) == receipt
+    )
+
+    sequence_ddl(peer, f"ALTER SEQUENCE {sequence} RESTART WITH 200")
+    assert next_value(survivor) == 200
+    sequence_ddl(survivor, f"DROP SEQUENCE {sequence}")
+    restart_catalog_majority(cluster)
+    status, reply = mutate(peer, f"SELECT nextval('{sequence}')")
+    assert status != 200 and reply.get("code") == "42P01", (status, reply)
+
+
+def assert_public_sql_recovery(
+    cluster,
+    processes,
+    apis,
+    start_data,
+    *,
+    metadata_backend="quepaxa",
+    sql_drop=False,
+    sql_fk=False,
+    sql_session=False,
+    sql_validation_cli=None,
+):
+    scope_retirement = sql_drop in SCOPE_RETIREMENT
+    retire_database = sql_drop in DATABASE_RETIREMENT
+    force = sql_drop in FORCED_DATABASE_RETIREMENT
+    prepare_retirement = sql_drop in PREPARED_DATABASE_RETIREMENT
+    lose_prepared_reply = sql_drop in LOST_PREPARED_REPLY
+    commit_prepared = sql_drop in PREPARED_COMMIT
+    logical_database = "sql_retirement_db" if retire_database else "default"
+    namespace = "sql_retirement_scope" if sql_drop == "schema" else "public"
+    relation = "sql_qualification"
+    name = f"{namespace}.{relation}" if sql_drop == "schema" else relation
+    peer_relation = f"{relation}_peer"
+    ingress = 100
+    api = apis[ingress] + "/db/v1/sql"
+    placement_backend = (
+        "raft" if sql_validation_cli or metadata_backend == "raft" else "quepaxa"
+    )
+
+    def restart_metadata():
+        restart_catalog_majority(
+            cluster, placement_backend, metadata_backend=metadata_backend
+        )
+
+    def execute_sql(endpoint, statement, timeout, database, *, connection=None):
+        payload = {"statement": statement}
+        if database != "default":
+            payload["database"] = database
+        if connection is not None:
+            payload["connection_id"] = connection
+        status, body = json_request(endpoint, "POST", payload, timeout=timeout)
+        return status, json.loads(body)
+
+    def open_connection(endpoint):
+        status, body = json_request(
+            endpoint + "/connections",
+            "POST",
+            {"database": logical_database},
+            timeout=25,
+        )
+        assert status == 200, (status, body)
+        return json.loads(body)["connection_id"]
+
+    def observe_operation(endpoint, receipt):
+        status, body = json_request(
+            endpoint + "/operations/status",
+            "POST",
+            {"recovery_token": receipt["recovery_token"]},
+            timeout=25,
+        )
+        recovered = json.loads(body)
+        assert status == 200, (status, recovered)
+        assert recovered["recovery_token"] == receipt["recovery_token"], recovered
+        return recovered
+
+    def recover_create(endpoint, receipt):
+        deadline = time.monotonic() + 25
+        while True:
+            recovered = observe_operation(endpoint, receipt)
+            if recovered["state"] == "committed":
+                return recovered
+            assert recovered["state"] in ("unknown", "pending"), recovered
+            assert time.monotonic() < deadline, recovered
+            time.sleep(0.5)
+
+    def create(statement, database=logical_database):
+        deadline = time.monotonic() + 25
+        while True:
+            status, reply = execute_sql(api, statement, 20, database)
+            if status == 200:
+                break
+            receipt = reply.get("catalog_receipt") or {}
+            if status == 409 and receipt.get("state") == "unknown":
+                reply["catalog_receipt"] = recover_create(api, receipt)
+                break
+            # A retry needs a response proving that the DDL never ran.
+            assert ddl_not_admitted(status, reply) and time.monotonic() < deadline, (
+                statement,
+                status,
+                reply,
+            )
+            time.sleep(0.5)
+        return reply
+
+    if retire_database:
+        create(f"CREATE DATABASE {logical_database}", database="default")
+    if sql_drop == "schema":
+        create(f"CREATE SCHEMA {namespace}")
+    score_type = "BIGINT" if sql_validation_cli else "BIGINT NOT NULL"
+    tables = {relation: name}
+    if prepare_retirement:
+        tables[peer_relation] = peer_relation
+    table_ids = {}
+    for table, qualified in tables.items():
+        reply = create(
+            f"CREATE TABLE {qualified} (id TEXT PRIMARY KEY, score {score_type})"
+        )
+        assert reply["catalog_receipt"]["state"] == "committed", reply
+        table_ids[table] = int(reply["ddl_receipt"]["table_id"])
+    table_id = table_ids[relation]
+
+    def resolve(voter, table=relation):
+        return catalog_call(
+            cluster,
+            voter,
+            {
+                "resolve": {
+                    "database": logical_database,
+                    "namespace": namespace,
+                    "table": table,
+                }
+            },
+        )
+
+    def catalog_readers():
+        if metadata_backend == "raft":
+            return (await_raft_metadata_leader(cluster),)
+        return (2, 3)
+
+    def restart_data_majority(voters):
+        def stores():
+            status, body = request(
+                cluster,
+                catalog_readers()[0],
+                "POST",
+                "/internal/v1/catalog/linearizable-snapshot",
+                {},
+            )
+            if status == 503:
+                return {}
+            assert status == 200, (status, body)
+            return {store["store_id"]: store for store in json.loads(body)["stores"]}
+
+        previous = stores()
+        assert all(node in previous for node in voters), previous
+        for process in processes.values():
+            process.kill()
+            process.wait(timeout=15)
+        for node in voters:
+            start_data(node)
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            current = stores()
+            if all(
+                node in current
+                and current[node]["live"]
+                and current[node]["reporter_incarnation"]
+                != previous[node]["reporter_incarnation"]
+                for node in voters
+            ):
+                return tuple(current[node]["api_url"] + "/db/v1/sql" for node in voters)
+            assert all(processes[node].poll() is None for node in voters)
+            time.sleep(0.4)
+        raise AssertionError("Cold data majority did not register")
+
+    def resolve_tables(voter):
+        return tuple(resolve(voter, table) for table in tables)
+
+    original, *other_copies = (resolve_tables(voter) for voter in catalog_readers())
+    assert all(original) and tuple(row["table_id"] for row in original) == tuple(
+        table_ids.values()
+    ), original
+    assert all(copy == original for copy in other_copies)
+    if sql_drop:
+        cluster.stop(1)
+    restart_metadata()
+    assert all(resolve_tables(voter) == original for voter in catalog_readers())
+
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline:
+        status, body = request(
+            cluster,
+            catalog_readers()[0],
+            "POST",
+            "/internal/v1/catalog/linearizable-snapshot",
+            {},
+        )
+        if status == 503 and placement_backend == "raft":
+            time.sleep(0.25)
+            continue
+        assert status == 200, (status, body)
+        snapshot = json.loads(body)
+        ranges = [
+            row for row in snapshot["ranges"] if row["table_id"] in table_ids.values()
+        ]
+        groups = {row["group_id"] for row in ranges}
+        if len(ranges) == len(groups) == len(table_ids):
+            assert {row["table_id"] for row in ranges} == set(table_ids.values()), (
+                ranges
+            )
+            if placement_backend == "raft":
+                members = {group: {} for group in groups}
+                for store in snapshot["stores"]:
+                    for replica in store.get("group_statuses", []):
+                        group = replica["group_id"]
+                        if group in groups:
+                            members[group][store["store_id"]] = replica
+                if all(
+                    replicas.keys() == apis.keys()
+                    and sum(replica["local_leader"] for replica in replicas.values())
+                    == 1
+                    for replicas in members.values()
+                ):
+                    break
+            elif all(
+                any(
+                    (cluster.root / f"data-{node}").rglob(
+                        f"quepaxa-data-admitted-{group}"
+                    )
+                )
+                for group in groups
+                for node in apis
+            ):
+                break
+        time.sleep(0.25)
+    else:
+        raise AssertionError("SQL table did not enroll on every data voter")
+
+    def mutate(
+        endpoint, statement, *, await_visibility=False, database=logical_database
+    ):
+        deadline = time.monotonic() + 30
+        while True:
+            status, reply = execute_sql(endpoint, statement, 25, database)
+            read_unavailable = (
+                status == 503
+                and reply.get("code") == "53300"
+                and reply.get("message", "").startswith(
+                    "A consistent SQL statement read"
+                )
+                and reply.get("retryable")
+            )
+            not_yet_visible = (
+                await_visibility and status == 400 and reply.get("code") == "42P01"
+            )
+            busy_not_applied = (
+                status == 503
+                and reply.get("code") == "55P03"
+                and reply.get("retryable")
+                and reply.get("transaction_status") == "idle"
+            )
+            if not (
+                (
+                    (
+                        (sql_fk or sql_validation_cli)
+                        and (read_unavailable or not_yet_visible or busy_not_applied)
+                    )
+                    or (
+                        sql_session
+                        and read_unavailable
+                        and reply.get("transaction_status") == "idle"
+                    )
+                )
+                and time.monotonic() < deadline
+            ):
+                return status, reply
+            time.sleep(0.4)
+
+    def write(endpoint, statement, *, await_visibility=False):
+        status, reply = mutate(endpoint, statement, await_visibility=await_visibility)
+        assert status == 200 and reply["rows_affected"] == 1, (status, reply)
+
+    write(api, f"INSERT INTO {name} (id, score) VALUES ('a', 10)")
+    if sql_session:
+        status, body = json_request(api + "/connections", "POST", {}, timeout=20)
+        assert status == 200, (status, body)
+        connection = json.loads(body)["connection_id"]
+
+        def execute(statement, *, retry_idle_read=False):
+            deadline = time.monotonic() + 15
+            while True:
+                status, body = json_request(
+                    api,
+                    "POST",
+                    {"statement": statement, "connection_id": connection},
+                    timeout=25,
+                )
+                result = json.loads(body)
+                if status == 200:
+                    return result
+                assert (
+                    retry_idle_read
+                    and status == 503
+                    and result.get("code") == "53300"
+                    and result.get("message", "").startswith(
+                        "A consistent SQL statement read"
+                    )
+                    and result.get("transaction_status") == "idle"
+                    and result.get("retryable")
+                    and time.monotonic() < deadline
+                ), (statement, status, body)
+                time.sleep(0.4)
+
+        assert execute("SELECT 1")["rows"] == [["1"]]
+        execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        select = f"SELECT id, score FROM {name} ORDER BY id"
+        assert execute(select)["rows"] == [["a", "10"]]
+        write(
+            apis[101] + "/db/v1/sql", f"INSERT INTO {name} (id, score) VALUES ('z', 20)"
+        )
+        cluster.stop(1)
+        restart_metadata()
+        assert execute(select)["rows"] == [["a", "10"]]
+        execute("ROLLBACK")
+
+        execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        assert execute(select)["rows"] == [["a", "10"], ["z", "20"]]
+        execute("ROLLBACK")
+        assert execute(select, retry_idle_read=True)["rows"] == [
+            ["a", "10"],
+            ["z", "20"],
+        ]
+        execute("BEGIN")
+        assert (
+            execute(f"INSERT INTO {name} (id, score) VALUES ('m', 30)")["rows_affected"]
+            == 1
+        )
+        assert (
+            execute(f"UPDATE {name} SET score = 11 WHERE id = 'a'")["rows_affected"]
+            == 1
+        )
+        assert execute(f"DELETE FROM {name} WHERE id = 'z'")["rows_affected"] == 1
+        peer = apis[101] + "/db/v1/sql"
+        status, reply = mutate(peer, select)
+        assert status == 200 and reply["rows"] == [["a", "10"], ["z", "20"]], (
+            status,
+            reply,
+        )
+        execute("COMMIT")
+        status, reply = mutate(peer, select)
+        assert status == 200 and reply["rows"] == [["a", "11"], ["m", "30"]], (
+            status,
+            reply,
+        )
+        status, body = json_request(
+            api + "/connections/" + connection, "DELETE", timeout=20
+        )
+        assert status == 200, (status, body)
+        status, body = json_request(
+            api,
+            "POST",
+            {"statement": "SELECT 1", "connection_id": connection},
+            timeout=20,
+        )
+        assert status != 200 and json.loads(body)["code"] == "08003", (status, body)
+        return
+    if not (sql_drop or sql_fk or sql_validation_cli):
+        processes[100].kill()
+        processes[100].wait(timeout=15)
+    survivor = apis[101] + "/db/v1/sql"
+
+    def read_rows(endpoint, statement, expected, *, await_visibility=False):
+        deadline = time.monotonic() + 25
+        while True:
+            status, reply = execute_sql(endpoint, statement, 20, logical_database)
+            if status == 200:
+                assert reply["rows"] == expected, reply
+                return
+            retryable_snapshot_loss = (
+                status == 409
+                and reply.get("code") == "40001"
+                and reply.get("transaction_status") == "idle"
+            )
+            temporary = reply.get("retryable") and (
+                status == 503 or retryable_snapshot_loss
+            )
+            not_yet_visible = await_visibility and reply.get("code") == "42P01"
+            assert (temporary or not_yet_visible) and time.monotonic() < deadline, (
+                status,
+                reply,
+            )
+            time.sleep(0.4)
+
+    def read(expected, *, statement=None):
+        if statement is None:
+            statement = f"SELECT id, score FROM {name} WHERE id = 'a'"
+        read_rows(survivor, statement, expected)
+
+    read([["a", "10"]])
+    root_cli = sql_fk or sql_validation_cli
+    if root_cli:
+        readers = catalog_readers()
+        status, body = request(
+            cluster,
+            readers[0],
+            "POST",
+            "/internal/v1/catalog/linearizable-snapshot",
+            {},
+        )
+        assert status == 200, (status, body)
+        metadata_incarnation = json.loads(body)["status"]["metadata_incarnation"]
+        for node in apis:
+            root = cluster.root / f"data-{node}" / "data" / "replicas"
+            proof = json.loads(
+                subprocess.check_output(
+                    [
+                        str(root_cli),
+                        "internal",
+                        "store-root",
+                        "proof",
+                        "--replica-root-dir",
+                        str(root),
+                        "--metadata-incarnation",
+                        metadata_incarnation,
+                        "--node-id",
+                        str(node),
+                        "--store-id",
+                        str(node),
+                    ],
+                    timeout=20,
+                )
+            )
+            identity = proof["identity"]
+            identity["root_incarnation"] = int(identity["root_incarnation"])
+            identity["public_key"] = list(bytes.fromhex(identity["public_key"]))
+            proof["signature"] = list(bytes.fromhex(proof["signature"]))
+            assert (
+                catalog_call(cluster, readers[0], {"store_root_enroll": proof})
+                == identity
+            )
+            assert all(
+                catalog_call(cluster, voter, {"store_root_enrollment_status": identity})
+                == identity
+                for voter in readers
+            )
+
+    if sql_validation_cli:
+        statement = f"ALTER TABLE {name} ALTER COLUMN score SET NOT NULL"
+        status, body = json_request(api, "POST", {"statement": statement}, timeout=25)
+        reply = json.loads(body)
+        assert status in (200, 202, 409) and reply.get("ddl_receipt"), (status, reply)
+        token = reply["ddl_receipt"]["schema_validation_token"]
+        assert token
+        publication = apis[101] + f"/db/v1/tables/{name}/schema/publication"
+
+        def wait_for_publication():
+            deadline = time.monotonic() + 60
+            while True:
+                status, body = json_request(
+                    publication,
+                    "GET",
+                    headers={"X-Antfly-Schema-Validation-Token": token},
+                    timeout=12,
+                )
+                if status == 200:
+                    result = json.loads(body)
+                    assert result["schema_validation_token"] == token
+                    if result["state"] == "succeeded":
+                        assert result["owner_count"] == result["installed"] == 1, result
+                        return result
+                    assert result["state"] == "pending", result
+                else:
+                    assert status == 503, (status, body)
+                assert time.monotonic() < deadline, (status, body)
+                time.sleep(0.4)
+
+        # Recover the admitted job before waiting for a terminal result.
+        cluster.stop(1)
+        restart_catalog_majority(cluster, placement_backend)
+        published = wait_for_publication()
+        restart_catalog_majority(cluster, placement_backend)
+        recovered = wait_for_publication()
+        assert recovered["active_schema_version"] == published["active_schema_version"]
+        read([["a", "10"]])
+        status, reply = mutate(
+            survivor, f"INSERT INTO {name} (id, score) VALUES ('null-score', NULL)"
+        )
+        assert status != 200 and reply.get("code") == "23502", (status, reply)
+        return
+
+    if sql_fk:
+        child = "sql_fk_qualification"
+        statement = (
+            f"CREATE TABLE {child} (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL, "
+            f"CONSTRAINT qualification_parent FOREIGN KEY (parent_id) REFERENCES {name}(id))"
+        )
+        deadline = time.monotonic() + 30
+        while True:
+            status, reply = mutate(api, statement)
+            if not ddl_not_admitted(status, reply) or time.monotonic() >= deadline:
+                break
+            time.sleep(0.4)
+        assert status in (200, 202), (status, reply)
+        receipt = reply["ddl_receipt"]
+        assert receipt["fk_generation_publication_id"], receipt
+        child_id = int(receipt["table_id"])
+        publication_query = {"fk_initial_create_status": child_id}
+        deadline = time.monotonic() + 105
+        while True:
+            voter = catalog_readers()[0]
+            try:
+                published = catalog_call(
+                    cluster, voter, {"resolve": {"table": child}}, retryable=True
+                )
+            except urllib.error.URLError:
+                if (
+                    cluster.processes[voter].poll() is not None
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                time.sleep(0.4)
+                continue
+            if published is not None:
+                assert published["table_id"] == child_id, published
+                break
+            if time.monotonic() >= deadline:
+                publication = catalog_call(cluster, voter, publication_query)
+                raise AssertionError(
+                    (receipt, publication["phase"], publication["revision"])
+                )
+            time.sleep(0.4)
+        assert all(resolve(voter, child) == published for voter in catalog_readers())
+        peer = apis[102] + "/db/v1/sql"
+
+        def read_child(endpoint, expected, *, await_visibility=False):
+            read_rows(
+                endpoint,
+                f"SELECT id, parent_id FROM {child} ORDER BY id",
+                expected,
+                await_visibility=await_visibility,
+            )
+
+        def reject_fk(endpoint, statement, *, await_visibility=False):
+            status, reply = mutate(
+                endpoint, statement, await_visibility=await_visibility
+            )
+            assert status != 200 and reply.get("code") == "23503", (status, reply)
+
+        read_child(api, [], await_visibility=True)
+        read_child(peer, [], await_visibility=True)
+        read_child(survivor, [], await_visibility=True)
+        write(
+            api,
+            f"INSERT INTO {child} (id, parent_id) VALUES ('child', 'a')",
+            await_visibility=True,
+        )
+        reject_fk(
+            peer,
+            f"INSERT INTO {child} (id, parent_id) VALUES ('orphan', 'missing')",
+            await_visibility=True,
+        )
+        reject_fk(survivor, f"DELETE FROM {name} WHERE id = 'a'", await_visibility=True)
+        cluster.stop(1)
+        restart_metadata()
+        readers = catalog_readers()
+        assert all(resolve(voter, child) == published for voter in readers)
+        publication = catalog_call(cluster, readers[0], publication_query)
+        assert publication["phase"] == "published", publication
+        assert publication["child_provisioned"] and publication["child_released"], (
+            publication
+        )
+        assert publication["parent_staged"] and publication["parent_activated"], (
+            publication
+        )
+        assert publication["parent_acknowledged"], publication
+        assert all(
+            catalog_call(cluster, voter, publication_query) == publication
+            for voter in readers[1:]
+        )
+
+        read_child(survivor, [["child", "a"]])
+
+        reject_fk(peer, f"UPDATE {child} SET parent_id = 'missing' WHERE id = 'child'")
+        write(peer, f"INSERT INTO {name} (id, score) VALUES ('b', 20)")
+        write(survivor, f"UPDATE {child} SET parent_id = 'b' WHERE id = 'child'")
+        write(api, f"DELETE FROM {name} WHERE id = 'a'")
+        reject_fk(api, f"DELETE FROM {name} WHERE id = 'b'")
+        read_child(api, [["child", "b"]])
+
+        survivor, peer = restart_data_majority((101, 102))
+        read_child(survivor, [["child", "b"]], await_visibility=True)
+        read_child(peer, [["child", "b"]], await_visibility=True)
+        reject_fk(survivor, f"DELETE FROM {name} WHERE id = 'b'")
+        write(peer, f"DELETE FROM {child} WHERE id = 'child'")
+        write(survivor, f"DELETE FROM {name} WHERE id = 'b'")
+        read_child(peer, [])
+
+        # Race an insert and a delete through separate ingress voters. A
+        # serialization failure can be replayed after the competing statement
+        # returns. An ambiguous commit is a test failure.
+        for attempt in range(4):
+            key = f"race-{attempt}"
+            insert = f"INSERT INTO {child} (id, parent_id) VALUES ('{key}', '{key}')"
+            delete = f"DELETE FROM {name} WHERE id = '{key}'"
+            writer, deleter = (survivor, peer) if attempt % 2 == 0 else (peer, survivor)
+            write(writer, f"INSERT INTO {name} (id, score) VALUES ('{key}', 30)")
+            start = Barrier(2, timeout=5)
+
+            def contest(endpoint, statement):
+                start.wait()
+                return mutate(endpoint, statement)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                inserting = pool.submit(contest, writer, insert)
+                deleting = pool.submit(contest, deleter, delete)
+                inserted, deleted = inserting.result(), deleting.result()
+            assert not (inserted[0] == 200 and deleted[0] == 200), (inserted, deleted)
+
+            def settle(endpoint, statement, outcome):
+                deadline = time.monotonic() + 15
+                status, reply = outcome
+                while reply.get("code") == "40001" and reply.get("retryable"):
+                    assert reply["transaction_status"] == "idle", reply
+                    assert time.monotonic() < deadline, (statement, reply)
+                    status, reply = mutate(endpoint, statement)
+                if status == 200:
+                    assert reply["rows_affected"] == 1, (statement, reply)
+                    return True
+                assert reply.get("code") == "23503", (statement, status, reply)
+                return False
+
+            won_insert = settle(writer, insert, inserted)
+            won_delete = settle(deleter, delete, deleted)
+            assert won_insert != won_delete, (inserted, deleted)
+            read_child(peer, [[key, key]] if won_insert else [])
+            read_rows(
+                survivor,
+                f"SELECT id FROM {name} WHERE id = '{key}'",
+                [[key]] if won_insert else [],
+            )
+            if won_insert:
+                write(peer, f"DELETE FROM {child} WHERE id = '{key}'")
+                write(survivor, delete)
+        read_child(survivor, [])
+        return
+    if sql_drop:
+        views = ()
+
+        def retirement_sources(voter):
+            names = (name, *views)
+            result = catalog_call(
+                cluster,
+                voter,
+                {
+                    "resolve_many": {
+                        "sql_sources": [{"name": {"table": source}} for source in names]
+                    }
+                },
+            )
+            assert result["sql_sources_resolved"] and len(result["sql_sources"]) == len(
+                names
+            ), result
+            return result["sql_sources"]
+
+        if sql_drop == "cascade-views":
+            views = (f"{name}_view", f"{name}_nested")
+            for view, source in zip(views, (name, views[0])):
+                status, reply = mutate(
+                    api, f"CREATE VIEW {view} AS SELECT id FROM {source}"
+                )
+                receipt = reply.get("catalog_receipt") or {}
+                if status == 409 and receipt.get("state") == "unknown":
+                    reply["catalog_receipt"] = recover_create(api, receipt)
+                else:
+                    assert status == 200, (status, reply)
+                assert reply["catalog_receipt"]["state"] == "committed", reply
+            reader, *other_readers = catalog_readers()
+            sources = retirement_sources(reader)
+            assert "table" in sources[0]["value"], sources
+            assert all("view" in source["value"] for source in sources[1:]), sources
+            assert all(retirement_sources(voter) == sources for voter in other_readers)
+            status, reply = mutate(survivor, f"SELECT id FROM {views[-1]}")
+            assert status == 200 and reply["rows"] == [["a"]], (status, reply)
+            status, reply = mutate(api, f"DROP TABLE {name} RESTRICT")
+            assert status == 400 and reply.get("code") == "2BP01", (status, reply)
+        cascade = scope_retirement or sql_drop in ("cascade", "cascade-views")
+        if retire_database:
+            statement = f"DROP DATABASE {logical_database}"
+        elif sql_drop == "schema":
+            statement = f"DROP SCHEMA {namespace} CASCADE"
+        else:
+            statement = f"DROP TABLE {name}" + (" CASCADE" if cascade else "")
+        if prepare_retirement:
+            write(api, f"INSERT INTO {peer_relation} (id, score) VALUES ('b', 20)")
+            prepared_connection = open_connection(api)
+            gid = "qualification_retirement"
+            for command, command_tag in (
+                ("BEGIN", "BEGIN"),
+                (f"UPDATE {name} SET score = 11 WHERE id = 'a'", "UPDATE"),
+                (f"UPDATE {peer_relation} SET score = 21 WHERE id = 'b'", "UPDATE"),
+                (f"PREPARE TRANSACTION '{gid}'", "PREPARE TRANSACTION"),
+            ):
+                status, reply = execute_sql(
+                    api, command, 25, logical_database, connection=prepared_connection
+                )
+                assert status == 200, (command, status, reply)
+                assert reply["command_tag"] == command_tag, (command, reply)
+                if command.startswith("UPDATE"):
+                    assert reply["rows_affected"] == 1, reply
+
+            def read_prepared(lookup):
+                return catalog_call(
+                    cluster, catalog_readers()[0], {"sql_prepared_read": lookup}
+                )["records"]
+
+            def prepared_record():
+                records = read_prepared({"gid": gid})
+                assert len(records) == 1 and records[0]["phase"] == "prepared", records
+                record = records[0]
+                participants = record["participants"]
+                assert len(participants) == len(groups), participants
+                assert {p["route"]["route"]["group_id"] for p in participants} == groups
+                return record
+
+            prepared = prepared_record()
+            processes[ingress].kill()
+            processes[ingress].wait(timeout=15)
+            restart_metadata()
+            recovery_voters = (101, 102)
+            ingress = recovery_voters[0]
+            api, survivor = restart_data_majority(recovery_voters)
+            assert prepared_record() == prepared
+            select_participants = (
+                f"SELECT id, score FROM {name} UNION ALL "
+                f"SELECT id, score FROM {peer_relation} ORDER BY id"
+            )
+            unchanged = [["a", "10"], ["b", "20"]]
+            read(unchanged, statement=select_participants)
+            status, reply = execute_sql(
+                survivor, statement + " WITH (FORCE)", 25, "default"
+            )
+            assert status == 400 and reply["code"] == "55006", (status, reply)
+            assert prepared_record() == prepared
+            decision = "COMMIT PREPARED" if commit_prepared else "ROLLBACK PREPARED"
+            if lose_prepared_reply:
+                # Keep metadata available while withholding the data quorum
+                # needed to finish the SQL request.
+                paused, resolver = (processes[node] for node in recovery_voters)
+                paused.send_signal(signal.SIGSTOP)
+                operation = {"operation": prepared["identity"]["operation_id"]}
+                with ThreadPoolExecutor(max_workers=1) as client:
+                    response = client.submit(
+                        execute_sql,
+                        survivor,
+                        f"{decision} '{gid}'",
+                        45,
+                        logical_database,
+                    )
+                    try:
+                        deadline = time.monotonic() + 20
+                        while True:
+                            assert not response.done(), response.result()
+                            records = read_prepared(operation)
+                            if records and records[0]["decision"] is not None:
+                                expected = "committed" if commit_prepared else "aborted"
+                                assert records[0]["decision"]["status"] == expected, (
+                                    records
+                                )
+                                assert records[0]["phase"] != "retired", records
+                                durable_decision = records[0]["decision"]
+                                break
+                            assert time.monotonic() < deadline, (
+                                f"No durable decision for {decision}",
+                                [r["phase"] for r in records],
+                            )
+                            time.sleep(0.15)
+                        assert not response.done(), response.result()
+                        resolver.kill()
+                        resolver.wait(timeout=15)
+                        try:
+                            result = response.result(timeout=5)
+                        except (ConnectionError, urllib.error.URLError):
+                            pass
+                        else:
+                            raise AssertionError(
+                                (f"The {decision} client received a reply", result)
+                            )
+                    finally:
+                        paused.send_signal(signal.SIGCONT)
+                restart_metadata()
+                recovery_voters = (100, 101)
+                ingress = recovery_voters[0]
+                api, survivor = restart_data_majority(recovery_voters)
+                deadline = time.monotonic() + 30
+                while True:
+                    records = read_prepared(operation)
+                    assert all(r["decision"] == durable_decision for r in records)
+                    if not records or records[0]["phase"] == "retired":
+                        break
+                    assert time.monotonic() < deadline, (
+                        f"No background recovery after the lost {decision} reply",
+                        [
+                            (r["phase"], r["resolutions"], r["visibility"])
+                            for r in records
+                        ],
+                    )
+                    time.sleep(0.25)
+            else:
+                status, reply = execute_sql(
+                    survivor, f"{decision} '{gid}'", 25, logical_database
+                )
+                assert status == 200 and reply["command_tag"] == decision, (
+                    status,
+                    reply,
+                )
+                if commit_prepared:
+                    assert reply["mutation_outcome"] == "committed", reply
+            expected_rows = [["a", "11"], ["b", "21"]] if commit_prepared else unchanged
+            read(expected_rows, statement=select_participants)
+            if commit_prepared or lose_prepared_reply:
+                restart_metadata()
+                api, survivor = restart_data_majority(recovery_voters)
+                read(expected_rows, statement=select_participants)
+            if lose_prepared_reply and not commit_prepared:
+                write(api, f"UPDATE {name} SET score = 12 WHERE id = 'a'")
+                write(survivor, f"UPDATE {peer_relation} SET score = 22 WHERE id = 'b'")
+                read([["a", "12"], ["b", "22"]], statement=select_participants)
+        if force:
+            idle_connection = open_connection(api)
+            status, reply = execute_sql(
+                api,
+                f"SELECT id FROM {name}",
+                25,
+                logical_database,
+                connection=idle_connection,
+            )
+            assert status == 200 and reply["rows"] == [["a"]], (status, reply)
+            status, reply = execute_sql(survivor, statement, 25, "default")
+            assert status == 400 and reply["code"] == "55006", (status, reply)
+            statement += " WITH (FORCE)"
+            status, reply = execute_sql(
+                api, statement, 25, logical_database, connection=idle_connection
+            )
+            assert status == 400 and reply["code"] == "55006", (status, reply)
+
+        def admit_drop():
+            deadline = time.monotonic() + 30
+            while True:
+                status, result = mutate(api, statement, database="default")
+                if not ddl_not_admitted(status, result) or time.monotonic() >= deadline:
+                    return status, result
+                time.sleep(0.4)
+
+        if force:
+            # Stall the shard's retirement while keeping the SQL ingress and
+            # metadata quorum available to admit the scope operation.
+            paused = []
+            try:
+                for node, process in processes.items():
+                    if node == ingress or process.poll() is not None:
+                        continue
+                    process.send_signal(signal.SIGSTOP)
+                    paused.append(process)
+                status, reply = admit_drop()
+                assert (
+                    status == 202 and reply["mutation_outcome"] == "committed_pending"
+                ), (
+                    status,
+                    reply,
+                )
+                restart_metadata()
+                pending = observe_operation(api, reply["catalog_receipt"])
+                assert pending["state"] == "pending", pending
+            finally:
+                for voter in paused:
+                    voter.send_signal(signal.SIGCONT)
+        else:
+            status, reply = admit_drop()
+        assert status in (200, 202), (status, reply)
+        assert reply["mutation_outcome"] in ("committed", "committed_pending"), reply
+        if cascade:
+            receipt = reply["catalog_receipt"]
+            expected_kind = (
+                "database"
+                if retire_database
+                else "namespace"
+                if scope_retirement
+                else "table"
+            )
+            assert receipt["kind"] == expected_kind and receipt["recovery_token"], (
+                receipt
+            )
+        else:
+            receipt = reply["ddl_receipt"]
+            assert int(receipt["table_id"]) == table_id, receipt
+            if status == 202:
+                assert receipt["fk_generation_publication_id"], receipt
+
+        deadline = time.monotonic() + 40
+        removed = [None] * (1 + len(views))
+        while True:
+            if views:
+                remaining = tuple(
+                    retirement_sources(voter) for voter in catalog_readers()
+                )
+                assert all(all(cut) or cut == removed for cut in remaining), remaining
+                if all(cut == removed for cut in remaining):
+                    break
+            else:
+                remaining = tuple(
+                    row for voter in catalog_readers() for row in resolve_tables(voter)
+                )
+                if all(value is None for value in remaining):
+                    break
+            if time.monotonic() >= deadline:
+                if scope_retirement:
+                    voter = catalog_readers()[0]
+                    work = catalog_call(cluster, voter, {"scope_retirement_work": 0})
+                    head = work.get("head") if work else None
+                    phase = head["progress"]["phase"] if head else None
+                    lock = None
+                    if phase == "draining_connections" and retire_database:
+                        lock = catalog_call(
+                            cluster,
+                            voter,
+                            {
+                                "sql_lock_read": {
+                                    "incarnation": [0] * 16,
+                                    "standalone": False,
+                                    "actor": {
+                                        "session_user": {
+                                            "kind": "bootstrap",
+                                            "instance": [0] * 16,
+                                        },
+                                        "credential": "",
+                                    },
+                                    "database": head["lookup"]["reference"]["database"],
+                                    "database_work": {"wrap": True},
+                                }
+                            },
+                        )["scope"]
+                    raise AssertionError((statement, phase, remaining, lock or work))
+                voter = catalog_readers()[0]
+                queue = catalog_call(cluster, voter, {"table_retirement_queue": 0})
+                work = None
+                if queue["lookup"]:
+                    work = catalog_call(
+                        cluster, voter, {"table_retirement_owner_work": queue["lookup"]}
+                    )["head"]
+                raise AssertionError((remaining, queue, work))
+            time.sleep(0.5)
+        restart_metadata()
+        assert all(
+            row is None for voter in catalog_readers() for row in resolve_tables(voter)
+        )
+        if views:
+            assert all(
+                retirement_sources(voter) == removed for voter in catalog_readers()
+            )
+        if cascade:
+            recovered = observe_operation(survivor, receipt)
+            assert recovered["state"] == "committed", recovered
+        if scope_retirement:
+            status, reply = mutate(survivor, f"SELECT id FROM {name}")
+            expected_codes = (
+                ("3D000", "42P01") if retire_database else ("3F000", "42P01")
+            )
+            assert status == 400 and reply.get("code") in expected_codes, (
+                status,
+                reply,
+            )
+        if force:
+            create(f"CREATE DATABASE {logical_database}", database="default")
+            status, reply = execute_sql(
+                api, "SELECT 1", 25, logical_database, connection=idle_connection
+            )
+            assert status == 400 and reply["code"] == "08003", (
+                status,
+                reply,
+            )
+            replacement = open_connection(survivor)
+            status, reply = execute_sql(
+                survivor, "SELECT 1", 25, logical_database, connection=replacement
+            )
+            assert status == 200 and reply["rows"] == [["1"]], (status, reply)
+            assert observe_operation(survivor, receipt)["state"] == "committed"
+        for view in views:
+            for node in (100, 101):
+                status, reply = mutate(
+                    apis[node] + "/db/v1/sql", f"SELECT id FROM {view}"
+                )
+                assert status == 400 and reply.get("code") == "42P01", (status, reply)
+        return
+
+    write(survivor, f"UPDATE {name} SET score = 11 WHERE id = 'a'")
+    read([["a", "11"]])
+    write(survivor, f"DELETE FROM {name} WHERE id = 'a'")
+    read([])
+
+
+def assert_initial_placement(
+    cluster,
+    binary,
+    node,
+    admin_route,
+    quepaxa_data,
+    worker_probe=None,
+    *,
+    metadata_backend="quepaxa",
+    sql_ddl=False,
+    sql_drop=False,
+    sql_fk=False,
+    sql_sequence=False,
+    sql_session=False,
+    sql_validation_cli=None,
+    mixed_rows=None,
+    mixed_profile="custom_schema",
+    follower_data_binary=None,
+    write_admission_limit=None,
+    read_concurrency=None,
+    read_voters=1,
+    voter_rejoin=False,
+    voter_replacement=None,
+):
+    processes = {}
+    logs = {}
+    ids = (100, 101, 102)
+    scan_path = "/db/v1/tables/placed/documents"
+    scan = {"fields": ["count"]}
+    query_path = "/db/v1/tables/placed/query"
+    query = {
+        "query": {"match_all": {}},
+        "fields": ["count"],
+        "limit": 10,
+    }
+    data_config = None
+    if write_admission_limit is not None:
+        data_config = cluster.root / "data-admission.json"
+        data_config.write_text(
+            json.dumps(
+                {
+                    "resources": {
+                        "write": {
+                            "admission": {
+                                "max_concurrent_requests": write_admission_limit
+                            }
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def assert_scan_and_query(scan_node, query_node, count):
+        status, body = json_request(scan_node + scan_path, "POST", scan)
+        assert status == 200, (status, body)
+        assert [json.loads(line) for line in body.splitlines()] == [
+            {"_id": "first", "count": count}
+        ], body
+        deadline = time.monotonic() + 8
+        while True:
+            status, body = json_request(query_node + query_path, "POST", query)
+            if not (
+                status == 503
+                and b'"code":"storage_read_temporarily_unavailable"' in body
+                and time.monotonic() < deadline
+            ):
+                break
+            time.sleep(0.1)
+        assert status == 200, (status, body)
+        result = json.loads(body)["responses"][0]
+        assert result["status"] == 200, result
+        hits = result["hits"]["hits"]
+        assert [hit["_id"] for hit in hits] == ["first"], result
+        assert hits[0]["_source"]["count"] == count, result
+
+    def assert_public_schema_update(api_url):
+        status, body = request(cluster, node, "POST", admin_route, {})
+        assert status == 200, (status, body)
+        catalog = json.loads(body)
+        table = next(table for table in catalog["tables"] if table["name"] == "placed")
+        contract = {
+            field: catalog["status"][field]
+            for field in ("metadata_group_id", "metadata_incarnation")
+        }
+        contract.update(
+            table_id=table["table_id"],
+            table_name=table["name"],
+            schema_json=table["schema_json"],
+            indexes_json=table["indexes_json"],
+            range=next(
+                r for r in catalog["ranges"] if r["table_id"] == table["table_id"]
+            ),
+        )
+        check_path = "/internal/v1/catalog/publication-check"
+        status, body = request(cluster, node, "POST", check_path, contract)
+        assert status == 204, (status, body)
+
+        table_url = api_url + "/db/v1/tables/placed"
+        patch = {
+            "document_schemas": {
+                "doc": {"schema": {"properties": {"label": {"type": "string"}}}}
+            }
+        }
+        if mixed_profile != "custom_schema":
+            patch["default_type"] = "doc"
+            patch["document_schemas"]["doc"]["schema"]["properties"]["count"] = {
+                "type": "integer"
+            }
+        status, body = json_request(
+            table_url + "/schema",
+            "PATCH",
+            patch,
+            headers={"Content-Type": "application/merge-patch+json"},
+            timeout=35,
+        )
+        assert status == 200, (status, body)
+        status, error_body = request(cluster, node, "POST", check_path, contract)
+        assert status == 409, (status, error_body)
+        applied = json.loads(body)["schema"]
+        assert applied["version"] == 1, applied
+        properties = applied["document_schemas"]["doc"]["schema"]["properties"]
+        assert properties == {
+            "count": {"type": "integer"},
+            "label": {"type": "string"},
+        }, applied
+        status, body = json_request(table_url, "GET")
+        assert status == 200 and json.loads(body)["schema"] == applied, (status, body)
+        status, body = json_request(api_url + "/db/v1/tables?prefix=placed", "GET")
+        assert status == 200 and [table["name"] for table in json.loads(body)] == [
+            "placed"
+        ], (status, body)
+
+    def authoritative_indexes():
+        status, body = request(
+            cluster,
+            node,
+            "POST",
+            "/internal/v2/catalog/linearizable-table-routing-snapshot",
+            {"table_name": "placed"},
+        )
+        assert status == 200, (status, body)
+        tables = json.loads(body)["tables"]
+        assert len(tables) == 1 and tables[0]["name"] == "placed", tables
+        return json.loads(tables[0]["indexes_json"])
+
+    def assert_sql_read(api, count):
+        deadline = time.monotonic() + 15
+        while True:
+            status, body = json_request(
+                api + "/db/v1/sql",
+                "POST",
+                {"statement": 'SELECT "count" FROM placed'},
+                timeout=5,
+            )
+            if status != 503 or time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        assert status == 200, (status, body)
+        assert json.loads(body)["rows"] == [[str(count)]], body
+
+    def assert_public_index_lifecycle(writer, reader, count):
+        index_name = "qualified_text"
+        table_url = writer + "/db/v1/tables/placed"
+        index_url = table_url + "/indexes/" + index_name
+
+        def search(label):
+            return json_request(
+                reader + query_path,
+                "POST",
+                {
+                    "full_text_index": index_name,
+                    "full_text_search": {"match": label, "field": "label"},
+                    "fields": ["label"],
+                    "limit": 10,
+                },
+            )
+
+        def catalog_indexes():
+            status, body = request(cluster, node, "POST", admin_route, {})
+            assert status == 200, (status, body)
+            table = next(
+                table
+                for table in json.loads(body)["tables"]
+                if table["name"] == "placed"
+            )
+            return json.loads(table["indexes_json"])
+
+        previous_incarnation = None
+        previous_label = None
+        for label in ("quorumneedle", "replacementneedle"):
+            status, body = json_request(
+                table_url + "/batch",
+                "POST",
+                {
+                    "inserts": {"first": {"count": count, "label": label}},
+                    "sync_level": "write",
+                },
+                timeout=35,
+            )
+            assert status == 201 and json.loads(body)["status"] == "committed", (
+                status,
+                body,
+            )
+            status, body = json_request(
+                index_url, "POST", {"type": "full_text", "field": "label"}, timeout=35
+            )
+            assert status == 201, (status, body)
+            incarnation = catalog_indexes()[index_name]["_index_incarnation"]
+            assert incarnation and incarnation != previous_incarnation, incarnation
+            previous_incarnation = incarnation
+
+            deadline = time.monotonic() + 35
+            while True:
+                status, body = search(label)
+                if status == 200:
+                    result = json.loads(body)["responses"][0]
+                    if result["status"] == 200:
+                        hits = (result.get("hits") or {}).get("hits", [])
+                        if hits:
+                            assert [
+                                (hit["_id"], hit["_source"]["label"]) for hit in hits
+                            ] == [("first", label)], result
+                            break
+                assert time.monotonic() < deadline, (status, body)
+                time.sleep(0.2)
+            if previous_label is not None:
+                status, body = search(previous_label)
+                assert status == 200, (status, body)
+                result = json.loads(body)["responses"][0]
+                assert result["status"] == 200 and not (result.get("hits") or {}).get(
+                    "hits"
+                ), result
+            previous_label = label
+
+            # This test is the only writer of the named index. Check its
+            # incarnation before retrying an explicitly unapplied deletion.
+            deadline = time.monotonic() + 35
+            while True:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, (status, body)
+                status, body = json_request(index_url, "DELETE", timeout=remaining)
+                if status != 503:
+                    break
+                outcome = json.loads(body)
+                if outcome.get("error") != "metadata_mutation_not_applied" or (
+                    outcome.get("retryable") is not True
+                ):
+                    break
+                assert (
+                    catalog_indexes()[index_name]["_index_incarnation"] == incarnation
+                )
+                time.sleep(0.2)
+            assert status == 201, (status, body)
+            assert index_name not in catalog_indexes()
+        status, body = json_request(index_url, "DELETE", timeout=35)
+        assert status == 404, (status, body)
+
+    def assert_identified_batch_from_unplaced_node(group, voter, read_path):
+        ingress = 103
+        start_data(ingress)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and processes[ingress].poll() is None:
+            status, body = request(cluster, node, "POST", admin_route, {})
+            assert status == 200, (status, body)
+            snapshot = json.loads(body)
+            store = next(
+                (store for store in snapshot["stores"] if store["store_id"] == ingress),
+                None,
+            )
+            if store and store["live"] and store["status_generation"]:
+                intents = [
+                    intent
+                    for intent in snapshot["placement_intents"]
+                    if intent["record"]["group_id"] == group
+                ]
+                assert {intent["record"]["local_node_id"] for intent in intents} == set(
+                    ids
+                ), intents
+                assert all(
+                    report["group_id"] != group
+                    for report in (store.get("group_statuses") or [])
+                ), store
+                break
+            time.sleep(0.2)
+        else:
+            raise AssertionError("The unplaced API node did not register")
+
+        batch_path = "/db/v1/tables/placed/batch"
+        headers = {"Idempotency-Key": f"{group}:unplaced-ingress"}
+        increment = {
+            "transforms": [
+                {
+                    "key": "first",
+                    "operations": [{"op": "$inc", "path": "count", "value": 1}],
+                }
+            ],
+            "sync_level": "write",
+        }
+        ingress_url = store["api_url"]
+        for target in (ingress_url, voter, ingress_url):
+            status, body = json_request(
+                target + batch_path, "POST", increment, headers=headers
+            )
+            assert status == 201 and json.loads(body)["status"] == "committed", (
+                status,
+                body,
+            )
+        status, body = json_request(
+            ingress_url + batch_path,
+            "POST",
+            {"deletes": ["first"], "sync_level": "write"},
+            headers=headers,
+        )
+        assert status == 409 and b"already used" in body, (status, body)
+        status, body = json_request(voter + read_path, "GET")
+        assert status == 200 and json.loads(body)["count"] == 3, (status, body)
+        processes[ingress].kill()
+        processes[ingress].wait(timeout=15)
+        print(
+            "Verified identified writes through a data node outside shard placement",
+            flush=True,
+        )
+
+    def start_data(node_id):
+        home = cluster.root / f"data-{node_id}"
+        home.mkdir(exist_ok=True)
+        logs[node_id] = home / "process.log"
+        executable = (
+            follower_data_binary
+            if follower_data_binary and node_id in (101, 102)
+            else binary
+        )
+        # Keep the other endpoints available across metadata failure.
+        metadata_seed = 2 if sql_drop in SCOPE_RETIREMENT else node
+        metadata_endpoints = [metadata_seed]
+        if voter_replacement == "coordinator" or (
+            metadata_backend == "raft" and (sql_ddl or sql_session or sql_drop)
+        ):
+            metadata_endpoints.extend(
+                voter for voter in (1, 2, 3) if voter != metadata_seed
+            )
+        args = [
+            str(executable),
+            "--data-dir",
+            str(home),
+            "--node-id",
+            str(node_id),
+            "--store-id",
+            str(node_id),
+            "--health",
+            "false",
+            "--auth",
+            "false",
+        ]
+        for voter in metadata_endpoints:
+            args.extend(
+                ("--metadata-api", cluster.cluster[str(voter)]["orchestration_url"])
+            )
+        if quepaxa_data:
+            args.append("--quepaxa-data")
+        if data_config is not None:
+            args.extend(("--config", str(data_config)))
+        environment = {**os.environ, **cluster.credentials}
+        if worker_probe is not None:
+            environment.update(worker_probe.environment(node_id))
+        with logs[node_id].open("ab") as log:
+            processes[node_id] = subprocess.Popen(
+                args,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env=environment,
+            )
+
+    def cold_open_data_majority(stores, survivors, read_path):
+        for proc in processes.values():
+            proc.kill()
+            proc.wait(timeout=15)
+        for voter in survivors:
+            start_data(voter)
+
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            status, body = request(cluster, node, "POST", admin_route, {})
+            assert status == 200, (status, body)
+            restarted = {
+                store["store_id"]: store for store in json.loads(body)["stores"]
+            }
+            if all(
+                voter in restarted
+                and restarted[voter]["reporter_incarnation"]
+                != stores[voter]["reporter_incarnation"]
+                for voter in survivors
+            ):
+                try:
+                    status, body = json_request(
+                        restarted[survivors[0]]["api_url"] + read_path, "GET"
+                    )
+                    if status == 200:
+                        assert json.loads(body)["count"] == 1, body
+                        return restarted
+                    assert status in (404, 503), (status, body)
+                except (urllib.error.URLError, TimeoutError, ConnectionError):
+                    pass
+            time.sleep(0.2)
+        raise AssertionError("Cold data quorum did not recover the committed row")
+
+    def assert_voter_replacement(snapshot, placed, batch, write_headers, read_path):
+        nonlocal node
+        split_after_replacement = voter_replacement == "split"
+        outage_replacement = voter_replacement in ("outage", "split")
+        automatic_replacement = voter_replacement == "automatic" or outage_replacement
+        group = placed[0]["record"]["group_id"]
+        predecessor = placed[0]["peer_node_ids"]
+        donor, witness, retired = 100, 101, 102
+        replacement = 103
+        quorum = (donor, replacement)
+        successor = [
+            replacement if voter == retired else voter for voter in predecessor
+        ]
+        table = next(table for table in snapshot["tables"] if table["name"] == "placed")
+        root = cluster.root / f"data-{donor}"
+        (checkpoint,) = (
+            path
+            for path in root.rglob("quepaxa-applied.v1")
+            if f"group-{group}" in path.parts
+        )
+        cursor = checkpoint.read_bytes()
+        assert len(cursor) == 92 and cursor[:4] == b"QPC2", checkpoint
+        assert int.from_bytes(cursor[4:12], "little") == group, checkpoint
+        application = int.from_bytes(cursor[12:20], "little")
+        assert application != 0 and int.from_bytes(cursor[20:28], "little") > 0
+
+        def catalog_snapshot():
+            status, body = request(cluster, node, "POST", admin_route, {})
+            assert status == 200, (status, body)
+            return json.loads(body)
+
+        def register_data_root(voter):
+            start_data(voter)
+            deadline = time.monotonic() + 35
+            while time.monotonic() < deadline:
+                current = {
+                    store["node_id"]: store for store in catalog_snapshot()["stores"]
+                }
+                store = current.get(voter)
+                if (
+                    store
+                    and store["live"]
+                    and store["replica_root_incarnation"]
+                    and store["status_generation"]
+                ):
+                    return current
+                time.sleep(0.2)
+            raise AssertionError(
+                f"The replacement store {voter} did not register its physical root"
+            )
+
+        stores = register_data_root(replacement)
+
+        def physical_root(voter):
+            store = stores[voter]
+            return {name: store[name] for name in ("node_id", "store_id")} | {
+                "root_incarnation": store["replica_root_incarnation"],
+                "root_public_key": store["replica_root_public_key"],
+            }
+
+        plan = {
+            "metadata_group": snapshot["status"]["metadata_group_id"],
+            "metadata_incarnation": snapshot["status"]["metadata_incarnation"],
+            "table_id": table["table_id"],
+            "group": group,
+            "application": application,
+            "predecessor_epoch": 1,
+            "predecessor": [physical_root(i) for i in predecessor],
+            "successor": [physical_root(i) for i in successor],
+        }
+
+        def catalog_repair_plan(retiring_voter, expected):
+            shutdown = f"/internal/v1/nodes/{retiring_voter}/shutdown"
+            status, body = request(cluster, node, "PUT", shutdown, {"type": "remove"})
+            assert status == 202, (status, body)
+            status, body = request(cluster, node, "GET", shutdown)
+            assert status == 200, (status, body)
+            shutdown_status = json.loads(body)
+            assert group in shutdown_status["pending_groups"], shutdown_status
+            assert not shutdown_status["safe_to_terminate"], shutdown_status
+            observed = catalog_call(
+                cluster, node, {"quepaxa_replacement_candidate": group}
+            )
+            assert observed == expected, (observed, expected)
+            return observed
+
+        if voter_replacement in ("repeated", "coordinator"):
+            plan = catalog_repair_plan(retired, plan)
+        approved = None
+        if not automatic_replacement:
+            approved = catalog_call(cluster, node, {"reserve_quepaxa_successor": plan})
+            print(
+                "Reserved the exact replacement roster and physical roots", flush=True
+            )
+
+        def control(
+            voter,
+            action,
+            *,
+            epoch=1,
+            approval=approved,
+            grant=True,
+            expected_status=200,
+        ):
+            command = {
+                "group": group,
+                "table": "placed",
+                "predecessor_epoch": epoch,
+                "plan_digest": approval["digest"],
+                "action": action,
+            }
+            endpoint = stores[voter]["api_url"] + (
+                f"/internal/v1/groups/{group}/tables/placed/quepaxa-successor"
+            )
+            deadline = time.monotonic() + 40
+            while True:
+                headers = {
+                    "Content-Type": "application/json",
+                    "X-Antfly-Trusted-Principal": service_token(cluster.credentials),
+                    "X-Antfly-Timeout-Ms": "5000",
+                }
+                if grant:
+                    headers["X-Antfly-Setting-Grant"] = setting_grant(
+                        cluster.credentials, command, "admin"
+                    )
+                status, body = json_request(endpoint, "POST", command, headers=headers)
+                if status not in (503, 504) or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.2)
+            assert status == expected_status, (voter, status, body)
+            return json.loads(body) if status == 200 else body
+
+        def activate_replacement(ready, receipts):
+            evidence = {"ready": ready, "receipts": receipts}
+            assert (
+                catalog_call(
+                    cluster, node, {"record_quepaxa_successor_readiness": evidence}
+                )
+                == ready
+            )
+            assert (
+                catalog_call(cluster, node, {"activate_quepaxa_successor": ready})
+                == ready
+            )
+
+        def assert_roster(voters):
+            intents = catalog_snapshot()["placement_intents"]
+            assert {intent["record"]["local_node_id"] for intent in intents} == set(
+                voters
+            )
+            assert all(intent["peer_node_ids"] == voters for intent in intents)
+            assert all(intent["record"]["metadata_version"] > 1 for intent in intents)
+
+        def await_activation(metadata_voter):
+            query = {
+                "quepaxa_successor_ready_cut": {
+                    "group": group,
+                    "predecessor_epoch": 1,
+                    "active": True,
+                }
+            }
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                active = catalog_call(cluster, metadata_voter, query, retryable=True)
+                if active is not None:
+                    return active
+                time.sleep(0.2)
+            raise AssertionError("The replacement worker did not activate the cut")
+
+        if not automatic_replacement:
+            control(donor, {"seal": {}}, grant=False, expected_status=403)
+        lookup = {"quepaxa_successor_plan": {"group": group, "predecessor_epoch": 1}}
+        if outage_replacement:
+            voter = processes[retired]
+            voter.send_signal(signal.SIGSTOP)
+            try:
+                time.sleep(2.5)
+                assert catalog_call(cluster, node, lookup) is None
+            finally:
+                voter.send_signal(signal.SIGCONT)
+            time.sleep(2)
+            assert catalog_call(cluster, node, lookup) is None
+            print(
+                "A brief loss of reachability left the original configuration intact",
+                flush=True,
+            )
+        processes[retired].kill()
+        processes[retired].wait(timeout=15)
+        if automatic_replacement:
+            shutdown = f"/internal/v1/nodes/{retired}/shutdown"
+            if voter_replacement == "automatic":
+                status, body = request(
+                    cluster, node, "PUT", shutdown, {"type": "remove"}
+                )
+                assert status == 202, (status, body)
+            ready = await_activation(node)
+            reserved = catalog_call(cluster, node, lookup)
+            assert reserved == plan, (reserved, plan)
+            print(
+                "The worker reserved and activated the replacement without replacement control requests",
+                flush=True,
+            )
+        else:
+            ready = control(donor, {"seal": {}})
+            assert ready == control(donor, {"seal": {}})
+            assert ready == control(witness, {"seal": {}})
+            print("Sealed the predecessor with the retiring voter offline", flush=True)
+        if voter_replacement == "coordinator":
+
+            def await_owner(nodes, after=0):
+                deadline = time.monotonic() + 45
+                while time.monotonic() < deadline:
+                    for voter in nodes:
+                        marker = (
+                            f"QuePaxa metadata work assigned node={voter} generation="
+                        )
+                        for line in cluster.logs[voter].read_text().splitlines():
+                            if marker not in line:
+                                continue
+                            generation = int(line.partition(marker)[2].split()[0])
+                            if generation > after:
+                                return voter, generation
+                    time.sleep(0.2)
+                raise AssertionError("No metadata replacement worker took ownership")
+
+            voters = (1, 2, 3)
+            former, generation = await_owner(voters)
+            for voter in voters:
+                cluster.stop(voter)
+            elected = tuple(voter for voter in voters if voter != former)
+            for voter in elected:
+                start_catalog_voter(
+                    cluster,
+                    voter,
+                    "quepaxa",
+                    "recover",
+                    "quepaxa",
+                    reconcile_successors=True,
+                )
+            await_ready(cluster, elected)
+            successor_owner, _ = await_owner(elected, generation)
+            node = successor_owner
+
+            observed = await_activation(successor_owner)
+            assert observed == ready, (observed, ready)
+            print(
+                "The new metadata owner activated the sealed cut while its predecessor stayed offline",
+                flush=True,
+            )
+        elif not automatic_replacement:
+            stage = {"stage": {"donor_node": donor, "cut": ready["cut"]}}
+            receipts = [control(voter, stage) for voter in quorum]
+            assert [receipt["node_id"] for receipt in receipts] == list(quorum)
+            assert receipts[0] == control(donor, stage)
+            assert {
+                intent["record"]["local_node_id"]
+                for intent in catalog_snapshot()["placement_intents"]
+            } == set(predecessor)
+            processes[witness].kill()
+            processes[witness].wait(timeout=15)
+            activate_replacement(ready, receipts)
+        if not automatic_replacement and voter_replacement != "coordinator":
+            assert (
+                catalog_call(cluster, node, {"activate_quepaxa_successor": ready})
+                == ready
+            )
+        assert_roster(successor)
+        print(
+            "Activated the replacement with a retained and a fresh voter staged",
+            flush=True,
+        )
+
+        metadata_quorum = (
+            tuple(sorted(cluster.processes))
+            if voter_replacement == "coordinator"
+            else (node, next(voter for voter in (1, 2, 3) if voter != node))
+        )
+
+        def cold_open_catalog(*, enable_splits=False):
+            for voter in tuple(cluster.processes):
+                cluster.stop(voter)
+            for voter in metadata_quorum:
+                start_catalog_voter(
+                    cluster,
+                    voter,
+                    "quepaxa",
+                    "recover",
+                    "quepaxa",
+                    automatic_split_bytes=32 * 1024 if enable_splits else None,
+                )
+            await_ready(cluster, metadata_quorum)
+
+        cold_open_catalog()
+        assert (
+            catalog_call(
+                cluster,
+                node,
+                {
+                    "quepaxa_successor_ready_cut": {
+                        "group": group,
+                        "predecessor_epoch": 1,
+                        "active": True,
+                    }
+                },
+            )
+            == ready
+        )
+        print(
+            "Recovered the active successor placement on a cold metadata quorum",
+            flush=True,
+        )
+
+        restarted = cold_open_data_majority(stores, quorum, read_path)
+        fresh = restarted[replacement]["api_url"]
+        batch_path = "/db/v1/tables/placed/batch"
+
+        def assert_original_receipt(writer):
+            status, body = json_request(
+                writer + batch_path, "POST", batch, headers=write_headers
+            )
+            assert status == 201 and json.loads(body)["status"] == "committed", (
+                status,
+                body,
+            )
+            status, body = json_request(
+                writer + batch_path,
+                "POST",
+                {"deletes": ["first"], "sync_level": "write"},
+                headers=write_headers,
+            )
+            assert status == 409 and b"already used" in body, (status, body)
+
+        assert_original_receipt(fresh)
+        status, body = json_request(
+            fresh + batch_path,
+            "POST",
+            {"inserts": {"after": {"count": 2}}, "sync_level": "write"},
+        )
+        assert status == 201 and json.loads(body)["status"] == "committed", (
+            status,
+            body,
+        )
+        status, body = json_request(
+            restarted[donor]["api_url"] + read_path.replace("/first?", "/after?"), "GET"
+        )
+        assert status == 200 and json.loads(body)["count"] == 2, (status, body)
+
+        if split_after_replacement:
+            # Discover work on the recovered placement through the normal data
+            # HTTP servers while the remaining original voter is still offline.
+            deadline = time.monotonic() + 20
+            owner = None
+            while owner is None and time.monotonic() < deadline:
+                current = catalog_snapshot()
+                authority = current["status"]
+                placements = {
+                    intent["record"]["local_node_id"]: intent["record"]
+                    for intent in current["placement_intents"]
+                    if intent["record"]["group_id"] == group
+                }
+                for voter in quorum:
+                    uri = (
+                        restarted[voter]["api_url"]
+                        + f"/internal/v1/groups/{group}/quepaxa/work-owner"
+                    )
+                    query = {
+                        "metadata_group": authority["metadata_group_id"],
+                        "metadata_incarnation": authority["metadata_incarnation"],
+                        "table_id": table["table_id"],
+                        "node": voter,
+                        "placement_version": placements[voter]["metadata_version"],
+                    }
+                    headers = {
+                        "Content-Type": "application/json",
+                        "X-Antfly-Trusted-Principal": service_token(
+                            cluster.credentials
+                        ),
+                    }
+                    status, payload = json_request(
+                        uri, "POST", query, headers=headers, timeout=4
+                    )
+                    if status in (503, 504):
+                        continue
+                    assert status == 200, (status, payload)
+                    encoded = json.loads(payload)
+                    token = (
+                        encoded.encode() if isinstance(encoded, str) else bytes(encoded)
+                    )
+                    assert len(token) == 104
+                    assert int.from_bytes(token[:8], "big") == group
+                    assert int.from_bytes(token[8:16], "big") == application
+                    assert int.from_bytes(token[48:56], "big") == 2
+                    assert int.from_bytes(token[56:64], "big") == voter
+                    assert int.from_bytes(token[64:72], "big") > 0
+                    status, _ = json_request(uri, "POST", query)
+                    assert status == 401, status
+                    for field, value in {
+                        "metadata_group": query["metadata_group"] + 1,
+                        "metadata_incarnation": "0" * 32,
+                        "placement_version": query["placement_version"] - 1,
+                        "table_id": query["table_id"] + 1,
+                        "node": witness,
+                    }.items():
+                        status, payload = json_request(
+                            uri, "POST", {**query, field: value}, headers=headers
+                        )
+                        assert status == 503, (field, status, payload)
+                    # A donor status read needs a current assignment and a
+                    # quorum even before a merge reservation exists.
+                    source_range = next(
+                        row for row in current["ranges"] if row["group_id"] == group
+                    )
+                    read_scope = {
+                        "fence": {
+                            "transition_id": 1,
+                            "attempt": 1,
+                            "admission_epoch": 1,
+                            "owner_group_id": group,
+                            "peer_group_id": group + 1,
+                            "role": "merge_source",
+                            "namespace": {
+                                "table_id": table["table_id"],
+                                "shard_id": source_range.get("doc_identity_shard_id")
+                                or group,
+                                "range_id": source_range.get("doc_identity_range_id")
+                                or source_range.get("range_id")
+                                or group,
+                            },
+                            "catalog_digest": [1] * 32,
+                        },
+                        "receiver_namespace": {
+                            "table_id": table["table_id"],
+                            "shard_id": group + 1,
+                            "range_id": group + 1,
+                        },
+                        "consumer_epoch": 1,
+                        "copy_attempt": {"donor_term": 2, "sequence": 1},
+                    }
+                    observe = {"scope": read_scope, "operation": {"status": "donor"}}
+                    observe_uri = (
+                        restarted[voter]["api_url"]
+                        + f"/internal/v1/groups/{group}/tables/placed/online-merge-io"
+                    )
+                    assignment = {"placement": query, "token": list(token)}
+                    status, payload = json_request(
+                        observe_uri,
+                        "POST",
+                        observe,
+                        headers={
+                            **headers,
+                            "X-Antfly-Shard-Work": json.dumps(assignment),
+                        },
+                        timeout=6,
+                    )
+                    if status in (503, 504):
+                        continue
+                    assert status == 200, (status, payload)
+                    observed = json.loads(payload)
+                    assert observed["scope"]["fence"]["owner_group_id"] == group
+                    assert observed.get("progress") is None
+                    status, payload = json_request(
+                        observe_uri, "POST", observe, headers=headers
+                    )
+                    assert status == 409, (status, payload)
+                    assignment["token"][-1] ^= 1
+                    status, payload = json_request(
+                        observe_uri,
+                        "POST",
+                        observe,
+                        headers={
+                            **headers,
+                            "X-Antfly-Shard-Work": json.dumps(assignment),
+                        },
+                    )
+                    assert status == 409, (status, payload)
+                    owner = voter
+                    break
+                if owner is None:
+                    time.sleep(0.2)
+            assert owner is not None, (
+                "No shard work owner responded on the cold majority"
+            )
+            print(
+                "Discovered authenticated shard work and read the donor on the cold quorum",
+                flush=True,
+            )
+            start_data(witness)
+
+            rows = {
+                f"split:{index:03d}": {
+                    "count": index,
+                    "payload": hashlib.shake_256(str(index).encode()).hexdigest(1024),
+                }
+                for index in range(96)
+            }
+            status, body = json_request(
+                fresh + batch_path,
+                "POST",
+                {"inserts": rows, "sync_level": "write"},
+                timeout=35,
+            )
+            assert status == 201 and json.loads(body)["status"] == "committed", (
+                status,
+                body,
+            )
+            cold_open_catalog(enable_splits=True)
+            returning = next(
+                voter for voter in (1, 2, 3) if voter not in metadata_quorum
+            )
+            start_catalog_voter(
+                cluster,
+                returning,
+                "quepaxa",
+                "recover",
+                "quepaxa",
+                automatic_split_bytes=32 * 1024,
+            )
+            await_ready(cluster, (returning,))
+            deadline = time.monotonic() + 180
+            while time.monotonic() < deadline:
+                current = catalog_snapshot()
+                groups = {
+                    row["group_id"]
+                    for row in current["ranges"]
+                    if row["table_id"] == table["table_id"]
+                }
+                if len(groups) == 2:
+                    assert group in groups, groups
+                    roster_by_group = {
+                        shard: {
+                            intent["record"]["local_node_id"]
+                            for intent in current["placement_intents"]
+                            if intent["record"]["group_id"] == shard
+                        }
+                        for shard in groups
+                    }
+                    assert all(
+                        roster == set(successor) for roster in roster_by_group.values()
+                    ), roster_by_group
+                    split = next(
+                        row
+                        for row in current["split_transitions"]
+                        if row["source_group_id"] == group
+                        and row["phase"] == "finalized"
+                    )
+                    assert min(rows) < split["split_key"] <= max(rows), split
+                    break
+                time.sleep(0.5)
+            else:
+                placements = [
+                    (intent["record"]["group_id"], intent["peer_node_ids"])
+                    for intent in current["placement_intents"]
+                ]
+                raise AssertionError(
+                    f"The epoch-2 shard did not split: {current.get('split_transitions')}. "
+                    f"Placement rosters: {placements}"
+                )
+            current_stores = {store["node_id"]: store for store in current["stores"]}
+            cold_open_catalog()
+            assert {
+                row["group_id"]
+                for row in catalog_snapshot()["ranges"]
+                if row["table_id"] == table["table_id"]
+            } == groups
+            recovered = cold_open_data_majority(current_stores, quorum, read_path)
+            for index, (key, expected) in enumerate(rows.items()):
+                uri = recovered[quorum[index % len(quorum)]][
+                    "api_url"
+                ] + read_path.replace("/first?", f"/{key}?")
+                deadline = time.monotonic() + 20
+                while True:
+                    status, body = json_request(uri, "GET")
+                    if status not in (404, 503) or time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.2)
+                actual = json.loads(body) if status == 200 else {}
+                assert status == 200 and all(
+                    actual.get(name) == value for name, value in expected.items()
+                ), (key, status, body)
+            print(
+                "An epoch-2 shard split and both ranges recovered on cold quorums",
+                flush=True,
+            )
+            return
+
+        if voter_replacement == "coordinator" or automatic_replacement:
+            return
+
+        def epoch_checkpoint(voter):
+            root = cluster.root / f"data-{voter}"
+            paths = [
+                path
+                for path in root.rglob("quepaxa-applied.v1")
+                if f"group-{group}" in path.parts
+                and path.parent.name.endswith("-quepaxa-epoch-2")
+            ]
+            assert len(paths) <= 1, paths
+            return paths[0] if paths else None
+
+        def epoch_applied(voter):
+            checkpoint = epoch_checkpoint(voter)
+            return quepaxa_applied_index(checkpoint) if checkpoint else 0
+
+        target = epoch_applied(donor)
+        assert target > ready["cut"]["index"]
+        assert epoch_applied(witness) == 0
+        deadline = time.monotonic() + 30
+        while epoch_applied(replacement) < target:
+            assert time.monotonic() < deadline, (
+                "The fresh voter did not apply the post-cutover write"
+            )
+            time.sleep(0.2)
+        processes[donor].kill()
+        processes[donor].wait(timeout=15)
+        start_data(witness)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            assert processes[witness].poll() is None
+            if epoch_applied(witness) >= target:
+                current_stores = {
+                    store["node_id"]: store for store in catalog_snapshot()["stores"]
+                }
+                if (
+                    current_stores[witness]["reporter_incarnation"]
+                    != stores[witness]["reporter_incarnation"]
+                ):
+                    break
+            time.sleep(0.2)
+        else:
+            raise AssertionError(
+                "The unstaged voter did not apply the successor's writes"
+            )
+        status, body = json_request(
+            current_stores[witness]["api_url"] + batch_path,
+            "POST",
+            {"inserts": {"late": {"count": 3}}, "sync_level": "write"},
+        )
+        assert status == 201 and json.loads(body)["status"] == "committed", (
+            status,
+            body,
+        )
+        deadline = time.monotonic() + 15
+        while True:
+            status, body = json_request(
+                fresh + read_path.replace("/first?", "/late?"), "GET"
+            )
+            if status != 503 or time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        assert status == 200 and json.loads(body)["count"] == 3, (status, body)
+        print(
+            "The unstaged voter caught up and formed a quorum after the original donor stopped",
+            flush=True,
+        )
+
+        if voter_replacement == "repeated":
+            # The first use of the lineage decoder requires every metadata voter.
+            returning_catalog_voter = next(
+                voter for voter in (1, 2, 3) if voter not in metadata_quorum
+            )
+            start_catalog_voter(
+                cluster, returning_catalog_voter, "quepaxa", "recover", "quepaxa"
+            )
+            await_ready(cluster, (returning_catalog_voter,))
+            second_replacement = 104
+            stores = register_data_root(second_replacement)
+            second_successor = [
+                second_replacement if voter == donor else voter for voter in successor
+            ]
+            second_plan = plan | {
+                "predecessor_epoch": 2,
+                "predecessor": [physical_root(voter) for voter in successor],
+                "successor": [physical_root(voter) for voter in second_successor],
+            }
+            second_plan = catalog_repair_plan(donor, second_plan)
+            second_approval = catalog_call(
+                cluster, node, {"reserve_quepaxa_successor": second_plan}
+            )
+            second_ready = control(
+                witness, {"seal": {}}, epoch=2, approval=second_approval
+            )
+            assert second_ready["cut"]["index"] > ready["cut"]["index"]
+            second_stage = {
+                "stage": {"donor_node": witness, "cut": second_ready["cut"]}
+            }
+            second_quorum = (witness, second_replacement)
+            second_receipts = [
+                control(voter, second_stage, epoch=2, approval=second_approval)
+                for voter in second_quorum
+            ]
+            activate_replacement(second_ready, second_receipts)
+
+            cold_open_catalog()
+            assert (
+                catalog_call(cluster, node, {"activate_quepaxa_successor": ready})
+                == ready
+            )
+            assert (
+                catalog_call(
+                    cluster, node, {"activate_quepaxa_successor": second_ready}
+                )
+                == second_ready
+            )
+            assert_roster(second_successor)
+
+            control(witness, {"seal": {}}, expected_status=409)
+
+            # The inherited receipt and the write between cutovers both have
+            # to survive after every voter outside the newest quorum stops.
+            latest = cold_open_data_majority(stores, second_quorum, read_path)
+            status, body = json_request(
+                latest[witness]["api_url"] + read_path.replace("/first?", "/late?"),
+                "GET",
+            )
+            assert status == 200 and json.loads(body)["count"] == 3, (status, body)
+            writer = latest[second_replacement]["api_url"]
+            assert_original_receipt(writer)
+            status, body = json_request(
+                writer + batch_path,
+                "POST",
+                {"inserts": {"second": {"count": 4}}, "sync_level": "write"},
+            )
+            assert status == 201 and json.loads(body)["status"] == "committed", (
+                status,
+                body,
+            )
+            status, body = json_request(
+                latest[witness]["api_url"] + read_path.replace("/first?", "/second?"),
+                "GET",
+            )
+            assert status == 200 and json.loads(body)["count"] == 4, (status, body)
+            print(
+                "A second replacement survived cold recovery and a stale activation retry",
+                flush=True,
+            )
+            return
+
+        # A newly admitted voter may have voted. Moving its data directory
+        # aside while retaining the root marker must never allow reseeding.
+        processes[witness].kill()
+        processes[witness].wait(timeout=15)
+        checkpoint = epoch_checkpoint(witness)
+        assert checkpoint is not None
+        replica = checkpoint.parent
+        marker = replica.parent.parent / f"quepaxa-data-admitted-{group}-epoch-2"
+        assert marker.is_file(), marker
+        parked = cluster.root / f"parked-successor-{witness}"
+        replica.rename(parked)
+        offset = logs[witness].stat().st_size
+        start_data(witness)
+        deadline = time.monotonic() + 30
+        while b"MissingReplicaLog" not in logs[witness].read_bytes()[offset:]:
+            assert time.monotonic() < deadline, logs[witness].read_text()[-2500:]
+            time.sleep(0.2)
+        status, body = json_request(
+            fresh + batch_path,
+            "POST",
+            {"inserts": {"unavailable": {"count": 4}}, "sync_level": "write"},
+            timeout=15,
+        )
+        assert status in (503, 504), (status, body)
+        assert not replica.exists(), replica
+        print(
+            "A voter that lost its admitted successor WAL stayed unable to vote",
+            flush=True,
+        )
+
+    def assert_voter_rejoin(stores, group, writer):
+        current, lagging = (voter for voter in ids if voter != writer)
+        batch = "/db/v1/tables/placed/batch"
+
+        def read_path(key, table="placed"):
+            return f"/db/v1/tables/{table}/documents/{key}?consistency=read_index"
+
+        def write_batch(payload, path=batch, voter=writer):
+            status, body = json_request(
+                stores[voter]["api_url"] + path,
+                "POST",
+                {**payload, "sync_level": "write"},
+                timeout=35,
+            )
+            assert status == 201 and json.loads(body)["status"] == "committed", (
+                status,
+                body,
+            )
+
+        def applied_index(voter):
+            if quepaxa_data:
+                checkpoint = (
+                    cluster.root
+                    / f"data-{voter}"
+                    / "data"
+                    / "replicas"
+                    / f"group-{group}"
+                    / f"node-{voter}"
+                    / "quepaxa-applied.v1"
+                )
+                return quepaxa_applied_index(checkpoint)
+            status, body = request(cluster, node, "POST", admin_route, {})
+            if status == 503:
+                return 0
+            assert status == 200, (status, body)
+            return next(
+                (
+                    int(report["raft_applied_index"])
+                    for store in json.loads(body)["stores"]
+                    if store["store_id"] == voter
+                    for report in store.get("group_statuses", [])
+                    if report["group_id"] == group
+                ),
+                0,
+            )
+
+        def await_applied(voter, minimum):
+            deadline = time.monotonic() + 35
+            while True:
+                observed = applied_index(voter)
+                if observed >= minimum:
+                    return observed
+                assert time.monotonic() < deadline, (voter, observed, minimum)
+                time.sleep(0.25)
+
+        companion = "companion"
+        if voter_rejoin == "missing-log":
+            status, body = request(
+                cluster,
+                node,
+                "POST",
+                f"/internal/v1/tables/{companion}",
+                {"indexes": {}},
+            )
+            assert status == 201, (status, body)
+            deadline = time.monotonic() + 30
+            while True:
+                status, body = request(cluster, node, "POST", admin_route, {})
+                assert status == 200, (status, body)
+                snapshot = json.loads(body)
+                table = next(t for t in snapshot["tables"] if t["name"] == companion)
+                sibling = next(
+                    (
+                        r["group_id"]
+                        for r in snapshot["ranges"]
+                        if r["table_id"] == table["table_id"]
+                    ),
+                    None,
+                )
+                if sibling is not None and all(
+                    (
+                        cluster.root
+                        / f"data-{voter}"
+                        / "data"
+                        / "replicas"
+                        / f"quepaxa-data-admitted-{sibling}"
+                    ).is_file()
+                    for voter in ids
+                ):
+                    break
+                assert time.monotonic() < deadline, sibling
+                time.sleep(0.25)
+            assert sibling != group
+            write_batch(
+                {"inserts": {"anchor": {"count": 42}}},
+                f"/db/v1/tables/{companion}/batch",
+            )
+
+        initial_cut = applied_index(writer)
+        write_batch(
+            {
+                "inserts": {
+                    "anchor": {"count": 1},
+                    "edited": {"count": 1},
+                    "removed": {"count": 1},
+                }
+            }
+        )
+        status, body = json_request(
+            stores[lagging]["api_url"] + read_path("anchor"), "GET"
+        )
+        assert status == 200 and json.loads(body)["count"] == 1, (status, body)
+        baseline = await_applied(writer, initial_cut + 1)
+        await_applied(lagging, baseline)
+        processes[lagging].kill()
+        processes[lagging].wait(timeout=15)
+        rows = {f"missed-{i:02}": {"count": i} for i in range(32)}
+        for key, document in rows.items():
+            write_batch({"inserts": {key: document}})
+        write_batch(
+            {
+                "transforms": [
+                    {
+                        "key": "edited",
+                        "operations": [{"op": "$inc", "path": "count", "value": 1}],
+                    }
+                ]
+            }
+        )
+        write_batch({"deletes": ["removed"]})
+        # The writer must report every new operation applied before going down.
+        acknowledged_cut = await_applied(writer, baseline + len(rows) + 2)
+        assert applied_index(lagging) < acknowledged_cut
+
+        if voter_rejoin == "missing-log":
+            replica_root = cluster.root / f"data-{lagging}" / "data" / "replicas"
+            replica = replica_root / f"group-{group}" / f"node-{lagging}"
+            assert (replica_root / f"quepaxa-data-admitted-{group}").is_file()
+            assert (replica / "quepaxa-applied.v1").is_file()
+            parked = cluster.root / f"parked-voter-{lagging}"
+            replica.rename(parked)
+            offset = logs[lagging].stat().st_size
+            start_data(lagging)
+            deadline = time.monotonic() + 30
+            while b"MissingReplicaLog" not in logs[lagging].read_bytes()[offset:]:
+                assert time.monotonic() < deadline, logs[lagging].read_text()[-2500:]
+                time.sleep(0.25)
+            assert not replica.exists(), replica
+            processes[writer].kill()
+            processes[writer].wait(timeout=15)
+            status, body = json_request(
+                stores[current]["api_url"] + read_path("anchor"), "GET", timeout=20
+            )
+            assert status == 503, (status, body)
+            deadline = time.monotonic() + 20
+            while True:
+                status, body = json_request(
+                    stores[current]["api_url"] + read_path("anchor", companion), "GET"
+                )
+                if status == 200:
+                    assert json.loads(body)["count"] == 42, body
+                    break
+                assert status == 503 and time.monotonic() < deadline, (status, body)
+                time.sleep(0.25)
+            write_batch(
+                {"inserts": {"anchor": {"count": 43}}},
+                f"/db/v1/tables/{companion}/batch",
+                voter=current,
+            )
+            if processes[lagging].poll() is None:
+                processes[lagging].kill()
+                processes[lagging].wait(timeout=15)
+            parked.rename(replica)
+
+        rejoined = cold_open_data_majority(
+            stores, (current, lagging), read_path("anchor")
+        )
+        assert processes[writer].poll() is not None
+        await_applied(lagging, acknowledged_cut)
+        rows["edited"] = {"count": 2}
+        for key, document in rows.items():
+            status, body = json_request(
+                rejoined[lagging]["api_url"] + read_path(key), "GET"
+            )
+            assert status == 200 and json.loads(body)["count"] == document["count"], (
+                key,
+                status,
+                body,
+            )
+        status, body = json_request(
+            rejoined[lagging]["api_url"] + read_path("removed"), "GET"
+        )
+        assert status == 404, (status, body)
+        if voter_rejoin == "missing-log":
+            status, body = json_request(
+                rejoined[lagging]["api_url"] + read_path("anchor", companion), "GET"
+            )
+            assert status == 200 and json.loads(body)["count"] == 43, (status, body)
+
+    def verify_cold_mixed_rows(api_url, keys, checkpoint=None, acknowledged_cut=None):
+        for key in keys:
+            try:
+                assert_mixed_document(
+                    api_url,
+                    key,
+                    mixed_rows[1],
+                    mixed_profile == "default_full_text",
+                    cold=True,
+                )
+            except TimeoutError as err:
+                if checkpoint is None:
+                    raise
+                raise AssertionError(
+                    f"Cold voter timed out reading {key} at applied slot "
+                    f"{quepaxa_applied_index(checkpoint)} of acknowledging slot {acknowledged_cut}"
+                ) from err
+        if checkpoint is not None:
+            assert quepaxa_applied_index(checkpoint) >= acknowledged_cut
+        if mixed_profile == "default_full_text":
+            assert_mixed_index(api_url, keys, mixed_rows[1])
+        print(
+            f"Cold data quorum verified all {len(keys)} mixed-workload counters "
+            f"on {metadata_backend} metadata.",
+            flush=True,
+        )
+        status, body = json_request(
+            api_url + "/db/v1/tables/placed/batch",
+            "POST",
+            {"deletes": keys, "sync_level": "write"},
+            timeout=35,
+        )
+        assert status == 201 and json.loads(body)["deleted"] == len(keys), (
+            status,
+            body,
+        )
+
+    try:
+        for node_id in ids:
+            start_data(node_id)
+
+        route = "/internal/v1/tables/placed"
+        table_created = False
+        deadline = time.monotonic() + 90
+        last = None
+        while time.monotonic() < deadline and all(
+            proc.poll() is None for proc in processes.values()
+        ):
+            status, body = request(cluster, node, "POST", admin_route, {})
+            if status == 503:
+                time.sleep(0.2)
+                continue
+            assert status == 200, (status, body)
+            last = json.loads(body)
+            stores = {store["store_id"]: store for store in last["stores"]}
+            if not all(i in stores and stores[i]["status_generation"] for i in ids):
+                time.sleep(0.2)
+                continue
+            for i in ids:
+                store = stores[i]
+                assert store["node_id"] == i and store["live"], store
+                assert (
+                    store["reporter_incarnation"] and store["replica_root_incarnation"]
+                ), store
+                key = store["replica_root_public_key"]
+                if isinstance(key, str):
+                    key = key.encode()
+                assert len(key) == 32 and any(key), store
+            if not table_created:
+                schema = {
+                    "version": 0,
+                    "default_type": "doc",
+                    "document_schemas": {
+                        "doc": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {"count": {"type": "integer"}},
+                                "required": ["count"],
+                            }
+                        }
+                    },
+                }
+                status, body = request(
+                    cluster,
+                    node,
+                    "POST",
+                    route,
+                    {
+                        "custom_schema": {"schema": schema},
+                        "default_no_indexes": {"indexes": {}},
+                        "default_full_text": {},
+                    }[mixed_profile],
+                )
+                if status == 426:
+                    # Raft can elect before all metadata decoders report.
+                    time.sleep(0.2)
+                    continue
+                assert status == 201, (status, body)
+                table_created = True
+                continue
+            intents = last["placement_intents"]
+            if intents:
+                if mixed_profile != "custom_schema":
+                    placed = next(t for t in last["tables"] if t["name"] == "placed")
+                    indexes = json.loads(placed["indexes_json"])
+                    expected = (
+                        {"full_text_index_v0"}
+                        if mixed_profile == "default_full_text"
+                        else set()
+                    )
+                    assert set(indexes) == expected, placed
+                assert len(intents) == 3, intents
+                assert {intent["record"]["local_node_id"] for intent in intents} == set(
+                    ids
+                )
+                assert all(
+                    set(intent["peer_node_ids"]) == set(ids) for intent in intents
+                )
+                groups = {intent["record"]["group_id"] for intent in intents}
+                assert len(groups) == 1, intents
+                if quepaxa_data:
+                    assert all(
+                        intent["record"]["bootstrap_mode"] == "quepaxa_genesis"
+                        for intent in intents
+                    ), intents
+                    marker = f"quepaxa-data-admitted-{next(iter(groups))}"
+                    if all(
+                        any((cluster.root / f"data-{i}").rglob(marker)) for i in ids
+                    ):
+                        if voter_rejoin:
+                            assert_voter_rejoin(stores, next(iter(groups)), 100)
+                            return intents
+                        if sql_sequence:
+                            assert_public_sql_sequence_recovery(
+                                cluster, {i: stores[i]["api_url"] for i in ids}
+                            )
+                            return intents
+                        if sql_ddl or sql_drop or sql_fk or sql_session:
+                            assert_public_sql_recovery(
+                                cluster,
+                                processes,
+                                {i: stores[i]["api_url"] for i in ids},
+                                start_data,
+                                metadata_backend=metadata_backend,
+                                sql_drop=sql_drop,
+                                sql_fk=sql_fk,
+                                sql_session=sql_session,
+                            )
+                            return intents
+                        if worker_probe is not None:
+                            worker_probe.run(
+                                processes,
+                                {i: stores[i]["api_url"] for i in ids},
+                                authoritative_indexes,
+                            )
+                            return intents
+                        writer = stores[100]["api_url"]
+                        batch = {
+                            "inserts": {"first": {"count": 1}},
+                            "sync_level": "write",
+                        }
+                        write_headers = (
+                            {
+                                "Content-Type": "application/json",
+                                "Idempotency-Key": f"{next(iter(groups))}:before-replacement",
+                            }
+                            if voter_replacement
+                            else None
+                        )
+                        status, body = json_request(
+                            writer + "/db/v1/tables/placed/batch",
+                            "POST",
+                            batch,
+                            headers=write_headers,
+                            timeout=35,
+                        )
+                        assert (
+                            status == 201 and json.loads(body)["status"] == "committed"
+                        ), (status, body)
+                        peer = stores[101]["api_url"]
+                        mixed_keys = []
+                        if mixed_rows is not None:
+                            checkpoints = list(
+                                (cluster.root / "data-100").rglob("quepaxa-applied.v1")
+                            )
+                            assert len(checkpoints) == 1, checkpoints
+                            mixed_keys = measure_public_mixed_rows(
+                                writer,
+                                [
+                                    stores[voter]["api_url"]
+                                    for voter in (101, 102)[:read_voters]
+                                ],
+                                "quepaxa",
+                                *mixed_rows,
+                                metadata_backend=metadata_backend,
+                                checkpoint=checkpoints[0],
+                                profile=mixed_profile,
+                                write_admission_limit=write_admission_limit,
+                                read_concurrency=read_concurrency,
+                            )
+                            mixed_applied_cut = quepaxa_applied_index(checkpoints[0])
+                        read_path = "/db/v1/tables/placed/documents/first?consistency=read_index"
+                        status, body = json_request(peer + read_path, "GET")
+                        assert status == 200 and json.loads(body)["count"] == 1, (
+                            status,
+                            body,
+                        )
+                        if voter_replacement:
+                            assert_voter_replacement(
+                                last, intents, batch, write_headers, read_path
+                            )
+                            return intents
+                        restarted = cold_open_data_majority(
+                            stores, (101, 102), read_path
+                        )
+                        left = restarted[101]["api_url"]
+                        right = restarted[102]["api_url"]
+                        batch_path = "/db/v1/tables/placed/batch"
+                        if mixed_keys:
+                            checkpoints = list(
+                                (cluster.root / "data-102").rglob("quepaxa-applied.v1")
+                            )
+                            assert len(checkpoints) == 1, checkpoints
+                            verify_cold_mixed_rows(
+                                right, mixed_keys, checkpoints[0], mixed_applied_cut
+                            )
+                        status, body = json_request(
+                            right + batch_path,
+                            "POST",
+                            {"inserts": {"first": {"count": 2}}, "sync_level": "write"},
+                            timeout=35,
+                        )
+                        assert (
+                            status == 201 and json.loads(body)["status"] == "committed"
+                        ), (status, body)
+                        status, body = json_request(left + read_path, "GET")
+                        assert status == 200 and json.loads(body)["count"] == 2, (
+                            status,
+                            body,
+                        )
+                        assert_scan_and_query(left, right, 2)
+                        assert_public_schema_update(left)
+                        assert_sql_read(right, 2)
+                        assert_identified_batch_from_unplaced_node(
+                            next(iter(groups)), right, read_path
+                        )
+                        assert_public_index_lifecycle(left, right, 3)
+                        status, body = json_request(
+                            left + batch_path,
+                            "POST",
+                            {"deletes": ["first"], "sync_level": "write"},
+                            timeout=35,
+                        )
+                        assert status == 201 and json.loads(body)["deleted"] == 1, (
+                            status,
+                            body,
+                        )
+                        status, body = json_request(right + read_path, "GET")
+                        assert status == 404, (status, body)
+                        processes[102].kill()
+                        processes[102].wait(timeout=15)
+                        status, body = json_request(left + read_path, "GET")
+                        assert status == 503, (status, body)
+                        status, body = json_request(
+                            left + "/db/v1/sql",
+                            "POST",
+                            {"statement": 'SELECT "count" FROM placed'},
+                        )
+                        assert status == 503 and json.loads(body)["retryable"], (
+                            status,
+                            body,
+                        )
+                        status, body = json_request(left + scan_path, "POST", scan)
+                        assert status == 503, (status, body)
+                        status, body = json_request(left + query_path, "POST", query)
+                        assert status == 503 or (
+                            status == 200
+                            and json.loads(body)["responses"][0]["status"] == 503
+                        ), (status, body)
+                        return intents
+                    time.sleep(0.2)
+                    continue
+                members = {
+                    i: next(
+                        (
+                            report
+                            for report in stores[i]["group_statuses"]
+                            if report["group_id"] in groups
+                            and report["local_voter"]
+                            and report["voter_count"] == len(ids)
+                        ),
+                        None,
+                    )
+                    for i in ids
+                }
+                leaders = [
+                    i
+                    for i, report in members.items()
+                    if report and report["local_leader"]
+                ]
+                if all(members.values()) and len(leaders) == 1:
+                    if voter_rejoin:
+                        assert_voter_rejoin(stores, next(iter(groups)), leaders[0])
+                        return intents
+                    if (
+                        sql_validation_cli
+                        or sql_fk
+                        or sql_session
+                        or sql_ddl
+                        or sql_drop
+                    ):
+                        assert_public_sql_recovery(
+                            cluster,
+                            processes,
+                            {i: stores[i]["api_url"] for i in ids},
+                            start_data,
+                            metadata_backend=metadata_backend,
+                            sql_drop=sql_drop,
+                            sql_fk=sql_fk,
+                            sql_session=sql_session,
+                            sql_validation_cli=sql_validation_cli,
+                        )
+                        return intents
+                    leader = leaders[0]
+                    status, body = json_request(
+                        stores[leader]["api_url"] + "/db/v1/tables/placed/batch",
+                        "POST",
+                        {"inserts": {"first": {"count": 1}}, "sync_level": "write"},
+                        timeout=35,
+                    )
+                    assert status == 201, (status, body)
+                    result = json.loads(body)
+                    assert (
+                        result["status"] == "committed" and result["inserted"] == 1
+                    ), (
+                        status,
+                        body,
+                    )
+                    followers = [i for i in ids if i != leader]
+                    follower = followers[0]
+                    if mixed_rows is not None:
+                        mixed_keys = measure_public_mixed_rows(
+                            stores[leader]["api_url"],
+                            [
+                                stores[voter]["api_url"]
+                                for voter in followers[:read_voters]
+                            ],
+                            "raft",
+                            *mixed_rows,
+                            metadata_backend=metadata_backend,
+                            profile=mixed_profile,
+                            write_admission_limit=write_admission_limit,
+                            read_concurrency=read_concurrency,
+                        )
+                        read_path = "/db/v1/tables/placed/documents/first?consistency=read_index"
+                        stores = cold_open_data_majority(stores, followers, read_path)
+                        leader, follower = followers
+                        verify_cold_mixed_rows(stores[follower]["api_url"], mixed_keys)
+                    status, body = json_request(
+                        stores[follower]["api_url"]
+                        + "/db/v1/tables/placed/documents/first?consistency=read_index",
+                        "GET",
+                    )
+                    assert status == 200 and json.loads(body)["count"] == 1, (
+                        status,
+                        body,
+                    )
+                    status, body = json_request(
+                        stores[follower]["api_url"] + "/db/v1/tables/placed/batch",
+                        "POST",
+                        {"deletes": ["first"], "sync_level": "write"},
+                        headers={
+                            "Idempotency-Key": f"{next(iter(groups))}:ordinary-raft"
+                        },
+                    )
+                    assert status == 400 and b"Idempotency-Key" in body, (status, body)
+                    assert_scan_and_query(
+                        stores[follower]["api_url"], stores[follower]["api_url"], 1
+                    )
+                    assert_public_schema_update(stores[leader]["api_url"])
+                    assert_sql_read(stores[follower]["api_url"], 1)
+                    assert_public_index_lifecycle(
+                        stores[leader]["api_url"], stores[follower]["api_url"], 1
+                    )
+                    return intents
+            time.sleep(0.2)
+        observed = None if last is None else last["placement_intents"]
+        raise AssertionError(f"Data nodes did not report the placed shard: {observed}")
+    except Exception as err:
+        output = {
+            i: path.read_text(errors="replace")[-3500:] for i, path in logs.items()
+        }
+        metadata_logs = {
+            i: (proc.poll(), cluster.logs[i].read_text(errors="replace")[-3500:])
+            for i, proc in cluster.processes.items()
+        }
+        raise AssertionError(
+            f"Shard exercise failed: {err}. Metadata voters: {metadata_logs}. Data logs: {output}"
+        ) from err
+    finally:
+        for proc in processes.values():
+            if proc.poll() is None:
+                proc.kill()
+        for proc in processes.values():
+            proc.wait(timeout=15)
+
+
+def await_catalog_work_generation(cluster, node):
+    marker = f"QuePaxa metadata work assigned node={node} generation="
+    cluster.wait_for(node, marker)
+    return max(
+        int(line.partition(marker)[2].split()[0])
+        for line in cluster.logs[node].read_text(errors="replace").splitlines()
+        if marker in line
+    )
+
+
+def exercise(
+    binary,
+    root,
+    data_binary=None,
+    quepaxa_data=False,
+    worker_probe=None,
+    *,
+    sql_sequence=False,
+    sql_validation_cli=None,
+    mixed_rows=None,
+    mixed_profile="custom_schema",
+    follower_data_binary=None,
+    write_admission_limit=None,
+    read_concurrency=None,
+    read_voters=1,
+):
+    with MetadataCluster(str(binary), root) as cluster:
+        cluster.credentials.update(
+            ANTFLY_INTERNAL_SERVICE_ROLLOUT_MODE="enforce",
+            ANTFLY_SETTING_AUTHORITY_SECRET=secrets.token_hex(32),
+            ANTFLY_SETTING_AUTHORITY_ISSUER="quepaxa-qualification-settings",
+        )
+        qualify_placement = bool(sql_sequence or sql_validation_cli)
+
+        def provision(node):
+            cluster.start(
+                node,
+                "provision",
+                catalog=True,
+                initial_placement=qualify_placement,
+                placement_backend="quepaxa"
+                if qualify_placement and quepaxa_data
+                else "raft",
+            )
+
+        provision(1)
+        await_ready(cluster, (1,), expected=503)
+        for node in (2, 3):
+            provision(node)
+        await_ready(cluster, (1, 2, 3))
+        if qualify_placement:
+            assert_initial_placement(
+                cluster,
+                data_binary,
+                2,
+                "/internal/v1/catalog/linearizable-snapshot",
+                quepaxa_data,
+                sql_sequence=sql_sequence,
+                sql_validation_cli=sql_validation_cli,
+                follower_data_binary=follower_data_binary,
+            )
+            return
+
+        original_work_generation = await_catalog_work_generation(cluster, 1)
+        head_route = "/metadata/v1/head"
+        status, body = request(cluster, 1, "GET", head_route)
+        assert status == 200, (status, body)
+        original_head = json.loads(body)
+        status, body = request(cluster, 1, "GET", "/metadata/v1/runtime-topology")
+        assert status == 200, (status, body)
+        topology = json.loads(body)
+        for field in ("metadata_group_id", "metadata_incarnation"):
+            assert topology[field] == original_head[field], topology
+        assert topology["metadata_raft_role"] == "absent", topology
+        assert topology.get("metadata_raft_leader_id") is None, topology
+
+        status_route = "/metadata/v1/status"
+        status, body = request(cluster, 1, "GET", status_route, signed=False)
+        assert status == 403, (status, body)
+        status, body = request(cluster, 1, "GET", status_route)
+        assert status == 200, (status, body)
+        initial_status = json.loads(body)
+        for field in ("metadata_group_id", "metadata_incarnation"):
+            assert initial_status[field] == topology[field], initial_status
+        assert initial_status["metadata_raft_role"] == "absent", initial_status
+        assert initial_status["metadata_epoch"] > 0, initial_status
+
+        table = "/internal/v1/tables/qualified"
+        status, body = request(cluster, 1, "POST", table, {}, signed=False)
+        assert status == 403, (status, body)
+        status, body = request(cluster, 1, "POST", table, {})
+        assert status == 201, (status, body)
+        status, body = request(cluster, 1, "GET", status_route)
+        assert status == 200, (status, body)
+        assert json.loads(body)["metadata_epoch"] > initial_status["metadata_epoch"], (
+            body
+        )
+        readiness_route = "/internal/v1/catalog/store-root-readiness"
+        status, body = request(cluster, 1, "POST", readiness_route, {})
+        assert status == 200, (status, body)
+        activated = json.loads(body)["activated_version"]
+        assert activated > 0
+        registration = {
+            "node_id": 99,
+            "store_id": 99,
+            "reporter_incarnation": 10,
+            "replica_root_incarnation": 17,
+            "api_url": "http://data.local:8080",
+        }
+        status, body = request(
+            cluster, 1, "POST", "/internal/v1/nodes", registration, signed=False
+        )
+        assert status == 403, (status, body)
+        status, body = request(
+            cluster, 1, "POST", "/internal/v1/nodes", {**registration, "store_id": 98}
+        )
+        assert status == 400, (status, body)
+        status, body = request(cluster, 1, "POST", "/internal/v1/nodes", registration)
+        assert status == 202, (status, body)
+        update_route = "/internal/v1/nodes/99/status/update"
+        report = {
+            "store_id": 99,
+            "reporter_incarnation": 10,
+            "status_generation": 1,
+            "group_statuses": [{"group_id": 700, "raft_term": 1}],
+        }
+        update = {"sequence": 1, "report": report}
+        status, body = request(cluster, 1, "POST", update_route, update, signed=False)
+        assert status == 403, (status, body)
+        status, body = request(cluster, 1, "POST", update_route, update)
+        assert status == 200, (status, body)
+        cursor = json.loads(body)
+        admin_route = "/internal/v1/catalog/linearizable-snapshot"
+        definition = assert_definition_changes(
+            cluster, 1, table, admin_route, original_head, other_node=2
+        )
+        route = "/internal/v2/catalog/linearizable-table-routing-snapshot"
+        lookup = {"table_name": "qualified"}
+        status, body = request(cluster, 1, "POST", route, lookup)
+        assert status == 200, (status, body)
+        original = json.loads(body)["tables"]
+        assert len(original) == 1, original
+        status, body = request(cluster, 1, "POST", admin_route, {}, signed=False)
+        assert status == 403, (status, body)
+        status, body = request(cluster, 1, "POST", admin_route, {})
+        assert status == 200, (status, body)
+        admin_original = json.loads(body)
+        assert len(admin_original["tables"]) == 1, admin_original
+        assert len(admin_original["nodes"]) == 1, admin_original
+        assert len(admin_original["stores"]) == 1, admin_original
+        for node in (1, 2, 3):
+            cluster.stop(node)
+
+        cluster.start(1)
+        assert cluster.processes[1].wait(timeout=15) != 0
+        assert "QuePaxaCatalogRoot" in cluster.logs[1].read_text()
+        del cluster.processes[1]
+        for node in (2, 3):
+            cluster.start(
+                node,
+                "recover",
+                catalog=True,
+                initial_placement=data_binary is not None,
+                placement_backend="quepaxa" if quepaxa_data else "raft",
+            )
+        await_ready(cluster, (2, 3))
+        recovered_work_generation = await_catalog_work_generation(cluster, 2)
+        assert recovered_work_generation > original_work_generation, (
+            original_work_generation,
+            recovered_work_generation,
+        )
+        status, body = request(cluster, 2, "GET", head_route)
+        assert status == 200, (status, body)
+        recovered_head = json.loads(body)
+        for field in ("metadata_group_id", "metadata_incarnation"):
+            assert recovered_head[field] == original_head[field], recovered_head
+        status, body = request(cluster, 2, "POST", route, lookup)
+        assert status == 200 and json.loads(body)["tables"] == original, (status, body)
+        status, body = request(cluster, 2, "POST", admin_route, {})
+        assert status == 200, (status, body)
+        recovered = json.loads(body)
+        for collection in ("tables", "nodes", "stores", "schema_progresses"):
+            assert recovered[collection] == admin_original[collection], recovered
+        assert recovered["tables"] == [definition], recovered
+        status, body = request(cluster, 2, "POST", readiness_route, {})
+        assert status == 200 and json.loads(body)["activated_version"] == activated
+        for voter in (2, 3):
+            retirement_queue = catalog_call(
+                cluster, voter, {"table_retirement_queue": 0}
+            )
+            assert retirement_queue == {"next": 0, "lookup": None}, retirement_queue
+        status, body = request(cluster, 2, "POST", update_route, update)
+        assert status == 200 and json.loads(body) == cursor, (status, body)
+        newer_report = {
+            **report,
+            "status_generation": 2,
+            "group_statuses": [{"group_id": 700, "raft_term": 2}],
+        }
+        next_update = {"sequence": 2, "base": cursor, "report": newer_report}
+        status, body = request(cluster, 2, "POST", update_route, next_update)
+        assert status == 200 and json.loads(body)["sequence"] == 2, (status, body)
+        status, body = request(cluster, 3, "POST", update_route, update)
+        assert status == 409, (status, body)
+        status, body = request(cluster, 3, "DELETE", table)
+        assert status == 200, (status, body)
+        status, body = request(cluster, 2, "POST", route, lookup)
+        assert status == 200 and json.loads(body)["tables"] == [], (status, body)
+        if data_binary is not None:
+            placement = assert_initial_placement(
+                cluster,
+                data_binary,
+                2,
+                admin_route,
+                quepaxa_data,
+                worker_probe,
+                mixed_rows=mixed_rows,
+                mixed_profile=mixed_profile,
+                follower_data_binary=follower_data_binary,
+                write_admission_limit=write_admission_limit,
+                read_concurrency=read_concurrency,
+                read_voters=read_voters,
+            )
+            for node in (2, 3):
+                cluster.stop(node)
+            for node in (2, 3):
+                cluster.start(
+                    node,
+                    "recover",
+                    catalog=True,
+                    initial_placement=True,
+                    placement_backend="quepaxa" if quepaxa_data else "raft",
+                )
+            await_ready(cluster, (2, 3))
+            status, body = request(cluster, 3, "POST", admin_route, {})
+            assert status == 200, (status, body)
+            recovered_placement = {
+                intent["record"]["local_node_id"]: intent
+                for intent in json.loads(body)["placement_intents"]
+            }
+            assert recovered_placement == {
+                intent["record"]["local_node_id"]: intent for intent in placement
+            }, recovered_placement
+        assert await_catalog_work_generation(cluster, 2) == recovered_work_generation
+        cluster.stop(3)
+        cluster.wait_for(
+            2, f"QuePaxa metadata work suspended generation={recovered_work_generation}"
+        )
+        status, body = request(cluster, 2, "GET", status_route)
+        assert status == 200, (status, body)
+        local_status = json.loads(body)
+        assert (
+            local_status["metadata_epoch"] >= admin_original["status"]["metadata_epoch"]
+        )
+        assert local_status["metadata_raft_role"] == "absent", local_status
+        status, body = request(cluster, 2, "POST", route, lookup)
+        assert status == 503, (status, body)
+        status, body = request(cluster, 2, "POST", admin_route, {})
+        assert status == 503, (status, body)
+        status, body = request(cluster, 2, "POST", readiness_route, {})
+        assert status == 503, (status, body)
+        status, body = request(cluster, 2, "POST", "/internal/v1/nodes", registration)
+        assert status == 503, (status, body)
+        status, body = request(cluster, 2, "POST", update_route, next_update)
+        assert status == 503, (status, body)
+        status, body = request(
+            cluster,
+            2,
+            "POST",
+            table + "/schema:mutate",
+            {},
+            headers={"X-Antfly-Schema-Mutation-Mode": "replace"},
+        )
+        assert status == 503, (status, body)
+
+
+def await_raft_metadata_leader(cluster):
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        status, body = request(
+            cluster, min(cluster.processes), "GET", "/metadata/v1/status"
+        )
+        assert status == 200, (status, body)
+        leader = json.loads(body)["metadata_raft_leader_id"]
+        if leader in cluster.processes:
+            # Election status can report a leader before it can serve a
+            # linearizable catalog read after the voters restart.
+            status, body = request(
+                cluster,
+                leader,
+                "POST",
+                "/internal/v1/catalog/linearizable-snapshot",
+                {},
+            )
+            if status == 200:
+                if json.loads(body)["status"]["metadata_incarnation"] is not None:
+                    return leader
+            else:
+                assert status == 503, (leader, status, body)
+        time.sleep(0.1)
+    raise AssertionError("Raft metadata did not elect a leader with a readable catalog")
+
+
+def exercise_placed(
+    binary,
+    root,
+    data_binary,
+    metadata_backend,
+    quepaxa_data,
+    *,
+    sql_ddl=False,
+    sql_drop=False,
+    sql_fk=False,
+    sql_session=False,
+    voter_replacement=None,
+    **workload,
+):
+    with MetadataCluster(str(binary), root) as cluster:
+        cluster.credentials.update(
+            ANTFLY_INTERNAL_SERVICE_ROLLOUT_MODE="enforce",
+            ANTFLY_SETTING_AUTHORITY_SECRET=secrets.token_hex(32),
+            ANTFLY_SETTING_AUTHORITY_ISSUER="placed-catalog-qualification",
+        )
+        if sql_session or sql_drop in FORCED_DATABASE_RETIREMENT:
+            cluster.credentials.update(
+                ANTFLY_SQL_PREPARATION_SECRET=secrets.token_hex(32),
+                ANTFLY_SQL_PREPARATION_ISSUER="placed-catalog-qualification-sql",
+            )
+        placement_backend = "quepaxa" if quepaxa_data else "raft"
+        for node in (1, 2, 3):
+            start_catalog_voter(
+                cluster,
+                node,
+                metadata_backend,
+                "provision",
+                placement_backend,
+                repair_placements=voter_replacement == "automatic",
+                repair_failed_stores=voter_replacement in ("outage", "split"),
+            )
+        await_ready(cluster, (1, 2, 3))
+        node = 2 if sql_drop or sql_fk or sql_session or sql_ddl else 1
+        if metadata_backend == "raft":
+            node = await_raft_metadata_leader(cluster)
+        assert_initial_placement(
+            cluster,
+            data_binary,
+            node,
+            "/internal/v1/catalog/linearizable-snapshot",
+            quepaxa_data,
+            metadata_backend=metadata_backend,
+            sql_ddl=sql_ddl,
+            sql_drop=sql_drop,
+            sql_fk=sql_fk,
+            sql_session=sql_session,
+            voter_replacement=voter_replacement,
+            **workload,
+        )
+
+
+def exercise_restore_coordinator(binary, root, metadata_backend, previous_binary):
+    with MetadataCluster(str(binary), root) as cluster:
+        cluster.credentials.update(
+            ANTFLY_INTERNAL_SERVICE_ROLLOUT_MODE="enforce",
+            ANTFLY_SETTING_AUTHORITY_SECRET=secrets.token_hex(32),
+            ANTFLY_SETTING_AUTHORITY_ISSUER="restore-coordinator-qualification",
+        )
+        for voter in (1, 2, 3):
+            start_catalog_voter(
+                cluster,
+                voter,
+                metadata_backend,
+                "provision",
+                "raft",
+                binary=str(previous_binary) if previous_binary and voter == 3 else None,
+            )
+        await_ready(cluster, (1, 2, 3))
+        readers = (
+            (await_raft_metadata_leader(cluster),)
+            if metadata_backend == "raft"
+            else (2, 3)
+        )
+        restore_id = [1] * 16
+        job = {"restore_coordinator_read": restore_id}
+        progress = {"restore_coordinator_progress": restore_id}
+        cancel = {
+            "restore_coordinator_apply": json.dumps(
+                {"id": restore_id, "action": "cancel_reservation"}
+            )
+        }
+        status, body = request(
+            cluster, readers[0], "POST", "/internal/v1/system-catalog", cancel
+        )
+        assert status == 403, (status, body)
+        assert catalog_call(cluster, readers[0], job) is None
+        assert catalog_call(cluster, readers[0], progress) is None
+        cohort = {"backup_cohort_read": 1}
+        assert catalog_call(cluster, readers[0], cohort) is None
+        stale_checkpoint = {
+            "backup_cohort_write": {
+                "job_id": 1,
+                "expected_revision": 1,
+                "value": json.dumps(
+                    {
+                        "revision": 2,
+                        "phase": "publishing",
+                        "cursor": 0,
+                        "owner_count": 0,
+                        "plan_digest": [1] * 32,
+                    }
+                ),
+            }
+        }
+        assert (
+            catalog_call(cluster, readers[0], stale_checkpoint, expected_status=500)
+            == b"BackupCohortChanged"
+        )
+        assert catalog_call(cluster, readers[0], {"backup_cohort_first": {}}) is None
+        canceled = catalog_call(cluster, readers[0], cancel)
+        assert canceled["state"] == "canceled", canceled
+
+        status, body = request(cluster, readers[0], "GET", "/metadata/v1/head")
+        assert status == 200, (status, body)
+        incarnation = json.loads(body)["metadata_incarnation"]
+        active_id = [2] * 16
+        active_job = {"restore_coordinator_read": active_id}
+        reserve = {
+            "restore_coordinator_apply": json.dumps(
+                {
+                    "id": active_id,
+                    "action": "reserve",
+                    "record_reservation_outcome": True,
+                    "plan": {
+                        "id": active_id,
+                        "expected_incarnation": incarnation,
+                        "cohort_digest": [3] * 32,
+                        "targets": [
+                            {
+                                "source_table_id": 1,
+                                "table": {
+                                    "table_id": 701,
+                                    "name": "hosted_restore_target",
+                                    "schema_json": "{}",
+                                },
+                                "ranges": [
+                                    {
+                                        "table_id": 701,
+                                        "group_id": 701,
+                                        "range_id": 701,
+                                        "doc_identity_shard_id": 701,
+                                        "doc_identity_range_id": 701,
+                                        "start_key": "",
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                }
+            )
+        }
+        if previous_binary:
+            assert (
+                catalog_call(cluster, readers[0], reserve, expected_status=426)
+                == b"TableTopologyProtocolUpgradeRequired"
+            )
+            assert catalog_call(cluster, readers[0], active_job) is None
+            cluster.stop(3)
+            start_catalog_voter(cluster, 3, metadata_backend, "recover", "raft")
+            await_ready(cluster, (3,))
+        admitted = catalog_call(cluster, readers[0], reserve)
+        assert admitted["plan"]["id"] == active_id, admitted
+        assert admitted["state"] == "importing", admitted
+        admitted_progress = {"restore_coordinator_progress": active_id}
+        initial_progress = catalog_call(cluster, readers[0], admitted_progress)
+        assert initial_progress["state"] == "importing", initial_progress
+
+        status, body = request(
+            cluster,
+            readers[0],
+            "POST",
+            "/internal/v1/nodes",
+            {
+                "node_id": 500,
+                "store_id": 500,
+                "reporter_incarnation": 10,
+                "replica_root_incarnation": 17,
+                "api_url": "http://127.0.0.1:9",
+            },
+        )
+        assert status == 202, (status, body)
+
+        cluster.stop(1)
+        restart_catalog_majority(cluster, "raft", metadata_backend=metadata_backend)
+        readers = (
+            (await_raft_metadata_leader(cluster),)
+            if metadata_backend == "raft"
+            else (2, 3)
+        )
+        for voter in readers:
+            assert catalog_call(cluster, voter, progress) == canceled
+            assert catalog_call(cluster, voter, job) is None
+            assert catalog_call(cluster, voter, cohort) is None
+            assert catalog_call(cluster, voter, active_job) == admitted
+            assert catalog_call(cluster, voter, admitted_progress) == initial_progress
+            status, body = request(
+                cluster,
+                voter,
+                "POST",
+                "/internal/v1/catalog/restore-staging-authority",
+                {"node_id": 7, "plan_id": restore_id, "owner_group": 701},
+            )
+            assert (status, body) == (403, b"restore staging scope changed"), (
+                status,
+                body,
+            )
+            status, body = request(
+                cluster,
+                voter,
+                "POST",
+                "/internal/v1/catalog/provisioning",
+                {"node_id": 7},
+            )
+            assert status == 200, (status, body)
+            projection = json.loads(body)
+            assert projection["node_id"] == 7, projection
+            assert all(
+                not projection["catalog"][field]
+                for field in ("tables", "ranges", "jobs_json")
+            ), projection
+        assert catalog_call(cluster, readers[0], cancel) == canceled
+        assert catalog_call(cluster, readers[0], reserve) == admitted
+
+
+def exercise_raft_definitions(binary, root):
+    root.mkdir()
+    with MetadataCluster(str(binary), root) as cluster:
+        cluster.credentials["ANTFLY_INTERNAL_SERVICE_ROLLOUT_MODE"] = "enforce"
+        for node in (1, 2, 3):
+            cluster.start(node)
+        await_ready(cluster, (1, 2, 3))
+        table = "/internal/v1/tables/qualified"
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            status, body = request(cluster, 1, "GET", "/metadata/v1/status")
+            assert status == 200, (status, body)
+            leader = json.loads(body)["metadata_raft_leader_id"]
+            if leader in (1, 2, 3):
+                status, body = request(cluster, leader, "POST", table, {})
+                if status != 426:
+                    assert status == 201, (status, body)
+                    break
+            time.sleep(0.1)
+        else:
+            raise AssertionError("Raft metadata did not admit table creation")
+        status, body = request(cluster, leader, "GET", "/metadata/v1/head")
+        assert status == 200, (status, body)
+        assert_definition_changes(
+            cluster,
+            leader,
+            table,
+            "/internal/v1/catalog/linearizable-snapshot",
+            json.loads(body),
+        )
+
+
+def exercise_restore_voter_mount(binary, data_binary, root):
+    with MetadataCluster(str(binary), root) as cluster:
+        cluster.credentials.update(
+            ANTFLY_INTERNAL_SERVICE_ROLLOUT_MODE="enforce",
+            ANTFLY_SETTING_AUTHORITY_SECRET=secrets.token_hex(32),
+            ANTFLY_SETTING_AUTHORITY_ISSUER="restore-voter-qualification",
+        )
+        for voter in (1, 2, 3):
+            start_catalog_voter(cluster, voter, "quepaxa", "provision", "quepaxa")
+        await_ready(cluster, (1, 2, 3))
+        metadata_node = 2
+        status, body = request(cluster, metadata_node, "GET", "/metadata/v1/head")
+        assert status == 200, (status, body)
+        incarnation = json.loads(body)["metadata_incarnation"]
+        shard = 701
+        table = "hidden_restore_voter"
+        plan_id = [6] * 16
+        reserve = {
+            "id": plan_id,
+            "action": "reserve",
+            "record_reservation_outcome": True,
+            "plan": {
+                "id": plan_id,
+                "expected_incarnation": incarnation,
+                "cohort_digest": [3] * 32,
+                "targets": [
+                    {
+                        "source_table_id": 1,
+                        "table": {
+                            "table_id": 701,
+                            "name": table,
+                            "schema_json": "{}",
+                            "desired_replica_count": 3,
+                        },
+                        "ranges": [
+                            {
+                                "table_id": 701,
+                                "group_id": shard,
+                                "range_id": shard,
+                                "doc_identity_shard_id": shard,
+                                "doc_identity_range_id": shard,
+                                "start_key": "",
+                            }
+                        ],
+                        "source_artifacts": [
+                            {
+                                "target_group_id": shard,
+                                "source_namespace": {
+                                    "table_id": 1,
+                                    "shard_id": 41,
+                                    "range_id": 41,
+                                },
+                                "format": "portable",
+                                "snapshot_path": "restore-fixture.afb",
+                                "artifact_size_bytes": 1,
+                                "artifact_sha256": [7] * 32,
+                            }
+                        ],
+                    }
+                ],
+            },
+        }
+        admitted = catalog_call(
+            cluster, metadata_node, {"restore_coordinator_apply": json.dumps(reserve)}
+        )
+        assert admitted["state"] == "importing", admitted
+        voters = (100, 101, 102)
+        data = {}
+        logs = {}
+        homes = {}
+        endpoints = {}
+        for node in voters:
+            homes[node] = root / f"restore-data-{node}"
+            homes[node].mkdir()
+            logs[node] = homes[node] / "server.log"
+
+        def start(node):
+            args = [
+                str(data_binary),
+                "--data-dir",
+                str(homes[node]),
+                "--metadata-api",
+                cluster.cluster[str(metadata_node)]["orchestration_url"],
+                "--node-id",
+                str(node),
+                "--store-id",
+                str(node),
+                "--health",
+                "false",
+                "--auth",
+                "false",
+                "--quepaxa-data",
+            ]
+            with logs[node].open("ab") as log:
+                data[node] = subprocess.Popen(
+                    args,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    env={**os.environ, **cluster.credentials},
+                )
+
+        def retry(probe):
+            deadline = time.monotonic() + 50
+            while time.monotonic() < deadline:
+                assert all(proc.poll() is None for proc in data.values()), {
+                    node: logs[node].read_text() for node in data
+                }
+                result = probe()
+                if result is not None:
+                    return result
+                time.sleep(0.15)
+            raise AssertionError({node: logs[node].read_text() for node in data})
+
+        def placements():
+            status, payload = request(
+                cluster,
+                metadata_node,
+                "POST",
+                "/internal/v1/catalog/linearizable-snapshot",
+                {},
+            )
+            assert status == 200, (status, payload)
+            snapshot = json.loads(payload)
+            assert all(row["group_id"] != shard for row in snapshot["ranges"]), (
+                snapshot["ranges"]
+            )
+            for store in snapshot["stores"]:
+                if store["node_id"] in voters:
+                    endpoints[store["node_id"]] = store["api_url"]
+            marker = f"quepaxa-data-admitted-{shard}"
+            if len(endpoints) == len(voters) and all(
+                any(homes[node].rglob(marker)) for node in voters
+            ):
+                return True
+            return None
+
+        try:
+            for node in voters:
+                start(node)
+            retry(placements)
+            wire = catalog_call(
+                cluster,
+                metadata_node,
+                {
+                    "quepaxa_replica_admission": {
+                        "group_id": shard,
+                        "node_id": voters[0],
+                        "store_id": voters[0],
+                        "restore": True,
+                    }
+                },
+            )
+            scope = wire["restore_owner"]["scope"]
+            route = f"/internal/v1/groups/{shard}/tables/{table}/restore-owner"
+
+            def control(node, action):
+                try:
+                    status, payload = json_request(
+                        endpoints[node] + route,
+                        "POST",
+                        {"scope": scope, "action": action},
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-Antfly-Trusted-Principal": service_token(
+                                cluster.credentials
+                            ),
+                        },
+                    )
+                except (urllib.error.URLError, TimeoutError, ConnectionError):
+                    return None
+                if status in (404, 503):
+                    return None
+                assert status == 200, (status, payload, logs[node].read_text())
+                result = json.loads(payload)
+                assert result["phase"] == "importing", result
+                return result
+
+            receipt = retry(lambda: control(voters[0], "begin"))
+            for proc in data.values():
+                proc.kill()
+                proc.wait(timeout=15)
+            data.clear()
+            for node in voters[1:]:
+                start(node)
+
+            def recovered():
+                status, payload = request(
+                    cluster,
+                    metadata_node,
+                    "POST",
+                    "/internal/v1/catalog/linearizable-snapshot",
+                    {},
+                )
+                assert status == 200, (status, payload)
+                snapshot = json.loads(payload)
+                assert all(row["group_id"] != shard for row in snapshot["ranges"]), (
+                    snapshot["ranges"]
+                )
+                for store in snapshot["stores"]:
+                    endpoints[store["node_id"]] = store["api_url"]
+                return control(voters[1], "status")
+
+            assert retry(recovered)["receipt"] == receipt["receipt"]
+        finally:
+            for proc in data.values():
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=15)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--data-binary", type=Path)
+    parser.add_argument(
+        "--follower-data-binary",
+        type=Path,
+        help="Use a second executable for both data voters that survive the cold restart",
+    )
+    parser.add_argument("--quepaxa-data", action="store_true")
+    parser.add_argument(
+        "--data-backend",
+        choices=("raft", "quepaxa"),
+        help="Select the data engine (default: raft)",
+    )
+    parser.add_argument(
+        "--metadata-backend",
+        choices=("raft", "quepaxa"),
+        default="quepaxa",
+        help="Select the metadata engine for a shared qualification scenario",
+    )
+    parser.add_argument(
+        "--restore-previous-metadata-binary",
+        type=Path,
+        help="Start one restore coordinator voter with a pre-activation QuePaxa executable",
+    )
+    qualification = parser.add_mutually_exclusive_group()
+    qualification.add_argument(
+        "--restore-voter-mount",
+        action="store_true",
+        help="Verify hidden QuePaxa restore voter startup and cold recovery of a restore receipt",
+    )
+    qualification.add_argument(
+        "--restore-coordinator",
+        action="store_true",
+        help="Verify a canceled restore reservation survives a cold metadata majority",
+    )
+    qualification.add_argument(
+        "--sql-ddl",
+        action="store_true",
+        help="Verify SQL table creation, cold metadata recovery and row writes after voter loss",
+    )
+    qualification.add_argument(
+        "--sql-drop",
+        action="store_const",
+        const="restrict",
+        help="Verify SQL table retirement across cold metadata restarts",
+    )
+    qualification.add_argument(
+        "--sql-drop-cascade",
+        dest="sql_drop",
+        action="store_const",
+        const="cascade",
+        help="Verify queued SQL CASCADE retirement across cold metadata restarts",
+    )
+    qualification.add_argument(
+        "--sql-drop-cascade-views",
+        dest="sql_drop",
+        action="store_const",
+        const="cascade-views",
+        help="Verify SQL CASCADE removes dependent views across cold metadata restarts",
+    )
+    qualification.add_argument(
+        "--sql-scope-retirement",
+        dest="sql_drop",
+        action="store_const",
+        const="schema",
+        help="Verify populated schema CASCADE and its receipt across cold metadata restarts",
+    )
+    qualification.add_argument(
+        "--sql-database-retirement",
+        dest="sql_drop",
+        action="store_const",
+        const="database",
+        help="Verify populated DROP DATABASE and its receipt across cold metadata restarts",
+    )
+    qualification.add_argument(
+        "--sql-database-force",
+        dest="sql_drop",
+        action="store_const",
+        const="database-force",
+        help="Verify FORCE retirement and invalidation of an idle SQL connection",
+    )
+    qualification.add_argument(
+        "--sql-database-prepared",
+        dest="sql_drop",
+        action="store_const",
+        const="database-prepared",
+        help="Verify cross-shard prepared rollback and forced retirement after cold majority restarts",
+    )
+    qualification.add_argument(
+        "--sql-database-prepared-commit",
+        dest="sql_drop",
+        action="store_const",
+        const="database-prepared-commit",
+        help="Verify cross-shard prepared commit and forced retirement after cold majority restarts",
+    )
+    qualification.add_argument(
+        "--sql-database-prepared-lost-reply",
+        dest="sql_drop",
+        action="store_const",
+        const="database-prepared-lost-reply",
+        help="Lose the prepared commit reply after the durable decision and verify background recovery",
+    )
+    qualification.add_argument(
+        "--sql-database-prepared-rollback-lost-reply",
+        dest="sql_drop",
+        action="store_const",
+        const="database-prepared-rollback-lost-reply",
+        help="Lose the prepared rollback reply and verify background recovery releases both shard locks",
+    )
+    qualification.add_argument(
+        "--sql-fk",
+        type=Path,
+        metavar="ANTFLY_CLI",
+        help="Enroll local roots using this CLI, then verify foreign-key publication, enforcement and cold recovery",
+    )
+    qualification.add_argument(
+        "--voter-rejoin",
+        action="store_const",
+        const="intact",
+        help="Verify a stale data voter cold-rejoins and locally applies missed acknowledged writes",
+    )
+    qualification.add_argument(
+        "--voter-replacement",
+        action="store_const",
+        const="single",
+        help="Seal and replace a QuePaxa voter across hosted catalog and data processes",
+    )
+    qualification.add_argument(
+        "--repeated-voter-replacement",
+        dest="voter_replacement",
+        action="store_const",
+        const="repeated",
+        help="Replace voters twice in one shard and verify historical activation receipts",
+    )
+    qualification.add_argument(
+        "--resume-voter-replacement",
+        dest="voter_replacement",
+        action="store_const",
+        const="coordinator",
+        help="Recover a sealed cut through the metadata replacement coordinator",
+    )
+    qualification.add_argument(
+        "--automatic-voter-replacement",
+        dest="voter_replacement",
+        action="store_const",
+        const="automatic",
+        help="Drain a node and let the metadata worker reserve and complete its replacement",
+    )
+    qualification.add_argument(
+        "--outage-voter-replacement",
+        dest="voter_replacement",
+        action="store_const",
+        const="outage",
+        help="Kill a voter and verify automatic replacement without a drain request",
+    )
+    qualification.add_argument(
+        "--split-after-voter-replacement",
+        dest="voter_replacement",
+        action="store_const",
+        const="split",
+        help="Automatically replace a failed voter, split the successor shard, and cold-recover both ranges",
+    )
+    qualification.add_argument(
+        "--voter-log-loss",
+        dest="voter_rejoin",
+        action="store_const",
+        const="missing-log",
+        help="Verify an enrolled QuePaxa voter without its log cannot contribute to a quorum",
+    )
+    qualification.add_argument(
+        "--sql-sequence",
+        action="store_true",
+        help="Verify public SQL sequence lifecycle and allocations across cold metadata recovery",
+    )
+    qualification.add_argument(
+        "--sql-session",
+        action="store_true",
+        help="Verify a public SQL session retains its table snapshot across a concurrent write and metadata recovery",
+    )
+    qualification.add_argument(
+        "--sql-schema-validation",
+        type=Path,
+        metavar="ANTFLY_CLI",
+        help="Enroll signed Raft data roots and verify SQL SET NOT NULL through QuePaxa metadata",
+    )
+    qualification.add_argument(
+        "--mixed-rows",
+        type=int,
+        nargs=2,
+        metavar=("CLIENTS", "PAIRS_PER_CLIENT"),
+        help="Measure concurrent durable updates and strong point reads on the placed shard",
+    )
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument(
+        "--mixed-default-schema",
+        dest="mixed_profile",
+        action="store_const",
+        const="default_no_indexes",
+        default="custom_schema",
+        help="Start the mixed-row workload with the built-in document schema and no indexes",
+    )
+    profiles.add_argument(
+        "--mixed-default-full-text",
+        dest="mixed_profile",
+        action="store_const",
+        const="default_full_text",
+        help="Exercise text updates and recovery with the built-in schema and full-text index",
+    )
+    parser.add_argument(
+        "--mixed-write-admission-limit",
+        type=int,
+        metavar="REQUESTS",
+        help="Set a positive per-data-server write admission limit for a matched mixed workload",
+    )
+    parser.add_argument(
+        "--mixed-read-concurrency",
+        type=int,
+        metavar="REQUESTS",
+        help="Bound in-flight point reads per reader during the mixed workload and include queue time in latency",
+    )
+    parser.add_argument(
+        "--mixed-read-voters",
+        type=int,
+        choices=(1, 2),
+        default=1,
+        help="Spread point reads across this many non-writing voters",
+    )
+    args = parser.parse_args()
+    if args.restore_previous_metadata_binary and (
+        not args.restore_coordinator or args.metadata_backend != "quepaxa"
+    ):
+        parser.error(
+            "--restore-previous-metadata-binary requires --restore-coordinator with QuePaxa metadata"
+        )
+    if args.quepaxa_data and args.data_backend == "raft":
+        parser.error("--quepaxa-data conflicts with --data-backend raft")
+    args.quepaxa_data = args.quepaxa_data or args.data_backend == "quepaxa"
+    if args.voter_replacement and (
+        not args.quepaxa_data or args.metadata_backend != "quepaxa"
+    ):
+        parser.error("--voter-replacement requires QuePaxa metadata and data")
+    matching_backend_scenario = bool(
+        args.sql_ddl
+        or args.sql_drop
+        or args.sql_fk
+        or args.sql_session
+        or args.voter_rejoin
+        or args.voter_replacement
+    )
+    if args.metadata_backend == "raft":
+        if not (
+            args.mixed_rows or matching_backend_scenario or args.restore_coordinator
+        ):
+            parser.error(
+                "--metadata-backend raft requires a shared qualification scenario"
+            )
+        if args.quepaxa_data:
+            parser.error("Raft metadata provisions Raft data voters in this fixture")
+    if args.sql_sequence and not args.quepaxa_data:
+        parser.error("--sql-sequence requires --quepaxa-data")
+    if matching_backend_scenario and (
+        args.data_binary is None
+        or (args.metadata_backend == "quepaxa" and not args.quepaxa_data)
+    ):
+        parser.error(
+            "The selected SQL or voter recovery scenario requires --data-binary and matching metadata and data engines"
+        )
+    if args.quepaxa_data and args.data_binary is None:
+        parser.error("--quepaxa-data requires --data-binary")
+    if args.restore_voter_mount and (
+        args.metadata_backend != "quepaxa" or not args.quepaxa_data
+    ):
+        parser.error(
+            "--restore-voter-mount requires QuePaxa metadata and data with --data-binary"
+        )
+    if args.voter_rejoin == "missing-log" and not args.quepaxa_data:
+        parser.error("--voter-log-loss requires QuePaxa data voters")
+    if (args.sql_ddl or args.sql_drop) and args.mixed_rows:
+        parser.error(
+            "SQL table creation and retirement run separately from --mixed-rows"
+        )
+    if args.follower_data_binary and args.data_binary is None:
+        parser.error("--follower-data-binary requires --data-binary")
+    if args.sql_schema_validation and (args.data_binary is None or args.quepaxa_data):
+        parser.error("--sql-schema-validation requires --data-binary with Raft data")
+    if args.mixed_rows and (args.data_binary is None or min(args.mixed_rows) < 1):
+        parser.error("--mixed-rows requires --data-binary and two positive counts")
+    if args.mixed_profile != "custom_schema" and not args.mixed_rows:
+        parser.error("Mixed-row profile options require --mixed-rows")
+    if args.mixed_write_admission_limit is not None and (
+        not args.mixed_rows or not 1 <= args.mixed_write_admission_limit <= 2**32 - 1
+    ):
+        parser.error(
+            "--mixed-write-admission-limit requires --mixed-rows and a positive u32 limit"
+        )
+    if args.mixed_read_concurrency is not None and (
+        not args.mixed_rows
+        or not 1 <= args.mixed_read_concurrency <= args.mixed_rows[0]
+    ):
+        parser.error(
+            "--mixed-read-concurrency must be between 1 and the mixed client count"
+        )
+    if args.mixed_read_voters != 1 and (
+        not args.mixed_rows or args.mixed_rows[0] < args.mixed_read_voters
+    ):
+        parser.error(
+            "--mixed-read-voters requires a mixed workload with at least as many clients"
+        )
+    with tempfile.TemporaryDirectory(prefix="quepaxa-catalog-") as root:
+        if args.restore_voter_mount:
+            exercise_restore_voter_mount(
+                args.binary.resolve(), args.data_binary.resolve(), Path(root)
+            )
+            print(
+                "A cold QuePaxa data majority recovered the hidden restore scope and its durable admission receipt."
+            )
+            raise SystemExit(0)
+        if args.restore_coordinator:
+            exercise_restore_coordinator(
+                args.binary.resolve(),
+                Path(root),
+                args.metadata_backend,
+                args.restore_previous_metadata_binary.resolve()
+                if args.restore_previous_metadata_binary
+                else None,
+            )
+            print(
+                f"{args.metadata_backend} metadata recovered an admitted restore plan and "
+                "a canceled reservation after a cold majority restart. Both commands could "
+                "be repeated safely."
+            )
+            raise SystemExit(0)
+        if args.mixed_rows or matching_backend_scenario:
+            exercise_placed(
+                args.binary.resolve(),
+                Path(root),
+                args.data_binary.resolve(),
+                args.metadata_backend,
+                args.quepaxa_data,
+                sql_ddl=args.sql_ddl,
+                sql_drop=args.sql_drop,
+                sql_fk=args.sql_fk.resolve() if args.sql_fk else False,
+                sql_session=args.sql_session,
+                mixed_rows=args.mixed_rows,
+                mixed_profile=args.mixed_profile,
+                follower_data_binary=args.follower_data_binary.resolve()
+                if args.follower_data_binary
+                else None,
+                write_admission_limit=args.mixed_write_admission_limit,
+                read_concurrency=args.mixed_read_concurrency,
+                read_voters=args.mixed_read_voters,
+                voter_rejoin=args.voter_rejoin,
+                voter_replacement=args.voter_replacement,
+            )
+            if args.voter_replacement:
+                print(
+                    "A cold successor quorum recovered the original receipt and committed a new write."
+                )
+            elif args.voter_rejoin == "missing-log":
+                print(
+                    "The voter with a missing log could not restore quorum. A "
+                    "healthy shard accepted a write, and the original voter "
+                    "caught up after its log was returned."
+                )
+            elif args.voter_rejoin:
+                print(
+                    f"{args.metadata_backend} data voter caught up through a cold majority "
+                    "and locally applied the writes it missed while offline."
+                )
+            if args.mixed_rows or args.voter_rejoin or args.voter_replacement:
+                raise SystemExit(0)
+        else:
+            exercise(
+                args.binary.resolve(),
+                Path(root),
+                args.data_binary.resolve() if args.data_binary else None,
+                args.quepaxa_data,
+                sql_sequence=args.sql_sequence,
+                sql_validation_cli=args.sql_schema_validation.resolve()
+                if args.sql_schema_validation
+                else None,
+                follower_data_binary=args.follower_data_binary.resolve()
+                if args.follower_data_binary
+                else None,
+            )
+        if not (
+            args.sql_ddl
+            or args.sql_drop
+            or args.sql_fk
+            or args.sql_sequence
+            or args.sql_session
+            or args.sql_schema_validation
+        ):
+            exercise_raft_definitions(args.binary.resolve(), Path(root) / "raft")
+    if args.sql_session:
+        print(
+            "A public SQL connection retained its table snapshot across a concurrent "
+            f"write and a cold {args.metadata_backend} metadata majority restart. "
+            "Rollback released the snapshot. A subsequent transaction committed an insert, "
+            "update, and delete that became visible together on another voter. The closed "
+            "connection rejected reuse."
+        )
+        raise SystemExit(0)
+    if args.sql_schema_validation:
+        print(
+            "SQL SET NOT NULL published through QuePaxa metadata with Raft data. "
+            "Cold metadata majorities recovered the admitted job and published schema, "
+            "and the data tier rejected NULL."
+        )
+        raise SystemExit(0)
+    if args.sql_sequence:
+        print(
+            "SQL sequence allocations and retirement survived cold metadata majority restarts."
+        )
+        raise SystemExit(0)
+    if args.sql_fk:
+        print(
+            f"{args.metadata_backend} foreign-key enforcement survived cold metadata "
+            "and data majority restarts and concurrent parent deletes."
+        )
+        raise SystemExit(0)
+    if args.sql_drop:
+        if args.sql_drop in PREPARED_DATABASE_RETIREMENT:
+            decision = "commit" if args.sql_drop in PREPARED_COMMIT else "rollback"
+            if args.sql_drop in LOST_PREPARED_REPLY:
+                print(
+                    f"A surviving worker finished the durable {decision} without "
+                    f"retrying {decision.upper()} PREPARED."
+                )
+            print(
+                "Both prepared shard participants survived cold metadata and data restarts. "
+                f"FORCE refused retirement until {decision}, then retired the database."
+            )
+            raise SystemExit(0)
+        operation = {
+            "restrict": "DROP TABLE",
+            "cascade": "DROP TABLE CASCADE",
+            "cascade-views": "DROP TABLE CASCADE",
+            "schema": "DROP SCHEMA CASCADE",
+            "database": "DROP DATABASE",
+            "database-force": "DROP DATABASE WITH (FORCE)",
+        }[args.sql_drop]
+        print(
+            f"Public SQL {operation} retired a populated shard and the deletion "
+            "survived a cold metadata majority restart."
+        )
+        raise SystemExit(0)
+    if args.sql_ddl:
+        print(
+            f"Public SQL CREATE TABLE recovered on a cold {args.metadata_backend} metadata majority. "
+            "The surviving data quorum recovered an acknowledged insert and committed an update and delete."
+        )
+        raise SystemExit(0)
+    print(
+        "Both metadata engines verified schema admission, stamped replacements and named index mutations. QuePaxa also verified signed requests, store report replay, engine exclusion and cold quorum recovery."
+    )
+    if args.quepaxa_data:
+        print(
+            "Production QuePaxa data voters verified cold quorum recovery, row and schema mutations, full-text index search and recreation, point reads, scans, queries, SQL reads, and rejection of strong reads after quorum loss."
+        )
+    elif args.data_binary:
+        print(
+            "Production Raft data voters verified row and schema mutations, follower point reads, scans, queries, SQL reads, and full-text index search and recreation on a shard placed by QuePaxa metadata."
+        )

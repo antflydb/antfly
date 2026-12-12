@@ -87,19 +87,40 @@ pub fn append(
 ) callconv(.c) abi.Status {
     out_result.* = .{};
     if (request.version != abi.abi_version) return .invalid_abi;
-    if (!validBool(request.reposition_if_empty) or
-        (request.reposition_if_empty != 0 and request.expected_next_lsn == 0))
-        return .invalid_argument;
+    if (request.mode == .positioned and request.expected_next_lsn == 0) return .invalid_argument;
     const handle = asHandle(raw) orelse return .invalid_argument;
 
-    const assigned_lsn = (if (request.reposition_if_empty != 0)
-        handle.wal.appendAt(request.expected_next_lsn, request.data.slice())
-    else
-        handle.wal.append(request.data.slice())) catch |err| {
+    const len = std.math.cast(usize, request.data.len) orelse return .invalid_argument;
+    if (len != 0 and request.data.ptr == null) return .invalid_argument;
+    const data = request.data.slice();
+    const assigned_lsn = (switch (request.mode) {
+        .ordinary => handle.wal.append(data),
+        .positioned => handle.wal.appendAt(request.expected_next_lsn, data),
+        .synced => handle.wal.appendSynced(data),
+        .synced_pair => pair: {
+            if (request.expected_next_lsn > data.len) return .invalid_argument;
+            const first_len: usize = @intCast(request.expected_next_lsn);
+            break :pair handle.wal.appendSyncedPair(data[0..first_len], data[first_len..]);
+        },
+        .synced_triple => triple: {
+            if (data.len < 8 or request.expected_next_lsn > data.len - 8) return .invalid_argument;
+            const first_end: usize = 8 + @as(usize, @intCast(request.expected_next_lsn));
+            const second_len = std.mem.readInt(u64, data[0..8], .little);
+            if (second_len > data.len - first_end) return .invalid_argument;
+            const second_end = first_end + @as(usize, @intCast(second_len));
+            break :triple handle.wal.appendSyncedTriple(data[8..first_end], data[first_end..second_end], data[second_end..]);
+        },
+        _ => return .invalid_argument,
+    }) catch |err| {
         if (err == error.WalLsnMismatch) return .wal_lsn_mismatch;
         return statusFromError(err);
     };
-    const assigned_next_lsn = std.math.add(u64, assigned_lsn, 1) catch return .arithmetic_overflow;
+    const count: u64 = switch (request.mode) {
+        .synced_pair => 2,
+        .synced_triple => 3,
+        else => 1,
+    };
+    const assigned_next_lsn = std.math.add(u64, assigned_lsn, count) catch return .arithmetic_overflow;
     out_result.* = .{
         .assigned_lsn = assigned_lsn,
         .next_lsn = assigned_next_lsn,
@@ -113,6 +134,63 @@ pub fn sync(raw: ?*anyopaque, request: *const abi.WalSyncRequest) callconv(.c) a
     const handle = asHandle(raw) orelse return .invalid_argument;
     handle.wal.sync(request.force != 0) catch |err| return statusFromError(err);
     return .ok;
+}
+
+test "storage owner synced WAL append survives loss of unsynced device state for both frames" {
+    const a = std.testing.allocator;
+    const path = "/metadata/agents/voter/wal";
+    for ([_]bool{ false, true }) |no_sync| {
+        var device = @import("antfly_local_sources").storage_sim_runtime.ModeledDevice.init(a);
+        defer device.deinit();
+        const options: wal_mod.WalOptions = .{ .backend = .lsm, .no_sync = no_sync, .storage = device.storage() };
+        {
+            var voter: Handle = .{ .wal = try wal_mod.WAL.open(path, options) };
+            defer voter.wal.abandonAfterCrash();
+            var receipt: abi.WalAppendResult = .{};
+            try std.testing.expectEqual(abi.Status.invalid_argument, append(&voter, &.{
+                .mode = .synced_pair,
+                .expected_next_lsn = 100,
+                .data = .fromSlice("payloadvote"),
+            }, &receipt));
+            for ([_]abi.WalAppendMode{ .ordinary, .positioned, .synced, .synced_pair, .synced_triple }) |mode| {
+                try std.testing.expectEqual(abi.Status.invalid_argument, append(&voter, &.{
+                    .mode = mode,
+                    .data = .{ .len = 1 },
+                }, &receipt));
+            }
+            try std.testing.expectEqual(@as(u64, 0), voter.wal.lastLsn());
+            try std.testing.expectEqual(abi.Status.ok, append(&voter, &.{
+                .mode = .synced_pair,
+                .expected_next_lsn = "payload".len,
+                .data = .fromSlice("payloadvote"),
+            }, &receipt));
+            try std.testing.expectEqual(@as(u64, 1), receipt.assigned_lsn);
+            try std.testing.expectEqual(@as(u64, 3), receipt.next_lsn);
+            try device.device().crash();
+        }
+        {
+            var voter: Handle = .{ .wal = try wal_mod.WAL.open(path, options) };
+            defer voter.wal.abandonAfterCrash();
+            try std.testing.expectEqual(@as(u64, 2), voter.wal.lastLsn());
+            var receipt: abi.WalAppendResult = .{ .assigned_lsn = 1 };
+            device.injectSyncFailure();
+            try std.testing.expect(append(&voter, &.{
+                .mode = .synced_pair,
+                .expected_next_lsn = "later".len,
+                .data = .fromSlice("latervote"),
+            }, &receipt) != .ok);
+            try std.testing.expectEqual(@as(u64, 0), receipt.assigned_lsn);
+            try device.device().crash();
+        }
+        var reopened = try wal_mod.WAL.open(path, options);
+        defer reopened.close();
+        const payload = (try reopened.readAt(a, 1)) orelse return error.LostAcknowledgedPayload;
+        defer a.free(payload.data);
+        try std.testing.expectEqualStrings("payload", payload.data);
+        const vote = (try reopened.readAt(a, 2)) orelse return error.LostAcknowledgedVote;
+        defer a.free(vote.data);
+        try std.testing.expectEqualStrings("vote", vote.data);
+    }
 }
 
 pub fn truncatePrefix(raw: ?*anyopaque, request: *const abi.WalPositionRequest) callconv(.c) abi.Status {
