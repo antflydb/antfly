@@ -1137,6 +1137,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         claimed: bool = false, // Protected by the owner registry mutex.
         projection_failure: ?anyerror = null, // Completed result, protected by the registry mutex.
         prepare_graph_indexes: bool = false,
+        refresh_serving_catalog: bool = false,
         retry_delay_ms: u32 = 2,
         next_log_ns: u64 = 0,
 
@@ -1579,6 +1580,12 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn acquireApplyControlOwner(self: *ProvisionedKernelOwnerSource, request: *ApplyOpen, projection_failure: *?anyerror) !Lease {
+        if (request.refresh_serving_catalog) {
+            const result = try self.reconcileServingCatalogAtRoot(request.group_id, request.table_name, .{
+                .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s,
+            });
+            if (result.state == .busy) return error.StorageKernelOwnerTransitionRequired;
+        }
         var physical = self.acquireOwnerCatalog(request.group_id, request.descriptor) catch |err| switch (err) {
             error.CatalogProjectionBusy => return error.StorageKernelOwnerTransitionRequired,
             error.OutOfMemory => return err,
@@ -3027,9 +3034,9 @@ pub const ProvisionedKernelOwnerSource = struct {
             raft_term,
             raft_index,
         ) catch |err| {
-            if (err == error.StorageReadTemporarilyUnavailable and req.prepared_enrichments_json != null) {
-                // Allow the serving owner to load the committed producer catalog.
+            if (err == error.StorageReadTemporarilyUnavailable and req.commit_requires == .direct_enrichments and req.prepared_enrichments_json != null) {
                 lease.entry.apply_handoff_until_ns.store(0, .release);
+                self.requestApplyCatalogRefresh(group_id, table_name, descriptor, .{ .term = raft_term, .index = raft_index });
             } else if (terminal_failure) |classify| {
                 if (classify(err, req)) lease.entry.apply_handoff_until_ns.store(0, .release);
             }
@@ -4302,7 +4309,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         retain_cold_owner: bool,
         context: ?request_operation.RequestContext,
     ) !abi.ReconcileResult {
-        var descriptor = try self.loadDescriptor(self.alloc, group_id, table_name);
+        var budget = self.catalog.budget(null);
+        if (context) |request| {
+            budget.deadline_ns = budget.deadlineFrom(.{ .deadline_ns = request.deadline_ns, .io = request.deadline_io });
+            budget.cancellation = request.cancellation;
+        }
+        var descriptor = try self.loadDescriptorWithBudget(self.alloc, group_id, table_name, budget);
         defer descriptor.deinit(self.alloc);
         return self.reconcileDescriptorCatalog(group_id, table_name, descriptor.path, descriptor.view(), target_index_name, advance_index_repair, retain_cold_owner, context, descriptor.readControls(.{}));
     }
@@ -9612,6 +9624,12 @@ pub const ProvisionedKernelOwnerSource = struct {
             self.mutex.unlock();
             return failed.projection_failure.?;
         }
+        if (request) |pending| if (pending.refresh_serving_catalog) {
+            // Replaying the entry keeps borrowing the historical owner.
+            // Let the control executor finish refreshing the serving catalog.
+            self.mutex.unlock();
+            return error.RaftApplyWriterUnavailable;
+        };
         if (self.tryAcquireWarmApplyLocked(group_id, table_name, raw_descriptor, if (physical) |cut| cut.bytes else null, needs_index_catalog)) |lease| {
             claimed_open = self.claimApplyOpenLocked(lease.entry, request);
             self.mutex.unlock();
@@ -9644,16 +9662,41 @@ pub const ProvisionedKernelOwnerSource = struct {
             claimed_open = failed;
             return failed.projection_failure.?;
         }
+        if (request) |queued| if (queued.refresh_serving_catalog) return error.RaftApplyWriterUnavailable;
         if (self.tryAcquireWarmApplyLocked(group_id, table_name, raw_descriptor, if (physical) |cut| cut.bytes else null, needs_index_catalog)) |lease| {
             claimed_open = self.claimApplyOpenLocked(lease.entry, request);
             return lease;
         }
         if (!self.canQueueApplyOpenLocked(key)) return error.RaftApplyWriterUnavailable;
-        self.apply_control_requests.putAssumeCapacityNoClobber(pending.key(), pending);
-        self.apply_control_pending.appendAssumeCapacity(pending);
+        self.queueApplyOpenLocked(pending);
         pending_owned = false;
-        self.apply_control_wake.set(self.apply_control_io.?);
         return error.RaftApplyWriterUnavailable;
+    }
+
+    fn requestApplyCatalogRefresh(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, descriptor: descriptor_contract.Descriptor, entry: db_types.OrderedApplyReceipt) void {
+        const key: ApplyOpenKey = .{ .group_id = group_id, .table_name = table_name };
+        if (!self.mutex.tryLock()) return;
+        const may_queue = self.canAcquireApplyLocked(group_id, table_name) and self.canQueueApplyOpenLocked(key);
+        self.mutex.unlock();
+        if (!may_queue) return;
+
+        const request = ApplyOpen.init(self.alloc, self.replica_root_dir, group_id, table_name, descriptor) catch return;
+        request.entry = entry;
+        request.prepare_graph_indexes = true;
+        request.refresh_serving_catalog = true;
+        var queued = false;
+        defer if (!queued) request.deinit(self.alloc);
+        if (!self.mutex.tryLock()) return;
+        defer self.mutex.unlock();
+        if (!self.canAcquireApplyLocked(group_id, table_name) or !self.canQueueApplyOpenLocked(key)) return;
+        self.queueApplyOpenLocked(request);
+        queued = true;
+    }
+
+    fn queueApplyOpenLocked(self: *ProvisionedKernelOwnerSource, request: *ApplyOpen) void {
+        self.apply_control_requests.putAssumeCapacityNoClobber(request.key(), request);
+        self.apply_control_pending.appendAssumeCapacity(request);
+        self.apply_control_wake.set(self.apply_control_io.?);
     }
 
     fn canAcquireApplyLocked(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8) bool {
