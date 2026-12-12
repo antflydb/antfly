@@ -242,7 +242,7 @@ test "resolver curation alias ownership preserves other sources and fences stale
     try std.testing.expectEqualStrings(removed, try merge(a, removed, try testDocument(a, first), "entity"));
 }
 
-test "resolver curation promotion preserves observed entity labels" {
+test "resolver curation preserves observed entity labels during promotion" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

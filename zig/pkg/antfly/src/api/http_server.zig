@@ -27042,7 +27042,9 @@ pub const ApiHttpServer = struct {
             try context.finish();
             const create: tables_api.CreateTableRequest = .{ .num_shards = 1 };
             self.createNativeMemoryTable(a, request, logical, table, create) catch |err| switch (err) {
-                error.TableAlreadyExists, error.CatalogAlreadyExists, error.AlreadyExists, error.ObjectAlreadyExists => return error.MemorySpaceExists,
+                // A concurrent provisioner may not have written the control
+                // row or idempotency receipt yet. Retry through the binding.
+                error.TableAlreadyExists, error.CatalogAlreadyExists, error.AlreadyExists, error.ObjectAlreadyExists => return error.MemoryCommitPending,
                 else => return err,
             };
             _ = self.materializeCommittedTableCreate(a, table, create);
