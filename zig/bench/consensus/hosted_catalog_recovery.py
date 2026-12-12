@@ -10,6 +10,7 @@ import http.client
 import json
 import math
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -557,12 +558,15 @@ def recover_sql_catalog_create(endpoint, receipt, deadline):
     )
 
 
-def create_mixed_catalog_sequences(api, observer, names, ready):
+def create_mixed_catalog_sequences(api, observer, names, ready, crash=None):
     samples = []
     outcomes = Counter()
     endpoint = api + "/db/v1/sql"
+    fault = None
     ready.wait()
-    for name in names:
+    for index, name in enumerate(names):
+        if crash is not None and index == len(names) // 2:
+            fault = crash()
         begin = time.monotonic_ns()
         deadline = time.monotonic() + 25
         while True:
@@ -598,7 +602,7 @@ def create_mixed_catalog_sequences(api, observer, names, ready):
                 reply,
             )
         samples.append((begin, time.monotonic_ns()))
-    return samples, outcomes, receipt
+    return samples, outcomes, receipt, fault
 
 
 def assert_exact_sql_catalog_receipt(api, receipt):
@@ -810,6 +814,7 @@ def measure_public_mixed_rows(
     read_concurrency=None,
     row_lifecycle=False,
     catalog_creates=0,
+    catalog_crash=None,
 ):
     table_path = "/db/v1/tables/placed"
     batch_url = writer + table_path + "/batch"
@@ -877,6 +882,7 @@ def measure_public_mixed_rows(
         batch = {"transforms": [{"key": key, "operations": operations}]}
 
         writes = []
+        update_windows = []
         reads = []
         write_retries = Counter()
         read_retries = Counter()
@@ -890,7 +896,10 @@ def measure_public_mixed_rows(
                 operations[1]["value"] = mixed_index_label(count)
             begin = time.monotonic_ns()
             result, retries = write(batch)
-            writes.append(time.monotonic_ns() - begin)
+            finished = time.monotonic_ns()
+            writes.append(finished - begin)
+            if catalog_crash is not None:
+                update_windows.append((begin, finished))
             write_retries.update(retries)
             assert result["transformed"] == 1, result
             begin = time.monotonic_ns()
@@ -935,6 +944,7 @@ def measure_public_mixed_rows(
             "samples": {"updates": writes, "strong_reads": reads, **lifecycle_samples},
             "write_retries": write_retries,
             "read_retries": read_retries,
+            "update_windows": update_windows,
         }
 
     first_index = quepaxa_applied_index(checkpoint) if checkpoint else None
@@ -942,7 +952,12 @@ def measure_public_mixed_rows(
         futures = [pool.submit(run_client, key, voter) for key, voter in assignments]
         catalog_future = (
             pool.submit(
-                create_mixed_catalog_sequences, writer, readers[0], catalog_names, ready
+                create_mixed_catalog_sequences,
+                writer,
+                readers[0],
+                catalog_names,
+                ready,
+                catalog_crash,
             )
             if catalog_names
             else None
@@ -951,10 +966,10 @@ def measure_public_mixed_rows(
         ready.wait()
         results = [future.result() for future in futures]
         data_finished = time.monotonic_ns()
-        catalog_samples, catalog_outcomes, catalog_receipt = (
+        catalog_samples, catalog_outcomes, catalog_receipt, catalog_fault = (
             catalog_future.result()
             if catalog_future is not None
-            else ([], Counter(), None)
+            else ([], Counter(), None, None)
         )
     if catalog_receipt is not None:
         assert_exact_sql_catalog_receipt(readers[0], catalog_receipt)
@@ -982,6 +997,31 @@ def measure_public_mixed_rows(
         for kind in results[0]["samples"]
     }
     operation_count = sum(summary["count"] for summary in latencies.values())
+    fault_metrics = {}
+    if catalog_fault is not None:
+        voter, crash_ns = catalog_fault
+        assert begin < crash_ns < data_finished, (
+            "metadata fault missed live data workload"
+        )
+        windows = [window for result in results for window in result["update_windows"]]
+        before = [finish for _, finish in windows if finish < crash_ns]
+        after = [finish for start, finish in windows if start >= crash_ns]
+        assert before and after, (
+            "updates did not acknowledge on both sides of the crash"
+        )
+        first_ddl = min(
+            finish for start, finish in catalog_samples if start >= crash_ns
+        )
+        fault_metrics = {
+            "crashed_metadata_voter": voter,
+            "pre_crash_acknowledged_updates": len(before),
+            "post_crash_dispatched_and_acknowledged_updates": len(after),
+            "ms_to_first_new_update_ack": round((min(after) - crash_ns) / 1e6, 3),
+            "ms_between_update_acks_across_fault": round(
+                (min(after) - max(before)) / 1e6, 3
+            ),
+            "ms_to_first_new_catalog_commit": round((first_ddl - crash_ns) / 1e6, 3),
+        }
     if catalog_samples:
         overlap = sum(start < data_finished for start, _ in catalog_samples)
         completed = sum(finish <= data_finished for _, finish in catalog_samples)
@@ -1008,7 +1048,7 @@ def measure_public_mixed_rows(
                 "write_admission_limit_override": write_admission_limit,
                 "read_concurrency_limit": read_concurrency,
                 "read_voters": len(readers),
-                "phase": "steady",
+                "phase": "metadata_crash" if catalog_fault is not None else "steady",
                 "operations_per_s": round(operation_count * 1e9 / elapsed, 2),
                 **latencies,
                 "write_admission_retries": write_retries["admission"],
@@ -1020,6 +1060,7 @@ def measure_public_mixed_rows(
                     "storage_unavailable"
                 ],
                 **slots,
+                **fault_metrics,
                 **({"row_lifecycle": True} if row_lifecycle else {}),
             }
         ),
@@ -1280,15 +1321,15 @@ def start_catalog_voter(
 
 
 def restart_catalog_majority(
-    cluster, placement_backend="quepaxa", *, metadata_backend="quepaxa"
+    cluster, placement_backend="quepaxa", *, metadata_backend="quepaxa", voters=(2, 3)
 ):
-    for voter in (2, 3):
+    for voter in voters:
         cluster.stop(voter)
-    for voter in (2, 3):
+    for voter in voters:
         start_catalog_voter(
             cluster, voter, metadata_backend, "recover", placement_backend
         )
-    await_ready(cluster, (2, 3))
+    await_ready(cluster, voters)
     if metadata_backend == "raft":
         await_raft_metadata_leader(cluster)
 
@@ -2497,6 +2538,7 @@ def assert_initial_placement(
     wal_disk_full=False,
     mixed_row_lifecycle=False,
     mixed_catalog_creates=0,
+    mixed_catalog_crash=None,
     follower_data_binary=None,
     write_admission_limit=None,
     read_concurrency=None,
@@ -2811,6 +2853,8 @@ def assert_initial_placement(
             flush=True,
         )
 
+    metadata_seed = 2 if sql_drop in SCOPE_RETIREMENT else node
+
     def start_data(node_id):
         home = cluster.root / f"data-{node_id}"
         home.mkdir(exist_ok=True)
@@ -2825,10 +2869,11 @@ def assert_initial_placement(
         elif follower_data_binary and node_id in (101, 102):
             executable = follower_data_binary
         # Keep the other endpoints available across metadata failure.
-        metadata_seed = 2 if sql_drop in SCOPE_RETIREMENT else node
         metadata_endpoints = [metadata_seed]
-        if voter_replacement == "coordinator" or (
-            metadata_backend == "raft" and (sql_ddl or sql_session or sql_drop)
+        if (
+            mixed_catalog_crash is not None
+            or voter_replacement == "coordinator"
+            or (metadata_backend == "raft" and (sql_ddl or sql_session or sql_drop))
         ):
             metadata_endpoints.extend(
                 voter for voter in (1, 2, 3) if voter != metadata_seed
@@ -5084,10 +5129,13 @@ def assert_initial_placement(
                                 profile=mixed_profile,
                                 row_lifecycle=mixed_row_lifecycle,
                                 catalog_creates=mixed_catalog_creates,
+                                catalog_crash=mixed_catalog_crash,
                                 write_admission_limit=write_admission_limit,
                                 read_concurrency=read_concurrency,
                             )
                             mixed_applied_cut = quepaxa_applied_index(checkpoints[0])
+                            if node not in cluster.processes:
+                                node = min(cluster.processes)
                         read_path = "/db/v1/tables/placed/documents/first?consistency=read_index"
                         status, body = json_request(peer + read_path, "GET")
                         assert status == 200 and json.loads(body)["count"] == 1, (
@@ -5244,9 +5292,12 @@ def assert_initial_placement(
                             profile=mixed_profile,
                             row_lifecycle=mixed_row_lifecycle,
                             catalog_creates=mixed_catalog_creates,
+                            catalog_crash=mixed_catalog_crash,
                             write_admission_limit=write_admission_limit,
                             read_concurrency=read_concurrency,
                         )
+                        if node not in cluster.processes:
+                            node = await_raft_metadata_leader(cluster)
                         read_path = "/db/v1/tables/placed/documents/first?consistency=read_index"
                         stores = recover_mixed_rows(
                             stores, followers, read_path, mixed_keys
@@ -5884,6 +5935,48 @@ def await_raft_metadata_leader(cluster):
     raise AssertionError("Raft metadata did not elect a leader with a readable catalog")
 
 
+def await_quepaxa_catalog_worker(cluster):
+    assignment = re.compile(
+        r"QuePaxa metadata work assigned node=(\d+) generation=(\d+)"
+    )
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        observed = [
+            (int(generation), int(node))
+            for path in cluster.logs.values()
+            for node, generation in assignment.findall(path.read_text(errors="replace"))
+        ]
+        if observed:
+            _, node = max(observed)
+            if node in cluster.processes and cluster.processes[node].poll() is None:
+                return node
+        time.sleep(0.1)
+    raise AssertionError("QuePaxa metadata did not assign a live worker")
+
+
+def catalog_sequence_identities(cluster, voter, names):
+    snapshot = catalog_call(
+        cluster,
+        voter,
+        {
+            "sql_sequence_snapshot": {
+                "targets": [{"table": name} for name in names],
+                "include_counters": False,
+            }
+        },
+    )
+    entries = snapshot["entries"]
+    assert len(entries) == len(names), snapshot
+    identities = {
+        entry["target"]["table"]: entry["value"]["sequence"]["id"] for entry in entries
+    }
+    assert set(identities) == set(names), snapshot
+    assert len(set(identities.values())) == len(names) and all(identities.values()), (
+        snapshot
+    )
+    return identities
+
+
 def exercise_placed(
     binary,
     root,
@@ -5897,6 +5990,7 @@ def exercise_placed(
     sql_session=False,
     voter_replacement=None,
     previous_replacement_metadata_binary=None,
+    mixed_metadata_crash=False,
     **workload,
 ):
     disk = (
@@ -5932,6 +6026,17 @@ def exercise_placed(
         node = 2 if sql_drop or sql_fk or sql_session or sql_ddl else 1
         if metadata_backend == "raft":
             node = await_raft_metadata_leader(cluster)
+
+        def crash_catalog_writer():
+            writer = (
+                await_raft_metadata_leader(cluster)
+                if metadata_backend == "raft"
+                else await_quepaxa_catalog_worker(cluster)
+            )
+            crash_ns = time.monotonic_ns()
+            cluster.stop(writer)
+            return writer, crash_ns
+
         assert_initial_placement(
             cluster,
             data_binary,
@@ -5944,43 +6049,44 @@ def exercise_placed(
             sql_fk=sql_fk,
             sql_session=sql_session,
             voter_replacement=voter_replacement,
+            mixed_catalog_crash=crash_catalog_writer if mixed_metadata_crash else None,
             **workload,
         )
         catalog_names = mixed_catalog_sequences(
             workload.get("mixed_catalog_creates", 0)
         )
         if catalog_names:
+            live = (
+                await_raft_metadata_leader(cluster)
+                if metadata_backend == "raft"
+                else min(cluster.processes)
+            )
+            identities = catalog_sequence_identities(cluster, live, catalog_names)
             cold_started = time.monotonic_ns()
-            cluster.stop(1)
+            if not mixed_metadata_crash:
+                cluster.stop(1)
+            survivors = tuple(sorted(cluster.processes))
+            assert len(survivors) == 2, survivors
             restart_catalog_majority(
-                cluster, placement_backend, metadata_backend=metadata_backend
+                cluster,
+                placement_backend,
+                metadata_backend=metadata_backend,
+                voters=survivors,
             )
             voter = (
-                await_raft_metadata_leader(cluster) if metadata_backend == "raft" else 2
+                await_raft_metadata_leader(cluster)
+                if metadata_backend == "raft"
+                else survivors[0]
             )
-            snapshot = catalog_call(
-                cluster,
-                voter,
-                {
-                    "sql_sequence_snapshot": {
-                        "targets": [{"table": name} for name in catalog_names],
-                        "include_counters": False,
-                    }
-                },
+            assert (
+                catalog_sequence_identities(cluster, voter, catalog_names) == identities
             )
-            entries = snapshot["entries"]
-            assert len(entries) == len(catalog_names), snapshot
-            assert {entry["target"]["table"] for entry in entries} == set(
-                catalog_names
-            ), snapshot
-            ids = {entry["value"]["sequence"]["id"] for entry in entries}
-            assert len(ids) == len(catalog_names) and all(ids), snapshot
             print(
                 json.dumps(
                     {
                         "phase": "cold_metadata_majority",
                         "metadata_backend": metadata_backend,
-                        "verified_catalog_creates": len(entries),
+                        "verified_catalog_creates": len(identities),
                         "catalog_verified_ms": round(
                             (time.monotonic_ns() - cold_started) / 1e6, 3
                         ),
@@ -6712,6 +6818,11 @@ if __name__ == "__main__":
         metavar="COUNT",
         help="Time public CREATE SEQUENCE while the data workload runs and verify the cold metadata majority",
     )
+    parser.add_argument(
+        "--mixed-metadata-crash",
+        action="store_true",
+        help="Kill the metadata leader or worker between catalog creates while the data workload runs",
+    )
     profiles = parser.add_mutually_exclusive_group()
     profiles.add_argument(
         "--mixed-default-schema",
@@ -6895,6 +7006,13 @@ if __name__ == "__main__":
             "--mixed-voter-crash requires matching backends and --mixed-rows with at least two clients and four iterations. "
             "It reads through both survivors and does not use catalog creates or row lifecycle options."
         )
+    if args.mixed_metadata_crash and (
+        args.mixed_catalog_creates < 2
+        or (args.metadata_backend == "quepaxa") != args.quepaxa_data
+    ):
+        parser.error(
+            "--mixed-metadata-crash requires matching backends and at least two catalog creates"
+        )
     if args.mixed_row_lifecycle and not args.mixed_rows:
         parser.error("--mixed-row-lifecycle requires --mixed-rows")
     if args.mixed_profile != "custom_schema" and not args.mixed_rows:
@@ -6994,6 +7112,7 @@ if __name__ == "__main__":
                 mixed_profile=args.mixed_profile,
                 mixed_row_lifecycle=args.mixed_row_lifecycle,
                 mixed_catalog_creates=args.mixed_catalog_creates,
+                mixed_metadata_crash=args.mixed_metadata_crash,
                 follower_data_binary=args.follower_data_binary.resolve()
                 if args.follower_data_binary
                 else None,

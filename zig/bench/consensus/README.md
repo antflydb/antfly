@@ -382,6 +382,47 @@ and DDL were 1,395 ms, 309 ms, and 1,090 ms on Raft and 808 ms, 177 ms,
 and 657 ms on QuePaxa.
 [Per-trial results and executable digests](results/hosted-stack-catalog-load-2026-12-11-macos-arm64.jsonl)
 
+#### Indexed updates and catalog creates during a metadata crash
+
+Build both server roles with `-Dstrip=true`. From `zig/`, set `engine` to
+`raft` or `quepaxa` and run the same workload for each stack.
+
+```sh
+python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
+  --data-binary zig-out/bin/antfly-data \
+  --metadata-backend "$engine" --data-backend "$engine" \
+  --mixed-rows 16 25 --mixed-default-full-text --mixed-catalog-creates 16 \
+  --mixed-metadata-crash --mixed-write-admission-limit 32 \
+  --mixed-read-voters 2 --mixed-read-concurrency 8 \
+  --root ".zig-cache/hosted-metadata-crash-$engine"
+```
+
+Every data server has all three metadata endpoints configured. Once eight
+sequence creates commit, the fixture kills the Raft metadata leader or the
+QuePaxa catalog worker while the 16 data clients are still running. It times
+the first catalog commit and first acknowledged update whose requests started
+after the crash. Both stacks must recover all indexed counters on a cold data
+majority and the exact sequence identities on a cold metadata majority. The
+killed metadata voter stays offline throughout verification.
+
+Three interleaved pairs on December 12, 2026 used identical stripped arm64
+macOS Debug binaries on a shared workstation. All six trials verified 400
+updates, 400 strong reads, and 16 catalog creates before checking both cold
+majorities. The table shows medians of per-trial results. Data throughput
+counts updates and reads together and excludes catalog operations.
+[Per-trial results and executable digests](results/hosted-stack-metadata-crash-2026-12-12-macos-arm64.jsonl)
+
+| Stack | Data ops/s | First new update acknowledgment | First new catalog commit | Update p99 | Catalog create p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Raft | 125.92 | 3.346 s | 3.363 s | 3,211 ms | 3,355 ms |
+| QuePaxa | 180.03 | 189 ms | 102 ms | 328 ms | 221 ms |
+
+The median paired throughput gain was 43%, with gains of 33% to 98%.
+Early runs also exposed an index deletion error after a metadata voter
+was lost. The surviving authority returned index-not-found, which generic
+endpoint failover replaced with a later connection error. Index mutations
+now use the metadata mutation router and preserve definitive responses.
+
 #### Indexed inserts during a data writer crash
 
 Run the same public API workload against either full stack by setting
