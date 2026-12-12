@@ -113,6 +113,17 @@ interrupted transfer across this upgrade, cold reopen, and ciphertext
 damage. The stripped macOS arm64 CLI `3726f31fc1c8` passed native and
 portable QuePaxa crash recovery, QuePaxa cluster backup and restore, and
 Raft key rotation.
+
+For a new restore of an older native backup with a whole-tree checksum,
+the coordinator captures the checkpoint manifest during checksum verification.
+The plan pins those manifest bytes when its inventory matches the verified
+tree and it has the source namespace evidence required by the restore.
+The owner can then transfer the primary and required metadata in bounded
+slices and skip staging the old projections. The stripped macOS arm64 CLI
+`f1c9efd80abd` recovered archives with legacy declarations after coordinator
+and owner crashes on Raft and QuePaxa, including an encrypted QuePaxa
+primary. Backups without a usable checkpoint manifest still use legacy
+staging on the recovery volume.
 [Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Mixed-version catalog test](bench/consensus/metadata_replication_test.zig)
 
 When a restore targets a protected directory primary, portable import uses a

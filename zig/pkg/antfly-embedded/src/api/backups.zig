@@ -28,6 +28,7 @@ pub const httpx = @import("httpx");
 pub const google_auth = @import("antfly_google").auth;
 pub const backup_contract = @import("backup_contract.zig");
 pub const CancellationToken = @import("antfly_cancellation").CancellationToken;
+const native_backup = @import("../storage/db/native_backup.zig");
 
 pub fn objectCancellationToken(cancellation: CancellationToken) ?object_storage.CancellationToken {
     return object_storage.CancellationToken.fromCallback(
@@ -1102,8 +1103,22 @@ pub const RemoteBackupStore = struct {
         etag: []const u8,
         hasher: *std.crypto.hash.sha2.Sha256,
     ) !void {
+        return self.hashObjectVersionCapturing(alloc, key, size, etag, hasher, null, .none);
+    }
+
+    fn hashObjectVersionCapturing(
+        self: *RemoteBackupStore,
+        alloc: std.mem.Allocator,
+        key: []const u8,
+        size: u64,
+        etag: []const u8,
+        hasher: *std.crypto.hash.sha2.Sha256,
+        capture: ?[]u8,
+        cancellation: CancellationToken,
+    ) !void {
         var offset: u64 = 0;
         while (offset < size) {
+            try cancellation.check();
             const wanted = @min(size - offset, backup_integrity_read_chunk_bytes);
             var result = self.client.getObject(self.bucket, key, .{
                 .range = .{ .offset = offset, .length = wanted },
@@ -1113,6 +1128,7 @@ pub const RemoteBackupStore = struct {
                 // integrity-verification request bounded independently of
                 // provider behavior so a large artifact cannot be buffered.
                 .max_response_bytes = @intCast(wanted),
+                .cancellation = objectCancellationToken(cancellation),
             }) catch |err| switch (err) {
                 error.PreconditionFailed => return error.SourceFileChanged,
                 else => return err,
@@ -1120,6 +1136,7 @@ pub const RemoteBackupStore = struct {
             defer result.deinit(alloc);
             if (result.body.len != wanted) return error.SourceFileChanged;
             hasher.update(result.body);
+            if (capture) |bytes| @memcpy(bytes[@intCast(offset)..][0..result.body.len], result.body);
             offset += wanted;
         }
     }
@@ -1179,12 +1196,14 @@ pub const RemoteBackupStore = struct {
     /// stable v1 tree-hash envelope; the second pass streams payload bytes.
     /// Strict key progress rejects unordered/repeated pages, while the page
     /// ceiling also bounds pathological empty-page token chains.
-    pub fn scanNativeArtifact(
+    fn scanNativeArtifact(
         self: *RemoteBackupStore,
         alloc: std.mem.Allocator,
         key_prefix: []const u8,
         hasher: ?*std.crypto.hash.sha2.Sha256,
         identity_hasher: ?*std.crypto.hash.sha2.Sha256,
+        capture: ?*NativeManifestCapture,
+        cancellation: CancellationToken,
     ) !RemoteNativeArtifactScan {
         var file_count: u64 = 0;
         var total_size: u64 = 0;
@@ -1195,6 +1214,7 @@ pub const RemoteBackupStore = struct {
         var page_count: usize = 0;
 
         while (true) {
+            try cancellation.check();
             if (page_count == backup_integrity_max_native_list_pages)
                 return error.BackupArtifactTooLarge;
             page_count += 1;
@@ -1210,6 +1230,7 @@ pub const RemoteBackupStore = struct {
             var previous_key: ?[]const u8 = previous_page_last_key;
             var page_last_key: ?[]const u8 = null;
             for (listed.entries) |entry| {
+                try cancellation.check();
                 if (!std.mem.startsWith(u8, entry.key, key_prefix))
                     return error.InvalidBackupArtifactPath;
                 if (previous_key) |value| {
@@ -1253,13 +1274,8 @@ pub const RemoteBackupStore = struct {
                     if (hasher) |stream| {
                         hashArtifactBytes(stream, relative_path);
                         hashArtifactU64(stream, entry.size);
-                        try self.hashObjectVersion(
-                            alloc,
-                            entry.key,
-                            entry.size,
-                            etag,
-                            stream,
-                        );
+                        const captured = if (capture) |witness| try witness.reserve(alloc, relative_path, entry.size) else null;
+                        try self.hashObjectVersionCapturing(alloc, entry.key, entry.size, etag, stream, captured, cancellation);
                     }
                 }
             }
@@ -1305,10 +1321,21 @@ pub const RemoteBackupStore = struct {
         shard: *const ShardSnapshot,
         identity_hasher: ?*std.crypto.hash.sha2.Sha256,
     ) !void {
+        return self.verifyNativeArtifactCapturing(alloc, shard, identity_hasher, null, .none);
+    }
+
+    fn verifyNativeArtifactCapturing(
+        self: *RemoteBackupStore,
+        alloc: std.mem.Allocator,
+        shard: *const ShardSnapshot,
+        identity_hasher: ?*std.crypto.hash.sha2.Sha256,
+        capture: ?*NativeManifestCapture,
+        cancellation: CancellationToken,
+    ) !void {
         const key_prefix = try self.keyPrefixAlloc(alloc, shard.snapshot_path);
         defer alloc.free(key_prefix);
 
-        const counted = try self.scanNativeArtifact(alloc, key_prefix, null, null);
+        const counted = try self.scanNativeArtifact(alloc, key_prefix, null, null, null, cancellation);
         if (counted.file_count == 0) return error.BackupArtifactMissing;
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
         hasher.update("antfly-native-backup-tree-v1");
@@ -1318,6 +1345,8 @@ pub const RemoteBackupStore = struct {
             key_prefix,
             &hasher,
             identity_hasher,
+            capture,
+            cancellation,
         );
         if (streamed.file_count != counted.file_count)
             return error.SourceFileChanged;
@@ -3172,6 +3201,16 @@ pub fn directoryArtifactIntegrityAllocCancellable(
     path: []const u8,
     cancellation: CancellationToken,
 ) !ArtifactIntegrity {
+    return directoryArtifactIntegrityCapturing(alloc, io, path, null, cancellation);
+}
+
+fn directoryArtifactIntegrityCapturing(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    capture: ?*NativeManifestCapture,
+    cancellation: CancellationToken,
+) !ArtifactIntegrity {
     try cancellation.check();
     var dir = if (std.fs.path.isAbsolute(path))
         try std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true })
@@ -3224,7 +3263,12 @@ pub fn directoryArtifactIntegrityAllocCancellable(
         const initial_stat = try file.stat(io);
         if (!localArtifactStatsEqual(initial_stat, entry.stat))
             return error.SourceFileChanged;
-        try hashFileContentsCancellable(io, file, initial_stat, &hasher, cancellation);
+        const captured = if (capture) |witness| try witness.reserve(alloc, entry.path, initial_stat.size) else null;
+        if (captured) |bytes| {
+            if (try file.readPositionalAll(io, bytes, 0) != bytes.len or
+                !localArtifactStatsEqual(try file.stat(io), initial_stat)) return error.SourceFileChanged;
+            hasher.update(bytes);
+        } else try hashFileContentsCancellable(io, file, initial_stat, &hasher, cancellation);
     }
     hashArtifactU64(&hasher, total_size);
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
@@ -3234,6 +3278,93 @@ pub fn directoryArtifactIntegrityAllocCancellable(
         .size_bytes = total_size,
         .sha256 = try alloc.dupe(u8, &hex),
     };
+}
+
+const NativeManifestCapture = struct {
+    bytes: ?[]u8 = null,
+    inventory: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
+    receipt_size: u64 = 0,
+
+    fn reserve(self: *NativeManifestCapture, alloc: std.mem.Allocator, relative_path: []const u8, size: u64) !?[]u8 {
+        if (std.mem.eql(u8, relative_path, @import("../storage/db/native_backup_seal.zig").export_receipt_name)) {
+            self.receipt_size = size;
+            return null;
+        }
+        if (!std.mem.eql(u8, relative_path, native_backup.manifest_file_name)) {
+            hashArtifactBytes(&self.inventory, relative_path);
+            hashArtifactU64(&self.inventory, size);
+            return null;
+        }
+        if (size > native_backup.max_manifest_bytes) return error.NativeBackupManifestTooLarge;
+        if (self.bytes != null) return error.InvalidNativeBackupManifest;
+        const bytes = try alloc.alloc(u8, @intCast(size));
+        self.bytes = bytes;
+        return bytes;
+    }
+};
+
+/// The captured manifest is the same byte sequence included in the accepted
+/// whole-tree digest. Callers can pin it in a new restore plan and then fetch
+/// only the primary files declared in that manifest.
+pub fn verifiedLegacyNativeCheckpointIdentity(
+    alloc: std.mem.Allocator,
+    io: ?std.Io,
+    location: *BackupLocation,
+    shard: *const ShardSnapshot,
+    require_namespace: bool,
+    cancellation: CancellationToken,
+) !?ArtifactIntegrity {
+    try cancellation.check();
+    try validateArtifactRelativePath(shard.snapshot_path);
+    if (!isLowerSha256Hex(shard.artifact_sha256)) return error.BackupIntegrityMissing;
+    var capture: NativeManifestCapture = .{};
+    defer if (capture.bytes) |bytes| alloc.free(bytes);
+    switch (location.*) {
+        .file => |root| {
+            const filesystem = io orelse return error.BackendRuntimeIoUnavailable;
+            const path = try std.fs.path.join(alloc, &.{ root, shard.snapshot_path });
+            defer alloc.free(path);
+            const manifest_path = try std.fs.path.join(alloc, &.{ path, native_backup.manifest_file_name });
+            defer alloc.free(manifest_path);
+            _ = std.Io.Dir.cwd().statFile(filesystem, manifest_path, .{}) catch |err| switch (err) {
+                error.FileNotFound => return null,
+                else => return err,
+            };
+            var actual = try directoryArtifactIntegrityCapturing(alloc, filesystem, path, &capture, cancellation);
+            defer actual.deinit(alloc);
+            if (actual.size_bytes != shard.artifact_size_bytes or !std.mem.eql(u8, actual.sha256, shard.artifact_sha256))
+                return error.BackupArtifactIntegrityMismatch;
+        },
+        .remote => |*store| {
+            const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ shard.snapshot_path, native_backup.manifest_file_name });
+            defer alloc.free(path);
+            const key = try store.keyAlloc(alloc, path);
+            defer alloc.free(key);
+            var metadata = store.client.statObject(store.bucket, key) catch |err| switch (err) {
+                error.FileNotFound => return null,
+                else => return err,
+            };
+            defer metadata.deinit(alloc);
+            try store.verifyNativeArtifactCapturing(alloc, shard, null, &capture, cancellation);
+        },
+    }
+    const raw = capture.bytes orelse return null;
+    var manifest = try native_backup.parseManifestBytes(alloc, raw);
+    defer manifest.deinit();
+    if (!std.mem.eql(u8, manifest.value().primary.artifact_format, "antfly-lsm-checkpoint") or capture.receipt_size > 4096) return null;
+    if (require_namespace) {
+        const origin = manifest.value().primary.origin orelse return null;
+        if (origin.namespace == null) return null;
+    }
+    var declared = std.crypto.hash.sha2.Sha256.init(.{});
+    for (manifest.value().artifacts) |artifact| {
+        hashArtifactBytes(&declared, artifact.path);
+        hashArtifactU64(&declared, artifact.size_bytes);
+    }
+    // An inventory mismatch goes through the historical restore and repair
+    // path, which validates the complete staged tree.
+    if (!std.mem.eql(u8, &declared.finalResult(), &capture.inventory.finalResult())) return null;
+    return try portableBytesIntegrityAlloc(alloc, raw);
 }
 
 pub fn nativeArtifactFileLessThan(_: void, lhs: NativeArtifactFile, rhs: NativeArtifactFile) bool {

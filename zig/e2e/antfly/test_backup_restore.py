@@ -1237,6 +1237,7 @@ class ThreeByThreeBackupCluster:
         metadata_binary: str | None = None,
         data_binary: str | None = None,
         cli_binary: str | None = None,
+        protect_primary: bool = False,
     ):
         self.binary = binary
         self.metadata_command_prefix = (
@@ -1259,6 +1260,23 @@ class ThreeByThreeBackupCluster:
             )
             setup.callback(self.tempdir.cleanup)
             self.root = Path(self.tempdir.name)
+            primary_env = "ANTFLY_QUEPAXA_PRIMARY_KEYRING"
+            if (
+                backend == "quepaxa"
+                and protect_primary
+                and not self.process_env.get(primary_env)
+            ):
+                keyring = self.root / "primary-keyring.json"
+                keyring.touch(mode=0o600)
+                keyring.write_text(
+                    json.dumps(
+                        {
+                            "active": "test",
+                            "keys": [{"id": "test", "key": secrets.token_hex(32)}],
+                        }
+                    )
+                )
+                self.process_env[primary_env] = str(keyring)
             self.data_volumes = data_volumes or (self.root, self.root, self.root)
             self.port_reservations = LoopbackPortReservations(self.host)
             setup.callback(self.port_reservations.close)
@@ -3907,14 +3925,15 @@ def _three_by_three_cluster_backup_restore(
     ), f"completed restore progress was not retired\n{cluster.debug_logs()}"
 
 
-@both_replication_backends
-@pytest.mark.parametrize("backup_format", ["portable", "native"])
+@_replication_backends(protect_primary=True)
+@pytest.mark.parametrize("backup_format", ["portable", "native", "native-legacy-tree"])
 def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_crash(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
     backup_format: str,
 ) -> None:
     """Verify restored documents, indexed row values, and row versions after crashes."""
     cluster = three_by_three_backup_cluster
+    legacy_tree = backup_format == "native-legacy-tree"
     suffix = time.time_ns()
     document_table, relational_table = f"mixed_docs_{suffix}", f"mixed_rows_{suffix}"
     tables = (document_table, relational_table)
@@ -4100,7 +4119,7 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
                 json={
                     **repository,
                     "table_names": list(tables),
-                    "format": backup_format,
+                    "format": "native" if legacy_tree else backup_format,
                 },
                 timeout=60,
             )
@@ -4115,6 +4134,25 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
         backup = _check_response(backup_response)
         assert backup["status"] == "completed", backup
         assert {table["name"] for table in backup["tables"]} == set(tables)
+        if legacy_tree:
+            aggregate = json.loads(
+                (backup_dir / f"{backup_id}-cluster-metadata.json").read_text()
+            )
+            for entry in aggregate["tables"]:
+                path = backup_dir / f"{entry['table_backup_id']}-metadata.json"
+                table_manifest = json.loads(path.read_text())
+                for shard in table_manifest["shards"]:
+                    assert shard.pop("native_manifest_size_bytes") > 0
+                    assert len(shard.pop("native_manifest_sha256")) == 64
+                    assert len(shard["artifact_sha256"]) == 64
+                    if cluster.backend == "quepaxa":
+                        assert (
+                            backup_dir
+                            / shard["snapshot_path"]
+                            / "primary-lsm"
+                            / "directory.key"
+                        ).is_file()
+                path.write_text(json.dumps(table_manifest))
         for table in tables:
             response = session.delete(
                 f"{cluster.data_api_urls[0]}/tables/{table}", timeout=30

@@ -247,6 +247,23 @@ pub fn repositorySource(arena: std.mem.Allocator, manifest: *const backup.TableB
     return .{ .source_table_id = manifest.table_id, .manifest = manifest, .namespaces = namespaces, .repository_schema_digest = digest };
 }
 
+/// Upgrade an older repository declaration in a new plan using the native
+/// checkpoint manifest authenticated by the existing full-tree checksum.
+pub fn pinLegacyNativeCheckpoints(arena: std.mem.Allocator, scratch: std.mem.Allocator, io: ?std.Io, location: *@import("backups.zig").BackupLocation, manifest: *backup.TableBackupManifest, require_namespace: bool, cancellation: @import("antfly_cancellation").CancellationToken) !void {
+    if (manifest.format != .native or manifest.content_policy == .schema_only) return;
+    try @import("backups.zig").validatePublishedTableManifest(scratch, manifest, manifest.backup_id);
+    var updated: ?[]backup.ShardSnapshot = null;
+    for (manifest.shards, 0..) |*shard, index| {
+        if (shard.native_manifest_size_bytes != 0) continue;
+        var pin = (try @import("antfly_local_sources").api_local_backups.verifiedLegacyNativeCheckpointIdentity(scratch, io, location, shard, require_namespace, cancellation)) orelse continue;
+        defer pin.deinit(scratch);
+        if (updated == null) updated = try arena.dupe(backup.ShardSnapshot, manifest.shards);
+        updated.?[index].native_manifest_size_bytes = pin.size_bytes;
+        updated.?[index].native_manifest_sha256 = try arena.dupe(u8, pin.sha256);
+    }
+    if (updated) |shards| manifest.shards = shards;
+}
+
 fn identity(id: staging.Id, source_id: u64, ordinal: u64, domain: []const u8) u64 {
     var hash = std.crypto.hash.Blake3.init(.{});
     hash.update("antfly restore staging identity v1");

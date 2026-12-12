@@ -18026,6 +18026,78 @@ test "native backup directory copy preserves nested files" {
     );
 }
 
+test "legacy native checkpoint identity is captured from the verified tree" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(root);
+    const snapshot = try std.fs.path.join(alloc, &.{ root, "native" });
+    defer alloc.free(snapshot);
+    const native = @import("antfly_local_sources").storage_db_native_backup;
+    const primary_path = "primary-lsm/manifest.bin";
+    const primary = "checkpoint";
+    var primary_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(primary, &primary_digest, .{});
+    const primary_hex = std.fmt.bytesToHex(primary_digest, .lower);
+    const manifest: native.Manifest = .{
+        .format_version = native.format_version,
+        .capture_target_sequence = 0,
+        .primary = .{ .artifact_format = "antfly-lsm-checkpoint", .artifact_version = 1, .source_backend = "lsm" },
+        .projections = &.{},
+        .artifacts = &.{.{
+            .path = primary_path,
+            .install_path = "manifest.bin",
+            .size_bytes = primary.len,
+            .sha256 = &primary_hex,
+            .role = .primary,
+            .projection_name = "",
+        }},
+    };
+    const encoded = try std.json.Stringify.valueAlloc(alloc, manifest, .{});
+    defer alloc.free(encoded);
+    const raw = encoded;
+    var local_location: BackupLocation = .{ .file = root };
+    const manifest_path = "native/" ++ native.manifest_file_name;
+    try writeFileToLocation(alloc, &local_location, "native/" ++ primary_path, primary, "application/octet-stream");
+    try writeFileToLocation(alloc, &local_location, manifest_path, raw, "application/json");
+    var integrity = try artifactIntegrityAlloc(alloc, io, .native, snapshot);
+    defer integrity.deinit(alloc);
+    const shard: ShardSnapshot = .{ .group_id = 7, .start_key = "", .snapshot_path = "native", .artifact_size_bytes = integrity.size_bytes, .artifact_sha256 = integrity.sha256 };
+    var memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer memory.deinit();
+    var remote_location: BackupLocation = .{ .remote = try RemoteBackupStore.initWithClient(alloc, memory.client(), "bucket", "backups") };
+    defer remote_location.deinit(alloc);
+    try remote_location.remote.uploadDirectoryRecursive(alloc, io, snapshot, shard.snapshot_path, .none);
+    const local_backups = @import("antfly_local_sources").api_local_backups;
+    var expected = try local_backups.portableBytesIntegrityAlloc(alloc, raw);
+    defer expected.deinit(alloc);
+
+    for ([_]*BackupLocation{ &local_location, &remote_location }) |location| {
+        var pin = (try local_backups.verifiedLegacyNativeCheckpointIdentity(alloc, io, location, &shard, false, .none)) orelse return error.TestUnexpectedResult;
+        defer pin.deinit(alloc);
+        try std.testing.expectEqual(expected.size_bytes, pin.size_bytes);
+        try std.testing.expectEqualStrings(expected.sha256, pin.sha256);
+        try std.testing.expect((try local_backups.verifiedLegacyNativeCheckpointIdentity(alloc, io, location, &shard, true, .none)) == null);
+    }
+    const version = std.mem.indexOf(u8, raw, "\"artifact_version\":1") orelse return error.TestUnexpectedResult;
+    raw[version + "\"artifact_version\":".len] = '2';
+    for ([_]*BackupLocation{ &local_location, &remote_location }) |location| {
+        try writeFileToLocation(alloc, location, manifest_path, raw, "application/json");
+        try std.testing.expectError(error.BackupArtifactIntegrityMismatch, local_backups.verifiedLegacyNativeCheckpointIdentity(alloc, io, location, &shard, false, .none));
+        try writeFileToLocation(alloc, location, "native/undeclared", "extra", "application/octet-stream");
+    }
+    var changed = try artifactIntegrityAlloc(alloc, io, .native, snapshot);
+    defer changed.deinit(alloc);
+    var inconsistent = shard;
+    inconsistent.artifact_size_bytes = changed.size_bytes;
+    inconsistent.artifact_sha256 = changed.sha256;
+    for ([_]*BackupLocation{ &local_location, &remote_location }) |location| {
+        try std.testing.expect((try local_backups.verifiedLegacyNativeCheckpointIdentity(alloc, io, location, &inconsistent, false, .none)) == null);
+    }
+}
+
 test "native artifact verification consistently rejects empty directories" {
     const alloc = std.testing.allocator;
     var io_impl = std.Io.Threaded.init(alloc, .{});
