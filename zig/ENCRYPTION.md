@@ -4352,7 +4352,14 @@ lookups returned the restored data. A repeat with the stripped macOS arm64
 CLI `0fd2b8092bd4` withheld the historical key during restore. Both jobs
 reported the key wait while every data endpoint kept the table unpublished.
 Each job completed the same attempt after the key became available and
-cleared the diagnostic on success.
+cleared the diagnostic on success. With the same stripped package, a
+separate run for each table type killed the metadata coordinator during
+the key wait. The surviving quorum took over the same job with a new
+attempt and retained the key-wait diagnostic. Every data endpoint kept
+the table unpublished. The new attempt completed after the key became
+available while the original coordinator was still offline. The drill
+then restarted the old coordinator and cold-restarted all data voters to
+verify the restored document search and relational index reads.
 [QuePaxa rotation and restore drill](e2e/antfly/test_backup_restore.py)
 
 #### Migrating a plaintext Raft table to QuePaxa by backup and restore

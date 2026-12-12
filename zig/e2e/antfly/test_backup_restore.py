@@ -3258,7 +3258,7 @@ def _restore_fresh_tables(
     cluster, session, repository, *, request_key, before_wait=None
 ):
     def admit_restore():
-        for base in cluster.metadata_public_urls:
+        for index, base in enumerate(cluster.metadata_public_urls):
             response = session.post(
                 f"{base}/restore",
                 json={**repository, "restore_mode": "fail_if_exists"},
@@ -3268,15 +3268,21 @@ def _restore_fresh_tables(
             if _is_metadata_not_leader_response(response):
                 continue
             assert response.status_code == 202, response.text
-            return response.json()["job_id"]
+            return response.json()["job_id"], index
         return None
 
-    job_id = wait_until(admit_restore, timeout_s=45, interval_s=0.25)
-    assert job_id is not None, cluster.debug_logs()
+    admitted = wait_until(admit_restore, timeout_s=45, interval_s=0.25)
+    assert admitted is not None, cluster.debug_logs()
+    job_id, owner_index = admitted
 
     def read_job():
-        for base in cluster.metadata_public_urls:
-            response = session.get(f"{base}/restore/jobs/{job_id}", timeout=3)
+        for index, base in enumerate(cluster.metadata_public_urls):
+            if cluster.metadata_procs[index].poll() is not None:
+                continue
+            try:
+                response = session.get(f"{base}/restore/jobs/{job_id}", timeout=3)
+            except requests.RequestException:
+                continue
             if response.status_code in (404, 503):
                 continue
             return _check_response(response)
@@ -3284,7 +3290,7 @@ def _restore_fresh_tables(
 
     terminal = ("succeeded", "failed", "cancelled")
     if before_wait is not None:
-        before_wait(read_job, terminal)
+        before_wait(read_job, terminal, owner_index)
 
     completed = wait_until(
         read_job,
@@ -3320,9 +3326,17 @@ def _indexed_body_schema() -> dict:
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
-@pytest.mark.parametrize("storage_mode", ["document", "relational"])
+@pytest.mark.parametrize(
+    ("storage_mode", "fail_over_restore"),
+    [
+        pytest.param("document", False, id="document"),
+        pytest.param("relational", False, id="relational"),
+        pytest.param("document", True, id="document-restore-failover"),
+        pytest.param("relational", True, id="relational-restore-failover"),
+    ],
+)
 def test_quepaxa_encrypted_replica_survives_cold_restart(
-    tmp_path, monkeypatch, storage_mode
+    tmp_path, monkeypatch, storage_mode, fail_over_restore
 ):
     def write_keyring(name, key_id="journal"):
         path = tmp_path / name
@@ -3721,28 +3735,49 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 candidate.replace(next_primary_ring)
 
             waiting_job = None
+            offline_metadata = None
 
-            def supply_historical_key_after_rejection(read_job, terminal):
-                nonlocal waiting_job
-
-                def missing_key_observed():
-                    job = read_job()
-                    assert job is None or job["phase"] not in terminal, job
-                    if (
-                        job
-                        and job.get("error") == "NativeBackupRestoreKeyringUnavailable"
-                    ):
-                        return job
-                    return None
-
-                waiting_job = wait_until(
-                    missing_key_observed, timeout_s=45, interval_s=0.25
-                )
-                assert waiting_job, cluster.debug_logs()
-                assert waiting_job["phase"] == "running", waiting_job
+            def require_hidden_destination():
                 for base in cluster.data_api_urls:
                     response = session.get(f"{base}/tables/{table}", timeout=5)
                     assert response.status_code == 404, response.text
+
+            def supply_historical_key_after_rejection(read_job, terminal, owner_index):
+                nonlocal waiting_job, offline_metadata
+
+                def wait_for_key_rejection(after_attempt):
+                    def missing_key_observed():
+                        job = read_job()
+                        assert job is None or job["phase"] not in terminal, job
+                        if (
+                            job
+                            and job["phase"] == "running"
+                            and job["attempt_id"] > after_attempt
+                            and job.get("error")
+                            == "NativeBackupRestoreKeyringUnavailable"
+                        ):
+                            return job
+                        return None
+
+                    job = wait_until(
+                        missing_key_observed, timeout_s=45, interval_s=0.25
+                    )
+                    assert job, cluster.debug_logs()
+                    return job
+
+                waiting_job = wait_for_key_rejection(0)
+                require_hidden_destination()
+                if fail_over_restore:
+                    owner = cluster.metadata_procs[owner_index]
+                    owner.kill()
+                    owner.wait(timeout=10)
+                    offline_metadata = owner_index
+                    recovered_job = wait_for_key_rejection(waiting_job["attempt_id"])
+                    assert recovered_job["job_id"] == waiting_job["job_id"], (
+                        recovered_job
+                    )
+                    waiting_job = recovered_job
+                    require_hidden_destination()
                 replace_keyring(recovery_ring)
 
             try:
@@ -3757,6 +3792,8 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 assert restored["attempt_id"] == waiting_job["attempt_id"], restored
                 assert "error" not in restored, restored
                 assert restored["result"]["committed_table_count"] == 1, restored
+                if offline_metadata is not None:
+                    cluster.restart_crashed_node(metadata=True, index=offline_metadata)
                 assert wait_until(
                     lambda: cluster.refresh_table_identity(table), timeout_s=30
                 ), cluster.debug_logs()
