@@ -98,7 +98,7 @@ func TestStandaloneCommandPublishesS3AndSearchableCatalog(t *testing.T) {
 	if grep == "" {
 		return
 	}
-	search := exec.CommandContext(t.Context(), grep, "--source-catalog", catalog, "--source", "manuals", "retry budget")
+	search := exec.CommandContext(t.Context(), grep, "--catalog", catalog, "--source", "manuals", "retry budget")
 	for _, entry := range os.Environ() {
 		if !strings.HasPrefix(entry, "GREPAF_") && !strings.HasPrefix(entry, "RIPGREP_CONFIG_PATH=") {
 			search.Env = append(search.Env, entry)
@@ -109,7 +109,7 @@ func TestStandaloneCommandPublishesS3AndSearchableCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("search standalone output without Cloud: %v: %s", err, output)
 	}
-	direct := exec.CommandContext(t.Context(), grep, "--source-endpoint", profile.Endpoint, "--source", "manuals", "retry budget")
+	direct := exec.CommandContext(t.Context(), grep, "--url", profile.Endpoint, "--source", "manuals", "retry budget")
 	direct.Env = search.Env
 	if result, err := direct.CombinedOutput(); err != nil || !strings.Contains(string(result), "retry budget") {
 		t.Fatalf("catalog table search without file/Cloud: %v: %s", err, result)

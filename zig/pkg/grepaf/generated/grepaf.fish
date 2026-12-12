@@ -1,4 +1,4 @@
-complete -c grepaf -n '__fish_use_subcommand' -a 'ask files auth doctor skill cache workspace'
+complete -c grepaf -n '__fish_use_subcommand' -a 'ask files auth sources doctor decision-doctor skill cache workspace'
 complete -c grepaf -n '__fish_seen_subcommand_from cache' -a clear
 complete -c grepaf -n '__fish_seen_subcommand_from workspace; and not __fish_seen_subcommand_from serve' -a serve
 complete -c grepaf -l after-context -r

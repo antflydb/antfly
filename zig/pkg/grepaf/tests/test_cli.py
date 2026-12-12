@@ -1497,6 +1497,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(request_path, "/api/v1/tables/source%20files/query")
             self.assertEqual(token, "Bearer independent-table-token")
             self.assertIn("source-one", json.dumps(body["filter_query"]))
+        self.raw_cli("doctor", "--catalog", path, code=2)
         listed = self.raw_cli("sources", "--json", "--catalog", path)
         self.assertEqual(
             json.loads(listed.stdout),
@@ -1520,7 +1521,7 @@ class CliTests(unittest.TestCase):
         result = self.raw_cli(
             "--catalog", path, "--url", "http://localhost:8080", "needle", code=2
         )
-        self.assertIn(b"UnknownFlag", result.stderr)
+        self.assertIn(b"ConflictingSourceOptions", result.stderr)
         self.raw_cli("--catalog", "missing.json", "--help")
         source.pop("valid_until")
         for missing in ("filter", "status"):
@@ -6076,6 +6077,11 @@ class CliTests(unittest.TestCase):
                     "--files", "--sort=path", ".", code=expected.returncode
                 )
                 self.assertEqual(actual.stdout, expected.stdout)
+
+    def test_source_commands_after_option_terminator_are_patterns(self):
+        for word in ("sources", "doctor"):
+            result = self.raw_cli("--", word, input=b"sources\ndoctor\n")
+            self.assertEqual(result.stdout, word.encode() + b"\n")
 
     def test_packaged_tooling_matches_cli(self):
         generated = Path(__file__).resolve().parents[1] / "generated"

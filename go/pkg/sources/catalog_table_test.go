@@ -118,7 +118,7 @@ func TestNativeCatalogPaginationIsCompleteAndSnapshotBound(t *testing.T) {
 				_, _ = w.Write(recorder.Body.Bytes())
 			}))
 			defer server.Close()
-			command := exec.CommandContext(t.Context(), binary, "--source-endpoint", server.URL+"/api/v1", "--source-principal", "user:self", "--source", "manuals", "retry budget")
+			command := exec.CommandContext(t.Context(), binary, "--url", server.URL+"/api/v1", "--source-principal", "user:self", "--source", "manuals", "retry budget")
 			for _, entry := range os.Environ() {
 				if !strings.HasPrefix(entry, "GREPAF_") && !strings.HasPrefix(entry, "RIPGREP_CONFIG_PATH=") {
 					command.Env = append(command.Env, entry)

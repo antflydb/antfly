@@ -321,7 +321,7 @@ grepaf ask 'Where are retries bounded?' --provider openai ./src
 export ANTFLY_API_KEY=...
 grepaf auth --provider antfly --base-url http://localhost:8080/ai/v1 \
   --model deciders/triage
-grepaf doctor
+grepaf decision-doctor
 grepaf skill --agent codex
 ```
 
