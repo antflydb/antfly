@@ -531,6 +531,23 @@ def test_occ_cross_table_read_modify_write(stateful_api):
     _assert_occ_cross_table_commit(stateful_api, table_a, table_b)
 
 
+def _create_replicated_occ_tables(cluster, session):
+    suffix = time.time_ns()
+    tables = (f"replicated_occ_{suffix}_users", f"replicated_occ_{suffix}_orders")
+    shard_groups = set()
+    for table in tables:
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+            interval_s=0.5,
+        )
+        assert topology is not None, cluster.debug_logs()
+        shard_groups.update(topology[1])
+    assert len(shard_groups) == 2, f"Expected separate groups for {tables}"
+    return tables
+
+
 @both_replication_backends
 @pytest.mark.parametrize(
     "sync_level, frontend_only",
@@ -544,19 +561,7 @@ def test_replicated_occ_cross_table_commit(
     monkeypatch.setenv("ANTFLY_STATEFUL_URL", cluster.data_urls[0])
     monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "/db/v1")
     api = request.getfixturevalue("stateful_api")
-    suffix = time.time_ns()
-    tables = (f"replicated_occ_{suffix}_users", f"replicated_occ_{suffix}_orders")
-    shard_groups = set()
-    for table in tables:
-        _create_cluster_table_when_admitted(cluster, api.s, table, {"num_shards": 1})
-        topology = wait_until(
-            lambda: cluster.fully_replicated_topology(table, shard_count=1),
-            timeout_s=90,
-            interval_s=0.5,
-        )
-        assert topology is not None, cluster.debug_logs()
-        shard_groups.update(topology[1])
-    assert len(shard_groups) == 2, f"Expected separate groups for {tables}"
+    tables = _create_replicated_occ_tables(cluster, api.s)
     frontend = (
         cluster.additional_data_frontend()
         if frontend_only
@@ -573,6 +578,91 @@ def test_replicated_occ_cross_table_commit(
             raise AssertionError(
                 f"{exc}\n{frontend_log}\n{cluster.debug_logs()}"
             ) from exc
+
+
+@both_replication_backends
+def test_replicated_stale_occ_aborts_after_cold_recovery(
+    three_by_three_backup_cluster, monkeypatch, request
+):
+    cluster = three_by_three_backup_cluster
+    monkeypatch.setenv("ANTFLY_STATEFUL_URL", cluster.data_urls[0])
+    monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "/db/v1")
+    api = request.getfixturevalue("stateful_api")
+    users, orders = _create_replicated_occ_tables(cluster, api.s)
+    assert (
+        api.batch_write(users, inserts={"account": {"balance": 0}}, sync_level="write")[
+            "inserted"
+        ]
+        == 1
+    )
+
+    other = type(api)(api.s, cluster.data_api_urls[2], None)
+    winner, stale = StatelessTransaction(api), StatelessTransaction(other)
+    assert (
+        winner.read(users, "account") == stale.read(users, "account") == {"balance": 0}
+    )
+    assert winner.read_set == stale.read_set
+
+    def transfer(tx, order, balance):
+        return tx.commit(
+            {
+                users: {"inserts": {"account": {"balance": balance}}},
+                orders: {"inserts": {order: {"balance": balance}}},
+            },
+            sync_level="write",
+        )
+
+    assert_committed_response(*transfer(winner, "accepted", 1))
+    cluster.restart_cold_majority(metadata=True)
+    cluster.restart_cold_majority(metadata=False)
+
+    def lookup(base, table, key):
+        response = api.s.get(
+            f"{base}/tables/{table}/documents/{key}",
+            params={"consistency": "read_index"},
+            timeout=10,
+        )
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return response.json()
+
+    def transfer_visible(base, order, balance):
+        try:
+            return (
+                lookup(base, users, "account")
+                == lookup(base, orders, order)
+                == {"balance": balance}
+            )
+        except requests.HTTPError as exc:
+            if exc.response.status_code == 503:
+                return False
+            raise
+
+    for base in cluster.data_api_urls[1:]:
+        assert wait_until(
+            lambda: transfer_visible(base, "accepted", 1), timeout_s=30
+        ), cluster.debug_logs()
+
+    status, result = transfer(stale, "rejected", 2)
+    assert (status, result["status"]) == (409, "aborted"), result
+    assert (result["conflict"]["table"], result["conflict"]["key"]) == (
+        users,
+        "account",
+    ), result
+
+    for base in cluster.data_api_urls[1:]:
+        assert transfer_visible(base, "accepted", 1)
+        assert lookup(base, orders, "rejected") is None
+
+    fresh = StatelessTransaction(other)
+    assert fresh.read(users, "account") == {"balance": 1}
+    assert_committed_response(*transfer(fresh, "rejected", 3))
+    assert wait_until(
+        lambda: transfer_visible(cluster.data_api_urls[1], "rejected", 3),
+        timeout_s=15,
+        interval_s=0.2,
+    ), cluster.debug_logs()
 
 
 def _assert_occ_cross_table_commit(
