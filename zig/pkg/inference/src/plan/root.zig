@@ -20,6 +20,8 @@ const ops = @import("../ops/ops.zig");
 
 pub const compute = @import("compute.zig");
 pub const memory = @import("memory.zig");
+pub const arena = @import("arena.zig");
+pub const Arena = arena.Arena;
 pub const traits = @import("traits.zig");
 
 pub const PlanCompute = compute.PlanCompute;
@@ -47,9 +49,13 @@ pub const Session = struct {
     eager: ops.ComputeBackend,
     forward: ops.ComputeBackend,
 
-    pub fn init(allocator: std.mem.Allocator, backend: ops.ComputeBackend, enabled: bool) Session {
+    /// `host_arena` is the arena `backend` allocates from, when it was
+    /// built on one.
+    pub fn init(allocator: std.mem.Allocator, backend: ops.ComputeBackend, enabled: bool, host_arena: ?*Arena) Session {
         if (enabled) {
-            if (PlanCompute.create(allocator, backend, optionsFor(&backend))) |plan| {
+            var options = optionsFor(&backend);
+            options.arena = host_arena;
+            if (PlanCompute.create(allocator, backend, options)) |plan| {
                 return .{ .plan = plan, .eager = backend, .forward = plan.backend() };
             } else |_| {}
         }
@@ -557,5 +563,6 @@ test "plan compute leaves entries it cannot represent absent or failing" {
 
 test {
     _ = memory;
+    _ = arena;
     _ = compute;
 }

@@ -107,6 +107,9 @@ pub const Model = struct {
     /// Plan execution for the embedding and step forwards
     /// (`plan/compute.zig`), keyed by their row counts.
     session: plan_mod.Session,
+    /// What the backend allocates from: `arena`, or `allocator`.
+    backend_allocator: std.mem.Allocator,
+    arena: ?*plan_mod.Arena,
 
     /// Load `model.safetensors`, or else the directory's GGUF export.
     pub fn load(allocator: std.mem.Allocator, io: ?std.Io, model_dir: []const u8, backend: Backend) !Model {
@@ -168,12 +171,16 @@ pub const Model = struct {
             config.layout = arch.detectLayout(names, Names.contains);
             try arch.validateWeights(config, names, Names.contains);
         }
+        // Host tensors of a planned forward live in one planned arena.
+        const arena: ?*plan_mod.Arena = if (backend == .native and planEnabled()) try plan_mod.Arena.create(allocator) else null;
+        errdefer if (arena) |active| active.destroy();
+        const backend_allocator = if (arena) |active| active.allocator() else allocator;
         const opened = switch (backend) {
-            .native => try openNative(allocator, io, tensor_store, &source, names),
+            .native => try openNative(backend_allocator, io, tensor_store, &source, names),
             .metal => try openMetal(allocator, io, &source, names),
             .cuda => try openCuda(allocator, tensor_store, names),
         };
-        errdefer opened.owner.deinit(allocator, opened.compute);
+        errdefer opened.owner.deinit(backend_allocator, opened.compute);
         const silence = try arch.silenceEmbedding(&opened.compute, allocator, config);
         return .{
             .allocator = allocator,
@@ -182,7 +189,9 @@ pub const Model = struct {
             .compute = opened.compute,
             .silence = silence,
             .weight_bytes = opened.weight_bytes,
-            .session = plan_mod.Session.init(allocator, opened.compute, planEnabled()),
+            .session = plan_mod.Session.init(allocator, opened.compute, planEnabled(), arena),
+            .backend_allocator = backend_allocator,
+            .arena = arena,
         };
     }
 
@@ -269,7 +278,8 @@ pub const Model = struct {
     pub fn deinit(self: *Model) void {
         self.session.deinit();
         self.allocator.free(self.silence);
-        self.backend_owner.deinit(self.allocator, self.compute);
+        self.backend_owner.deinit(self.backend_allocator, self.compute);
+        if (self.arena) |arena| arena.destroy();
     }
 
     pub fn featureConfig(self: *const Model) features_mod.LogMelConfig {
@@ -652,7 +662,7 @@ test "diarization plan execution matches eager calls" {
     const eager_logits = try arch.stepLogits(&model.compute, a, model.config, eager_embeds, rows);
     defer a.free(eager_logits);
 
-    for (0..2) |_| {
+    for (0..3) |_| {
         const embeds = try model.embed(a, features, frames);
         defer a.free(embeds);
         try std.testing.expectEqualSlices(f32, eager_embeds, embeds);
@@ -660,13 +670,21 @@ test "diarization plan execution matches eager calls" {
         defer a.free(logits);
         try std.testing.expectEqualSlices(f32, eager_logits, logits);
     }
-    // The plan stayed on: both forwards ran twice, the second time guided.
+    // The plan stayed on: both forwards ran three times, guided after the first.
     try std.testing.expect(model.session.plan != null);
-    try std.testing.expectEqual(@as(u64, 4), plan.stats.forwards);
-    try std.testing.expectEqual(@as(u64, 2), plan.stats.guided_forwards);
+    try std.testing.expectEqual(@as(u64, 6), plan.stats.forwards);
+    try std.testing.expectEqual(@as(u64, 4), plan.stats.guided_forwards);
     try std.testing.expectEqual(@as(u64, 0), plan.stats.divergences);
     try std.testing.expect(plan.stats.nodes > 100);
     try std.testing.expect(plan.stats.early_frees > 0);
+    // The first guided forwards were recorded; the third ones took their
+    // host tensors from the planned arena.
+    const arena = model.arena.?.stats;
+    try std.testing.expectEqual(@as(u64, 2), arena.recorded);
+    try std.testing.expectEqual(@as(u64, 2), arena.replayed);
+    try std.testing.expect(arena.hits > arena.misses * 4);
+    try std.testing.expect(arena.buffer_bytes * 8 < arena.hit_bytes);
+    std.debug.print("diarization arena: {d} hits ({d} B), {d} misses, buffer {d} B, planned {d} B\n", .{ arena.hits, arena.hit_bytes, arena.misses, arena.buffer_bytes, arena.planned_bytes });
     std.debug.print("diarization plan: {d} segments, {d} nodes, {d} eager calls, {d} fused, {d} early frees, live peak {d} B, arena {d} B, total {d} B\n", .{ plan.stats.segments, plan.stats.nodes, plan.stats.eager_calls, plan.stats.fused_nodes, plan.stats.early_frees, plan.stats.peak_live_bytes, plan.stats.arena_bytes, plan.stats.total_bytes });
 }
 

@@ -47,6 +47,7 @@ const std = @import("std");
 const ops = @import("../ops/ops.zig");
 const traits = @import("traits.zig");
 const memory = @import("memory.zig");
+const arena_mod = @import("arena.zig");
 
 const CT = ops.CT;
 const ComputeBackend = ops.ComputeBackend;
@@ -142,6 +143,10 @@ pub const Options = struct {
     /// when the backend has no frames, one is already open, or `executor`
     /// brackets segments itself.
     frames: bool = false,
+    /// The allocator arena the wrapped backend was built on, if any. Each
+    /// forward's allocations are recorded once, then served from the
+    /// planned arena (`arena.zig`).
+    arena: ?*arena_mod.Arena = null,
     /// Time every node per entry (`profile`). Device backends report the
     /// time to encode a command, not to run it, unless each node is read.
     profile: bool = false,
@@ -273,15 +278,22 @@ pub const PlanCompute = struct {
         self.guide_ok = self.guide != null;
         self.epoch_base = self.next_id;
         self.stats.forwards += 1;
+        // The arena follows guided forwards only: an unguided forward runs
+        // optional operators at once and allocates in a different order.
+        if (self.guide != null) if (self.options.arena) |arena| arena.begin(key);
         if (self.guide == null) self.lifetimes.reset();
         if (self.options.capture_listing) self.listing_text.clearRetainingCapacity();
     }
 
     /// Finish a forward: run what is pending and keep its call sequence.
     pub fn end(self: *PlanCompute) !void {
-        try self.flush();
+        self.flush() catch |err| {
+            if (self.options.arena) |arena| arena.end(false);
+            return err;
+        };
         const key = self.key orelse return;
         self.key = null;
+        if (self.options.arena) |arena| arena.end(true);
         const complete = self.guide_ok and self.guide.?.len == self.trace.items.len;
         if (complete) {
             self.stats.guided_forwards += 1;
@@ -306,12 +318,14 @@ pub const PlanCompute = struct {
         self.nodes.clearRetainingCapacity();
         _ = self.arena.reset(.retain_capacity);
         self.deferred_error = null;
+        if (self.key != null) if (self.options.arena) |arena| arena.end(false);
         self.key = null;
     }
 
     /// Forget the recorded call sequence of `key`.
     pub fn forget(self: *PlanCompute, key: u64) void {
         if (self.plans.fetchRemove(key)) |entry| self.allocator.free(entry.value);
+        if (self.options.arena) |arena| arena.forget(key);
         if (self.key == key) {
             self.guide = null;
             self.guide_ok = false;
