@@ -1041,7 +1041,10 @@ test "parakeet plan accelerated backends match native eager" {
             defer model.deinit();
             // Repeat until the forward is guided (its caches fill first).
             for (0..4) |_| {
-                const encoded = try model.encodePcm(a, pcm, null);
+                const encoded = model.encodePcm(a, pcm, null) catch |err| {
+                    std.debug.print("parakeet {s} plan: encode failed: {s}\n", .{ @tagName(backend), @errorName(err) });
+                    return err;
+                };
                 defer a.free(encoded.hidden);
                 try std.testing.expectEqual(expected_hidden.hidden.len, encoded.hidden.len);
                 var worst: f32 = 0;

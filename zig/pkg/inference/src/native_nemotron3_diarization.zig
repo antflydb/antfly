@@ -884,7 +884,10 @@ test "nemotron3 diarization accelerated backends match native" {
                 checked += 1;
             } else |err| {
                 // Backends this build leaves out are skipped.
-                if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) return err;
+                if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) {
+                    std.debug.print("{s} {s}: load failed: {s}\n", .{ @tagName(backend), if (planned) "plan" else "eager", @errorName(err) });
+                    return err;
+                }
             }
         }
     }

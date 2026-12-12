@@ -606,11 +606,13 @@ pub const PlanCompute = struct {
             if (!node.dead and input.pending_uses > 0) input.pending_uses -= 1;
             if (input.freed and input.pending_uses == 0 and !input.pending) self.release(input, false);
         }
+        // A later node of the same failed segment may still read this
+        // output; its own discard releases it once no reader is left.
         node.out.pending = false;
-        if (node.out.freed) self.destroyHandle(node.out);
+        if (node.out.freed and node.out.pending_uses == 0) self.release(node.out, false);
         for (node.extra) |other| {
             other.pending = false;
-            if (other.freed) self.destroyHandle(other);
+            if (other.freed and other.pending_uses == 0) self.release(other, false);
         }
     }
 
@@ -1155,7 +1157,7 @@ fn Wrapper(comptime op: Op) type {
         /// `eager`, remembering whether an optional entry declined.
         fn ask(self: *PlanCompute, args: *const Args, sig: u64) R {
             const result = eager(self, args, sig);
-            if (comptime fallible and @typeInfo(Payload(R)) == .optional) {
+            if (comptime fallible and @typeInfo(Payload(R)) == .optional and !traits.answersByState(@tagName(op))) {
                 if (result) |value| self.learn(shapeKey(args), value == null) else |_| {}
             }
             return result;

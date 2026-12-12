@@ -50,6 +50,15 @@ pub fn isReadback(comptime name: []const u8) bool {
 
 /// Entries that keep a caller's slice past the call. They run immediately,
 /// with the caller's memory, instead of being deferred with a copy.
+/// Optional entries whose answer depends on the operands' state, not their
+/// shapes: `ensureDeviceResident` declines a tensor that already is
+/// resident and copies one that is not. Their answers are never predicted
+/// from earlier calls with other operands.
+pub fn answersByState(comptime name: []const u8) bool {
+    for ([_][]const u8{"ensureDeviceResident"}) |entry| if (std.mem.eql(u8, entry, name)) return true;
+    return false;
+}
+
 pub fn borrowsOperands(comptime name: []const u8) bool {
     for ([_][]const u8{ "Borrowed", "ReadOnly", "Mapped", "Alias", "View" }) |marker| {
         if (std.mem.indexOf(u8, name, marker) != null) return true;

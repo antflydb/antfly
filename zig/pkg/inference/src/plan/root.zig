@@ -574,6 +574,73 @@ test "plan compute reuses recorded outcomes of optional operators" {
     try std.testing.expectEqual(@as(u64, 1), plan.stats.guided_forwards);
 }
 
+test "plan compute releases a failed segment's tensors once, after their last reader" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    // The wrapped backend's relu fails, so a segment can fail partway.
+    const Failing = struct {
+        fn relu(_: *anyopaque, _: ops.CT) anyerror!ops.CT {
+            return error.TestInjectedFailure;
+        }
+    };
+    var vtable = native.cb.vtable.*;
+    vtable.relu = Failing.relu;
+    const plan = try PlanCompute.create(a, .{ .ptr = native.cb.ptr, .vtable = &vtable }, .{});
+    defer plan.destroy();
+    const cb = plan.backend();
+    const x = try cb.fromFloat32Shape(&.{ 1, -2, 3, -4, 5, -6, 7, -8 }, &.{ 2, 4 });
+    defer cb.free(x);
+    // The segment's first node fails when it runs.
+    const failing = try cb.relu(x);
+    defer cb.free(failing);
+    // A later producer whose output the caller lets go of while a pending
+    // consumer still reads it.
+    const negated = try cb.sigmoid(x);
+    const consumer = try cb.sigmoid(negated);
+    defer cb.free(consumer);
+    cb.free(negated);
+    const joined = try cb.add(failing, consumer);
+    defer cb.free(joined);
+    // Running the segment fails; every handle is released exactly once.
+    try std.testing.expectError(error.TestInjectedFailure, cb.toFloat32(joined, a));
+}
+
+test "plan compute asks state-dependent optional entries every time" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    // ensureDeviceResident declines a tensor that is already resident and
+    // copies one that is not; here it declines only its first call.
+    const State = struct {
+        var calls: usize = 0;
+        var inner: ops.ComputeBackend = undefined;
+        fn ensureDeviceResident(_: *anyopaque, tensor: ops.CT) anyerror!?ops.CT {
+            calls += 1;
+            if (calls == 1) return null;
+            return try inner.relu(tensor);
+        }
+    };
+    State.calls = 0;
+    State.inner = native.cb;
+    var vtable = native.cb.vtable.*;
+    vtable.ensureDeviceResident = State.ensureDeviceResident;
+    const plan = try PlanCompute.create(a, .{ .ptr = native.cb.ptr, .vtable = &vtable }, .{});
+    defer plan.destroy();
+    const cb = plan.backend();
+    plan.begin(key("state", &.{1}));
+    const x = try cb.fromFloat32Shape(&.{ 1, 2 }, &.{ 1, 2 });
+    defer cb.free(x);
+    // Same shapes every call: a shape-keyed prediction would answer null.
+    try std.testing.expect((try cb.ensureDeviceResident(x)) == null);
+    for (0..2) |_| {
+        const copy = (try cb.ensureDeviceResident(x)) orelse return error.TestUnexpectedResult;
+        cb.free(copy);
+    }
+    try plan.end();
+    try std.testing.expectEqual(@as(usize, 3), State.calls);
+}
+
 test "plan compute leaves entries it cannot represent absent or failing" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);
