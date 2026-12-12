@@ -78,6 +78,19 @@ class CatalogTests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(raw)
 
+            def do_GET(self):
+                if self.path != "/db/v1/tables/documents/indexes/full_text_index_v0":
+                    return self.reply(404, {})
+                self.reply(
+                    200,
+                    {
+                        "status": {
+                            "replay_applied_sequence": 3,
+                            "replay_target_sequence": 9,
+                        }
+                    },
+                )
+
             def do_POST(self):
                 if self.headers.get("Authorization") != "Bearer table-token":
                     self.reply(403, {})
@@ -205,6 +218,25 @@ class CatalogTests(unittest.TestCase):
             timeout=15,
         )
 
+    def test_doctor_checks_every_page_and_reports_lag(self):
+        env = {
+            "HOME": self.temp.name,
+            "ANTFLY_URL": self.endpoint,
+            "ANTFLY_TOKEN": "table-token",
+        }
+        for status, code in (("searchable", 0), ("syncing", 2)):
+            self.records[-1]["_source"]["source"]["status"] = status
+            result = subprocess.run(
+                [BINARY, "doctor"], env=env, capture_output=True, timeout=15
+            )
+            self.assertEqual(result.returncode, code, result.stderr)
+            if code:
+                self.assertIn(b"SourceNotSearchable", result.stderr)
+                self.assertIn(b"full-text replay behind at 3/9", result.stderr)
+            else:
+                self.assertIn(b"70 searchable sources", result.stderr)
+        self.assertFalse(self.content_requests)
+
     def test_standard_connection_and_current_profile(self):
         home = Path(self.temp.name)
         env = {
@@ -219,6 +251,10 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(len(json.loads(result.stdout)), len(self.records))
         root = home / ".config" / "antfly"
         (root / "profiles").mkdir(parents=True)
+        (root / "sources").mkdir()
+        (root / "sources" / "sources.json").write_text(
+            json.dumps({"endpoint": self.endpoint, "principals": ["local:reader"]})
+        )
         (root / "current").write_text("demo\n")
         (root / "profiles" / "demo.json").write_text(
             json.dumps(

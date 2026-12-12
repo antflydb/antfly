@@ -303,7 +303,7 @@ antfly-grep ask 'Where are retries bounded?' --provider openai ./src
 export ANTFLY_API_KEY=...
 antfly-grep auth --provider antfly --base-url http://localhost:8080/ai/v1 \
   --model deciders/triage
-antfly-grep doctor
+antfly-grep decision-doctor
 antfly-grep skill --agent codex
 ```
 

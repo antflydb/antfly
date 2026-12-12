@@ -860,7 +860,7 @@ pub const Options = struct {
                 }
             }
         }
-        if (positional.items.len == 1 and self.sources.items.len == 0 and self.patterns.items.len == 0 and self.pattern_files.items.len == 0 and !self.jev_mode and self.ask == null) {
+        if (flags and positional.items.len == 1 and self.sources.items.len == 0 and self.patterns.items.len == 0 and self.pattern_files.items.len == 0 and !self.jev_mode and self.ask == null) {
             const command = positional.items[0];
             if (std.mem.eql(u8, command, "sources") or std.mem.eql(u8, command, "doctor")) {
                 self.source_list = true;
@@ -887,6 +887,7 @@ pub const Options = struct {
             if (self.max_image_bytes == 0 or self.max_image_bytes > 768 * 1024 or self.max_image_pixels == 0) return error.InvalidImageLimit;
         }
         if (!std.math.isFinite(self.threshold) or self.threshold < 0 or self.threshold > 1 or self.chunk_lines == 0 or self.batch_size == 0 or self.batch_size > 128 or self.decision_batch_wait_ms > 1000 or self.timeout_ms == 0 or (self.max_file_bytes == 0 and !self.skip_oversize)) return error.InvalidNumber;
+        if (self.doctor and self.source_catalog != null) return error.ConflictingSourceOptions;
         if (self.source_list and (self.files or self.type_list or self.ask != null or self.patterns.items.len != 0 or self.pattern_files.items.len != 0 or self.sources.items.len != 0 or self.all_artifacts or self.artifacts.items.len != 0)) return error.ConflictingFlags;
         self.use_profile = (self.source_list or self.sources.items.len > 0) and self.source_catalog == null and self.source_endpoint == null;
         if (self.source_profile != null and !self.use_profile) return error.SourceSelectionRequired;

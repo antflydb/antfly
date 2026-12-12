@@ -356,7 +356,9 @@ fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []con
         }
         if (if (managed) managed_offset == null else result.hits.hits.len < 64) {
             if (output == .list and output.list.doctor) {
-                for (sources.items) |source| try validateIdentity(source);
+                for (sources.items) |source| {
+                    if (source.legacyMedia()) try validateIdentity(source) else _ = try table(source);
+                }
                 try diagnose(state, io, endpoint, sources.items, if (session != null and session.?.token().len > 0) session.?.token() else credential, timeout_ms);
                 return a.dupe(u8, "");
             }

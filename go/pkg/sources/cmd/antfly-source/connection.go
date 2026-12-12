@@ -58,12 +58,17 @@ func activeConnection(raw string) (connection, error) {
 	root := filepath.Dir(dir)
 	name := os.Getenv("ANTFLY_PROFILE")
 	if name == "" {
-		b, err := os.ReadFile(filepath.Join(root, "current"))
+		current, err := os.Open(filepath.Join(root, "current"))
 		if os.IsNotExist(err) {
 			return c, nil
 		}
 		if err != nil {
 			return c, err
+		}
+		defer current.Close()
+		b, err := io.ReadAll(io.LimitReader(current, 257))
+		if err != nil || len(b) > 256 {
+			return c, errors.New("cannot read current Antfly profile")
 		}
 		name = strings.TrimSpace(string(b))
 	}
@@ -94,13 +99,14 @@ type credentialTransport struct {
 	token string
 }
 
-type boundedOutput struct{ bytes.Buffer }
+// Expose only Write so io.Copy cannot bypass the bound via bytes.Buffer.ReadFrom.
+type boundedOutput struct{ buf bytes.Buffer }
 
 func (b *boundedOutput) Write(p []byte) (int, error) {
-	if b.Len()+len(p) > 1<<20 {
+	if len(p) > (1<<20)-b.buf.Len() {
 		return 0, errors.New("credential output too large")
 	}
-	return b.Buffer.Write(p)
+	return b.buf.Write(p)
 }
 
 func (t *credentialTransport) credential(ctx context.Context, rejected string) (string, error) {
@@ -116,7 +122,7 @@ func (t *credentialTransport) credential(ctx context.Context, rejected string) (
 	var b boundedOutput
 	cmd.Stdout = &b
 	var result struct{ URL, Token string }
-	if cmd.Run() != nil || json.Unmarshal(b.Bytes(), &result) != nil || result.Token == "" || strings.ContainsAny(result.Token, "\r\n") {
+	if cmd.Run() != nil || json.Unmarshal(b.buf.Bytes(), &result) != nil || result.Token == "" || strings.ContainsAny(result.Token, "\r\n") {
 		return "", errors.New("credential helper failed")
 	}
 	if result.URL != "" && apiURL(result.URL) != t.URL {

@@ -1497,6 +1497,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(request_path, "/api/v1/tables/source%20files/query")
             self.assertEqual(token, "Bearer independent-table-token")
             self.assertIn("source-one", json.dumps(body["filter_query"]))
+        self.raw_cli("doctor", "--catalog", path, code=2)
         for state in ("stale", "syncing", "pending"):
             source["status"] = state
             self.write("catalog.json", json.dumps(catalog))
@@ -6070,6 +6071,11 @@ class CliTests(unittest.TestCase):
                     "--files", "--sort=path", ".", code=expected.returncode
                 )
                 self.assertEqual(actual.stdout, expected.stdout)
+
+    def test_source_commands_after_option_terminator_are_patterns(self):
+        for word in ("sources", "doctor"):
+            result = self.raw_cli("--", word, input=b"sources\ndoctor\n")
+            self.assertEqual(result.stdout, word.encode() + b"\n")
 
     def test_packaged_tooling_matches_cli(self):
         generated = Path(__file__).resolve().parents[1] / "generated"

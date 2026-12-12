@@ -131,7 +131,7 @@ const help =
     \\Exit: 0 matches, 1 no matches, 2 errors/incomplete search.
     \\ask QUERY uses jevgrep-style option meanings: -n result files, -T file
     \\threshold, -t region threshold, -f policy, -b broad, -q suppress progress.
-    \\auth, doctor, skill, files, and cache clear provide setup and inspection.
+    \\auth, decision-doctor, skill, files, and cache clear provide setup and inspection.
     \\Line and region probabilities have distinct scopes in semantic output.
     \\
 ;
@@ -225,7 +225,7 @@ fn run(init: std.process.Init) !u8 {
         const discovered = if (o.source_catalog) |path|
             try grep.catalog.loadOutput(persistent, init.io, path, catalog_output)
         else remote: {
-            const profile = try grep.connection.resolve(persistent, init.io, init.environ_map, &o);
+            const profile = try grep.connection.resolve(persistent, a, init.io, init.environ_map, &o);
             source_session = try grep.connection.Session.init(a, init.io, profile, o.table_token);
             const session = &source_session.?;
             const discovered_page = try grep.catalog.discoverOutput(persistent, init.io, profile.url, o.source_table, o.table_token, o.source_principals.items, o.timeout_ms, session, catalog_output);

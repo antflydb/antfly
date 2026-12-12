@@ -78,8 +78,6 @@ class CloudTests(unittest.TestCase):
                     self.reply(404)
                     return
                 token = self.headers.get("Authorization")
-                catalog_call = len(test.catalog_requests)
-                content_call = len(test.content_requests)
                 if is_catalog:
                     test.catalog_requests.append(body)
                 else:

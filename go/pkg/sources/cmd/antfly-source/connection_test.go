@@ -71,3 +71,12 @@ func TestProfileHelperRefresh(t *testing.T) {
 		t.Fatal("expected one refresh")
 	}
 }
+
+func TestHelperOutputBound(t *testing.T) {
+	var output boundedOutput
+	// Hide WriterTo, as with a subprocess pipe falling back to io.Copy.
+	input := struct{ io.Reader }{strings.NewReader(strings.Repeat("x", (1<<20)+1))}
+	if _, err := io.Copy(&output, input); err == nil || output.buf.Len() > 1<<20 {
+		t.Fatal("accepted oversized helper output")
+	}
+}

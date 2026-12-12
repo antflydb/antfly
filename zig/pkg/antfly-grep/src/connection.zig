@@ -33,7 +33,7 @@ fn profilePath(a: A, home: []const u8, name: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "{s}/.config/antfly/profiles/{s}.json", .{ home, name });
 }
 
-pub fn resolve(a: A, io: std.Io, env: *const std.process.Environ.Map, options: *@import("options.zig").Options) !Profile {
+pub fn resolve(a: A, options_allocator: A, io: std.Io, env: *const std.process.Environ.Map, options: *@import("options.zig").Options) !Profile {
     const home = env.get("HOME");
     var name = options.source_profile;
     const raw = options.source_endpoint orelse env.get("ANTFLY_URL");
@@ -67,7 +67,7 @@ pub fn resolve(a: A, io: std.Io, env: *const std.process.Environ.Map, options: *
         if (data) |bytes| {
             const local = try std.json.parseFromSliceLeaky(struct { endpoint: []const u8, principals: []const []const u8 = &.{} }, a, bytes, .{ .ignore_unknown_fields = true });
             if (endpoint == null) endpoint = local.endpoint;
-            if (std.mem.eql(u8, try apiUrl(a, endpoint.?), local.endpoint)) try options.source_principals.appendSlice(a, local.principals);
+            if (std.mem.eql(u8, try apiUrl(a, endpoint.?), local.endpoint)) try options.source_principals.appendSlice(options_allocator, local.principals);
         }
     }
     if (selected) |profile| return profile;
@@ -103,7 +103,9 @@ pub const Session = struct {
         self.arena.deinit();
     }
     fn loadContext(self: *Session) !Context {
-        const a = self.arena.allocator();
+        var scratch = std.heap.ArenaAllocator.init(self.arena.child_allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
         const result = try std.process.run(a, self.io, .{
             .argv = self.profile.credential_command,
             .stdout_limit = .limited(1024 * 1024),
@@ -114,7 +116,7 @@ pub const Session = struct {
         const result_context = try std.json.parseFromSliceLeaky(struct { url: ?[]const u8 = null, token: []const u8 }, a, result.stdout, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
         if (result_context.url) |url| if (!std.mem.eql(u8, try apiUrl(a, url), self.profile.url)) return error.CredentialEndpointChanged;
         if (result_context.token.len == 0 or std.mem.indexOfAny(u8, result_context.token, "\r\n") != null) return error.InvalidCredential;
-        return .{ .url = self.profile.url, .token = result_context.token };
+        return .{ .url = self.profile.url, .token = try self.arena.allocator().dupe(u8, result_context.token) };
     }
     pub fn fenced(self: *const Session) bool {
         return self.subject != null;
