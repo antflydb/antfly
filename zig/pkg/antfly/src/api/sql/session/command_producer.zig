@@ -444,7 +444,7 @@ fn loadMode(store: *transactions.DurableSessionStore, a: A, id: [32]u8, comptime
 const Change = union(enum) {
     create: struct { value: Record, now_ms: u64 },
     replace: struct { revision: u64, prior_digest: [32]u8, next: Record },
-    begin_observed: struct { revision: u64, prior_digest: [32]u8, next: Record, now_ms: u64, native_transaction: bool },
+    begin_observed: struct { revision: u64, prior_digest: [32]u8, next: Record, now_ms: u64, native_transaction: ?Id },
     handoff_renewal: struct { revision: u64, instance: Id, now_ms: u64, head: u64, nonce: Id },
     take: struct { revision: u64, prior_digest: [32]u8, ticket: Ticket },
     temporary_owner: struct { owner: TemporaryOwner, fence: authority.scopes.CommandFence, database: []const u8, now_ms: u64 },
@@ -527,8 +527,11 @@ fn changeTxn(a: A, txn: anytype, id: [32]u8, principal: []const u8, node: u64, a
             if (old.revision != update.revision or !std.mem.eql(u8, &try digest(a, old), &update.prior_digest)) return error.SqlConnectionChanged;
             if (old.phase != .idle or old.pending != null or old.temporary_retirement != null or old.recovery or live.state == .beginning or live.state == .uncertain) return error.SqlConnectionBusy;
             try live.requireOwner(&id, principal, node, update.now_ms);
+            // A new process adopts an open transaction with its durable grants,
+            // provided the native scope holds only that transaction.
             if (!std.mem.eql(u8, &old.instance, &update.next.instance) and live.wire_epoch != null and
-                (update.native_transaction or !canHandOffIdle(live, old, update.now_ms))) return error.SqlConnectionNotFound;
+                (!canHandOffResumable(live, old, update.now_ms) or
+                    (update.native_transaction != null and !std.meta.eql(update.native_transaction, live.active_txn)))) return error.SqlConnectionNotFound;
             if (update.next.phase != .beginning or !std.meta.eql(old.registration, update.next.registration) or
                 old.next_command != update.next.next_command or update.next.revision != old.revision + 1) return error.InvalidSqlConnection;
             break :blk update.next;
@@ -537,7 +540,7 @@ fn changeTxn(a: A, txn: anytype, id: [32]u8, principal: []const u8, node: u64, a
             const live = (connection orelse return error.SqlConnectionNotFound).value;
             var next = if (previous) |value| value.value else return error.SqlConnectionNotFound;
             if (next.revision != update.revision) return error.SqlConnectionChanged;
-            if (!canHandOffIdle(live, next, update.now_ms)) return error.SqlConnectionBusy;
+            if (!canHandOffResumable(live, next, update.now_ms)) return error.SqlConnectionBusy;
             next.instance = update.instance;
             next.revision = std.math.add(u64, next.revision, 1) catch return error.SqlProgramLimitExceeded;
             next.pending = next.controlRequest(update.head, update.nonce, .{ .renew = .{
@@ -654,7 +657,7 @@ pub fn beginObserved(store: *transactions.DurableSessionStore, a: A, principal: 
         .prior_digest = try digest(a, prior),
         .next = next,
         .now_ms = now_ms,
-        .native_transaction = scope.transaction != null,
+        .native_transaction = if (scope.transaction) |transaction| transaction.id else null,
     } });
     return ticket;
 }
@@ -1278,17 +1281,49 @@ fn isDurableIdleHttp(connection: connections.Record, now_ms: u64) bool {
     return connection.durable_http and connection.state == .idle and connection.expires_at_ms > now_ms;
 }
 
-fn canHandOffIdle(connection: connections.Record, prior: Record, now_ms: u64) bool {
-    return isDurableIdleHttp(connection, now_ms) and canResumeHttpControl(prior, now_ms) and
+/// A durable connection stays resumable with its transaction still open: the
+/// transaction's row, table and advisory grants are durable, so a restarted
+/// process adopts the connection rather than fencing it away. Only
+/// `beginning` (mid native BEGIN) and `uncertain` (commit outcome undecided)
+/// still force the source through fence and close.
+fn isDurableResumableHttp(connection: connections.Record, now_ms: u64) bool {
+    return connection.durable_http and (connection.state == .idle or connection.state == .active) and connection.expires_at_ms > now_ms;
+}
+
+fn canHandOffResumable(connection: connections.Record, prior: Record, now_ms: u64) bool {
+    return isDurableResumableHttp(connection, now_ms) and canResumeHttpControl(prior, now_ms) and
         prior.phase == .idle and prior.pending == null;
 }
 
-fn handOffIdleRenewal(store: *transactions.DurableSessionStore, a: A, prior: Record, instance: Id, now_ms: u64, nonce: Id, port: Port) !void {
+/// Between commands, a connection's open transaction is renewable while its
+/// session is bound to this connection and owner, undecided and not executing.
+fn openTransactionResumable(server: *@import("../../http_server.zig").ApiHttpServer, a: A, prior: Record, connection: connections.Record) !bool {
+    const txn_id = connection.active_txn orelse return true;
+    var session = (try server.txn_sessions.getSqlState(a, txn_id)) orelse return false;
+    defer session.deinit(a);
+    if (!std.meta.eql(session.connection_id, @as(?[32]u8, prior.registration.connection)) or session.owner_node_id != prior.registration.lease.node or
+        session.execution_started or session.terminal != null or session.terminal_prepare or session.terminal_abort) return false;
+    server.txn_sessions.validateSqlLease(a, txn_id, prior.registration.lease.node) catch |err| switch (err) {
+        error.SessionLeaseLost => return false,
+        else => return err,
+    };
+    return true;
+}
+
+/// A native scope may hold only the connection's own undecided transaction.
+fn scopeTransactionResumable(bound: anytype, active_txn: ?Id) bool {
+    const scoped = bound orelse return true;
+    const expected = active_txn orelse return false;
+    return scoped.decision == null and std.mem.eql(u8, &scoped.id, &expected);
+}
+
+fn handOffRenewal(store: *transactions.DurableSessionStore, a: A, prior: Record, active_txn: ?Id, instance: Id, now_ms: u64, nonce: Id, port: Port) !void {
     var observed = try port.snapshot(a, prior);
     defer observed.deinit();
     const scope = observed.value.scope orelse return error.SqlConnectionNotFound;
     const owner = observed.value.owner orelse return error.InvalidSqlBackendResponse;
-    if (scope.state != .active or scope.registration.lease.expires_at_ms <= now_ms or scope.releasing or scope.command != null or scope.transaction != null or
+    if (scope.state != .active or scope.registration.lease.expires_at_ms <= now_ms or scope.releasing or scope.command != null or
+        !scopeTransactionResumable(scope.transaction, active_txn) or
         owner.state != .active or owner.waiting != null or owner.job != null)
     {
         try requestRecovery(store, prior.principal, prior);
@@ -1316,7 +1351,7 @@ fn canRetainHttpSession(store: *transactions.DurableSessionStore, a: A, prior: R
         else => return err,
     };
     defer connection.deinit();
-    return isDurableIdleHttp(connection.value, now_ms);
+    return isDurableResumableHttp(connection.value, now_ms);
 }
 
 /// Only a still-live local connection can lend its existing TEMP capsule to
@@ -1408,10 +1443,14 @@ fn advanceConnectionWithContext(server: *@import("../../http_server.zig").ApiHtt
         if (connection) |value| if (value.value.wire_epoch) |epoch| {
             const process = if (value.value.durable_http) prior.instance else epoch;
             if (!std.mem.eql(u8, &process, &instance)) {
-                if (isDurableIdleHttp(value.value, now_ms) and canResumeHttpControl(prior, now_ms)) {
+                // An open transaction's grants are durable, so a restarted
+                // process adopts its connection exactly like an idle one.
+                if (isDurableResumableHttp(value.value, now_ms) and canResumeHttpControl(prior, now_ms) and
+                    try openTransactionResumable(server, a, prior, value.value))
+                {
                     if (prior.pending != null) {
                         try advance(store, a, prior.principal, prior, instance, now_ms, nonce, native.port());
-                    } else if (due) try handOffIdleRenewal(store, a, prior, instance, now_ms, nonce, native.port());
+                    } else if (due) try handOffRenewal(store, a, prior, value.value.active_txn, instance, now_ms, nonce, native.port());
                     return;
                 }
                 try requestRecovery(store, prior.principal, prior);
@@ -1429,17 +1468,7 @@ fn advanceConnectionWithContext(server: *@import("../../http_server.zig").ApiHtt
                 else => return err,
             };
             defer connection.deinit();
-            if (connection.value.active_txn) |txn_id| {
-                var session = (try server.txn_sessions.getSqlState(a, txn_id)) orelse break :blk null;
-                defer session.deinit(a);
-                if (!std.meta.eql(session.connection_id, @as(?[32]u8, prior.registration.connection)) or session.owner_node_id != prior.registration.lease.node or
-                    session.execution_started or session.terminal != null or session.terminal_prepare or session.terminal_abort) break :blk null;
-                server.txn_sessions.validateSqlLease(a, txn_id, prior.registration.lease.node) catch |err| switch (err) {
-                    error.SessionLeaseLost => break :blk null,
-                    else => return err,
-                };
-            }
-            break :blk .idle;
+            break :blk if (try openTransactionResumable(server, a, prior, connection.value)) .idle else null;
         },
         else => null,
     };
@@ -1552,13 +1581,66 @@ test "SQL command producer native begin observation cannot erase TEMP namespace 
     next.ticket = .{ .instance = baseline.instance, .command = .{ .sequence = 1, .nonce = @splat(5), .executor = @splat(6) }, .body = @splat(7) };
     next.pending = next.controlRequest(0, @splat(8), .{ .begin = next.ticket.?.command });
     next.temporary_owner = null;
-    try std.testing.expectError(error.InvalidSqlConnection, changeTxn(a, &write, connection.id, "alice", 0, .{ .begin_observed = .{ .revision = baseline.revision, .prior_digest = try digest(a, baseline), .next = next, .now_ms = 2, .native_transaction = false } }));
+    try std.testing.expectError(error.InvalidSqlConnection, changeTxn(a, &write, connection.id, "alice", 0, .{ .begin_observed = .{ .revision = baseline.revision, .prior_digest = try digest(a, baseline), .next = next, .now_ms = 2, .native_transaction = null } }));
     next.temporary_owner = owner;
-    try changeTxn(a, &write, connection.id, "alice", 0, .{ .begin_observed = .{ .revision = baseline.revision, .prior_digest = try digest(a, baseline), .next = next, .now_ms = 2, .native_transaction = false } });
+    try changeTxn(a, &write, connection.id, "alice", 0, .{ .begin_observed = .{ .revision = baseline.revision, .prior_digest = try digest(a, baseline), .next = next, .now_ms = 2, .native_transaction = null } });
     var retained = (try readTxn(a, &write, connection.id)).?;
     defer retained.deinit();
     try std.testing.expect(retained.value.temporary_owner.?.eql(owner));
     try std.testing.expectEqual(Phase.beginning, retained.value.phase);
+}
+
+test "SQL command producer native restarted process adopts a durable connection with its open transaction" {
+    const native = @import("../../../metadata/storage/raft_apply_store.zig");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/source-open-transaction-handoff", .{tmp.sub_path});
+    defer a.free(path);
+    var metadata = try native.RaftApplyStore.init(a, .{ .root_dir = path });
+    defer metadata.deinit();
+    const open_txn: Id = @splat(9);
+    const connection: connections.Record = .{ .id = @splat('a'), .wire_epoch = @splat(1), .principal = "alice", .owner_node_id = 0, .expires_at_ms = 1000, .database = "main", .namespace = "public", .durable_http = true, .state = .active, .active_txn = open_txn };
+    const baseline: Record = .{
+        .principal = "alice",
+        .instance = @splat(1),
+        .actor = .{ .session_user = .bootstrap, .credential = "" },
+        .registration = .{ .connection = connection.id, .nonce = @splat(2), .standalone = true, .lease = .{ .backend = .{ .incarnation = @splat(3), .id = @splat(4), .fence = 1 }, .node = 0, .database = 1, .principal = try authority.principalDigest(a, .bootstrap), .expires_at_ms = 1000 } },
+        .phase = .idle,
+    };
+    var next = baseline;
+    next.instance = @splat(11);
+    next.phase = .beginning;
+    next.revision += 1;
+    next.ticket = .{ .instance = next.instance, .command = .{ .sequence = 1, .nonce = @splat(5), .executor = @splat(6) }, .body = @splat(7) };
+    next.pending = next.controlRequest(0, @splat(8), .{ .begin = next.ticket.?.command });
+    const Case = struct { state: connections.State, native: ?Id, adopted: bool };
+    for ([_]Case{
+        // The native scope holds nothing yet, or exactly the open transaction.
+        .{ .state = .active, .native = null, .adopted = true },
+        .{ .state = .active, .native = open_txn, .adopted = true },
+        // A scope bound to another transaction is not this connection's.
+        .{ .state = .active, .native = @splat(10), .adopted = false },
+        // Mid-BEGIN or an undecided commit still goes through recovery.
+        .{ .state = .uncertain, .native = open_txn, .adopted = false },
+    }) |case| {
+        var write = try metadata.store.beginWriteTxn();
+        defer write.abort();
+        var live = connection;
+        live.state = case.state;
+        try connections.putTxn(&write, a, live);
+        try putTxn(a, &write, baseline);
+        const observed = changeTxn(a, &write, connection.id, "alice", 0, .{ .begin_observed = .{ .revision = baseline.revision, .prior_digest = try digest(a, baseline), .next = next, .now_ms = 2, .native_transaction = case.native } });
+        if (case.adopted) {
+            try observed;
+            var retained = (try readTxn(a, &write, connection.id)).?;
+            defer retained.deinit();
+            try std.testing.expectEqual(Phase.beginning, retained.value.phase);
+            try std.testing.expectEqualSlices(u8, &next.instance, &retained.value.instance);
+        } else if (case.state == .active) {
+            try std.testing.expectError(error.SqlConnectionNotFound, observed);
+        } else try std.testing.expectError(error.SqlConnectionBusy, observed);
+    }
 }
 
 test "SQL relation lifetime background pending controls rejoin only the current live TEMP owner" {
