@@ -906,7 +906,7 @@ def _batch_cluster_docs_when_writable(
     deletes: tuple[str, ...] = (),
     timeout_s=30.0,
     sync_level="write",
-    offline_data: int | None = None,
+    offline_data: tuple[int, ...] = (),
 ) -> dict | None:
     # Replication status is an observation, not a lease on the data leader or
     # its routing catalog. Mutate through the write API's admission contract.
@@ -923,9 +923,11 @@ def _batch_cluster_docs_when_writable(
         mutation["deletes"] = list(deletes)
     deadline = time.monotonic() + timeout_s
     last_response: requests.Response | None = None
-    health_check = {} if offline_data is None else {"offline_data": offline_data}
+    health_check = {} if not offline_data else {"offline_data": offline_data}
     api_url = next(
-        url for index, url in enumerate(cluster.data_api_urls) if index != offline_data
+        url
+        for index, url in enumerate(cluster.data_api_urls)
+        if index not in offline_data
     )
 
     def attempt() -> dict | None:
@@ -1933,7 +1935,7 @@ class ThreeByThreeBackupCluster:
         )
 
     def assert_processes_alive(
-        self, *, offline_metadata: int | None = None, offline_data: int | None = None
+        self, *, offline_metadata: int | None = None, offline_data: tuple[int, ...] = ()
     ) -> None:
         exited = [
             f"metadata-{index + 1}: exit={proc.poll()}"
@@ -1943,7 +1945,7 @@ class ThreeByThreeBackupCluster:
         exited.extend(
             f"data-{index + 4}: exit={proc.poll()}"
             for index, proc in enumerate(self.data_procs)
-            if index != offline_data and proc.poll() is not None
+            if index not in offline_data and proc.poll() is not None
         )
         if exited:
             raise AssertionError(
@@ -2701,10 +2703,10 @@ def _seed_online_merge_setup_docs(cluster, session, table_name, documents):
 @pytest.mark.parametrize(
     "code,status,offline_data",
     [
-        ("transaction_precommit_read_unavailable", None, None),
-        ("transaction_precommit_aborted", None, None),
-        ("transaction_precommit_aborted", "aborted", 0),
-        ("constraint_activation_pending", None, None),
+        ("transaction_precommit_read_unavailable", None, ()),
+        ("transaction_precommit_aborted", None, ()),
+        ("transaction_precommit_aborted", "aborted", (0,)),
+        ("constraint_activation_pending", None, ()),
     ],
 )
 def test_setup_batch_retries_explicit_precommit_rejection(
@@ -2742,10 +2744,10 @@ def test_setup_batch_retries_explicit_precommit_rejection(
     )
     assert result == {"inserted": 1}
     assert len(calls) == 2 and calls[0] == calls[1]
-    host = "second" if offline_data == 0 else "first"
+    host = "second" if 0 in offline_data else "first"
     assert calls[0][0] == f"http://{host}/tables/rows/batch"
     assert health_checks == (
-        [{"offline_data": offline_data}] * 2 if offline_data is not None else [{}] * 2
+        [{"offline_data": offline_data}] * 2 if offline_data else [{}] * 2
     )
 
 
@@ -3232,12 +3234,54 @@ def test_oversized_split_accepts_first_cross_shard_write_after_cold_restart(
     )
 
 
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(automatic_split_bytes=32 * 1024, data_voters=5)],
+    indirect=True,
+)
+def test_five_voter_split_recovers_and_accepts_cross_shard_write(
+    three_by_three_backup_cluster: ThreeByThreeBackupCluster,
+) -> None:
+    _exercise_cold_split_writes(
+        three_by_three_backup_cluster, write_before_restart=False
+    )
+
+
+def _create_full_roster_table(
+    cluster: ThreeByThreeBackupCluster,
+    session: requests.Session,
+    table: str,
+    definition: dict,
+) -> None:
+    if len(cluster.data_node_ids) == 3:
+        _create_cluster_table_when_admitted(cluster, session, table, definition)
+        return
+    tablespace = f"five_{time.time_ns()}"
+    api_url = cluster.data_api_urls[0]
+    space = session.post(
+        f"{api_url}/tablespaces/{tablespace}",
+        json={
+            "placement_policy_json": json.dumps(
+                {"desired_replica_count": len(cluster.data_node_ids)}
+            )
+        },
+        timeout=30,
+    )
+    assert space.status_code == 201, (space.status_code, space.text)
+    created = session.post(
+        f"{api_url}/tables/{table}",
+        json={**definition, "tablespace_name": tablespace},
+        timeout=30,
+    )
+    cluster.table_ids[table] = int(_check_response(created)["table_id"])
+
+
 def _exercise_cold_split_writes(
     cluster: ThreeByThreeBackupCluster, *, write_before_restart: bool
 ) -> None:
     table = f"size_split_{time.time_ns()}"
     with requests.Session() as session:
-        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        _create_full_roster_table(cluster, session, table, {"num_shards": 1})
         initial = wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=1),
             timeout_s=90.0,
@@ -3306,16 +3350,18 @@ def _exercise_cold_split_writes(
             key: {**rows[key], "updated_after_restart": True} for key in update_keys
         }
 
-        # Stop all voters before restarting either member of the recovery
-        # quorum. The restarted processes must serve both ranges on their own.
+        # Stop all voters before opening a cold majority. The restarted
+        # processes must serve both ranges on their own.
         for process in cluster.data_procs:
             process.kill()
         for process in cluster.data_procs:
             process.wait(timeout=10)
-        for index in range(2):
+        data_count = len(cluster.data_node_ids)
+        quorum = data_count // 2 + 1
+        for index in range(quorum):
             cluster.restart_crashed_node(metadata=False, index=index)
 
-        recovery_endpoints = cluster.data_api_urls[:2]
+        recovery_endpoints = cluster.data_api_urls[:quorum]
 
         def check_row(endpoint, key, expected):
             def row_matches():
@@ -3345,14 +3391,14 @@ def _exercise_cold_split_writes(
             )
 
         # Update and delete one existing row in each range in a single
-        # write-level batch while the third voter remains offline.
+        # write-level batch while the minority remains offline.
         counts = _batch_cluster_docs_when_writable(
             cluster,
             session,
             table,
             inserts=changes,
             deletes=tuple(deletes),
-            offline_data=2,
+            offline_data=tuple(range(quorum, data_count)),
         )
         assert counts is not None, "post-split batch did not return an acknowledgement"
         assert counts["inserted"] == len(changes) and counts["deleted"] == len(deletes)
@@ -3416,22 +3462,12 @@ def _three_by_three_cluster_backup_restore(
     session.headers["Connection"] = "close"
 
     data_api_url = cluster.data_api_urls[0]
-    definition = {"num_shards": 3, "description": "backup and restore docs"}
-    if len(cluster.data_node_ids) == 5:
-        tablespace = f"five_{time.time_ns()}"
-        space = session.post(
-            f"{data_api_url}/tablespaces/{tablespace}",
-            json={"placement_policy_json": json.dumps({"desired_replica_count": 5})},
-            timeout=30,
-        )
-        assert space.status_code == 201, (space.status_code, space.text)
-        definition["tablespace_name"] = tablespace
-        created = session.post(
-            f"{data_api_url}/tables/{table_name}", json=definition, timeout=30
-        )
-        cluster.table_ids[table_name] = int(_check_response(created)["table_id"])
-    else:
-        _create_cluster_table_when_admitted(cluster, session, table_name, definition)
+    _create_full_roster_table(
+        cluster,
+        session,
+        table_name,
+        {"num_shards": 3, "description": "backup and restore docs"},
+    )
 
     original_topology = wait_until(
         lambda: cluster.fully_replicated_topology(table_name),

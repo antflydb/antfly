@@ -11892,6 +11892,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
 
             peer: *const Peer,
             store: *RaftApplyStore,
+            allow_five_voter_shards: bool = false,
 
             pub fn captureReadCut(_: *@This(), capture: anytype) !Cut {
                 try capture.open(1);
@@ -55162,7 +55163,7 @@ pub const RaftApplyStore = struct {
         const group = if (role == .source) scope.reservation.source_group_id else scope.destination_group;
         const genesis = (try loadQuePaxaPlacementGenesisTxn(self.alloc, txn, scope.metadata_group, group)) orelse return false;
         defer genesis.deinit();
-        if (genesis.value.table_id != scope.table_id or genesis.value.members.len != 3 or
+        if (genesis.value.table_id != scope.table_id or
             (role == .destination and !std.meta.eql(genesis.value.split_reservation, @as(?initial_placement.SplitReservation, scope.reservation)))) return false;
 
         const epoch = scope.epochFor(role);
@@ -55184,7 +55185,7 @@ pub const RaftApplyStore = struct {
             if (epoch != 1) return false;
             break :original genesis.value;
         };
-        if (assignment.members.len != 3) return false;
+        if (!quorum.matchesVoterCount(assignment.members.len)) return false;
 
         for (quorum.receipts) |receipt| {
             const member = for (assignment.members) |candidate| {
@@ -63302,7 +63303,7 @@ fn validateQuePaxaPlacementSnapshot(
         for ([_]quepaxa_split_cutover.Role{ .source, .destination }) |role| {
             const group = if (role == .source) scope.reservation.source_group_id else scope.destination_group;
             const genesis = (registry.get(group) orelse return error.InvalidMetadataSnapshot).value;
-            if (genesis.table_id != scope.table_id or genesis.members.len != 3 or
+            if (genesis.table_id != scope.table_id or
                 (role == .destination and !std.meta.eql(genesis.split_reservation, @as(?initial_placement.SplitReservation, scope.reservation))))
                 return error.InvalidMetadataSnapshot;
             var successor: ?std.json.Parsed(successor_plan.Plan) = null;
@@ -63329,8 +63330,8 @@ fn validateQuePaxaPlacementSnapshot(
                 serving.validate() catch return error.InvalidMetadataSnapshot;
                 break :historical serving.genesis();
             } else genesis;
-            if (assignment.members.len != 3) return error.InvalidMetadataSnapshot;
             const quorum = if (role == .source) command.source else command.destination;
+            if (!quorum.matchesVoterCount(assignment.members.len)) return error.InvalidMetadataSnapshot;
             for (quorum.receipts) |receipt| {
                 const member = for (assignment.members) |candidate| {
                     if (candidate.node_id == receipt.node_id) break candidate;

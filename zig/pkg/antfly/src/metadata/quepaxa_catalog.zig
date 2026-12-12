@@ -48,7 +48,10 @@ const split_cutover_decoder_key = "quepaxa/catalog-split-cutover-decoder-v1";
 const split_successor_cutover_decoder_key = "quepaxa/catalog-split-cutover-decoder-v2";
 const online_merge_work_decoder_key = "quepaxa/catalog-online-merge-work-decoder-v1";
 
-fn splitDecoderKey(source_epoch: ?u64) []const u8 {
+const split_five_voter_decoder_key = "quepaxa/catalog-split-cutover-five-voters-v1";
+
+fn splitDecoderKey(source_epoch: ?u64, voters: usize) []const u8 {
+    if (voters == 5) return split_five_voter_decoder_key;
     return if (source_epoch == null) split_cutover_decoder_key else split_successor_cutover_decoder_key;
 }
 
@@ -57,6 +60,7 @@ fn reservedJobAuthorityKey(key: []const u8) bool {
         std.mem.eql(u8, key, restore_cancel_placement_key) or std.mem.eql(u8, key, successor_decoder_key) or
         std.mem.eql(u8, key, split_cutover_decoder_key) or
         std.mem.eql(u8, key, split_successor_cutover_decoder_key) or
+        std.mem.eql(u8, key, split_five_voter_decoder_key) or
         std.mem.eql(u8, key, online_merge_work_decoder_key);
 }
 
@@ -580,9 +584,9 @@ pub fn Group(comptime Peer: type) type {
 
         /// Enroll the voter set before starting irreversible source finalization.
         /// Publication can then proceed on the surviving decoder quorum.
-        pub fn ensureSplitCutoverReady(self: *Self, source_epoch: ?u64) !void {
-            const version = if (source_epoch == null) topology_protocol.quepaxa_split_cutover_version else topology_protocol.quepaxa_split_successor_cutover_version;
-            _ = try self.enrollDecoderCapabilityAt(try self.readCut(), splitDecoderKey(source_epoch), version);
+        pub fn ensureSplitCutoverReady(self: *Self, source_epoch: ?u64, voters: usize) !void {
+            const version = if (voters == 5) topology_protocol.quepaxa_five_voter_split_version else if (source_epoch == null) topology_protocol.quepaxa_split_cutover_version else topology_protocol.quepaxa_split_successor_cutover_version;
+            _ = try self.enrollDecoderCapabilityAt(try self.readCut(), splitDecoderKey(source_epoch, voters), version);
         }
 
         /// Enroll every voter before a merge can publish with worker authority.
@@ -676,7 +680,13 @@ pub fn Group(comptime Peer: type) type {
                 defer decoded.deinit();
                 if (decoded.value.split_reservation != null) {
                     if (prefix == null) return error.WrongCatalogCut;
-                    try self.peer.requireDecoderVersion(topology_protocol.quepaxa_split_placement_version);
+                    if (decoded.value.placements.len == 5) {
+                        const version = topology_protocol.quepaxa_five_voter_split_version;
+                        if (!try self.decoderCapabilityReady(split_five_voter_decoder_key, version)) return error.ApplicationDecoderUnavailable;
+                        try self.peer.requireDecoderQuorum(version);
+                    } else {
+                        try self.peer.requireDecoderVersion(topology_protocol.quepaxa_split_placement_version);
+                    }
                 }
                 if (decoded.value.fk_reservation != null) {
                     if (prefix == null) return error.WrongCatalogCut;
@@ -700,8 +710,9 @@ pub fn Group(comptime Peer: type) type {
                 const split = @import("quepaxa_split_cutover.zig");
                 const decoded = try split.Command.decode(self.peer.alloc, command.publish_quepaxa_split);
                 defer decoded.deinit();
-                const version = decoded.value.scope.decoderVersion();
-                if (try self.decoderCapabilityReady(splitDecoderKey(decoded.value.scope.source_epoch), version))
+                const voters = decoded.value.voterCount();
+                const version = decoded.value.scope.decoderVersion(voters);
+                if (try self.decoderCapabilityReady(splitDecoderKey(decoded.value.scope.source_epoch, voters), version))
                     try self.peer.requireDecoderQuorum(version)
                 else
                     try self.peer.requireDecoderVersion(version);

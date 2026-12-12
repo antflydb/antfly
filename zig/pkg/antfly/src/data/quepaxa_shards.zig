@@ -181,15 +181,15 @@ pub const Host = struct {
         defer self.mutex.unlock(self.io);
         const entry = self.groups.get(group) orelse return false;
         const mounted = entry.replica orelse return false;
-        const opened = switch (mounted) {
-            .three => |opened| opened,
-            .five => return false,
+        return switch (mounted) {
+            inline else => |opened| ready: {
+                const binding = opened.mount.binding;
+                const cfg = opened.log.config;
+                break :ready cfg.node == request.node_id and cfg.epoch == request.epoch and
+                    binding.table_id == request.table_id and binding.metadata_group == request.metadata_group and
+                    std.meta.eql(binding.metadata_incarnation, request.metadata_incarnation);
+            },
         };
-        const binding = opened.mount.binding;
-        const cfg = opened.log.config;
-        return cfg.node == request.node_id and cfg.epoch == request.epoch and
-            binding.table_id == request.table_id and binding.metadata_group == request.metadata_group and
-            std.meta.eql(binding.metadata_incarnation, request.metadata_incarnation);
     }
 
     pub fn hasMergeArtifactOwner(self: *Host, group: u64, table_name: []const u8, table_id: u64) bool {
@@ -232,13 +232,14 @@ pub const Host = struct {
     pub fn splitDestination(self: *Host, group: u64, table_name: []const u8) !*table.TableHost {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const replica_mount = (self.groups.get(group) orelse return error.GroupLeaderUnavailable).replica orelse return error.GroupLeaderUnavailable;
-        const mounted = switch (replica_mount) {
-            .three => |mounted| mounted,
-            .five => return error.TopologyChanged,
-        };
-        if (mounted.mount.binding.split_binding == null or !std.mem.eql(u8, mounted.mount.binding.table, table_name))
-            return error.TopologyChanged;
+        const mounted = (self.groups.get(group) orelse return error.GroupLeaderUnavailable).replica orelse return error.GroupLeaderUnavailable;
+        switch (mounted) {
+            inline else => |opened| {
+                const binding = opened.mount.binding;
+                if (binding.split_binding == null or !std.mem.eql(u8, binding.table, table_name))
+                    return error.TopologyChanged;
+            },
+        }
         return self.table_host.?;
     }
 
@@ -247,8 +248,7 @@ pub const Host = struct {
         defer self.mutex.unlock(self.io);
         const mounted = (self.groups.get(group) orelse return null).replica orelse return null;
         return switch (mounted) {
-            .three => |opened| if (opened.mount.binding.split_binding) |binding| binding.reservation else null,
-            .five => null,
+            inline else => |opened| if (opened.mount.binding.split_binding) |binding| binding.reservation else null,
         };
     }
 

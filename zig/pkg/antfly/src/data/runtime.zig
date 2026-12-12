@@ -29406,14 +29406,14 @@ pub const DataServer = struct {
                         split.identity.shard_id != manager.rangeDocIdentityShardId(range) or
                         split.identity.range_id != manager.rangeDocIdentityRangeId(range)) continue;
                     if (existing) |local_replica| {
-                        const replica = switch (local_replica) {
-                            .three => |replica| replica,
-                            .five => return error.WrongReplicaPlacement,
-                        };
-                        const binding = replica.mount.binding.split_binding orelse return error.WrongReplicaPlacement;
-                        if (binding.destination_group != id.* or !std.meta.eql(binding.reservation, proof))
-                            return error.WrongReplicaPlacement;
-                        try self.publishQuePaxaSplitDestination(a, replica, split, table);
+                        switch (local_replica) {
+                            inline else => |replica| {
+                                const binding = replica.mount.binding.split_binding orelse return error.WrongReplicaPlacement;
+                                if (binding.destination_group != id.* or !std.meta.eql(binding.reservation, proof))
+                                    return error.WrongReplicaPlacement;
+                                try self.publishQuePaxaSplitDestination(a, replica, split, table);
+                            },
+                        }
                         continue;
                     }
                 } else {
@@ -29530,7 +29530,7 @@ pub const DataServer = struct {
         }
     }
 
-    fn publishQuePaxaSplitDestination(self: *DataServer, a: std.mem.Allocator, replica: *@import("quepaxa_shards.zig").Host.Replica, owner: @import("../metadata/initial_placement.zig").SplitOwner, table: antfly.metadata.table_manager.TableRecord) !void {
+    fn publishQuePaxaSplitDestination(self: *DataServer, a: std.mem.Allocator, replica: anytype, owner: @import("../metadata/initial_placement.zig").SplitOwner, table: antfly.metadata.table_manager.TableRecord) !void {
         replica.mount.publishSplitDestination(a, owner, table) catch |err| switch (@as(anyerror, err)) {
             error.SplitBootstrapIncomplete, error.StorageKernelOwnerRegistryContended, error.StorageKernelColdSlotBusy, error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => return,
             else => return err,

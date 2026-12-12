@@ -438,8 +438,13 @@ before opening the shard and data-store reports use the mounted roster.
 The public overwrite-restore test verifies that the replacement table keeps
 five voters for each shard and serves the backed-up rows on every voter.
 New hidden five-voter restore placement requires all configured metadata
-peers to advertise decoder support. Split, merge and replica replacement
-qualification for five-voter shards remain open.
+peers to advertise decoder support. Automatic five-voter splits place the
+destination on the source roster and require three matching signed receipts
+from each shard before publishing the new range. The catalog enrolls decoder
+support across its voters before admission so an in-flight split can complete
+on a metadata quorum. The process test cold-starts three of five data voters,
+reads the recovered rows, and submits the first cross-shard update and delete.
+Five-voter merge and replica replacement qualification remain open.
 The hosted scenario uses the stripped metadata and data
 binaries with `--five-voter-data --quepaxa-data --data-binary zig-out/bin/antfly-data`.
 
