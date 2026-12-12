@@ -969,7 +969,7 @@ fn findSegmentField(comptime Field: type, fields: []Field, sorted: bool, name: [
 // The checksum gate hashes the entire section once. Only its winning reader
 // hints, only for an actual local mapping, and only for bytes it must visit.
 // Reuse the same nonblocking page budget as native postings.
-pub const BenchmarkMappedCrc = struct {
+pub const MappedSectionCrc = struct {
     pub var issued = std.atomic.Value(usize).init(0);
 
     pub fn hash(bytes: []const u8) u32 {
@@ -986,7 +986,7 @@ pub const BenchmarkMappedCrc = struct {
             const part = rest[0..length];
             var hint: hints.Hint = if (mapped) hints.advise(part) else .{};
             defer hint.release();
-            if (hint.bytes > 0) _ = issued.fetchAdd(1, .monotonic);
+            if (@import("builtin").is_test and hint.bytes > 0) _ = issued.fetchAdd(1, .monotonic);
             crc.update(part);
             rest = rest[length..];
         }
@@ -996,7 +996,7 @@ pub const BenchmarkMappedCrc = struct {
 
 pub const SegmentReader = struct {
     mapped_pages: ?*integrity.PagedSource = null,
-    benchmark_mapped_crc: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
+    mapped_crc_hints: bool = false,
     postings_loader: ?PostingsLoader = null,
     alloc: Allocator,
     data: []const u8,
@@ -1711,8 +1711,8 @@ pub const SegmentReader = struct {
                     // before admission. A whole-section CRC would read all
                     // postings and defeat selective access.
                     if (section_type == .inverted_text and self.postings_loader != null) return bytes;
-                    if (@import("builtin").is_test and self.benchmark_mapped_crc)
-                        try section.checksum_gate.verify(&section.validation, BenchmarkMappedCrc, bytes, section.checksum)
+                    if (self.mapped_crc_hints)
+                        try section.checksum_gate.verify(&section.validation, MappedSectionCrc, bytes, section.checksum)
                     else
                         try section.checksum_gate.verify(&section.validation, Crc32, bytes, section.checksum);
                     return bytes;
@@ -13669,7 +13669,7 @@ test "mapped text CRC windows match whole section at unaligned boundaries" {
     prng.random().bytes(data);
     for ([_]usize{ 0, 1, 4095, 262143, 262144, 262145, data.len - 17 }) |length| {
         const part = data[17..][0..length];
-        try std.testing.expectEqual(Crc32.hash(part), BenchmarkMappedCrc.hashWindows(part, false));
+        try std.testing.expectEqual(Crc32.hash(part), MappedSectionCrc.hashWindows(part, false));
     }
 }
 
