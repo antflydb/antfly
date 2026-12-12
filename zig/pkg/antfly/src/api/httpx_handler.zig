@@ -3730,14 +3730,15 @@ pub const AntflyApiHandler = struct {
         const request = std.json.parseFromSlice(wire.Request, ctx.allocator, body, .{}) catch
             return textResponse(ctx, 400, "invalid online merge command");
         defer request.deinit();
-        port.apply(port.ptr, ctx.allocator, params.group_id, params.table_name, request.value, operationContext(ctx, null)) catch |err| return switch (err) {
-            error.InvalidOnlineMergeCommand, error.InvalidBatchRequest, error.InvalidOnlineMergeState => textResponse(ctx, 400, "invalid online merge command"),
-            error.ShardWorkChanged, error.TopologyChanged, error.OnlineMergeRevisionChanged, error.OnlineMergeReceiptMismatch, error.IdentityNamespaceMismatch => textResponse(ctx, 409, "online merge authority changed"),
-            error.Canceled, error.Cancelled => textResponse(ctx, 408, "online merge command canceled"),
-            error.Timeout, error.DeadlineExceeded => textResponse(ctx, 504, "online merge command timed out"),
-            else => textResponse(ctx, 503, "online merge command outcome pending"),
+        return switch (port.apply(port.ptr, ctx.allocator, params.group_id, params.table_name, request.value, operationContext(ctx, null))) {
+            .applied => textResponse(ctx, 204, ""),
+            .invalid => textResponse(ctx, 400, "invalid online merge command"),
+            .authority_changed => textResponse(ctx, 409, "online merge authority changed"),
+            .canceled => textResponse(ctx, 408, "online merge command canceled"),
+            .timed_out => textResponse(ctx, 504, "online merge command timed out"),
+            .upgrade_required => textResponse(ctx, 426, "online merge batch protocol upgrade required"),
+            .pending => textResponse(ctx, 503, "online merge command outcome pending"),
         };
-        return textResponse(ctx, 204, "");
     }
 
     fn internalGroupOnlineMergeIo(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {

@@ -23,6 +23,15 @@ and the stripped storage-owner build and tests passed. The QuePaxa
 online merge drill admitted the merge and timed out before source
 release.
 
+The stripped follow-up package `38d7336c3aef` passed QuePaxa online
+merge, shard split, backup restore, and the encrypted Raft rotation
+in one 82.51-second run. QuePaxa now advertises the
+decoder for inherited audience data in online merge effects. An
+existing shard still checks every voter before committing a higher
+decoder floor. The runtime classifies merge write results before
+returning them to the HTTP listener, so an unsupported decoder
+produces an explicit upgrade response.
+
 ## Implementation coverage
 
 | Scope | Evidence on the implementation branch | Qualification still needed |

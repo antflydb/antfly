@@ -97,7 +97,9 @@ const linked_storage = @import("storage_source_options").control_only;
 pub const row_protocol = protocol.batch_row_producer_protocol_version;
 pub const transaction_protocol = protocol.batch_nonhistory_producer_protocol_version;
 pub const retirement_protocol = protocol.batch_sql_drop_control_protocol_version;
-pub const decoder_version = protocol.batch_split_destination_protocol_version;
+// Online merge replays inherited source audiences with its row effects.
+// Advancing the durable floor still requires every voter to advertise it.
+pub const decoder_version = protocol.batch_merge_context_audience_tail_protocol_version;
 const restore_protocol = protocol.batch_document_retirement_protocol_version;
 const restore = local.storage_db_restore_staging_contract;
 

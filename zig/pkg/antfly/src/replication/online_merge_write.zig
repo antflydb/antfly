@@ -39,7 +39,30 @@ pub const Admission = struct {
 
 pub const Port = struct {
     ptr: *anyopaque,
-    apply: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, Request, local.api_operation.RequestContext) anyerror!void,
+    apply: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, Request, local.api_operation.RequestContext) Outcome,
+};
+
+/// The runtime and HTTP listener are compiled separately. Classify failures
+/// in the runtime before returning them through the callback.
+pub const Outcome = enum(u8) {
+    applied,
+    invalid,
+    authority_changed,
+    canceled,
+    timed_out,
+    upgrade_required,
+    pending,
+
+    pub fn fromError(err: anyerror) Outcome {
+        return switch (err) {
+            error.InvalidOnlineMergeCommand, error.InvalidBatchRequest, error.InvalidOnlineMergeState => .invalid,
+            error.ShardWorkChanged, error.TopologyChanged, error.OnlineMergeRevisionChanged, error.OnlineMergeReceiptMismatch, error.IdentityNamespaceMismatch => .authority_changed,
+            error.Canceled, error.Cancelled => .canceled,
+            error.Timeout, error.DeadlineExceeded => .timed_out,
+            error.UnsupportedRaftBatchProtocolVersion => .upgrade_required,
+            else => .pending,
+        };
+    }
 };
 
 pub fn catalogRecord(snapshot: *const @import("../metadata/api.zig").AdminSnapshot, assigned: routing.Request, group: u64, transition: u64) !@import("../metadata/transition_state.zig").MergeTransitionRecord {

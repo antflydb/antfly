@@ -14263,7 +14263,13 @@ pub const DataServer = struct {
     }
 
     pub fn onlineMergeWritePort(self: *DataServer) @import("../replication/online_merge_write.zig").Port {
-        return .{ .ptr = self, .apply = submitQuePaxaOnlineMerge };
+        return .{ .ptr = self, .apply = applyQuePaxaOnlineMerge };
+    }
+
+    fn applyQuePaxaOnlineMerge(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: []const u8, request: @import("../replication/online_merge_write.zig").Request, context: antfly.public_api.operation.RequestContext) @import("../replication/online_merge_write.zig").Outcome {
+        const wire = @import("../replication/online_merge_write.zig");
+        submitQuePaxaOnlineMerge(ptr, alloc, group, table, request, context) catch |err| return wire.Outcome.fromError(err);
+        return .applied;
     }
 
     fn submitQuePaxaOnlineMerge(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: []const u8, request: @import("../replication/online_merge_write.zig").Request, context: antfly.public_api.operation.RequestContext) !void {
