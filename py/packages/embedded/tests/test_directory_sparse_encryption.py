@@ -168,6 +168,25 @@ with af.open(source, storage=af.Storage.DIRECTORY, directory_keyring=source_ring
     assert seeded.returncode == 0, seeded.stderr
     receipt = cli("storage", "verify-directory-key", source / "directory.key", "historical", source_ring)
     assert receipt["index_format"] == source_format
+
+    def text_segments(directory):
+        segments = {
+            path: path.read_bytes()
+            for path in directory.rglob("*.seg")
+            if path.parent.name == "segments" and path.parent.parent.name == "full_text_index_v0"
+        }
+        assert segments, f"no full-text segments in {directory}"
+        return segments
+
+    def protected_segment(contents):
+        return len(contents) >= 84 and contents[-84:-79] == b"AFSR\x01"
+
+    source_text_segments = text_segments(source)
+    assert all(
+        protected_segment(contents) == (source_format != "primary") for contents in source_text_segments.values()
+    )
+    if source_format == "primary":
+        assert any(text.encode() in contents for contents in source_text_segments.values())
     if historical:
         assert any(
             row_id.encode() in path.read_bytes()
@@ -200,6 +219,8 @@ with af.open(source, storage=af.Storage.DIRECTORY, directory_keyring=source_ring
 
     receipt = cli("storage", "verify-directory-key", target / "directory.key", "recipient", destination_ring)
     assert receipt["index_format"] == "paged_vector_metadata"
+    assert all(protected_segment(contents) for contents in text_segments(target).values())
+    assert text_segments(source) == source_text_segments
     with (
         af.open(
             target,

@@ -4890,7 +4890,16 @@ The same drill passed with the current writer on stripped macOS arm64 CLI
 archive staging and index activation inside the storage owner. An indexed
 restore into a protected directory fails before publication if a
 configured index reports a load failure.
-[Historical writer](https://github.com/antflydb/antfly/commit/0c96e97d2f) ·
+
+The drill also passed with the stripped primary-only writer at
+`00ec423fa9` (library SHA-256 prefix `85a0a44238ec`). That writer left
+the test term in plaintext full-text segments and the row ID in sparse
+index files. The migration preserved the source segments byte for byte.
+The destination's rebuilt full-text segments used protected pages,
+neither marker appeared in the destination files, and both search modes
+recovered the original records on a cold open.
+[Primary-only writer](https://github.com/antflydb/antfly/commit/00ec423fa9) ·
+[Full-text-only writer](https://github.com/antflydb/antfly/commit/0c96e97d2f) ·
 [SDK and CLI migration drill](../py/packages/embedded/tests/test_directory_sparse_encryption.py)
 
 Embedded plaintext-to-encrypted migration has been tested with relational
