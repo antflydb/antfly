@@ -136,8 +136,8 @@ dense compatibility LSM checkpoints, LEANN graphs, posting segments,
 and exact and source vector blocks. It also authenticates the captured
 `CURRENT` controls for exact vectors, source vectors, and posting segments,
 then checks each active or sealed WAL extent through its recorded commit
-boundary. The report counts each extent once and lists its authenticated
-record formats under `projection_ciphers.wal_ciphers`. Antfly verifies the
+boundary. The report counts each extent once and totals the authenticated
+records by cipher under `projection_ciphers.wal_ciphers`. Antfly verifies the
 shard tree against the table bundle and authenticates file formats under
 their mounted directory and index scopes. For AFE input it also
 reports `source.archive_protection`, including the wrapping key, archive

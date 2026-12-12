@@ -5992,7 +5992,12 @@ XChaCha20-Poly1305 envelope in an AES-256-GCM export. Its run inventory
 matched the sealed primary files retained by each drill. Both drills
 also passed on stripped package `b1b7910b0b80`. In the document drill,
 the classified projection count matched the captured full-text segments
-and the sealed catalog and WAL checkpoint files.
+and the sealed catalog and WAL checkpoint files. Stripped package
+`741e4fc39edb` passed both QuePaxa regression drills. The focused
+retained WAL fixture authenticated mixed cipher records in exact-vector,
+source-vector, and posting extents and rejected extra frames beyond the
+retained commit. The vector-store suite verified recovery of protected
+active and sealed extents.
 The stripped macOS arm64 ReleaseFast
 CLI `15677ad39407` also passed the native Raft recovery, QuePaxa
 relational data-key rotation, and pgcrypto interoperability drills.
