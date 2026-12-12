@@ -262,15 +262,8 @@ const Qualification = struct {
     }
 };
 
-fn trainingDigest(a: Allocator, opts: Options, source: *const checkpoint.Checkpoint, trainer: *full.Trainer, examples: []const Example) !state.Digest {
-    var hash = state.Hasher.init(.{});
-    const config = try std.json.Stringify.valueAlloc(a, source.config.value, .{});
-    defer a.free(config);
-    state.hashInt(&hash, u64, config.len);
-    hash.update(config);
-    state.hashInt(&hash, u64, source.reader.file_bytes.len);
-    files.MmapRegion.adviseBytesSequential(source.reader.file_bytes);
-    hash.update(source.reader.file_bytes);
+fn trainingDigest(prefix: state.Hasher, opts: Options, trainer: *full.Trainer, examples: []const Example) state.Digest {
+    var hash = prefix;
     state.hashInt(&hash, u64, opts.seed);
     state.hashInt(&hash, u32, opts.rank);
     state.hashInt(&hash, u64, @bitCast(opts.rate));
@@ -326,7 +319,8 @@ fn trainFull(a: Allocator, io: std.Io, opts: Options, model: *decoder.Decoder, s
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     if (qualification) |capture| try capture.initialize(arena.allocator(), &trainer);
-    const digest = if (opts.save_state or opts.resume_state != null) try trainingDigest(a, opts, source, &trainer, train) else null;
+    const prefix = try state.checkpointHash(a, source);
+    const digest = if (opts.save_state or opts.resume_state != null) trainingDigest(prefix, opts, &trainer, train) else null;
     const completed = if (opts.resume_state) |path| try state.restore(a, io, path, &trainer, opts.steps, digest.?) else 0;
     const initial_train = (try evaluateFull(&trainer, train)).?;
     const initial_eval = try evaluateFull(&trainer, eval);
@@ -353,6 +347,7 @@ fn trainFull(a: Allocator, io: std.Io, opts: Options, model: *decoder.Decoder, s
     if (opts.save_state) try state.save(a, io, opts.output_dir, &trainer, opts.steps, digest.?);
     if (qualification) |capture| try capture.publish(a, opts, train[0], losses, timings, model.ctx.device_allocations.snapshot().physical_peak, eval, initial_eval, final_eval);
     try writeResult(a, io, opts.output_dir, .{
+        .base_checkpoint_blake3 = &state.checkpointHex(prefix),
         .targets = checkpoint.layer_count * attention.lora_projection_weights.len + 1,
         .decoder_visits = checkpoint.visit_count,
         .device = model.ctx.info.nameSlice(),
@@ -456,11 +451,13 @@ pub fn main(init: std.process.Init) !void {
     }
     const final_train = (try evaluate(&trainer, training_batches)).?;
     const final_eval = try evaluate(&trainer, heldout);
+    const fingerprint = state.checkpointHex(try state.checkpointHash(a, &source));
     try saveAndVerify(a, init.io, opts.output_dir, opts.model_dir, &trainer, null);
     if (final_train != (try evaluate(&trainer, training_batches)).? or final_eval != try evaluate(&trainer, heldout))
         return error.AdapterRoundTripMismatch;
 
     try writeResult(a, init.io, opts.output_dir, .{
+        .base_checkpoint_blake3 = &fingerprint,
         .target = "lm_head",
         .device = ctx.info.nameSlice(),
         .steps = opts.steps,

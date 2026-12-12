@@ -1554,6 +1554,10 @@ PEFT-compatible A and B tensors, the adapter config, and a results
 file to a fresh output directory. It reloads the tensors and verifies
 the loss after export. Both target modes export the unpadded Transformers
 `lm_head`. The CUDA merge command accepts either export and verifies the frozen byte ranges before publishing the checkpoint.
+Keep `result.json` with the adapter. Both CUDA training modes record a BLAKE3
+fingerprint of the parsed model configuration and the complete decoder shard.
+CUDA merge requires a matching fingerprint. Older adapters without this field
+must be re-exported from training with the updated trainer.
 Full training accepts up to 2,304 input tokens, excluding the final label.
 
 ### Native Inkling decoder backward qualification

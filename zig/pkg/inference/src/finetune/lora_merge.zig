@@ -29,7 +29,7 @@ const Dir = std.Io.Dir;
 extern "c" fn fclonefileat(c_int, c_int, [*:0]const u8, u32) c_int;
 const cuda = @import("lora_merge_cuda.zig");
 const qwen = @import("qwen4_head.zig");
-const inkling_shard = "model-00001-of-00001.safetensors";
+const inkling_shard = ck.shard_name;
 
 fn copy(io: std.Io, src: Dir, dst: Dir, name: []const u8) !void {
     const file = try src.openFile(io, name, .{});
@@ -192,10 +192,31 @@ fn runImpl(io: std.Io, model: []const u8, adapter: []const u8, output: []const u
         const binding = (try std.json.parseFromSlice(struct { base_head_sha256: []const u8 }, scratch, report, .{ .ignore_unknown_fields = true })).value;
         if (!std.mem.eql(u8, binding.base_head_sha256, &base.digest())) return error.BaseHeadMismatch;
         if (cfg.r > qwen.spec.input or cfg.target_modules.len != 1 or !std.mem.eql(u8, cfg.target_modules[0], qwen.spec.module)) return error.InvalidAdapterConfig;
+    } else if (use_cuda) {
+        const state = @import("inkling2_training_state.zig");
+        // Full runs include per-step losses and timings, so the report can be large.
+        const report_path = adapters.realPathFileAlloc(io, "result.json", scratch) catch |err| switch (err) {
+            error.FileNotFound => return error.MissingBaseCheckpointFingerprint,
+            else => return err,
+        };
+        var report = try @import("../util/c_file.zig").MmapRegion.init(a, report_path);
+        defer report.deinit();
+        const Binding = struct { base_checkpoint_blake3: ?[]const u8 = null };
+        const binding = (try std.json.parseFromSlice(Binding, scratch, report.data, .{ .ignore_unknown_fields = true })).value;
+        const expected = binding.base_checkpoint_blake3 orelse return error.MissingBaseCheckpointFingerprint;
+        if (!std.mem.eql(u8, expected, &state.checkpointHex(try state.checkpointHash(a, &base)))) return error.BaseCheckpointMismatch;
     }
     var dst = try cwd.openDir(io, stage.path, .{});
     defer dst.close(io);
     try copyBase(io, src, dst, if (family == .qwen4) base else null);
+    if (family == .qwen4) {
+        // Validate the actual staged links and copies, including every frozen shard.
+        var staged = try @import("../models/manifest.zig").loadFromDir(a, stage.path);
+        defer staged.deinit();
+        const index = staged.safetensors_index_path orelse return error.NoSafetensorsArtifact;
+        const control = @import("../util/c_file.zig").Uncontrolled{ .io = io };
+        try st.validateArtifactSetWithOptions(a, null, index, control, .{ .allow_e4m3fn = true });
+    }
     if (family == .inkling2 and package) {
         // Publish only inference files. Checkpoint and optimizer state files can
         // be substantially larger and are not needed to serve an adapter.
