@@ -1943,3 +1943,73 @@ runs must beat both 1-bit runs on reads, slowest caller and completion time
 to claim a repeatable latency improvement. Report the five-second target
 separately. Only one query in the public profile mix provides a candidate
 count. Do not extrapolate that count to the wave.
+
+#### Native serving controls for a frozen rebuilt index
+
+Set `ANTFLY_BENCH_DB_NATIVE=1` with the precision inputs above on the
+read-only Linux fixture. This publishes **only the scratch generation** at
+the retained posting generation's covered source sequence. Reopen and
+activate it against that same sequence before binding it to the private
+owner. The ordinary DB gate, including document eligibility, page identity
+and scoped cosine recall, still applies. Keep the ordered ID and projection
+digest fixed across all storage arms of the same precision.
+
+* Compare `ANTFLY_BENCH_PASSAGE_PAYLOAD_ALIAS=control` and `shared` with
+  identical alias preparation, native activation and directory priming.
+  The shared trial must redirect actual payloads. Keep the corresponding
+  native 4-bit control as the baseline for measuring sharing.
+* Set `ANTFLY_BENCH_DB_PIN_BYTES=67108864` on one native generation to
+  charge page-rounded memory for the mapped centroid directory and posting
+  index first. Previously verified quantized entries compete for the remaining
+  space on reuse. The generation releases its locks at teardown. Set the
+  Linux memlock limit high enough for the requested budget. A failed lock
+  invalidates the sample. Report the open time, pin charges at open and
+  after both waves, physical bytes and process peak RSS. The budget applies
+  to locked mappings of the fixture. Heap allocations, other indexes and
+  unpinned file cache contribute to overall memory use separately.
+* Compare `ANTFLY_BENCH_DB_FILTER_COVER=control` and `use` on the same
+  immutable owner. Both prepare the distinct predicates through the DB's
+  native resolver. Only the latter reuses the selection and ordinal hints.
+  Pass a private JSON array of all document keys in key order through
+  `ANTFLY_BENCH_PASSAGE_COVER_KEYS` in both arms. Set
+  `ANTFLY_BENCH_DB_COVER_CONTROL=1` on the control only. Both arms pay
+  for normal page projection in batches of 256 before dispatch. Report
+  that time and I/O separately. This evaluates a fixed set of predicates
+  and a page-only projection in memory. Mutable data and policy changes
+  require lifecycle support before such a cover can serve live requests.
+* `ANTFLY_EXPERIMENT_INTERACTIVE_REPLAY=1` on a server with a shared
+  resource manager gives each background dense worker one bounded window
+  under foreground demand. After advancing, the worker yields its scheduler
+  slot for up to four times the work duration, capped at 50 ms. Explicit
+  drains bypass pacing and fresh notifications can accelerate dispatch.
+  Measure foreground reads, recovery reads and time to convergence together.
+  The delay is a per-worker scheduling experiment. It provides no fixed
+  device IOPS reservation. Separate processes require device-level controls.
+
+#### Matched DB precision results on December 11
+
+The v0.3.x DB benchmark at `9ecf46b0bd` (SHA-256
+`26afc908f85e5afebf4d09ac3a139afc074e99906c818198ee1394f1a59fc317`)
+ran the same eight scheduled queries through the filter, DB external vector
+loaders and page projection, twice cold and twice warm per precision. The
+companion was paused throughout each wave on the 4-vCPU, 8-GiB VM at
+300 read IOPS. Each query returned 100 distinct eligible documents with correct pages. Within a precision the ordered digests matched across
+cold, warm and both builds. The retained source had 290,936 members.
+
+| Rebuild | Top-100 overlap | Cold reads | Cold MB | Wave s | Slowest s | Warm max ms | Build s | Scratch MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 bit A | 759/800 | 12,413 | 138.64 | 41.33 | 39.55 | 90.9 | 170.1 | 516.84 |
+| 4 bits A | 778/800 | 4,881 | 124.08 | 16.30 | 16.10 | 76.6 | 184.9 | 738.57 |
+| 4 bits B | 778/800 | 4,863 | 123.48 | 16.21 | 16.02 | 79.8 | 178.6 | 738.57 |
+| 1 bit B | 759/800 | 12,416 | 138.65 | 41.42 | 39.17 | 89.1 | 169.6 | 516.84 |
+
+Every warm wave issued zero device reads. Peak process RSS including
+preparation was about 2.56 GiB for 1 bit and 2.47 GiB for 4 bits. Owner
+open plus scratch reopen took 30.41–30.62 s outside the wave. The first
+profiled request reported 554 and 145 rerank candidates respectively.
+Across precisions the changes in correct hits by query were +4, +4, +6,
+−2, +5, +6, −2 and −2. Both 4-bit runs cleared the relative gates. Both
+missed five seconds. These measurements cover the reopened scratch layout
+with payload redirection disabled. An earlier setup with sharing enabled
+failed its zero-redirect guard. Keep that setup failure outside the timed
+comparison. The scratch trees differ from the retained native layout.

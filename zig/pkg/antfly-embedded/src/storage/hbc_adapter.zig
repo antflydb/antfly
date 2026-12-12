@@ -13200,6 +13200,35 @@ pub const HBCIndex = struct {
         return self.openExperimentalPostingStoreWithSegment(authoritative);
     }
 
+    /// Linux frozen-fixture residency. Install before query threads start.
+    pub fn benchmarkPinServingMetadata(self: *HBCIndex, limit: usize) !void {
+        if (!builtin.is_test) @compileError("fixture only");
+        const gen = self.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoNativeGeneration;
+        defer gen.release();
+        const root = experimentalPostingRootState(gen) orelse return error.NoNativeGeneration;
+        if (!root.retained_segments[0].isMapped()) return error.NoMappedBase;
+        const directory = if (root.quantized_directory) |*q| q else return error.MissingQuantizedDirectory;
+        if (directory.residency != null) return error.AlreadyPinned;
+        const Budget = @typeInfo(@TypeOf(directory.residency)).optional.child;
+        directory.residency = try Budget.init(directory.alloc, directory.reader.posting_count, limit);
+        const budget = &directory.residency.?;
+        const centroids = try root.segments[0].getValue(0, .centroid_directory) orelse return error.MissingCentroids;
+        try budget.pin(0, centroids);
+        try budget.pin(1, directory.reader.data[directory.reader.index_offset..]);
+        if (budget.ranges[0] == null or budget.ranges[1] == null) return error.InsufficientMetadataBudget;
+        std.debug.print("passage_metadata_pin budget={d} resident_charge={d} centroid_bytes={d} posting_index_bytes={d}\n", .{ limit, budget.used, centroids.len, budget.ranges[1].?.len });
+    }
+
+    pub fn benchmarkPinnedBytes(self: *HBCIndex) !usize {
+        if (!builtin.is_test) @compileError("fixture only");
+        const gen = self.retainCurrentExperimentalPostingReadGeneration() orelse return error.NoNativeGeneration;
+        defer gen.release();
+        const root = experimentalPostingRootState(gen) orelse return error.NoNativeGeneration;
+        const budget = &root.quantized_directory.?.residency.?;
+        if (budget.failures != 0) return error.PinFailed;
+        return budget.used;
+    }
+
     /// Activates a previously published segment plus its committed WAL tail
     /// only when it exactly covers the caller's authoritative source sequence.
     /// Captured posting mutations leave the last committed immutable generation

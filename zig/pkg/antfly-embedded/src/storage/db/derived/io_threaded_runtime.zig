@@ -1141,6 +1141,7 @@ fn workerMain(worker: *Worker) void {
             runtime.recordError(io, worker, "begin_catch_up_session", err);
             return;
         };
+        const pace_start = if (interactiveReplay(runtime, worker, window)) platform_time.monotonicNs() else null;
         var stats = catchUpWorker(runtime, worker, window) catch |err| {
             runtime.mutex.lockUncancelable(io);
             worker.catch_up_active = false;
@@ -1321,6 +1322,15 @@ fn workerMain(worker: *Worker) void {
         }
         worker.recoverable_retry_backoff.reset();
         worker.retry_not_before_ns = 0;
+        if (pace_start) |start| {
+            if (applied_sequence_advanced and interactiveReplay(runtime, worker, window)) {
+                // Return the scheduler slot after publication. Notifications
+                // remain able to expedite a newly requested forced barrier.
+                runtime.mutex.lockUncancelable(io);
+                defer runtime.mutex.unlock(io);
+                worker.next_delay_ms = @import("replay_quantum.zig").delayMs(platform_time.monotonicNs() -| start, true, runtime.force_catch_up_sequence > worker.applied_sequence, worker.target_sequence > worker.applied_sequence and worker.notification_epoch == worker.dispatch_notification_epoch);
+            }
+        }
     }
 }
 
@@ -1646,12 +1656,16 @@ fn prepareWorkerReplayWindow(runtime: *DerivedRuntime, worker: *Worker) !WorkerR
     return window;
 }
 
-fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplayWindow) !derived_worker.CatchUpStats {
-    const policy = catch_up_policy.forIndex(worker.kind, runtime.backlog.resource_manager);
-    const interactive = worker.kind.kind == .dense_vector and !window.forced and
+fn interactiveReplay(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplayWindow) bool {
+    return worker.kind.kind == .dense_vector and !window.forced and
         runtime.backlog.resource_manager != null and
         runtime.backlog.resource_manager.?.foreground_query_sessions.load(.acquire) != 0 and
         @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_INTERACTIVE_REPLAY");
+}
+
+fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplayWindow) !derived_worker.CatchUpStats {
+    const policy = catch_up_policy.forIndex(worker.kind, runtime.backlog.resource_manager);
+    const interactive = interactiveReplay(runtime, worker, window);
     const quantum = @import("replay_quantum.zig").quantum(policy.max_chunk_bytes, window.max_windows, interactive, window.forced);
     const deferred_capture = catch_up_policy.deferSourceCapture(worker.kind, runtime.backlog.resource_manager);
     const ApplySession = struct {

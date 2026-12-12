@@ -1215,6 +1215,7 @@ pub const VerifiedReader = struct {
     projection_offsets: []usize,
     projection_verification: []std.atomic.Value(u8),
     mapped_checksum_reads: bool = false,
+    residency: if (@import("builtin").is_test) ?@import("passage_residency.zig").Budget else void = if (@import("builtin").is_test) null else {},
     benchmark_hints: if (@import("builtin").is_test) WavePostingHints else void = if (@import("builtin").is_test) .{} else {},
 
     pub fn init(alloc: Allocator, data: []const u8) !VerifiedReader {
@@ -1238,6 +1239,7 @@ pub const VerifiedReader = struct {
     }
 
     pub fn deinit(self: *VerifiedReader) void {
+        if (@import("builtin").is_test) if (self.residency) |*budget| budget.deinit(self.alloc);
         self.alloc.free(self.verification);
         self.alloc.free(self.projection_offsets);
         self.alloc.free(self.projection_verification);
@@ -1448,6 +1450,9 @@ pub const VerifiedReader = struct {
             plane.verification = states;
         }
         if (state != valid) self.verification[index].store(valid, .release);
+        if (@import("builtin").is_test and state == valid) if (self.residency) |*budget| {
+            try budget.pin(index + 2, try self.reader.entryBytes(index));
+        };
         return view;
     }
 };

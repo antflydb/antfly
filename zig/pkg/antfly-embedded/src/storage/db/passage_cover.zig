@@ -18,8 +18,10 @@
 const std = @import("std");
 pub const Cover = struct {
     owner: *const anyopaque,
+    generation: ?*const anyopaque = null,
     rows: std.StringHashMapUnmanaged([]const u8) = .empty,
     payload_bytes: usize = 0,
+    served: std.atomic.Value(usize) = .init(0),
     pub fn add(self: *Cover, a: std.mem.Allocator, key: []const u8, projected: []const u8) !void {
         const slot = try self.rows.getOrPut(a, key);
         if (slot.found_existing) return error.DuplicateCoverKey;
@@ -35,6 +37,7 @@ pub const Cover = struct {
             a.free(out);
         }
         for (keys, out) |key, *slot| slot.* = try a.dupe(u8, self.rows.get(key) orelse return error.MissingCoverKey);
+        _ = @constCast(&self.served).fetchAdd(keys.len, .monotonic);
         return out;
     }
 };
