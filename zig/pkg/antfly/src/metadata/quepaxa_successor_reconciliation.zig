@@ -19,7 +19,6 @@ const auth = @import("../api/internal_service_auth.zig");
 const control = @import("../replication/quepaxa_successor_control.zig");
 const authority = @import("../system_catalog/setting_authority.zig");
 const successor = @import("quepaxa_successor_plan.zig");
-const store_manager = @import("table_manager.zig");
 const jobs = @import("job_state.zig");
 const http = @import("../common/http/mod.zig");
 const time = @import("antfly_platform").time;
@@ -188,7 +187,6 @@ pub const Reconciler = struct {
         }
         if (try group.store.quepaxaSuccessorActiveCut(cut.group, plan.group, plan.predecessor_epoch) != null) return;
         const table = (try group.store.getTable(a, cut.group, plan.table_id)) orelse return;
-        const stores = try group.store.listStores(a, cut.group);
         const path = try std.fmt.allocPrint(a, "/internal/v1/groups/{d}/tables/{s}{s}", .{
             plan.group,
             try @import("http_client.zig").percentEncodePathComponent(a, table.name),
@@ -206,7 +204,7 @@ pub const Reconciler = struct {
         // in-flight retry can only help finish that plan after a handoff.
         _ = try group.readWorkCut(work);
         const sealed = for (plan.predecessor) |member| {
-            const endpoint = endpointFor(stores, member) orelse continue;
+            const endpoint = (try endpointFor(a, group.store, cut.group, member)) orelse continue;
             const ready = (try client.attempt(successor.ReadyCut, a, endpoint, path, request)) orelse continue;
             if (!std.meta.eql(try successor.ReadyCut.init(plan, ready.cut), ready)) return error.InvalidSuccessorReadiness;
             break .{ .ready = ready, .donor = member.node_id };
@@ -224,7 +222,7 @@ pub const Reconciler = struct {
                     if (std.meta.eql(old, member)) break true;
                 } else false;
                 if (was_voter != retained) continue;
-                const endpoint = endpointFor(stores, member) orelse continue;
+                const endpoint = (try endpointFor(a, group.store, cut.group, member)) orelse continue;
                 const receipt = (try client.attempt(successor.ReadyReceipt, a, endpoint, path, request)) orelse continue;
                 try receipt.verify(sealed.ready, member);
                 receipts[count] = receipt;
@@ -255,13 +253,11 @@ pub const Reconciler = struct {
     }
 };
 
-fn endpointFor(stores: []const store_manager.StoreRecord, member: @import("initial_placement.zig").Genesis.Member) ?[]const u8 {
-    for (stores) |store| {
-        if (store.store_id != member.store_id or store.node_id != member.node_id or
-            store.replica_root_incarnation != member.root_incarnation or
-            !std.meta.eql(store.replica_root_public_key, member.root_public_key) or
-            !store.live or store.drain_requested or store.api_url.len == 0) continue;
-        return store.api_url;
-    }
-    return null;
+fn endpointFor(arena: std.mem.Allocator, store: anytype, group: u64, member: @import("initial_placement.zig").Genesis.Member) !?[]const u8 {
+    const header = (try store.readStore(arena, group, member.store_id, false)) orelse return null;
+    if (header.store_id != member.store_id or header.node_id != member.node_id or
+        header.replica_root_incarnation != member.root_incarnation or
+        !std.meta.eql(header.replica_root_public_key, member.root_public_key) or
+        !header.live or header.drain_requested or header.api_url.len == 0) return null;
+    return header.api_url;
 }

@@ -67,8 +67,7 @@ pub const Reconciler = struct {
         const table = record.table_contract.table_id;
         if (source.genesis.table_id != table or source.genesis.members.len != 3) return;
 
-        const registered = try group.store.listStores(a, cut.group);
-        const source_voters = activeVoters(source.genesis, registered);
+        const source_voters = try activeVoters(a, group.store, cut.group, source.genesis);
         if (countVoters(source_voters) < 2) return;
         const observation = (try observeSource(client, source_voters, record)) orelse return;
         const status = observation.value.status;
@@ -83,7 +82,7 @@ pub const Reconciler = struct {
             const destination = (try admittedAssignment(a, group.store, cut.group, record.destination_group_id, reservation, intents)) orelse return;
             if (destination.genesis.table_id != table or destination.genesis.members.len != 3 or
                 !std.meta.eql(destination.genesis.split_reservation, @as(?placement.SplitReservation, reservation))) return;
-            const voters = activeVoters(destination.genesis, registered);
+            const voters = try activeVoters(a, group.store, cut.group, destination.genesis);
             if (countVoters(voters) < 2) return;
             break :voters voters;
         } else @as([3]?Voter, @splat(null));
@@ -212,7 +211,7 @@ fn MedianLookup(comptime Group: type) type {
                 return null;
             }
             if (source.genesis.members.len != 3) return null;
-            const voters = activeVoters(source.genesis, snapshot.stores);
+            const voters = try activeVoters(arena.allocator(), self.group.store, metadata_group, source.genesis);
             if (source.source_epoch != null and !try readinessQuorum(self.client, group_id, voters, source.readiness(self.cut))) return null;
             for (voters) |candidate| {
                 const voter = candidate orelse continue;
@@ -263,16 +262,14 @@ fn admittedAssignment(a: std.mem.Allocator, store: anytype, group: u64, shard: u
     return null;
 }
 
-fn activeVoters(genesis: placement.Genesis, registered: []const stores.StoreRecord) [3]?Voter {
+fn activeVoters(arena: std.mem.Allocator, store: anytype, group: u64, genesis: placement.Genesis) ![3]?Voter {
     var result: [3]?Voter = @splat(null);
     for (genesis.members, &result) |member, *voter| {
-        for (registered) |store| {
-            if (store.store_id != member.store_id) continue;
-            if (store.node_id == member.node_id and store.replica_root_incarnation == member.root_incarnation and
-                std.mem.eql(u8, &store.replica_root_public_key, &member.root_public_key) and store.api_url.len != 0)
-                voter.* = .{ .member = member, .endpoint = store.api_url };
-            break;
-        }
+        const header = (try store.readStore(arena, group, member.store_id, false)) orelse continue;
+        if (header.store_id == member.store_id and header.node_id == member.node_id and
+            header.replica_root_incarnation == member.root_incarnation and
+            std.mem.eql(u8, &header.replica_root_public_key, &member.root_public_key) and header.api_url.len != 0)
+            voter.* = .{ .member = member, .endpoint = header.api_url };
     }
     return result;
 }
