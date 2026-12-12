@@ -302,6 +302,24 @@ pub const ApplyRwLock = struct {
         std.debug.assert(readers != 0 and readers < writer_bit - 1);
     }
 
+    /// Capture after a successful shared acquisition. The timestamp travels
+    /// with the lease, so concurrent readers and task migration need no TLS.
+    pub fn sharedTraceStart(self: *const @This()) u64 {
+        return if (self.trace_id == 0) 0 else platform_time.monotonicNs();
+    }
+
+    pub fn unlockSharedTraced(self: *@This(), started: u64, comptime site: std.builtin.SourceLocation) void {
+        const id = self.trace_id;
+        const end = if (id == 0) 0 else platform_time.monotonicNs();
+        self.unlockShared();
+        // Emit outside the fence. Never dereference the owner after release.
+        if (end -| started >= std.time.ns_per_ms) {
+            std.log.info("antfly_stall_reader lock={d} operation={s} line={d} start_ns={d} end_ns={d}", .{
+                id, site.fn_name, site.line, started, end,
+            });
+        }
+    }
+
     pub fn unlockShared(self: *@This()) void {
         const previous = self.state.fetchSub(1, .release);
         std.debug.assert(previous & ~writer_bit != 0);

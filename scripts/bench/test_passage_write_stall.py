@@ -76,6 +76,21 @@ class ReplacementTest(unittest.TestCase):
 
 
 class LatencyBudgetTest(unittest.TestCase):
+    def test_reader_overlap_uses_lock_and_interval_even_if_logged_late(self):
+        lines = [
+            "antfly_stall_reader lock=2 operation=early start_ns=1 end_ns=5",
+            "antfly_stall_apply event=queued lock=2 batch=12 at_ns=5",
+            "antfly_stall_apply event=acquired lock=2 batch=12 at_ns=620",
+            "antfly_stall_reader lock=2 operation=flush start_ns=1 end_ns=619",
+            "antfly_stall_reader lock=3 operation=unrelated start_ns=3 end_ns=619",
+            "antfly_stall_reader lock=2 operation=after start_ns=620 end_ns=680",
+            "antfly_stall_reader lock=2 operation=broken start_ns=info: end_ns=12",
+        ]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "server.log"
+            path.write_text("\n".join(lines))
+            self.assertEqual(write_trace(path, 12), lines[1:4])
+
     def test_apply_wait_includes_prior_holder_and_exact_capacity_wake(self):
         lines = [
             "antfly_stall_apply event=acquired lock=2 batch=70 operation=derived_worker",

@@ -864,6 +864,7 @@ const PlatformTextMergeRuntime = struct {
             self.mutex.unlock(io);
 
             if (!apply_owned) lockApplyShared(self.apply_mutex);
+            const admission_started = if (apply_owned) 0 else self.apply_mutex.sharedTraceStart();
             const stats_snapshot = self.index_manager.textMergeStatsSnapshot();
             const active_segments = self.index_manager.textActiveSegmentCountSnapshot(index_name);
             // Quarantine is exceptional, so keep the common admission path to
@@ -874,7 +875,7 @@ const PlatformTextMergeRuntime = struct {
                 quarantineBlocks(self.index_manager.textMergeStatsSnapshotForIndex(index_name))
             else
                 false;
-            if (!apply_owned) self.apply_mutex.unlockShared();
+            if (!apply_owned) self.apply_mutex.unlockSharedTraced(admission_started, @src());
 
             self.mutex.lockUncancelable(io);
             if (self.admission_closed) {
@@ -989,12 +990,13 @@ const PlatformTextMergeRuntime = struct {
                     if (delay_ms != 0) try io.sleep(.fromMilliseconds(@intCast(delay_ms)), .awake);
                 }
                 lockApplyShared(self.apply_mutex);
+                const shared_started = self.apply_mutex.sharedTraceStart();
                 const segments_after = self.index_manager.textActiveSegmentCountSnapshot(index_name);
                 const heap_after = if (!request_bytes_admissible)
                     self.index_manager.textMergeStatsSnapshot().pending_heap_bytes
                 else
                     stats_snapshot.pending_heap_bytes;
-                self.apply_mutex.unlockShared();
+                self.apply_mutex.unlockSharedTraced(shared_started, @src());
                 // A manual owner has no worker to make progress during a
                 // sleep. Credit only a reduction in a blocked dimension, not
                 // stale tasks or merges for an unrelated index. One slow but
@@ -1142,7 +1144,8 @@ const PlatformTextMergeRuntime = struct {
 
     pub fn stats(self: *TextMergeRuntime) types.TextMergeStats {
         lockApplyShared(self.apply_mutex);
-        defer self.apply_mutex.unlockShared();
+        const shared_started = self.apply_mutex.sharedTraceStart();
+        defer self.apply_mutex.unlockSharedTraced(shared_started, @src());
         return self.statsAssumeApplyLockHeld();
     }
 
@@ -1181,16 +1184,18 @@ const PlatformTextMergeRuntime = struct {
 
     fn backpressureNeeded(self: *TextMergeRuntime) bool {
         lockApplyShared(self.apply_mutex);
+        const shared_started = self.apply_mutex.sharedTraceStart();
         const stats_snapshot = self.index_manager.textMergeStatsSnapshot();
-        self.apply_mutex.unlockShared();
+        self.apply_mutex.unlockSharedTraced(shared_started, @src());
         return (self.config.max_pending_segments > 0 and stats_snapshot.pending_segments > self.config.max_pending_segments) or
             (self.config.max_pending_bytes > 0 and stats_snapshot.pending_heap_bytes > self.config.max_pending_bytes);
     }
 
     fn backpressureDrained(self: *TextMergeRuntime) bool {
         lockApplyShared(self.apply_mutex);
+        const shared_started = self.apply_mutex.sharedTraceStart();
         const stats_snapshot = self.index_manager.textMergeStatsSnapshot();
-        self.apply_mutex.unlockShared();
+        self.apply_mutex.unlockSharedTraced(shared_started, @src());
         const segment_low = @min(self.config.resume_pending_segments, self.config.max_pending_segments);
         const bytes_low = self.config.max_pending_bytes / 2;
         return (self.config.max_pending_segments == 0 or stats_snapshot.pending_segments <= segment_low) and
@@ -1199,8 +1204,9 @@ const PlatformTextMergeRuntime = struct {
 
     fn backpressureBlockedByQuarantine(self: *TextMergeRuntime) bool {
         lockApplyShared(self.apply_mutex);
+        const shared_started = self.apply_mutex.sharedTraceStart();
         const stats_snapshot = self.index_manager.textMergeStatsSnapshot();
-        self.apply_mutex.unlockShared();
+        self.apply_mutex.unlockSharedTraced(shared_started, @src());
         return quarantineBlocks(stats_snapshot);
     }
 };

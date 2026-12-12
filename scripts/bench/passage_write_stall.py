@@ -77,6 +77,9 @@ def write_trace(path, batch):
     pending_holders = {}
     active_apply = {}
     waiting_apply = set()
+    shared_intervals = []
+    queued_at = {}
+    waits = []
     waiting_capacity = set()
     trace = []
     batch = str(batch)
@@ -88,10 +91,31 @@ def write_trace(path, batch):
             line = line.rstrip()
             ours = fields.get("batch") == batch
             include = ours
+            if "antfly_stall_reader " in line:
+                # Release logging happens after wakeup, possibly after the
+                # queued writer logged acquisition. Join by monotonic time.
+                try:
+                    start = int(fields["start_ns"])
+                    end = int(fields["end_ns"])
+                    if start < end:
+                        shared_intervals.append((fields["lock"], start, end, line))
+                except (KeyError, ValueError):
+                    pass  # Incomplete or interleaved diagnostic line.
+                continue
             if "antfly_stall_apply " in line:
                 lock, event = fields.get("lock"), fields.get("event")
                 if lock is None or event is None:
                     continue
+                if ours:
+                    timestamp = fields.get("at_ns", "")
+                    if event == "queued":
+                        queued_at[lock] = (
+                            int(timestamp) if timestamp.isdecimal() else None
+                        )
+                    elif event in ("acquired", "abandoned"):
+                        start = queued_at.pop(lock, None)
+                        if start is not None and timestamp.isdecimal():
+                            waits.append((lock, start, int(timestamp)))
                 if ours and event == "queued":
                     waiting_apply.add(lock)
                     if lock in active_apply:
@@ -132,6 +156,12 @@ def write_trace(path, batch):
                     waiting_capacity.remove(wake)
             if include:
                 trace.append(line)
+    for lock, start, end, line in shared_intervals:
+        if any(
+            lock == key and max(start, queued) < min(end, done)
+            for key, queued, done in waits
+        ):
+            trace.append(line)
     return trace
 
 

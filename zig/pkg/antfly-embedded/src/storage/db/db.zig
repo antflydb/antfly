@@ -58996,7 +58996,8 @@ fn elideLocalLeannVectorsAsyncFallible(ctx: *AsyncContext) !void {
     while (true) {
         {
             try lockApplySharedForPortableRuntimeAsync(ctx);
-            defer ctx.apply_mutex.unlockShared();
+            const shared_started = ctx.apply_mutex.sharedTraceStart();
+            defer ctx.apply_mutex.unlockSharedTraced(shared_started, @src());
             if (!ctx.index_manager.localLeannElisionPending()) return;
         }
         {
@@ -59021,7 +59022,8 @@ fn elideLocalLeannVectorsContextFallible(ctx: *const BatchExecutionContext) !voi
         {
             try enforcePortableRuntimeGateOptional(ctx.portable_runtime_activation_pending);
             ctx.apply_mutex.lockShared();
-            defer ctx.apply_mutex.unlockShared();
+            const shared_started = ctx.apply_mutex.sharedTraceStart();
+            defer ctx.apply_mutex.unlockSharedTraced(shared_started, @src());
             try enforcePortableRuntimeGateOptional(ctx.portable_runtime_activation_pending);
             if (!ctx.index_manager.localLeannElisionPending()) return;
         }
@@ -59491,7 +59493,8 @@ fn finishDenseCatchUpSessionTrackedAndFinalize(ctx: *AsyncContext, index_name: [
             _ = finishDenseCatchUpSessionTrackingOnly(ctx, index_name);
             return err;
         };
-        defer ctx.apply_mutex.unlockShared();
+        const shared_started = ctx.apply_mutex.sharedTraceStart();
+        defer ctx.apply_mutex.unlockSharedTraced(shared_started, @src());
         var session_lock = lockAtomicWithBackoffProfiled(&ctx.dense_admission.mutex, &ctx.stats.dense_finish_mutex);
         finished = finishDenseCatchUpSessionLocked(ctx, index_name);
         const claimed = finished and tryClaimOrRequestDenseProjectionFinalizationLocked(ctx);
@@ -59512,7 +59515,8 @@ fn finishExternalDenseBulkSessionTrackedAndFinalize(ctx: *AsyncContext) !bool {
             _ = finishExternalDenseBulkSessionTrackingOnly(ctx);
             return err;
         };
-        defer ctx.apply_mutex.unlockShared();
+        const shared_started = ctx.apply_mutex.sharedTraceStart();
+        defer ctx.apply_mutex.unlockSharedTraced(shared_started, @src());
         var session_lock = lockAtomicWithBackoffProfiled(&ctx.dense_admission.mutex, &ctx.stats.dense_finish_mutex);
         finished = finishExternalDenseBulkSessionLocked(ctx);
         const claimed = finished and tryClaimOrRequestDenseProjectionFinalizationLocked(ctx);
@@ -65895,7 +65899,8 @@ fn beginDerivedCatchUpSessionAsync(
     // the lock is not held across index startup or any blocking replay work.
     {
         try lockApplySharedForPortableRuntimeAsync(ctx);
-        defer ctx.apply_mutex.unlockShared();
+        const shared_started = ctx.apply_mutex.sharedTraceStart();
+        defer ctx.apply_mutex.unlockSharedTraced(shared_started, @src());
         try beginDenseCatchUpSessionTracked(ctx, index_ref.name);
     }
     errdefer finishDenseCatchUpSessionTrackedBestEffort(ctx, index_ref.name);
@@ -67477,7 +67482,8 @@ fn nativeProjectionMaintenanceRound(ctx: *AsyncContext) !bool {
             if (checkpoint.status == .rebuilding) {
                 {
                     ctx.apply_mutex.lockShared();
-                    defer ctx.apply_mutex.unlockShared();
+                    const shared_started = ctx.apply_mutex.sharedTraceStart();
+                    defer ctx.apply_mutex.unlockSharedTraced(shared_started, @src());
                     if (!try finalizeCoveredDenseProjectionCheckpointClaimed(ctx, entry.config.name, sequence)) continue;
                 }
                 clearPendingDenseProjectionFinalization(ctx, entry.config.name);
@@ -67497,7 +67503,8 @@ fn nativeProjectionMaintenanceRound(ctx: *AsyncContext) !bool {
 
 fn finalizeCoveredDenseProjectionCheckpointsIfIdle(ctx: *AsyncContext) !bool {
     try lockApplySharedForPortableRuntimeAsync(ctx);
-    defer ctx.apply_mutex.unlockShared();
+    const shared_started = ctx.apply_mutex.sharedTraceStart();
+    defer ctx.apply_mutex.unlockSharedTraced(shared_started, @src());
 
     var session_lock = lockAtomicWithBackoffProfiled(&ctx.dense_admission.mutex, &ctx.stats.dense_finish_mutex);
     const claimed = tryClaimDenseProjectionFinalizationLocked(ctx);
@@ -67581,7 +67588,8 @@ fn flushFinishedDenseAppliedSequenceLocked(
     // backend underneath this durability boundary.
     const save_ns = blk: {
         try lockApplySharedForPortableRuntimeAsync(ctx);
-        defer ctx.apply_mutex.unlockShared();
+        const shared_started = ctx.apply_mutex.sharedTraceStart();
+        defer ctx.apply_mutex.unlockSharedTraced(shared_started, @src());
         const raw_update = [_]apply_state.AppliedSequenceUpdate{.{
             .index_name = pending.owned_name,
             .sequence = pending.sequence,
@@ -67681,7 +67689,8 @@ fn flushPendingAppliedSequencesLocked(
     // replacement and teardown require the exclusive lease.
     const save_ns = blk: {
         try lockApplySharedForPortableRuntimeAsync(ctx);
-        defer ctx.apply_mutex.unlockShared();
+        const shared_started = ctx.apply_mutex.sharedTraceStart();
+        defer ctx.apply_mutex.unlockSharedTraced(shared_started, @src());
         var generic_updates = std.ArrayListUnmanaged(apply_state.AppliedSequenceUpdate).empty;
         defer generic_updates.deinit(ctx.alloc);
         try generic_updates.ensureTotalCapacity(ctx.alloc, enriched_updates.len);
