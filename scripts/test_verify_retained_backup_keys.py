@@ -260,6 +260,132 @@ def test_exhaustive_native_repository_audit_requires_every_retained_member(
         assert result["copies"][1]["status"] == "requires_key"
 
 
+@pytest.mark.parametrize(
+    ("scenario", "exit_code", "reason"),
+    [
+        ("complete", 0, None),
+        ("historical", 1, None),
+        ("omitted", 2, "incomplete_directory_envelopes"),
+        ("missing_enrolled", 2, "incomplete_directory_envelopes"),
+        ("duplicate", 2, "incomplete_directory_envelopes"),
+        ("changed", 2, "directory_envelope_contents_changed"),
+        ("new_envelope", 2, "directory_envelope_contents_changed"),
+        ("bad_digest", 2, "unverified_directory_envelope"),
+        ("symlink", 2, "invalid_directory_envelope_layout"),
+        ("empty", 2, "empty_directory_envelope_root"),
+        ("aliased_entry", 2, "unexpected_directory_envelope_path"),
+    ],
+)
+def test_directory_envelope_coverage(
+    tmp_path, monkeypatch, capsys, scenario, exit_code, reason
+):
+    root = tmp_path / "replica"
+    group = root / "group-1"
+    primary = group / "table-db"
+    journal = primary / "change_journal"
+    journal.mkdir(parents=True)
+    (group / "table-directory-key.enrolled").touch()
+    first = primary / "directory.key"
+    second = journal / "directory.key"
+    first.write_bytes(b"encrypted primary")
+    second.write_bytes(b"encrypted journal")
+    ring = tmp_path / "keyring"
+    ring.touch()
+    entries = [
+        {
+            "ref": ref,
+            "format": "directory_key",
+            "path": str(path.relative_to(tmp_path)),
+            "owner": ref,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }
+        for ref, path in (("primary", first), ("journal", second))
+    ]
+    if scenario == "omitted":
+        entries.pop()
+    if scenario == "missing_enrolled":
+        entries.pop()
+        second.unlink()
+    if scenario == "duplicate":
+        entries.append({**entries[1], "ref": "journal-duplicate"})
+    if scenario == "bad_digest":
+        entries[1]["sha256"] = "0" * 64
+    if scenario == "symlink":
+        (group / "follow").symlink_to(tmp_path, target_is_directory=True)
+    if scenario == "empty":
+        root = tmp_path / "wrong-root"
+        root.mkdir()
+    if scenario == "aliased_entry":
+        other = tmp_path / "elsewhere"
+        (other / "deep").mkdir(parents=True)
+        # The copy's spelling normalizes to the actual journal entry but
+        # resolving through a symlink and .. reads a different physical file.
+        alias_outside = tmp_path / "alias"
+        alias_outside.symlink_to(other / "deep", target_is_directory=True)
+        entries[1]["path"] = str(
+            tmp_path
+            / "alias"
+            / ".."
+            / root.name
+            / "group-1"
+            / "table-db"
+            / "change_journal"
+            / "directory.key"
+        )
+        alternate = other / "replica" / "group-1" / "table-db" / "change_journal"
+        alternate.mkdir(parents=True)
+        (alternate / "directory.key").write_bytes(second.read_bytes())
+
+    def verify_envelope(command, **_):
+        requested = Path(command[3])
+        digest = hashlib.sha256(requested.read_bytes()).hexdigest()
+        if requested == first and scenario == "changed":
+            first.write_bytes(b"replacement envelope")
+        if requested == first and scenario == "new_envelope":
+            (group / "directory.key").write_bytes(b"unlisted during audit")
+        report = {
+            "format": "directory_key",
+            "sha256": digest,
+            "store_id": "12" * 16,
+            "wrapping_key_id": "old" if requested == second else "successor",
+        }
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps(dict(version=1, copies=entries)))
+    monkeypatch.setattr(retention.subprocess, "run", verify_envelope)
+    assert (
+        retention.main(
+            [
+                str(inventory),
+                "--directory-keyring",
+                str(ring),
+                "--retiring-key",
+                "old" if scenario == "historical" else "retired",
+                "--directory-envelope-root",
+                str(root),
+            ]
+        )
+        == exit_code
+    )
+    report = json.loads(capsys.readouterr().out)
+    (coverage,) = report["directory_envelope_coverage"]
+    if reason is None:
+        assert coverage["status"] == "verified"
+        assert coverage["envelope_count"] == 2
+    else:
+        assert coverage["status"] == "unverified"
+        assert coverage["reason"] == reason
+    if scenario == "omitted":
+        assert coverage["unlisted_envelopes"] == [
+            "group-1/table-db/change_journal/directory.key"
+        ]
+    if scenario == "missing_enrolled":
+        assert coverage["missing_enrollment_envelopes"] == [
+            "group-1/table-db/change_journal/directory.key"
+        ]
+
+
 @pytest.mark.parametrize("failure", ["signature", "digest", "replacement"])
 def test_native_backup_audit_rejects_incomplete_or_changed_evidence(
     native_inventory, monkeypatch, capsys, failure

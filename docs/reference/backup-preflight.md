@@ -182,6 +182,31 @@ from matching keys and ciphers. Empty repository publication locks
 are permitted. An omitted member, unexpected file type, or change to
 the repository inventory during verification returns exit 2.
 
+For directory-backed replica storage, use a stopped replica or an
+immutable volume snapshot. Pass its physical path with
+`--directory-envelope-root`. Repeat the flag for each directory tree
+in scope. Include exactly one `directory_key` entry with the trusted
+owner and SHA-256 for every `directory.key` in the tree. Supply the
+keyring that can authenticate each envelope, or use named recovery
+profiles when the journal, projection, table, and retained copies use
+different keyrings.
+
+The `directory_envelope_coverage` report records stable enrollment
+coverage separately from retirement matches. A QuePaxa table enrollment
+marker requires both the primary and change-journal envelopes. An empty
+tree, a symlink, an omitted or duplicate envelope, or a change during
+the audit makes coverage unverified. Exit 1 identifies a verified
+historical key dependency when coverage is complete. Exit 2 identifies
+incomplete or unverified coverage. Include backup copies and other
+wrapped formats in the same inventory using their respective formats.
+
+```sh
+python3 scripts/verify_retained_backup_keys.py retention.json \
+  --retiring-key old-table-key --keyring-profiles /run/keys/profiles.json \
+  --directory-envelope-root /mnt/recovery/voter-4 \
+  --directory-envelope-root /mnt/recovery/voter-5
+```
+
 To audit copies across repository rotations, set `recovery_profile` on each
 copy that needs its own credentials. Keep `signature_set` in the inventory and
 put `policy`, `catalog_keyring` and `shard_keyring` in the named profile in

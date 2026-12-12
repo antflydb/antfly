@@ -3836,19 +3836,102 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 process.wait(timeout=10)
             (restored_group,) = restored_topology[1]
             replacement_store_ids = set()
+            retirement_copies = []
+            retirement_roots = [archived.resolve()]
+
+            def record_directory_key(ref, path, owner, profile, digest):
+                retirement_copies.append(
+                    {
+                        "ref": ref,
+                        "format": "directory_key",
+                        "path": str((path / "directory.key").resolve()),
+                        "owner": owner,
+                        "recovery_profile": profile,
+                        "sha256": digest,
+                    }
+                )
+
+            record_directory_key(
+                "retained-primary",
+                archived,
+                archive_owner,
+                "historical",
+                hashlib.sha256(archived_envelope).hexdigest(),
+            )
             for node in range(4, 7):
                 root = cluster.root / f"data-{node}-replicas"
                 identity = (root / "root_identity.checkpoint").read_bytes()
-                for path, directory_owner in table_stores(
-                    root, restored_group, identity
-                ):
+                stores = table_stores(root, restored_group, identity)
+                retirement_roots.append(stores[0][0].resolve())
+                for path, directory_owner in stores:
                     receipt = verify_key(
                         path, directory_owner, next_primary_ring, "table-next"
                     )
                     verify_key(path, directory_owner, primary_ring, None)
                     replacement_store_ids.add(receipt["store_id"])
+                    record_directory_key(
+                        f"voter-{node}-{path.name}",
+                        path,
+                        directory_owner,
+                        "successor",
+                        receipt["sha256"],
+                    )
             assert len(original_store_ids) == len(replacement_store_ids) == 6
             assert original_store_ids.isdisjoint(replacement_store_ids)
+            if replace_live:
+                inventory = tmp_path / "directory-retention.json"
+                profiles = tmp_path / "directory-recovery-profiles.json"
+                profiles.write_text(
+                    json.dumps(
+                        {
+                            "historical": {"keyring": str(primary_ring)},
+                            "successor": {"keyring": str(next_primary_ring)},
+                        }
+                    )
+                )
+                command = [
+                    sys.executable,
+                    "-B",
+                    REPO_ROOT.parent / "scripts" / "verify_retained_backup_keys.py",
+                    inventory,
+                    "--antfly",
+                    binary,
+                    "--retiring-key",
+                    "journal",
+                    "--keyring-profiles",
+                    profiles,
+                ]
+                for root in retirement_roots:
+                    command.extend(("--directory-envelope-root", root))
+
+                def audit(copies, expected_exit):
+                    inventory.write_text(json.dumps({"version": 1, "copies": copies}))
+                    result = subprocess.run(command, capture_output=True, timeout=30)
+                    assert result.returncode == expected_exit, (
+                        result.returncode,
+                        result.stdout,
+                        result.stderr,
+                    )
+                    return json.loads(result.stdout)
+
+                report = audit(retirement_copies, 1)
+                assert {
+                    entry["ref"]
+                    for entry in report["copies"]
+                    if entry["status"] == "requires_key"
+                } == {"retained-primary"}
+                assert [
+                    (root["status"], root["envelope_count"])
+                    for root in report["directory_envelope_coverage"]
+                ] == [("verified", 1), *[("verified", 2)] * 3]
+                report = audit(retirement_copies[1:], 2)
+                assert report["directory_envelope_coverage"][0][
+                    "unlisted_envelopes"
+                ] == ["directory.key"]
+                report = audit(retirement_copies[:-1], 2)
+                assert report["directory_envelope_coverage"][-1][
+                    "unlisted_envelopes"
+                ] == ["change_journal/directory.key"]
             for index in range(3):
                 cluster.restart_crashed_node(metadata=False, index=index)
             for api_url in cluster.data_api_urls:

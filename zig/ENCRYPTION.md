@@ -4457,6 +4457,17 @@ all three data voters with only the successor key mounted. The retained
 native backup still required the historical key.
 [QuePaxa rotation drill](e2e/antfly/test_backup_restore.py)
 
+The retirement audit can require a complete `directory.key` inventory
+for each stopped replica tree or immutable copy. Supply the trusted
+owner and digest for each envelope, including the table primary and
+change journal. Record historical backups and other wrapped formats
+in the same audit using their own inventory entries. The stripped macOS
+arm64 CLI `c2935ef189f2` authenticated six successor envelopes and the
+retained historical primary envelope in each QuePaxa rotation drill.
+The audit found the historical key dependency and rejected inventories
+that omitted the retained primary or a successor change journal.
+[Directory envelope coverage](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
+
 #### Migrating a plaintext Raft table to QuePaxa by backup and restore
 
 Provision fresh QuePaxa replicas with the keyrings and scope above.

@@ -19,6 +19,7 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import stat
 import subprocess
@@ -1699,6 +1700,110 @@ def reconcile_native_repositories(
     return coverage
 
 
+def directory_envelope_members(root):
+    """Snapshot physical directories, envelopes, and QuePaxa enrollment markers."""
+    if root.resolve(strict=True) != root:
+        raise ValueError("expected a physical directory envelope root")
+    directories = [root]
+    generations = {}
+    envelopes = set()
+    required = set()
+    while directories:
+        directory = directories.pop()
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("expected a physical directory")
+        generations[directory] = file_generation(info)
+        with os.scandir(directory) as members:
+            for item in members:
+                member = directory / item.name
+                if item.name in ("directory.key", "table-directory-key.enrolled"):
+                    info = item.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode):
+                        raise ValueError(
+                            "expected a physical envelope or enrollment marker"
+                        )
+                    generations[member] = file_generation(info)
+                    if item.name == "directory.key":
+                        envelopes.add(member)
+                    else:
+                        primary = directory / "table-db"
+                        required.update(
+                            (
+                                primary / "directory.key",
+                                primary / "change_journal" / "directory.key",
+                            )
+                        )
+                elif item.is_dir(follow_symlinks=False):
+                    directories.append(member)
+                elif not item.is_file(follow_symlinks=False):
+                    raise ValueError("unexpected directory envelope root member")
+    return envelopes, required, generations
+
+
+def reconcile_directory_envelopes(snapshots, copies, results, inventory_dir):
+    declared = {}
+    for copy, result in zip(copies, results, strict=True):
+        if copy["format"] == "directory_key" and "disposition" not in copy:
+            source = inventory_dir / copy["path"]
+            path = Path(os.path.abspath(source))
+            declared.setdefault(path, []).append((source, result))
+    coverage = []
+    for root, snapshot in snapshots.items():
+        report = {"path": str(root)}
+        coverage.append(report)
+        if snapshot is None:
+            report.update(
+                status="unverified", reason="invalid_directory_envelope_layout"
+            )
+            continue
+        try:
+            stable = directory_envelope_members(root) == snapshot
+        except (OSError, ValueError, RuntimeError):
+            stable = False
+        if not stable:
+            report.update(
+                status="unverified", reason="directory_envelope_contents_changed"
+            )
+            continue
+        envelopes, required, _ = snapshot
+        report["envelope_count"] = len(envelopes)
+        listed = {path for path in declared if path.is_relative_to(root)}
+        duplicates = {path for path in listed if len(declared[path]) != 1}
+        differences = {
+            "unlisted_envelopes": envelopes - listed,
+            "missing_envelopes": listed - envelopes,
+            "duplicate_envelopes": duplicates,
+            "missing_enrollment_envelopes": required - envelopes,
+        }
+        if any(differences.values()):
+            report.update(status="unverified", reason="incomplete_directory_envelopes")
+            report.update(
+                (field, sorted(str(path.relative_to(root)) for path in paths))
+                for field, paths in differences.items()
+                if paths
+            )
+        elif not envelopes:
+            report.update(status="unverified", reason="empty_directory_envelope_root")
+        elif any(declared[path][0][1]["status"] == "unverified" for path in envelopes):
+            report.update(status="unverified", reason="unverified_directory_envelope")
+        else:
+            try:
+                exact_paths = all(
+                    declared[path][0][0].resolve(strict=True) == path
+                    for path in envelopes
+                )
+            except (OSError, ValueError, RuntimeError):
+                exact_paths = False
+            if exact_paths:
+                report["status"] = "verified"
+            else:
+                report.update(
+                    status="unverified", reason="unexpected_directory_envelope_path"
+                )
+    return coverage
+
+
 def reconcile_index_control_members(copies, results):
     linked = {}
     for copy, result in zip(copies, results, strict=True):
@@ -1865,6 +1970,13 @@ def main(argv=None):
         action="store_true",
         help="require evidence for every manifest and blob in each listed local repository",
     )
+    parser.add_argument(
+        "--directory-envelope-root",
+        type=Path,
+        action="append",
+        default=[],
+        help="require evidence for every directory.key in a stopped or immutable root",
+    )
     args = parser.parse_args(argv)
     if any(
         limit is not None and limit <= 0
@@ -1897,6 +2009,14 @@ def main(argv=None):
                 repository_snapshots[root] = native_repository_members(root)
             except (OSError, ValueError):
                 repository_snapshots[root] = None
+    directory_snapshots = {}
+    for root in dict.fromkeys(
+        Path(os.path.abspath(path)) for path in args.directory_envelope_root
+    ):
+        try:
+            directory_snapshots[root] = directory_envelope_members(root)
+        except (OSError, ValueError, RuntimeError):
+            directory_snapshots[root] = None
     records_path = args.destruction_records
     args.destruction_records = {}
     if records_path is not None:
@@ -1972,6 +2092,13 @@ def main(argv=None):
             repositories, repository_snapshots, copies, results, args.inventory.parent
         )
         report["repository_coverage"] = coverage
+        if any(root["status"] == "unverified" for root in coverage):
+            statuses.add("unverified")
+    if directory_snapshots:
+        coverage = reconcile_directory_envelopes(
+            directory_snapshots, copies, results, args.inventory.parent
+        )
+        report["directory_envelope_coverage"] = coverage
         if any(root["status"] == "unverified" for root in coverage):
             statuses.add("unverified")
     if records_path is not None:
