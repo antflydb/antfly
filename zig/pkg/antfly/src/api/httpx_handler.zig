@@ -14853,9 +14853,14 @@ pub const RecoveryDocumentProbe = struct {
     }
 
     pub fn checkPolicy(self: *@This(), query: []const u8, expect_unavailable: bool, east_visible: bool) !void {
+        return self.checkPrimary(query, expect_unavailable, east_visible, false);
+    }
+
+    pub fn checkPrimary(self: *@This(), query: []const u8, expect_unavailable: bool, east_visible: bool, restored: bool) !void {
         const alloc = std.testing.allocator;
         var handler = AntflyApiHandler{ .api_server = &self.server };
-        for (tenants, [_][]const u8{ "last", "other" }, 0..) |tenant, own, i| {
+        const own_keys: [2][]const u8 = if (restored) .{ "other", "last" } else .{ "last", "other" };
+        for (tenants, own_keys, 0..) |tenant, own, i| {
             for ([_][]const u8{ "last", "other", "absent" }) |id| {
                 const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1/db/v1/tables/docs/documents/{s}{s}", .{ id, query });
                 defer alloc.free(url);
@@ -14876,7 +14881,7 @@ pub const RecoveryDocumentProbe = struct {
                     var row = try std.json.parseFromSlice(struct { tenant: []const u8, title: ?[]const u8 = null }, alloc, result.body.?, .{ .ignore_unknown_fields = true });
                     defer row.deinit();
                     try std.testing.expectEqualStrings(tenant, row.value.tenant);
-                    if (std.mem.eql(u8, id, "last")) try std.testing.expectEqualStrings("ack", row.value.title orelse return error.MissingAcknowledgedContents);
+                    if (restored or std.mem.eql(u8, id, "last")) try std.testing.expectEqualStrings(if (restored) "restored" else "ack", row.value.title orelse return error.MissingAcknowledgedContents);
                 } else {
                     try std.testing.expectEqual(@as(u16, 404), result.status.code);
                     try std.testing.expectEqualStrings("not found", result.body.?);

@@ -19,7 +19,7 @@ const lock = @import("antfly_platform").sync.lockYielding;
 pub fn Reservations(comptime Lookup: type) type {
     return struct {
         // Protected by state. The second reservation is for a foreground
-        // reader of a different physical root during ordinary startup repair.
+        // reader of a different root during startup repair or after primary admission.
         openings: [2]?Opening = @splat(null),
 
         pub const Opening = struct {
@@ -48,7 +48,7 @@ pub fn Reservations(comptime Lookup: type) type {
         pub fn blocker(self: *@This(), group: u64, path: []const u8, ordinary_reader: bool) ?u64 {
             for (self.openings) |slot| if (slot) |peer| {
                 if (peer.group == group or std.mem.eql(u8, peer.path, path) or
-                    !ordinary_reader or !peer.background_inspection) return peer.group;
+                    !ordinary_reader or (!peer.background_inspection and peer.lookup == null)) return peer.group;
             };
             if (self.openings[0] != null and self.openings[1] != null) return self.openings[1].?.group;
             return null;
