@@ -6101,7 +6101,7 @@ fn hasGeneration(segments: []const vector_manifest.Segment, generation: u64) boo
 // page. Retain bounded copies for equality checks and sparse hits for
 // publication. Scratch exhaustion disables sharing, never the checkpoint.
 pub const CheckpointSharing = struct {
-    // Bound retained sample payloads across concurrent builders independently
+    // Bound charged payload, hash table and hit allocations across concurrent builders independently
     // of serving mappings. Exhaustion only reduces deduplication coverage.
     const sample_limit = 96 * 1024 * 1024;
     var sample_bytes = std.atomic.Value(usize).init(0);
@@ -6113,7 +6113,46 @@ pub const CheckpointSharing = struct {
     hits: std.ArrayList(Hit) = .empty,
     copied: usize = 0,
     live: usize = 0,
+    matched_bytes: usize = 0,
+    outstanding: usize = 0,
+    peak: usize = 0,
+    pressure: bool = false,
+    stopped: bool = false,
     disabled: bool = false,
+
+    // Include both buffers during growth and a conservative allowance for
+    // alignment and allocator bookkeeping. No in-place growth bypasses admission.
+    fn charge(n: usize) usize {
+        return std.mem.alignForward(usize, n, 64) + 64;
+    }
+
+    fn allocate(ptr: *anyopaque, n: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        const size = charge(n);
+        if (!reserveWithin(self.budget, size, sample_limit)) {
+            self.pressure = true;
+            return null;
+        }
+        const mem = self.alloc.rawAlloc(n, alignment, ra) orelse {
+            _ = self.budget.fetchSub(size, .acq_rel);
+            return null;
+        };
+        self.outstanding += size;
+        self.peak = @max(self.peak, self.outstanding);
+        return mem;
+    }
+
+    fn free(ptr: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        const size = charge(mem.len);
+        self.alloc.rawFree(mem, alignment, ra);
+        self.outstanding -= size;
+        _ = self.budget.fetchSub(size, .acq_rel);
+    }
+
+    fn scratch(self: *@This()) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = allocate, .free = free, .resize = Allocator.noResize, .remap = Allocator.noRemap } };
+    }
 
     pub fn init(alloc: Allocator) ?CheckpointSharing {
         return if (metadataEnabled() and sharingEnabled()) .{ .alloc = alloc } else null;
@@ -6121,16 +6160,16 @@ pub const CheckpointSharing = struct {
 
     pub fn releaseSamples(self: *@This()) void {
         var iter = self.samples.keyIterator();
-        while (iter.next()) |key| self.alloc.free(key.*);
-        self.samples.deinit(self.alloc);
+        while (iter.next()) |key| self.scratch().free(key.*);
+        self.samples.deinit(self.scratch());
         self.samples = .empty;
-        if (self.copied != 0) _ = self.budget.fetchSub(self.copied, .acq_rel);
         self.copied = 0;
     }
 
     pub fn deinit(self: *@This()) void {
         self.releaseSamples();
-        self.hits.deinit(self.alloc);
+        self.hits.deinit(self.scratch());
+        std.debug.assert(self.outstanding == 0);
     }
 
     fn observe(self: *@This(), writer: *const vector_block.StreamingWriter, dims: u32) void {
@@ -6146,23 +6185,103 @@ pub const CheckpointSharing = struct {
 
     fn record(self: *@This(), at: Row, bytes: []const u8) !void {
         self.live += 1;
+        if (self.stopped) return;
+        // Give late repeats a chance, then stop hashing a unique stream.
+        if (self.live == 2049 and self.hits.items.len < 32) {
+            self.stopped = true;
+            self.releaseSamples();
+            return;
+        }
         if (self.samples.get(bytes)) |from| {
-            if (self.hits.items.len < 131072) try self.hits.append(self.alloc, .{ .at = at, .from = from });
+            if (self.hits.items.len < 131072) {
+                try self.hits.append(self.scratch(), .{ .at = at, .from = from });
+                self.matched_bytes +|= bytes.len;
+            }
             return;
         }
         // Sample up to 256 distinct values. Grow the dictionary only
         // when actual byte matches justify more space.
         const limit = @min(@as(usize, 65536), 256 + self.hits.items.len * 8);
-        if (self.samples.count() >= limit or !reserveWithin(self.budget, bytes.len, sample_limit)) return;
-        errdefer _ = self.budget.fetchSub(bytes.len, .acq_rel);
-        const owned = try self.alloc.dupe(u8, bytes);
-        errdefer self.alloc.free(owned);
-        try self.samples.putNoClobber(self.alloc, owned, at);
+        if (self.samples.count() >= limit) return;
+        // Leave room for hit-list growth even when payloads fill the budget.
+        if (self.budget.load(.monotonic) >= sample_limit - 8 * 1024 * 1024) {
+            self.pressure = true;
+            return;
+        }
+        const owned = try self.scratch().dupe(u8, bytes);
+        errdefer self.scratch().free(owned);
+        try self.samples.putNoClobber(self.scratch(), owned, at);
         self.copied += bytes.len;
     }
 
     fn useful(self: *const @This()) bool {
-        return !self.disabled and self.hits.items.len > 0 and self.hits.items.len * 64 >= self.live;
+        return !self.disabled and !self.stopped and self.hits.items.len > 0 and self.hits.items.len * 64 >= self.live;
+    }
+
+    // Require at least twice the incremental directory cost in potential
+    // payload savings. This is an upper bound on reuse, not a device counter.
+    fn worthwhile(self: *const @This(), blocks: []const ValidatedBlock) bool {
+        if (!self.useful()) return false;
+        var extra: usize = 0;
+        for (blocks) |b| extra +|= 4 +| b.reader.count *| 8;
+        return extra != 0 and self.matched_bytes / 2 >= extra;
+    }
+
+    /// Bind private staged blocks before publication. They are never mutated
+    /// after readers can pin them. No disk sidecar or new I/O is required.
+    pub fn attach(self: *const @This(), blocks: []const ValidatedBlock, previous: *const Opened, replacing: bool) !usize {
+        if (!self.worthwhile(blocks)) return 0;
+        var bytes: usize = 0;
+        for (blocks) |b| {
+            if (b.reader.generation != blocks[0].reader.generation or b.block.shared.directory != null or
+                b.block.shared.refs.load(.acquire) != 1) return 0;
+            bytes +|= b.reader.count *| 8;
+        }
+        if (bytes == 0 or bytes > image_limit) return 0;
+        var remaining: usize = catalog_limit;
+        if (!replacing) {
+            var last: ?*RetainedBlock.Shared = null;
+            for (previous.blocks) |b| if (b.shared.directory) |dir| {
+                if (last != dir.shared) remaining -|= dir.shared.metadata_charge;
+                last = dir.shared;
+            };
+        }
+        if (bytes > remaining or !reserveMetadata(&metadata_used, bytes)) return 0;
+        var owner = create: {
+            errdefer _ = metadata_used.fetchSub(bytes, .acq_rel);
+            const data = try self.alloc.alloc(u8, bytes);
+            errdefer self.alloc.free(data);
+            break :create try RetainedBlock.init(self.alloc, .{ .heap = data });
+        };
+        owner.shared.metadata_charge = bytes;
+        defer owner.deinit(self.alloc);
+        const data = owner.shared.payload.heap;
+        @memset(data, 0);
+        var cursor: usize = 0;
+        var offset: usize = 0;
+        for (blocks) |b| {
+            while (cursor < self.hits.items.len and self.hits.items[cursor].at.shard == b.reader.shard_id) : (cursor += 1) {
+                const hit = self.hits.items[cursor];
+                if (hit.at.row >= b.reader.count) return error.InvalidVectorReference;
+                writeSlot(data[offset..], hit);
+            }
+            offset += b.reader.count * 8;
+        }
+        if (cursor != self.hits.items.len) return error.InvalidVectorReference;
+        offset = 0;
+        for (blocks) |b| {
+            const size = b.reader.count * 8;
+            b.block.shared.directory = owner.retain();
+            b.block.shared.representatives = data[offset..][0..size];
+            offset += size;
+        }
+        return bytes;
+    }
+
+    fn writeSlot(rows: []u8, hit: Hit) void {
+        const dst = rows[@as(usize, hit.at.row) * 8 ..][0..8];
+        std.mem.writeInt(u32, dst[0..4], hit.from.shard, .little);
+        std.mem.writeInt(u32, dst[4..8], hit.from.row + 1, .little);
     }
 
     fn append(self: *const @This(), cursor: *usize, alloc: Allocator, out: *std.ArrayList(u8), reader: vector_block.Reader) !void {
@@ -6174,16 +6293,14 @@ pub const CheckpointSharing = struct {
         while (cursor.* < hits.len and hits[cursor.*].at.shard == reader.shard_id) : (cursor.* += 1) {
             const hit = hits[cursor.*];
             if (hit.at.row >= reader.count) return error.InvalidVectorReference;
-            const dst = out.items[start + @as(usize, hit.at.row) * 8 ..][0..8];
-            std.mem.writeInt(u32, dst[0..4], hit.from.shard, .little);
-            std.mem.writeInt(u32, dst[4..8], hit.from.row + 1, .little);
+            writeSlot(out.items[start..], hit);
         }
     }
 };
 
 pub fn cacheCheckpoint(store: *const Store, validated: []const ValidatedBlock, capture: ?*const CheckpointSharing) !void {
     if (validated.len == 0 or !store.storage.vtable.direct_immutable_mapping) return;
-    if (capture) |c| if (c.useful()) {
+    if (capture) |c| if (c.worthwhile(validated)) {
         writeMetadata(store, validated, true, c) catch |err| switch (err) {
             error.MetadataTooLarge => return writeMetadata(store, validated, false, null),
             else => return err,
@@ -9621,7 +9738,7 @@ test "cold mapped vector blocks validate every shard under an aggregate metadata
     try std.testing.expect(reserveMetadata(&budget, catalog_limit));
 
     // Leave room for one payload across two simultaneous builders.
-    const initial = CheckpointSharing.sample_limit - 4;
+    const initial = CheckpointSharing.sample_limit - 8 * 1024 * 1024 - 4;
     var scratch = std.atomic.Value(usize).init(initial);
     const at = CheckpointSharing.Row{ .shard = 0, .row = 0 };
     for (0..2) |fail_index| {
@@ -9662,4 +9779,71 @@ test "cold mapped vector blocks validate every shard under an aggregate metadata
     capture.releaseSamples();
     try std.testing.expectEqual(0, capture.samples.count());
     try std.testing.expectEqual(17, capture.hits.items.len);
+
+    var unique: CheckpointSharing = .{ .alloc = std.testing.allocator };
+    defer unique.deinit();
+    for (0..4096) |n| {
+        var key: [4]u8 = undefined;
+        std.mem.writeInt(u32, &key, @intCast(n), .little);
+        try unique.record(.{ .shard = 0, .row = @intCast(n) }, &key);
+    }
+    try std.testing.expect(unique.stopped and !unique.useful());
+    try std.testing.expectEqual(0, unique.outstanding);
+    try std.testing.expect(unique.peak > 256 * 4);
+    try std.testing.expectEqual(4096, unique.live);
+
+    // Race four independent builders against the last 256 KiB of the
+    // sampling allowance. Hold them all until reservations have settled.
+    if (!builtin.single_threaded) {
+        const Worker = struct {
+            used: *std.atomic.Value(usize),
+            ready: std.atomic.Value(bool) = .init(false),
+            release: std.atomic.Value(bool) = .init(false),
+            failed: bool = false,
+            pressured: bool = false,
+            held: usize = 0,
+
+            fn run(w: *@This()) void {
+                var builder: CheckpointSharing = .{ .alloc = std.heap.smp_allocator, .budget = w.used };
+                defer builder.deinit();
+                var bytes: [3072]u8 = @splat(0);
+                for (0..256) |r| {
+                    std.mem.writeInt(u32, bytes[0..4], @intCast(r), .little);
+                    builder.record(.{ .shard = 0, .row = @intCast(r) }, &bytes) catch {
+                        w.failed = true;
+                        break;
+                    };
+                }
+                w.held = builder.outstanding;
+                w.pressured = builder.pressure;
+                w.ready.store(true, .release);
+                while (!w.release.load(.acquire)) @import("antfly_platform").time.yieldNow();
+            }
+        };
+        const reserved = CheckpointSharing.sample_limit - 8 * 1024 * 1024 - 256 * 1024;
+        var used = std.atomic.Value(usize).init(reserved);
+        var workers: [4]Worker = @splat(.{ .used = &used });
+        var threads: [4]std.Thread = undefined;
+        var started: usize = 0;
+        {
+            defer {
+                for (workers[0..started]) |*w| w.release.store(true, .release);
+                for (threads[0..started]) |thread| thread.join();
+            }
+            for (&workers, &threads) |*w, *thread| {
+                thread.* = try std.Thread.spawn(.{}, Worker.run, .{w});
+                started += 1;
+            }
+            var held: usize = 0;
+            for (&workers) |*w| {
+                while (!w.ready.load(.acquire)) @import("antfly_platform").time.yieldNow();
+                try std.testing.expect(!w.failed and w.pressured);
+                held += w.held;
+            }
+            try std.testing.expect(held > 0);
+            try std.testing.expectEqual(reserved + held, used.load(.acquire));
+            try std.testing.expect(used.load(.acquire) <= CheckpointSharing.sample_limit);
+        }
+        try std.testing.expectEqual(reserved, used.load(.acquire));
+    }
 }

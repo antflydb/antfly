@@ -124,6 +124,12 @@ pub const Stats = struct {
     unreferenced_payload_bytes_at_collection: u64 = 0,
     checkpoint_bytes_read: u64 = 0,
     checkpoint_bytes_written: u64 = 0,
+    sharing_rows: u64 = 0,
+    sharing_matches: u64 = 0,
+    sharing_directory_bytes: u64 = 0,
+    sharing_peak_scratch_bytes: u64 = 0,
+    sharing_bind_ns: u64 = 0,
+    sharing_pressure_events: u64 = 0,
 };
 
 pub const magic = "AFVREF01";

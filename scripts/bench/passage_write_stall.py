@@ -165,16 +165,32 @@ def write_trace(path, batch):
     return trace
 
 
-def prepare(root, name, rows, dims, batch, seed, filtered=False):
+def prepare(root, name, rows, dims, batch, seed, filtered=False, distribution="unique"):
     directory = root / name
     directory.mkdir()
     rng = random.Random(f"{seed}/{name}")
+    hot = random.Random(f"{seed}/{name}/hot")
+    pool = (
+        [[v - 128 for v in hot.randbytes(dims)] for _ in range(64)]
+        if distribution != "unique"
+        else []
+    )
+
     paths = []
     for first in range(0, rows, batch):
         inserts = {}
         for i in range(first, min(first + batch, rows)):
             # Exactly representable f32 values, including after JSON round-trip.
             vector = [v - 128 for v in rng.randbytes(dims)]
+            # Keep the first queries and the final rank-one witness unique.
+            # Cycle hot payloads across both filter cohorts and distinct IDs.
+            if (
+                pool
+                and 32 <= i < rows - 1
+                and (distribution == "duplicate" or (i + i // 64) % 4 == 0)
+            ):
+                index = i if distribution == "duplicate" else i // 4
+                vector = pool[(index + index // 64) % 64]
             key = f"{name}-{i:09d}"
             inserts[key] = {"label": key, "_embeddings": {name: vector}}
             if filtered:
@@ -547,8 +563,16 @@ def run(args):
     root.mkdir(parents=True, exist_ok=False)
     if args.preload % args.batch or args.rows % args.batch:
         raise ValueError("preload and rows must be divisible by batch size")
+    distribution = getattr(args, "payload_distribution", "unique")
     serve = prepare(
-        root, "serve_vec", args.preload, args.dims, args.batch, args.seed, args.filtered
+        root,
+        "serve_vec",
+        args.preload,
+        args.dims,
+        args.batch,
+        args.seed,
+        args.filtered,
+        distribution,
     )
     build = prepare(
         root,
@@ -558,6 +582,7 @@ def run(args):
         args.batch,
         args.seed,
         args.filtered,
+        distribution,
     )
     first = json.loads(serve[0].read_bytes())["inserts"]
     queries = []
@@ -579,6 +604,9 @@ def run(args):
         "preload_per_table": args.preload,
         "filtered": args.filtered,
         "dense_embeddings": args.dense_embeddings,
+        "payload_distribution": distribution,
+        "source_sharing": os.getenv("ANTFLY_EXPERIMENT_SOURCE_SHARING"),
+        "vector_metadata": os.getenv("ANTFLY_EXPERIMENT_VECTOR_METADATA"),
         "read_rate_hz": 2,
         "read_start_after_batches": args.read_start_after_batches,
         "binary": str(args.binary),
@@ -863,6 +891,16 @@ def run(args):
             for key in ("worst_write", "failed_write"):
                 if write := receipt.get(key):
                     write["trace"] = write_trace(root / "server.log", write["batch"])
+            if (root / "server.log").is_file():
+                with (root / "server.log").open() as stream:
+                    receipt["sharing_checkpoints"] = [
+                        {
+                            k: int(v) if v.isdecimal() else v
+                            for k, v in re.findall(r"(\w+)=(\w+)", line)
+                        }
+                        for line in stream
+                        if "antfly_bench_source_sharing " in line
+                    ]
             budgets = {
                 metric: limit
                 for metric in LATENCY_METRICS
@@ -903,6 +941,11 @@ if __name__ == "__main__":
         "--verify-replacement",
         action="store_true",
         help="Verify same-process catch-up and last-write rank while the replacement serves reads",
+    )
+    parser.add_argument(
+        "--payload-distribution",
+        choices=("unique", "mixed", "duplicate"),
+        default="unique",
     )
     parser.add_argument("--seed", type=int, default=721)
     parser.add_argument("--timeout", type=int, default=180)
