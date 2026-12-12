@@ -600,6 +600,13 @@ export interface AntflyConfig {
   baseUrl: string;
   headers?: Record<string, string>;
   auth?: AntflyAuth;
+  /**
+   * Sends every request of this client, streamed requests included, in place of
+   * the global `fetch`. It receives what `fetch` would: a URL or a `Request`, and
+   * the request's options. Use it to set a credentials mode, add tracing, or
+   * route requests in tests.
+   */
+  fetch?: typeof globalThis.fetch;
 }
 
 export type AgentContextManagement = components["schemas"]["AgentContextManagement"];

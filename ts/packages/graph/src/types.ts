@@ -74,6 +74,12 @@ export interface ForceGraphProps<M = Record<string, unknown>> {
   renderLegend?: RenderLegendFn;
   onNodeClick?: (node: GraphNode<M>) => void;
   onEdgeClick?: (edge: GraphEdge) => void;
+  /**
+   * Keep the person's pan and zoom through later data that shares a node with
+   * the graph on screen, a resize or a selection. Data that shares no node with
+   * it is fitted, as the first graph is.
+   */
+  keepViewport?: boolean;
   className?: string;
 }
 

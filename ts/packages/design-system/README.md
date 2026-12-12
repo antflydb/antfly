@@ -69,6 +69,8 @@ export function SignInCard() {
 - `./charts` — chart helpers and Recharts wrappers
 - `./charts.css` — chart CSS variables for custom renderers
 - `./dashboard.css` — light dashboard/status CSS contract for shared layout hooks
+- `./console`: the console page templates, their router provider, and the list sorting
+  and paging helpers (see [Console pages](#console-pages))
 - `./templates` — reserved for documented composition templates
 - `./examples` — reserved for non-canonical examples
 - `./fonts/*` — raw Aeonik TTFs if you need to serve them yourself
@@ -227,6 +229,554 @@ export function AccessDenied() {
   );
 }
 ```
+
+## Console pages
+
+[`DESIGN.md`](DESIGN.md) is the grammar for Antfly's consoles: the seven page types and
+the rules for actions, confirmations, permissions, errors, empty and loading states,
+tables and wording. Read it before building a console page. It ships in the package.
+
+`@antfly/design-system/console` holds one template for each page type. A page is built
+from its template and does not compose its own layout.
+
+| Page type | Template | Its sections |
+|-----------|----------|--------------|
+| List | `ListPage` | `LinkTable` or `RecordsTable`, and optionally a `Catalog` |
+| Detail | `DetailPage` | `DetailAlert`, `Facts`, `Charts`, `Related`, `Log`, `Activity`, `Danger` |
+| Create | `CreatePage` | `Step`, `Operation` |
+| Settings | `SettingsPage` | `SettingsSection`, `Danger` |
+| Catalog | `CatalogPage` | `Catalog`, `CatalogGroup`, `CatalogEntry` |
+| Entry | `EntryPage` | none: it takes its rows, actions and its one short form as props |
+| Workbench | `WorkbenchPage` | `WorkbenchRequest`, `WorkbenchResult` |
+
+A template throws when a page gives it a child that is not one of its sections, or breaks
+a rule it can check. Each page type has a skeleton (`ListPageSkeleton` and the rest) for
+loading. `ConfirmDialog`, `SecretRevealDialog`, `CopyValue`, `StatusLabel`, `Unavailable`,
+`FormField`, `RepeatingGroup`, `JsonEditable`, `HighlightedText` and the formatters
+(`formatDate`, `formatBytes`, `humanize`) are the shared parts. They are built from the
+primitives of this package, so a page that uses them needs no markup of its own for a
+field, a code block or a marked text.
+
+Parts a page or a shell uses beside its template:
+
+- **`FormField`** is one control with its label over it: the `Field` primitive at the
+  spacing the consoles use. Give it `label`, and optionally `description` and `error`.
+  Its child is a function that is given the `id` and the ARIA attributes to spread on
+  the control, so the label, the line and the error are tied to it:
+  `<FormField label="Statement">{(control) => <Textarea {...control} />}</FormField>`.
+- **`CodeValue`** shows a value whole in the `CodeBlock` primitive, with a "Copy {noun}"
+  button under it. Use it for any text a person reads as data: a plan, a filter, a
+  server's message.
+- **`HighlightedText`** draws a text with stretches of it marked, for a workbench result:
+  the chunks a text was cut into, or the entities found in it. Give it `text`, `spans`
+  (each a `start` and an `end`, as character offsets) and `noun`. Every span carries its
+  number. Spans with a `label` are colored by kind from the chart colors of the theme,
+  and the legend lists each kind with the numbers of its spans. Spans with no label take
+  turns between two tints.
+- **`HiddenValueField`** is the field a secret or a password is typed into. The value is
+  hidden as it is typed, and a labelled checkbox under the field shows it. `showLabel`
+  sets the checkbox's words ("Show password"), and `autoComplete` says what a browser may
+  fill in. It has no icon button.
+- **`ListFilter`** is a text filter for the `filters` slot of `ListPage`: a visible label
+  and a field. `readTextFilter` reads the text from the address, and the field writes it
+  back with `sorted.hrefForFilters`, so a change of text keeps the order and starts at
+  page 1. See the example below.
+- **`HeaderBreadcrumb`** draws the breadcrumb of a console's header. Give it the crumbs
+  the navigation knows for the current address (`base`), and it adds the crumbs the
+  page published through its template. At phone width it shows the current page alone.
+- **`DetailPage`'s `titleCopy`** puts the copy control beside the title, for an object
+  whose name is its identifier. Such a page passes no identity line for the name.
+- **`SettingsPageAbsent`** stands at the settings address of an object that has no
+  settings: "No settings for this {noun}", one sentence saying why, and the way back to
+  the object.
+- **`ConfirmDialog`** hands the focus back to the control that opened it when it closes,
+  when that control is still on the page.
+- **`RecordsTable`'s `rowAction`** gives each row one plain button, for a list of things
+  added to a parent whose rows have no page of their own ("Remove permission"). The
+  button is named for its row with `rowName`. The action's column stays at the right
+  edge of the table while the other columns scroll under it, so the action is in reach
+  at phone width.
+- **`SettingsSection`'s `saveDeniedReason`** is for a person who may not save a section.
+  The form stays readable: its values are shown, its controls are disabled, and the one
+  line saying who can save is beside Save without the form having changed. `unavailable`
+  is for a section nobody can change right now.
+- **`SettingsSection`'s preview** may be worked out only when asked. `preview.run` is the
+  plain button that works it out ("Scan sample"), and `preview.fields` holds what it is
+  worked out on, such as a field for a few document keys.
+- **`SettingsPage`'s `parents`** names what the object in the back link sits under, for
+  an object the sidebar does not name by itself (a table's privacy). The breadcrumb then
+  reads parent, object, page.
+- **`WorkbenchResult`'s `error.data`** shows the server's own message for a refused or
+  failed request as data, in a code block under the alert, with a copy button. `PageError`
+  takes the same `data`.
+- **`WorkbenchResult`'s `error.unconfirmed`** leaves the retry out of the alert, for a
+  failed request that may have been applied. `PageError` takes `noRetry` for the same.
+- **`Sidebar`** is a sheet over the page at phone width. It closes when a link in it is
+  followed and when the path `ConsoleProvider` gives changes, so every console gets it.
+- **`EntryShell`** is the plain shell around an entry page shown before the person is
+  inside a scope. `product` is the product's name and `mark` its logo. `account` names
+  the signed-in account, and `onSignOut` adds "Sign out".
+
+### Connect your router
+
+The templates draw links and change the address through `ConsoleProvider`. Give it your
+router's link, a `navigate` function and the current path, once, at the root of the app.
+`navigate` is called for changes that stay on the page (a sort order, a time range, a
+result view), so it must keep the scroll position.
+
+Next.js:
+
+```tsx
+"use client";
+
+import { ConsoleProvider } from "@antfly/design-system/console";
+import Link from "next/link";
+import { usePathname, useRouter } from "next/navigation";
+import { type ReactNode, useCallback } from "react";
+
+export function Console({ children }: { children: ReactNode }) {
+  const router = useRouter();
+  const navigate = useCallback(
+    (href: string, options?: { replace?: boolean }) =>
+      options?.replace
+        ? router.replace(href, { scroll: false })
+        : router.push(href, { scroll: false }),
+    [router]
+  );
+  return (
+    <ConsoleProvider Link={Link} navigate={navigate} pathname={usePathname()}>
+      {children}
+    </ConsoleProvider>
+  );
+}
+```
+
+React Router, whose link takes `to`:
+
+```tsx
+import { type ConsoleLinkProps, ConsoleProvider } from "@antfly/design-system/console";
+import { type ReactNode, useCallback } from "react";
+import { Link, useLocation, useNavigate } from "react-router-dom";
+
+function RouterLink({ href, ...props }: ConsoleLinkProps) {
+  return <Link to={href} {...props} />;
+}
+
+export function Console({ children }: { children: ReactNode }) {
+  const go = useNavigate();
+  const navigate = useCallback(
+    (href: string, options?: { replace?: boolean }) =>
+      go(href, { replace: options?.replace, preventScrollReset: true }),
+    [go]
+  );
+  return (
+    <ConsoleProvider Link={RouterLink} navigate={navigate} pathname={useLocation().pathname}>
+      {children}
+    </ConsoleProvider>
+  );
+}
+```
+
+Addresses given to the templates are paths inside the app. A router that serves the app
+under a base path adds it in its own link and `navigate`.
+
+#### Without a provider
+
+The templates work without a `ConsoleProvider`, for a page that has no router:
+
+- A link is a plain `<a href>`. Following it loads the page it leads to.
+- A change that stays on the page (a sort order, a page number, a result view, a page
+  rewritten by `PageInRange`) changes the address with `history.pushState` or
+  `history.replaceState` and then dispatches a `popstate` event. Nothing is loaded.
+- The current path is read from `window.location.pathname`, and read again on `popstate`.
+  The breadcrumb a template publishes is kept under that path.
+
+The templates read only the path. A page that reads its own search parameters (`sort`,
+`dir`, `page`, a result view) must read `window.location.search` again on `popstate`, or
+it keeps drawing the order and page it started with:
+
+```tsx
+import { useMemo, useSyncExternalStore } from "react";
+
+const subscribe = (listener: () => void) => {
+  window.addEventListener("popstate", listener);
+  return () => window.removeEventListener("popstate", listener);
+};
+
+function useSearch(): URLSearchParams {
+  const search = useSyncExternalStore(subscribe, () => window.location.search, () => "");
+  return useMemo(() => new URLSearchParams(search), [search]);
+}
+```
+
+With a provider the path comes from the provider, and `useConsole` does not listen to
+`popstate`.
+
+### A list that sorts and pages in the address
+
+```tsx
+import {
+  formatDate,
+  LinkTable,
+  ListPage,
+  ListPagination,
+  PageInRange,
+  sortDate,
+  sortList,
+  wholeListPage,
+} from "@antfly/design-system/console";
+
+const PAGE_SIZE = 20;
+
+export function TablesPage({ tables, searchParams }: Props) {
+  const sorted = sortList(
+    tables,
+    { name: (table) => table.name, created: (table) => sortDate(table.createdAt) },
+    searchParams,
+    "/tables"
+  );
+  const { page, pageCount, outOfRange } = wholeListPage(searchParams, tables.length, PAGE_SIZE);
+  return (
+    <ListPage
+      title="Tables"
+      create={{ label: "Create table", href: "/tables/new" }}
+      empty="No tables yet. A table holds the documents you search."
+      pagination={{ page, pageCount, hrefForPage: sorted.hrefForPage }}
+    >
+      <LinkTable
+        label="Tables"
+        rows={sorted.rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)}
+        rowKey={(table) => table.name}
+        href={(table) => `/tables/${table.name}`}
+        name={(table) => table.name}
+        columns={[{ header: "Created", sortKey: "created", cell: (table) => formatDate(table.createdAt) }]}
+        sort={sorted.sort}
+      />
+    </ListPage>
+  );
+}
+```
+
+A list long enough to need it takes a text filter. The text is kept in the address as
+`?q=`, beside the order and the page:
+
+```tsx
+const filter = readTextFilter(searchParams);
+const matching = tables.filter((table) => filter.matches(table.name));
+const sorted = sortList(matching, sorters, searchParams, "/tables", filter.params);
+
+<ListPage
+  title="Tables"
+  filtered={filter.active}
+  filters={
+    <ListFilter
+      label="Name"
+      value={filter.text}
+      hrefFor={(text) => sorted.hrefForFilters(filter.with(text))}
+    />
+  }
+  ...
+>
+```
+
+Render `<PageInRange outOfRange={outOfRange} href={sorted.hrefForPage(page)} />` beside the
+page to rewrite an address that names a page the list does not have. `searchParams` is
+anything with a `get(name)` method: `useSearchParams()` in Next.js, `useSearchParams()[0]`
+in React Router. The helpers that read the page and the order (`readPage`, `wholeListPage`,
+`pageCountOf`, `pageBeforeEnd`, `sortList`, `listHref`) are plain functions, so a server
+component can call them. `PageInRange` is a client component.
+
+### DataTable
+
+`DataTable` in the main entry is the general table: rows held in the browser, with
+sorting, paging and one text filter.
+
+```tsx
+import { type ColumnDef, DataTable } from "@antfly/design-system";
+
+const columns: ColumnDef<Index>[] = [
+  { accessorKey: "name", header: "Name", enableSorting: true },
+  { accessorKey: "documents", header: "Documents", enableSorting: true },
+];
+
+<DataTable label="Indexes" columns={columns} data={indexes} filterColumn="name" />;
+```
+
+What it does:
+
+- **`label`** names the table for assistive technology, usually with the plural noun. It
+  is optional in the type, and every table is expected to pass one.
+- **`bordered`** defaults to `true`. Pass `bordered={false}` for a flat table.
+- **Sort buttons.** A column with `enableSorting: true` and a text `header` gets a sort
+  button without writing one. A column whose header is a function renders
+  `DataTableSortButton` itself. The button's accessible name is the column's label, its
+  `title` says what the next press does, and the header cell carries `aria-sort`.
+- **Sort cycle.** A header goes ascending, descending, then back to the order the rows
+  came in. One column sorts at a time.
+- **Default order.** Unless a column names its own `sortingFn`, text is compared without
+  regard to case and with numbers in order ("item 9" before "item 10"), missing values
+  (`null`, `undefined`, `NaN`) come last in both directions, and rows that
+  compare equal stay in the order they came.
+- **Pager.** The table keeps its own page of `pageSize` rows (10 by default). The pager
+  is drawn only when there is more than one page, and its buttons read "Previous page"
+  and "Next page". `paginate={false}` shows every row it is given.
+- **Controlled order and page.** Give `sorting` with `onSortingChange`, or `pagination`
+  with `onPaginationChange`, to keep either in your own state, for example in the
+  address. With a controlled page the table cuts the rows and draws no pager: you draw
+  your own.
+- **Filter with a controlled page.** The filter of `filterColumn` is the table's own.
+  When it changes, the table calls `onPaginationChange` with page index 0. A page past
+  the end of the rows the filter leaves is drawn as the last page that has rows.
+  `onFilteredRowCountChange` is called with the number of rows the filter leaves, when
+  the table is first drawn and whenever that number changes, so you can count your
+  pages from it.
+- **Row links.** `rowHref` makes each row one link: the cell of `rowLinkColumn` (the
+  first column by default) holds a link that covers the row, drawn with the app's link
+  from `ConsoleProvider`. Links, buttons and fields in the other cells stay above it and
+  take their own clicks.
+
+```tsx
+const [pagination, setPagination] = useState({ pageIndex: 0, pageSize: 20 });
+const [rowCount, setRowCount] = useState(indexes.length);
+const pageCount = Math.max(1, Math.ceil(rowCount / pagination.pageSize));
+
+<DataTable
+  label="Indexes"
+  columns={columns}
+  data={indexes}
+  filterColumn="name"
+  pagination={pagination}
+  onPaginationChange={setPagination}
+  onFilteredRowCountChange={setRowCount}
+/>;
+```
+
+### A workbench
+
+Every workbench has the same frame, and the template owns it: where "Load sample" and the
+reset stand, the run control at the end of the request, "Cancel request" while it runs,
+Cmd+Enter or Ctrl+Enter from anywhere on the page, the order of the result bar, the
+previous result kept and marked while the next run loads and under a failure, and the
+"Raw" view. A page declares its choices with props, and every one of them is optional.
+
+| Choice | Prop | Options |
+|--------|------|---------|
+| How it runs | `run.on`, on `WorkbenchPage` | `"button"` (default), with `run.label`. `"change"` runs when `run.request` changes, and `"typing"` after a pause of 400 ms. Both leave the label out, and a status line stands where the button would; `run.how` is its sentence when the page also runs another way ("and again every 10 seconds"). A page may switch `run.on` as its state changes, and each switch away from the button runs what the form holds. |
+| Steps | `run.next`, `run.also` | One run (default). `run.next` is a second named step, held until the result has something in it. `run.also` is at most two plain buttons that run the same request another way; one with `changesNothing`, as a plan, stays available while the run button is unavailable. A page gives one of the two. |
+| First view, views | `views`, `raw`, `parts`, on `WorkbenchResult` | `views` holds two to four views of the same result, and the chosen one is in the address. `raw` adds "Raw" as the last view. `parts` is the second control, for a result in several parts. |
+| Comparing | `keep` | Left out for none. A before and after inside one result is drawn by the page. `keep` adds "Keep for comparison" and "Stop comparing". |
+| Controls | `options`, on `WorkbenchRequest`; `refine`, on `WorkbenchResult` | `options` is the closed "Options" group, for what is set once. It opens with a button, and keeps its fields and their values while it is closed. `refine` holds controls that filter the shown result without a run. |
+| Actions on a result | `copy`, `actions`, `extending` | "Copy {noun}" first, then at most three of the page's own. `extending` is the sentence shown while an action adds to the result in place. |
+
+The frame's own parts:
+
+- **`samples`** puts "Load sample" in the header: a plain button for one sample, a menu
+  for several, each with one line saying what it holds. Before the first run the result
+  lists them too. **`reset`** puts the reset after it, and its label names what it resets.
+- **`ran`** is the start of the result bar: `count`, `model`, `time`, then at most three
+  facts of the page's own in `more`. A fact carries a `value`, or a `status` that is drawn
+  as every status is. `summary` is still what is announced when the result arrives.
+  With `empty` set, the facts given are still shown, so a page gives a count of zero and
+  the time.
+- **`raw`** takes the request as it is sent and, after a run, the response. Give the
+  request whenever the form holds one, so "Raw" can be chosen before the first run. A page
+  with `views` reads `raw` from the address as it reads its own views. Without `views`
+  the control offers "Result" and "Raw" and keeps the choice on the page. In the stacked
+  layout both are drawn as tall code blocks (`CodeValue`'s `tall`).
+  `raw.equivalents` shows the same request written another way (a query's SQL) after it.
+- **The previous result** is kept by the template. A page gives `children` when it has a
+  result and leaves them out when it has none. While the request runs, and under a
+  failure, the template shows the last result it was given, marked as from the previous
+  run. A skeleton stands only where no result does. A page that takes its result away
+  while nothing runs is shown the sentence for before the first run: at once after a
+  reset or "Clear conversation", and after a moment otherwise, since a page often clears
+  its result one render before it says the next request is running. The `copy` given
+  with that result stays with it, so "Copy {noun}" copies what is on screen.
+- **`run.status`** is one line beside the run button saying what running does with the
+  request as it is filled in now ("This runs a semantic search."). What is needed, or why
+  the person may not run, takes its place.
+- **`error.onRetry`** names what the retry runs when the step that failed is not the
+  run, such as "Rerank results" after "Search documents". Without it the retry runs the
+  request.
+- **`missing.keepsRequest`** shows the sentence and its fixing action above a working
+  request, for a workbench that can still be partly used. Without it they take the place
+  of the request and the result.
+- **`missing.details`** is what the person needs to act on the sentence (the commands that
+  download a model, with copy), shown between the sentence and its action.
+- **`WorkbenchRequest`'s `against`** shows the thing the workbench runs against after the
+  fields, with the link that opens its own page to edit it.
+- **`conversation.turns`** hands the list of turns to the template. Each turn is an
+  `id`, what was `asked` and, once some of it has arrived, the `answer`, which holds
+  whatever the page shows for it. The template draws the turns with the `Message`
+  primitives, and in the conversation layout inside the `MessageScroller` primitive,
+  which follows the newest turn until the person scrolls back. A page that gives `turns`
+  gives no `children`. A page that draws its own turns gives them as `children`, and the
+  conversation layout still scrolls and follows them.
+- **`WorkbenchPageSkeleton`** takes the same `layout`.
+
+A page keeps what a person typed and did not send wherever it likes (`localStorage`). The
+template has no part in that.
+
+The request beside the result, with a drawing first and samples:
+
+```tsx
+<WorkbenchPage
+  title="Chunk text"
+  samples={[
+    { name: "Field notes", description: "Three short paragraphs.", onSelect: loadNotes },
+    { name: "Contract", description: "Long numbered clauses.", onSelect: loadContract },
+  ]}
+  reset={{ label: "Reset request", onSelect: reset }}
+  run={{ on: "typing", request: JSON.stringify(form), running, needs }}
+  onRun={chunk}
+  onCancel={cancel}
+>
+  <WorkbenchRequest options={<SeparatorField />}>
+    <FormField label="Text">
+      {(control) => <Textarea {...control} value={text} onChange={changeText} />}
+    </FormField>
+    <FormField label="Chunk size" description={`${size} characters`}>
+      {(control) => (
+        <Slider {...control} aria-label="Chunk size" value={[size]} onValueChange={changeSize} />
+      )}
+    </FormField>
+  </WorkbenchRequest>
+  <WorkbenchResult
+    title="Chunks"
+    before="Chunking shows where the text is cut."
+    summary={result ? `${result.chunks.length} chunks` : undefined}
+    ran={result ? { count: { label: "Chunks", value: `${result.chunks.length}` }, time: result.took } : undefined}
+    views={{ value: view, options: [{ value: "text", label: "Text" }, { value: "table", label: "Table" }], hrefFor }}
+    raw={{ request: JSON.stringify(request, null, 2), response: result?.json }}
+    copy={result ? { label: "Copy chunks", value: result.text } : undefined}
+  >
+    {result ? (
+      view === "table" ? (
+        <ChunkTable result={result} />
+      ) : (
+        <HighlightedText text={result.text} noun="chunk" spans={result.chunks} />
+      )
+    ) : undefined}
+  </WorkbenchResult>
+</WorkbenchPage>
+```
+
+Stacked, for a statement, with another way to run it:
+
+```tsx
+<WorkbenchPage
+  title="Graph query"
+  layout="stacked"
+  run={{
+    label: "Run statement",
+    running,
+    needs,
+    also: [{ label: "Explain statement", onRun: explain, running: explaining }],
+  }}
+  onRun={run}
+  onCancel={cancel}
+>
+  <WorkbenchRequest>
+    <StatementField />
+  </WorkbenchRequest>
+  <WorkbenchResult
+    before="Running a statement shows its rows."
+    error={failure ? { title: "Unable to run this statement", data: failure.data } : null}
+    raw={{ request: statement, response: result?.json }}
+  >
+    {result ? <Rows result={result} /> : undefined}
+  </WorkbenchResult>
+</WorkbenchPage>
+```
+
+A conversation:
+
+```tsx
+<WorkbenchPage
+  title="Ask"
+  layout="conversation"
+  run={{ label: "Ask question", running, needs }}
+  onRun={ask}
+  onCancel={cancel}
+>
+  <WorkbenchRequest options={<ModelField />}>
+    <QuestionTextarea />
+  </WorkbenchRequest>
+  <WorkbenchResult
+    title="Conversation"
+    before="Asking a question shows the answer and its sources."
+    partial
+    conversation={{
+      onClear: clear,
+      turns: turns.map((turn) => ({
+        id: turn.id,
+        asked: turn.question,
+        answer: turn.answer ? <Answer turn={turn} /> : undefined,
+      })),
+    }}
+  />
+</WorkbenchPage>
+```
+
+The template throws on a choice it can check: a run label with `run.on` set to `"change"`
+or `"typing"`, both `run.next` and `run.also`, a third button beside the run button,
+several samples without their lines, a reset that does not name what it resets, "Load
+sample" given as an action, a conversation layout whose result is not an exchange, a
+kept run without the line that sums up its request, a page view named "Raw" beside `raw`.
+
+### The design-system check
+
+[`PRIMITIVES.md`](PRIMITIVES.md) is the table from a need to the component that meets
+it, with its import path and when not to use it. The design-system check reads a
+workspace's TSX with the TypeScript compiler and fails on what the table replaces: a raw
+control (`input`, `button`, `table`, `pre`, `details` and the rest), a `Label` and a
+control wrapped by hand in place of `FormField`, a control with no accessible name, a
+color or a fixed pixel size in a `style` prop, a color written in code instead of a theme
+token, and a `div` or `span` with `onClick` and no `role`. Each message names the
+component to use. `PRIMITIVES.md` lists exactly what each rule allows.
+
+The table and the rules are one file, `primitives.json`. `PRIMITIVES.md` and the
+messages are both made from it: after a change to it, run `node
+scripts/lint-design-system.mjs --write-table` from `ts/`.
+
+In this repository the check runs as `lint:design-system` in Antfarm, in this package
+(on `src/console`), in the playground (on the workbench examples) and in
+`@antfly/graph`, and each package's `lint` runs it. A workspace names what it checks in
+`design-system-lint.config.mjs` beside its `package.json`:
+
+```js
+export default {
+  // Files and directories to read, relative to this file.
+  include: ["src"],
+  // Paths never read.
+  exclude: ["src/generated"],
+  // Pages left out until they are rebuilt. The check prints this list on every run.
+  legacy: ["src/pages/OldPage.tsx"],
+};
+```
+
+Tests, stories and type declarations are never read. Another workspace runs the same
+check on its own paths by giving its configuration to the script in this repository;
+the script loads TypeScript from its own workspace, or from the directory it is run in:
+
+```bash
+node path/to/antfly/ts/scripts/lint-design-system.mjs --config design-system-lint.config.mjs
+```
+
+An exception is a comment on the line, or on the line above it, that names the rule and
+gives the reason in words: `// design-system: allow raw-element because <reason>`. A
+comment without a reason, or one that matches nothing, fails. Run the check with
+`--suppressions` to list the exceptions in force.
+
+The check's own tests are `scripts/lint-design-system.test.mjs`, with a fixture for each
+rule that fails, one that passes, one suppressed with a reason and one with a bare
+suppression, and more fixtures named for what a rule reads. This package's `test` runs
+them.
+
+### Tests
+
+The package is tested with Vitest and Testing Library: `pnpm --filter
+@antfly/design-system test`. Tests sit beside the code as `*.test.tsx`.
 
 ## Migration Guidance
 

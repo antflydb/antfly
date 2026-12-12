@@ -1,7 +1,8 @@
 "use client";
 
+import { cn } from "@antfly/design-system";
 import { Handle, type Node, type NodeProps, Position } from "@xyflow/react";
-import { memo } from "react";
+import { type CSSProperties, memo } from "react";
 import { NodeTooltipWrapper } from "./graph-tooltip";
 import type { InternalNodeData } from "./types";
 
@@ -43,21 +44,23 @@ const GraphNodeComponent = memo(({ data }: NodeProps<Node<InternalNodeData>>) =>
         style={{ width: diameter, height: diameter + 16 }}
       >
         <div
-          className="rounded-full shadow-sm transition-shadow"
-          style={{
-            width: diameter,
-            height: diameter,
-            backgroundColor: colorVar,
-            outline: selected ? "2px solid var(--background)" : "none",
-            outlineOffset: 1,
-            boxShadow: selected
-              ? `0 0 0 3px color-mix(in oklch, ${colorVar} 40%, transparent)`
-              : undefined,
-          }}
+          className={cn(
+            "rounded-full bg-(--graph-node-color) transition-shadow",
+            selected
+              ? "outline-2 outline-offset-1 outline-solid outline-background shadow-[0_0_0_3px_color-mix(in_oklch,var(--graph-node-color)_40%,transparent)]"
+              : "shadow-sm outline-none"
+          )}
+          style={
+            {
+              width: diameter,
+              height: diameter,
+              "--graph-node-color": colorVar,
+            } as CSSProperties
+          }
         />
         <div
-          className="mt-0.5 text-[9px] font-medium text-center leading-tight truncate"
-          style={{ maxWidth: Math.max(diameter + 20, 70), color: "var(--graph-node-label)" }}
+          className="mt-0.5 text-[9px] font-medium text-center leading-tight truncate text-(--graph-node-label)"
+          style={{ maxWidth: Math.max(diameter + 20, 70) }}
         >
           {graphNode.label}
         </div>

@@ -1,279 +1,172 @@
-import { useCallback, useEffect, useState } from "react";
-import type { EvalItem, EvalSet, EvalSets } from "@/types/evals";
+/**
+ * The eval sets this browser keeps, behind query hooks, and the evaluation of
+ * one set against a table. A change to the sets is written to the browser's
+ * storage and the list is read again.
+ */
 
-const STORAGE_KEY = "antfarm-eval-sets";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useTablesApi } from "@/hooks/use-tables";
+import {
+  addEvalItem,
+  createEvalSet,
+  deleteEvalSet,
+  EVAL_SETS_QUERY_KEY,
+  type EvalItem,
+  type EvalSet,
+  type EvaluationOptions,
+  type EvaluationRow,
+  evaluateItem,
+  evaluationCannotGoOn,
+  failedEvaluationRow,
+  readEvalSets,
+  removeEvalItem,
+} from "@/lib/eval-sets";
 
-function generateId(): string {
-  return `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+/** Every eval set this browser keeps, by name. Reading storage does not wait. */
+export function useEvalSets(): { sets: EvalSet[] } {
+  const query = useQuery({
+    queryKey: EVAL_SETS_QUERY_KEY,
+    queryFn: () => readEvalSets(),
+    initialData: readEvalSets,
+    // Another tab can change the sets, so a page that is opened reads them again.
+    staleTime: 0,
+  });
+  return { sets: query.data };
 }
 
-function loadFromStorage(): EvalSets {
-  try {
-    const stored = localStorage.getItem(STORAGE_KEY);
-    return stored ? JSON.parse(stored) : {};
-  } catch {
-    console.error("Failed to load eval sets from localStorage");
-    return {};
-  }
+/** One eval set by name, or null when this browser has none with that name. */
+export function useEvalSet(name: string): EvalSet | null {
+  const { sets } = useEvalSets();
+  return sets.find((set) => set.name === name) ?? null;
 }
 
-function saveToStorage(sets: EvalSets): void {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(sets));
-  } catch (e) {
-    console.error("Failed to save eval sets to localStorage:", e);
-  }
+/** A change to the sets: written to storage, then the list is read again. */
+function useEvalSetChange<Input, Output>(change: (input: Input) => Output) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: Input) => change(input),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: EVAL_SETS_QUERY_KEY }),
+  });
 }
 
-export function useEvalSets() {
-  const [evalSets, setEvalSets] = useState<EvalSets>(() => loadFromStorage());
-
-  // Sync to localStorage whenever evalSets changes
-  useEffect(() => {
-    saveToStorage(evalSets);
-  }, [evalSets]);
-
-  const createEvalSet = useCallback(
-    (name: string): EvalSet | null => {
-      if (!name.trim()) return null;
-
-      const trimmedName = name.trim();
-      if (evalSets[trimmedName]) {
-        console.warn(`Eval set "${trimmedName}" already exists`);
-        return null;
-      }
-
-      const newSet: EvalSet = {
-        name: trimmedName,
-        createdAt: new Date().toISOString(),
-        items: [],
-      };
-
-      setEvalSets((prev) => ({
-        ...prev,
-        [trimmedName]: newSet,
-      }));
-
-      return newSet;
-    },
-    [evalSets]
+/** Creates a set, empty or with the items of an imported file. */
+export function useCreateEvalSet() {
+  return useEvalSetChange(
+    (input: { name: string; items?: Array<{ question: string; referenceAnswer: string }> }) =>
+      createEvalSet(input.name, input.items)
   );
+}
 
-  const deleteEvalSet = useCallback(
-    (name: string): boolean => {
-      if (!evalSets[name]) return false;
+export function useDeleteEvalSet() {
+  return useEvalSetChange((name: string) => deleteEvalSet(name));
+}
 
-      setEvalSets((prev) => {
-        const next = { ...prev };
-        delete next[name];
-        return next;
-      });
-
-      return true;
-    },
-    [evalSets]
+export function useAddEvalItem(set: string) {
+  return useEvalSetChange((input: { question: string; expectedAnswer: string }) =>
+    addEvalItem(set, input.question, input.expectedAnswer)
   );
+}
 
-  const addItem = useCallback(
-    (setName: string, question: string, referenceAnswer: string): EvalItem | null => {
-      if (!evalSets[setName]) {
-        console.warn(`Eval set "${setName}" does not exist`);
-        return null;
-      }
+export function useRemoveEvalItem(set: string) {
+  return useEvalSetChange((itemId: string) => removeEvalItem(set, itemId));
+}
 
-      const newItem: EvalItem = {
-        id: generateId(),
-        question: question.trim(),
-        referenceAnswer: referenceAnswer.trim(),
-        addedAt: new Date().toISOString(),
-      };
+/** How an evaluation ended. */
+export type EvaluationEnd = "finished" | "stopped" | "failed";
 
-      setEvalSets((prev) => ({
-        ...prev,
-        [setName]: {
-          ...prev[setName],
-          items: [...prev[setName].items, newItem],
-        },
-      }));
+/**
+ * The evaluation of one set against a table. The items are asked one after
+ * another, and each row is added as its item finishes. An evaluation that is
+ * stopped keeps the rows that finished.
+ */
+export function useEvaluation(table: string): {
+  rows: EvaluationRow[];
+  /** How many items the evaluation that is running, or ran last, holds. */
+  total: number;
+  isRunning: boolean;
+  /** True when the last evaluation was stopped before its last item. */
+  stopped: boolean;
+  /** The failure that ended the last evaluation, until the next one is run. */
+  error: unknown;
+  run: (items: EvalItem[], options: EvaluationOptions) => Promise<EvaluationEnd>;
+  cancel: () => void;
+  /** Stops a running evaluation and takes its rows away. */
+  clear: () => void;
+} {
+  const api = useTablesApi();
+  const [rows, setRows] = useState<EvaluationRow[]>([]);
+  const [total, setTotal] = useState(0);
+  const [stopped, setStopped] = useState(false);
+  const controller = useRef<AbortController | null>(null);
 
-      return newItem;
-    },
-    [evalSets]
-  );
-
-  const removeItem = useCallback(
-    (setName: string, itemId: string): boolean => {
-      if (!evalSets[setName]) return false;
-
-      const itemExists = evalSets[setName].items.some((item) => item.id === itemId);
-      if (!itemExists) return false;
-
-      setEvalSets((prev) => ({
-        ...prev,
-        [setName]: {
-          ...prev[setName],
-          items: prev[setName].items.filter((item) => item.id !== itemId),
-        },
-      }));
-
-      return true;
-    },
-    [evalSets]
-  );
-
-  const getEvalSet = useCallback(
-    (name: string): EvalSet | undefined => {
-      return evalSets[name];
-    },
-    [evalSets]
-  );
-
-  const getEvalSetNames = useCallback((): string[] => {
-    return Object.keys(evalSets).sort();
-  }, [evalSets]);
-
-  const exportEvalSet = useCallback(
-    (name: string): string | null => {
-      const set = evalSets[name];
-      if (!set) return null;
-      return JSON.stringify(set, null, 2);
-    },
-    [evalSets]
-  );
-
-  const importEvalSet = useCallback(
-    (jsonString: string): { success: boolean; error?: string; name?: string } => {
+  const mutation = useMutation({
+    mutationFn: async (input: {
+      items: EvalItem[];
+      options: EvaluationOptions;
+    }): Promise<EvaluationEnd> => {
+      controller.current?.abort();
+      const request = new AbortController();
+      controller.current = request;
+      setRows([]);
+      setTotal(input.items.length);
+      setStopped(false);
       try {
-        const parsed = JSON.parse(jsonString) as EvalSet;
-
-        // Validate structure
-        if (!parsed.name || typeof parsed.name !== "string") {
-          return { success: false, error: "Invalid format: missing name" };
-        }
-        if (!Array.isArray(parsed.items)) {
-          return { success: false, error: "Invalid format: missing items array" };
-        }
-
-        // Check for duplicate name
-        if (evalSets[parsed.name]) {
-          return { success: false, error: `Eval set "${parsed.name}" already exists` };
-        }
-
-        // Validate and normalize items
-        const validItems: EvalItem[] = [];
-        for (const item of parsed.items) {
-          if (!item.question || !item.referenceAnswer) {
-            continue; // Skip invalid items
+        for (const item of input.items) {
+          if (request.signal.aborted) break;
+          const started = performance.now();
+          try {
+            const row = await evaluateItem(api, table, item, input.options, request.signal);
+            if (request.signal.aborted) break;
+            setRows((held) => [...held, row]);
+          } catch (cause) {
+            if (request.signal.aborted) break;
+            // A failure every item would meet ends the evaluation.
+            if (evaluationCannotGoOn(cause)) throw cause;
+            setRows((held) => [
+              ...held,
+              failedEvaluationRow(item, cause, performance.now() - started),
+            ]);
           }
-          validItems.push({
-            id: item.id || generateId(),
-            question: String(item.question).trim(),
-            referenceAnswer: String(item.referenceAnswer).trim(),
-            addedAt: item.addedAt || new Date().toISOString(),
-          });
         }
-
-        const importedSet: EvalSet = {
-          name: parsed.name.trim(),
-          createdAt: parsed.createdAt || new Date().toISOString(),
-          items: validItems,
-        };
-
-        setEvalSets((prev) => ({
-          ...prev,
-          [importedSet.name]: importedSet,
-        }));
-
-        return { success: true, name: importedSet.name };
-      } catch (e) {
-        return { success: false, error: `Failed to parse JSON: ${e}` };
+        if (request.signal.aborted) {
+          if (controller.current === request) setStopped(true);
+          return "stopped";
+        }
+        return "finished";
+      } finally {
+        if (controller.current === request) controller.current = null;
       }
     },
-    [evalSets]
+  });
+  const { mutateAsync, reset } = mutation;
+
+  const run = useCallback(
+    (items: EvalItem[], options: EvaluationOptions) =>
+      mutateAsync({ items, options }).catch((): EvaluationEnd => "failed"),
+    [mutateAsync]
   );
+  const cancel = useCallback(() => controller.current?.abort(), []);
+  const clear = useCallback(() => {
+    controller.current?.abort();
+    controller.current = null;
+    setRows([]);
+    setTotal(0);
+    setStopped(false);
+    reset();
+  }, [reset]);
 
-  // Promptfoo format: array of { vars: { question, reference_answer }, metadata?: {...} }
-  const importPromptfooSet = useCallback(
-    (
-      jsonString: string,
-      name: string
-    ): { success: boolean; error?: string; name?: string; count?: number } => {
-      const trimmedName = name.trim();
-      if (!trimmedName) {
-        return { success: false, error: "Name is required" };
-      }
-
-      if (evalSets[trimmedName]) {
-        return { success: false, error: `Eval set "${trimmedName}" already exists` };
-      }
-
-      try {
-        const parsed = JSON.parse(jsonString);
-
-        // Validate it's an array
-        if (!Array.isArray(parsed)) {
-          return { success: false, error: "Invalid promptfoo format: expected an array" };
-        }
-
-        // Extract items from promptfoo format
-        const validItems: EvalItem[] = [];
-        for (const entry of parsed) {
-          const vars = entry.vars;
-          if (!vars || typeof vars !== "object") {
-            continue; // Skip entries without vars
-          }
-
-          const question = vars.question;
-          const referenceAnswer = vars.reference_answer;
-
-          if (!question || !referenceAnswer) {
-            continue; // Skip entries without question or reference_answer
-          }
-
-          validItems.push({
-            id: generateId(),
-            question: String(question).trim(),
-            referenceAnswer: String(referenceAnswer).trim(),
-            addedAt: new Date().toISOString(),
-          });
-        }
-
-        if (validItems.length === 0) {
-          return {
-            success: false,
-            error: "No valid items found. Expected format: [{vars: {question, reference_answer}}]",
-          };
-        }
-
-        const importedSet: EvalSet = {
-          name: trimmedName,
-          createdAt: new Date().toISOString(),
-          items: validItems,
-        };
-
-        setEvalSets((prev) => ({
-          ...prev,
-          [importedSet.name]: importedSet,
-        }));
-
-        return { success: true, name: importedSet.name, count: validItems.length };
-      } catch (e) {
-        return { success: false, error: `Failed to parse JSON: ${e}` };
-      }
-    },
-    [evalSets]
-  );
+  // An evaluation that is still running when the page is left is stopped.
+  useEffect(() => () => controller.current?.abort(), []);
 
   return {
-    evalSets,
-    createEvalSet,
-    deleteEvalSet,
-    addItem,
-    removeItem,
-    getEvalSet,
-    getEvalSetNames,
-    exportEvalSet,
-    importEvalSet,
-    importPromptfooSet,
+    rows,
+    total,
+    isRunning: mutation.isPending,
+    stopped,
+    error: mutation.isError ? mutation.error : null,
+    run,
+    cancel,
+    clear,
   };
 }

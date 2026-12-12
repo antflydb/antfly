@@ -38,7 +38,8 @@
     "dev": "vite build --watch",
     "typecheck": "tsc --noEmit",
     "clean": "rm -rf dist",
-    "lint": "biome check src/"
+    "lint": "biome check src/ && pnpm run lint:design-system",
+    "lint:design-system": "node ../../scripts/lint-design-system.mjs"
   },
   "peerDependencies": {
     "@antfly/design-system": "workspace:*",

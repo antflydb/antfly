@@ -12,6 +12,7 @@ import {
 } from "react";
 import { useApiConfig } from "@/hooks/use-api-config";
 import { useAuth } from "@/hooks/use-auth";
+import { sessionFetchFor } from "@/lib/api-request";
 
 export type ChatGPTModel = { slug: string; display_name: string; visibility: string };
 export function chatGPTErrorMessage(error: unknown): string {
@@ -42,6 +43,8 @@ interface State {
   models: Record<string, ChatGPTModel[]>;
   error: string | null;
   loadModels: (connectionId: string) => Promise<void>;
+  /** Asks the server for the accounts again. */
+  reload: () => void;
 }
 const empty: State = {
   supported: false,
@@ -50,6 +53,7 @@ const empty: State = {
   models: {},
   error: null,
   loadModels: async () => {},
+  reload: () => {},
 };
 const Context = createContext<State>(empty);
 export function useChatGPT(): State {
@@ -63,7 +67,12 @@ export function ChatGPTProvider({ children }: { children: ReactNode }) {
   // and model catalogs using the application session. OAuth tokens
   // are never available here; only safe summaries and opaque references are.
   const client = useMemo(() => {
-    return new AntflyClient({ baseUrl: apiUrl, ...(credentials ? { auth: credentials } : {}) });
+    return new AntflyClient({
+      baseUrl: apiUrl,
+      // The requests carry the session and none of the browser's own credentials.
+      fetch: sessionFetchFor(apiUrl),
+      ...(credentials ? { auth: credentials } : {}),
+    });
   }, [apiUrl, credentials]);
   const [supported, setSupported] = useState(false);
   const [unavailableMessage, setUnavailableMessage] = useState<string | null>(
@@ -72,6 +81,8 @@ export function ChatGPTProvider({ children }: { children: ReactNode }) {
   const [accounts, setAccounts] = useState<ChatGPTAccount[]>([]);
   const [models, setModels] = useState<Record<string, ChatGPTModel[]>>({});
   const [error, setError] = useState<string | null>(null);
+  const [asked, setAsked] = useState(0);
+  const reload = useCallback(() => setAsked((count) => count + 1), []);
   const scope = useRef<AbortController | null>(null);
   const modelRequests = useRef(new Map<string, symbol>());
   const modelCatalog = useRef<Record<string, ChatGPTModel[]>>({});
@@ -79,12 +90,14 @@ export function ChatGPTProvider({ children }: { children: ReactNode }) {
     async (signal: AbortSignal) => {
       const result = await client.chatgpt.accounts(signal);
       if (signal.aborted) return;
-      setAccounts(result.accounts);
+      // An answer without the list holds no accounts.
+      setAccounts(result.accounts ?? []);
       setSupported(true);
       setUnavailableMessage(null);
     },
     [client]
   );
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `asked` asks again without another change
   useEffect(() => {
     const controller = new AbortController();
     scope.current = controller;
@@ -120,7 +133,7 @@ export function ChatGPTProvider({ children }: { children: ReactNode }) {
     return () => {
       controller.abort();
     };
-  }, [client, refresh, isAuthenticated, isLoading]);
+  }, [client, refresh, isAuthenticated, isLoading, asked]);
 
   const loadModels = useCallback(
     async (id: string) => {
@@ -160,6 +173,7 @@ export function ChatGPTProvider({ children }: { children: ReactNode }) {
         models,
         error,
         loadModels,
+        reload,
       }}
     >
       {children}

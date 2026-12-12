@@ -45,7 +45,18 @@ export default defineConfig({
   projects: [
     {
       name: "chromium",
-      use: { ...devices["Desktop Chrome"], ...(useSystemChrome ? { channel: "chrome" } : {}) },
+      use: {
+        ...devices["Desktop Chrome"],
+        ...(useSystemChrome
+          ? {
+              channel: "chrome",
+              // Branded Chrome wakes GoogleUpdater about 20 seconds after launch. The updater
+              // inherits Chrome's stdout and stderr and runs for minutes, so Playwright never sees
+              // the browser's pipes close and each worker waits out its 5 minute stop timeout.
+              launchOptions: { args: ["--disable-updater-scheduler"] },
+            }
+          : {}),
+      },
     },
 
     {

@@ -28,8 +28,11 @@
   "files": [
     "dist",
     "src/fonts",
+    "DESIGN.md",
     "LICENSE",
-    "THIRD_PARTY_NOTICES.md"
+    "THIRD_PARTY_NOTICES.md",
+    "PRIMITIVES.md",
+    "primitives.json"
   ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -78,6 +81,10 @@
       "style": "./dist/charts.css",
       "default": "./dist/charts.css"
     },
+    "./console": {
+      "types": "./dist/console/index.d.ts",
+      "import": "./dist/console/index.js"
+    },
     "./templates": {
       "types": "./dist/templates/index.d.ts",
       "import": "./dist/templates/index.js"
@@ -101,9 +108,12 @@
     "build:styles": "tailwindcss -i ./src/styles.css -o ./dist/index.css",
     "build:css-assets": "mkdir -p dist/tokens/fonts && cp -R src/tokens/* dist/tokens/ && cp -R src/fonts/aeonik dist/tokens/fonts/ && cp src/theme.css dist/theme.css && cp src/base.css dist/base.css && cp src/charts.css dist/charts.css && cp src/dashboard.css dist/dashboard.css",
     "typecheck": "tsc --noEmit",
+    "test": "vitest run --maxWorkers=2 && node --test ../../scripts/lint-design-system.test.mjs",
+    "test:watch": "vitest",
     "dev": "pnpm run build:styles --watch",
     "clean": "rm -rf dist",
-    "lint": "biome lint src"
+    "lint": "biome lint src && pnpm run lint:design-system",
+    "lint:design-system": "node ../../scripts/lint-design-system.mjs"
   },
   "dependencies": {
     "@shadcn/react": "^0.3.1",
@@ -133,15 +143,22 @@
   },
   "devDependencies": {
     "@tailwindcss/cli": "^4.3.1",
+    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/react": "^16.3.2",
+    "@testing-library/user-event": "^14.6.1",
     "@types/node": "^25.9.3",
     "@types/react": "^19.2.17",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^6.0.2",
+    "jsdom": "^29.1.1",
+    "react": "^19.2.7",
+    "react-dom": "^19.2.7",
     "rollup-plugin-preserve-directives": "^0.4.0",
     "tailwindcss": "^4.3.1",
     "typescript": "5.9.3",
     "vite": "^8.0.16",
     "vite-plugin-dts": "^5.0.2",
-    "vite-tsconfig-paths": "^6.1.1"
+    "vite-tsconfig-paths": "^6.1.1",
+    "vitest": "^4.1.9"
   }
 }
