@@ -99,6 +99,9 @@ pub fn add(
                 .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
             });
             tests.executable.root_module.addObject(test_metadata.object);
+            // The provisioned source suite opens the Debug storage engine
+            // on the test process's main thread, like the Debug CLI.
+            if (index == 1 and optimize == .debug) tests.executable.stack_size = 32 * 1024 * 1024;
             if (index == 1) @import("../../../build_support/antfly/test_support.zig").addTestCheckStep(b, tests.object, "antfly-storage-owner-source-check", "Type-check the owning provisioned source tests without emitting their binary");
             runs[index] = tests.run(b);
             if (index == 0) b.step("history-resolution-owner-test", "Verify compiled immutable resolution reads and qualified cuts").dependOn(&runs[index].step);
