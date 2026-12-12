@@ -151,6 +151,56 @@ test "QuePaxa HTTP first round reads the proposer payload once for all voters" {
     try std.testing.expectEqualSlices(u8, &bytes, recovered.bytes());
 }
 
+test "QuePaxa HTTP retransmits a conditional proposal after losing its vote replies" {
+    const Wire = Log.PeerProtocol;
+    const Http = transport.http_common;
+    const ReplyLoss = struct {
+        inner: Http.RequestExecutor,
+        key: [32]u8,
+        initial: [members.len]?Log.Request = @splat(null),
+        repeated: [members.len]bool = @splat(false),
+
+        fn exchange(ptr: *anyopaque, alloc: std.mem.Allocator, req: Http.HttpRequest) !Http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const frame = try Wire.decode(&self.key, 1 << 20, req.body);
+            if (frame.message == .record and frame.message.record.req.step == 4) {
+                const voter = std.mem.indexOfScalar(u64, &members, frame.to) orelse return error.UnknownVoter;
+                const request = frame.message.record.req;
+                // A round runs at most one worker for each recorder and joins
+                // them all before it retransmits.
+                if (self.initial[voter]) |previous| {
+                    self.repeated[voter] = std.meta.eql(request, previous);
+                } else {
+                    var reply = try self.inner.execute(alloc, req);
+                    defer reply.deinit(alloc);
+                    try std.testing.expectEqual(200, reply.status);
+                    self.initial[voter] = request;
+                    return error.ConnectionResetByPeer;
+                }
+            }
+            return self.inner.execute(alloc, req);
+        }
+
+        fn concurrent(_: *const anyopaque) bool {
+            return true;
+        }
+    };
+
+    var cluster: Cluster = undefined;
+    try cluster.initGroups(group_id, 0, true, members, null);
+    defer cluster.deinit();
+    const proposer = &cluster.peers[1];
+    var link: ReplyLoss = .{ .inner = proposer.transport, .key = proposer.log.config.peerKey(proposer.config.key) };
+    proposer.transport = .{ .ptr = &link, .vtable = &.{ .execute = ReplyLoss.exchange, .supports_concurrent_requests = ReplyLoss.concurrent } };
+    var rng = std.Random.DefaultPrng.init(19);
+
+    try std.testing.expectEqual(1, try proposer.submitAfter(0, 5, "conditional update", rng.random(), 32));
+    try std.testing.expect(link.initial[0] != null);
+    try std.testing.expect(link.initial[2] != null);
+    try std.testing.expect(link.repeated[0] or link.repeated[2]);
+    try std.testing.expectEqual(Log.digest(5, "conditional update"), (try proposer.log.decision(try proposer.log.slot(1))).?);
+}
+
 test "QuePaxa HTTP records the next vote with its predecessor and falls back for older peers" {
     const Wire = Log.PeerProtocol;
     const Http = @import("antfly").raft.transport.http_common;

@@ -13731,16 +13731,33 @@ pub const ApiHttpServer = struct {
         self.source.freeAdminSnapshot(snapshot);
     }
 
+    // This adapter accepts platform deadlines from API callers. Translate at
+    // the provider boundary, where routing may use a distinct awake clock.
+    fn catalogProviderDeadline(routing: table_catalog.CatalogRoutingSource, platform_deadline_ns: ?u64) ?u64 {
+        const budget: table_catalog.RoutingBudget = .{ .io = routing.io };
+        return budget.deadlineFrom(.{ .deadline_ns = platform_deadline_ns });
+    }
+
     fn apiHttpServerCatalogRoutingSnapshot(ptr: *anyopaque, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
         const routing = self.source.routingSource() orelse return error.CatalogRoutingUnavailable;
-        return try routing.projection.snapshot(routing.projection.ptr, deadline_ns);
+        const provider_deadline = catalogProviderDeadline(routing, deadline_ns);
+        // Use the stable callback ABI when the capability exposes the same
+        // provider through StatusSource. Keep its matching snapshot release.
+        if (routing.projection.ptr == self.source.ptr and
+            routing.projection.snapshot == self.source.vtable.routing_snapshot)
+            return self.source.routingSnapshot(provider_deadline);
+        return routing.projection.snapshot(routing.projection.ptr, provider_deadline);
     }
 
     fn apiHttpServerCatalogLinearizableRoutingSnapshot(ptr: *anyopaque, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
         const routing = self.source.routingSource() orelse return error.CatalogRoutingUnavailable;
-        return try routing.authority.linearizable_snapshot(routing.authority.ptr, deadline_ns);
+        const provider_deadline = catalogProviderDeadline(routing, deadline_ns);
+        if (routing.authority.ptr == self.source.ptr and
+            routing.authority.linearizable_snapshot == self.source.vtable.linearizable_routing_snapshot)
+            return self.source.linearizableRoutingSnapshot(provider_deadline);
+        return routing.authority.linearizable_snapshot(routing.authority.ptr, provider_deadline);
     }
 
     fn apiHttpServerCatalogFreeRoutingSnapshot(ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void {
@@ -13752,7 +13769,7 @@ pub const ApiHttpServer = struct {
     fn apiHttpServerCatalogWaitForRoutingChange(ptr: *anyopaque, observed_token: metadata_api.CatalogRoutingChangeToken, deadline_ns: u64, probe_interval_ns: u64) !table_catalog.CatalogChangeWaitResult {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
         const routing = self.source.routingSource() orelse return error.CatalogRoutingUnavailable;
-        return try routing.waitForChange(observed_token, deadline_ns, probe_interval_ns);
+        return try routing.waitForChange(observed_token, catalogProviderDeadline(routing, deadline_ns).?, probe_interval_ns);
     }
 
     fn apiHttpServerCatalogAwaitRoute(
@@ -13770,7 +13787,7 @@ pub const ApiHttpServer = struct {
             routing,
             table_name,
             query,
-            deadline_ns,
+            catalogProviderDeadline(routing, deadline_ns).?,
             probe_interval_ns,
         );
     }

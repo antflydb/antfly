@@ -1976,6 +1976,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         a.free(encoded);
                         return err;
                     };
+                    proposal_wait.write_position = .{ .group = group, .slot = prefix +| 1 };
                     var dispatched = false;
                     const dispatch_flag = if (work.proposal_receipt != null) &dispatched else may_have_effects;
                     break :blk proposal_wait.runTracked(.row, Peer.submitAfter, .{ self.peer, prefix, id, encoded, random, self.max_rounds }, dispatch_flag) catch |err| {
@@ -1996,7 +1997,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                                 if (dispatched) {
                                     work.proposal_receipt.?.* = .{ .term = work.work_token.?.configuration, .index = prefix +| 1 };
                                 }
-                                return error.RaftBatchWriteOutcomeUnknown;
+                                return unknownWriteOutcome(group, prefix +| 1, .submit, err);
                             },
                         }
                     };
@@ -2008,18 +2009,18 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     self.peer.applyThrough(index, self.sink, self.max_entries) catch |err| switch (err) {
                         error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
                             if (shared) {
-                                _ = proposal_wait.nextWait() catch return error.RaftBatchWriteOutcomeUnknown;
+                                _ = proposal_wait.nextWait() catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
                             } else {
-                                checkActive(source, fence, cancellation, deadline) catch return error.RaftBatchWriteOutcomeUnknown;
+                                checkActive(source, fence, cancellation, deadline) catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
                             }
-                            self.peer.io.sleep(.fromMilliseconds(1), .awake) catch return error.RaftBatchWriteOutcomeUnknown;
+                            self.peer.io.sleep(.fromMilliseconds(1), .awake) catch |failure| return unknownWriteOutcome(group, index, .apply, failure);
                             continue;
                         },
-                        else => return error.RaftBatchWriteOutcomeUnknown,
+                        else => return unknownWriteOutcome(group, index, .apply, err),
                     };
                     break;
                 }
-                const result = self.peer.commandResult(index, id, encoded, self.sink) catch return error.RaftBatchWriteOutcomeUnknown;
+                const result = self.peer.commandResult(index, id, encoded, self.sink) catch |err| return unknownWriteOutcome(group, index, .result, err);
                 if (result.rejection) |rejection| {
                     if (result.primary_effect_absent and (self.binding.native_first or
                         (req.writes.len == 0 and req.deletes.len == 0 and rejection == error.IntentConflict)))
@@ -2757,10 +2758,27 @@ test "QuePaxa coalesces passive cancellation and preserves the earliest deadline
     try std.testing.expect(follower.work.singleKey() == null);
 }
 
+const UnknownWritePhase = enum { wait, submit, apply, result };
+var next_unknown_write_log: [@typeInfo(UnknownWritePhase).@"enum".field_names.len]std.atomic.Value(u64) =
+    @splat(.init(0));
+
+fn unknownWriteOutcome(group: u64, slot: u64, phase: UnknownWritePhase, err: anyerror) error{RaftBatchWriteOutcomeUnknown} {
+    const next = &next_unknown_write_log[@backingInt(phase)];
+    const now = @import("antfly_platform").time.monotonicNs();
+    const previous = next.load(.monotonic);
+    if (now >= previous and next.cmpxchgStrong(previous, now +| 5 * std.time.ns_per_s, .monotonic, .monotonic) == null) {
+        std.log.warn("QuePaxa write outcome unknown group_id={} slot={} phase={s} err={s}", .{
+            group, slot, @tagName(phase), @errorName(err),
+        });
+    }
+    return error.RaftBatchWriteOutcomeUnknown;
+}
+
 const ConsensusWait = struct {
     io: std.Io,
     clock: catalog.RoutingBudget,
     cancellation: types.CancellationToken,
+    write_position: ?struct { group: u64, slot: u64 } = null,
 
     /// Peer RPC timeouts are independent of the caller's routing budget.
     /// Wait on that budget and join the peer task before releasing its
@@ -2791,7 +2809,9 @@ const ConsensusWait = struct {
         self.wait(&done) catch |err| {
             // Only a reply from the peer can prove another row won the
             // slot. A caller-owned checkpoint may return any error.
-            return if (phase == .row) error.RaftBatchWriteOutcomeUnknown else err;
+            if (phase != .row) return err;
+            if (self.write_position) |position| return unknownWriteOutcome(position.group, position.slot, .wait, err);
+            return error.RaftBatchWriteOutcomeUnknown;
         };
         return task.await(io);
     }

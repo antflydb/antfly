@@ -613,13 +613,22 @@ pub fn Peer(comptime Log: type) type {
                 .committed => |index| return index,
                 .proposal => |p| p,
             };
-            for (0..max_rounds) |_| switch (try self.round(&proposal, random)) {
-                .decide => |value| {
-                    if (value != expected) return error.PrefixChanged;
+            for (0..max_rounds) |attempt| {
+                const action = self.round(&proposal, random) catch |err| switch (err) {
+                    error.QuorumUnavailable => {
+                        if (attempt + 1 == max_rounds) return err;
+                        // Keep the exact slot, value, and per-recorder priorities.
+                        // A missing reply can hide a durable vote for this round.
+                        try self.io.sleep(.fromMilliseconds(10), .awake);
+                        continue;
+                    },
+                    else => return err,
+                };
+                if (action == .decide) {
+                    if (action.decide != expected) return error.PrefixChanged;
                     return proposal.slot.index;
-                },
-                else => {},
-            };
+                }
+            }
             return error.ProposalBudgetExhausted;
         }
 

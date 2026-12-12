@@ -72,7 +72,8 @@ responses encountered while the worker was suspended. Pass
 ### Production SQL reads
 
 From `zig/`, run the catalog recovery harness with `antfly-metadata` and
-`antfly-data` built in `zig-out/bin`.
+`antfly-data` built in `zig-out/bin`. Pass `--root` with an empty directory
+to retain both services' logs and replica files after the run.
 
 ```sh
 python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
@@ -102,6 +103,30 @@ python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
   --data-binary zig-out/bin/antfly-data --sql-session \
   --metadata-backend quepaxa --data-backend quepaxa
 ```
+
+On December 11, 2026, both stacks passed `--sql-ddl` and `--sql-session`
+with stripped Debug builds. The SQL session case previously failed on both
+stacks after the metadata restart. The HTTP server now translates API routing
+deadlines into the provider's clock and uses the runtime callback ABI for the
+hosted routing snapshots.
+
+Raft also passed `--sql-database-prepared-lost-reply`. QuePaxa passed
+`--sql-database-prepared-commit` and
+`--sql-database-prepared-rollback-lost-reply`. QuePaxa passed three of four
+lost-commit-reply trials with the final stripped binaries. In the failed
+trial, background recovery resolved the committed participants and the
+restarted cluster returned the committed rows. A subsequent SELECT on a
+fresh connection returned SQLSTATE `40003`, before the final database
+retirement checks. The data server logged `RaftBatchWriteOutcomeUnknown`.
+
+Eight further trials with phase logging all passed. The injected outage
+still produced `QuorumUnavailable` during conditional proposals. The shard
+HTTP suite now drops both remote vote replies after the voters have recorded
+them and verifies that QuePaxa retransmits the original proposal at the same
+slot, preserving each voter's priority. With bounded retransmission in the
+data executable, four more lost-commit-reply trials passed, as did the
+lost-rollback-reply control and the session test on each engine. The
+earlier fresh-connection failure did not recur in either campaign.
 
 Use `--sql-drop` with matching metadata and data engines to retire a populated
 SQL table with no foreign-key parents. Every catalog reader must report the
@@ -247,6 +272,39 @@ also counts applied log slots during the timed interval. In either engine, the
 fixture stops all three data voters and reopens the two that did not originate
 the writes. The cold majority must recover every counter at its final
 acknowledged value before the harness deletes the keys.
+
+#### Indexed document lifecycles
+
+Add `--mixed-row-lifecycle` to the full-stack mixed workload. Each client
+increments its counter, inserts a separate document, and deletes that
+document. A different voter checks the result of each mutation through a
+strong point read. Before cleanup, both cold survivors must recover the
+counter, report the deleted document absent, and return no full-text
+postings for the deleted documents.
+
+On December 11, 2026, two interleaved pairs at each concurrency used the
+same stripped arm64 macOS Debug executables on a shared workstation.
+Both stacks ran with `--mixed-rows CLIENTS 12 --mixed-default-full-text
+--mixed-row-lifecycle --mixed-write-admission-limit 32 --mixed-read-voters 2
+--mixed-read-concurrency HALF_CLIENTS`. Each cycle measures three mutations
+and three strong reads. All eight runs passed cold recovery.
+[Per-trial results and executable digests](results/hosted-stack-row-lifecycle-2026-12-11-macos-arm64.jsonl)
+
+| Clients | Stack | Ops/s | Insert p99 | Update p99 | Delete p99 | First cold read |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 16 | Raft | 246 | 226 ms | 200 ms | 158 ms | 3.66 s |
+| 16 | QuePaxa | 282 | 136 ms | 182 ms | 111 ms | 1.67 s |
+| 32 | Raft | 272 | 396 ms | 330 ms | 252 ms | 3.05 s |
+| 32 | QuePaxa | 393 | 202 ms | 168 ms | 187 ms | 2.12 s |
+
+The table shows medians of individual trial summaries. The median paired
+QuePaxa throughput gain was 15% at 16 clients and 44% at 32. The same
+results file includes three update/read pairs per concurrency with 25
+cycles per client and the lifecycle flag omitted. All 12 update/read
+trials passed. QuePaxa's paired throughput gains were 12% and 29%.
+At 32 clients its median update p99 was 414 ms versus 360 ms for Raft.
+
+#### Earlier indexed and unindexed trials
 
 One full-stack comparison using local Debug executables ran 400 updates and
 400 strong reads per stack with 16 clients and the built-in full-text index.

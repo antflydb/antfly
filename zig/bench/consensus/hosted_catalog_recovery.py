@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from threading import Barrier, BoundedSemaphore
 
@@ -134,10 +135,19 @@ def mixed_index_label(count):
     return "queuedindexodd" if count % 2 else "queuedindexeven"
 
 
-def assert_mixed_index(reader, keys, count):
+MIXED_EPHEMERAL_LABEL = "queuedindexephemeral"
+
+
+def mixed_ephemeral_key(key):
+    return f"{key}-ephemeral"
+
+
+def assert_mixed_index(reader, keys, count, *, row_lifecycle=False):
     expected = {mixed_index_label(count): set(keys)}
     for stale in (mixed_index_label(0), mixed_index_label(count + 1)):
         expected[stale] = set()
+    if row_lifecycle:
+        expected[MIXED_EPHEMERAL_LABEL] = set()
     deadline = time.monotonic() + 35
     for label, expected_keys in expected.items():
         while True:
@@ -171,7 +181,9 @@ REQUEST_DISPATCH_UNAVAILABLE = (
 )
 
 
-def assert_mixed_document(reader, key, count, indexed, *, cold=False, admission=None):
+def assert_mixed_document(
+    reader, key, count, indexed, *, cold=False, admission=None, label=None
+):
     deadline = time.monotonic() + 8
     retries = Counter()
     uri = reader + f"/db/v1/tables/placed/documents/{key}?consistency=read_index"
@@ -190,11 +202,14 @@ def assert_mixed_document(reader, key, count, indexed, *, cold=False, admission=
             if admission is not None:
                 admission.release()
         if status != 503:
+            if count is None:
+                assert status == 404, (key, status, body)
+                return retries
             assert status == 200, (status, body)
             document = json.loads(body)
             assert document["count"] == count, (key, document)
             if indexed:
-                assert document["label"] == mixed_index_label(count), (
+                assert document["label"] == (label or mixed_index_label(count)), (
                     key,
                     document,
                 )
@@ -228,6 +243,7 @@ def measure_public_mixed_rows(
     profile="custom_schema",
     write_admission_limit=None,
     read_concurrency=None,
+    row_lifecycle=False,
 ):
     table_path = "/db/v1/tables/placed"
     batch_url = writer + table_path + "/batch"
@@ -274,6 +290,12 @@ def measure_public_mixed_rows(
         assert_mixed_document(readers[voter], key, 0, indexed)
 
     ready = Barrier(clients + 1)
+    lifecycle_operations = (
+        "inserts",
+        "reads_after_insert",
+        "deletes",
+        "reads_after_delete",
+    )
 
     def run_client(key, voter):
         operations = [{"op": "$inc", "path": "count", "value": 1}]
@@ -288,6 +310,10 @@ def measure_public_mixed_rows(
         write_retries = 0
         dispatch_retries = 0
         read_retries = Counter()
+        lifecycle_samples = (
+            {kind: [] for kind in lifecycle_operations} if row_lifecycle else {}
+        )
+        ephemeral = mixed_ephemeral_key(key)
         ready.wait()
         for count in range(1, iterations + 1):
             if indexed:
@@ -305,7 +331,44 @@ def measure_public_mixed_rows(
                 )
             )
             reads.append(time.monotonic_ns() - begin)
-        return writes, reads, write_retries, dispatch_retries, read_retries
+            if row_lifecycle:
+                document = {"count": count}
+                if indexed:
+                    document["label"] = MIXED_EPHEMERAL_LABEL
+                for kind, payload, acknowledged, expected, read_kind in (
+                    (
+                        "inserts",
+                        {ephemeral: document},
+                        "inserted",
+                        count,
+                        "reads_after_insert",
+                    ),
+                    ("deletes", [ephemeral], "deleted", None, "reads_after_delete"),
+                ):
+                    begin = time.monotonic_ns()
+                    outcome, retries, rejected = write({kind: payload})
+                    lifecycle_samples[kind].append(time.monotonic_ns() - begin)
+                    write_retries += retries
+                    dispatch_retries += rejected
+                    assert outcome[acknowledged] == 1, outcome
+                    begin = time.monotonic_ns()
+                    read_retries.update(
+                        assert_mixed_document(
+                            readers[voter],
+                            ephemeral,
+                            expected,
+                            indexed,
+                            admission=admissions[voter],
+                            label=MIXED_EPHEMERAL_LABEL,
+                        )
+                    )
+                    lifecycle_samples[read_kind].append(time.monotonic_ns() - begin)
+        return {
+            "samples": {"updates": writes, "strong_reads": reads, **lifecycle_samples},
+            "write_admission_retries": write_retries,
+            "write_dispatch_retries": dispatch_retries,
+            "read_retries": read_retries,
+        }
 
     first_index = quepaxa_applied_index(checkpoint) if checkpoint else None
     with ThreadPoolExecutor(max_workers=clients) as pool:
@@ -320,8 +383,8 @@ def measure_public_mixed_rows(
         else {}
     )
     read_retries = Counter()
-    for _, _, _, _, retries in results:
-        read_retries.update(retries)
+    for result in results:
+        read_retries.update(result["read_retries"])
 
     def summarize(samples):
         samples = sorted(samples)
@@ -333,9 +396,16 @@ def measure_public_mixed_rows(
 
     if indexed:
         for reader in readers:
-            assert_mixed_index(reader, keys, iterations)
+            assert_mixed_index(reader, keys, iterations, row_lifecycle=row_lifecycle)
     for key, voter in assignments:
         assert_mixed_document(readers[voter], key, iterations, indexed)
+    latencies = {
+        kind: summarize(
+            sample for result in results for sample in result["samples"][kind]
+        )
+        for kind in results[0]["samples"]
+    }
+    operation_count = sum(summary["count"] for summary in latencies.values())
     print(
         json.dumps(
             {
@@ -348,18 +418,14 @@ def measure_public_mixed_rows(
                 "write_admission_limit_override": write_admission_limit,
                 "read_concurrency_limit": read_concurrency,
                 "read_voters": len(readers),
-                "operations_per_s": round(2 * clients * iterations * 1e9 / elapsed, 2),
-                "updates": summarize(
-                    sample for writes, _, _, _, _ in results for sample in writes
-                ),
-                "strong_reads": summarize(
-                    sample for _, reads, _, _, _ in results for sample in reads
-                ),
+                "phase": "steady",
+                "operations_per_s": round(operation_count * 1e9 / elapsed, 2),
+                **latencies,
                 "write_admission_retries": sum(
-                    retries for _, _, retries, _, _ in results
+                    result["write_admission_retries"] for result in results
                 ),
                 "write_dispatch_retries": sum(
-                    retries for _, _, _, retries, _ in results
+                    result["write_dispatch_retries"] for result in results
                 ),
                 "strong_read_retries": sum(read_retries.values()),
                 "strong_read_dispatch_retries": read_retries["dispatch"],
@@ -367,6 +433,7 @@ def measure_public_mixed_rows(
                     "storage_unavailable"
                 ],
                 **slots,
+                **({"row_lifecycle": True} if row_lifecycle else {}),
             }
         ),
         flush=True,
@@ -1753,6 +1820,7 @@ def assert_initial_placement(
     sql_validation_cli=None,
     mixed_rows=None,
     mixed_profile="custom_schema",
+    mixed_row_lifecycle=False,
     follower_data_binary=None,
     write_admission_limit=None,
     read_concurrency=None,
@@ -3120,6 +3188,14 @@ def assert_initial_placement(
                     mixed_profile == "default_full_text",
                     cold=True,
                 )
+                if mixed_row_lifecycle:
+                    assert_mixed_document(
+                        api_url,
+                        mixed_ephemeral_key(key),
+                        None,
+                        False,
+                        cold=True,
+                    )
             except TimeoutError as err:
                 if checkpoint is None:
                     raise
@@ -3130,12 +3206,25 @@ def assert_initial_placement(
         if checkpoint is not None:
             assert quepaxa_applied_index(checkpoint) >= acknowledged_cut
         if mixed_profile == "default_full_text":
-            assert_mixed_index(api_url, keys, mixed_rows[1])
-        print(
-            f"Cold data quorum verified all {len(keys)} mixed-workload counters "
-            f"on {metadata_backend} metadata.",
-            flush=True,
-        )
+            assert_mixed_index(
+                api_url, keys, mixed_rows[1], row_lifecycle=mixed_row_lifecycle
+            )
+
+    def recover_mixed_rows(stores, survivors, read_path, keys, acknowledged_cut=None):
+        start = time.monotonic_ns()
+        restarted = cold_open_data_majority(stores, survivors, read_path)
+        first_read = time.monotonic_ns()
+        for voter in survivors:
+            checkpoint = None
+            if acknowledged_cut is not None:
+                (checkpoint,) = (cluster.root / f"data-{voter}").rglob(
+                    "quepaxa-applied.v1"
+                )
+            verify_cold_mixed_rows(
+                restarted[voter]["api_url"], keys, checkpoint, acknowledged_cut
+            )
+        verified = time.monotonic_ns()
+        api_url = restarted[survivors[-1]]["api_url"]
         status, body = json_request(
             api_url + "/db/v1/tables/placed/batch",
             "POST",
@@ -3146,6 +3235,29 @@ def assert_initial_placement(
             status,
             body,
         )
+        print(
+            json.dumps(
+                {
+                    "phase": "cold_majority",
+                    "data_backend": "quepaxa" if quepaxa_data else "raft",
+                    "metadata_backend": metadata_backend,
+                    "first_verified_strong_read_ms": round(
+                        (first_read - start) / 1e6, 3
+                    ),
+                    "all_counters_verified_ms": round((verified - start) / 1e6, 3),
+                    "recovered_counters": len(keys),
+                    **(
+                        {"verified_deleted_documents": len(keys)}
+                        if mixed_row_lifecycle
+                        else {}
+                    ),
+                    "verified_voters": len(survivors),
+                    "default_full_text": mixed_profile == "default_full_text",
+                }
+            ),
+            flush=True,
+        )
+        return restarted
 
     try:
         for node_id in ids:
@@ -3307,6 +3419,7 @@ def assert_initial_placement(
                                 metadata_backend=metadata_backend,
                                 checkpoint=checkpoints[0],
                                 profile=mixed_profile,
+                                row_lifecycle=mixed_row_lifecycle,
                                 write_admission_limit=write_admission_limit,
                                 read_concurrency=read_concurrency,
                             )
@@ -3322,20 +3435,21 @@ def assert_initial_placement(
                                 last, intents, batch, write_headers, read_path
                             )
                             return intents
-                        restarted = cold_open_data_majority(
-                            stores, (101, 102), read_path
-                        )
+                        if mixed_keys:
+                            restarted = recover_mixed_rows(
+                                stores,
+                                (101, 102),
+                                read_path,
+                                mixed_keys,
+                                mixed_applied_cut,
+                            )
+                        else:
+                            restarted = cold_open_data_majority(
+                                stores, (101, 102), read_path
+                            )
                         left = restarted[101]["api_url"]
                         right = restarted[102]["api_url"]
                         batch_path = "/db/v1/tables/placed/batch"
-                        if mixed_keys:
-                            checkpoints = list(
-                                (cluster.root / "data-102").rglob("quepaxa-applied.v1")
-                            )
-                            assert len(checkpoints) == 1, checkpoints
-                            verify_cold_mixed_rows(
-                                right, mixed_keys, checkpoints[0], mixed_applied_cut
-                            )
                         status, body = json_request(
                             right + batch_path,
                             "POST",
@@ -3461,13 +3575,15 @@ def assert_initial_placement(
                             *mixed_rows,
                             metadata_backend=metadata_backend,
                             profile=mixed_profile,
+                            row_lifecycle=mixed_row_lifecycle,
                             write_admission_limit=write_admission_limit,
                             read_concurrency=read_concurrency,
                         )
                         read_path = "/db/v1/tables/placed/documents/first?consistency=read_index"
-                        stores = cold_open_data_majority(stores, followers, read_path)
+                        stores = recover_mixed_rows(
+                            stores, followers, read_path, mixed_keys
+                        )
                         leader, follower = followers
-                        verify_cold_mixed_rows(stores[follower]["api_url"], mixed_keys)
                     status, body = json_request(
                         stores[follower]["api_url"]
                         + "/db/v1/tables/placed/documents/first?consistency=read_index",
@@ -3538,6 +3654,7 @@ def exercise(
     sql_validation_cli=None,
     mixed_rows=None,
     mixed_profile="custom_schema",
+    mixed_row_lifecycle=False,
     follower_data_binary=None,
     write_admission_limit=None,
     read_concurrency=None,
@@ -3734,6 +3851,7 @@ def exercise(
                 worker_probe,
                 mixed_rows=mixed_rows,
                 mixed_profile=mixed_profile,
+                mixed_row_lifecycle=mixed_row_lifecycle,
                 follower_data_binary=follower_data_binary,
                 write_admission_limit=write_admission_limit,
                 read_concurrency=read_concurrency,
@@ -4296,6 +4414,11 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--data-binary", type=Path)
     parser.add_argument(
+        "--root",
+        type=Path,
+        help="Retain process logs and replica files in an empty directory",
+    )
+    parser.add_argument(
         "--follower-data-binary",
         type=Path,
         help="Use a second executable for both data voters that survive the cold restart",
@@ -4485,6 +4608,11 @@ if __name__ == "__main__":
         metavar=("CLIENTS", "PAIRS_PER_CLIENT"),
         help="Measure concurrent durable updates and strong point reads on the placed shard",
     )
+    parser.add_argument(
+        "--mixed-row-lifecycle",
+        action="store_true",
+        help="Add timed insert/delete pairs with strong reads and cold tombstone verification",
+    )
     profiles = parser.add_mutually_exclusive_group()
     profiles.add_argument(
         "--mixed-default-schema",
@@ -4580,6 +4708,8 @@ if __name__ == "__main__":
         parser.error("--sql-schema-validation requires --data-binary with Raft data")
     if args.mixed_rows and (args.data_binary is None or min(args.mixed_rows) < 1):
         parser.error("--mixed-rows requires --data-binary and two positive counts")
+    if args.mixed_row_lifecycle and not args.mixed_rows:
+        parser.error("--mixed-row-lifecycle requires --mixed-rows")
     if args.mixed_profile != "custom_schema" and not args.mixed_rows:
         parser.error("Mixed-row profile options require --mixed-rows")
     if args.mixed_write_admission_limit is not None and (
@@ -4601,7 +4731,18 @@ if __name__ == "__main__":
         parser.error(
             "--mixed-read-voters requires a mixed workload with at least as many clients"
         )
-    with tempfile.TemporaryDirectory(prefix="quepaxa-catalog-") as root:
+    if args.root is not None:
+        try:
+            args.root.mkdir(parents=True, exist_ok=True)
+            if any(args.root.iterdir()):
+                parser.error("--root must be an empty directory")
+        except OSError as err:
+            parser.error(f"could not open --root: {err}")
+    with (
+        nullcontext(args.root.resolve())
+        if args.root is not None
+        else tempfile.TemporaryDirectory(prefix="quepaxa-catalog-")
+    ) as root:
         if args.restore_voter_mount:
             exercise_restore_voter_mount(
                 args.binary.resolve(), args.data_binary.resolve(), Path(root)
@@ -4638,6 +4779,7 @@ if __name__ == "__main__":
                 sql_session=args.sql_session,
                 mixed_rows=args.mixed_rows,
                 mixed_profile=args.mixed_profile,
+                mixed_row_lifecycle=args.mixed_row_lifecycle,
                 follower_data_binary=args.follower_data_binary.resolve()
                 if args.follower_data_binary
                 else None,
