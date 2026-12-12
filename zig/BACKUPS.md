@@ -416,6 +416,15 @@ opened the indexed plaintext and encrypted outputs in median times
 of 85 and 165 ms. It verified the first 128 full-text queries in 34 and
 54 ms and the repeat batches in 14 and 20 ms, respectively.
 
+A separate embedded Python SDK trial on the same ReleaseFast library
+exported 4,096 named-table documents and 2,048 SQL rows with a secondary
+index into one 13.85 MiB AES-256-GCM archive. The source database and its
+writer key were removed before restore. All six restored files reopened
+read-only, returned every document and SQL row, and answered a secondary
+index lookup. Both destination policies used the same archive and an
+unavailable scratch path. Median import time was 5.21 s for plaintext
+Lite and 8.13 s for AES-256-GCM Lite on this fixture.
+
 Compare restore performance across builds with `--restore-baseline`. The
 candidate exports one encrypted archive. Both builds restore that archive
 in alternating order to fresh encrypted Lite files with an independent

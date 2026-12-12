@@ -5957,8 +5957,11 @@ macOS arm64 CLI `3a8d76f1fbb7` passed the local three-shard native and
 portable recovery drills on encrypted APFS. The native inspector
 authenticated all three shard trees and reported zero documents for
 this fixture. The drill verified the expected rows on every replacement
-data voter after cold restart. Recovery from retained cloud repositories
-using production IAM roles remains a deployment gate.
+data voter after cold restart. The stripped macOS arm64 ReleaseFast
+CLI `15677ad39407` also passed the native Raft recovery, QuePaxa
+relational data-key rotation, and pgcrypto interoperability drills.
+Recovery from retained cloud repositories using production IAM roles
+remains a deployment gate.
 [Encrypted-volume cluster recovery](e2e/antfly/test_encrypted_volume_recovery.py)
 [Storage verification runbook](../docs/reference/s3-storage.md)
 
