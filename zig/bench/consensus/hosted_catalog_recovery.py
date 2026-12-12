@@ -1737,7 +1737,16 @@ def assert_public_sql_recovery(
 
 
 def verify_protected_voter(
-    cli, root, voter, group, epoch, application, incarnation, keyrings
+    cli,
+    root,
+    voter,
+    group,
+    epoch,
+    application,
+    incarnation,
+    keyrings,
+    *,
+    excluded_keyrings=None,
 ):
     """Authenticate the local envelopes against the catalog and data-root identity."""
     root = root / f"data-{voter}" / "data" / "replicas"
@@ -1772,21 +1781,34 @@ def verify_protected_voter(
     envelopes = {}
     for path, owner, keyring_kind in stores:
         keyring = keyrings[keyring_kind]
+        command = [
+            str(cli),
+            "storage",
+            "verify-directory-key",
+            str(path / "directory.key"),
+            owner,
+        ]
         result = subprocess.run(
-            [
-                str(cli),
-                "storage",
-                "verify-directory-key",
-                str(path / "directory.key"),
-                owner,
-                str(keyring),
-            ],
+            [*command, str(keyring)],
             capture_output=True,
             text=True,
             timeout=10,
         )
         assert result.returncode == 0, (path, result.stderr)
         envelope = json.loads(result.stdout)
+        if excluded_keyrings is not None:
+            denied = subprocess.run(
+                [*command, str(excluded_keyrings[keyring_kind])],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            assert denied.returncode != 0 and "Unavailable" in denied.stderr, (
+                path,
+                denied.stdout,
+                denied.stderr,
+            )
+            assert not denied.stdout, (path, denied.stdout)
         assert (
             envelope["wrapping_key_id"] == json.loads(keyring.read_text())["active"]
         ), path
@@ -2265,7 +2287,7 @@ def assert_initial_placement(
         assert application != 0 and int.from_bytes(cursor[20:28], "little") > 0
         incarnation = snapshot["status"]["metadata_incarnation"]
 
-        def verify_voter(voter, epoch):
+        def verify_voter(voter, epoch, *, excluded_keyrings=None):
             return verify_protected_voter(
                 verify_encrypted_replacement,
                 cluster.root,
@@ -2275,6 +2297,7 @@ def assert_initial_placement(
                 application,
                 incarnation,
                 voter_keyrings(voter),
+                excluded_keyrings=excluded_keyrings,
             )
 
         def require_relational_index_rows(endpoint, expected):
@@ -2597,7 +2620,9 @@ def assert_initial_placement(
         restarted = cold_open_data_majority(stores, quorum, read_path)
         if verify_encrypted_replacement:
             donor_envelopes = verify_voter(donor, 2)
-            replacement_envelopes = verify_voter(replacement, 2)
+            replacement_envelopes = verify_voter(
+                replacement, 2, excluded_keyrings=voter_keyrings(retired)
+            )
             assert {
                 record["wrapping_key_id"] for record in donor_envelopes.values()
             }.isdisjoint(
@@ -2725,7 +2750,8 @@ def assert_initial_placement(
             )
             print(
                 f"Authenticated ten successor envelopes, queried protected {index_kind} indexes, "
-                "and checked the local stores for both plaintext markers.",
+                "and checked the local stores for both plaintext markers. "
+                "The predecessor keyrings could not open the replacement's envelopes.",
                 flush=True,
             )
 
