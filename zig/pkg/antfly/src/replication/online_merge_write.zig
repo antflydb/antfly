@@ -217,6 +217,7 @@ pub fn validate(req: types.BatchRequest, state: online.State, group: u64) !void 
 }
 
 pub fn validateFields(req: types.BatchRequest, comptime allowed: []const []const u8) !void {
+    @setEvalBranchQuota(4000);
     const empty: types.BatchRequest = .{};
     inline for (@typeInfo(types.BatchRequest).@"struct".field_names, @typeInfo(types.BatchRequest).@"struct".field_types) |name, field_type| {
         const permitted = comptime blk: {

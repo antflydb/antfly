@@ -381,13 +381,53 @@ test "QuePaxa orders scoped restore controls through a linked owner" {
             defer prepared.deinit(a);
             const begun = try table_host.restore(a, cfg.group, binding.table, .{ .batch = prepared.req, .predecessor = 0 }, descriptor, .{});
             try std.testing.expectEqual(2, begun);
+            var progress: staging.Progress = .{ .scope = scope, .source_generation_proofs_complete = true };
+            const previous_progress = try progress.encode(a);
+            defer a.free(previous_progress);
+            progress.phase = .imported;
+            const imported_progress = try progress.encode(a);
+            defer a.free(imported_progress);
+            var finish_import = begin;
+            finish_import.restore_staging = .{ .import_page = .{
+                .scope = scope.digest(),
+                .expected = staging.digest(previous_progress),
+                .next = imported_progress,
+                .timestamps = &.{},
+            } };
+            const imported = try table_host.restore(a, cfg.group, binding.table, .{ .batch = finish_import, .predecessor = begun }, descriptor, .{});
+            try std.testing.expectEqual(3, imported);
+
+            const participant = try local.api_local_transaction_contract.participantIdForGroupScoped(a, binding.table, cfg.group, scope.digest(), scope.plan_id);
+            defer a.free(participant);
+            const validation_begin: local.storage_db_types.BatchRequest = .{
+                .restore_staging_scope = scope.digest(),
+                .restore_staging_plan_id = scope.plan_id,
+                .transaction = .{ .begin = .{
+                    .txn_id = @splat(17),
+                    .begin_timestamp = 100,
+                    .created_at_ns = 100,
+                    .topology_epoch = 1,
+                    .participants = &.{participant},
+                } },
+            };
+            var unrelated = validation_begin;
+            unrelated.deletes = &.{"ordinary-row"};
+            try std.testing.expectError(error.InvalidOnlineMergeCommand, table_host.restore(a, cfg.group, binding.table, .{ .batch = unrelated, .predecessor = imported }, descriptor, .{}));
+            const validation_index = try table_host.restore(a, cfg.group, binding.table, .{ .batch = validation_begin, .predecessor = imported }, descriptor, .{});
+            try std.testing.expectEqual(4, validation_index);
+            var abort_validation = validation_begin;
+            abort_validation.sync_level = .propose;
+            abort_validation.transaction = .{ .resolve = .{ .txn_id = @splat(17), .status = .aborted, .commit_version = 0 } };
+            const resolved = try table_host.restore(a, cfg.group, binding.table, .{ .batch = abort_validation, .predecessor = validation_index }, descriptor, .{});
+            try std.testing.expectEqual(5, resolved);
+
             var cancel = begin;
             cancel.restore_staging = .{ .finish = .{ .scope = scope.digest(), .phase = .canceled } };
             try std.testing.expectError(error.RestoreStagingProgressChanged, table_host.restore(a, cfg.group, binding.table, .{ .batch = cancel, .predecessor = 0 }, descriptor, .{}));
-            try std.testing.expectEqual(3, try table_host.restore(a, cfg.group, binding.table, .{ .batch = cancel, .predecessor = begun }, descriptor, .{}));
+            try std.testing.expectEqual(6, try table_host.restore(a, cfg.group, binding.table, .{ .batch = cancel, .predecessor = resolved }, descriptor, .{}));
         }
-        try std.testing.expectEqual(3, try sink.appliedIndex(cfg.group));
-        try std.testing.expectEqual(3, try table_host.restore(a, cfg.group, binding.table, null, descriptor, .{}));
+        try std.testing.expectEqual(6, try sink.appliedIndex(cfg.group));
+        try std.testing.expectEqual(6, try table_host.restore(a, cfg.group, binding.table, null, descriptor, .{}));
         local_descriptor.restore_cancel_recovery = true;
         const status = try bound.owner.restoreOwnerControl(a, cfg.group, binding.table, local_descriptor, .{ .scope = scope, .action = .status }, null, .{}, .{});
         try std.testing.expectEqual(.canceled, status.phase);

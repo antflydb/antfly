@@ -205,6 +205,11 @@ pub fn isPublicRestorePath(path: []const u8) bool {
     return Routes.matchTableRestore(relative) != null;
 }
 
+/// SQL rewrite submission and its receipt endpoint run on the restore worker.
+pub fn isRestoreWorkerPath(path: []const u8) bool {
+    return isPublicRestorePath(path) or std.mem.eql(u8, path, "/db/v1/sql") or std.mem.eql(u8, path, "/db/v1/sql/operations/status");
+}
+
 pub const Routes = struct {
     pub const healthz = "/healthz";
     pub const readyz = "/readyz";

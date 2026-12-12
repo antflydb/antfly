@@ -7141,7 +7141,7 @@ pub const DataServer = struct {
         _ = owner_source.withNativeMigrationPolicy(self.provisioned_storage.denseNativeMigrationPolicySource());
         _ = owner_source.withGroupVisibleRootGeneration(self.provisioned_storage.groupVisibleRootGenerationSource());
         self.configureKernelTransactionRecovery(owner_source);
-        _ = owner_source.withRestoreDescriptorRecovery(.{ .ptr = self, .recover_fn = recoverRestoreDescriptor });
+        _ = owner_source.withRestoreDescriptorRecovery(.{ .ptr = self, .recover_fn = recoverRestoreDescriptor, .prove_read_fn = proveRestoreRead });
         _ = owner_source.withRemoteContent(self.api_server_cfg.remote_content);
         _ = owner_source.withCoordinatedTtl(.{ .ptr = self, .expire_fn = expireRelationalRows });
         // This dispatcher publishes through the distributed shard owner. Native standalone
@@ -16913,6 +16913,34 @@ pub const DataServer = struct {
         try context.ensureActive();
     }
 
+    fn proveRestoreRead(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: []const u8, descriptor: kernel_owner_descriptor.Descriptor, context: antfly.public_api.operation.RequestContext) !bool {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const host = self.quepaxa_shards orelse return false;
+        const mounted = switch (host.route(group)) {
+            .mounted => |mounted| mounted,
+            .raft => return false,
+            .unavailable => return error.StorageReadTemporarilyUnavailable,
+        };
+        _ = mounted.restore(alloc, group, table, null, descriptor, context) catch |err| switch (err) {
+            error.QuorumUnavailable, error.ReadApplyBudgetExhausted, error.ProposalBudgetExhausted, error.GenerationAdmissionPending => return error.StorageReadTemporarilyUnavailable,
+            else => return err,
+        };
+        return true;
+    }
+
+    fn submitQuePaxaScopedRestore(self: *DataServer, mounted: *@import("quepaxa_table.zig").TableHost, alloc: std.mem.Allocator, group: u64, table: []const u8, batch: antfly.db.types.BatchRequest, context: antfly.public_api.operation.RequestContext) !void {
+        const plan_id = batch.restore_staging_plan_id orelse return error.RestoreStagingScopeChanged;
+        const scope = batch.restore_staging_scope orelse return error.RestoreStagingScopeChanged;
+        var progress: ?@import("../metadata/restore_staging.zig").Progress = null;
+        const use = antfly.public_api.ProvisionedKernelOwnerSource.restoreDescriptorUseForBatch(batch);
+        var owner = try recoverRestoreDescriptorWithProgress(self, alloc, group, table, scope, plan_id, use, context, &progress);
+        defer owner.deinit(alloc);
+        if (batch.relational_topology != null and (progress == null or progress.?.state != .activating))
+            return error.RestoreStagingScopeChanged;
+        const prefix = try mounted.restore(alloc, group, table, null, owner.view(), context);
+        _ = try mounted.restore(alloc, group, table, .{ .predecessor = prefix, .batch = batch }, owner.view(), context);
+    }
+
     fn recoverRestoreDescriptor(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, scope: [32]u8, plan_id: [16]u8, use: antfly.public_api.ProvisionedKernelOwnerSource.RestoreDescriptorUse, context: antfly.public_api.operation.RequestContext) !antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor {
         return recoverRestoreDescriptorWithProgress(ptr, alloc, group_id, table_name, scope, plan_id, use, context, null);
     }
@@ -19048,6 +19076,16 @@ pub const DataServer = struct {
             (if (req.relational_topology) |command| command.fence.role == .backup_snapshot else false);
         if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
             .mounted => |table_host| {
+                if (authority == .relational_topology and req.restore_staging_scope != null) {
+                    const command = req.relational_topology orelse return error.InvalidBatchRequest;
+                    if (command.action != .install_generation_handoff or request.batch_identity != null) return error.InvalidBatchRequest;
+                    if (forwarding.remaining_ms == 0) return error.DeadlineExceeded;
+                    var bounded = try request.platformDeadline();
+                    const hop_deadline = platform_time.monotonicNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms;
+                    bounded.deadline_ns = @min(bounded.deadline_ns orelse hop_deadline, hop_deadline);
+                    try self.submitQuePaxaScopedRestore(table_host, alloc, group_id, table_name, req, bounded);
+                    return {};
+                }
                 if (authority == .transaction and req.sql_lock != null) {
                     try self.submitQuePaxaSqlLock(table_host, alloc, group_id, table_name, req, forwarding, request);
                     return {};
@@ -21142,18 +21180,25 @@ pub const DataServer = struct {
     ) !void {
         if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
             .mounted => |mounted| {
-                const backup_control = if (incoming_req.relational_topology) |command|
-                    command.fence.role == .backup_snapshot
-                else
-                    false;
-                if ((incoming_req.transaction == null and !incoming_req.activate_range_tracking and !backup_control) or route.required_local_term != null or
-                    route.local_write != null or route.local_proposal != null)
-                    return error.UnsupportedTableCommand;
+                if (route.required_local_term != null or route.local_write != null or route.local_proposal != null) return error.UnsupportedTableCommand;
                 const source = self.write_source.catalog;
                 var budget = source.budget(null);
                 const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
                 budget.deadline_ns = @min(budget.deadlineFrom(.{ .deadline_ns = route.admission_deadline_ns, .io = clock.io }) orelse std.math.maxInt(u64), budget.nowNs() +| leader_wait_ns);
                 budget.cancellation = route.visibility_cancellation;
+                if (incoming_req.restore_staging_scope != null) {
+                    const install_handoff = if (incoming_req.relational_topology) |command| command.action == .install_generation_handoff else false;
+                    if (route.write_route_fence != null or (incoming_req.transaction == null and !install_handoff))
+                        return error.RestoreStagingScopeChanged;
+                    return self.submitQuePaxaScopedRestore(mounted, alloc, group_id, table_name, incoming_req, .{
+                        .deadline_ns = budget.deadline_ns,
+                        .deadline_io = budget.io,
+                        .cancellation = budget.cancellation,
+                    });
+                }
+                const backup_control = if (incoming_req.relational_topology) |command| command.fence.role == .backup_snapshot else false;
+                if (incoming_req.transaction == null and !incoming_req.activate_range_tracking and !backup_control)
+                    return error.UnsupportedTableCommand;
                 const fence = route.write_route_fence orelse try captureQuePaxaWriteFence(alloc, source, group_id, table_name, budget);
                 var bounded = fence;
                 bounded.admission_deadline_ns = @min(source.routeFenceDeadline(fence) orelse std.math.maxInt(u64), budget.deadline_ns.?);

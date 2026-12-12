@@ -1060,6 +1060,14 @@ def test_distributed_sql_rewrite_donor_requires_current_work_and_quorum(
         invalid = fetch(owner_index, placement, forged, donor_status, bound)
         assert invalid.status_code == 409, invalid.text
 
+        worker = {
+            "group": placement["metadata_group"],
+            "node": 1,
+            "generation": 1,
+            "incarnation": placement["metadata_incarnation"],
+            "engine": "quepaxa",
+        }
+
         def admit(index, placement, token, *, authenticate=True):
             headers = internal_service_headers() if authenticate else {}
             headers["X-Antfly-Online-Merge-Remaining-Ms"] = "5000"
@@ -1071,13 +1079,7 @@ def test_distributed_sql_rewrite_donor_requires_current_work_and_quorum(
                     "owner": {"placement": placement, "token": list(token)},
                     "rewrite": {
                         "scope": bound,
-                        "worker": {
-                            "group": placement["metadata_group"],
-                            "node": 1,
-                            "generation": 1,
-                            "incarnation": placement["metadata_incarnation"],
-                            "engine": "quepaxa",
-                        },
+                        "worker": worker,
                     },
                     "batch_json": json.dumps(
                         {
@@ -1091,9 +1093,31 @@ def test_distributed_sql_rewrite_donor_requires_current_work_and_quorum(
 
         unsigned_write = admit(owner_index, placement, token, authenticate=False)
         assert unsigned_write.status_code in (401, 403), unsigned_write.text
-        # The work assignment is current, but no metadata plan owns this scope.
+        # Check the metadata denial separately from the data server's
+        # retryable response when it cannot obtain a current authority proof.
+        plan_id = bound["fence"]["transition_id"].to_bytes(8, "little") + bound[
+            "fence"
+        ]["attempt"].to_bytes(8, "little")
+        denied = session.post(
+            cluster.metadata_admin_urls[0]
+            + "/internal/v1/catalog/restore-staging-authority",
+            headers=internal_service_headers(),
+            json={
+                "node_id": placement["node"],
+                "plan_id": list(plan_id),
+                "owner_group": group,
+                "rewrite_donor": {
+                    "scope": bound,
+                    "worker": worker,
+                    "placement_version": placement["placement_version"],
+                    "action": "admit",
+                },
+            },
+            timeout=8,
+        )
+        assert denied.status_code == 403, denied.text
         unplanned = admit(owner_index, placement, token)
-        assert unplanned.status_code == 409, unplanned.text
+        assert unplanned.status_code in (409, 503, 504), unplanned.text
 
         observed = fetch(owner_index, placement, token, donor_status, bound)
         assert observed.ok, observed.text
@@ -1134,13 +1158,7 @@ def test_distributed_sql_rewrite_donor_requires_current_work_and_quorum(
         assert stale.status_code == 409, stale.text
 
 
-# Staged rewrite coverage uses Raft while QuePaxa's donor and hidden-shard
-# publication paths are under qualification.
-@pytest.mark.parametrize(
-    "three_by_three_backup_cluster",
-    [pytest.param({"backend": "raft"}, id="raft")],
-    indirect=True,
-)
+@both_replication_backends
 def test_distributed_sql_schema_rewrite_survives_cold_majority(
     three_by_three_backup_cluster,
 ):
@@ -1149,6 +1167,8 @@ def test_distributed_sql_schema_rewrite_survives_cold_majority(
     name = "schema_rewrite_rows"
 
     def owner_index():
+        if cluster.backend == "quepaxa":
+            return cluster.quepaxa_metadata_work_owner_once()
         leader = cluster.metadata_leader_id_once(request_timeout_s=1)
         return None if leader is None else leader - 1
 
@@ -1213,8 +1233,9 @@ def test_distributed_sql_schema_rewrite_survives_cold_majority(
             timeout_s=90,
         )
         assert topology, cluster.debug_logs()
-        for group in sorted(topology[1]):
-            cluster.wait_for_group_leader(group)
+        if cluster.backend == "raft":
+            for group in sorted(topology[1]):
+                cluster.wait_for_group_leader(group)
         sql(writer, f"INSERT INTO {name} VALUES (1,'original','remove me')")
 
         owner = wait_until(
@@ -1231,9 +1252,19 @@ def test_distributed_sql_schema_rewrite_survives_cold_majority(
 
         rename_job = rewrite(rename)
         job_succeeded(rename_job)
+        del cluster.table_ids[name]
+        replacement = wait_until(
+            lambda: cluster.fully_replicated_topology(name, shard_count=1),
+            timeout_s=90,
+        )
+        assert replacement, cluster.debug_logs()
+        assert replacement[0] != topology[0]
+        assert replacement[1].isdisjoint(topology[1])
+        cluster.table_ids[name] = replacement[0]
         assert sql(writer, f"SELECT id, headline FROM {name}")["rows"] == [
             ["1", "original"]
         ]
+        sql(writer, f"UPDATE {name} SET headline = 'updated' WHERE id = 1")
         drop = sql(writer, f"ALTER TABLE {name} DROP COLUMN obsolete")
         drop_token = drop["catalog_receipt"]["recovery_token"]
         drop_receipt = _committed_sql_catalog_receipt(
@@ -1248,7 +1279,7 @@ def test_distributed_sql_schema_rewrite_survives_cold_majority(
             == drop_receipt
         )
         assert sql(observer, f"SELECT id, headline FROM {name}")["rows"] == [
-            ["1", "original"]
+            ["1", "updated"]
         ]
         absent = session.post(
             observer + "/sql",

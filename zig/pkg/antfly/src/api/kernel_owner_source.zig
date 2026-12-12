@@ -6356,11 +6356,20 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     pub const RestoreDescriptorUse = enum { read, mutate, resolve, published_control };
     pub const RestoreDescriptorRecovery = struct {
-        const VTable = struct { recover: @FieldType(RestoreDescriptorRecovery, "recover_fn") };
+        const VTable = struct {
+            recover: @FieldType(RestoreDescriptorRecovery, "recover_fn"),
+            prove_read: @typeInfo(@FieldType(RestoreDescriptorRecovery, "prove_read_fn")).optional.child,
+        };
         const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(VTable);
         ptr: *anyopaque,
         recover_fn: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, [32]u8, [16]u8, RestoreDescriptorUse, @import("antfly_local_sources").api_operation.RequestContext) anyerror!OwnedRestoreDescriptor,
+        prove_read_fn: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, descriptor_contract.Descriptor, request_operation.RequestContext) anyerror!bool = null,
         boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+
+        fn proveRead(self: @This(), alloc: std.mem.Allocator, group_id: u64, table: []const u8, descriptor: descriptor_contract.Descriptor, context: request_operation.RequestContext) !bool {
+            const callback = self.prove_read_fn orelse return false;
+            return Boundary.call("prove_read", self.boundary_dispatch, callback, .{ self.ptr, alloc, group_id, table, descriptor, context });
+        }
 
         fn recover(self: @This(), alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, scope: [32]u8, plan_id: [16]u8, use: RestoreDescriptorUse, context: @import("antfly_local_sources").api_operation.RequestContext) !OwnedRestoreDescriptor {
             return Boundary.call("recover", self.boundary_dispatch, self.recover_fn, .{ self.ptr, alloc, group_id, table_name, scope, plan_id, use, context });
@@ -11487,6 +11496,18 @@ pub const ProvisionedKernelOwnerSource = struct {
         return try ownerLookupResultAlloc(alloc, response, opts);
     }
 
+    fn proveReplicatedRestoreRead(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group: u64, table: []const u8, descriptor: descriptor_contract.Descriptor, context: request_operation.RequestContext) !void {
+        if (descriptor.sql_persistence != null) return;
+        if (self.restore_descriptor_recovery) |recovery| {
+            if (try recovery.proveRead(alloc, group, table, descriptor, context)) return;
+        }
+        try feature_reads.FeatureReads.init(self.read_safety_barrier).prepareLookupWithConsistency(group, "", .{
+            .execution_deadline_ns = context.deadline_ns,
+            .execution_io = context.deadline_io,
+            .cancellation = context.cancellation,
+        }, .read_index);
+    }
+
     fn lookupRestoreStaging(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, key: []const u8, opts: db_types.LookupOptions, fence: ?metadata_api.CatalogRouteFence) !?table_read_source.LookupResponse {
         const scope = opts.restore_staging_scope orelse return error.RestoreStagingScopeChanged;
         const handoff_identity = std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"generation_handoff_identity\"}");
@@ -11518,8 +11539,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         // Native owners have no data-Raft read index. The fresh canonical
         // Boot/initialized image above and actual lease Pin below provide this
         // private scope's authority; public serving reads stay unchanged.
-        if (descriptor.view().sql_persistence == null)
-            try feature_reads.FeatureReads.init(self.read_safety_barrier).prepareLookupWithConsistency(group_id, key, opts, .read_index);
+        try self.proveReplicatedRestoreRead(alloc, group_id, table_name, descriptor.view(), .{
+            .deadline_ns = opts.execution_deadline_ns,
+            .deadline_io = opts.execution_io,
+            .cancellation = opts.cancellation orelse .none,
+        });
         const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
         defer alloc.free(path);
         var lease = try self.acquireDescriptorWithMode(group_id, table_name, path, descriptor.view(), false, .resident, controls);
@@ -12862,8 +12886,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // A coordinator may recover a durable decision after publication or
         // cancellation, but never infer abort from absence or readiness.
         const controls = try self.prepareDescriptorControls(descriptor.view(), .{ .execution_deadline_ns = context.deadline_ns, .execution_io = context.deadline_io, .cancellation = context.cancellation });
-        if (descriptor.view().sql_persistence == null)
-            try feature_reads.FeatureReads.init(self.read_safety_barrier).prepareLookupWithConsistency(group_id, "", .{ .execution_deadline_ns = context.deadline_ns, .execution_io = context.deadline_io, .cancellation = context.cancellation }, .read_index);
+        try self.proveReplicatedRestoreRead(alloc, group_id, table_name, descriptor.view(), context);
         const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
         defer alloc.free(path);
         var lease = try self.acquireDescriptorWithMode(group_id, table_name, path, descriptor.view(), false, .resident, controls);

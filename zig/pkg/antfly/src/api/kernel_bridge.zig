@@ -495,7 +495,7 @@ const OpaqueHttpxHandler = struct {
                 .all => {},
                 .all_without_probes => if (is_probe) continue,
                 .generated_with_probes => if (!is_generated and !is_probe) continue,
-                .restore => if (!@import("http_routes.zig").isPublicRestorePath(path)) continue,
+                .restore => if (!@import("http_routes.zig").isRestoreWorkerPath(path)) continue,
             }
             const route = try alloc.create(RuntimeRoute);
             errdefer alloc.destroy(route);

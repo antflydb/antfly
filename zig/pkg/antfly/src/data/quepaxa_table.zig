@@ -118,10 +118,69 @@ pub const RestoreBinding = struct {
         };
     }
 
+    fn requireValidationTransaction(req: types.BatchRequest, txn: types.TransactionMutation) !types.BatchRequest {
+        const allowed: types.TransactionMutation = switch (txn) {
+            .begin => |begin| .{ .begin = .{
+                .txn_id = begin.txn_id,
+                .begin_timestamp = begin.begin_timestamp,
+                .created_at_ns = begin.created_at_ns,
+                .topology_epoch = begin.topology_epoch,
+                .retain_terminal = begin.retain_terminal,
+                .participants = begin.participants,
+                .ordinary_producer = begin.ordinary_producer,
+            } },
+            .prepare => |prepare| .{ .prepare = .{
+                .txn_id = prepare.txn_id,
+                .topology_epoch = prepare.topology_epoch,
+                .ordinary_producer = prepare.ordinary_producer,
+            } },
+            .resolve => |resolve| .{ .resolve = .{
+                .txn_id = resolve.txn_id,
+                .status = resolve.status,
+                .commit_version = resolve.commit_version,
+            } },
+            .acknowledge => |ack| .{ .acknowledge = .{ .txn_id = ack.txn_id, .participant = ack.participant } },
+            .acknowledge_many => |ack| .{ .acknowledge_many = .{ .txn_id = ack.txn_id, .participants = ack.participants } },
+            .publish_completion, .cleanup => return error.InvalidRestoreStagingCommand,
+        };
+        if (!std.meta.eql(txn, allowed)) return error.InvalidRestoreStagingCommand;
+        var admitted = req;
+        // Scoped resolution has a durable applied result even when the
+        // coordinator only requires proposal admission for its phase-two RPC.
+        if (txn == .resolve and req.sync_level == .propose) admitted.sync_level = .write;
+        if (admitted.sync_level != .write) return error.InvalidRestoreStagingCommand;
+        if (txn == .prepare) {
+            try merge_write.validateFields(admitted, &.{
+                "transaction",               "restore_staging_scope",               "restore_staging_plan_id", "timestamp_ns",
+                "relational_schema_version", "relational_integrity_generation_set", "schema_version",          "predicates",
+                "integrity",                 "integrity_commands",                  "relational_activation",
+            });
+        } else try merge_write.validateFields(admitted, &.{ "transaction", "restore_staging_scope", "restore_staging_plan_id" });
+        return admitted;
+    }
+
     fn requireBatch(self: RestoreBinding, req: types.BatchRequest) !types.BatchRequest {
-        const control = req.restore_staging orelse return error.InvalidRestoreStagingCommand;
-        if (req.sync_level != .write or !std.meta.eql(req.restore_staging_scope, @as(?[32]u8, self.scope_digest)) or
+        if (!std.meta.eql(req.restore_staging_scope, @as(?[32]u8, self.scope_digest)) or
             !std.meta.eql(req.restore_staging_plan_id, @as(?[16]u8, self.reservation.plan_id))) return error.RestoreStagingScopeChanged;
+        if (req.transaction) |txn| return requireValidationTransaction(req, txn);
+        if (req.sync_level != .write) return error.InvalidRestoreStagingCommand;
+        if (req.relational_topology) |command| {
+            const install = command.generation_handoff_install orelse return error.InvalidRestoreStagingCommand;
+            const fence = command.fence;
+            if (command.action != .install_generation_handoff or fence.role != .rewrite_destination or
+                fence.owner_group_id != self.target.shard_id or !fence.namespace.eql(self.target) or
+                !std.mem.eql(u8, &install.scope, &self.scope_digest) or
+                !std.mem.eql(u8, &try @import("../metadata/restore_staging.zig").idForAttempt(fence.transition_id, fence.attempt), &self.reservation.plan_id))
+                return error.RestoreStagingScopeChanged;
+            const allowed: @TypeOf(command) = .{ .action = .install_generation_handoff, .fence = fence, .generation_handoff_install = install };
+            if (!std.meta.eql(command, allowed)) return error.InvalidRestoreStagingCommand;
+            try install.validate();
+            try merge_write.validateFields(req, &.{ "relational_topology", "restore_staging_scope", "restore_staging_plan_id" });
+            var admitted = req;
+            admitted.document_version_scheme = .admit_current;
+            return admitted;
+        }
+        const control = req.restore_staging orelse return error.InvalidRestoreStagingCommand;
         const scope = switch (control) {
             .begin => |value| scope: {
                 if (!std.meta.eql(self, try fromScope(value))) return error.RestoreStagingScopeChanged;
