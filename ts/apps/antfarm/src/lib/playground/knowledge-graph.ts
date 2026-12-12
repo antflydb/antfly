@@ -10,10 +10,8 @@ import { ApiRequestError } from "@/lib/api-request";
 import {
   MODEL_PARAM,
   type ModelRun,
-  readAddressTexts,
   type ToolFailureWords,
   timedRun,
-  writeAddressTexts,
 } from "@/lib/model-playground";
 import { PLAYGROUND } from "@/lib/routes";
 
@@ -189,9 +187,12 @@ export function knowledgeGraphRequest(
 
 const OFF = "no";
 
+/** Parameters an older address held the text in. They are not read, and are taken out of the address. */
+export const KNOWLEDGE_GRAPH_OLD_PARAMS = ["text", "text-length"];
+
+/** The address of a request: the labels and the settings. The text stays in the form and its draft. */
 export function knowledgeGraphParams(form: KnowledgeGraphForm): URLSearchParams {
   const params = new URLSearchParams();
-  writeAddressTexts(params, "knowledge-graph", "text", form.text.trim() ? [form.text] : []);
   for (const label of form.entities) params.append("entity", label);
   // An empty value says the labels were all taken away; none at all means the defaults.
   if (form.entities.length === 0) params.set("entity", "");
@@ -226,20 +227,16 @@ function formOf(params: URLSearchParams, text: string): KnowledgeGraphForm {
 }
 
 /**
- * The request an address holds, or null when it holds none. An address whose
- * text this browser does not hold whole is loaded into the form and is not run.
+ * The request an address holds, with the text of `held`, or null when it holds
+ * none. Without a form held it is null: the address alone is not a request. A
+ * held form with no text gives the settings, and the text is still to enter.
  */
-export function readKnowledgeGraphForm(params: URLSearchParams): KnowledgeGraphForm | null {
-  const { texts, whole } = readAddressTexts(params, "knowledge-graph", "text");
-  if (texts.length === 0 || !whole) return null;
-  return formOf(params, texts[0] ?? "");
-}
-
-/** The form an address holds whose text is only partly in it, to be checked and run again. */
-export function readPartialKnowledgeGraphForm(params: URLSearchParams): KnowledgeGraphForm | null {
-  const { texts, whole } = readAddressTexts(params, "knowledge-graph", "text");
-  if (texts.length === 0 || whole) return null;
-  return formOf(params, texts[0] ?? "");
+export function readKnowledgeGraphForm(
+  params: URLSearchParams,
+  held: KnowledgeGraphForm | null
+): KnowledgeGraphForm | null {
+  if (!params.has("threshold") || !held) return null;
+  return formOf(params, held.text);
 }
 
 // Running.

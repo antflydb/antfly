@@ -45,7 +45,7 @@ async function installGatewayApi(
   return { ...api, sent };
 }
 
-test("Inference gateway runs a model the address names and keeps the request in the address", async ({
+test("Inference gateway runs a model the address names and keeps its choices in the address", async ({
   page,
 }) => {
   const api = await installGatewayApi(page, (_operation, body, route) =>
@@ -70,6 +70,9 @@ test("Inference gateway runs a model the address names and keeps the request in 
     },
   ]);
   await expect(page).toHaveURL(/op=embeddings/);
+  // The request's JSON stays in the form and its draft, never in the address.
+  expect(new URL(page.url()).searchParams.has("body")).toBe(false);
+  expect(page.url()).not.toContain("Hello");
 
   // Raw shows the request and the response; the address keeps the view.
   await content(page).getByRole("radio", { name: "Raw" }).click();
@@ -85,6 +88,20 @@ test("Inference gateway runs a model the address names and keeps the request in 
   await content(page).getByRole("button", { name: "Reset request" }).click();
   await expect(content(page).getByLabel("Model")).toHaveValue("");
   await expect(page).toHaveURL(/\/gateway$/);
+  expect(api.errors).toEqual([]);
+});
+
+test("Inference gateway opens an older address that holds a request's JSON, ignores it, and takes it out", async ({
+  page,
+}) => {
+  const api = await installGatewayApi(page, (_operation, _body, route) =>
+    route.fulfill({ json: {} })
+  );
+  await page.goto("/gateway?op=embeddings&body=%7B%22input%22%3A%5B%22secret%22%5D%7D");
+  await expect(page).not.toHaveURL(/body=/);
+  await expect(page).toHaveURL(/op=embeddings/);
+  expect(page.url()).not.toContain("secret");
+  expect(api.sent).toEqual([]);
   expect(api.errors).toEqual([]);
 });
 

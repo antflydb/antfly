@@ -8,7 +8,7 @@ import {
   setDraftOwner,
 } from "./drafts";
 import { createEvalSet, readEvalSets } from "./eval-sets";
-import { chunkingParams, defaultChunkingForm, readChunkingForm } from "./explorers";
+import { keepChunkingText, readChunkingText } from "./explorers";
 import { readWriteRecord, storeWriteRecord, writeRecordKey } from "./graph-query";
 import { keepDraft, readDraft } from "./model-playground";
 
@@ -83,13 +83,15 @@ describe("drafts", () => {
     expect(readDraft("rerank")).toEqual({ query: "q" });
   });
 
-  it("hold a long chunking text under the owner's key", () => {
+  it("hold the chunking text under the owner's key", () => {
     setDraftOwner("/db/v1", ada);
     const text = "x".repeat(3000);
-    const params = chunkingParams({ ...defaultChunkingForm(), source: "text", text });
-    expect(readChunkingForm(params)?.text).toBe(text);
+    keepChunkingText(text);
+    reload();
+    setDraftOwner("/db/v1", ada);
+    expect(readChunkingText()).toBe(text);
     setDraftOwner("/db/v1", bob);
-    expect(readChunkingForm(params)?.text).toBe(text.slice(0, 2000));
+    expect(readChunkingText()).toBe("");
   });
 });
 

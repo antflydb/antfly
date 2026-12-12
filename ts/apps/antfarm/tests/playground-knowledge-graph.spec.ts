@@ -48,7 +48,7 @@ function extract(body: Record<string, unknown>) {
   };
 }
 
-test("Knowledge graph builds the sample, draws it, and keeps it in the address", async ({
+test("Knowledge graph builds the sample, draws it, and keeps its choices in the address", async ({
   page,
 }) => {
   const api = await installPlaygroundApi(page, {
@@ -86,6 +86,9 @@ test("Knowledge graph builds the sample, draws it, and keeps it in the address",
   expect(sent.options.resolver.similarity_threshold).toBe(0.85);
   await expect(page).toHaveURL(/model=mock-relations/);
   await expect(page).toHaveURL(/connection=local-inference/);
+  // The text stays in the form and its draft, never in the address.
+  expect(new URL(page.url()).searchParams.has("text")).toBe(false);
+  expect(page.url()).not.toContain("Hawthorne");
 
   // A node and an edge show what they hold.
   await content(page).getByRole("button", { name: "Choose entity SpaceX, person" }).click();
@@ -126,8 +129,10 @@ test("Knowledge graph builds the sample, draws it, and keeps it in the address",
   expect(again.options.resolver.track_provenance).toBe(false);
   await expect(page).toHaveURL(/provenance=no/);
 
-  // Opening the address again runs it again.
+  // Opening the address again shows the text from the draft, and it runs when asked.
   await page.reload();
+  await expect(content(page).getByRole("textbox", { name: "Text" })).toHaveValue(/Hawthorne/);
+  await content(page).getByRole("button", { name: "Build graph" }).click();
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText('"works_at"');
   await content(page).getByRole("radio", { name: "Graph" }).click();
   await expect(content(page).getByRole("button", { name: "Copy graph" })).toBeVisible();
@@ -154,9 +159,9 @@ test("Knowledge graph keeps the last graph under a failure and shows the server'
           : route.fulfill({ json: extract(body) }),
     },
   });
-  await page.goto(
-    "/playground/knowledge-graph?text=Ada+met+Charles&model=mock-relations&view=table"
-  );
+  await page.goto("/playground/knowledge-graph?model=mock-relations&view=table");
+  await content(page).getByRole("textbox", { name: "Text" }).fill("Ada met Charles");
+  await content(page).getByRole("button", { name: "Build graph" }).click();
   const nodes = content(page).getByRole("table", { name: "Nodes" });
   await expect(nodes.getByRole("row")).toHaveCount(3);
 
@@ -187,7 +192,9 @@ test("Knowledge graph retries a busy model once without a word to the person", a
       },
     },
   });
-  await page.goto("/playground/knowledge-graph?text=Ada+met+Charles&model=mock-relations");
+  await page.goto("/playground/knowledge-graph?model=mock-relations");
+  await content(page).getByRole("textbox", { name: "Text" }).fill("Ada met Charles");
+  await content(page).getByRole("button", { name: "Build graph" }).click();
   await expect(content(page).getByRole("img", { name: "Knowledge graph" })).toBeVisible();
   expect(calls).toBe(2);
   expect(api.errors.filter((error) => !error.includes("503"))).toEqual([]);
@@ -199,9 +206,9 @@ test("Knowledge graph runs on the connection and model the address names", async
     lab: { extractors: [{ name: "lab-relations", inputs: ["text"], capabilities: ["relations"] }] },
     operations: { extract: (body, route) => route.fulfill({ json: extract(body) }) },
   });
-  await page.goto(
-    "/playground/knowledge-graph?model=lab-relations&connection=lab&text=Ada+met+Charles"
-  );
+  await page.goto("/playground/knowledge-graph?model=lab-relations&connection=lab");
+  await content(page).getByRole("textbox", { name: "Text" }).fill("Ada met Charles");
+  await content(page).getByRole("button", { name: "Build graph" }).click();
   await expect(content(page).getByRole("img", { name: "Knowledge graph" })).toBeVisible();
   expect(api.sent.map((sent) => [sent.connection, sent.body.model])).toEqual([
     ["lab", "lab-relations"],
@@ -211,6 +218,21 @@ test("Knowledge graph runs on the connection and model the address names", async
   await content(page).getByRole("combobox", { name: "Connection" }).click();
   await page.getByRole("option", { name: "Local inference" }).click();
   await expect(content(page).getByRole("img", { name: "Knowledge graph" })).toHaveCount(0);
+  expect(api.errors).toEqual([]);
+});
+
+test("Knowledge graph opens an older address that holds the text, ignores it, and takes it out", async ({
+  page,
+}) => {
+  const api = await installPlaygroundApi(page, {
+    models: { extractors },
+    operations: { extract: (body, route) => route.fulfill({ json: extract(body) }) },
+  });
+  await page.goto("/playground/knowledge-graph?text=Secret+Ada&model=mock-relations&threshold=0.7");
+  await expect(page).not.toHaveURL(/text=/);
+  await expect(page).toHaveURL(/threshold=0\.7/);
+  await expect(content(page).getByRole("textbox", { name: "Text" })).toHaveValue("");
+  expect(api.sent).toEqual([]);
   expect(api.errors).toEqual([]);
 });
 

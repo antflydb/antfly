@@ -25,7 +25,7 @@ function cutAtBlankLines(body: Record<string, unknown>, route: Route) {
   return route.fulfill({ json: { model: config.model, cache_hit: true, data } });
 }
 
-test("Chunk text cuts a sample with the fixed chunker and keeps it in the address", async ({
+test("Chunk text cuts a sample with the fixed chunker and keeps its settings in the address", async ({
   page,
 }) => {
   const api = await installPlaygroundApi(page, {
@@ -59,6 +59,8 @@ test("Chunk text cuts a sample with the fixed chunker and keeps it in the addres
   await expect(page).toHaveURL(/model=fixed/);
   await expect(page).toHaveURL(/separator=paragraph/);
   await expect(page).toHaveURL(/connection=local-inference/);
+  // The text stays in the form and its draft, never in the address.
+  expect(new URL(page.url()).searchParams.has("text")).toBe(false);
 
   // Table, then Raw; the address keeps the view.
   await content(page).getByRole("radio", { name: "Table" }).click();
@@ -71,8 +73,10 @@ test("Chunk text cuts a sample with the fixed chunker and keeps it in the addres
   );
   await expect(page).toHaveURL(/view=raw/);
 
-  // Opening the address again runs the request again.
+  // Opening the address again shows the text from the draft, and it runs when asked.
   await page.reload();
+  await expect(content(page).getByRole("textbox", { name: "Text" })).not.toHaveValue("");
+  await content(page).getByRole("button", { name: "Chunk text" }).click();
   await expect(content(page).getByRole("group", { name: "Response" })).toContainText(
     '"start_char"'
   );
@@ -96,8 +100,10 @@ test("Chunk text sends a chunking model's threshold, on the connection the addre
     operations: { chunk: cutAtBlankLines },
   });
   await page.goto(
-    "/playground/chunk?model=lab-chunker&connection=lab&text=one%0A%0Atwo&threshold=0.7"
+    "/playground/chunk?model=lab-chunker&connection=lab&target=500&threshold=0.7&chunks=50"
   );
+  await content(page).getByRole("textbox", { name: "Text" }).fill("one\n\ntwo");
+  await content(page).getByRole("button", { name: "Chunk text" }).click();
   await expect(
     content(page).getByRole("list", { name: "Chunks of the text" }).getByRole("listitem")
   ).toHaveCount(2);
@@ -136,7 +142,9 @@ test("Chunk text keeps the last result under a failure and shows the server's me
           : cutAtBlankLines(body, route),
     },
   });
-  await page.goto("/playground/chunk?model=fixed&text=one%0A%0Atwo");
+  await page.goto("/playground/chunk?model=fixed");
+  await content(page).getByRole("textbox", { name: "Text" }).fill("one\n\ntwo");
+  await content(page).getByRole("button", { name: "Chunk text" }).click();
   const list = content(page).getByRole("list", { name: "Chunks of the text" });
   await expect(list.getByRole("listitem")).toHaveCount(2);
 
@@ -167,7 +175,9 @@ test("Chunk text retries a busy model once without a word to the person", async 
       },
     },
   });
-  await page.goto("/playground/chunk?model=fixed&text=one%0A%0Atwo");
+  await page.goto("/playground/chunk?model=fixed");
+  await content(page).getByRole("textbox", { name: "Text" }).fill("one\n\ntwo");
+  await content(page).getByRole("button", { name: "Chunk text" }).click();
   await expect(
     content(page).getByRole("list", { name: "Chunks of the text" }).getByRole("listitem")
   ).toHaveCount(2);
@@ -175,7 +185,7 @@ test("Chunk text retries a busy model once without a word to the person", async 
   expect(api.errors.filter((error) => !error.includes("503"))).toEqual([]);
 });
 
-test("Chunk text keeps a long text in the browser and the start of it in the address", async ({
+test("Chunk text keeps a long text as a draft in the browser, and none of it in the address", async ({
   page,
 }) => {
   const api = await installPlaygroundApi(page, {
@@ -189,14 +199,33 @@ test("Chunk text keeps a long text in the browser and the start of it in the add
   await expect(
     content(page).getByRole("list", { name: "Chunks of the text" }).getByRole("listitem")
   ).toHaveCount(2);
-  await expect(page).toHaveURL(/text-length=3002/);
-  expect(new URL(page.url()).searchParams.get("text")?.length).toBe(2000);
+  await expect(page).toHaveURL(/target=500/);
+  expect(page.url()).not.toContain("aaa");
+  expect(new URL(page.url()).searchParams.has("text-length")).toBe(false);
 
   await page.reload();
+  await expect(content(page).getByRole("textbox", { name: "Text" })).toHaveValue(long);
+  await content(page).getByRole("button", { name: "Chunk text" }).click();
   await expect(
     content(page).getByRole("list", { name: "Chunks of the text" }).getByRole("listitem")
   ).toHaveCount(2);
   expect(api.sent.at(-1)?.body.input).toBe(long);
+  expect(api.errors).toEqual([]);
+});
+
+test("Chunk text opens an older address that holds the text, ignores it, and takes it out", async ({
+  page,
+}) => {
+  const api = await installPlaygroundApi(page, {
+    models: { chunkers },
+    operations: { chunk: cutAtBlankLines },
+  });
+  await page.goto("/playground/chunk?model=fixed&text=secret%0A%0Atext&text-length=12&target=300");
+  await expect(page).not.toHaveURL(/text=/);
+  await expect(page).not.toHaveURL(/text-length=/);
+  await expect(content(page).getByRole("textbox", { name: "Text" })).toHaveValue("");
+  await expect(content(page).getByRole("textbox", { name: "Target tokens" })).toHaveValue("300");
+  expect(api.sent).toEqual([]);
   expect(api.errors).toEqual([]);
 });
 

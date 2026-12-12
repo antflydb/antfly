@@ -1,9 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
+/** A request this visit ran: the address it wrote, and the form it ran from. */
+interface Submitted<Form> {
+  key: string;
+  form: Form;
+}
+
 /**
- * The form of a workbench whose address holds the request that was run. The
- * form follows the address: arriving at another request, by a link or the
+ * The form of a workbench whose address holds the choices of the request that
+ * was run. The address holds only what is safe to share: structured choices
+ * and a short query. A text the person wrote or pasted stays in the form, and
+ * the request that runs takes it from the form that was run.
+ *
+ * The form follows the address: arriving at another request, by a link or the
  * back button, shows that request. The chosen view stays in the address
  * beside the request.
  */
@@ -13,10 +23,18 @@ export function useAddressForm<Form>({
   write,
   initial,
   shown = [],
+  strip = [],
 }: {
   /** The address of the page with no request in it. */
   path: string;
-  read: (params: URLSearchParams) => Form | null;
+  /**
+   * The request the address holds, or null when it holds none. `held` is the
+   * form whose texts complete it, since the address never holds them: the
+   * form that was run, or the form shown when the page opens. Without it
+   * (null), a request that needs a text is not whole, and null is given.
+   */
+  read: (params: URLSearchParams, held: Form | null) => Form | null;
+  /** The address of a form. It never holds a text the person wrote or pasted. */
   write: (form: Form) => URLSearchParams;
   initial: () => Form;
   /**
@@ -25,6 +43,12 @@ export function useAddressForm<Form>({
    * and they stay when the view changes.
    */
   shown?: string[];
+  /**
+   * Address parameters an older address held and this one never does, such
+   * as a request's text. They are not read, and are taken out of the address
+   * when the page opens with them.
+   */
+  strip?: string[];
 }) {
   const [params] = useSearchParams();
   const navigate = useNavigate();
@@ -35,17 +59,40 @@ export function useAddressForm<Form>({
     for (const name of shownNames.split(" ")) if (name) request.delete(name);
     return request.toString();
   }, [params, shownNames]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the request is read again only when its part of the address changes
-  const ran = useMemo(() => read(params), [addressKey]);
-  const [form, setForm] = useState<Form>(() => ran ?? initial());
+  const [submitted, setSubmitted] = useState<Submitted<Form> | null>(null);
+  const live = submitted !== null && submitted.key === addressKey;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the request is read again only when its part of the address, or the form that was run, changes
+  const ran = useMemo(
+    () => (live ? read(params, submitted.form) : read(params, null)),
+    [addressKey, live, submitted]
+  );
+  const [form, setForm] = useState<Form>(() => read(params, initial()) ?? initial());
   // The address this page wrote itself holds what is already shown.
   const written = useRef(addressKey);
   // biome-ignore lint/correctness/useExhaustiveDependencies: the form follows the address, and nothing else
   useEffect(() => {
     if (written.current === addressKey) return;
     written.current = addressKey;
-    setForm(ran ?? initial());
+    setSubmitted(null);
+    setForm((shownForm) => read(params, shownForm) ?? initial());
   }, [addressKey]);
+
+  // An address that holds what it never should, such as an older link with a
+  // request's text in it, loses it, and nothing in it is read.
+  const stripNames = strip.join(" ");
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only the names are compared
+  useEffect(() => {
+    const names = stripNames.split(" ").filter(Boolean);
+    if (!names.some((name) => params.has(name))) return;
+    const next = new URLSearchParams(params);
+    for (const name of names) next.delete(name);
+    const text = next.toString();
+    const request = new URLSearchParams(next);
+    request.delete("view");
+    for (const name of shownNames.split(" ")) if (name) request.delete(name);
+    written.current = request.toString();
+    navigate(text ? `${path}?${text}` : path, { replace: true, preventScrollReset: true });
+  }, [params, stripNames]);
 
   const view = params.get("view");
   const href = (request: string, chosen: string | null) => {
@@ -63,26 +110,35 @@ export function useAddressForm<Form>({
     params,
     form,
     setForm,
-    /** The request the address holds, or null when it holds none. */
+    /** The request that was run, or null when there is none to show. */
     ran,
     /**
-     * Runs what the form holds: the address takes the request, or the same
-     * request is asked again. A page with steps gives the address of the step
-     * it runs. True when the address changed.
+     * Runs what the form holds: the address takes the request's choices, and
+     * the request runs with the form's texts. The same request is asked
+     * again. A page with steps gives the address of the step it runs, and the
+     * form it runs when that is not the form shown. True when the request
+     * changed, so it runs by itself.
      */
-    submit: (refetch: () => void, address?: URLSearchParams): boolean => {
-      const key = (address ?? write(form)).toString();
-      if (ran && key === addressKey) {
+    submit: (refetch: () => void, address?: URLSearchParams, running?: Form): boolean => {
+      const runForm = running ?? form;
+      const key = (address ?? write(runForm)).toString();
+      const next = read(new URLSearchParams(key), runForm);
+      if (ran !== null && key === addressKey && JSON.stringify(next) === JSON.stringify(ran)) {
+        if (!live) setSubmitted({ key, form: runForm });
         refetch();
         return false;
       }
-      written.current = key;
-      navigate(href(key, view), { preventScrollReset: true });
+      setSubmitted({ key, form: runForm });
+      if (key !== addressKey) {
+        written.current = key;
+        navigate(href(key, view), { preventScrollReset: true });
+      }
       return true;
     },
     /** Empties the form and the address. */
     reset: () => {
       written.current = "";
+      setSubmitted(null);
       setForm(initial());
       navigate(path, { preventScrollReset: true });
     },

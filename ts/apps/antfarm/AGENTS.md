@@ -57,7 +57,8 @@ is in `ANTFARM.md`; workspace conventions are in `ts/AGENTS.md`.
   a thing that exists once under a table, for a list the server pages by cursor, and
   for a settings section with a preview: `src/lib/privacy.ts`, `src/pages/privacy/`.
   Search is the noun to copy from for a workbench with a large request: a form with
-  nested repeating groups and "Edit as JSON", a request kept whole in the address, and
+  nested repeating groups and "Edit as JSON", a request kept in the address as the
+  form's fields (a request written as JSON is named there and never held), and
   result views: `src/lib/search.ts` with `search-filters.ts`, `search-request.ts` and
   `search-component.ts`, `src/hooks/use-search.ts`, `src/pages/search/`. Ask is the noun
   to copy from for a conversation workbench and for a result that arrives in parts:

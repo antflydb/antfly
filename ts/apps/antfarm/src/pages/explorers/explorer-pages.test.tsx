@@ -1,6 +1,7 @@
 import { AntflyClient } from "@antfly/sdk";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetDraftsForTest } from "@/lib/drafts";
 import { renderConsole } from "@/test-support/console";
 import { type FakeTable, fakeTablesServer } from "@/test-support/fake-tables";
 import { ChunkingExplorerPage } from "./ChunkingExplorerPage";
@@ -42,6 +43,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  localStorage.clear();
+  resetDraftsForTest();
 });
 
 const ROUTES = {
@@ -395,6 +398,42 @@ describe("Chunking explorer", () => {
     expect(await screen.findByRole("list", { name: "Chunks of the text" })).toBeTruthy();
     expect(asked[0]?.body.input).toBe("Ants build nests.");
     expect(address()).toContain("source=text");
+  });
+
+  it("keeps typed text out of the address, runs it again when asked, and keeps it as a draft", async () => {
+    const { asked } = server();
+    const view = renderConsole(ROUTES, "/tables/docs/explore/chunking");
+    fireEvent.click(await screen.findByRole("radio", { name: "Typed or pasted text" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Text" }), {
+      target: { value: "marker-chunking-secret text" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Chunk text" }));
+    expect(await screen.findByRole("list", { name: "Chunks of the text" })).toBeTruthy();
+    expect(address()).toContain("source=text");
+    expect(address()).not.toContain("marker-chunking-secret");
+    expect(address()).not.toContain("text=");
+    // Pressing the button again asks again.
+    fireEvent.click(screen.getByRole("button", { name: "Chunk text" }));
+    await waitFor(() => expect(asked).toHaveLength(2));
+    // The page opened again at the same address shows the text, and runs nothing until asked.
+    const at = address();
+    view.unmount();
+    renderConsole(ROUTES, at);
+    expect(
+      ((await screen.findByRole("textbox", { name: "Text" })) as HTMLTextAreaElement).value
+    ).toBe("marker-chunking-secret text");
+  });
+
+  it("opens an older address that holds typed text, ignores it, and takes it out", async () => {
+    server();
+    renderConsole(
+      ROUTES,
+      "/tables/docs/explore/chunking?source=text&text=marker-old-text&model=fixed&target=500&overlap=50&separator=paragraph&chunks=50"
+    );
+    await waitFor(() => expect(address()).not.toContain("text=marker"));
+    expect(address()).toContain("source=text");
+    expect((screen.getByRole("textbox", { name: "Text" }) as HTMLTextAreaElement).value).toBe("");
+    expect(screen.queryByRole("list", { name: "Chunks of the text" })).toBeNull();
   });
 
   it("loads a found document's text into the form to change it", async () => {

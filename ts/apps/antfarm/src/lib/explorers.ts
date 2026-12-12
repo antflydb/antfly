@@ -707,48 +707,39 @@ const SEPARATOR_NAMES: Record<string, string> = {
   " ": "word",
 };
 
-/** The most characters of typed text the address holds. */
-export const TEXT_ADDRESS_LIMIT = 2000;
+/** The key the typed text is kept under, as a draft of the person signed in. */
+const TEXT_DRAFT = "chunking.draft";
+
+/** The text typed in the form, as this browser kept it, or empty when none was kept. */
+export function readChunkingText(): string {
+  try {
+    return draftStore().getItem(draftKey(TEXT_DRAFT)) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/** Keeps the text typed in the form as a draft. An empty text lets the draft go. */
+export function keepChunkingText(text: string): void {
+  try {
+    if (text) draftStore().setItem(draftKey(TEXT_DRAFT), text);
+    else draftStore().removeItem(draftKey(TEXT_DRAFT));
+  } catch {
+    // A browser that keeps nothing has no draft.
+  }
+}
+
+/** Parameters an older address held the typed text in. They are not read, and are taken out of the address. */
+export const CHUNKING_OLD_PARAMS = ["text", "text-length"];
 
 /**
- * Text longer than the address holds is kept whole in this browser, and the
- * address holds its start and its length. Reading the address takes the kept
- * text when it is the same text.
+ * The address of a request, with the documents picked once they were chunked.
+ * Typed text is never in it: it stays in the form and its draft.
  */
-function keepTextDraft(text: string): void {
-  try {
-    if (text.length > TEXT_ADDRESS_LIMIT) draftStore().setItem(draftKey("chunking.text"), text);
-  } catch {
-    // A browser that keeps nothing still has the start of the text in the address.
-  }
-}
-
-/** The typed text of an address, and whether it is the whole text. */
-function addressText(params: URLSearchParams): { text: string; whole: boolean } {
-  const text = params.get("text") ?? "";
-  const length = Number(params.get("text-length"));
-  if (!params.has("text-length") || !Number.isFinite(length)) return { text, whole: true };
-  try {
-    const kept = draftStore().getItem(draftKey("chunking.text"));
-    if (kept && kept.length === length && kept.startsWith(text)) return { text: kept, whole: true };
-  } catch {
-    // Fall through to the start of the text.
-  }
-  return { text, whole: false };
-}
-
-/** The address of a request, with the documents picked once they were chunked. */
 export function chunkingParams(form: ChunkingForm, chunked = false): URLSearchParams {
   const params = new URLSearchParams();
   if (form.source === "text") {
     params.set("source", "text");
-    if (form.text.length > TEXT_ADDRESS_LIMIT) {
-      keepTextDraft(form.text);
-      params.set("text", form.text.slice(0, TEXT_ADDRESS_LIMIT));
-      params.set("text-length", `${form.text.length}`);
-    } else {
-      params.set("text", form.text);
-    }
   } else {
     const key = form.key.trim();
     if (key) params.set("key", key);
@@ -774,12 +765,21 @@ export function chunkingParams(form: ChunkingForm, chunked = false): URLSearchPa
   return params;
 }
 
-export function readChunkingForm(params: URLSearchParams): ChunkingForm | null {
+/**
+ * The request an address holds, with the typed text of `held`, or null when it
+ * holds none. A request of typed text without a form held is null: the address
+ * alone is not a request. A held form with no text gives the settings, and the
+ * text is still to enter.
+ */
+export function readChunkingForm(
+  params: URLSearchParams,
+  held: ChunkingForm | null = null
+): ChunkingForm | null {
   const source: ChunkingSource = params.get("source") === "text" ? "text" : "documents";
-  const { text } = addressText(params);
+  const text = held?.text ?? "";
   const query = params.get("q") ?? "";
   const key = params.get("key") ?? "";
-  if (source === "text" ? !text : !query && !key) return null;
+  if (source === "text" ? !held : !query && !key) return null;
   const defaults = defaultChunkingForm();
   const separator = Object.entries(SEPARATOR_NAMES).find(
     ([, name]) => name === params.get("separator")
@@ -802,13 +802,9 @@ export function readChunkingForm(params: URLSearchParams): ChunkingForm | null {
   };
 }
 
-/**
- * True when the address holds documents that were chunked, or text, which is
- * chunked at once. Text of which this browser holds only the start is loaded
- * into the form and waits for the person to run it.
- */
+/** True when the address holds documents that were chunked, or text, which is chunked at once. */
 export function chunkedIn(params: URLSearchParams): boolean {
-  if (params.get("source") === "text") return addressText(params).whole;
+  if (params.get("source") === "text") return true;
   return params.get("step") === CHUNK_STEP;
 }
 

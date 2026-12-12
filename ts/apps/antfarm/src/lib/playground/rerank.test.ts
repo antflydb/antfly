@@ -1,9 +1,8 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   defaultRerankForm,
   RERANK_SAMPLE,
   type RerankRun,
-  readPartialRerankForm,
   readRerankForm,
   rerankDocument,
   rerankJson,
@@ -38,26 +37,34 @@ describe("rerank request", () => {
 });
 
 describe("rerank address", () => {
-  beforeEach(() => localStorage.clear());
+  it("holds the query and never the documents", () => {
+    const params = rerankParams({ ...sample(), documents: [rerankDocument("marker-rerank-doc")] });
+    expect(params.get("q")).toBe(RERANK_SAMPLE.query);
+    expect(params.toString()).not.toContain("marker-rerank-doc");
+    expect(params.has("doc")).toBe(false);
+  });
 
-  it("round-trips a request through the address", () => {
+  it("reads a request back with the documents of the form held", () => {
     const params = rerankParams(sample());
     params.set("model", "mock-rerank");
-    const read = readRerankForm(params);
+    const read = readRerankForm(params, sample());
+    expect(read?.model).toBe("mock-rerank");
     expect(read?.query).toBe(RERANK_SAMPLE.query);
     expect(read?.documents.map((document) => document.text)).toEqual(RERANK_SAMPLE.documents);
   });
 
-  it("does not run an address without a query", () => {
-    expect(readRerankForm(new URLSearchParams("doc=one"))).toBe(null);
+  it("holds no request without a query, or without a form held", () => {
+    expect(readRerankForm(new URLSearchParams(), sample())).toBe(null);
+    expect(readRerankForm(rerankParams(sample()), null)).toBe(null);
+    const empty = readRerankForm(rerankParams(sample()), defaultRerankForm());
+    expect(empty?.query).toBe(RERANK_SAMPLE.query);
+    expect(empty && rerankRequest(empty).request).toBe(null);
   });
 
-  it("loads the start of long documents and does not run them", () => {
-    const long = { ...sample(), documents: [rerankDocument("x".repeat(3000))] };
-    const params = rerankParams(long);
-    localStorage.clear();
-    expect(readRerankForm(params)).toBe(null);
-    expect(readPartialRerankForm(params)?.documents[0]?.text.length).toBeLessThan(3000);
+  it("ignores documents an older address held", () => {
+    const params = new URLSearchParams({ q: "plants", doc: "marker-old-document" });
+    expect(readRerankForm(params, null)).toBe(null);
+    expect(JSON.stringify(readRerankForm(params, sample()))).not.toContain("marker-old-document");
   });
 });
 

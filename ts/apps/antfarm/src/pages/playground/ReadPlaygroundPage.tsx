@@ -40,6 +40,7 @@ import {
   READ_EMPTY,
   READ_FAILURE,
   READ_IMAGE_EMPTY,
+  READ_OLD_PARAMS,
   READ_PATH,
   READ_SAMPLE,
   READ_VIEWS,
@@ -79,8 +80,8 @@ export function ReadPlaygroundPage() {
     read: readReadForm,
     write: readParams,
     initial: defaultReadForm,
-    draft: false,
     shown: [IMAGE_PARAM],
+    strip: READ_OLD_PARAMS,
   });
   const { form, ran, setForm } = address;
   const set = (patch: Partial<ReadForm>) => setForm((held) => ({ ...held, ...patch }));

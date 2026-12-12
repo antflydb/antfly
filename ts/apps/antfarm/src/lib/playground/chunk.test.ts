@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   CHUNK_SAMPLES,
   type ChunkRun,
@@ -9,7 +9,6 @@ import {
   chunkRequest,
   defaultChunkForm,
   readChunkForm,
-  readPartialChunkForm,
 } from "./chunk";
 
 const sample = () => ({ ...defaultChunkForm(), text: CHUNK_SAMPLES[0].text });
@@ -41,35 +40,42 @@ describe("chunk request", () => {
 });
 
 describe("chunk address", () => {
-  beforeEach(() => localStorage.clear());
-
-  it("round-trips a request through the address", () => {
+  it("round-trips a request's settings through the address, with the text of the form held", () => {
     const form = { ...defaultChunkForm(), text: "short text", separator: ". ", overlap: "20" };
     const params = chunkParams(form);
     expect(params.get("separator")).toBe("sentence");
-    expect(readChunkForm(params)).toEqual(form);
+    expect(readChunkForm(params, form)).toEqual(form);
+  });
+
+  it("never holds the text", () => {
+    const params = chunkParams({ ...defaultChunkForm(), text: "marker-chunk-text" });
+    expect(params.toString()).not.toContain("marker-chunk-text");
+    expect(params.has("text")).toBe(false);
   });
 
   it("keeps a model's threshold in place of the overlap and separator", () => {
     const params = chunkParams({ ...sample(), model: "semantic", threshold: "0.7" });
     params.set("model", "semantic");
     expect(params.has("overlap")).toBe(false);
-    expect(readChunkForm(params)?.threshold).toBe("0.7");
-    expect(readChunkForm(params)?.model).toBe("semantic");
+    expect(readChunkForm(params, sample())?.threshold).toBe("0.7");
+    expect(readChunkForm(params, sample())?.model).toBe("semantic");
   });
 
-  it("does not run an address without text", () => {
-    expect(readChunkForm(new URLSearchParams("model=fixed"))).toBe(null);
+  it("holds no request without settings, or without a form held", () => {
+    expect(readChunkForm(new URLSearchParams("model=fixed"), sample())).toBe(null);
+    expect(readChunkForm(chunkParams(sample()), null)).toBe(null);
+    const params = chunkParams({ ...sample(), target: "300" });
+    expect(readChunkForm(params, defaultChunkForm())).toEqual({
+      ...defaultChunkForm(),
+      target: "300",
+    });
   });
 
-  it("keeps a long text in this browser, and loads only its start elsewhere", () => {
-    const long = { ...defaultChunkForm(), text: "x".repeat(3000) };
-    const params = chunkParams(long);
-    expect(params.get("text")?.length).toBe(2000);
-    expect(readChunkForm(params)?.text.length).toBe(3000);
-    localStorage.clear();
-    expect(readChunkForm(params)).toBe(null);
-    expect(readPartialChunkForm(params)?.text.length).toBe(2000);
+  it("ignores a text an older address held", () => {
+    const params = chunkParams(sample());
+    params.set("text", "marker-old-text");
+    expect(readChunkForm(params, null)).toBe(null);
+    expect(readChunkForm(params, sample())?.text).toBe(CHUNK_SAMPLES[0].text);
   });
 });
 

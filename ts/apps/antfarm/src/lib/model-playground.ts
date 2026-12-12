@@ -1,6 +1,6 @@
 /**
  * What the pages of the model playground share: a model run at the inference address in use,
- * the address that holds an experiment, the drafts kept in this browser, the
+ * the address parameters every page reads, the drafts kept in this browser, the
  * models a page may run, and the sentences a page shows when a run fails or
  * no model is there to run.
  *
@@ -183,73 +183,11 @@ export function toolErrorMessage(words: ToolFailureWords, error: unknown): strin
   }
 }
 
-// The address.
-
-/** The most characters of a request's texts the address holds. */
-export const TEXT_ADDRESS_LIMIT = 2000;
+// Drafts.
 
 function toolDraftKey(tool: ModelTool, part: string): string {
   return draftKey(`playground.${tool}.${part}`);
 }
-
-/**
- * Puts the texts of a request in the address, each under `name`. Texts longer
- * together than the address holds are kept whole in this browser, and the
- * address holds the start of each and their length together.
- */
-export function writeAddressTexts(
-  params: URLSearchParams,
-  tool: ModelTool,
-  name: string,
-  texts: string[]
-): void {
-  const length = texts.reduce((sum, text) => sum + text.length, 0);
-  if (length <= TEXT_ADDRESS_LIMIT) {
-    for (const text of texts) params.append(name, text);
-    return;
-  }
-  try {
-    draftStore().setItem(toolDraftKey(tool, `address-${name}`), JSON.stringify(texts));
-  } catch {
-    // A browser that keeps nothing still has the start of each text in the address.
-  }
-  const each = Math.max(1, Math.floor(TEXT_ADDRESS_LIMIT / Math.max(1, texts.length)));
-  for (const text of texts) params.append(name, text.slice(0, each));
-  params.set(`${name}-length`, `${length}`);
-}
-
-/**
- * The texts the address holds under `name`, and whether they are whole. When
- * the address holds the start of longer texts, the texts this browser kept
- * are taken when they are the same texts. Otherwise the starts are given, and
- * `whole` is false: a page loads them into the form and does not run them.
- */
-export function readAddressTexts(
-  params: URLSearchParams,
-  tool: ModelTool,
-  name: string
-): { texts: string[]; whole: boolean } {
-  const starts = params.getAll(name);
-  const lengthText = params.get(`${name}-length`);
-  if (lengthText === null) return { texts: starts, whole: true };
-  const length = Number(lengthText);
-  try {
-    const kept = JSON.parse(draftStore().getItem(toolDraftKey(tool, `address-${name}`)) ?? "null");
-    if (
-      Array.isArray(kept) &&
-      kept.length === starts.length &&
-      kept.every((text, at) => typeof text === "string" && text.startsWith(starts[at] ?? "")) &&
-      kept.reduce((sum: number, text: string) => sum + text.length, 0) === length
-    ) {
-      return { texts: kept as string[], whole: true };
-    }
-  } catch {
-    // Fall through to the starts of the texts.
-  }
-  return { texts: starts, whole: false };
-}
-
-// Drafts.
 
 /** The form a page's person filled in and did not run, as this browser kept it. */
 export function readDraft<Form>(tool: ModelTool): Partial<Form> | null {

@@ -20,6 +20,7 @@ import {
   CHUNK_DESCRIPTION,
   CHUNK_EMPTY,
   CHUNK_FAILURE,
+  CHUNK_OLD_PARAMS,
   CHUNK_PATH,
   CHUNK_SAMPLES,
   CHUNK_VIEWS,
@@ -34,7 +35,6 @@ import {
   chunkSummary,
   defaultChunkForm,
   readChunkForm,
-  readPartialChunkForm,
   runChunkTool,
 } from "@/lib/playground/chunk";
 import { ChunkTable, ChunkText } from "../explorers/chunk-parts";
@@ -56,7 +56,7 @@ export function ChunkPlaygroundPage() {
     tool: "chunk",
     path: CHUNK_PATH,
     read: readChunkForm,
-    readPartial: readPartialChunkForm,
+    strip: CHUNK_OLD_PARAMS,
     write: chunkParams,
     initial: defaultChunkForm,
   });

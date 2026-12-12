@@ -261,7 +261,19 @@ describe("Search", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Run search" }));
     await waitFor(() => expect(searches(server)).toEqual([{ limit: 1, search_effort: 0.5 }]));
-    expect(address()).toContain("request=");
+    // The address names a request written as JSON, and never holds the JSON.
+    expect(address()).toBe("/tables/docs/search?mode=json");
+
+    // Running the same JSON again asks the server again, and other JSON runs as it is given.
+    fireEvent.click(screen.getByRole("button", { name: "Run search" }));
+    await waitFor(() => expect(searches(server)).toHaveLength(2));
+    fireEvent.change(screen.getByLabelText("Search request as JSON"), {
+      target: { value: '{"limit": 2}' },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Run search" }));
+    await waitFor(() => expect(searches(server)).toHaveLength(3));
+    expect(searches(server)[2]).toEqual({ limit: 2 });
+    expect(address()).toBe("/tables/docs/search?mode=json");
 
     fireEvent.change(screen.getByLabelText("Search request as JSON"), {
       target: { value: '{"full_text_search": {"query": "hill"}, "limit": 2}' },
@@ -275,19 +287,44 @@ describe("Search", () => {
     expect(screen.getByText("Enter the request as one JSON object.")).toBeTruthy();
   });
 
-  it("opens a request the address holds as JSON in the editor", async () => {
+  it("keeps the JSON of a run out of the address", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    renderConsole(ROUTES, "/tables/docs/search");
+    await ready();
+    fireEvent.click(screen.getByRole("switch", { name: "Edit as JSON" }));
+    fireEvent.change(screen.getByLabelText("Search request as JSON"), {
+      target: { value: '{"full_text_search": {"query": "marker-search-secret"}, "limit": 1}' },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Run search" }));
+    await waitFor(() => expect(searches(server)).toHaveLength(1));
+    expect(address()).not.toContain("marker-search-secret");
+    expect(address()).not.toContain("request=");
+  });
+
+  it("shows the JSON editor at an address that names a JSON request, and runs nothing until asked", async () => {
+    const server = fakeTablesServer({ docs: DOCS });
+    renderConsole(ROUTES, "/tables/docs/search?mode=json");
+    await ready();
+    const editor = screen.getByLabelText("Search request as JSON") as HTMLTextAreaElement;
+    expect(searches(server)).toHaveLength(0);
+    fireEvent.change(editor, { target: { value: '{"limit":1}' } });
+    fireEvent.click(screen.getByRole("button", { name: "Run search" }));
+    const response = await screen.findByRole("list", { name: "Results" });
+    expect(within(response).getAllByRole("listitem")).toHaveLength(1);
+    expect(searches(server)).toEqual([{ limit: 1 }]);
+  });
+
+  it("opens an older address that holds a request's JSON, ignores it, and takes it out", async () => {
     const server = fakeTablesServer({ docs: DOCS });
     renderConsole(
       ROUTES,
-      `/tables/docs/search?request=${encodeURIComponent('{"limit":1}')}&view=json`
+      `/tables/docs/search?request=${encodeURIComponent('{"secret":1}')}&view=table`
     );
-    // An address from before the Raw view opens it.
-    const response = await screen.findByRole("group", { name: "Response" });
-    expect(JSON.parse(response.textContent ?? "").hits.hits).toHaveLength(1);
-    expect(searches(server)).toEqual([{ limit: 1 }]);
-    expect(
-      JSON.parse((screen.getByLabelText("Search request as JSON") as HTMLTextAreaElement).value)
-    ).toEqual({ limit: 1 });
+    await ready();
+    await waitFor(() => expect(address()).toBe("/tables/docs/search?view=table"));
+    expect(screen.getByText("Run the search to see the documents it matches.")).toBeTruthy();
+    expect(searches(server)).toHaveLength(0);
+    expect(document.body.textContent).not.toContain("secret");
   });
 
   it("says a search matched nothing", async () => {
@@ -330,10 +367,12 @@ describe("Search", () => {
         ? { status: 400, body: { error: 'unknown field "limt"' } }
         : undefined
     );
-    renderConsole(
-      ROUTES,
-      `/tables/docs/search?request=${encodeURIComponent('{"limt":1}')}&view=json`
-    );
+    renderConsole(ROUTES, "/tables/docs/search?mode=json");
+    await ready();
+    fireEvent.change(screen.getByLabelText("Search request as JSON"), {
+      target: { value: '{"limt":1}' },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Run search" }));
     expect(await screen.findByText("Unable to run this search")).toBeTruthy();
     // The sentence is the page's own, and the server's answer is data under it.
     expect(screen.getByRole("alert").textContent).not.toContain("limt");
@@ -349,7 +388,9 @@ describe("Search", () => {
         ? { status: 401, body: { error: "unauthorized" } }
         : undefined
     );
-    renderConsole(ROUTES, `/tables/docs/search?request=${encodeURIComponent('{"limit":1}')}`);
+    renderConsole(ROUTES, "/tables/docs/search");
+    fireEvent.change(await screen.findByLabelText("Query"), { target: { value: "river" } });
+    fireEvent.click(screen.getByRole("button", { name: "Run search" }));
     expect(await screen.findByText("Unable to run this search")).toBeTruthy();
     expect(screen.queryByRole("group", { name: "Server message" })).toBeNull();
   });

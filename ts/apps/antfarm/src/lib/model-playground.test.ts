@@ -8,15 +8,12 @@ import {
   keepDraft,
   modelsTaking,
   noModelSentence,
-  readAddressTexts,
   readDraft,
   runModel,
   startingModel,
-  TEXT_ADDRESS_LIMIT,
   toolConnections,
   toolErrorMessage,
   toolFailureData,
-  writeAddressTexts,
 } from "./model-playground";
 
 const words = { check: "the query", failed: "The documents could not be reranked" };
@@ -116,33 +113,6 @@ describe("failures", () => {
     expect(toolFailureData(new ApiRequestError("x", 400, "plain"))?.value).toBe("plain");
     expect(toolFailureData(new ApiRequestError("x", 401, "signed out"))).toBe(null);
     expect(toolFailureData(new Error("x"))).toBe(null);
-  });
-});
-
-describe("address texts", () => {
-  beforeEach(() => localStorage.clear());
-
-  it("holds short texts whole", () => {
-    const params = new URLSearchParams();
-    writeAddressTexts(params, "rerank", "doc", ["one", "two"]);
-    expect(params.getAll("doc")).toEqual(["one", "two"]);
-    expect(readAddressTexts(params, "rerank", "doc")).toEqual({
-      texts: ["one", "two"],
-      whole: true,
-    });
-  });
-
-  it("keeps long texts in the browser and their start in the address", () => {
-    const long = ["a".repeat(TEXT_ADDRESS_LIMIT), "b".repeat(10)];
-    const params = new URLSearchParams();
-    writeAddressTexts(params, "rerank", "doc", long);
-    expect(params.toString().length).toBeLessThan(TEXT_ADDRESS_LIMIT + 100);
-    expect(readAddressTexts(params, "rerank", "doc")).toEqual({ texts: long, whole: true });
-
-    localStorage.clear();
-    const read = readAddressTexts(params, "rerank", "doc");
-    expect(read.whole).toBe(false);
-    expect(read.texts[1]).toBe("b".repeat(10));
   });
 });
 

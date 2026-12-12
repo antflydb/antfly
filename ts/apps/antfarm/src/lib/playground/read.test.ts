@@ -90,11 +90,35 @@ describe("read request", () => {
 
 describe("read address", () => {
   it("keeps the settings and the count of images, and reads them back", () => {
-    const form = { ...defaultReadForm(), model: "m", prompt: "<OCR>", maxTokens: "32", images: 2 };
+    const form = { ...defaultReadForm(), model: "m", prompt: "", maxTokens: "32", images: 2 };
     const params = readParams(form);
     params.set("model", "m");
     expect(params.get("images")).toBe("2");
-    expect(readReadForm(params)).toEqual(form);
+    expect(readReadForm(params, form)).toEqual(form);
+    expect(readReadForm(params, null)).toEqual(form);
+  });
+
+  it("never holds the prompt, which the form held keeps", () => {
+    const form = { ...defaultReadForm(), model: "m", prompt: "marker-read-prompt", images: 1 };
+    const params = readParams(form);
+    params.set("model", "m");
+    expect(params.toString()).not.toContain("marker-read-prompt");
+    expect(params.has("prompt")).toBe(false);
+    expect(readReadForm(params, form)?.prompt).toBe("marker-read-prompt");
+    expect(readReadForm(params, null)?.prompt).toBe("");
+  });
+
+  it("gives the prompt a reader starts with when the form holds none of its own", () => {
+    const params = new URLSearchParams("model=florence-2&images=1");
+    expect(readReadForm(params, null)?.prompt).toBe("<OCR>");
+    expect(readReadForm(params, { ...defaultReadForm(), prompt: "<s_cord-v2>" })?.prompt).toBe(
+      "<OCR>"
+    );
+  });
+
+  it("ignores a prompt an older address held", () => {
+    const params = new URLSearchParams("model=m&images=1&prompt=marker-old-prompt");
+    expect(readReadForm(params, null)?.prompt).toBe("");
   });
 
   it("keeps Apple Vision OCR's settings", () => {
@@ -107,12 +131,12 @@ describe("read address", () => {
     const params = readParams(form);
     params.set("model", APPLE_OCR_READER);
     expect(params.get("prompt")).toBeNull();
-    expect(readReadForm(params)).toEqual(form);
+    expect(readReadForm(params, form)).toEqual(form);
   });
 
   it("holds no run without a count of images", () => {
-    expect(readReadForm(new URLSearchParams("model=m"))).toBeNull();
-    expect(readReadForm(new URLSearchParams("model=m&images=0"))).toBeNull();
+    expect(readReadForm(new URLSearchParams("model=m"), null)).toBeNull();
+    expect(readReadForm(new URLSearchParams("model=m&images=0"), null)).toBeNull();
   });
 });
 

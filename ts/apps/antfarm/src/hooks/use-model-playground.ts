@@ -103,33 +103,30 @@ export interface ToolFormBase {
 }
 
 /**
- * The form of a page. It follows the address, which holds the request that
- * was run, as an explorer's does. With no request in the address it starts
- * from the draft this browser kept, and a `model` in the address is chosen.
- * What is filled in and not run is kept as the draft. "Reset request" lets
- * the draft go.
+ * The form of a page. The address holds the choices of the request that was
+ * run, never its texts, and the form follows it, as an explorer's does. The
+ * page starts from the draft this browser kept, with the choices the address
+ * holds, and a `model` in the address is chosen. What is filled in is kept as
+ * the draft. "Reset request" lets the draft go.
  */
 export function useToolForm<Form extends ToolFormBase>({
   tool,
   path,
   read,
-  readPartial,
   write,
   initial,
   draft = true,
   shown,
+  strip,
 }: {
   tool: ModelTool;
   path: string;
-  /** The request the address holds, or null when it holds none to run. */
-  read: (params: URLSearchParams) => Form | null;
   /**
-   * The request an address holds only the start of, because its texts were
-   * longer than an address holds and this browser does not keep them whole.
-   * It is loaded into the form and is not run.
+   * The request the address holds, with the texts of `held`, or null when it
+   * holds none to run. With no form held, a request that needs a text is null.
    */
-  readPartial?: (params: URLSearchParams) => Form | null;
-  /** The address of a request, without its model and its connection, which are added. */
+  read: (params: URLSearchParams, held: Form | null) => Form | null;
+  /** The address of a request, without its texts, its model and its connection. */
   write: (form: Form) => URLSearchParams;
   /** The form a page starts with when nothing is kept. */
   initial: () => Form;
@@ -137,17 +134,17 @@ export function useToolForm<Form extends ToolFormBase>({
   draft?: boolean;
   /** Address parameters that choose what is shown of a result, as the view does. */
   shown?: string[];
+  /** Address parameters an older address held texts in, taken out when the page opens. */
+  strip?: string[];
 }) {
   const [params] = useSearchParams();
   const { inferenceConnectionId } = useApiConfig();
   const named = params.get(MODEL_PARAM) ?? "";
   const start = useCallback((): Form => {
-    const partial = readPartial?.(params) ?? null;
-    if (partial) return partial;
     const kept = draft ? readDraft<Form>(tool) : null;
     const form = { ...initial(), ...(kept ?? {}) } as Form;
     return named ? { ...form, model: named } : form;
-  }, [draft, tool, initial, named, readPartial, params]);
+  }, [draft, tool, initial, named]);
   const writeAll = useCallback(
     (form: Form) => {
       const next = write(form);
@@ -157,14 +154,21 @@ export function useToolForm<Form extends ToolFormBase>({
     },
     [write, inferenceConnectionId]
   );
-  const address = useAddressForm<Form>({ path, read, write: writeAll, initial: start, shown });
+  const address = useAddressForm<Form>({
+    path,
+    read,
+    write: writeAll,
+    initial: start,
+    shown,
+    strip,
+  });
   const { form } = address;
   useEffect(() => {
     if (draft) keepDraft(tool, form);
   }, [draft, tool, form]);
   return {
     ...address,
-    /** Runs what the form holds: the address takes it with its model and connection. */
+    /** Runs what the form holds: the address takes its choices, with its model and connection. */
     submit: (refetch: () => void) => address.submit(refetch, writeAll(form)),
     /** Empties the form and the address, and lets the draft go. */
     reset: () => {

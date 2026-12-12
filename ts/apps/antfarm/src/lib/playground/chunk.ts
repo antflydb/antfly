@@ -20,10 +20,8 @@ import {
 import {
   MODEL_PARAM,
   type ModelRun,
-  readAddressTexts,
   type ToolFailureWords,
   timedRun,
-  writeAddressTexts,
 } from "@/lib/model-playground";
 import { PLAYGROUND } from "@/lib/routes";
 
@@ -116,9 +114,12 @@ const SEPARATOR_NAMES = SEPARATORS.map((separator) => ({
   name: separator.label.toLowerCase(),
 }));
 
+/** Parameters an older address held the text in. They are not read, and are taken out of the address. */
+export const CHUNK_OLD_PARAMS = ["text", "text-length"];
+
+/** The address of a request: the chunker's settings. The text stays in the form and its draft. */
 export function chunkParams(form: ChunkForm): URLSearchParams {
   const params = new URLSearchParams();
-  writeAddressTexts(params, "chunk", "text", [form.text]);
   params.set("target", form.target.trim());
   if (form.model.trim() === FIXED_CHUNKER) {
     params.set("overlap", form.overlap.trim());
@@ -149,22 +150,13 @@ function formOf(params: URLSearchParams, text: string): ChunkForm {
 }
 
 /**
- * The request an address holds, or null when it holds none. An address whose
- * text this browser does not hold whole is loaded into the form and is not run.
+ * The request an address holds, with the text of `held`, or null when it holds
+ * none. Without a form held it is null: the address alone is not a request. A
+ * held form with no text gives the settings, and the text is still to enter.
  */
-export function readChunkForm(params: URLSearchParams): ChunkForm | null {
-  const { texts, whole } = readAddressTexts(params, "chunk", "text");
-  const text = texts[0] ?? "";
-  if (!text || !whole) return null;
-  return formOf(params, text);
-}
-
-/** The form an address holds whose text is only partly in it, to be checked and run again. */
-export function readPartialChunkForm(params: URLSearchParams): ChunkForm | null {
-  const { texts, whole } = readAddressTexts(params, "chunk", "text");
-  const text = texts[0] ?? "";
-  if (!text || whole) return null;
-  return formOf(params, text);
+export function readChunkForm(params: URLSearchParams, held: ChunkForm | null): ChunkForm | null {
+  if (!params.has("target") || !held) return null;
+  return formOf(params, held.text);
 }
 
 // Running.

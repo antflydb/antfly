@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { TEXT_ADDRESS_LIMIT } from "@/lib/model-playground";
 import {
   addLabel,
   buildKnowledgeGraph,
@@ -12,7 +11,6 @@ import {
   knowledgeGraphParams,
   knowledgeGraphRequest,
   readKnowledgeGraphForm,
-  readPartialKnowledgeGraphForm,
   readThreshold,
   relationModels,
   splitDocuments,
@@ -140,25 +138,39 @@ describe("the knowledge graph address", () => {
     params.set("model", "gliner");
     expect(params.get("type-must-match")).toBe("no");
     expect(params.has("deduplicate")).toBe(false);
-    expect(readKnowledgeGraphForm(params)).toEqual(kept);
+    expect(readKnowledgeGraphForm(params, kept)).toEqual(kept);
   });
 
   it("takes the default labels when the address names none", () => {
-    const read = readKnowledgeGraphForm(new URLSearchParams("text=Ada&model=m"));
+    const read = readKnowledgeGraphForm(
+      new URLSearchParams("threshold=0.5&model=m"),
+      form({ text: "Ada", entities: [] })
+    );
     expect(read?.entities).toEqual(DEFAULT_ENTITY_LABELS);
     expect(read?.relations).toEqual(DEFAULT_RELATION_LABELS);
-    expect(read?.threshold).toBe("0.85");
-    expect(readKnowledgeGraphForm(new URLSearchParams("model=m"))).toBeNull();
+    expect(read?.threshold).toBe("0.5");
+    expect(read?.text).toBe("Ada");
   });
 
-  it("keeps a long text in this browser, and loads only its start elsewhere", () => {
-    const text = "x".repeat(TEXT_ADDRESS_LIMIT + 10);
-    const params = knowledgeGraphParams(form({ text }));
-    expect(params.get("text")?.length).toBe(TEXT_ADDRESS_LIMIT);
-    expect(readKnowledgeGraphForm(params)?.text).toBe(text);
-    localStorage.clear();
-    expect(readKnowledgeGraphForm(params)).toBeNull();
-    expect(readPartialKnowledgeGraphForm(params)?.text).toBe("x".repeat(TEXT_ADDRESS_LIMIT));
+  it("never holds the text", () => {
+    const params = knowledgeGraphParams(form({ text: "marker-graph-text" }));
+    expect(params.toString()).not.toContain("marker-graph-text");
+    expect(params.has("text")).toBe(false);
+  });
+
+  it("holds no request without settings, or without a form held", () => {
+    const params = knowledgeGraphParams(form({ text: "Ada", threshold: "0.6" }));
+    expect(
+      readKnowledgeGraphForm(new URLSearchParams("model=m"), form({ text: "Ada" }))
+    ).toBeNull();
+    expect(readKnowledgeGraphForm(params, null)).toBeNull();
+    expect(readKnowledgeGraphForm(params, form({ text: "" }))?.threshold).toBe("0.6");
+  });
+
+  it("ignores a text an older address held", () => {
+    const params = new URLSearchParams("text=marker-old-text&threshold=0.85");
+    expect(readKnowledgeGraphForm(params, null)).toBeNull();
+    expect(readKnowledgeGraphForm(params, form({ text: "Ada" }))?.text).toBe("Ada");
   });
 });
 
