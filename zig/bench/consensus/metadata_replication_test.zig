@@ -357,6 +357,7 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
     const retained_splits = try recovered.listSplitTransitions(temp, group);
     try std.testing.expectEqual(@as(usize, 1), retained_splits.len);
     try std.testing.expectEqual(metadata.TransitionPhase.rolled_back, retained_splits[0].phase);
+    try std.testing.expect((try recovered.nextActiveSplitTransition(temp, group, 0)) == null);
 }
 
 test "QuePaxa HTTP split certificate binds the source epoch and retains the original wire format" {
@@ -436,6 +437,8 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
             const splits = try store.listSplitTransitions(alloc, group);
             try std.testing.expectEqual(@as(usize, 1), splits.len);
             try std.testing.expectEqual(metadata.TransitionPhase.finalizing, splits[0].phase);
+            const wrapped = (try store.nextActiveSplitTransition(alloc, group, splits[0].transition_id)).?;
+            try std.testing.expectEqualDeep(splits[0], wrapped);
         }
     };
 
@@ -703,6 +706,7 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
     const splits = try recovered.listSplitTransitions(temp, group);
     try std.testing.expectEqual(@as(usize, 1), splits.len);
     try std.testing.expectEqual(metadata.TransitionPhase.finalized, splits[0].phase);
+    try std.testing.expect((try recovered.nextActiveSplitTransition(temp, group, 0)) == null);
 
     const query: metadata.QuePaxaReplicaAdmissionRequest = .{
         .group_id = destination,

@@ -57,12 +57,11 @@ pub const Reconciler = struct {
         defer arena.deinit();
         const a = arena.allocator();
         const cut = try group.readWorkCut(work);
-        const rows = try group.store.listSplitTransitions(a, cut.group);
-        const record = nextSplit(rows, self.after) orelse return;
+        const record = (try group.store.nextActiveSplitTransition(a, cut.group, self.after)) orelse return;
         self.after = record.transition_id;
 
         const reservation = placement.SplitReservation.fromRecord(record);
-        const intents = try group.store.listPlacementIntents(a, cut.group);
+        const intents = try group.store.listShardPlacementIntents(a, cut.group, record.source_group_id);
         const source = (try admittedAssignment(a, group.store, cut.group, record.source_group_id, null, intents)) orelse return;
         const table = record.table_contract.table_id;
         if (source.genesis.table_id != table or source.genesis.members.len != 3) return;
@@ -79,7 +78,8 @@ pub const Reconciler = struct {
             decision.action == .catch_up_split_destination or decision.next_phase == .finalizing or
             status.phase == .finalized;
         const destination_voters = if (needs_destination) voters: {
-            const destination = (try admittedAssignment(a, group.store, cut.group, record.destination_group_id, reservation, intents)) orelse return;
+            const destination_intents = try group.store.listShardPlacementIntents(a, cut.group, record.destination_group_id);
+            const destination = (try admittedAssignment(a, group.store, cut.group, record.destination_group_id, reservation, destination_intents)) orelse return;
             if (destination.genesis.table_id != table or destination.genesis.members.len != 3 or
                 !std.meta.eql(destination.genesis.split_reservation, @as(?placement.SplitReservation, reservation))) return;
             const voters = try activeVoters(a, group.store, cut.group, destination.genesis);
@@ -228,17 +228,6 @@ fn MedianLookup(comptime Group: type) type {
             return error.ReadUnavailable;
         }
     };
-}
-
-fn nextSplit(rows: []const transitions.SplitTransitionRecord, after: u64) ?transitions.SplitTransitionRecord {
-    var first: ?transitions.SplitTransitionRecord = null;
-    var next: ?transitions.SplitTransitionRecord = null;
-    for (rows) |row| {
-        if (row.phase == .finalized or row.phase == .rolled_back) continue;
-        if (first == null or row.transition_id < first.?.transition_id) first = row;
-        if (row.transition_id > after and (next == null or row.transition_id < next.?.transition_id)) next = row;
-    }
-    return next orelse first;
 }
 
 fn admittedAssignment(a: std.mem.Allocator, store: anytype, group: u64, shard: u64, reservation: ?placement.SplitReservation, intents: []const PlacementIntent) !?Assignment {

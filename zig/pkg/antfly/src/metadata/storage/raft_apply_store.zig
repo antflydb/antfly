@@ -21267,6 +21267,36 @@ pub const RaftApplyStore = struct {
         return (try decodeMetadataIncarnationRecord(encoded)).schema_reader_floor;
     }
 
+    /// Split scheduling shares the decision index: every nonterminal split is
+    /// indexed by table ID, or under the legacy prefix if its ID is absent.
+    /// Ignore name aliases and fetch only the selected primary record.
+    pub fn nextActiveSplitTransition(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, after: u64) !?metadata.SplitTransitionRecord {
+        var txn = try self.beginIndexedReportRead(group);
+        defer txn.abort();
+        var first: ?u64 = null;
+        var next: ?u64 = null;
+        var buf: [160]u8 = undefined;
+        {
+            var cursor = try txn.openCursor();
+            defer cursor.close();
+            for ([_][]const u8{ "id", "legacy" }) |kind| {
+                const prefix = try std.fmt.bufPrint(&buf, decision_prefix ++ "{d}:{s}:", .{ group, kind });
+                var entry = try cursor.seekAtOrAfter(prefix);
+                while (entry) |row| : (entry = try cursor.next()) {
+                    if (!std.mem.startsWith(u8, row.key, prefix)) break;
+                    const suffix = row.key[(std.mem.lastIndexOfScalar(u8, row.key, ':') orelse return error.InvalidDerivedCatalogIndex) + 1 ..];
+                    if (!std.mem.startsWith(u8, suffix, "s")) continue;
+                    const id = std.fmt.parseInt(u64, suffix[1..], 10) catch return error.InvalidDerivedCatalogIndex;
+                    first = @min(first orelse id, id);
+                    if (id > after) next = @min(next orelse id, id);
+                }
+            }
+        }
+        const id = next orelse first orelse return null;
+        const value = try txn.get(try splitTransitionKeyForGroup(&buf, group, id));
+        return try decodeSplitTransitionRecord(alloc, value);
+    }
+
     pub fn listSplitTransitions(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) ![]metadata.SplitTransitionRecord {
         var prefix_buf: [128]u8 = undefined;
         const prefix = try splitTransitionPrefixForGroup(&prefix_buf, group_id);
@@ -21292,6 +21322,25 @@ pub const RaftApplyStore = struct {
             initialized += 1;
         }
         return out;
+    }
+
+    pub fn listShardPlacementIntents(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, shard: u64) ![]raft_reconciler.PlacementIntent {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        var buf: [160]u8 = undefined;
+        const prefix = try std.fmt.bufPrint(&buf, "\x00\x00__metadata__:metadata_placement:{d}:{d}:", .{ group, shard });
+        var intents: std.ArrayList(raft_reconciler.PlacementIntent) = .empty;
+        defer intents.deinit(alloc);
+        errdefer for (intents.items) |intent| freePlacementIntent(alloc, intent);
+        var row = try cursor.seekAtOrAfter(prefix);
+        while (row) |entry| : (row = try cursor.next()) {
+            if (!std.mem.startsWith(u8, entry.key, prefix)) break;
+            try intents.ensureUnusedCapacity(alloc, 1);
+            intents.appendAssumeCapacity(try decodePlacementIntent(alloc, entry.value));
+        }
+        return intents.toOwnedSlice(alloc);
     }
 
     pub fn listPlacementIntents(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) ![]raft_reconciler.PlacementIntent {
