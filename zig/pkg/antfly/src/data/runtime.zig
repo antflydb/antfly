@@ -5368,7 +5368,7 @@ fn hotStandbyStandbyReplicationErrorCode(err: anyerror) HotStandbyStandbyReplica
         error.ConnectionRefused => .ConnectionRefused,
         error.BrokenPipe => .BrokenPipe,
         error.EndOfStream => .EndOfStream,
-        error.InvalidResponse => .InvalidResponse,
+        error.InvalidResponse, error.UpstreamResponseTruncated => .InvalidResponse,
         error.InvalidSocketOption => .InvalidSocketOption,
         error.RecvFailed => .RecvFailed,
         error.SendFailed => .SendFailed,

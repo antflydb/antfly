@@ -365,7 +365,7 @@ pub const StdHttpExecutor = struct {
 
         var response = request.receiveHead(&.{}) catch |err| {
             if (err == error.ReadFailed) return request.connection.?.getReadError() orelse error.InvalidResponse;
-            if (err == error.HttpRequestTruncated) return error.InvalidResponse;
+            if (err == error.HttpRequestTruncated) return error.UpstreamResponseTruncated;
             return err;
         };
         const response_limit = if (req.max_response_bytes != null) req.responseLimit(self.cfg.max_response_bytes) else std.math.maxInt(usize);
@@ -748,7 +748,7 @@ pub const StdHttpExecutor = struct {
 
         var response = request.receiveHead(&.{}) catch |err| {
             if (err == error.ReadFailed) return request.connection.?.getReadError() orelse error.InvalidResponse;
-            if (err == error.HttpRequestTruncated) return error.InvalidResponse;
+            if (err == error.HttpRequestTruncated) return error.UpstreamResponseTruncated;
             return err;
         };
         const response_limit = req.responseLimit(self.cfg.max_response_bytes);
@@ -888,7 +888,7 @@ fn ensureDirectResponseComplete(request: *std.http.Client.Request) !void {
     switch (request.reader.state) {
         .body_remaining_content_length, .body_remaining_chunk_len => {
             if (request.connection) |connection| connection.closing = true;
-            return error.InvalidResponse;
+            return error.UpstreamResponseTruncated;
         },
         else => {},
     }
@@ -901,13 +901,13 @@ fn ensureDirectResponseComplete(request: *std.http.Client.Request) !void {
 fn responseBodyReadError(err: anyerror, body_error: ?std.http.Reader.BodyError) anyerror {
     if (err != error.ReadFailed) return err;
     return switch (body_error orelse return error.InvalidResponse) {
-        error.HttpChunkTruncated => error.InvalidResponse,
+        error.HttpChunkTruncated => error.UpstreamResponseTruncated,
         else => |cause| cause,
     };
 }
 
 test "std http body failures retain framing cause without mutation delivery proof" {
-    try std.testing.expectEqual(error.InvalidResponse, responseBodyReadError(error.ReadFailed, error.HttpChunkTruncated));
+    try std.testing.expectEqual(error.UpstreamResponseTruncated, responseBodyReadError(error.ReadFailed, error.HttpChunkTruncated));
     try std.testing.expectEqual(error.HttpChunkInvalid, responseBodyReadError(error.ReadFailed, error.HttpChunkInvalid));
     try std.testing.expectEqual(error.HttpHeadersOversize, responseBodyReadError(error.ReadFailed, error.HttpHeadersOversize));
     try std.testing.expectEqual(error.InvalidResponse, responseBodyReadError(error.ReadFailed, null));
@@ -1042,13 +1042,13 @@ test "std http executor rejects truncated response without replaying a delivered
         };
         if (streaming) {
             var sink: Sink = .{};
-            try std.testing.expectError(error.InvalidResponse, executor.executor().executeStream(std.testing.allocator, request, .{
+            try std.testing.expectError(error.UpstreamResponseTruncated, executor.executor().executeStream(std.testing.allocator, request, .{
                 .ptr = &sink,
                 .vtable = &.{ .start = Sink.start, .write_all = Sink.write, .flush = Sink.flush },
             }));
             try std.testing.expect(!sink.flushed);
         } else {
-            try std.testing.expectError(error.InvalidResponse, executor.executor().execute(std.testing.allocator, request));
+            try std.testing.expectError(error.UpstreamResponseTruncated, executor.executor().execute(std.testing.allocator, request));
         }
         try std.testing.expect(Inject.reads.load(.monotonic) >= 2);
         try std.testing.expectEqual(@as(usize, 1), Inject.writes.load(.monotonic));

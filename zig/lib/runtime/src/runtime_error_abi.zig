@@ -1338,6 +1338,7 @@ pub const Detail = enum(c_int) {
     identified_batch_unsupported = 1235,
     request_conflict = 1236,
     sql_dependent_objects_exist = 1237,
+    upstream_response_truncated = 1238,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -1867,6 +1868,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.VersionConflict => status(.conflict, .version_conflict),
         error.MergePageRequired => status(.conflict, .merge_page_required),
         error.InvalidResponse, error.UnexpectedEof => status(.internal, .invalid_response),
+        error.UpstreamResponseTruncated => status(.internal, .upstream_response_truncated),
         error.TransitionOperationsRetired => status(.retryable, .transition_operations_retired),
         error.TransitionOperationBusy => status(.retryable, .transition_operation_busy),
         error.UnknownSplitRuntime => status(.not_found, .unknown_split_runtime),
@@ -3175,6 +3177,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .version_conflict => "VersionConflict",
         .merge_page_required => "MergePageRequired",
         .invalid_response => "InvalidResponse",
+        .upstream_response_truncated => "UpstreamResponseTruncated",
         .transition_operations_retired => "TransitionOperationsRetired",
         .merge_transition_not_ready => "MergeTransitionNotReady",
         .merge_receiver_projection_not_ready => "MergeReceiverProjectionNotReady",
@@ -3981,6 +3984,9 @@ test "stable status preserves deterministic raft rejection and malformed respons
     try std.testing.expectEqualDeep(malformed, statusFromError(error.UnexpectedEof));
     try std.testing.expectEqual(@backingInt(Code.internal), malformed.code);
     try std.testing.expectEqual(error.InvalidResponse, errorFromStatus(malformed));
+    const truncated = statusFromError(error.UpstreamResponseTruncated);
+    try std.testing.expectEqual(@backingInt(Code.internal), truncated.code);
+    try std.testing.expectEqual(error.UpstreamResponseTruncated, errorFromStatus(truncated));
 }
 
 test "stable status preserves public boundary semantics" {
