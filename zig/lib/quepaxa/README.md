@@ -522,7 +522,7 @@ scenario establishes the behavior described in that row.
 | SQL native index lifecycle | Both backends created full-text and GIN indexes over existing relational rows. Fenced local repair completed the schema-derived GIN backfill. Cold majorities of metadata and data voters recovered the create receipts and index definitions. The named full-text query found an updated row, and both indexes could be dropped afterward. [Distributed catalog tests](../../e2e/antfly/test_system_catalog.py) |
 | SQL roles and grants | Both backends granted table access through a SQL role to an authenticated user. A cold metadata majority retained the grants and the original receipts. Revoking membership denied the same query before and after a second cold restart. The reader could not retrieve the administrator's receipt. [Distributed catalog tests](../../e2e/antfly/test_system_catalog.py) |
 | SQL extension packages | Both backends loaded configured packages and applied the on-disk default promotion through metadata. The installed version stayed pinned until SQL updated it. Two cold metadata restarts recovered the original create and update receipts and replayed the promotion. Dropping and reinstalling the extension used the promoted version and produced a fresh identity. [Distributed catalog tests](../../e2e/antfly/test_system_catalog.py) |
-| SQL table schema and comments | The shared catalog journal handles nullable column addition and table and column comments. The matched process test checks committed receipts, stable table and column identities, and rows written on either side of the schema change. It restarts cold metadata and data majorities and clears the column comment while preserving the schema version. [Distributed catalog tests](../../e2e/antfly/test_system_catalog.py) |
+| SQL table schema and comments | The shared catalog journal handles nullable column addition and drop, and table and column comments. The QuePaxa metadata worker retires the old read layout after every host acknowledges the target version at one catalog revision. The process test runs with matched backends and with QuePaxa metadata over Raft data. It checks committed receipts, stable identities for retained columns, and rows written on either side of the schema change. It restarts cold metadata and data majorities and clears the column comment while preserving the schema version. [Distributed catalog tests](../../e2e/antfly/test_system_catalog.py) |
 | Changefeed worker handoff | The shared scenario suspends the metadata expiry worker, renews one feed while the replacement owns maintenance, and lets a second feed expire. The former worker resumes and observes both decisions. A cold majority that includes it recovers the renewed lease and cursor, and the feed delivers a new row written afterwards. [Distributed changefeed tests](../../e2e/antfly/test_changefeed_cluster.py) |
 | Cross-shard transactions and restore | Both backends passed the cross-table OCC commit cases for default, explicit write, and remote write execution. Both recovered an in-progress restore after the coordinator process crashed. [Transaction tests](../../e2e/antfly/test_transactions.py) · [Restore tests](../../e2e/antfly/test_backup_restore.py) |
 | Topology and voter recovery | Both backends automatically split an oversized shard and recovered both ranges on a cold data majority. QuePaxa automatically replaced an unavailable voter, recovered an original write receipt, split the successor shard, and recovered both ranges after cold restarts of the metadata and data majorities. [Split test](../../e2e/antfly/test_backup_restore.py) · [Voter replacement scenarios](../../bench/consensus/README.md) |
@@ -553,6 +553,13 @@ reconfiguration histories, snapshot compaction and rolling-upgrade
 qualification, model checking across later agreement rounds, disk
 exhaustion across deployment targets, power loss, and deployment-scale
 performance under failover.
+Staged SQL schema rewrites such as column rename still require QuePaxa
+qualification. The Raft process baseline recovers the published rewrite
+and its original job after cold metadata and data restarts. QuePaxa data
+shards need a fenced rewrite donor path. The mixed deployment with
+QuePaxa metadata and Raft data also needs hidden rewrite shard placement.
+[Schema lifecycle tests](../../e2e/antfly/test_system_catalog.py)
+
 Changing an existing deployment between replication modes is outside
 this release qualification.
 

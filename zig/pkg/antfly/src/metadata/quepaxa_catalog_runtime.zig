@@ -246,6 +246,7 @@ pub fn Server(comptime voters: usize) type {
             var generation: ?u64 = null;
             var last_error: ?anyerror = null;
             var last_restore_error: ?anyerror = null;
+            var last_schema_error: ?anyerror = null;
             var last_expiry_error: ?anyerror = null;
             var expiry_after: ?@import("changefeed_control.zig").Id = null;
             while (true) {
@@ -275,6 +276,17 @@ pub fn Server(comptime voters: usize) type {
                         std.log.info("QuePaxa metadata work assigned node={d} generation={d}", .{ token.node, token.generation });
                     }
                     generation = token.generation;
+                    if (self.host.voter.catalog.finalizeOneSchemaMigration(token)) {
+                        last_schema_error = null;
+                    } else |err| switch (err) {
+                        error.Canceled, error.Cancelled => return,
+                        error.NotLeader, error.PrefixChanged, error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => {},
+                        else => {
+                            if (last_schema_error == null or last_schema_error.? != err)
+                                std.log.warn("QuePaxa schema migration finalization deferred err={s}", .{@errorName(err)});
+                            last_schema_error = err;
+                        },
+                    }
                     const request: @import("antfly_local_sources").api_operation.RequestContext = .{
                         .deadline_ns = time.monotonicNs() +| std.time.ns_per_s / 4,
                         .principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },

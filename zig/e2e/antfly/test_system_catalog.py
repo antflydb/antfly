@@ -34,7 +34,12 @@ from conftest import (
     internal_service_headers,
 )
 from helpers import wait_until
-from test_backup_restore import _replication_backends, both_replication_backends
+from test_backup_restore import (
+    _is_metadata_not_leader_response,
+    _quepaxa_backend,
+    _replication_backends,
+    both_replication_backends,
+)
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
 
 three_by_three_backup_cluster = _cluster_fixture
@@ -726,7 +731,15 @@ def test_distributed_sql_extension_package_lifecycle(
         assert cluster.metadata_procs[0].poll() is not None
 
 
-@both_replication_backends
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        pytest.param({"backend": "raft"}, id="raft"),
+        _quepaxa_backend(data_backend="raft", test_id="quepaxa-metadata-raft-data"),
+        _quepaxa_backend(),
+    ],
+    indirect=True,
+)
 def test_distributed_sql_schema_evolution_survives_cold_majority(
     three_by_three_backup_cluster,
 ):
@@ -740,7 +753,7 @@ def test_distributed_sql_schema_evolution_survives_cold_majority(
         def sql(origin, statement):
             return _execute_distributed_sql(cluster, session, origin, statement)
 
-        def column_state(voters):
+        def column_state(voters, *, finalized_version=None):
             def lookup():
                 for voter in voters:
                     try:
@@ -769,13 +782,31 @@ def test_distributed_sql_schema_evolution_survives_cold_majority(
                     source = response.json()["sql_sources"][0]
                     if source is None:
                         continue
-                    encoded = source["value"]["table"].get("column_identities_json")
-                    if encoded is not None:
-                        return json.loads(encoded)
+                    table = source["value"]["table"]
+                    encoded = table.get("column_identities_json")
+                    if encoded is None:
+                        continue
+                    state = json.loads(encoded)
+                    if finalized_version is not None:
+                        definition = table["binding"]["query_definition"]
+                        if (
+                            state["epoch"]["version"] != finalized_version
+                            or definition["read_schema_json"]
+                        ):
+                            continue
+                    return state
                 return None
 
             state = wait_until(lookup, timeout_s=30)
-            assert state, cluster.debug_logs()
+            if not state:
+                progress = [
+                    snapshot.get("schema_progresses")
+                    for snapshot in cluster.metadata_snapshots()
+                    if snapshot is not None
+                ]
+                pytest.fail(
+                    f"schema progress by voter: {progress!r}\n{cluster.debug_logs()}"
+                )
             return state
 
         def expect_rows(origin, expected):
@@ -832,12 +863,20 @@ def test_distributed_sql_schema_evolution_survives_cold_majority(
         assert columns["note"]["id"] >= before["next_id"]
 
         sql(writer, f"INSERT INTO {name} (id,title,note) VALUES (2,'new','added')")
+        column_state((0, 1, 2), finalized_version=postimage["epoch"]["version"])
+        mutate(writer, f"ALTER TABLE {name} DROP COLUMN obsolete", "ALTER TABLE")
+        postdrop = column_state((0, 1, 2))
+        assert postdrop["epoch"]["version"] > postimage["epoch"]["version"]
+        remaining = {column["name"]: column for column in postdrop["columns"]}
+        assert remaining == {
+            key: value for key, value in columns.items() if key != "obsolete"
+        }
         expected = [["1", "original", None], ["2", "new", "added"]]
         expect_rows(reader, expected)
 
         _restart_cold_majority(cluster, metadata=True)
         _restart_cold_majority(cluster, metadata=False)
-        assert column_state((1, 2)) == postimage
+        assert column_state((1, 2)) == postdrop
         response = session.get(observer + table_path, timeout=10)
         response.raise_for_status()
         assert int(response.json()["table_id"]) == table_id
@@ -856,9 +895,133 @@ def test_distributed_sql_schema_evolution_survives_cold_majority(
         )
         assert title["id"] == original["id"]
         assert title.get("description") is None
-        assert cleared["epoch"] == postimage["epoch"]
+        assert cleared["epoch"] == postdrop["epoch"]
         assert cluster.metadata_procs[0].poll() is not None
         assert cluster.data_procs[0].poll() is not None
+
+
+# Staged rewrite coverage uses Raft while QuePaxa's donor and hidden-shard
+# publication paths are under qualification.
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [pytest.param({"backend": "raft"}, id="raft")],
+    indirect=True,
+)
+def test_distributed_sql_schema_rewrite_survives_cold_majority(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    writer, _, observer = cluster.data_api_urls
+    name = "schema_rewrite_rows"
+
+    def owner_index():
+        leader = cluster.metadata_leader_id_once(request_timeout_s=1)
+        return None if leader is None else leader - 1
+
+    with requests.Session() as session:
+
+        def sql(origin, statement):
+            return _execute_distributed_sql(cluster, session, origin, statement)
+
+        def rewrite(statement):
+            def admit():
+                owner = owner_index()
+                if owner is None:
+                    return None
+                origin = cluster.metadata_public_urls[owner]
+                response = session.post(
+                    origin + "/sql", json={"statement": statement}, timeout=20
+                )
+                if response.status_code == 503 and _is_metadata_not_leader_response(
+                    response
+                ):
+                    return None
+                assert response.ok, (
+                    f"{statement}: {response.status_code} {response.text}\n"
+                    f"{cluster.debug_logs()}"
+                )
+                result = response.json()
+                assert result["command_tag"] == "DDL PENDING", result
+                return result["ddl_receipt"]["restore_job_id"]
+
+            job_id = wait_until(admit, timeout_s=45)
+            assert job_id, cluster.debug_logs()
+            return job_id
+
+        def job_succeeded(job_id):
+            def lookup():
+                owner = owner_index()
+                if owner is None:
+                    return None
+                response = session.get(
+                    cluster.metadata_public_urls[owner] + "/restore/jobs/" + job_id,
+                    timeout=5,
+                )
+                if response.status_code == 503:
+                    return None
+                assert response.ok, (response.status_code, response.text)
+                job = response.json()
+                assert job["job_id"] == job_id, job
+                assert job["phase"] not in ("failed", "cancelled"), job
+                return job if job["phase"] == "succeeded" else None
+
+            result = wait_until(lookup, timeout_s=90)
+            assert result, cluster.debug_logs()
+            return result
+
+        created = sql(
+            writer,
+            f"CREATE TABLE {name} (id BIGINT PRIMARY KEY, title TEXT, obsolete TEXT)",
+        )
+        cluster.table_ids[name] = int(created["ddl_receipt"]["table_id"])
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(name, shard_count=1),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        for group in sorted(topology[1]):
+            cluster.wait_for_group_leader(group)
+        sql(writer, f"INSERT INTO {name} VALUES (1,'original','remove me')")
+
+        owner = wait_until(
+            owner_index, timeout_s=45, ready_when=lambda i: i is not None
+        )
+        assert owner is not None, cluster.debug_logs()
+        rename = f"ALTER TABLE {name} RENAME COLUMN title TO headline"
+        anonymous = session.post(
+            cluster.metadata_admin_urls[owner] + "/db/v1/sql",
+            json={"statement": rename},
+            timeout=10,
+        )
+        assert anonymous.status_code in (401, 403), anonymous.text
+
+        rename_job = rewrite(rename)
+        job_succeeded(rename_job)
+        assert sql(writer, f"SELECT id, headline FROM {name}")["rows"] == [
+            ["1", "original"]
+        ]
+        drop = sql(writer, f"ALTER TABLE {name} DROP COLUMN obsolete")
+        drop_token = drop["catalog_receipt"]["recovery_token"]
+        drop_receipt = _committed_sql_catalog_receipt(
+            cluster, session, writer, drop_token
+        )
+
+        _restart_cold_majority(cluster, metadata=True)
+        _restart_cold_majority(cluster, metadata=False)
+        job_succeeded(rename_job)
+        assert (
+            _committed_sql_catalog_receipt(cluster, session, observer, drop_token)
+            == drop_receipt
+        )
+        assert sql(observer, f"SELECT id, headline FROM {name}")["rows"] == [
+            ["1", "original"]
+        ]
+        absent = session.post(
+            observer + "/sql",
+            json={"statement": f"SELECT obsolete FROM {name}"},
+            timeout=10,
+        )
+        assert absent.json().get("code") == "42703", absent.text
 
 
 @both_replication_backends

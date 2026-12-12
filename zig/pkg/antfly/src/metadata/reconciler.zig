@@ -3948,7 +3948,7 @@ fn tableRecordsEqual(a: table_manager.TableRecord, b: table_manager.TableRecord)
 
 /// One immutable readiness view per reconciliation round. Each placement and
 /// acknowledgement is visited once, independent of the number of migrations.
-const SchemaMigrationReadiness = struct {
+pub const SchemaMigrationReadiness = struct {
     arena: std.heap.ArenaAllocator,
     tables: std.AutoHashMapUnmanaged(u64, State) = .empty,
     const State = struct {
@@ -3962,7 +3962,12 @@ const SchemaMigrationReadiness = struct {
     pub fn deinit(self: *SchemaMigrationReadiness) void {
         self.arena.deinit();
     }
-    fn init(alloc: std.mem.Allocator, current: CurrentMetadataState, desired_tables: []const table_manager.TableRecord) !SchemaMigrationReadiness {
+    pub fn ready(self: *const SchemaMigrationReadiness, table_id: u64) bool {
+        const state = self.tables.get(table_id) orelse return false;
+        return state.ready();
+    }
+
+    pub fn init(alloc: std.mem.Allocator, current: CurrentMetadataState, desired_tables: []const table_manager.TableRecord) !SchemaMigrationReadiness {
         var result: SchemaMigrationReadiness = .{ .arena = std.heap.ArenaAllocator.init(alloc) };
         errdefer result.deinit();
         const a = result.arena.allocator();
@@ -3997,8 +4002,7 @@ fn maybeFinalizeSchemaMigration(
 ) !void {
     if (desired.read_schema_json.len == 0) return;
 
-    const state = readiness.tables.get(desired.table_id) orelse return;
-    if (!state.ready()) return;
+    if (!readiness.ready(desired.table_id)) return;
     try @import("schema_migration_finalization.zig").apply(alloc, desired);
 }
 

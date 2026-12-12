@@ -237,6 +237,51 @@ pub fn Group(comptime Peer: type) type {
             };
         }
 
+        /// Retire one previous read layout after every current host reports
+        /// the target schema. The publication is conditional on the same cut
+        /// that observed placement, progress and the table transition fence.
+        pub fn finalizeOneSchemaMigration(self: *Self, owner: jobs.WorkToken) !void {
+            const reconciler = @import("reconciler.zig");
+            const Capture = struct {
+                store: *storage.ApplyStore,
+                a: std.mem.Allocator,
+                group: u64,
+                pending: ?storage.TransitionCommand = null,
+
+                pub fn open(capture: *@This(), _: u64) !void {
+                    capture.pending = null;
+                    const tables = try capture.store.listTables(capture.a, capture.group);
+                    const migrating = for (tables) |table| {
+                        if (table.read_schema_json.len != 0) break true;
+                    } else false;
+                    if (!migrating) return;
+                    const current: reconciler.CurrentMetadataState = .{
+                        .ranges = try capture.store.listRanges(capture.a, capture.group),
+                        .placement_intents = try capture.store.listPlacementIntents(capture.a, capture.group),
+                        .schema_progresses = try capture.store.listSchemaProgress(capture.a, capture.group),
+                    };
+                    var readiness = try reconciler.SchemaMigrationReadiness.init(capture.a, current, tables);
+                    defer readiness.deinit();
+                    for (tables) |table| {
+                        if (!readiness.ready(table.table_id)) continue;
+                        if ((try capture.store.getTableTransitionFence(capture.group, table.table_id)).active()) continue;
+                        var final = try @import("table_manager.zig").cloneTable(capture.a, table);
+                        try @import("schema_migration_finalization.zig").apply(capture.a, &final);
+                        capture.pending = .{ .compare_and_replace_table = .{ .expected = table, .replacement = final } };
+                        return;
+                    }
+                }
+            };
+            var arena = std.heap.ArenaAllocator.init(self.peer.alloc);
+            defer arena.deinit();
+            var capture: Capture = .{ .a = arena.allocator(), .store = self.store, .group = self.peer.log.config.group };
+            const cut = try self.captureReadCut(&capture);
+            const command = capture.pending orelse return;
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const receipt = try self.publishWorkAfter(owner, cut, entropy.interface().int(u128) | 1, command);
+            _ = try self.waitForApplied(receipt);
+        }
+
         pub fn reconcileInitialPlacements(self: *Self, previous: ?u64, backend: @import("initial_placement.zig").Backend) !?u64 {
             return @import("quepaxa_initial_placement.zig").run(self, previous, backend);
         }

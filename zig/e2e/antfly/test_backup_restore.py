@@ -1241,6 +1241,7 @@ class ThreeByThreeBackupCluster:
         *,
         online_merge_enabled: bool | None = None,
         backend="raft",
+        data_backend: str | None = None,
         automatic_split_bytes: int | None = None,
         metadata_binary: str | None = None,
         data_binary: str | None = None,
@@ -1254,6 +1255,7 @@ class ThreeByThreeBackupCluster:
         self.data_command_prefix = (data_binary,) if data_binary else (binary, "data")
         self.cli_binary = cli_binary or binary
         self.backend = backend
+        self.data_backend = backend if data_backend is None else data_backend
         self.data_node_ids = range(4, 4 + data_voters)
         if auth_enabled is not None:
             self.auth_enabled = auth_enabled
@@ -1423,7 +1425,7 @@ class ThreeByThreeBackupCluster:
                         "incarnation": self.catalog_incarnation,
                         "mode": "recover" if recover else "provision",
                         "initial_placement": True,
-                        "initial_placement_backend": "quepaxa",
+                        "initial_placement_backend": self.data_backend,
                         **(
                             {"five_voter_shards": True}
                             if len(self.data_node_ids) == 5
@@ -1476,7 +1478,7 @@ class ThreeByThreeBackupCluster:
             command.extend(["--metadata-api", url])
         if self.auth_enabled:
             command.extend(["--auth", "true"])
-        if self.backend == "quepaxa":
+        if self.data_backend == "quepaxa":
             command.append("--quepaxa-data")
         return command
 
@@ -1863,7 +1865,7 @@ class ThreeByThreeBackupCluster:
                 if isinstance(status, dict)
                 and int(status.get("group_id", 0)) in group_ids
             }
-            if self.backend == "quepaxa":
+            if self.data_backend == "quepaxa":
                 if not all(
                     (
                         self.root
