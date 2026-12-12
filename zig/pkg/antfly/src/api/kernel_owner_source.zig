@@ -16496,8 +16496,17 @@ test "SQL relation lifetime serving reconciliation yields to retained owners wit
     try std.testing.expect(entry.exclusive_pending);
     source.clearExclusivePending(1, "docs");
     reader.deinit();
-    const installed = try source.reconcileDescriptorCatalog(1, "docs", path, descriptor, null, false, true, context, .{});
-    try std.testing.expectEqual(abi.ReconcileState.complete, installed.state);
+    // The owner is free now, but DB maintenance may still own the
+    // try-only apply fence. Preserve the original request deadline.
+    while (true) {
+        try context.ensureActive();
+        const installed = try source.reconcileDescriptorCatalog(1, "docs", path, descriptor, null, false, true, context, .{});
+        if (installed.state != .busy) {
+            try std.testing.expectEqual(abi.ReconcileState.complete, installed.state);
+            break;
+        }
+        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
     var retained = try source.acquireDescriptorWithMode(1, "docs", path, descriptor, false, .resident, .{});
     defer retained.deinit();
     try std.testing.expect(retained.entry == entry);
@@ -17381,10 +17390,13 @@ test "row-policy coupled Source CAPI desired descriptor preserves predecessor un
         fn reconcileServing(source: *ProvisionedKernelOwnerSource) !void {
             // An idle receipt-only owner may need one turn to retire before
             // the canonical serving descriptor can be acquired.
-            for (0..8) |_| {
-                switch ((try source.reconcileServingCatalogAtRoot(group, "rows", .{})).state) {
+            // Yield between turns so a concurrent DB apply can release its
+            // fence. Eight immediate attempts can all see the same writer.
+            const until = platform_time.monotonicNs() +| std.time.ns_per_s;
+            while (platform_time.monotonicNs() < until) {
+                switch ((try source.reconcileServingCatalogAtRoot(group, "rows", .{ .deadline_ns = until })).state) {
                     .complete => return,
-                    .busy => continue,
+                    .busy => try std.testing.io.sleep(.fromMilliseconds(1), .awake),
                     else => return error.TestUnexpectedReconcileState,
                 }
             }
