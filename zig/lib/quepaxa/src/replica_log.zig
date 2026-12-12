@@ -416,6 +416,123 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return cut;
         }
 
+        /// The owner pins the source WAL and releases its replica lock after
+        /// capturing this durable prefix. The backend must support concurrent
+        /// reads of retained frames while the live voter appends to the WAL.
+        pub const VoterRewrite = struct {
+            wal: *Wal,
+            config: Config,
+            prior: ?HistoryFormat,
+            cut: qp.membership.Anchor,
+            lsn: u64,
+
+            /// Run off the replica lock. Replay exactly the pinned prefix,
+            /// even if the live WAL has since grown.
+            pub fn prepare(pinned: VoterRewrite, a: std.mem.Allocator, destination: *Wal, compaction: Compaction) !PreparedVoterRewrite {
+                if (destination == pinned.wal) return error.ExistingReplicaLog;
+                if (pinned.lsn > pinned.wal.lastLsn()) return error.WrongPredecessorHistory;
+                var view = try recoverHistoryPrefix(a, pinned.wal, pinned.config, pinned.prior, pinned.lsn);
+                defer view.deinit();
+                if (view.committed != pinned.cut.index or !std.meta.eql(view.prefix_hash, pinned.cut.hash))
+                    return error.WrongPredecessorHistory;
+                if (pinned.prior) |prior| {
+                    if (prior.kind == .voter and !view.voter_compaction_complete)
+                        return error.IncompleteVoterCompaction;
+                    // The pinned source already confirmed its installed
+                    // image, including an inherited prefix when present.
+                    const inherited = if (view.config.parent) |parent| parent.index else 0;
+                    const applied = @max(inherited, prior.compaction.?.snapshot.index);
+                    try view.confirmCompactedApplication(.{ .index = applied, .hash = try view.prefixHash(applied) });
+                }
+                const cut = try view.writeCompactedVoter(a, destination, compaction);
+                return .{ .pinned = pinned, .log = try recoverCompactedVoter(a, destination, pinned.config, cut, compaction) };
+            }
+        };
+
+        pub fn pinVoterRewrite(self: *const Self, prior_compaction: ?Compaction) !VoterRewrite {
+            try self.checkVoting();
+            if (!self.config.ordered_membership) return error.FixedConfiguration;
+            if (!self.activated) return error.IncompleteHandoff;
+            if (self.sealed != null) return error.ConfigurationSealed;
+            if (!std.meta.eql(self.compacted_snapshot, if (prior_compaction) |compaction| compaction.snapshot else null))
+                return error.WrongPredecessorHistory;
+            const prior: ?HistoryFormat = if (prior_compaction) |compaction| .{
+                .cut = self.voter_compaction_cut orelse self.config.parent.?,
+                .compaction = compaction,
+                .kind = if (self.voter_compaction_cut != null) .voter else .successor,
+            } else null;
+            return .{
+                .wal = self.store.wal,
+                .config = self.config,
+                .prior = prior,
+                .cut = .{ .index = self.committed, .hash = self.prefix_hash },
+                .lsn = self.store.last_lsn,
+            };
+        }
+
+        pub const PreparedVoterRewrite = struct {
+            pinned: VoterRewrite,
+            log: Self,
+            finished: bool = false,
+
+            pub fn deinit(self: *PreparedVoterRewrite) void {
+                self.log.deinit();
+                self.* = undefined;
+            }
+
+            /// Stop source mutations until the owner publishes the private
+            /// WAL and a verified application checkpoint. Discard this stage
+            /// if finalization fails. The source remains authoritative.
+            pub fn finish(self: *PreparedVoterRewrite, source: *Self) !void {
+                if (self.finished) return error.ExistingReplicaLog;
+                try source.checkVoting();
+                if (source.sealed != null) return error.ConfigurationSealed;
+                if (self.pinned.wal != source.store.wal or !std.meta.eql(self.pinned.config, source.config) or
+                    source.store.last_lsn < self.pinned.lsn or
+                    !std.meta.eql(try source.prefixHash(self.pinned.cut.index), self.pinned.cut.hash))
+                    return error.WrongPredecessorHistory;
+                try self.log.checkReady();
+                errdefer self.log.store.poisoned = true;
+                const a = self.log.store.a;
+                var lsn = self.pinned.lsn;
+                while (lsn < source.store.last_lsn) {
+                    lsn += 1;
+                    const row = try source.store.wal.readAt(a, lsn) orelse return error.MissingConsensusRecord;
+                    defer a.free(row.data);
+                    if (row.lsn != lsn) return error.WrongLogSequence;
+                    const frame = row.data;
+                    if (std.mem.startsWith(u8, frame, "QPX1")) {
+                        const event = try source.store.recorderFrame(frame);
+                        if (event.slot.index <= self.pinned.cut.index) continue;
+                        try self.log.retainRewritePayload(source, event.value);
+                    } else if (std.mem.startsWith(u8, frame, "QPD1")) {
+                        if (frame.len != 44) return error.InvalidConsensusRecord;
+                        try self.log.retainRewritePayload(source, std.mem.readInt(u256, frame[12..44], .big));
+                    } else if (!std.mem.startsWith(u8, frame, "QPB1") and !std.mem.startsWith(u8, frame, "QPT1")) {
+                        return error.InvalidConsensusRecord;
+                    }
+                    const staged_lsn = try self.log.store.appendFrame(frame);
+                    var mac: ?Mac = null;
+                    try self.log.replay(staged_lsn, frame, null, null, &mac);
+                }
+                if (self.log.committed != source.committed or self.log.highest_observed != source.highest_observed or
+                    !std.meta.eql(self.log.prefix_hash, source.prefix_hash))
+                    return error.WrongPredecessorHistory;
+                self.finished = true;
+            }
+        };
+
+        fn retainRewritePayload(self: *Self, source: *Self, value: u256) !void {
+            if (self.payloads.get(value)) |payload| if (payload.lsn != 0) return;
+            const a = self.store.a;
+            const content = try source.fetch(a, value);
+            defer content.deinit(a);
+            var prepared = (try self.preparePayload(value, content.request, content.bytes())).?;
+            defer a.free(prepared.frame);
+            prepared.payload.lsn = try self.store.appendFrame(prepared.frame);
+            self.payloads.putAssumeCapacity(value, prepared.payload);
+        }
+
         /// Stage a newer application snapshot at this voter's identity. The
         /// caller authenticates the donor as a current voter, independently
         /// verifies the application snapshot and freezes the recipient until
@@ -641,6 +758,10 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         }
 
         fn recoverHistoryFrames(a: std.mem.Allocator, wal: *Wal, config: Config, archive: ?HistoryFormat) !Self {
+            return recoverHistoryPrefix(a, wal, config, archive, null);
+        }
+
+        fn recoverHistoryPrefix(a: std.mem.Allocator, wal: *Wal, config: Config, archive: ?HistoryFormat, pinned_lsn: ?u64) !Self {
             var self = try init(a, wal, config);
             self.archive_cut = if (archive) |value| if (value.kind == .archive) value.cut else null else null;
             self.compacted_snapshot = if (archive) |value| if (value.compaction) |compaction| compaction.snapshot else null else null;
@@ -648,8 +769,10 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             const archive_key = if (archive) |value| value.recordKey(config) else null;
             var compaction_mac: ?Mac = if (self.voter_compaction_cut != null) voterCompactionMac(archive_key.?) else null;
             errdefer self.deinit();
-            try wal.sync(true);
-            const last = wal.lastLsn();
+            const last = pinned_lsn orelse durable: {
+                try wal.sync(true);
+                break :durable wal.lastLsn();
+            };
             if (last == 0) return error.MissingReplicaLog;
             if (@hasDecl(Wal, "replayFrom")) {
                 const Replay = struct {

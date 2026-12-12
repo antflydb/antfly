@@ -119,6 +119,8 @@ test "QuePaxa compacted voter WAL preserves records across modeled power loss" {
     const decided = Log.digest(1, command);
     const unsettled = Log.digest(2, "recorded before rewriting");
     const vote: Log.Request = .{ .slot = .{ .group = 7, .configuration = 1, .index = 2 }, .step = 4, .proposal = .{ .value = unsettled, .priority = 1, .author = 0 } };
+    const next = Log.digest(3, "unresolved after staging");
+    const later_vote: Log.Request = .{ .slot = .{ .group = 7, .configuration = 1, .index = 3 }, .step = 4, .proposal = .{ .value = next, .priority = 1, .author = 0 } };
     var compaction: Log.Compaction = undefined;
     var cut: qp.membership.Anchor = undefined;
     {
@@ -136,10 +138,18 @@ test "QuePaxa compacted voter WAL preserves records across modeled power loss" {
             .bytes = "recorded before rewriting",
         }, decided);
         try std.testing.expectEqual(before + 3, source_wal.lastLsn());
-        compaction = .{ .snapshot = .{ .index = 1, .hash = try source.prefixHash(1) }, .key = @splat(3) };
+        const pinned = try source.pinVoterRewrite(null);
+        cut = pinned.cut;
+        compaction = .{ .snapshot = cut, .key = @splat(3) };
+        try source.learnFrom(2, vote.slot, unsettled);
         var output = try WAL.open(candidate, options);
         defer output.abandonAfterCrash();
-        cut = try source.writeCompactedVoter(a, &output, compaction);
+        var prepared = try pinned.prepare(a, &output, compaction);
+        defer prepared.deinit();
+        try std.testing.expectEqual(@as(u64, 1), prepared.log.committed);
+        try source.retain(next, 3, "unresolved after staging");
+        _ = try source.record(later_vote);
+        try prepared.finish(&source);
         try device.device().crash();
     }
 
@@ -149,12 +159,13 @@ test "QuePaxa compacted voter WAL preserves records across modeled power loss" {
     defer voter.deinit();
     try std.testing.expectError(error.SnapshotRequired, voter.record(vote));
     try voter.confirmCompactedApplication(compaction.snapshot);
-    try std.testing.expectEqual(@as(u64, 2), try voter.readUpperBound());
+    try std.testing.expectEqual(@as(u64, 3), try voter.readUpperBound());
     try std.testing.expectEqual(@as(?u64, 1), try voter.receipt(1, decided));
-    const reply = try voter.record(vote);
-    try std.testing.expectEqualDeep(vote.proposal, reply.first);
-    try voter.learnFrom(2, vote.slot, unsettled);
     try std.testing.expectEqual(@as(?u64, 2), try voter.receipt(2, unsettled));
+    const reply = try voter.record(later_vote);
+    try std.testing.expectEqualDeep(later_vote.proposal, reply.first);
+    try voter.learnFrom(2, later_vote.slot, next);
+    try std.testing.expectEqual(@as(?u64, 3), try voter.receipt(3, next));
 }
 
 test "QuePaxa voter WAL publication selects a complete generation" {

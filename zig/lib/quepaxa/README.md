@@ -169,6 +169,15 @@ while a voter is serving. Offline publication verifies the image against the
 local applied prefix and keeps commands and receipts committed after capture
 in the replacement WAL.
 
+The library can pin a voter WAL prefix and stage its rewrite while the source
+continues appending. The host must retain the source WAL and use a backend that
+supports concurrent reads. With source mutations paused, the final catch-up
+copies the later decisions, payloads, and unresolved votes into the private WAL.
+It restores pruned payloads when a later vote or decision needs them and keeps
+the replacement fenced until the application checkpoint is confirmed. An
+incomplete stage can be discarded because the source remains authoritative.
+The data host still uses the offline WAL rewrite path.
+
 ## Peer transport and application
 
 Antfly's `HttpHostDeps.quepaxa_peer` accepts a `QuePaxaRouter` executor. A single `POST /quepaxa/v1/peer` listener can serve multiple metadata or data groups and both epochs during a handoff. The router reads the group, epoch and recipient to locate a mounted replica. That replica authenticates the original bytes before processing them. Mounting a replica returns a registration bound to that route and mount generation. Its unmount operation closes inbound admission and waits for admitted peer calls to finish. A delayed registration cannot retire a later mount of the same peer. Other mounted groups continue serving. Before closing the WAL, the host must also drain its local proposers, readers and apply workers. Each versioned frame authenticates both endpoints, the slot and its contents with HMAC-SHA256 under a dedicated group key. Responses bind to the MAC of the exact request. The key is shared by trusted crash-fault replicas. Transport confidentiality and key provisioning belong to the host.

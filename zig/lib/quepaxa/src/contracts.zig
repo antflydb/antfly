@@ -1337,6 +1337,77 @@ test "compacting an ordered voter preserves receipts and unresolved recorder sta
     try std.testing.expectEqual(try Fingerprint.hash(command), try rewritten.requestFingerprint(a, pruned, Fingerprint.hash));
 }
 
+test "a staged voter rewrite catches up concurrent decisions and votes" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, TestWal);
+    const config: Log.Config = .{ .node = 1, .group = 9, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true };
+    var source_wal = TestWal{ .allocator = a };
+    defer source_wal.deinit();
+    var source = try Log.create(a, &source_wal, config);
+    defer source.deinit();
+    const reused = Log.digest(1, "reuse after compaction");
+    const boundary = Log.digest(2, "snapshot boundary");
+    try source.catchUp(2, try source.slot(1), reused, 1, "reuse after compaction");
+    try source.catchUp(2, try source.slot(2), boundary, 2, "snapshot boundary");
+    const pinned = try source.pinVoterRewrite(null);
+    const compaction: Log.Compaction = .{ .snapshot = pinned.cut, .key = @splat(8) };
+
+    // A delayed vote for the old cut needs no recorder on the new voter.
+    _ = try source.record(.{ .slot = try source.slot(2), .step = 4, .proposal = .{ .value = boundary, .priority = 1, .author = 0 } });
+    // No payload gets appended for this vote because the source has the
+    // bytes. The staged WAL must restore them before replaying the vote.
+    const repeated = try source.slot(3);
+    _ = try source.propose(repeated.index, reused);
+    _ = try source.record(.{ .slot = repeated, .step = 4, .proposal = .{ .value = reused, .priority = 1, .author = 0 } });
+    try source.learnFrom(2, repeated, reused);
+
+    var destination = TestWal{ .allocator = a };
+    defer destination.deinit();
+    var prepared = try pinned.prepare(a, &destination, compaction);
+    defer prepared.deinit();
+    try std.testing.expectEqual(2, prepared.log.committed);
+    try std.testing.expectError(error.SnapshotRequired, prepared.log.fetch(a, reused));
+    try std.testing.expectError(error.SnapshotRequired, prepared.log.readUpperBound());
+
+    const fresh = Log.digest(3, "new decision after staging");
+    try source.catchUp(2, try source.slot(4), fresh, 3, "new decision after staging");
+    const pending_value = Log.digest(4, "unresolved next slot");
+    try source.retain(pending_value, 4, "unresolved next slot");
+    const pending_slot = try source.slot(5);
+    const vote: Log.Request = .{ .slot = pending_slot, .step = 4, .proposal = .{ .value = pending_value, .priority = 1, .author = 0 } };
+    const reply = try source.record(vote);
+
+    try prepared.finish(&source);
+    try std.testing.expectError(error.SnapshotRequired, prepared.log.readUpperBound());
+    try std.testing.expectEqual(source.committed, prepared.log.committed);
+    try std.testing.expectError(error.ExistingReplicaLog, prepared.finish(&source));
+
+    var reopened = try Log.recoverCompactedVoter(a, &destination, config, pinned.cut, compaction);
+    defer reopened.deinit();
+    try reopened.confirmCompactedApplication(compaction.snapshot);
+    try std.testing.expectEqual(5, try reopened.readUpperBound());
+    try std.testing.expectEqualDeep(reply, try reopened.record(vote));
+    try std.testing.expectEqual(@as(?u64, 1), try reopened.receipt(1, reused));
+    try std.testing.expectEqual(@as(?u64, 4), try reopened.receipt(3, fresh));
+    const replay = (try reopened.next(a, pinned.cut.index)).?;
+    defer replay.content.deinit(a);
+    try std.testing.expectEqualStrings("reuse after compaction", replay.content.bytes());
+    try std.testing.expectEqual(try source.prefixHash(4), try reopened.prefixHash(4));
+
+    // Stage an already compacted source, then lose a durability barrier
+    // while copying the new decision. The authoritative WAL remains usable.
+    const later_pin = try reopened.pinVoterRewrite(compaction);
+    var failed_wal = TestWal{ .allocator = a };
+    defer failed_wal.deinit();
+    var failed = try later_pin.prepare(a, &failed_wal, compaction);
+    defer failed.deinit();
+    try reopened.learnFrom(2, pending_slot, pending_value);
+    failed_wal.fail_sync = true;
+    try std.testing.expectError(error.SyncFailure, failed.finish(&reopened));
+    try std.testing.expectError(error.RecoveryRequired, failed.log.readUpperBound());
+    try std.testing.expectEqual(@as(?u64, 5), try reopened.receipt(4, pending_value));
+}
+
 test "a lagging voter stages a donor snapshot with its own identity and custody" {
     const a = std.testing.allocator;
     const Log = qp.ReplicaLog(3, TestWal);
