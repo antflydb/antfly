@@ -4440,7 +4440,19 @@ primary, then verify reads and indexes. Track the source replicas and
 backup repository through their retention period. An ordinary native or
 portable backup from a plaintext source can still expose contents if copied
 out of protected storage. Use an encrypted portable export for copies that
-require protection independent of the repository.
+require protection independent of the repository. From a client with
+access to the source repository, use `antfly backup --table` with
+`--out`, `--keyring`, and `--cipher aes256-gcm`. Rewrap the retained
+archive for the recovery identity if it uses a separate key. Run
+`antfly restore --input` against the target's active metadata restore owner
+with the recovery keyring and a destination repository on encrypted
+storage. Antfly verifies a portable multi-shard archive before writing
+its shards to that repository. QuePaxa restores the independent table
+snapshot into a staged generation. The catalog publishes that generation
+after owner validation and rejects a cutover if the destination table
+already exists. Use cluster backup and restore with the complete cohort
+for tables that require coordinated constraint recovery.
+[Encrypted export and restore](BACKUPS.md#encrypted-afb-exports)
 
 The stripped macOS arm64 CLI `a0d702da8bfc` recovered a document and
 an indexed relational row from portable backups after removing the source
@@ -4460,6 +4472,17 @@ the decoder available. A voter in an already published group with a
 missing local log still requires authorized replica recovery. The stripped macOS arm64 CLI
 `c55d373831a7` passed all four Raft-to-QuePaxa migration cases and the
 native and portable QuePaxa crash-recovery drills.
+
+The stripped macOS arm64 CLI `c2935ef189f2` migrated separate three-shard
+document and relational tables through AES-256-GCM portable archives.
+The drill rewrapped each archive for a distinct recovery key and removed
+the writer key, source repository and source replicas before importing.
+A wrong recovery key left the destination unpublished and its repository
+empty. The successful restore left the supplied staging path untouched.
+After removing the restore repository and archive credentials, the drill
+cold-restarted all three destination data voters, scanned all nine
+protected primaries for the test values, and verified document search
+and relational index reads on each endpoint.
 [Cluster backup and restore](BACKUPS.md) · [Migration drill](e2e/antfly/test_backup_restore.py)
 
 ### Managed directory primaries

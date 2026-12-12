@@ -241,6 +241,9 @@ pub fn repositorySource(arena: std.mem.Allocator, manifest: *const backup.TableB
     std.crypto.hash.Blake3.hash(manifest.schema_json, &digest, .{});
     for (manifest.shards, namespaces) |shard, *namespace| {
         if (shard.artifact_size_bytes == 0 or shard.artifact_sha256.len != 64) return error.RestoreSourceProofMissing;
+        // An independent portable snapshot cannot transfer admission
+        // authority without the source cohort.
+        if (manifest.format == .portable and shard.accepted_generation_summary.len != 0) return error.RestoreSourceProofMissing;
         namespace.* = @import("antfly_local_sources").api_local_backups.shardAdmissionNamespace(manifest.table_id, shard);
         if (namespace.table_id == 0 or namespace.shard_id == 0 or namespace.range_id == 0) return error.RestoreSourceProofMissing;
     }

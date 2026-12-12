@@ -91,6 +91,7 @@ pub fn Runtime(comptime Group: type) type {
             cfg.session_executor = executor;
             cfg.backend_runtime = runtime;
             cfg.restore_execution_guard = .{ .ptr = self, .is_current = isCurrent, .capture = capture };
+            cfg.stage_independent_table_restores = true;
             cfg.restore_validation = .{
                 .status = status,
                 .factory = @import("../api/restore_catalog.zig").ValidationPort.SourceFactory.hosted(&self.reads, &self.writes),

@@ -2790,7 +2790,7 @@ pub const StagedImportProof = union(enum) {
 };
 
 fn loadCohortArchive(alloc: Allocator, store: *DocStore, proof: StagedImportProof, state: CohortImportCheckpoint) !PortableArchiveValidation {
-    var archive: PortableArchiveValidation = .{ .format_version = 2, .min_afb_reader = state.min_afb_reader, .cohort = if (proof == .cohort) proof.cohort else null, .source_copy = if (proof == .source_copy) proof.source_copy else null, .staging_store = store, .snapshot_alloc = alloc, .durable_schemas = true, .document_row_count = state.rows, .saw_document_block = state.saw_rows, .saw_relational_rows = state.saw_relational, .saw_document_rows = state.saw_document };
+    var archive: PortableArchiveValidation = .{ .format_version = 2, .min_afb_reader = state.min_afb_reader, .cohort = if (proof == .cohort) proof.cohort else null, .source_copy = if (proof == .source_copy) proof.source_copy else null, .detach_uncoordinated_cohort = proof == .repository_snapshot, .staging_store = store, .snapshot_alloc = alloc, .durable_schemas = true, .document_row_count = state.rows, .saw_document_block = state.saw_rows, .saw_relational_rows = state.saw_relational, .saw_document_rows = state.saw_document };
     errdefer archive.deinit(alloc);
     archive.audience_archive_scope = state.audience_archive_scope;
     if (state.source_integrity_last_key.len > archive.source_integrity_last_key.len) return error.InvalidRestoreSourceCheckpoint;
@@ -2915,6 +2915,15 @@ pub fn importStagedReaderPage(alloc: Allocator, store: *DocStore, raw: *backup_c
                     var source_digest: [32]u8 = undefined;
                     std.crypto.hash.Blake3.hash(source_schema, &source_digest, .{});
                     if (!std.mem.eql(u8, &source_digest, &proof.repository_snapshot.schema_digest)) return error.BackupIntegrityFailure;
+                    if (archive.detached_cohort) {
+                        // Keep the verified provenance in the private decoder
+                        // so the existing owner protocol can attest an empty
+                        // admission summary without transferring authority.
+                        const raw_cohort = try read.get(cohort_proof_key);
+                        const namespace = try uncoordinatedCohortNamespace(raw_cohort);
+                        if (!namespace.eql(proof.namespace())) return error.BackupIntegrityFailure;
+                        try requireUncoordinatedIntegrityState(alloc, &read, null);
+                    }
                 }
                 if (state.rows != (state.expected_rows orelse return error.InvalidBackupManifest)) return error.InvalidBackupRequest;
                 _ = try doc_identity.loadOrInitNamespace(store, proof.namespace(), true);

@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -4647,11 +4648,13 @@ def test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
-@pytest.mark.parametrize("backup_format", ["portable", "native"])
+@pytest.mark.parametrize("backup_format", ["portable", "native", "encrypted-portable"])
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
 def test_migrate_plaintext_raft_table_to_encrypted_quepaxa(
     tmp_path, monkeypatch, backup_format, storage_mode
 ):
+    from test_encrypted_volume_recovery import recovery_cli
+
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     snapshot_scope = "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"
     keyrings = (
@@ -4665,7 +4668,12 @@ def test_migrate_plaintext_raft_table_to_encrypted_quepaxa(
         monkeypatch.delenv(setting, raising=False)
 
     table = "migration_fixture"
-    document = {"body": "beforemigration" + secrets.token_hex(24)}
+    encrypted_export = backup_format == "encrypted-portable"
+    shard_count = 3 if encrypted_export else 1
+    keys = ("0:first", "8:middle", "z:last") if encrypted_export else ("retained",)
+    documents = {
+        key: {"body": "beforemigration" + secrets.token_hex(24)} for key in keys
+    }
     later_document = {"body": "aftermigration" + secrets.token_hex(24)}
     backup_dir = tmp_path / "repository"
     backup_dir.mkdir()
@@ -4674,7 +4682,26 @@ def test_migrate_plaintext_raft_table_to_encrypted_quepaxa(
         "location": _file_location(backup_dir),
         "connection": BACKUP_CONNECTION,
     }
-    definition = {"num_shards": 1}
+    definition = {"num_shards": shard_count}
+    archive = tmp_path / "retained.afe"
+    recovery = tmp_path / "archive-recovery.json"
+
+    def write_keyring(path, key_id):
+        path.touch(mode=0o600)
+        path.write_text(
+            json.dumps(
+                {
+                    "active": key_id,
+                    "keys": [{"id": key_id, "key": secrets.token_hex(32)}],
+                }
+            )
+        )
+
+    run_cli = recovery_cli(binary)
+
+    def cli(*args, check=True):
+        return run_cli(tmp_path, *args, check=check, timeout=210)
+
     if storage_mode == "relational":
         definition["schema"] = _indexed_body_schema()
 
@@ -4683,61 +4710,153 @@ def test_migrate_plaintext_raft_table_to_encrypted_quepaxa(
         try:
             _create_cluster_table_when_admitted(source, session, table, definition)
             assert wait_until(
-                lambda: source.fully_replicated_topology(table, shard_count=1),
+                lambda: source.fully_replicated_topology(
+                    table, shard_count=shard_count
+                ),
                 timeout_s=90,
             ), source.debug_logs()
-            _batch_cluster_docs_when_writable(
-                source, session, table, inserts={"retained": document}
-            )
+            _seed_cluster_docs_when_writable(source, session, table, documents)
             source_primaries = list(source.root.rglob("table-db"))
-            assert len(source_primaries) == 3, source.debug_logs()
+            assert len(source_primaries) == 3 * shard_count, source.debug_logs()
             assert all(
                 not (path / "directory.key").exists() for path in source_primaries
             )
-            backup = _check_response(
-                session.post(
-                    f"{source.backup_url(timeout_s=30)}/backup",
-                    json={
-                        **repository,
-                        "table_names": [table],
-                        "format": backup_format,
-                    },
-                    timeout=60,
+            if encrypted_export:
+                writer = tmp_path / "archive-writer.json"
+                write_keyring(writer, "writer")
+                write_keyring(recovery, "recovery")
+                original = tmp_path / "source.afe"
+                cli(
+                    "backup",
+                    "--table",
+                    table,
+                    "--connection",
+                    BACKUP_CONNECTION,
+                    "--url",
+                    source.metadata_admin_urls[
+                        source.metadata_stable_leader_id(timeout_s=30) - 1
+                    ],
+                    "--backup-id",
+                    repository["backup_id"],
+                    "--location",
+                    repository["location"],
+                    "--out",
+                    original,
+                    "--keyring",
+                    writer,
+                    "--cipher",
+                    "aes256-gcm",
                 )
-            )
-            assert backup["status"] == "completed", backup
+                cli(
+                    "backup",
+                    "rewrap",
+                    "--input",
+                    original,
+                    "--out",
+                    archive,
+                    "--keyring",
+                    writer,
+                    "--new-keyring",
+                    recovery,
+                )
+                original.unlink()
+                writer.unlink()
+            else:
+                backup = _check_response(
+                    session.post(
+                        f"{source.backup_url(timeout_s=30)}/backup",
+                        json={
+                            **repository,
+                            "table_names": [table],
+                            "format": backup_format,
+                        },
+                        timeout=60,
+                    )
+                )
+                assert backup["status"] == "completed", backup
         finally:
             source.stop()
         assert not source.root.exists()
 
         for setting in keyrings:
             path = tmp_path / f"{setting}.json"
-            path.touch(mode=0o600)
-            path.write_text(
-                json.dumps(
-                    {
-                        "active": "migration",
-                        "keys": [{"id": "migration", "key": secrets.token_hex(32)}],
-                    }
-                )
-            )
+            write_keyring(path, "migration")
             monkeypatch.setenv(setting, str(path))
         monkeypatch.setenv(snapshot_scope, secrets.token_hex(16))
         target = ThreeByThreeBackupCluster(binary, backend="quepaxa")
         try:
-            completed = _restore_fresh_tables(
-                target, session, repository, request_key=f"migrate-{backup_format}"
-            )
-            assert completed["result"]["committed_table_count"] == 1, completed
+            if encrypted_export:
+                shutil.rmtree(backup_dir)
+                backup_dir.mkdir()
+                verified = json.loads(
+                    cli(
+                        "backup", "verify", "--input", archive, "--keyring", recovery
+                    ).stdout
+                )
+                assert verified["cipher"] == "aes256-gcm", verified
+                assert verified["wrapping_key_id"] == "recovery", verified
+                staging = tmp_path / "unavailable-staging"
+                staging.write_bytes(b"reserved")
+
+                def restore_owner():
+                    for index, base in enumerate(target.metadata_public_urls):
+                        response = session.get(f"{base}/restore/jobs", timeout=3)
+                        if _is_metadata_not_leader_response(response):
+                            continue
+                        response.raise_for_status()
+                        return target.metadata_admin_urls[index]
+                    return None
+
+                owner = wait_until(restore_owner, timeout_s=30)
+                assert owner is not None, target.debug_logs()
+                restore = (
+                    "restore",
+                    "--input",
+                    archive,
+                    "--staging-dir",
+                    staging,
+                    "--table",
+                    table,
+                    "--connection",
+                    BACKUP_CONNECTION,
+                    "--location",
+                    repository["location"],
+                    "--url",
+                    owner,
+                    "--wait",
+                    "--wait-timeout",
+                    "180",
+                )
+                wrong = tmp_path / "wrong.json"
+                write_keyring(wrong, "recovery")
+                refused = cli(*restore, "--keyring", wrong, check=False)
+                assert refused.returncode != 0, refused.stdout
+                assert not list(backup_dir.iterdir())
+                assert not target.refresh_table_identity(table)
+                restored = cli(*restore, "--keyring", recovery, check=False)
+                assert restored.returncode == 0, (
+                    restored.stdout.decode(errors="replace"),
+                    restored.stderr.decode(errors="replace"),
+                    target.debug_logs(),
+                )
+                assert staging.read_bytes() == b"reserved"
+                archive.unlink()
+                recovery.unlink()
+            else:
+                completed = _restore_fresh_tables(
+                    target, session, repository, request_key=f"migrate-{backup_format}"
+                )
+                assert completed["result"]["committed_table_count"] == 1, completed
             assert wait_until(
                 lambda: target.refresh_table_identity(table), timeout_s=30
             ), target.debug_logs()
             topology = wait_until(
-                lambda: target.fully_replicated_topology(table, shard_count=1),
+                lambda: target.fully_replicated_topology(
+                    table, shard_count=shard_count
+                ),
                 timeout_s=90,
             )
             assert topology is not None, target.debug_logs()
-            (group,) = topology[1]
             if storage_mode == "relational":
                 schema_version = _check_response(
                     session.get(f"{target.data_api_urls[0]}/tables/{table}", timeout=10)
@@ -4750,29 +4869,53 @@ def test_migrate_plaintext_raft_table_to_encrypted_quepaxa(
                 proc.kill()
             for proc in target.data_procs:
                 proc.wait(timeout=10)
+            if encrypted_export:
+                shutil.rmtree(backup_dir)
+            values = [
+                row["body"].encode() for row in (*documents.values(), later_document)
+            ]
             for node in range(4, 7):
-                primary = (
-                    target.root
-                    / f"data-{node}-replicas"
-                    / f"group-{group}"
-                    / "table-db"
-                )
-                assert (primary.parent / "table-directory-key.enrolled").is_file()
-                assert (primary / "directory.key").is_file()
-                wal = list((primary / "wal").glob("*.log"))
-                assert wal, primary
-                for path in primary.rglob("*"):
-                    if not path.is_file():
-                        continue
-                    contents = path.read_bytes()
-                    assert document["body"].encode() not in contents, path
-                    assert later_document["body"].encode() not in contents, path
+                for group in topology[1]:
+                    primary = (
+                        target.root
+                        / f"data-{node}-replicas"
+                        / f"group-{group}"
+                        / "table-db"
+                    )
+                    assert (primary.parent / "table-directory-key.enrolled").is_file()
+                    assert (primary / "directory.key").is_file()
+                    assert list((primary / "wal").glob("*.log")), primary
+                    for path in primary.rglob("*"):
+                        if path.is_file():
+                            contents = path.read_bytes()
+                            assert all(value not in contents for value in values), path
             for index in range(3):
                 target.restart_crashed_node(metadata=False, index=index)
 
             def read_row(base, key, body):
                 if storage_mode == "document":
-                    return _lookup_doc_from_url(session, base, table, key)
+                    row = _lookup_doc_from_url(session, base, table, key)
+                    if not encrypted_export or row is None:
+                        return row
+                    response = session.post(
+                        f"{base}/tables/{table}/query",
+                        json={
+                            "full_text_search": {
+                                "match": {"field": "body", "text": body}
+                            },
+                            "limit": 1,
+                        },
+                        timeout=3,
+                    )
+                    if response.status_code in (404, 409, 503):
+                        return None
+                    if any(
+                        hit["_id"] == key
+                        for result in _check_response(response)["responses"]
+                        for hit in result.get("hits", {}).get("hits", [])
+                    ):
+                        return row
+                    return None
                 response = session.post(
                     f"{base}/tables/{table}/rows/query",
                     json={
@@ -4798,7 +4941,7 @@ def test_migrate_plaintext_raft_table_to_encrypted_quepaxa(
                 )
 
             for base in target.data_api_urls:
-                for key, expected in (("retained", document), ("new", later_document)):
+                for key, expected in (*documents.items(), ("new", later_document)):
                     assert (
                         wait_until(
                             lambda: read_row(base, key, expected["body"]),
