@@ -1931,6 +1931,49 @@ test "QuePaxa routed rows survive a linked owner restart" {
             defer status.deinit();
             try std.testing.expect(physical_fence.eql(status.value.fence.?));
             try std.testing.expect(status.value.source_fence_receipt != null);
+
+            // Seal after publishing more decisions to the compacted WAL.
+            // The original WAL lacks the terminal entry and cannot donate
+            // the history required by the successor.
+            second_replica.follower.stop();
+            const planned_digest: [32]u8 = @splat(42);
+            const seal_index = try second_replica.peer.reconfigurePlanned(&second_cfg.members, planned_digest, entropy.interface(), 32);
+            const seal_cut = (try second_replica.log.handoffInfo(a)).anchor;
+            try std.testing.expectEqual(seal_index, seal_cut.index);
+            const config = second_replica.log.config;
+            const peer_config = options.peer;
+            const archives = @import("data/quepaxa_history_archives.zig");
+            const Archive = archives.Archive(Replica);
+            const catalog_identity = options.authority.catalog;
+            var live_name: [48]u8 = undefined;
+            const live = (try Archive.publish(a, std.testing.io, root, second_replica, catalog_identity, &live_name)) orelse return error.MissingHistoryArchive;
+            {
+                const archive = (try Archive.open(a, std.testing.io, root, live, config.node, catalog_identity, peer_config, options.executor)) orelse return error.MissingHistoryArchive;
+                defer archive.deinit(a);
+                try std.testing.expectEqual(seal_cut, (try archive.log.handoffInfo(a)).anchor);
+                try std.testing.expectEqual(@as(u64, 4), archive.log.compacted_snapshot.?.index);
+            }
+            second_replica.deinit();
+            second_serving = false;
+
+            const cold_root = try std.fs.path.join(a, &.{ root, "cold-archive" });
+            defer a.free(cold_root);
+            var cold_name: [48]u8 = undefined;
+            const io = std.testing.io;
+            try std.testing.expectError(error.WrongPredecessorHistory, Archive.publishRetired(a, io, cold_root, options.root, catalog_identity, config, seal_cut, @splat(43), peer_config, options.executor, &cold_name));
+            const cold = (try Archive.publishRetired(a, io, cold_root, options.root, catalog_identity, config, seal_cut, planned_digest, peer_config, options.executor, &cold_name)) orelse return error.MissingHistoryArchive;
+            const archive = (try Archive.open(a, io, cold_root, cold, config.node, catalog_identity, peer_config, options.executor)) orelse return error.MissingHistoryArchive;
+            defer archive.deinit(a);
+            try std.testing.expectEqual(seal_cut, (try archive.log.handoffInfo(a)).anchor);
+            try std.testing.expectEqual(@as(u64, 4), archive.log.compacted_snapshot.?.index);
+            try std.testing.expectError(error.ConfigurationSealed, archive.log.readUpperBound());
+            try archive.reclaimOriginalWal(a, options.root);
+            try archive.reclaimOriginalWal(a, options.root);
+            const replica_dir = try std.Io.Dir.cwd().openDir(io, options.root, .{});
+            defer replica_dir.close(io);
+            try replica_dir.access(io, "wal", .{});
+            try std.testing.expectError(error.FileNotFound, Replica.open(&table_host, &peer_routes, options));
+            try std.testing.expectEqual(@as(?[]const u8, null), try Archive.publishRetired(a, io, cold_root, options.root, catalog_identity, config, seal_cut, planned_digest, peer_config, options.executor, &cold_name));
         }
     }
 }

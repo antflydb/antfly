@@ -127,9 +127,12 @@ The data host can stage and verify a WAL and native snapshot for an offline
 single voter under its replica-root lock. It syncs both before replacing the
 generation pointer. Restart verifies the selected generation and its application
 checkpoint before publishing the peer and table routes. Startup fails closed
-when the selected generation is incomplete or missing. Multi-voter compaction
-still needs snapshot catch-up for lagging peers and support for retiring and
-reclaiming published WAL generations.
+when the selected generation is incomplete or missing. Live and cold retirement
+use that same selection to archive the sealed history and native snapshot.
+The archive verifies the sealed cut before reclaiming the selected journal.
+The generation pointer continues to fence the root after reclamation.
+Reclaiming superseded generations and snapshot catch-up for lagging peers
+remain open.
 
 ## Peer transport and application
 

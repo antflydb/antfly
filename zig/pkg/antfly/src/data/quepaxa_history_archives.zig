@@ -22,12 +22,13 @@ const replica_root = @import("../replication/replica_root.zig");
 const WalOptions = @import("../storage/wal_runtime.zig").WalOptions;
 const Checkpoint = @import("../quepaxa/checkpoint.zig").CheckpointedApply;
 const Results = @import("../quepaxa/results.zig").Results;
+const voter_wal = @import("../quepaxa/voter_wal.zig");
 const rejection = @import("runtime.zig").RaftTableApplyStateMachine.QuePaxaResults.rejection;
 const CatalogIdentity = @import("../metadata/api.zig").CatalogIdentity;
 
 const directory = "quepaxa-history-archives";
 const manifest_name = "archive.v1.json";
-const wal_name = "wal";
+const wal_name = voter_wal.wal_name;
 
 pub fn retiredWalName(buf: []u8, cut: qp.membership.Anchor) ![]const u8 {
     const digest = std.fmt.bytesToHex(cut.hash, .lower);
@@ -42,6 +43,30 @@ fn directoryExists(io: std.Io, parent: std.Io.Dir, name: []const u8) !bool {
     dir.close(io);
     return true;
 }
+
+/// The caller owns the source replica root lock. A selected generation
+/// supersedes the original journal even after its own WAL has been retired.
+const SourceWal = struct {
+    generation: ?voter_wal.Generation,
+    dir: std.Io.Dir,
+
+    fn open(io: std.Io, root: std.Io.Dir) !SourceWal {
+        const generation = try voter_wal.Generation.read(io, root);
+        return .{
+            .generation = generation,
+            .dir = if (generation) |selected| try selected.openDir(io, root) else root,
+        };
+    }
+
+    fn deinit(self: SourceWal, io: std.Io) void {
+        if (self.generation != null) self.dir.close(io);
+    }
+
+    fn path(self: SourceWal, a: std.mem.Allocator, root: []const u8) ![:0]u8 {
+        if (self.generation) |selected| return selected.walPath(a, root);
+        return std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ root, wal_name }, 0);
+    }
+};
 
 pub fn catalogPath(a: std.mem.Allocator, root: []const u8, catalog: CatalogIdentity) ![]u8 {
     const incarnation = std.fmt.bytesToHex(catalog.metadata_incarnation, .lower);
@@ -113,7 +138,9 @@ pub fn Archive(comptime Replica: type) type {
             };
             defer genesis.deinit();
             if (genesis.pending) return error.InvalidReplicaEnrollment;
-            const dir = genesis.dir;
+            const source = try SourceWal.open(io, genesis.dir);
+            defer source.deinit(io);
+            const dir = source.dir;
 
             var retired_buf: [96]u8 = undefined;
             const retired = try retiredWalName(&retired_buf, cut);
@@ -126,12 +153,12 @@ pub fn Archive(comptime Replica: type) type {
             }
             if (has_original) {
                 if (has_retired) return error.ConflictingRetiredWal;
-                const journal_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ path, wal_name }, 0);
+                const journal_path = try source.path(a, path);
                 defer a.free(journal_path);
                 {
                     var original = try Wal.open(journal_path.ptr, WalOptions{ .backend = .lsm, .read_only = true });
                     defer original.close();
-                    var log = try recoverSource(a, &original, config, cut, self.peer.config.key);
+                    var log = try recoverSource(a, &original, config, cut, self.peer.config.key, source.generation);
                     defer log.deinit();
                     if (!std.meta.eql(cut, (try log.handoffInfo(a)).anchor)) return error.WrongPredecessorHistory;
                 }
@@ -215,12 +242,15 @@ pub fn Archive(comptime Replica: type) type {
                 else => return err,
             };
             defer genesis.deinit();
-            if (genesis.pending or !try directoryExists(io, genesis.dir, wal_name)) return null;
-            const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ source, wal_name }, 0);
+            if (genesis.pending) return null;
+            const journal_source = try SourceWal.open(io, genesis.dir);
+            defer journal_source.deinit(io);
+            if (!try directoryExists(io, journal_source.dir, wal_name)) return null;
+            const path = try journal_source.path(a, source);
             defer a.free(path);
             var journal = try Wal.open(path.ptr, WalOptions{ .backend = .lsm, .read_only = true });
             defer journal.close();
-            var original = recoverSource(a, &journal, config, cut, peer_config.key) catch |err| switch (err) {
+            var original = recoverSource(a, &journal, config, cut, peer_config.key, journal_source.generation) catch |err| switch (err) {
                 error.ParentNotSealed => return null,
                 else => return err,
             };
@@ -229,10 +259,12 @@ pub fn Archive(comptime Replica: type) type {
             if (!std.meta.eql(cut, (try original.handoffInfo(a)).anchor) or
                 !std.meta.eql(@as(?[32]u8, plan_digest), try original.successorPlanDigest(a))) return error.WrongPredecessorHistory;
             var peer: Peer = .{ .alloc = a, .io = io, .log = &original, .config = peer_config, .transport = transport };
-            return publishWithSnapshotSource(a, io, root, &peer, catalog, name_buf, genesis.dir);
+            return publishWithSnapshotSource(a, io, root, &peer, catalog, name_buf, journal_source.dir);
         }
 
-        fn recoverSource(a: std.mem.Allocator, journal: *Wal, config: Log.Config, cut: qp.membership.Anchor, key: [32]u8) !Log {
+        fn recoverSource(a: std.mem.Allocator, journal: *Wal, config: Log.Config, cut: qp.membership.Anchor, key: [32]u8, generation: ?voter_wal.Generation) !Log {
+            if (generation) |selected|
+                return Log.recoverCompactedVoter(a, journal, config, selected.cut, Peer.archiveCompaction(selected.snapshot, key));
             const snapshot = (try Log.compactedSuccessorSnapshot(a, journal)) orelse return Log.recover(a, journal, config);
             return Log.recoverSealedCompactedSuccessor(a, journal, config, cut, Peer.archiveCompaction(snapshot, key));
         }
@@ -251,8 +283,10 @@ pub fn Archive(comptime Replica: type) type {
             return .{ .index = image.cut.index, .hash = image.cut.prefix };
         }
 
-        pub fn publish(a: std.mem.Allocator, io: std.Io, root: []const u8, peer: *Peer, catalog: CatalogIdentity, name_buf: []u8) !?[]const u8 {
-            return publishWithSnapshotSource(a, io, root, peer, catalog, name_buf, if (peer.handoff_application) |application| application.dir else null);
+        pub fn publish(a: std.mem.Allocator, io: std.Io, root: []const u8, replica: *Replica, catalog: CatalogIdentity, name_buf: []u8) !?[]const u8 {
+            const source = try SourceWal.open(io, replica.genesis.dir);
+            defer source.deinit(io);
+            return publishWithSnapshotSource(a, io, root, &replica.peer, catalog, name_buf, source.dir);
         }
 
         fn publishWithSnapshotSource(a: std.mem.Allocator, io: std.Io, root: []const u8, peer: *Peer, catalog: CatalogIdentity, name_buf: []u8, source: ?std.Io.Dir) !?[]const u8 {

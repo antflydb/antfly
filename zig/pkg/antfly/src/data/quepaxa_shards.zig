@@ -423,7 +423,7 @@ pub const Host = struct {
     fn retireReplicaWithHistory(self: *Host, comptime R: type, opened: *R, group: u64, root: []const u8, catalog: CatalogIdentity) void {
         var name_buf: [48]u8 = undefined;
         const node = opened.log.config.node;
-        const name = history.Archive(R).publish(self.alloc, self.io, root, &opened.peer, catalog, &name_buf) catch |err| blk: {
+        const name = history.Archive(R).publish(self.alloc, self.io, root, opened, catalog, &name_buf) catch |err| blk: {
             std.log.warn("QuePaxa history archive publication failed group_id={d} err={s}", .{ group, @errorName(err) });
             break :blk null;
         };
