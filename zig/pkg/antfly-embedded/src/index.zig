@@ -104,6 +104,18 @@ pub const SegmentData = union(enum) {
     pub fn initReader(self: SegmentData, allocator: Allocator) !segment_mod.SegmentReader {
         return switch (self) {
             .native => |value| segment_mod.SegmentReader.initSource(allocator, value),
+            .mmap, .artifact => blk: {
+                var reader = if (@import("antfly_platform").env.getenvBool("ANTFLY_EXPERIMENT_MAPPED_TEXT_PAGES"))
+                    try segment_mod.SegmentReader.initMapped(allocator, self.bytes())
+                else
+                    try segment_mod.SegmentReader.init(allocator, self.bytes());
+                if (builtin.os.tag == .linux) {
+                    const env = @import("antfly_platform").env;
+                    reader.mapped_crc_hints = env.getenvBool("ANTFLY_EXPERIMENT_MAPPED_TEXT_CRC") or
+                        (builtin.is_test and env.getenvBool("ANTFLY_BENCH_TEXT_CRC_HINTS"));
+                }
+                break :blk reader;
+            },
             else => segment_mod.SegmentReader.init(allocator, self.bytes()),
         };
     }
@@ -398,17 +410,7 @@ pub const TypedDocValuesFieldCoverage = struct {
     }
 };
 
-pub const CoverageValidation = struct {
-    execution_deadline_ns: ?u64 = null,
-    cancellation: ?CancellationToken = null,
-
-    pub fn checkActive(self: @This()) !void {
-        if (self.cancellation) |token| try token.check();
-        if (self.execution_deadline_ns) |deadline_ns| {
-            if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
-        }
-    }
-};
+pub const CoverageValidation = @import("coverage_validation.zig").CoverageValidation;
 
 fn freeTypedDocValuesCoverage(alloc: Allocator, coverage: []TypedDocValuesFieldCoverage) void {
     for (coverage) |*field| field.deinit();
@@ -470,11 +472,10 @@ fn initializeTypedDocValuesFieldCoverage(
 ) !void {
     if (coverage.initialized.load(.acquire)) return;
     if (validation) |active| {
-        try active.checkActive();
-        // Admission retries this transient condition. A request with a short
-        // deadline must never park behind another request's cold O(docs)
-        // validation scan.
-        if (!coverage.initialization_mutex.tryLock()) return error.StorageReadTemporarilyUnavailable;
+        if (active.join_initialization and active.cancellation == null and active.execution_deadline_ns == null and active.worker_stop == null)
+            coverage.lockInitialization()
+        else
+            try active.acquireProof(&coverage.initialization_mutex);
     } else {
         coverage.lockInitialization();
     }
@@ -505,11 +506,12 @@ fn initializeTypedDocValuesFieldCoverage(
     chunks: for (0..typed_reader.num_chunks) |chunk_idx| {
         if (validation) |active| try active.checkActive();
         const doc_ids = typed_reader.readValidatedChunkDocIds(@intCast(chunk_idx)) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => {
+            error.InvalidData, error.InvalidSegment, error.CorruptInput, error.CrcMismatch => {
                 structural_status = .malformed_doc_values_section;
                 break :chunks;
             },
+            // A failed range read describes this request, not the immutable column.
+            else => return err,
         };
         defer alloc.free(doc_ids);
         for (doc_ids, 0..) |doc_id, doc_idx| {
@@ -555,8 +557,8 @@ fn initializeTypedDocValuesFieldCoverage(
     // scan is included in the initial count, while one that starts afterward
     // observes initialized=true and updates the published membership.
     if (validation) |active| try active.checkActive();
-    if (validation != null) {
-        if (!shared.tryLockDeletionShared()) return error.StorageReadTemporarilyUnavailable;
+    if (validation) |active| {
+        try active.acquireWith(shared, SegmentShared.tryLockDeletionShared);
     } else {
         shared.lockDeletionShared();
     }
@@ -5323,10 +5325,61 @@ test "typed doc values coverage admission honors cancellation deadline and conte
     }));
     try std.testing.expect(!cached.initialized.load(.acquire));
 
+    {
+        segment.shared.lockDeletionExclusive();
+        defer segment.shared.unlockDeletionExclusive();
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, segment.typedDocValuesCoverageWithValidation("rank", .{}));
+        try std.testing.expectError(error.Timeout, segment.typedDocValuesCoverageWithValidation("rank", .{
+            .join_initialization = true,
+            .execution_deadline_ns = platform_time.monotonicNs() + 20 * std.time.ns_per_ms,
+        }));
+        try std.testing.expect(!cached.initialized.load(.acquire));
+    }
+
     try std.testing.expect(cached.initialization_mutex.tryLock());
     defer cached.unlockInitialization();
     try std.testing.expectError(error.StorageReadTemporarilyUnavailable, segment.typedDocValuesCoverageWithValidation("rank", .{}));
     try std.testing.expect(!cached.initialized.load(.acquire));
+}
+
+test "typed doc values coverage retries a failed immutable chunk read" {
+    const alloc = std.testing.allocator;
+    const bytes = try buildSparseTypedDocValuesTestSegment(alloc, 64);
+    defer alloc.free(bytes);
+    const Backend = struct {
+        data: []const u8,
+        fail: bool = false,
+
+        fn read(raw: *anyopaque, offset: u64, out: []u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.fail) return error.StorageReadTemporarilyUnavailable;
+            @memcpy(out, self.data[@intCast(offset)..][0..out.len]);
+        }
+
+        fn close(_: *anyopaque) void {}
+    };
+    var backend: Backend = .{ .data = bytes };
+    var writer = try IndexWriter.init(alloc);
+    defer writer.deinit();
+    try writer.addSegmentWithIdData(1, .fromNative(.{ .ranges = .{
+        .ptr = &backend,
+        .length = bytes.len,
+        .read_into = Backend.read,
+        .close = Backend.close,
+    } }));
+    // Admission can cache this tiny fixture's only payload page. Bind an
+    // independent query reader so its first chunk must reach the backend.
+    const physical = &writer.snapshot().segments[0];
+    var segment = physical.*;
+    segment.reader = try physical.reader.bindSource(alloc, physical.data.source());
+    defer segment.reader.deinit();
+    const control: CoverageValidation = .{ .join_initialization = true };
+    backend.fail = true;
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, segment.typedDocValuesCoverageWithValidation("rank", control));
+    try std.testing.expect(!segment.shared.typed_doc_values_coverage[0].initialized.load(.acquire));
+    backend.fail = false;
+    const recovered = (try segment.typedDocValuesCoverageWithValidation("rank", control)).?;
+    try std.testing.expectEqual(TypedDocValuesCoverageStatus.sparse_live_doc_values, recovered.status);
 }
 
 test "concurrent typed doc values coverage initialization publishes one stable summary" {

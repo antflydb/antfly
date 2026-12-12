@@ -202,6 +202,16 @@ pub const RelationalStatementSnapshot = struct {
 };
 
 pub const TableReadSource = struct {
+    pub fn observeOpeningGroups(self: TableReadSource, table: []const u8, table_id: u64, statuses: *?runtime_status.LocalTableRuntimeStatuses) void {
+        const observer = self.opening_observer orelse return;
+        const opening = observer.sample(observer.ptr, table, table_id);
+        for (opening.slots) |slot| if (slot != null) {
+            if (statuses.* == null) statuses.* = .{};
+            statuses.*.?.opening = opening;
+            return;
+        };
+    }
+
     /// Read authoritative generations through the same routed ownership/read
     /// barrier as point reads. Empty is the exact first-range logical key;
     /// transport substitutes a path placeholder only after selecting its owner.
@@ -234,6 +244,12 @@ pub const TableReadSource = struct {
     /// Provider guarantees read_index never downgrades to a stale read. Only
     /// such a successful lookup may certify absence to another replica.
     strict_read_index_absence: bool = false,
+    // Local diagnostics only. Routed sources forward the same observer.
+    opening_observer: ?struct {
+        ptr: *anyopaque,
+        sample: *const fn (*anyopaque, []const u8, u64) runtime_status.OpeningGroups,
+    } = null,
+
     /// Requires a retained Raft ownership proof, not only a local apply lock.
     remote_statement_fences_safe: bool = false,
     /// Retained statement snapshots carry durable native range observations.

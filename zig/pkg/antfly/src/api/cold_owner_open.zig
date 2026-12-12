@@ -19,13 +19,14 @@ const lock = @import("antfly_platform").sync.lockYielding;
 pub fn Reservations(comptime Lookup: type) type {
     return struct {
         // Protected by state. The second reservation is for a foreground
-        // reader of a different physical root during ordinary startup repair.
+        // reader of a different root during startup repair or after primary admission.
         openings: [2]?Opening = @splat(null),
 
         pub const Opening = struct {
             group: u64,
             path: []const u8,
             background_inspection: bool,
+            table_id: u64 = 0,
             lookup: ?*Lookup = null,
         };
 
@@ -40,6 +41,13 @@ pub fn Reservations(comptime Lookup: type) type {
             return self.openings[0] orelse self.openings[1];
         }
 
+        /// A closing owner stays registered until its physical teardown finishes.
+        /// Subscribing to a peer here would miss the serving owner's release.
+        pub fn peerForExistingOwner(self: *@This(), closing: bool) error{StorageKernelOwnerTransitionRequired}!?Opening {
+            if (closing) return error.StorageKernelOwnerTransitionRequired;
+            return self.first();
+        }
+
         pub fn freeSlot(self: *@This()) *?Opening {
             for (&self.openings) |*slot| if (slot.* == null) return slot;
             unreachable;
@@ -48,7 +56,7 @@ pub fn Reservations(comptime Lookup: type) type {
         pub fn blocker(self: *@This(), group: u64, path: []const u8, ordinary_reader: bool) ?u64 {
             for (self.openings) |slot| if (slot) |peer| {
                 if (peer.group == group or std.mem.eql(u8, peer.path, path) or
-                    !ordinary_reader or !peer.background_inspection) return peer.group;
+                    !ordinary_reader or (!peer.background_inspection and peer.lookup == null)) return peer.group;
             };
             if (self.openings[0] != null and self.openings[1] != null) return self.openings[1].?.group;
             return null;
@@ -68,6 +76,7 @@ pub const ColdOwnerOpen = struct {
         io: std.Io,
         pending: bool = false,
         group: u64 = 0,
+        request_group: ?u64 = null,
         point_read: bool = false,
     };
 
@@ -104,12 +113,18 @@ pub const ColdOwnerOpen = struct {
         self.signalLocked(group, true);
     }
 
-    fn signalLocked(self: *@This(), group: u64, points_only: bool) void {
+    fn signalLocked(self: *@This(), group: u64, primary_only: bool) void {
         var next = self.waiters.first;
         while (next) |node| {
             next = node.next;
             const waiter: *Waiter = @fieldParentPtr("node", node);
-            if (waiter.group != group or (points_only and !waiter.point_read)) continue;
+            const disjoint = if (waiter.request_group) |requested| requested != waiter.group else false;
+            if (primary_only) {
+                if (waiter.group != group or (!waiter.point_read and !disjoint)) continue;
+            } else if (waiter.group != group and !disjoint) continue;
+            // A disjoint request may enter when its blocker publishes the
+            // primary or either reservation finishes. Admission rechecks all
+            // root, descriptor and capacity fences before using the slot.
             self.waiters.remove(node);
             waiter.done.set(waiter.io);
         }
@@ -210,4 +225,94 @@ test "unrelated cold reads have one reserved slot during background inspection" 
     try std.testing.expectEqual(@as(?u64, 1), slots.blocker(3, "third", true));
     fg.* = null;
     try std.testing.expect(slots.first() == null);
+}
+
+test "a published primary admits one disjoint reader while dense recovery is pending" {
+    var slots: Reservations(u8) = .{};
+    var primary: u8 = 1;
+    const first = slots.freeSlot();
+    first.* = .{ .group = 2, .path = "old", .background_inspection = false };
+    try std.testing.expectEqual(@as(?u64, 2), slots.blocker(4, "new", true));
+    first.*.?.lookup = &primary;
+    try std.testing.expectEqual(@as(?u64, null), slots.blocker(4, "new", true));
+    try std.testing.expectEqual(@as(?u64, 2), slots.blocker(2, "new", true));
+    try std.testing.expectEqual(@as(?u64, 2), slots.blocker(4, "old", true));
+    try std.testing.expectEqual(@as(?u64, 2), slots.blocker(4, "new", false));
+    const second = slots.freeSlot();
+    second.* = .{ .group = 4, .path = "new", .background_inspection = false, .lookup = &primary };
+    try std.testing.expectEqual(@as(?u64, 4), slots.blocker(6, "third", true));
+    second.* = null;
+    first.*.?.lookup = null;
+    try std.testing.expectEqual(@as(?u64, 2), slots.blocker(4, "new", true));
+}
+
+test "closing serving owner retries teardown while an unrelated open stays paused" {
+    var slots: Reservations(void) = .{};
+    slots.freeSlot().* = .{ .group = 9, .path = "replacement", .background_inspection = true };
+    for (0..8) |_| try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, slots.peerForExistingOwner(true));
+    try std.testing.expectEqual(@as(u64, 9), (try slots.peerForExistingOwner(false)).?.group);
+    // With teardown complete the serving root can use its foreground reservation.
+    try std.testing.expectEqual(@as(?u64, null), slots.blocker(1, "serving", true));
+    try std.testing.expectEqual(@as(?u64, 9), slots.blocker(1, "replacement", true));
+}
+
+test "cold serving wave completes while unrelated replacement open stays paused" {
+    for ([_]usize{ 1, 8 }) |width| {
+        const replacement = 9;
+        const serving = 1;
+        var slots: Reservations(void) = .{};
+        var gate: ColdOwnerOpen = .{};
+        slots.freeSlot().* = .{ .group = replacement, .path = "replacement", .background_inspection = true };
+        gate.begin(replacement);
+
+        // Hold replacement open for the entire wave. A global owner gate
+        // would park even the first serving request until replacement finished.
+        try std.testing.expectEqual(@as(?u64, null), slots.blocker(serving, "serving", true));
+        const serving_slot = slots.freeSlot();
+        serving_slot.* = .{ .group = serving, .path = "serving", .background_inspection = false };
+        gate.begin(serving);
+        var waiters: [7]ColdOwnerOpen.Waiter = undefined;
+        for (waiters[0 .. width - 1]) |*waiter| {
+            waiter.* = .{ .io = std.testing.io };
+            const blocker = slots.blocker(serving, "serving", true);
+            try std.testing.expectEqual(@as(?u64, serving), blocker);
+            try std.testing.expect(gate.subscribe(waiter, blocker.?));
+        }
+        gate.primaryAvailable(serving);
+        for (waiters[0 .. width - 1]) |*waiter| try std.testing.expect(!waiter.done.isSet());
+        serving_slot.* = null;
+        gate.finish(serving);
+        for (waiters[0 .. width - 1]) |*waiter| {
+            try std.testing.expect(waiter.done.isSet());
+            gate.unsubscribe(waiter);
+        }
+        try std.testing.expect(!gate.hasPendingRechecks());
+        try std.testing.expect(gate.contains(replacement));
+        gate.finish(replacement);
+    }
+}
+
+test "disjoint readers recheck admission when primary readiness or either slot allows entry" {
+    var gate: ColdOwnerOpen = .{};
+    gate.begin(7);
+    var same: ColdOwnerOpen.Waiter = .{ .io = std.testing.io, .request_group = 7 };
+    var other: ColdOwnerOpen.Waiter = .{ .io = std.testing.io, .request_group = 9 };
+    try std.testing.expect(gate.subscribe(&same, 7));
+    try std.testing.expect(gate.subscribe(&other, 7));
+    gate.primaryAvailable(7);
+    try std.testing.expect(!same.done.isSet());
+    try std.testing.expect(other.done.isSet());
+    gate.unsubscribe(&other);
+
+    // Both reservations held a primary when the request hit the slot limit.
+    // It subscribed to 8, but the earlier slot can free first.
+    gate.begin(8);
+    try std.testing.expect(gate.subscribe(&other, 8));
+    gate.finish(7);
+    try std.testing.expect(same.done.isSet());
+    try std.testing.expect(other.done.isSet());
+    gate.unsubscribe(&same);
+    gate.unsubscribe(&other);
+    gate.finish(8);
+    try std.testing.expect(!gate.hasPendingRechecks());
 }

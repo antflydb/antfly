@@ -29,16 +29,23 @@ const Candidate = struct {
 const Worker = struct {
     candidates: []const Candidate,
     directory: *const Directory,
+    query_order: bool,
     elapsed: u64 = 0,
     failure: ?anyerror = null,
 
     fn lookup(self: *Worker) !void {
+        // Keep every storage call bounded at 128 IDs in both trials. In the
+        // query-order trial charge copying and sorting to the caller's clock.
+        const ordered = if (self.query_order) try std.heap.page_allocator.dupe(Candidate, self.candidates) else null;
+        defer if (ordered) |rows| std.heap.page_allocator.free(rows);
+        if (ordered) |rows| std.mem.sort(Candidate, rows, {}, Candidate.less);
+        const candidates = ordered orelse self.candidates;
         var offset: usize = 0;
-        while (offset < self.candidates.len) {
-            const n = @min(self.candidates.len - offset, 128);
+        while (offset < candidates.len) {
+            const n = @min(candidates.len - offset, 128);
             var batch: [128]Candidate = undefined;
-            @memcpy(batch[0..n], self.candidates[offset..][0..n]);
-            std.mem.sort(Candidate, batch[0..n], {}, Candidate.less);
+            @memcpy(batch[0..n], candidates[offset..][0..n]);
+            if (!self.query_order) std.mem.sort(Candidate, batch[0..n], {}, Candidate.less);
             var ids: [128]u64 = undefined;
             for (batch[0..n], ids[0..n]) |row, *id| id.* = row.id;
             var values: [128]?[]const u8 = undefined;
@@ -129,9 +136,11 @@ pub fn main(init: std.process.Init) !void {
     for (queries[0..count]) |rows| if (rows.len == 0) return error.EmptyQuery;
     const file = try std.Io.Dir.cwd().openFile(io, args[1], .{});
     defer file.close(io);
-    if (std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED) != 0) return error.EvictionFailed;
     const map = try std.posix.mmap(null, @intCast(try file.length(io)), .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0);
     defer std.posix.munmap(map);
+    const pages = try @import("bench_io").evictMappedFile(alloc, file, map);
+    const query_order = @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_METADATA_QUERY_ORDER");
+    std.debug.print("metadata_order query_wide={} nonresident_pages={d}\n", .{ query_order, pages });
     try std.posix.madvise(map.ptr, map.len, std.posix.MADV.RANDOM);
     const start = now();
     var segment = try vi.posting_segment.VerifiedReader.initFromReader(alloc, try vi.posting_segment.Reader.initWithMappedChecksums(map, true));
@@ -151,7 +160,7 @@ pub fn main(init: std.process.Init) !void {
             for (threads[0..started]) |t| t.join();
         }
         for (queries[0..count], 0..) |rows, i| {
-            workers[i] = .{ .candidates = rows, .directory = &dir };
+            workers[i] = .{ .candidates = rows, .directory = &dir, .query_order = query_order };
             threads[i] = try std.Thread.spawn(.{}, Worker.run, .{ &workers[i], io, &gate, &ready });
             started += 1;
         }

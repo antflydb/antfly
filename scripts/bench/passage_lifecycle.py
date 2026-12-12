@@ -15,13 +15,95 @@
 
 """Observe a stable serving row and a separately acknowledged replacement row."""
 
+import hashlib
 import json
 import math
+import random
+import re
+import struct
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from http.client import HTTPException
 from urllib.error import HTTPError
+
+
+def bounded_supplied_batches(template, seed, *, batch_count=32, batch_size=32):
+    """Return the final marker and reproducible supplied-vector batches before timing."""
+    dims = len(template["vec"])
+    if min(batch_count, batch_size, dims) < 1:
+        raise ValueError("requires positive batch and vector dimensions")
+    rng = random.Random(seed)
+    pack = struct.Struct(f"<{dims}f")
+
+    def unit_vector():
+        raw = [rng.uniform(-1, 1) for _ in range(dims)]
+        norm = math.sqrt(sum(x * x for x in raw))
+        return [x / norm for x in raw]
+
+    # Stable IDs let the existing primary-document preflight detect reuse of
+    # a completed trial even when its runner generates a fresh receipt name.
+    marker = unit_vector()
+    attrs = {k: v for k, v in template.items() if k not in ("id", "vec", "_embeddings")}
+    batches = []
+    seen = set()
+    for batch in range(batch_count):
+        inserts = {}
+        for i in range(batch_size):
+            last = batch + 1 == batch_count and i + 1 == batch_size
+            vector = marker if last else unit_vector()
+            fingerprint = hashlib.sha256(pack.pack(*vector)).hexdigest()
+            if fingerprint in seen:
+                raise ValueError("duplicate supplied vector in bounded workload")
+            seen.add(fingerprint)
+            page = f"bounded-{fingerprint}#page=1"
+            ident = hashlib.sha256((attrs["tenant"] + "\0" + page).encode()).hexdigest()
+            doc = dict(attrs, page=page)
+            inserts[ident] = dict(doc, _embeddings={"vec": vector})
+            if last:
+                marker_row = dict(doc, id=ident, vec=vector)
+        batches.append(inserts)
+    return marker_row, batches
+
+
+def write_bounded_plan(path, batches):
+    """Save the ordered HTTP batch inputs for the standalone Zig fixture."""
+    if len(batches) != 32 or any(len(batch) != 32 for batch in batches):
+        raise ValueError("the bounded workload requires 32 batches of 32")
+    with path.open("x", encoding="utf-8") as f:
+        json.dump(
+            [
+                {
+                    "key": key,
+                    "value": json.dumps(doc, separators=(",", ":"), allow_nan=False),
+                }
+                for batch in batches
+                for key, doc in batch.items()
+            ],
+            f,
+            separators=(",", ":"),
+        )
+
+
+def reported_error_tokens(message):
+    # The public receipt may leave the machine. Keep only recognized server
+    # diagnostics, never document contents, raw error bodies or headers.
+    if isinstance(message, dict):
+        message = json.dumps(
+            [message.get(k) for k in ("code", "error", "errors", "message")]
+        )
+    if not isinstance(message, str):
+        return []
+    return sorted(
+        set(
+            re.findall(
+                r"\b(?:StorageReadTemporarilyUnavailable|ResourceBudgetExceeded|DeadlineExceeded|"
+                r"StorageDescriptorPressure|storage_descriptor_pressure|storage_read_temporarily_unavailable)\b",
+                message,
+            )
+        )
+    )
 
 
 def observe(query, expected, *, targeted):
@@ -41,6 +123,7 @@ def observe(query, expected, *, targeted):
         result["http_status"] = http
         result["query_status"] = reply["status"]
         if http != 200 or reply["status"] != 200:
+            result["reported_error_tokens"] = reported_error_tokens(reply)
             result["match"] = False
             result["duration_s"] = time.monotonic() - begin
             return result
@@ -64,7 +147,17 @@ def observe(query, expected, *, targeted):
             result["projection_match"] = source.get("page") == expected["page"]
     except Exception as exc:
         if isinstance(exc, HTTPError):
-            exc.close()
+            try:
+                body = exc.read(8192).decode("utf-8", errors="replace")
+                try:
+                    message = json.loads(body)
+                except ValueError:
+                    message = body
+                result["reported_error_tokens"] = reported_error_tokens(message)
+            except (HTTPException, OSError):
+                result["reported_error_tokens"] = []
+            finally:
+                exc.close()
         result["error_type"] = type(exc).__name__
         result["http_status"] = getattr(
             exc, "status", getattr(exc, "code", result["http_status"])
@@ -382,7 +475,8 @@ def qualify(
             deadline=ack + timeout,
             before_write_target=before_write_target,
         )
-    skipped = overlapping = sequence_samples = 0
+    skipped = overlapping = completed_during_write = sequence_samples = 0
+    replacement_errors = {"targeted": 0, "broad": 0, "status": 0}
     scheduled_events = []
     ack_s = ack - probes.start
     with probes.path.open() as events:
@@ -390,12 +484,41 @@ def qualify(
             kind = event["probe"]
             if kind == "replacement_sequence" and "applied" in event:
                 sequence_samples += 1
+            if kind in ("replacement_broad", "replacement_targeted"):
+                # A missing marker is expected until replay catches up. Once
+                # returned, it must be unique and have the acknowledged contents.
+                # An ID-filtered query may never return a different row.
+                invalid_hit = (
+                    event["hits"]
+                    and kind == "replacement_targeted"
+                    and not event["match"]
+                ) or (
+                    event["rank"] is not None
+                    and (not event["id_match"] or not event["projection_match"])
+                )
+                if (
+                    invalid_hit
+                    or "error_type" in event
+                    or event["http_status"] != 200
+                    or event["query_status"] != 200
+                ):
+                    replacement_errors[kind.removeprefix("replacement_")] += 1
+                if "status_error" in event:
+                    replacement_errors["status"] += 1
+            elif kind == "replacement_sequence" and "error_type" in event:
+                replacement_errors["status"] += 1
             if kind not in ("active", "active_skipped"):
                 continue
             if kind == "active_skipped":
                 skipped += 1
             elif event["began_s"] <= ack_s and event["ended_s"] >= dispatch:
                 overlapping += 1
+                if (
+                    event["match"]
+                    and dispatch <= event["began_s"]
+                    and event["ended_s"] <= ack_s
+                ):
+                    completed_during_write += 1
             if (
                 probes.scheduled
                 and dispatch <= event["scheduled_s"] <= freshness["seconds"]
@@ -417,13 +540,18 @@ def qualify(
                 [e for e in scheduled_events if e["scheduled_s"] > ack_s]
             ),
             scheduled_replacement_window=serving_window(scheduled_events),
-            freshness_passed=all(
-                t is not None and t <= limit for t, limit in milestones
-            ),
+            freshness_passed=freshness["scope_violations"] == 0
+            and not any(replacement_errors.values())
+            and all(t is not None and t <= limit for t, limit in milestones),
             first_caught_up_s=freshness["first_caught_up_s"],
             active_skipped=skipped,
         )
+        # A query may overlap the write interval yet remain blocked until ACK.
+        # The scheduled trial must actually serve a verified read in that window.
+        schedule["scheduled_write_window"]["passed"] &= completed_during_write > 0
     return dict(
+        active_verified_reads_during_write=completed_during_write,
+        replacement_errors=replacement_errors,
         active_reads_overlapping_write=overlapping,
         active_verified=probes.active_ok > 0
         and probes.active_failed == 0
@@ -451,6 +579,7 @@ def run_http(
     writer_auth,
     timeout=120,
     write_schedule=None,
+    preflight_absent_ids=(),
     scheduled=False,
 ):
     """Run one write on a disposable replacement table. Auth values are full headers."""
@@ -501,14 +630,15 @@ def run_http(
         )
     table = "/tables/" + quote(b, safe="")
     # A zero-hit vector query alone cannot detect an existing, unindexed document.
-    try:
-        request(table + "/documents/" + quote(row["id"], safe=""), writer_auth)
-    except HTTPError as e:
-        with e:
-            if e.code != 404:
-                raise
-    else:
-        raise ValueError("replacement document already exists")
+    for ident in dict.fromkeys((row["id"], *preflight_absent_ids)):
+        try:
+            request(table + "/documents/" + quote(ident, safe=""), writer_auth)
+        except HTTPError as e:
+            with e:
+                if e.code != 404:
+                    raise
+        else:
+            raise ValueError("replacement document already exists")
 
     def write():
         doc = {k: v for k, v in row.items() if k not in ("id", "vec")}
@@ -577,6 +707,7 @@ if __name__ == "__main__":
                 and result["freshness_passed"]
             )
         )
+        or any(result["replacement_errors"].values())
         or not result["active_verified"]
         or not result["active_reads_overlapping_write"]
         or not result["sequence_samples"]

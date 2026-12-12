@@ -28,3 +28,63 @@ pub fn enabledOverride(name: [*:0]const u8) ?bool {
     const value = std.c.getenv(name) orelse return null;
     return std.mem.eql(u8, std.mem.span(value), "1");
 }
+
+// The fixture configures these before opening its read-only DB. Production
+// builds fold the selectors away and retain their usual point-read advice.
+pub const FrozenMappingAdvice = struct {
+    pub const Family = enum { posting, vector };
+    const Mode = enum { control, posting, vector, both };
+    var mode: Mode = .control;
+    var counts: [2]std.atomic.Value(usize) = .{ .init(0), .init(0) };
+
+    pub fn configure(value: []const u8) !void {
+        mode = std.meta.stringToEnum(Mode, value) orelse return error.InvalidMappingAdvice;
+        for (&counts) |*count| count.store(0, .monotonic);
+    }
+
+    pub fn normal(family: Family) bool {
+        if (comptime !@import("builtin").is_test or @import("builtin").os.tag != .linux) return false;
+        return mode == .both or (family == .posting and mode == .posting) or (family == .vector and mode == .vector);
+    }
+
+    pub fn apply(bytes: []align(std.heap.page_size_min) u8, family: Family) !void {
+        try std.posix.madvise(bytes.ptr, bytes.len, std.posix.MADV.NORMAL);
+        _ = counts[@backingInt(family)].fetchAdd(1, .monotonic);
+    }
+
+    pub fn verify() !void {
+        for ([_]Family{ .posting, .vector }) |family| {
+            const count = counts[@backingInt(family)].load(.monotonic);
+            std.debug.print("passage_mapping_advice family={s} normal_calls={d}\n", .{ @tagName(family), count });
+            if (normal(family) != (count != 0)) return error.MappingAdviceNotExercised;
+        }
+    }
+};
+
+/// A diagnostic for an immutable file mapping. Charge faults to index open.
+pub fn primeFrozenDirectory(data: []const u8) !void {
+    if (data.len > 32 * 1024 * 1024) return error.FrozenDirectoryExceedsBudget;
+    if (data.len == 0) return;
+    const page = std.heap.pageSize();
+    const start = @intFromPtr(data.ptr);
+    const end = start + data.len;
+    var offset = std.mem.alignBackward(usize, start, page);
+    while (offset < end) {
+        const length = @min(end - offset, 512 * 1024);
+        try std.posix.madvise(@ptrFromInt(offset), length, std.posix.MADV.WILLNEED);
+        var step: usize = 0;
+        while (step < length) : (step += page) {
+            const ptr: *const volatile u8 = @ptrFromInt(@max(offset + step, start));
+            std.mem.doNotOptimizeAway(ptr.*);
+        }
+        offset += length;
+    }
+}
+
+test "frozen directory prime accepts unaligned endpoints across windows" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const bytes = try std.posix.mmap(null, 1024 * 1024, .{ .READ = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(bytes);
+    try primeFrozenDirectory(bytes[17 .. bytes.len - 73]);
+    try primeFrozenDirectory(bytes[0..0]);
+}

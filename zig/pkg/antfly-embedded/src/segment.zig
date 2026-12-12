@@ -79,8 +79,9 @@ const stored_fields_v4_doc_entry_size: usize = 24;
 ///   [magic: 4 bytes]            4
 const footer_size: usize = 8 + 8 + 8 + 8 + 8 + 4 + 4 + 4 + 4; // 56 bytes
 const integrity_unverified: u8 = 0;
-const integrity_valid: u8 = 1;
-const integrity_invalid: u8 = 2;
+const SectionChecksum = @import("common/section_checksum.zig").SectionChecksum;
+const integrity_valid = SectionChecksum.valid;
+const integrity_invalid = SectionChecksum.invalid;
 
 pub const SectionType = enum(u16) {
     inverted_text = 0,
@@ -181,13 +182,15 @@ const NumericRangeDirectory = struct {
         alloc.destroy(self);
     }
 
-    fn load(self: *NumericRangeDirectory, reader: *const SegmentReader) ![]const NumericRangeWitness {
+    fn load(self: *NumericRangeDirectory, reader: *const SegmentReader, validation: ?@import("coverage_validation.zig").CoverageValidation) ![]const NumericRangeWitness {
         switch (self.state.load(.acquire)) {
             .ready => return self.records,
             .invalid => return error.InvalidSegment,
             .unloaded => {},
         }
-        if (!self.lock.tryLock()) return error.StorageReadTemporarilyUnavailable;
+        if (validation) |active| {
+            try active.acquireProof(&self.lock);
+        } else if (!self.lock.tryLock()) return error.StorageReadTemporarilyUnavailable;
         defer self.lock.unlock();
         switch (self.state.load(.acquire)) {
             .ready => return self.records,
@@ -963,7 +966,37 @@ fn findSegmentField(comptime Field: type, fields: []Field, sorted: bool, name: [
     return null;
 }
 
+// The checksum gate hashes the entire section once. Only its winning reader
+// hints, only for an actual local mapping, and only for bytes it must visit.
+// Reuse the same nonblocking page budget as native postings.
+pub const MappedSectionCrc = struct {
+    pub var issued = std.atomic.Value(usize).init(0);
+
+    pub fn hash(bytes: []const u8) u32 {
+        return hashWindows(bytes, true);
+    }
+
+    fn hashWindows(bytes: []const u8, comptime mapped: bool) u32 {
+        const hints = @import("antfly_vectorindex").mapped_checksum_read;
+        var crc = Crc32.init();
+        var rest = bytes;
+        while (rest.len > 0) {
+            const prefix = @intFromPtr(rest.ptr) % std.heap.pageSize();
+            const length = @min(rest.len, @max(std.heap.pageSize(), hints.max_advice_bytes) - prefix);
+            const part = rest[0..length];
+            var hint: hints.Hint = if (mapped) hints.advise(part) else .{};
+            defer hint.release();
+            if (@import("builtin").is_test and hint.bytes > 0) _ = issued.fetchAdd(1, .monotonic);
+            crc.update(part);
+            rest = rest[length..];
+        }
+        return crc.final();
+    }
+};
+
 pub const SegmentReader = struct {
+    mapped_pages: ?*integrity.PagedSource = null,
+    mapped_crc_hints: bool = false,
     postings_loader: ?PostingsLoader = null,
     alloc: Allocator,
     data: []const u8,
@@ -1086,6 +1119,7 @@ pub const SegmentReader = struct {
         typed_navigation: ?*typed_dv.RangeTypedDocValuesReader = null,
         checksum: u32 = 0,
         validation: std.atomic.Value(u8) = .init(integrity_valid),
+        checksum_gate: SectionChecksum = .{},
     };
 
     /// Structural metadata authenticated by an enclosing immutable manifest.
@@ -1329,6 +1363,7 @@ pub const SegmentReader = struct {
     pub fn nativeNavigationBytes(self: *const SegmentReader) usize {
         const witness_bytes = if (self.borrowed_numeric_range_directory) 0 else if (self.numeric_range_directory) |directory| directory.retainedBytes() else 0;
         const native = self.native orelse {
+            if (self.mapped_pages) |pages| return witness_bytes + @sizeOf(integrity.PagedSource) + pages.validations.len * @sizeOf(std.atomic.Value(u8));
             if (self.deferred == null) return witness_bytes;
             var bytes: usize = witness_bytes + self.fields.len * @sizeOf(FieldInfo);
             for (self.fields) |field| bytes += field.name.len + field.sections.len * @sizeOf(SectionInfo);
@@ -1372,7 +1407,7 @@ pub const SegmentReader = struct {
         }
         const info = findSegmentField(FieldInfo, self.fields, self.fields_sorted, field) orelse return false;
         for (info.sections) |*section| if (section.section_type == .typed_doc_values) {
-            return section.validation.load(.acquire) == integrity_valid;
+            return self.mapped_pages != null or section.validation.load(.acquire) == integrity_valid;
         };
         return false;
     }
@@ -1391,10 +1426,24 @@ pub const SegmentReader = struct {
             navigation.reader.owned_offsets = navigation.offsets;
             return navigation.reader;
         }
+        if (try self.pageView(field, .typed_doc_values)) |view| {
+            var navigation = try typed_dv.RangeTypedDocValuesReader.init(allocator, view, std.math.maxInt(usize), std.math.maxInt(usize));
+            navigation.reader.owned_offsets = navigation.offsets;
+            return navigation.reader;
+        }
         return try typed_dv.TypedDocValuesReader.init(allocator, (try self.getSection(field, .typed_doc_values)) orelse return null);
     }
 
     pub fn init(alloc: Allocator, data: []const u8) !SegmentReader {
+        return initContiguous(alloc, data, null);
+    }
+
+    /// The physical segment owns this mapping for the entire reader lifetime.
+    pub fn initMapped(alloc: Allocator, data: []const u8) !SegmentReader {
+        return initContiguous(alloc, data, true);
+    }
+
+    fn initContiguous(alloc: Allocator, data: []const u8, page_advice: ?bool) !SegmentReader {
         if (data.len < footer_size) return error.InvalidSegment;
 
         // Validate the compact structural envelope before trusting any offsets.
@@ -1471,9 +1520,15 @@ pub const SegmentReader = struct {
 
         // Parse sections index (big-endian)
         var pos = index_offset;
+        var pages: ?*integrity.PagedSource = null;
+        errdefer if (pages) |owned| owned.deinit();
         var payload_end = index_offset;
         if (ver == segment_version) {
             const directory = try integrity.Directory.read(.{ .contiguous = data }, index_offset);
+            if (page_advice) |mapped| {
+                pages = try integrity.PagedSource.init(alloc, .{ .contiguous = data }, directory);
+                pages.?.mapped = mapped;
+            }
             payload_end = @intCast(directory.offset);
             if (payload_end < stored_start + stored_len) return error.InvalidSegment;
             if (footer_start - pos < integrity.descriptor_size) return error.InvalidSegment;
@@ -1545,6 +1600,7 @@ pub const SegmentReader = struct {
         return (SegmentReader{
             .alloc = alloc,
             .data = data,
+            .mapped_pages = pages,
             .stored_offset = stored_offset,
             .stored_length = stored_length,
             .stored_metadata_length = stored_metadata_length,
@@ -1559,6 +1615,7 @@ pub const SegmentReader = struct {
     }
 
     pub fn deinit(self: *SegmentReader) void {
+        if (self.mapped_pages) |pages| pages.deinit();
         if (!self.borrowed_numeric_range_directory) if (self.numeric_range_directory) |directory| directory.deinit();
         if (self.native) |native| {
             if (!native.borrowed_navigation) {
@@ -1594,6 +1651,34 @@ pub const SegmentReader = struct {
         if (self.stored_block_validations) |validations| self.alloc.free(validations);
     }
 
+    /// Only scoped consumers may receive this range capability. Returning a
+    /// raw slice still requires verification of the complete section.
+    fn pageView(self: *const SegmentReader, field_name: []const u8, kind: SectionType) !?@import("segment_source.zig").View {
+        const pages = self.mapped_pages orelse return null;
+        const field = findSegmentField(FieldInfo, self.fields, self.fields_sorted, field_name) orelse return null;
+        for (field.sections) |*section| {
+            if (section.section_type != kind or section.length == 0) continue;
+            if (section.validation.load(.acquire) == integrity_invalid) return error.CrcMismatch;
+            return try @import("segment_source.zig").View.init(pages.source(), section.offset, section.length);
+        }
+        return null;
+    }
+
+    /// Explicit v5 validation uses fresh metadata and bypasses successful
+    /// query-time validations. Never mark an entire section valid from a seek.
+    pub fn checkMappedIntegrity(self: *const SegmentReader, alloc: Allocator) !void {
+        const pages = self.mapped_pages orelse return error.MissingPageDirectory;
+        var fresh = try initContiguous(alloc, self.data, pages.mapped);
+        defer fresh.deinit();
+        const scan = fresh.mapped_pages orelse return error.MissingPageDirectory;
+        const checked = scan.source();
+        var byte: [1]u8 = undefined;
+        for (0..scan.validations.len) |i| try checked.readInto(i * integrity.page_size, &byte);
+        for (fresh.fields) |field| for (field.sections) |section| {
+            _ = try fresh.getSection(field.name, section.section_type);
+        };
+    }
+
     /// Get section data for a field by name and type.
     pub fn getSection(self: *const SegmentReader, field_name: []const u8, section_type: SectionType) !?[]const u8 {
         if (self.native) |native| {
@@ -1626,17 +1711,10 @@ pub const SegmentReader = struct {
                     // before admission. A whole-section CRC would read all
                     // postings and defeat selective access.
                     if (section_type == .inverted_text and self.postings_loader != null) return bytes;
-                    const validation = @constCast(&section.validation);
-                    switch (validation.load(.acquire)) {
-                        integrity_valid => return bytes,
-                        integrity_invalid => return error.CrcMismatch,
-                        else => {},
-                    }
-                    if (Crc32.hash(bytes) != section.checksum) {
-                        validation.store(integrity_invalid, .release);
-                        return error.CrcMismatch;
-                    }
-                    validation.store(integrity_valid, .release);
+                    if (self.mapped_crc_hints)
+                        try section.checksum_gate.verify(&section.validation, MappedSectionCrc, bytes, section.checksum)
+                    else
+                        try section.checksum_gate.verify(&section.validation, Crc32, bytes, section.checksum);
                     return bytes;
                 }
             }
@@ -1872,6 +1950,10 @@ pub const SegmentReader = struct {
 
     pub fn invertedIndexScopedWithOptions(self: *const SegmentReader, allocator: Allocator, field_name: []const u8, options: inverted.ScopedInvertedIndexReader.Options) !?inverted.ScopedInvertedIndexReader {
         if (self.native) |native| return native.range.invertedIndexScoped(allocator, field_name, options);
+        if (self.postings_loader == null) {
+            if (try self.pageView(field_name, .inverted_text)) |view|
+                return try inverted.ScopedInvertedIndexReader.initRanges(allocator, view, options);
+        }
         const data = (try self.getSection(field_name, .inverted_text)) orelse return null;
         var scoped = try inverted.ScopedInvertedIndexReader.initContiguous(allocator, data);
         if (self.postings_loader) |loader| {
@@ -2434,6 +2516,14 @@ pub const SegmentReader = struct {
             const ordinal = std.mem.readInt(u32, &bytes, .big);
             return if (ordinal == 0) null else ordinal;
         }
+        if (self.mapped_pages != null) {
+            const reader = try OrdinalReader.init(self);
+            if (doc_idx >= reader.count) return null;
+            var bytes: [4]u8 = undefined;
+            try reader.view.?.readInto(5 + @as(u64, doc_idx) * 4, &bytes);
+            const ordinal = std.mem.readInt(u32, &bytes, .big);
+            return if (ordinal == 0) null else ordinal;
+        }
         const section = (try self.getSection(doc_ordinals_field, .doc_ordinals)) orelse return null;
         return try decodeDocOrdinal(section, doc_idx);
     }
@@ -2456,12 +2546,18 @@ pub const SegmentReader = struct {
     fn numericRangeWitnesses(self: *const SegmentReader) ![]const NumericRangeWitness {
         if (self.deferred != null) return &.{};
         const directory = self.numeric_range_directory orelse return &.{};
-        return directory.load(self);
+        return directory.load(self, null);
     }
 
     /// A producer witness for an exact, source-backed numeric field.
     pub fn numericRangeCoverage(self: *const SegmentReader, field: []const u8) !?NumericRangeCoverage {
-        const witnesses = try self.numericRangeWitnesses();
+        return self.numericRangeCoverageWithValidation(field, null);
+    }
+
+    pub fn numericRangeCoverageWithValidation(self: *const SegmentReader, field: []const u8, validation: ?@import("coverage_validation.zig").CoverageValidation) !?NumericRangeCoverage {
+        if (self.deferred != null) return null;
+        const directory = self.numeric_range_directory orelse return null;
+        const witnesses = try directory.load(self, validation);
         var low: usize = 0;
         var high = witnesses.len;
         while (low < high) {
@@ -6471,6 +6567,7 @@ const OrdinalReader = struct {
             const section = (try native.range.sectionView(doc_ordinals_field, .doc_ordinals)) orelse return .{};
             break :blk try View.init(native.metadata_cache.?.borrowedSource(), section.offset, section.length);
         } else blk: {
+            if (try reader.pageView(doc_ordinals_field, .doc_ordinals)) |view| break :blk view;
             const bytes = (try reader.getSection(doc_ordinals_field, .doc_ordinals)) orelse return .{};
             break :blk try View.init(.{ .contiguous = bytes }, 0, bytes.len);
         };
@@ -13562,4 +13659,117 @@ test "optional numeric range directory is reused across bound readers and metada
     try std.testing.expectEqual(NumericRangeCoverage.empty, (try result.numericRangeCoverage("rank")).?);
     try std.testing.expectEqual(NumericRangeCoverage.empty, (try result.numericRangeCoverage("score")).?);
     try std.testing.expectEqual(@as(u16, 1), result.num_fields);
+}
+
+test "mapped text CRC windows match whole section at unaligned boundaries" {
+    const alloc = std.testing.allocator;
+    const data = try alloc.alloc(u8, 600 * 1024);
+    defer alloc.free(data);
+    var prng = std.Random.DefaultPrng.init(17);
+    prng.random().bytes(data);
+    for ([_]usize{ 0, 1, 4095, 262143, 262144, 262145, data.len - 17 }) |length| {
+        const part = data[17..][0..length];
+        try std.testing.expectEqual(Crc32.hash(part), MappedSectionCrc.hashWindows(part, false));
+    }
+}
+
+test "mapped v5 ordinal seeks validate touched pages and full scrub finds distant corruption" {
+    const a = std.testing.allocator;
+    const n = 3 * integrity.page_size / 4;
+    var writer = SegmentWriter.init(a);
+    defer writer.deinit();
+    const ordinals = try a.alloc(u32, n);
+    defer a.free(ordinals);
+    for (ordinals, 0..) |*o, i| {
+        try writer.addUnstoredDoc();
+        o.* = @intCast(i + 1);
+    }
+    // Suppress the independent inverse so the last forward entry reaches
+    // the partial final page.
+    ordinals[1] = 0;
+    try writer.addDocOrdinals(ordinals);
+    const data = try writer.build();
+    defer a.free(data);
+    var control = try SegmentReader.init(a, data);
+    defer control.deinit();
+    const field = findSegmentField(SegmentReader.FieldInfo, control.fields, control.fields_sorted, doc_ordinals_field).?;
+    const last: usize = @intCast(field.sections[0].offset + field.sections[0].length - 1);
+    data[last] ^= 1;
+    try std.testing.expectError(error.CrcMismatch, control.docOrdinal(0));
+    {
+        var reader = try SegmentReader.initContiguous(a, data, false);
+        defer reader.deinit();
+        try std.testing.expectEqual(@as(?u32, 1), try reader.docOrdinal(0));
+        var cursor = try DocOrdinalCursor.init(&reader);
+        try std.testing.expectEqual(@as(?u32, null), try cursor.get(1));
+        const pages = reader.mapped_pages.?;
+        try std.testing.expectEqual(integrity_unverified, pages.validations[last / integrity.page_size].load(.acquire));
+        try std.testing.expectError(error.CrcMismatch, reader.checkMappedIntegrity(a));
+        try std.testing.expectError(error.CrcMismatch, cursor.get(n - 1));
+        try std.testing.expectError(error.CrcMismatch, reader.docOrdinal(n - 1));
+        try std.testing.expectError(error.CrcMismatch, reader.getSection(doc_ordinals_field, .doc_ordinals));
+        try std.testing.expectError(error.CrcMismatch, reader.docOrdinal(0));
+    }
+    data[last] ^= 1;
+    var clean = try SegmentReader.initContiguous(a, data, false);
+    defer clean.deinit();
+    try clean.checkMappedIntegrity(a);
+    try std.testing.expectEqual(@as(?u32, n), try clean.docOrdinal(n - 1));
+}
+
+test "mapped v5 scoped text and typed readers fail closed on damaged pages and v4 retains full CRC" {
+    const a = std.testing.allocator;
+    var column = typed_dv.TypedDocValuesWriter.init(a, .u64_val, 128);
+    defer column.deinit();
+    try column.add(0, .{ .u64_val = 42 });
+    const numbers = try column.build();
+    defer a.free(numbers);
+    var builder = inverted.InvertedIndexBuilder.init(a, .{});
+    defer builder.deinit();
+    try builder.addDocument(0, &.{.{ .term = "beacon", .freq = 1 }});
+    const payload = try builder.build();
+    defer a.free(payload);
+    var writer = SegmentWriter.init(a);
+    defer writer.deinit();
+    try writer.addUnstoredDoc();
+    try writer.addSection(try writer.addField("value"), .typed_doc_values, numbers);
+    const padding = try a.alloc(u8, integrity.page_size);
+    defer a.free(padding);
+    @memset(padding, 0);
+    try writer.addSection(try writer.addField("padding"), .vector, padding);
+    try writer.addSection(try writer.addField("body"), .inverted_text, payload);
+    const data = try writer.build();
+    defer a.free(data);
+    const legacy = try legacyV4Fixture(a, data);
+    defer a.free(legacy);
+    var clean = try SegmentReader.initContiguous(a, data, false);
+    defer clean.deinit();
+    const numeric = (try clean.pageView("value", .typed_doc_values)).?;
+    const posting = (try clean.pageView("body", .inverted_text)).?;
+    {
+        var values = (try clean.typedDocValuesScoped(a, "value")).?;
+        defer values.deinit();
+        try std.testing.expectEqual(@as(?u64, 42), try values.getU64(0));
+        var body = (try clean.invertedIndexScoped(a, "body")).?;
+        defer body.deinit();
+        try std.testing.expect((try body.lookup("beacon")) != null);
+    }
+    data[@intCast(posting.offset)] ^= 1;
+    {
+        var broken = try SegmentReader.initContiguous(a, data, false);
+        defer broken.deinit();
+        var values = (try broken.typedDocValuesScoped(a, "value")).?;
+        defer values.deinit();
+        try std.testing.expectEqual(@as(?u64, 42), try values.getU64(0));
+        try std.testing.expectError(error.CrcMismatch, broken.invertedIndexScoped(a, "body"));
+        try std.testing.expectError(error.CrcMismatch, clean.checkMappedIntegrity(a));
+    }
+    data[@intCast(posting.offset)] ^= 1;
+    for ([_][]u8{ data, legacy }, 0..) |bytes, i| {
+        bytes[@intCast(numeric.offset)] ^= 1;
+        var broken = try SegmentReader.initContiguous(a, bytes, false);
+        defer broken.deinit();
+        try std.testing.expectEqual(i == 0, broken.mapped_pages != null);
+        try std.testing.expectError(error.CrcMismatch, broken.typedDocValuesScoped(a, "value"));
+    }
 }

@@ -26,6 +26,8 @@ const proto = @import("antfly_vector").proto;
 const hbc_runtime = @import("hbc_runtime.zig");
 const subgroups = @import("posting_subgroups.zig");
 
+pub const ReadHint = @import("mapped_checksum_read.zig").Hint;
+
 const Allocator = std.mem.Allocator;
 const magic: [4]u8 = "AFQD".*;
 // V3 preserves omission of the unused L2 centroid-dot protobuf column. Search
@@ -1213,6 +1215,14 @@ pub const VerifiedReader = struct {
     projection_offsets: []usize,
     projection_verification: []std.atomic.Value(u8),
     mapped_checksum_reads: bool = false,
+    residency: if (@import("builtin").is_test) ?@import("passage_residency.zig").Budget else void = if (@import("builtin").is_test) null else {},
+    pending: []std.atomic.Mutex = &.{},
+    active: std.atomic.Value(u32) = .init(0),
+    epoch: std.atomic.Value(u32) = .init(0),
+    // Optional frozen-wave instrumentation. Never change production defaults.
+    benchmark_span: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
+    benchmark_groups: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
+    benchmark_hints: if (@import("builtin").is_test) WavePostingHints else void = if (@import("builtin").is_test) .{} else {},
 
     pub fn init(alloc: Allocator, data: []const u8) !VerifiedReader {
         const reader = try Reader.init(data);
@@ -1235,6 +1245,8 @@ pub const VerifiedReader = struct {
     }
 
     pub fn deinit(self: *VerifiedReader) void {
+        self.alloc.free(self.pending);
+        if (@import("builtin").is_test) if (self.residency) |*budget| budget.deinit(self.alloc);
         self.alloc.free(self.verification);
         self.alloc.free(self.projection_offsets);
         self.alloc.free(self.projection_verification);
@@ -1284,6 +1296,111 @@ pub const VerifiedReader = struct {
     /// corpus-sized query mmap while rewriting a generation.
     pub fn entryLocation(self: *const VerifiedReader, posting_id: u64) ?EntryLocation {
         const index = self.reader.findIndex(posting_id) orelse return null;
+        return self.locationAt(index);
+    }
+
+    // The owner enables planning once, before publication. Generation leases
+    // cover all claims and waiters. There is no cross-generation slot reuse.
+    pub fn enableOrderedReads(self: *VerifiedReader) !void {
+        if (!self.mapped_checksum_reads or self.pending.len != 0) return error.InvalidOrderedReadSetup;
+        if (self.reader.posting_count > max_slots) return error.OrderedDirectoryTooLarge;
+        self.pending = try self.alloc.alloc(std.atomic.Mutex, self.reader.posting_count);
+        @memset(self.pending, .unlocked);
+    }
+
+    const max_slots = 1 << 20;
+    pub const ordered_limit = 256 * 1024;
+    const workers = 4;
+    var buffers = std.atomic.Value(u32).init(0);
+    pub const ReadStats = struct { calls: usize = 0, bytes: usize = 0 };
+
+    fn notifyReaders(self: *VerifiedReader, io: std.Io) void {
+        _ = self.epoch.fetchAdd(1, .release);
+        io.futexWake(u32, &self.epoch.raw, std.math.maxInt(u32));
+    }
+
+    fn waitForReaders(self: *VerifiedReader, io: std.Io, observed: u32) !void {
+        // The request token can expire separately from the I/O task.
+        try io.futexWaitTimeout(u32, &self.epoch.raw, observed, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(10) } });
+    }
+
+    /// Consume a private bitmap of authenticated directory positions. A
+    /// positional read populates the kernel cache only. The mapped entry is
+    /// still authoritative, including its independent CRC and layout checks.
+    pub fn readOrdered(self: *VerifiedReader, alloc: Allocator, io: std.Io, selected: *std.DynamicBitSetUnmanaged, source: anytype) !ReadStats {
+        return self.readOrderedBounded(alloc, io, selected, source, ordered_limit);
+    }
+
+    pub fn readOrderedBounded(self: *VerifiedReader, alloc: Allocator, io: std.Io, selected: *std.DynamicBitSetUnmanaged, source: anytype, span_limit: usize) !ReadStats {
+        if (span_limit != ordered_limit and span_limit != 1024 * 1024) return error.InvalidOrderedReadSetup;
+        var stats: ReadStats = .{};
+        if (self.pending.len == 0 or selected.bit_length != self.pending.len) return error.InvalidOrderedReadSetup;
+        if (selected.count() < 2) return stats;
+        while (true) {
+            try source.check();
+            const observed = self.epoch.load(.acquire);
+            if (self.active.fetchAdd(1, .acq_rel) < workers) break;
+            _ = self.active.fetchSub(1, .release);
+            try self.waitForReaders(io, observed);
+        }
+        defer {
+            _ = self.active.fetchSub(1, .release);
+            self.notifyReaders(io);
+        }
+        // Other directories must not queue behind a busy generation.
+        defer _ = buffers.fetchSub(1, .release);
+        if (buffers.fetchAdd(1, .acq_rel) >= 8) return stats;
+        var buf: []u8 = &.{};
+        defer alloc.free(buf);
+        while (selected.findFirstSet() != null) {
+            try source.check();
+            const observed = self.epoch.load(.acquire);
+            var progress = false;
+            var pos: usize = 0;
+            while (pos < self.pending.len) {
+                const first = pos;
+                pos += 1;
+                if (!selected.isSet(first)) continue;
+                if (!self.canGroupColdEntry(first)) {
+                    selected.unset(first);
+                    progress = true;
+                    continue;
+                }
+                const loc = self.locationAt(first) orelse return error.InvalidQuantizedDirectory;
+                if (loc.len > span_limit) {
+                    selected.unset(first);
+                    progress = true;
+                    continue;
+                }
+                if (!self.pending[first].tryLock()) continue;
+                defer for (self.pending[first..pos]) |*claim| claim.unlock();
+                if (!self.needsVerificationAt(first)) continue;
+                var length = loc.len;
+                while (pos < self.pending.len and selected.isSet(pos) and self.canGroupColdEntry(pos)) {
+                    const next = self.locationAt(pos) orelse return error.InvalidQuantizedDirectory;
+                    if (next.offset != loc.offset + length or next.len > span_limit - length or !self.pending[pos].tryLock()) break;
+                    length += next.len;
+                    pos += 1;
+                }
+                try source.check();
+                if (buf.len == 0) buf = alloc.alloc(u8, span_limit) catch return stats;
+                try source.read(@intCast(loc.offset), buf[0..length]);
+                stats.calls += 1;
+                stats.bytes += length;
+                try source.check();
+                for (first..pos) |slot| {
+                    _ = try self.getAtWithAdvice(slot, self.reader.indexId(slot), true);
+                    selected.unset(slot);
+                }
+                progress = true;
+            }
+            // Publish a batch of completed slots only after dropping claims.
+            if (progress) self.notifyReaders(io) else try self.waitForReaders(io, observed);
+        }
+        return stats;
+    }
+
+    fn locationAt(self: *const VerifiedReader, index: usize) ?EntryLocation {
         const start = self.reader.indexOffset(index);
         const end = if (index + 1 < self.reader.posting_count)
             self.reader.indexOffset(index + 1)
@@ -1369,13 +1486,83 @@ pub const VerifiedReader = struct {
         return try self.getAt(index, posting_id);
     }
 
+    /// Scheduling hint for a pinned reader. getAt always checks the actual
+    /// verification state before returning a view.
+    pub fn needsVerificationAt(self: *const VerifiedReader, index: usize) bool {
+        return index < self.verification.len and self.verification[index].load(.acquire) == unknown;
+    }
+
+    pub fn canGroupColdEntry(self: *const VerifiedReader, index: usize) bool {
+        return self.mapped_checksum_reads and self.needsVerificationAt(index) and self.reader.projectionRange(index).len == 0;
+    }
+
+    const Span = @import("mapped_checksum_read.zig").AdjacentSpan;
+
+    /// Only group adjacent selected entries. An independently checksummed
+    /// projection plane must never become speculative I/O for a base scan.
+    pub fn planAdjacentSpan(self: *const VerifiedReader, selected: *std.DynamicBitSetUnmanaged, index: usize) Span {
+        if (index >= selected.bit_length or !selected.isSet(index)) return .{};
+        const span = self.adjacentWithin(index, index -| 255, @min(index +| 255, selected.bit_length - 1), selected);
+        selected.setRangeValue(.{ .start = index - span.before, .end = index + span.after + 1 }, false);
+        return span;
+    }
+
+    fn adjacentLimit(self: *const VerifiedReader) usize {
+        if (@import("builtin").is_test and self.benchmark_span != 0)
+            return @min(self.benchmark_span, @import("mapped_checksum_read.zig").max_advice_bytes);
+        return 128 * 1024;
+    }
+
+    fn adjacentWithin(self: *const VerifiedReader, index: usize, left: usize, right: usize, selected: ?*const std.DynamicBitSetUnmanaged) Span {
+        const cap = self.adjacentLimit();
+        const entry = self.reader.entryBytes(index) catch return .{};
+        var start = @intFromPtr(entry.ptr);
+        var end = start + entry.len;
+        var first = index;
+        var last = index;
+        while (first > left) {
+            if (selected) |bits| if (!bits.isSet(first - 1)) break;
+            const prev = self.reader.entryBytes(first - 1) catch break;
+            const addr = @intFromPtr(prev.ptr);
+            if (addr + prev.len != start or end - std.mem.alignBackward(usize, addr, std.heap.pageSize()) > cap) break;
+            start = addr;
+            first -= 1;
+        }
+        const aligned = std.mem.alignBackward(usize, start, std.heap.pageSize());
+        while (last < right) {
+            if (selected) |bits| if (!bits.isSet(last + 1)) break;
+            const next = self.reader.entryBytes(last + 1) catch break;
+            if (@intFromPtr(next.ptr) != end or end + next.len - aligned > cap) break;
+            end += next.len;
+            last += 1;
+        }
+        return .{ .before = @intCast(index - first), .after = @intCast(last - index) };
+    }
+
+    pub fn adviseAdjacent(self: *const VerifiedReader, index: usize, span: Span) @import("mapped_checksum_read.zig").Hint {
+        if ((span.before == 0 and span.after == 0) or !self.canGroupColdEntry(index) or span.before > index or
+            span.after >= self.reader.posting_count - index) return .{};
+        const first = self.reader.entryBytes(index - span.before) catch return .{};
+        const last = self.reader.entryBytes(index + span.after) catch return .{};
+        const start = @intFromPtr(first.ptr) - @intFromPtr(self.reader.data.ptr);
+        const end = @intFromPtr(last.ptr) - @intFromPtr(self.reader.data.ptr) + last.len;
+        if (start >= end or end - start > self.adjacentLimit()) return .{};
+        return @import("mapped_checksum_read.zig").advise(self.reader.data[start..end]);
+    }
+
     pub fn getAt(self: *VerifiedReader, index: usize, posting_id: u64) !View {
+        return self.getAtWithAdvice(index, posting_id, false);
+    }
+
+    /// An accepted adjacent hint already covers the whole leaf. Avoid
+    /// charging it twice while preserving identity, CRC and layout checks.
+    pub fn getAtWithAdvice(self: *VerifiedReader, index: usize, posting_id: u64, already_advised: bool) !View {
         if (index >= self.reader.posting_count or self.reader.indexId(index) != posting_id) return error.InvalidQuantizedDirectory;
         const state = self.verification[index].load(.acquire);
         if (state == corrupt) return error.QuantizedDirectoryChecksumMismatch;
         if (state == unknown) {
             const entry = try self.reader.entryBytes(index);
-            if (try self.reader.projectionRange(index).checksumForRead(entry, self.mapped_checksum_reads) != self.reader.indexChecksum(index)) {
+            if (try self.reader.projectionRange(index).checksumForRead(entry, self.mapped_checksum_reads and !already_advised) != self.reader.indexChecksum(index)) {
                 self.verification[index].store(corrupt, .release);
                 return error.QuantizedDirectoryChecksumMismatch;
             }
@@ -1387,9 +1574,108 @@ pub const VerifiedReader = struct {
             plane.verification = states;
         }
         if (state != valid) self.verification[index].store(valid, .release);
+        if (@import("builtin").is_test and state == valid) if (self.residency) |*budget| {
+            try budget.pin(index + 2, try self.reader.entryBytes(index));
+        };
         return view;
     }
 };
+
+/// Experimental scheduler for benchmarks sharing one pinned immutable reader.
+pub const WavePostingHints = struct {
+    first: ?*Registration = null,
+    mutex: std.Io.Mutex = .init,
+
+    pub const Registration = struct {
+        planner: *WavePostingHints,
+        next: ?*Registration,
+        remaining: std.DynamicBitSetUnmanaged,
+        alloc: Allocator,
+
+        pub fn retire(self: *Registration, io: std.Io) void {
+            const planner = self.planner;
+            planner.mutex.lockUncancelable(io);
+            var link = &planner.first;
+            while (link.* != self) link = &link.*.?.next;
+            link.* = self.next;
+            planner.mutex.unlock(io);
+            self.remaining.deinit(self.alloc);
+            self.alloc.destroy(self);
+        }
+    };
+
+    /// Own a copy of the caller's selections until completion or cancellation.
+    pub fn register(self: *@This(), alloc: Allocator, io: std.Io, selected: std.DynamicBitSetUnmanaged) !*Registration {
+        const registration = try alloc.create(Registration);
+        errdefer alloc.destroy(registration);
+        const remaining = try selected.clone(alloc);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        registration.* = .{ .planner = self, .next = self.first, .remaining = remaining, .alloc = alloc };
+        self.first = registration;
+        return registration;
+    }
+
+    fn wanted(self: *const @This(), i: usize) bool {
+        var cursor = self.first;
+        while (cursor) |item| : (cursor = item.next) {
+            if (item.remaining.isSet(i)) return true;
+        }
+        return false;
+    }
+
+    fn available(self: *const @This(), slot: usize, left_limit: usize, right_limit: usize) ?VerifiedReader.Span {
+        if (!self.wanted(slot)) return null;
+        var left = slot;
+        while (left > left_limit and self.wanted(left - 1)) left -= 1;
+        var right = slot;
+        while (right < right_limit and self.wanted(right + 1)) right += 1;
+        return .{ .before = @intCast(slot - left), .after = @intCast(right - slot) };
+    }
+
+    pub fn advise(self: *@This(), io: std.Io, reader: *const VerifiedReader, slot: usize) @import("mapped_checksum_read.zig").Hint {
+        if (!reader.canGroupColdEntry(slot)) return .{};
+        const bounds = bounds: {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            break :bounds self.available(slot, slot -| 255, @min(slot + 255, reader.reader.posting_count - 1)) orelse return .{};
+        };
+        // Directory navigation can itself fault. Inspect immutable entry offsets outside the lock.
+        const physical = reader.adjacentWithin(slot, slot - bounds.before, slot + bounds.after, null);
+        const claim = claim: {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            const span = self.available(slot, slot - physical.before, slot + physical.after) orelse return .{};
+            var cursor = self.first;
+            while (cursor) |item| : (cursor = item.next) {
+                item.remaining.setRangeValue(.{ .start = slot - span.before, .end = slot + span.after + 1 }, false);
+            }
+            break :claim span;
+        };
+        return reader.adviseAdjacent(slot, claim);
+    }
+};
+
+test "retiring overlapping posting selections removes only the departing caller" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var planner: WavePostingHints = .{};
+    var bits = try std.DynamicBitSetUnmanaged.initEmpty(alloc, 5);
+    defer bits.deinit(alloc);
+    bits.set(1);
+    bits.set(2);
+    const first = try planner.register(alloc, io, bits);
+    bits.unset(1);
+    bits.set(3);
+    const second = try planner.register(alloc, io, bits);
+    try std.testing.expectEqual(@as(u8, 1), planner.available(2, 0, 4).?.before);
+    first.retire(io);
+    const span = planner.available(2, 0, 4).?;
+    try std.testing.expectEqual(@as(u8, 0), span.before);
+    try std.testing.expectEqual(@as(u8, 1), span.after);
+    second.retire(io);
+    try std.testing.expect(planner.available(2, 0, 4) == null);
+}
 
 const TestingSink = struct {
     alloc: Allocator,
@@ -1679,6 +1965,10 @@ test "quantized directory co-locates bounded float16 leaf projections" {
 
     var reader = try VerifiedReader.init(alloc, encoded);
     defer reader.deinit();
+    reader.mapped_checksum_reads = true;
+    try std.testing.expect(reader.needsVerificationAt(0));
+    try std.testing.expect(!reader.canGroupColdEntry(0));
+    reader.mapped_checksum_reads = false;
     const view = (try reader.get(7)).?;
     const plane = view.projections orelse return error.TestExpectedProjectionPlane;
     try std.testing.expect(plane.validFor(2, 3));
@@ -1806,6 +2096,53 @@ test "quantized directory authenticates its compact index eagerly" {
     try std.testing.expectError(error.QuantizedDirectoryIndexChecksumMismatch, Reader.init(encoded));
 }
 
+test "adjacent posting hints preserve holes, verified rows, and checksum failures" {
+    const alloc = std.testing.allocator;
+    var writer = try Writer.init(alloc, 1, 0);
+    defer writer.deinit();
+    const set = proto.RaBitQuantizedVectorSet{
+        .centroid = @constCast(&[_]f32{1}),
+        .codes = .{ .count = 1, .width = 1, .data = @constCast(&[_]u64{1}) },
+        .code_counts = @constCast(&[_]u32{1}),
+        .centroid_distances = @constCast(&[_]f32{1}),
+        .quantized_dot_products = @constCast(&[_]f32{1}),
+        .centroid_dot_products = @constCast(&[_]f32{1}),
+    };
+    for (1..7) |id| try writer.append(id, &set);
+    const encoded = try writer.build();
+    defer alloc.free(encoded);
+    var reader = try VerifiedReader.init(alloc, encoded);
+    defer reader.deinit();
+    try std.testing.expect(!reader.canGroupColdEntry(0));
+    reader.mapped_checksum_reads = true;
+    var selected = try std.DynamicBitSetUnmanaged.initEmpty(alloc, 6);
+    defer selected.deinit(alloc);
+    for ([_]usize{ 0, 1, 2, 4, 5 }) |i| {
+        try std.testing.expect(reader.canGroupColdEntry(i));
+        selected.set(i);
+    }
+    const group = reader.planAdjacentSpan(&selected, 1);
+    try std.testing.expectEqual(@as(u8, 1), group.before);
+    try std.testing.expectEqual(@as(u8, 1), group.after);
+    try std.testing.expectEqual(@as(usize, 2), selected.count());
+    const last = reader.planAdjacentSpan(&selected, 4);
+    try std.testing.expectEqual(@as(u8, 0), last.before);
+    try std.testing.expectEqual(@as(u8, 1), last.after);
+    try std.testing.expectEqual(@as(usize, 0), selected.count());
+    // This test uses an owned buffer. Only the Linux mmap fixture issues advice.
+    reader.mapped_checksum_reads = false;
+    _ = try reader.getAt(1, 2);
+    reader.mapped_checksum_reads = true;
+    try std.testing.expect(!reader.canGroupColdEntry(1));
+    try std.testing.expect(reader.canGroupColdEntry(0));
+    reader.mapped_checksum_reads = false;
+    encoded[entry_alignment + entry_header_size] ^= 0x80;
+    // Advice only influences scheduling. A hit cannot certify an entry.
+    try std.testing.expectError(error.InvalidQuantizedDirectory, reader.getAtWithAdvice(0, 2, true));
+    try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, reader.getAtWithAdvice(0, 1, true));
+    try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, reader.getAt(0, 1));
+}
+
 test "quantized directory verifies posting payload lazily" {
     const alloc = std.testing.allocator;
     var writer = try Writer.init(alloc, 1, 0);
@@ -1849,6 +2186,45 @@ test "L2 append after directory materialization publishes a valid larger checkpo
     const reader = try Reader.init(encoded);
     const view = (try reader.get(7)).?;
     try std.testing.expectEqual(@as(usize, 3), view.centroid_distances.len);
+}
+
+test "adjacent posting hints pair selected 4-bit leaves within the page budget" {
+    const alloc = std.testing.allocator;
+    const dims = 768;
+    const n = 168;
+    var prng = std.Random.DefaultPrng.init(3);
+    const rand = prng.random();
+    const vectors = try alloc.alloc(f32, n * dims);
+    defer alloc.free(vectors);
+    for (vectors) |*v| v.* = rand.floatNorm(f32);
+    var q = try @import("antfly_vector").quantizer.RaBitQuantizer.init(alloc, dims, 42, .cosine);
+    defer q.deinit();
+    q.ex_bits = 4;
+    var set = try q.quantize(&@as([dims]f32, @splat(0.1)), vectors, n);
+    defer set.deinit(alloc);
+    try std.testing.expect(set.hasEx());
+    var member_ids: [n]u64 = undefined;
+    for (&member_ids, 0..) |*id, i| id.* = 100 + i;
+
+    var buffered = try Writer.init(alloc, dims, 2);
+    defer buffered.deinit();
+    for (1..6) |id| try buffered.appendWithMemberBytes(id, &set, std.mem.sliceAsBytes(&member_ids));
+    const encoded = try buffered.build();
+    defer alloc.free(encoded);
+    var reader = try VerifiedReader.init(alloc, encoded);
+    defer reader.deinit();
+    var selected = try std.DynamicBitSetUnmanaged.initFull(alloc, 5);
+    defer selected.deinit(alloc);
+    selected.unset(3);
+    // The original ceiling cannot cover two typical extended leaves.
+    try std.testing.expectEqual(@as(u8, 0), reader.planAdjacentSpan(&selected, 0).after);
+    selected.set(0);
+    reader.benchmark_span = 256 * 1024;
+    try std.testing.expectEqual(@as(u8, 1), reader.planAdjacentSpan(&selected, 0).after);
+    try std.testing.expectEqual(@as(usize, 2), selected.count());
+    try std.testing.expectEqual(@as(u8, 0), reader.planAdjacentSpan(&selected, 2).after);
+    try std.testing.expect(selected.isSet(4));
+    for (0..5) |i| try std.testing.expectEqual(@as(u32, 4), (try reader.getAt(i, i + 1)).ex_bits);
 }
 
 test "quantized directory carries extended RaBitQ columns through both writers" {
@@ -1910,4 +2286,157 @@ test "quantized directory carries extended RaBitQ columns through both writers" 
     defer w2.deinit();
     try std.testing.expectError(error.InvalidQuantizedDirectoryEntry, w2.append(9, &broken));
     broken.ex_factors.len += 2;
+}
+
+fn orderedTestSet() proto.RaBitQuantizedVectorSet {
+    return proto.RaBitQuantizedVectorSet{
+        .metric = .cosine,
+        .centroid = @constCast(&[_]f32{ 1, 2, 3 }),
+        .codes = .{ .count = 2, .width = 1, .data = @constCast(&[_]u64{ 7, 9 }) },
+        .code_counts = @constCast(&[_]u32{ 2, 3 }),
+        .centroid_distances = @constCast(&[_]f32{ 0.25, 0.5 }),
+        .quantized_dot_products = @constCast(&[_]f32{ 1.25, 1.5 }),
+        .centroid_dot_products = @constCast(&[_]f32{ 2.25, 2.5 }),
+        .centroid_norm = 3.5,
+    };
+}
+
+test "ordered posting reads widen contiguous spans without crossing a hole" {
+    const alloc = std.testing.allocator;
+    var writer = try Writer.init(alloc, 3, 2);
+    defer writer.deinit();
+    const set = orderedTestSet();
+    const total = 5000;
+    for (1..total + 1) |id| try writer.append(id, &set);
+    const encoded = try writer.build();
+    defer alloc.free(encoded);
+    const Source = struct {
+        dir: *VerifiedReader,
+        limit: usize,
+        largest: usize = 0,
+
+        pub fn check(_: *@This()) !void {}
+        pub fn read(self: *@This(), offset: usize, out: []u8) !void {
+            const hole = self.dir.locationAt(total / 2).?;
+            try std.testing.expect(out.len <= self.limit);
+            try std.testing.expect(offset + out.len <= hole.offset or offset >= hole.offset + hole.len);
+            self.largest = @max(self.largest, out.len);
+            @memcpy(out, self.dir.reader.data[offset..][0..out.len]);
+        }
+    };
+    var stats: [2]VerifiedReader.ReadStats = undefined;
+    for ([_]usize{ VerifiedReader.ordered_limit, 1024 * 1024 }, &stats) |limit, *result| {
+        var reader = try VerifiedReader.init(alloc, encoded);
+        defer reader.deinit();
+        reader.mapped_checksum_reads = true;
+        try reader.enableOrderedReads();
+        var bits = try std.DynamicBitSetUnmanaged.initFull(alloc, total);
+        defer bits.deinit(alloc);
+        bits.unset(total / 2);
+        var src = Source{ .dir = &reader, .limit = limit };
+        result.* = try reader.readOrderedBounded(alloc, std.testing.io, &bits, &src, limit);
+        try std.testing.expectEqual(@as(usize, 0), bits.count());
+        for (0..total) |n| try std.testing.expectEqual(n == total / 2, reader.needsVerificationAt(n));
+        if (limit > VerifiedReader.ordered_limit) try std.testing.expect(src.largest > VerifiedReader.ordered_limit);
+    }
+    try std.testing.expectEqual(stats[0].bytes, stats[1].bytes);
+    try std.testing.expect(stats[1].calls < stats[0].calls);
+}
+
+test "ordered posting reads coordinate eight callers and release claims on failure" {
+    const alloc = std.testing.allocator;
+    var writer = try Writer.init(alloc, 3, 2);
+    defer writer.deinit();
+    const set = orderedTestSet();
+    for (1..6) |id| try writer.append(id, &set);
+    const encoded = try writer.build();
+    defer alloc.free(encoded);
+    var reader = try VerifiedReader.init(alloc, encoded);
+    defer reader.deinit();
+    reader.mapped_checksum_reads = true;
+    try reader.enableOrderedReads();
+    const Source = struct {
+        dir: *VerifiedReader,
+        calls: std.atomic.Value(u32) = .init(0),
+        failed: std.atomic.Value(bool) = .init(false),
+        entered: std.atomic.Value(u32) = .init(0),
+        fault: enum { read_error, cancel, none } = .read_error,
+        release: std.Io.Event = .unset,
+
+        pub fn check(self: *@This()) !void {
+            if (self.fault == .cancel and self.calls.load(.acquire) > 0) return error.Cancelled;
+        }
+
+        pub fn read(self: *@This(), offset: usize, out: []u8) !void {
+            if (self.fault == .read_error) return error.InjectedReadError;
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            if (self.fault == .none) self.release.waitUncancelable(std.testing.io);
+            const hole = self.dir.locationAt(2).?;
+            if (out.len > VerifiedReader.ordered_limit or (offset < hole.offset + hole.len and offset + out.len > hole.offset)) return error.CrossedUnselectedSlot;
+            @memcpy(out, self.dir.reader.data[offset..][0..out.len]);
+        }
+
+        fn run(self: *@This(), selected: *std.DynamicBitSetUnmanaged) void {
+            _ = self.entered.fetchAdd(1, .release);
+            _ = self.dir.readOrdered(std.testing.allocator, std.testing.io, selected, self) catch {
+                self.failed.store(true, .release);
+                return;
+            };
+        }
+    };
+    var source = Source{ .dir = &reader };
+    var selected = try std.DynamicBitSetUnmanaged.initFull(alloc, 5);
+    defer selected.deinit(alloc);
+    selected.unset(2);
+    const io = std.testing.io;
+    try std.testing.expectError(error.InvalidOrderedReadSetup, reader.readOrderedBounded(alloc, io, &selected, &source, 0));
+    try std.testing.expectError(error.InvalidOrderedReadSetup, reader.readOrderedBounded(alloc, io, &selected, &source, 1024 * 1024 + 1));
+    try std.testing.expectError(error.InjectedReadError, reader.readOrderedBounded(alloc, io, &selected, &source, 1024 * 1024));
+    try std.testing.expectError(error.InjectedReadError, reader.readOrdered(alloc, io, &selected, &source));
+    source.fault = .cancel;
+    try std.testing.expectError(error.Cancelled, reader.readOrdered(alloc, io, &selected, &source));
+    try std.testing.expectEqual(@as(usize, 4), selected.count());
+    source.fault = .none;
+    source.calls.store(0, .release);
+    var bits: [8]std.DynamicBitSetUnmanaged = undefined;
+    var initialized: usize = 0;
+    defer for (bits[0..initialized]) |*b| b.deinit(alloc);
+    {
+        var threads: [8]std.Thread = undefined;
+        var started: usize = 0;
+        defer {
+            source.release.set(io);
+            for (threads[0..started]) |t| t.join();
+        }
+        for (&threads, &bits) |*t, *b| {
+            b.* = try selected.clone(alloc);
+            initialized += 1;
+            t.* = try std.Thread.spawn(.{}, Source.run, .{ &source, b });
+            started += 1;
+        }
+        while (source.entered.load(.acquire) < 8) std.atomic.spinLoopHint();
+    }
+    try std.testing.expect(!source.failed.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), source.calls.load(.acquire));
+    for (bits) |b| try std.testing.expectEqual(@as(usize, 0), b.count());
+    try std.testing.expect(reader.needsVerificationAt(2));
+    try std.testing.expectEqual(@as(usize, 0), (try reader.readOrdered(alloc, io, &selected, &source)).calls);
+    selected.set(2);
+    try std.testing.expectEqual(@as(usize, 0), (try reader.readOrdered(alloc, io, &selected, &source)).calls);
+    try std.testing.expect(reader.needsVerificationAt(2));
+
+    // Same slots, different generation. No claim or CRC state carries over.
+    var successor = try VerifiedReader.init(alloc, encoded);
+    defer successor.deinit();
+    successor.mapped_checksum_reads = true;
+    try successor.enableOrderedReads();
+    const off = successor.locationAt(1).?.offset;
+    encoded[off] ^= 1;
+    defer encoded[off] ^= 1;
+    selected.unset(2);
+    selected.set(0);
+    selected.set(1);
+    source.dir = &successor;
+    try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, successor.readOrdered(alloc, io, &selected, &source));
+    try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, successor.getAt(1, 2));
 }

@@ -4227,6 +4227,7 @@ pub const ProvisionedTableReadSource = struct {
     pub fn source(self: *ProvisionedTableReadSource) TableReadSource {
         return .{
             .ptr = self,
+            .opening_observer = if (self.local_read_source) |local| local.opening_observer else null,
             .strict_read_index_absence = if (self.local_read_source) |local| local.strict_read_index_absence else !control_only_storage_sources,
             .remote_statement_fences_safe = if (self.local_read_source) |local| local.remote_statement_fences_safe else false,
             .supports_sql_range_guards = true,
@@ -4411,7 +4412,11 @@ pub const ProvisionedTableReadSource = struct {
         const plan = planFanout(.query, self.io_impl, group_ids.len);
         if (!plan.parallel) {
             for (group_ids) |group_id| {
-                try prepareProvisionedGroupConsistency(self.read_safety_barrier, group_id, request, consistency, allow_stale_fallback);
+                prepareProvisionedGroupConsistency(self.read_safety_barrier, group_id, request, consistency, allow_stale_fallback) catch |err| {
+                    if (request == .lookup and @import("antfly_local_sources").storage_db_types.write_stall_trace.enabled())
+                        std.log.info("antfly_stall_point group={d} phase=routed_read_barrier consistency={s} err={s} at_ns={d}", .{ group_id, @tagName(consistency), @errorName(err), platform_time.monotonicNs() });
+                    return err;
+                };
             }
             return;
         }
@@ -7152,6 +7157,7 @@ pub const HostedProvisionedTableReadSource = struct {
     pub fn source(self: *HostedProvisionedTableReadSource) TableReadSource {
         return .{
             .ptr = self,
+            .opening_observer = if (self.local_read_source) |local| local.opening_observer else null,
             .supports_sql_range_guards = true,
             .strict_read_index_absence = if (self.local_read_source) |local| local.strict_read_index_absence else false,
             // Both alternatives have static lifetime. A runtime conditional
