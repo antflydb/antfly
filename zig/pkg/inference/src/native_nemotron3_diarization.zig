@@ -284,10 +284,11 @@ pub const Model = struct {
         };
     }
 
-    /// `ANTFLY_INFERENCE_PLAN=0` runs forwards on the backend directly.
+    /// Plans are opt-in (`ANTFLY_INFERENCE_PLAN=1`) until they pass parity
+    /// on Metal, CUDA and WebGPU; otherwise forwards run on the backend.
     fn planEnabled() bool {
-        const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN") orelse return true;
-        return !std.mem.eql(u8, value, "0");
+        const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN") orelse return false;
+        return std.mem.eql(u8, value, "1");
     }
 
     const Forward = struct {
@@ -637,6 +638,9 @@ test "diarization plan execution matches eager calls" {
     const a = std.testing.allocator;
     var model = try Model.load(a, null, model_dir, .native);
     defer model.deinit();
+    // Plans are opt-in; turn this model's on.
+    model.session.deinit();
+    model.session = plan_mod.Session.init(a, model.compute, true);
     const plan = model.session.plan orelse return error.TestUnexpectedResult;
 
     // Deterministic log-mel-like features; the comparison is plan against

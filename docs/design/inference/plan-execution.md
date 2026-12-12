@@ -102,13 +102,15 @@ and `arena_bytes`. The placement is not yet handed to a backend allocator.
 
 ## Users
 
+Plans are opt-in until they pass parity on Metal, CUDA and WebGPU hardware.
+
 `plan.Session` holds a model's plan and its retry rules: rerun once after
 `PlanDiverged`, turn the plan off for good after `PlanUnsupportedOp`.
 
 | Model | Forwards | Switch |
 |---|---|---|
-| TransNet V2 (`native_transnetv2.zig`) | one per window length | `ModelOptions.plan`, `shots --no-plan` |
-| Nemotron 3 and Sortformer diarization (`native_nemotron3_diarization.zig`) | `embed` per frame count, `stepLogits` per row count | `ANTFLY_INFERENCE_PLAN=0` |
+| TransNet V2 (`native_transnetv2.zig`) | one per window length | `ModelOptions.plan`, `shots --plan` |
+| Nemotron 3 and Sortformer diarization (`native_nemotron3_diarization.zig`) | `embed` per frame count, `stepLogits` per row count | `ANTFLY_INFERENCE_PLAN=1` |
 
 On the native CPU backend the Nemotron 3 embedding and step forwards for 96
 feature frames are 900 nodes in 4 segments; 15.9 MB of activations fit a

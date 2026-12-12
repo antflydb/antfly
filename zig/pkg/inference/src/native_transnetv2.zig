@@ -79,7 +79,7 @@ pub const ModelOptions = struct {
     /// Run forwards through plan execution (`plan/compute.zig`): calls are
     /// deferred into segments between readbacks and rewritten per backend.
     /// Off runs every call eagerly, as written.
-    plan: bool = true,
+    plan: bool = false,
 };
 
 pub const Model = struct {
@@ -445,17 +445,17 @@ pub fn shotsMain(allocator: std.mem.Allocator, io: std.Io, args: []const []const
         } else if (std.mem.eql(u8, arg, "--step-ms")) {
             step_ms = try std.fmt.parseInt(i64, try value(args, &i), 10);
             if (step_ms <= 0) return error.InvalidArguments;
-        } else if (std.mem.eql(u8, arg, "--no-plan")) {
-            options.plan = false;
+        } else if (std.mem.eql(u8, arg, "--plan")) {
+            options.plan = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             std.debug.print(
                 \\Usage: antfly-inference shots <video>... --model <transnetv2.onnx|dir> [--backend native|metal|cuda]
-                \\         [--threshold 0.5] [--step-ms 40] [--no-plan]
+                \\         [--threshold 0.5] [--step-ms 40] [--plan]
                 \\
                 \\Shot-boundary detection with TransNet V2. Prints one JSON object per video with
                 \\the start time of every shot after the first ("cuts") and the shots as
-                \\[start, end) intervals in seconds. Forwards run through plan execution unless
-                \\--no-plan is given; "plan" reports what the executor did.
+                \\[start, end) intervals in seconds. With --plan, forwards run through plan
+                \\execution and "plan" reports what the executor did.
                 \\
             , .{});
             return;
@@ -683,7 +683,7 @@ test "transnetv2 plan execution matches eager calls" {
     const expected = try eager.window(a, pixels, model_weights.window_frames);
     defer a.free(expected);
 
-    var planned = try Model.load(a, null, path, .native);
+    var planned = try Model.loadWith(a, null, path, .native, .{ .plan = true });
     defer planned.deinit();
     const plan = planned.plan.?;
     const loaded = plan.stats;
