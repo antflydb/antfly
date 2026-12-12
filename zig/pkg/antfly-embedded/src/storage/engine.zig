@@ -54,6 +54,7 @@ pub const VTable = struct {
     acquirePublicationReadLease: *const fn (Allocator, []const u8, ?native.IoBorrow) Outcome(?@import("read_session_values.zig").PublicationReadLease),
     openCypherPinnedRelationalSession: *const fn (*DB, Allocator, *DB.CypherPinnedSnapshot, []const u8, []const u8, types.ScanOptions) Outcome(session_contract.Handle),
     openCypherPinnedDocumentSession: *const fn (*DB, Allocator, *DB.CypherPinnedSnapshot, []const u8, []const u8, types.ScanOptions) Outcome(session_contract.Handle),
+    restoreEncryptedDatabasePathToDirectory: *const fn (Allocator, native.IoBorrow, @import("../capi/db.zig").EncryptedDirectoryRestore) Outcome(void),
     materializeRestoreSourceDecoder: *const fn (*const @import("db/generation_lifecycle.zig").StagedGeneration, Allocator, native.IoBorrow, []const u8, OpenOptions, @import("restore_decoder_contract.zig").Plan) Outcome(void),
     enqueueGeneratedArtifactCatalog: *const fn (*DB) Outcome(void),
     captureQueryCutAtStatementFence: *const fn (self: *DB, request: @import("db/native_query_cut_contract.zig").Request, fence: session_contract.Handle, cancellation: types.CancellationToken) Outcome(void),

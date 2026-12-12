@@ -4989,6 +4989,10 @@ pub fn restoreEncryptedDatabasePathToDirectory(
     io: std.Io,
     options: EncryptedDirectoryRestore,
 ) !void {
+    const engine = @import("../storage/engine_dispatch.zig").implementation;
+    // Keep staging and index activation in the same storage owner. Its
+    // database and index handles cannot be operated on by the CLI consumer.
+    if (comptime engine.enabled) return engine.call("restoreEncryptedDatabasePathToDirectory", .{ alloc, io, options });
     var input: @import("database_backup.zig").EncryptedInput = undefined;
     try input.init(alloc, io, options.backup_path, options.archive_keyring);
     defer input.deinit(alloc, io);

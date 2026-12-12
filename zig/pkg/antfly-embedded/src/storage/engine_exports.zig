@@ -1215,6 +1215,11 @@ fn restoreIdentityPreservingSnapshotToStagedGeneration(staged_generation: *const
     return .{ .value = DB.restoreIdentityPreservingSnapshotToStagedGeneration(staged_generation, alloc, snapshot_root, path, opts, expected_namespace) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn restoreEncryptedDatabasePathToDirectory(alloc: Allocator, io: native.IoBorrow, options: @import("../capi/db.zig").EncryptedDirectoryRestore) engine.Outcome(void) {
+    var receiver = io.receive() catch |err| return .{ .failure = .init(@errorName(err)) };
+    return .{ .value = @import("../capi/db.zig").restoreEncryptedDatabasePathToDirectory(alloc, receiver.io(), options) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn materializeRestoreSourceDecoder(staged_generation: *const @import("db/generation_lifecycle.zig").StagedGeneration, alloc: Allocator, io: native.IoBorrow, path: []const u8, opts: db.OpenOptions, plan: @import("restore_decoder_contract.zig").Plan) engine.Outcome(void) {
     var receiver = io.receive() catch |err| return .{ .failure = .init(@errorName(err)) };
     return .{ .value = DB.materializeRestoreSourceDecoder(staged_generation, alloc, receiver.io(), path, opts, plan) catch |err| return .{ .failure = .init(@errorName(err)) } };

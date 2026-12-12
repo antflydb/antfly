@@ -14,7 +14,11 @@
 # limitations under the License.
 
 import json
+import os
 import secrets
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from test_file_encryption import write_ring
@@ -101,3 +105,122 @@ def test_directory_sparse_index_restore_and_cold_search(require_native, tmp_path
     with af.open(target, **dst) as root, root.open_table("reports") as table:
         assert search(table) == [marker, "runner-up"]
     check(target, target_protected)
+
+
+@pytest.mark.parametrize("historical", [False, True], ids=["current-writer", "historical-writer"])
+def test_cli_migrates_directory_and_recovers_indexes(require_native, tmp_path, historical):
+    current_cli = os.environ.get("ANTFLY_BIN")
+    if not current_cli:
+        pytest.skip("set ANTFLY_BIN to the packaged CLI")
+    runner = Path(current_cli).resolve(strict=True)
+    source_env = {**os.environ, "PYTHONPATH": str(Path(af.__file__).resolve().parents[1])}
+    source_format = "paged_vector_metadata"
+    if historical:
+        historical_sdk = os.environ.get("ANTFLY_HISTORICAL_DIRECTORY_SDK")
+        historical_library = os.environ.get("ANTFLY_HISTORICAL_DIRECTORY_LIBRARY")
+        if not (historical_sdk and historical_library):
+            pytest.skip("set ANTFLY_HISTORICAL_DIRECTORY_SDK and ANTFLY_HISTORICAL_DIRECTORY_LIBRARY")
+        source_format = os.environ.get("ANTFLY_HISTORICAL_DIRECTORY_FORMAT", "text")
+        assert source_format in ("primary", "text")
+        source_env.update(
+            PYTHONPATH=str(Path(historical_sdk).resolve(strict=True)),
+            ANTFLY_LIBRARY=str(Path(historical_library).resolve(strict=True)),
+        )
+
+    source, target = tmp_path / "source", tmp_path / "destination"
+    archive = tmp_path / "migration.afe"
+    source_ring = write_ring(tmp_path / "source.json")
+    archive_ring = write_ring(tmp_path / "archive.json")
+    destination_ring = write_ring(tmp_path / "destination.json")
+    row_id = "historical-" + secrets.token_hex(24)
+    text = "migrationterm" + secrets.token_hex(12)
+
+    def cli(*args):
+        result = subprocess.run([runner, *args], capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    writer = """
+import json
+from pathlib import Path
+import sys
+import antfly_embedded as af
+
+source, source_ring, archive, archive_ring, row_id, text = sys.argv[1:]
+with af.open(source, storage=af.Storage.DIRECTORY, directory_keyring=source_ring, directory_owner="historical") as root:
+    root.create_table("reports", {})
+    with root.open_table("reports") as table:
+        table.add_index({"name": "terms", "kind": "sparse_vector", "config_json": json.dumps({"field": "sparse_embedding", "external": True})})
+        table.batch([
+            af.WriteIntent(key=key, value=json.dumps({"body": text, "_embeddings": {"terms": {"indices": [7], "values": [weight]}}}).encode())
+            for key, weight in [(row_id, 3.0), ("runner-up", 2.0)]
+        ], timestamp=1)
+        table.run_until_idle()
+    root.backup_to_file(Path(archive), keyring=Path(archive_ring))
+"""
+    seeded = subprocess.run(
+        [sys.executable, "-c", writer, source, source_ring, archive, archive_ring, row_id, text],
+        env=source_env,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert seeded.returncode == 0, seeded.stderr
+    receipt = cli("storage", "verify-directory-key", source / "directory.key", "historical", source_ring)
+    assert receipt["index_format"] == source_format
+    if historical:
+        assert any(
+            row_id.encode() in path.read_bytes()
+            for path in source.rglob("*")
+            if path.is_file() and "terms" in path.parts
+        ), "historical sparse tree must contain the cleartext test row ID"
+    assert row_id.encode() not in archive.read_bytes()
+
+    source_ring.unlink()
+    rejected = subprocess.run(
+        [
+            runner,
+            "storage",
+            "restore-encrypted-directory",
+            archive,
+            target,
+            destination_ring,
+            "recipient",
+            destination_ring,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert rejected.returncode != 0
+    assert not target.exists()
+    cli("storage", "restore-encrypted-directory", archive, target, archive_ring, "recipient", destination_ring)
+    archive.unlink()
+    archive_ring.unlink()
+
+    receipt = cli("storage", "verify-directory-key", target / "directory.key", "recipient", destination_ring)
+    assert receipt["index_format"] == "paged_vector_metadata"
+    with (
+        af.open(
+            target,
+            storage=af.Storage.DIRECTORY,
+            mode=af.OpenMode.READONLY,
+            directory_keyring=destination_ring,
+            directory_owner="recipient",
+        ) as root,
+        root.open_table("reports") as table,
+    ):
+        sparse = table.search(
+            {"embeddings": {"terms": {"indices": [7], "values": [1.0]}}, "indexes": ["terms"], "limit": 2}
+        )
+        assert [hit["_id"] for hit in sparse["responses"][0]["hits"]["hits"]] == [row_id, "runner-up"]
+        full_text = table.search({"full_text_search": {"match": {"field": "body", "text": text}}, "limit": 2})
+        assert {hit["_id"] for hit in full_text["responses"][0]["hits"]["hits"]} == {row_id, "runner-up"}
+    exposed = []
+    markers = (row_id.encode(), text.encode())
+    for path in target.rglob("*"):
+        if path.is_file():
+            contents = path.read_bytes()
+            if any(marker in contents for marker in markers):
+                exposed.append(str(path.relative_to(target)))
+    assert not exposed, exposed

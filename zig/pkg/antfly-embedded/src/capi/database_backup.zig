@@ -557,7 +557,7 @@ fn configureDormant(opts: *h.db_mod.OpenOptions) void {
 
 const ImageAction = enum { stage, activate, stage_and_activate };
 
-fn applyImage(db: *h.db_mod.DB, alloc: std.mem.Allocator, image: Image, comptime action: ImageAction, reader: anytype) !void {
+fn applyImage(db: *h.db_mod.DB, alloc: std.mem.Allocator, image: Image, comptime action: ImageAction, reader: anytype, require_indexes: bool) !void {
     const identity: h.db_mod.DocIdentityNamespace = .{ .table_id = image.id, .shard_id = image.shard_id, .range_id = image.range_id };
     switch (action) {
         .stage => return db.stageEmbeddedImageIntoUnpublishedEmpty(alloc, reader, identity),
@@ -565,6 +565,7 @@ fn applyImage(db: *h.db_mod.DB, alloc: std.mem.Allocator, image: Image, comptime
         .stage_and_activate => try db.importEmbeddedImageIntoUnpublishedEmpty(alloc, reader, identity),
     }
     try lite_restore.finalizeRestoredLiteDb(alloc, db);
+    if (require_indexes and db.core.index_manager.hasLoadFailures()) return error.RestoreProjectionCorrupt;
     if (db.core.relational_indexes.acquire()) |snapshot| {
         var pinned = snapshot;
         defer pinned.deinit();
@@ -579,7 +580,7 @@ fn applyImage(db: *h.db_mod.DB, alloc: std.mem.Allocator, image: Image, comptime
 }
 
 fn populateImage(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_backend.Handle, path: []const u8, ordinal: usize, image: Image, comptime action: ImageAction, reader: anytype, directory_keys: ?*DirectoryKeys) !void {
-    if (ordinal == 0) return applyImage(root, alloc, image, action, reader);
+    if (ordinal == 0) return applyImage(root, alloc, image, action, reader, directory_keys != null);
     const namespace = try @import("../storage/lite/embedded_catalog.zig").namespaceAlloc(alloc, image.id);
     defer alloc.free(namespace);
     const child_path = if (backend != null) try alloc.dupe(u8, path) else try std.fs.path.join(alloc, &.{ path, namespace });
@@ -591,7 +592,7 @@ fn populateImage(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite
     if (action == .stage) configureDormant(&opts);
     var db = try h.db_mod.DB.open(alloc, child_path, opts);
     defer db.close();
-    try applyImage(&db, alloc, image, action, reader);
+    try applyImage(&db, alloc, image, action, reader, directory_keys != null);
     if (action == .stage) try db.closeFallible();
 }
 
