@@ -3662,7 +3662,20 @@ const NativeMappedArtifact = struct {
     }
 
     fn mapFd(state: *NativeStorageState, allocator: Allocator, path: []const u8, fd: std.posix.fd_t, identity: NativeFileIdentity) !@import("../../segment_source.zig").MappedArtifact {
-        const size = std.math.cast(usize, try fileSizeFromFd(fd)) orelse return error.FileTooBig;
+        var file_stamp: ?[32]u8 = null;
+        const length = if (std.mem.endsWith(u8, path, ".afvb") and
+            (builtin.is_test or @import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_VECTOR_METADATA")))
+        blk: {
+            const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+            const stat = file.stat(state.threaded.io()) catch break :blk try fileSizeFromFd(fd);
+            var stamp: [32]u8 = undefined;
+            std.mem.writeInt(u64, stamp[0..8], identity.device, .little);
+            std.mem.writeInt(u64, stamp[8..16], identity.inode, .little);
+            std.mem.writeInt(i128, stamp[16..32], stat.ctime.nanoseconds, .little);
+            file_stamp = stamp;
+            break :blk stat.size;
+        } else try fileSizeFromFd(fd);
+        const size = std.math.cast(usize, length) orelse return error.FileTooBig;
         if (size == 0) return error.EmptySegment;
         const owned_path = try allocator.dupe(u8, path);
         errdefer allocator.free(owned_path);
@@ -3682,7 +3695,7 @@ const NativeMappedArtifact = struct {
             std.posix.madvise(bytes.ptr, bytes.len, std.posix.MADV.RANDOM) catch {};
         }
         self.* = .{ .allocator = allocator, .state = state, .path = owned_path, .identity = identity };
-        return .{ .bytes = bytes, .context = self, .release = release, .try_read_into = tryReadInto };
+        return .{ .bytes = bytes, .file_stamp = file_stamp, .context = self, .release = release, .try_read_into = tryReadInto };
     }
 
     fn tryReadInto(raw: *anyopaque, offset: usize, out: []u8) !bool {

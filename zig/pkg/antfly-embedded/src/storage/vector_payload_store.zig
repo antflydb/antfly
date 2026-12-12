@@ -2685,6 +2685,12 @@ pub const Store = struct {
         traceCheckpointStage(trace_id, "retire");
         previous.deinit();
         prepared.reclaimObsolete();
+        // The successor has been committed and writer admission is open.
+        // Retain the builder reservation and validated leases until the
+        // optional cache is installed. A failed cache write never changes
+        // the outcome of an already durable checkpoint.
+        if (native.metadataEnabled() and !stage.cancelled())
+            native.cacheValidatedGeneration(&input.store, validated) catch {};
         if (experimentEnabled("ANTFLY_BENCH_METRICS")) std.log.info("antfly_bench_source_checkpoint base={any} stage_ns={d} prepare_ns={d} commit_ns={d}", .{
             base_shards != null, staged_at -| started, prepared_at -| staged_at, committed_at -| prepared_at,
         });
@@ -8410,5 +8416,93 @@ test "durable passage writes during vector reads benchmark" {
             std.mem.sort(u64, &elapsed, {}, std.sort.asc(u64));
             std.debug.print("PASSAGE_WAL batches=32 rows=4096 reads={d} p95_ns={d} max_ns={d}\n", .{ probe.reads, elapsed[30], elapsed[31] });
         }
+    }
+}
+
+test "source vector payloads published readers and WAL suffix progress during metadata publication" {
+    if (@import("builtin").os.tag != .linux and (@import("builtin").os.tag != .macos or !@import("builtin").link_libc)) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var directory = try @import("../common/test_directory.zig").TestDirectory.init("metadata-publication");
+    defer directory.cleanup();
+    var disk = try lsm.NativeStorage.init(alloc, .threaded);
+    defer disk.deinit();
+    native.test_use_metadata = true;
+    defer native.test_use_metadata = false;
+    const Probe = struct {
+        var underlying: lsm.Storage = undefined;
+        var owner: *Store = undefined;
+        var suffix: payload.Prepared = undefined;
+        var appended = false;
+        var failed_cache = false;
+        fn begin(_: *anyopaque, a: Allocator, path: []const u8) !lsm.storage_io.AtomicWriteSink {
+            if (std.mem.endsWith(u8, path, ".afvmeta")) {
+                if (!owner.mutex.tryLock()) return error.WriterStillExcluded;
+                const blocked = owner.checkpointBlocksAppend();
+                owner.mutex.unlock();
+                if (blocked) return error.WriterStillExcluded;
+                if (appended) {
+                    failed_cache = true;
+                    return error.NoSpaceLeft;
+                }
+                try Store.prepare(owner, &.{suffix});
+                appended = true;
+            }
+            return underlying.beginAtomicWrite(a, path);
+        }
+    };
+    Probe.underlying = disk.storage();
+    var wrapper = Probe.underlying;
+    var table = wrapper.vtable.*;
+    table.begin_atomic_write = Probe.begin;
+    wrapper.vtable = &table;
+    const suffix = try codec.encodeDenseEmbeddingAlloc(alloc, 1000, &.{ 1, 2 });
+    defer alloc.free(suffix);
+    Probe.suffix = .{ .artifact = suffix, .reference = try payload.Reference.forArtifact("late", suffix) };
+    Probe.appended = false;
+    Probe.failed_cache = false;
+    const batch = try alloc.alloc(payload.Prepared, 512);
+    defer alloc.free(batch);
+    var n: usize = 0;
+    defer for (batch[0..n]) |item| alloc.free(item.artifact);
+    for (batch, 0..) |*item, i| {
+        const artifact = try codec.encodeDenseEmbeddingAlloc(alloc, @intCast(i + 1), &.{ @floatFromInt(i), 3 });
+        item.* = .{ .artifact = artifact, .reference = try payload.Reference.forArtifact("early", artifact) };
+        n += 1;
+    }
+    {
+        var source = try Store.open(alloc, wrapper, directory.path(), false);
+        defer source.deinit();
+        Probe.owner = &source;
+        source.append_only = true;
+        try Store.prepare(&source, batch);
+        try source.checkpointOnline();
+        try std.testing.expect(Probe.appended);
+        try std.testing.expect(source.opened.store.wal_has_mutations);
+    }
+    {
+        var source = try Store.open(alloc, wrapper, directory.path(), false);
+        defer source.deinit();
+        Probe.owner = &source;
+        source.append_only = true;
+        try std.testing.expect(source.opened.readers.len >= 64);
+        for (source.opened.readers) |reader| try std.testing.expect(reader.compact.len != 0);
+        var snapshot = try source.snapshot(alloc);
+        defer snapshot.deinit();
+        try source.checkpointOnline();
+        try std.testing.expect(Probe.failed_cache);
+        try std.testing.expect(!source.poisoned);
+        const old = try Store.resolveFrom(&snapshot, alloc, "early", batch[0].reference);
+        defer alloc.free(old);
+        try std.testing.expectEqualSlices(u8, batch[0].artifact, old);
+    }
+    var recovered = try Store.open(alloc, disk.storage(), directory.path(), true);
+    defer recovered.deinit();
+    const late = try Store.resolveFrom(&recovered.opened, alloc, "late", Probe.suffix.reference);
+    defer alloc.free(late);
+    try std.testing.expectEqualSlices(u8, suffix, late);
+    for (batch) |item| {
+        const early = try Store.resolveFrom(&recovered.opened, alloc, "early", item.reference);
+        defer alloc.free(early);
+        try std.testing.expectEqualSlices(u8, item.artifact, early);
     }
 }
