@@ -106,11 +106,14 @@ pub const Policy = struct {
     tile_height: u32 = 0,
     tile_overlap: u32 = 0,
     audio_speaker_turns: bool = false,
+    /// Close video windows at detected shot boundaries.
+    video_shot_cuts: bool = false,
     audio_pause_ns: i64 = 0,
     audio_pause_search_ns: i64 = 5 * std.time.ns_per_s,
     audio_silence_milli: u16 = 10,
     pub fn validate(self: Policy) !void {
         if (self.audio_speaker_turns and (self.overlap_ns != 0 or self.audio_pause_ns != 0)) return error.InvalidChunkPolicy;
+        if (self.video_shot_cuts and self.overlap_ns != 0) return error.InvalidChunkPolicy;
         if (self.video_hold > 1) return error.InvalidChunkPolicy;
         if (self.max_text_bytes < 4 or self.max_text_bytes > 16 * 1024 * 1024) return error.InvalidChunkPolicy;
         if (self.audio_pause_ns < 0 or self.audio_pause_search_ns < 0 or self.audio_silence_milli > 1000) return error.InvalidChunkPolicy;
@@ -178,6 +181,9 @@ pub const Identity = struct {
         inline for (@typeInfo(Policy).@"struct".field_names) |name| {
             if (comptime std.mem.eql(u8, name, "audio_speaker_turns")) {
                 if (policy.audio_speaker_turns) field(&plan, "speaker-turns-v1");
+            } else if (comptime std.mem.eql(u8, name, "video_shot_cuts")) {
+                // Hashed only when set, so existing plans keep their identity.
+                if (policy.video_shot_cuts) field(&plan, "shot-cuts-v1");
             } else number(&plan, @intCast(@field(policy, name)));
         }
         return .{ .source = fingerprint, .plan = plan.finalResult() };

@@ -34,6 +34,11 @@ class MediaChunkPolicy:
             between turns is not a transition. Requires a diarization-enabled boundary target, zero overlap_ns and zero
             audio_pause_ns. The boundary diarization recipe participates in plan identity. Analysis runs even with
             execute=false because these boundaries depend on audio inference. Default: False.
+        video_shot_cuts (bool | Unset): Close video windows at detected shot boundaries (hard cuts and the end of
+            gradual transitions), never before one picture step (step_ns) into a window and never later than window_ns.
+            Combines with audio_speaker_turns; a window closes at whichever boundary comes first. Requires a video source
+            and zero overlap_ns. The server's shot-boundary model (TransNet V2) participates in plan identity. Analysis runs
+            even with execute=false because these boundaries depend on video inference. Default: False.
         audio_pause_ns (int | Unset): Optional minimum silence duration for choosing an earlier boundary; no samples are
             discarded. Default: 0.
         audio_pause_search_ns (int | Unset):  Default: 5000000000.
@@ -52,6 +57,7 @@ class MediaChunkPolicy:
     tile_height: int | Unset = 0
     tile_overlap: int | Unset = 0
     audio_speaker_turns: bool | Unset = False
+    video_shot_cuts: bool | Unset = False
     audio_pause_ns: int | Unset = 0
     audio_pause_search_ns: int | Unset = 5000000000
     audio_silence_milli: int | Unset = 10
@@ -81,6 +87,8 @@ class MediaChunkPolicy:
         tile_overlap = self.tile_overlap
 
         audio_speaker_turns = self.audio_speaker_turns
+
+        video_shot_cuts = self.video_shot_cuts
 
         audio_pause_ns = self.audio_pause_ns
 
@@ -115,6 +123,8 @@ class MediaChunkPolicy:
             field_dict["tile_overlap"] = tile_overlap
         if audio_speaker_turns is not UNSET:
             field_dict["audio_speaker_turns"] = audio_speaker_turns
+        if video_shot_cuts is not UNSET:
+            field_dict["video_shot_cuts"] = video_shot_cuts
         if audio_pause_ns is not UNSET:
             field_dict["audio_pause_ns"] = audio_pause_ns
         if audio_pause_search_ns is not UNSET:
@@ -151,6 +161,8 @@ class MediaChunkPolicy:
 
         audio_speaker_turns = d.pop("audio_speaker_turns", UNSET)
 
+        video_shot_cuts = d.pop("video_shot_cuts", UNSET)
+
         audio_pause_ns = d.pop("audio_pause_ns", UNSET)
 
         audio_pause_search_ns = d.pop("audio_pause_search_ns", UNSET)
@@ -170,6 +182,7 @@ class MediaChunkPolicy:
             tile_height=tile_height,
             tile_overlap=tile_overlap,
             audio_speaker_turns=audio_speaker_turns,
+            video_shot_cuts=video_shot_cuts,
             audio_pause_ns=audio_pause_ns,
             audio_pause_search_ns=audio_pause_search_ns,
             audio_silence_milli=audio_silence_milli,

@@ -1398,6 +1398,8 @@ pub const MediaChunkPolicy = struct {
     tile_overlap: ?i64 = null,
     /// Close chunks at detected speaker transitions, within the boundary model's minimum and maximum window lengths. Applies to audio and to video windows (diarizing the soundtrack); silence between turns is not a transition. Requires a diarization-enabled boundary target, zero overlap_ns and zero audio_pause_ns. The boundary diarization recipe participates in plan identity. Analysis runs even with execute=false because these boundaries depend on audio inference.
     audio_speaker_turns: ?bool = null,
+    /// Close video windows at detected shot boundaries (hard cuts and the end of gradual transitions), never before one picture step (step_ns) into a window and never later than window_ns. Combines with audio_speaker_turns; a window closes at whichever boundary comes first. Requires a video source and zero overlap_ns. The server's shot-boundary model (TransNet V2) participates in plan identity. Analysis runs even with execute=false because these boundaries depend on video inference.
+    video_shot_cuts: ?bool = null,
     /// Optional minimum silence duration for choosing an earlier boundary; no samples are discarded.
     audio_pause_ns: ?i64 = null,
     audio_pause_search_ns: ?i64 = null,
@@ -1418,6 +1420,7 @@ pub const MediaChunkPolicy = struct {
         .{ "tile_height", "tile_height", true },
         .{ "tile_overlap", "tile_overlap", true },
         .{ "audio_speaker_turns", "audio_speaker_turns", true },
+        .{ "video_shot_cuts", "video_shot_cuts", true },
         .{ "audio_pause_ns", "audio_pause_ns", true },
         .{ "audio_pause_search_ns", "audio_pause_search_ns", true },
         .{ "audio_silence_milli", "audio_silence_milli", true },
@@ -1479,6 +1482,10 @@ pub const MediaChunkPolicy = struct {
         }
         if (self.audio_speaker_turns) |value| {
             try jw.objectField("audio_speaker_turns");
+            try jw.write(value);
+        }
+        if (self.video_shot_cuts) |value| {
+            try jw.objectField("video_shot_cuts");
             try jw.write(value);
         }
         if (self.audio_pause_ns) |value| {
