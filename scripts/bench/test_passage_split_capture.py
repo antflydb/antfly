@@ -61,11 +61,12 @@ class SplitCaptureTest(unittest.TestCase):
                     oracle.resolve(None, plan)
 
     def test_complete_wal_beyond_manifest_and_uncommitted_tail(self):
-        def frame(kind, body=b""):
+        def frame(kind, body=b"", batch=0, seq=0):
             buf = bytearray(64) + body
             buf[16] = kind
+            struct.pack_into(">QQ", buf, 24, batch, seq)
             if body:
-                struct.pack_into(">II", buf, 56, 1, 768)
+                struct.pack_into(">II", buf, 56, 1, 0 if kind == 2 else 768)
             struct.pack_into(
                 ">IHHII", buf, 0, 0x41465657, 1, 64, len(buf), zlib.crc32(buf[16:])
             )
@@ -87,9 +88,25 @@ class SplitCaptureTest(unittest.TestCase):
                 return list(oracle.muts(base, Path("."), 2, lambda _: True))
 
             self.assertEqual(records()[0][2], bytes(32))
-            wal.write_bytes(put)
-            with self.assertRaises(AssertionError):
-                records()
+            commit = frame(255)
+            for invalid in (
+                commit,
+                put + frame(255, batch=1),
+                put + frame(3, batch=1) + commit,
+                put + commit + put + commit,
+                frame(3, seq=2) + commit,
+                frame(3, seq=2) + put + frame(255, seq=2),
+                put + frame(99) + commit,
+                frame(4, b"k\0\0\0") + commit,
+                put,
+            ):
+                wal.write_bytes(invalid)
+                with self.subTest(invalid=invalid), self.assertRaises(AssertionError):
+                    records()
+            wal.write_bytes(put + frame(2, b"k\0\0\0") + commit)
+            first, deleted = records()
+            self.assertGreater(deleted[1], first[1])
+            self.assertIsNone(deleted[2])
             put[-1] ^= 1
             wal.write_bytes(put + frame(255))
             with self.assertRaises(AssertionError):

@@ -118,33 +118,57 @@ def muts(base, root, encoding, select):
     if not 0 <= floor <= length <= 512 * 1024 * 1024:
         raise ValueError("invalid active WAL length")
     ex.append((gen, length))
+    last_batch, sequence = -1, 0
     for gen, count in ex:
         if not count:
             continue
         path = root / f"wal-{gen}.afvw"
         pos = 0
         with (base / path).open("rb") as f:
-            bwal = f.read(count)
-        while pos < count:
-            magic, ver, h, length, crc = struct.unpack_from(">IHHII", bwal, pos)
-            end = pos + length
-            assert (
-                (magic, ver, h) == (0x41465657, 1, 64)
-                and 64 <= length <= count - pos
-                and zlib.crc32(bwal[pos + 16 : end]) == crc
-            )
-            kind = bwal[pos + 16]
-            key_len, d = struct.unpack_from(">II", bwal, pos + 56)
-            key = bwal[pos + 64 : pos + 64 + key_len]
-            if kind in (1, 2, 4) and select(key):
-                seq, rev = struct.unpack_from(">QQ", bwal, pos + 32)
-                off = pos + 64 + (key_len + 3) // 4 * 4
-                data = None if kind == 2 else bwal[off:end]
-                if data is not None:
-                    assert len(data) == (32 if kind == 4 else d * 4)
-                yield key, (2**64 + gen, seq, rev), data, str(path), off
-            pos = end
-        assert pos == count and kind == 255
+            # Mirror vector_block_wal.Replay across extents. A valid frame
+            # checksum alone does not associate a mutation with its commit.
+            batch = None
+            while pos < count:
+                header = f.read(64)
+                assert len(header) == 64
+                magic, ver, h, length, crc = struct.unpack_from(">IHHII", header)
+                assert (magic, ver, h) == (0x41465657, 1, 64)
+                assert 64 <= length <= min(count - pos, 256 * 1024 * 1024)
+                body = f.read(length - 64)
+                assert len(body) == length - 64
+                assert zlib.crc32(body, zlib.crc32(header[16:])) == crc
+                kind = header[16]
+                assert kind in (1, 2, 3, 4, 255) and not any(header[17:24])
+                current, seq, rev, key_hash, key_len, dims = struct.unpack_from(
+                    ">QQQQII", header, 24
+                )
+                assert seq >= sequence
+                sequence = seq
+                if kind == 255:
+                    assert batch == current
+                    last_batch, batch = current, None
+                elif batch is None:
+                    assert current > last_batch
+                    batch = current
+                else:
+                    assert batch == current
+
+                if kind in (3, 255):
+                    assert not (rev or key_hash or key_len or dims or body)
+                else:
+                    padded = (key_len + 3) // 4 * 4
+                    assert key_len and not any(body[key_len:padded])
+                    assert (dims == 0) == (kind == 2)
+                    assert len(body) == padded + (32 if kind == 4 else dims * 4)
+                    key = body[:key_len]
+                    if select(key):
+                        data = None if kind == 2 else body[padded:]
+                        # Native replay breaks sequence/revision ties by
+                        # record position, including a final tombstone.
+                        order = (2**64, seq, rev, gen, pos)
+                        yield key, order, data, str(path), pos + 64 + padded
+                pos += length
+            assert batch is None
 
 
 def resolve(table, plan):
