@@ -474,6 +474,16 @@ A damaged or incomplete WAL frame fails that scan. Whole-generation
 cipher retirement still requires inspection of the other retained
 artifacts.
 
+Pass `--audit-manifest-ciphers` to authenticate the live manifest pointer,
+its current checkpoint and first journal, and every retained journal and
+rollover link under those owners. The `manifest_ciphers` report counts
+authenticated journal edits by cipher and counts each authenticated
+checkpoint once under its file cipher. A historical checkpoint whose
+sequence is absent from the current pointer is included in the generation
+digest and counted under `unverified_checkpoints`. To authenticate that
+checkpoint separately, use `verify-directory-manifest` with its trusted
+sequence from the retention inventory.
+
 For an ordinary managed replica, account for both locations beneath the
 store's replica root. Consensus, apply data and local snapshots are under
 `group-GROUP/node-NODE/`. The original protected primary is under

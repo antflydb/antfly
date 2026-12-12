@@ -390,8 +390,6 @@ pub const DirectoryManifestArtifact = struct {
 
 pub fn verifyDirectoryManifestArtifact(alloc: Allocator, io: std.Io, request: DirectoryManifestArtifact, max_input: u64) ![]u8 {
     const manifest_set = @import("../storage/lsm_backend/manifest_set.zig");
-    const checkpoint = @import("../storage/lsm_backend/manifest_checkpoint_cipher.zig");
-    const sorted_run = @import("../storage/lsm_backend/run_cipher.zig");
     var artifact = try DirectoryArtifact.open(alloc, io, request, max_input);
     defer artifact.deinit(alloc, io);
     try artifact.selectLsm(request.lsm_scope, request.index_name);
@@ -400,17 +398,13 @@ pub fn verifyDirectoryManifestArtifact(alloc: Allocator, io: std.Io, request: Di
     const size = artifact.file_stat.size;
     const evidence: manifest_set.CipherVerification = switch (request.kind) {
         .journal => try manifest_set.verifyJournalCiphertext(&input.interface, size, &artifact.protection, request.manifest_id, request.sequence),
-        .checkpoint => block: {
-            const scan = try alloc.alloc(u8, sorted_run.batch_bytes);
-            defer alloc.free(scan);
-            const wire = @import("../segment_source.zig").Source.borrowedFileReader(&input, size);
-            const verified = try checkpoint.verifyCiphertext(wire, &artifact.protection, request.manifest_id, request.sequence, scan);
-            break :block .{
-                .sha256 = verified.sha256,
-                .aes256_gcm_frames = @intFromBool(verified.suite == .aes_256_gcm),
-                .chacha20_poly1305_frames = @intFromBool(verified.suite == .chacha20_poly1305),
-            };
-        },
+        .checkpoint => try manifest_set.verifyCheckpointCiphertext(
+            alloc,
+            @import("../segment_source.zig").Source.borrowedFileReader(&input, size),
+            &artifact.protection,
+            request.manifest_id,
+            request.sequence,
+        ),
     };
     try artifact.recheck(io, request);
     return std.json.Stringify.valueAlloc(alloc, .{

@@ -129,6 +129,7 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
                 .transfer_keyring = if (std.mem.eql(u8, transfer_keyring, "-")) null else transfer_keyring,
                 .max_bytes = options.limit,
                 .audit_wal_ciphers = options.audit_wal_ciphers,
+                .audit_manifest_ciphers = options.audit_manifest_ciphers,
             });
         } else report: {
             const parsed = try std.json.parseFromSlice(physical.Descriptor, init.gpa, json, .{});
@@ -141,6 +142,7 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
                 .transfer_keyring = transfer_keyring,
                 .max_bytes = options.limit,
                 .audit_wal_ciphers = options.audit_wal_ciphers,
+                .audit_manifest_ciphers = options.audit_manifest_ciphers,
             });
         };
         defer init.gpa.free(report);
@@ -497,6 +499,7 @@ fn parseInputLimit(iterator: *std.process.Args.Iterator) !u64 {
 const RaftAuditOptions = struct {
     limit: u64 = @import("antfly_local_sources").common_backup_files.default_input_limit,
     audit_wal_ciphers: bool = false,
+    audit_manifest_ciphers: bool = false,
 };
 
 fn parseRaftAuditOptions(iterator: *std.process.Args.Iterator) !RaftAuditOptions {
@@ -505,6 +508,8 @@ fn parseRaftAuditOptions(iterator: *std.process.Args.Iterator) !RaftAuditOptions
     while (iterator.next()) |flag| {
         if (std.mem.eql(u8, flag, "--audit-wal-ciphers") and !options.audit_wal_ciphers) {
             options.audit_wal_ciphers = true;
+        } else if (std.mem.eql(u8, flag, "--audit-manifest-ciphers") and !options.audit_manifest_ciphers) {
+            options.audit_manifest_ciphers = true;
         } else if (std.mem.eql(u8, flag, "--max-input-bytes") and !seen_limit) {
             options.limit = std.fmt.parseInt(u64, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
             if (options.limit == 0) return error.InvalidArguments;
@@ -544,8 +549,8 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-raft-cohort-selection <record> <keyring> <group> <enrollment-hex> <cohort-hex> <file-id-hex> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-rotation-capture <capture-dir> <transfer-keyring> <group> <term> <index> <donor> <cohort-hex> <scope-hex> <sequence> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-managed-primary <file> <directory-keyring> <field-keyring> <document|relational> <primary-binding-hex> <file-id-hex> [--max-input-bytes N]\n", .{});
-    std.debug.print("Usage: antfly storage verify-raft-ordinary-state <node> <directory-keyring> <transfer-keyring|-> [--audit-wal-ciphers] [--max-input-bytes N] < descriptor.json\n", .{});
-    std.debug.print("Usage: antfly storage verify-raft-physical-generation <generation> <directory-keyring> <field-keyring> <transfer-keyring> [--audit-wal-ciphers] [--max-input-bytes N] < descriptor.json\n", .{});
+    std.debug.print("Usage: antfly storage verify-raft-ordinary-state <node> <directory-keyring> <transfer-keyring|-> [--audit-wal-ciphers] [--audit-manifest-ciphers] [--max-input-bytes N] < descriptor.json\n", .{});
+    std.debug.print("Usage: antfly storage verify-raft-physical-generation <generation> <directory-keyring> <field-keyring> <transfer-keyring> [--audit-wal-ciphers] [--audit-manifest-ciphers] [--max-input-bytes N] < descriptor.json\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-cohort-snapshot <snapshot> <owner> <keyring> <transfer-keyring> <group> <term> <index> <donor> <cohort-hex> <scope-hex> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-key <retained-directory.key> <owner-id> <keyring>\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-checkpoint <sealed-primary-directory> <owner-id> <keyring> [--max-input-bytes N]\n", .{});

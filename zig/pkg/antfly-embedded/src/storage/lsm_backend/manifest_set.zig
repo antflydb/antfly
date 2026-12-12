@@ -197,13 +197,14 @@ pub const CipherVerification = struct {
 /// Authenticate one retained journal segment in its actual sequence order.
 /// A complete retirement scan rejects a torn tail even if recovery can
 /// otherwise ignore it. The scratch buffer holds one page and its tag.
-pub fn verifyJournalCiphertext(input: *std.Io.Reader, size: u64, scope: *const Protection, id: u64, first_sequence: u64) !CipherVerification {
+pub fn verifyJournalCiphertext(input: *std.Io.Reader, size: u64, scope: *const Protection, id: u64, expected_sequence: ?u64) !CipherVerification {
     if (id == 0) return error.InvalidArgument;
     if (scope.runs == null) return error.LsmProtectionModeMismatch;
     var segment_header: [24 + mac_len]u8 = undefined;
     if (size < segment_header.len) return error.InvalidManifest;
     try input.readSliceAll(&segment_header);
-    if (try decodeHeader(&segment_header, segment_magic, protected_segment_magic, id, scope) != first_sequence) return error.InvalidManifest;
+    const first_sequence = try decodeHeader(&segment_header, segment_magic, protected_segment_magic, id, scope);
+    if (expected_sequence) |expected| if (first_sequence != expected) return error.InvalidManifest;
     var digest = std.crypto.hash.sha2.Sha256.init(.{});
     digest.update(&segment_header);
     var result: CipherVerification = .{ .sha256 = undefined };
@@ -240,6 +241,22 @@ pub fn verifyJournalCiphertext(input: *std.Io.Reader, size: u64, scope: *const P
     if (try input.readSliceShort(&trailing) != 0) return error.SourceFileChanged;
     result.sha256 = digest.finalResult();
     return result;
+}
+
+pub fn verifyCheckpointCiphertext(allocator: Allocator, source: @import("../../segment_source.zig").Source, scope: *const Protection, id: u64, sequence: u64) !CipherVerification {
+    const scan = try allocator.alloc(u8, @import("run_cipher.zig").batch_bytes);
+    defer allocator.free(scan);
+    const verified = try checkpoint_cipher.verifyCiphertext(source, scope, id, sequence, scan);
+    return .{
+        .sha256 = verified.sha256,
+        .aes256_gcm_frames = @intFromBool(verified.suite == .aes_256_gcm),
+        .chacha20_poly1305_frames = @intFromBool(verified.suite == .chacha20_poly1305),
+    };
+}
+
+pub fn verifyRetainedLink(raw: []const u8, scope: *const Protection, id: u64) !void {
+    if (scope.runs == null) return error.LsmProtectionModeMismatch;
+    if (id == 0 or try decodeHeader(raw, link_magic, protected_link_magic, id, scope) <= id) return error.InvalidManifest;
 }
 
 fn writeHeader(allocator: Allocator, storage: Storage, path: []const u8, comptime plain_magic: *const [8]u8, comptime keyed_magic: *const [8]u8, id: u64, sequence: u64, protection: ?*const Protection) !void {

@@ -23,6 +23,7 @@ const projection = @import("../../data/storage/raft_apply_store.zig");
 const record = local.common_secret_record;
 const directory_key = local.common_directory_key;
 const lsm_wal = local.storage_lsm_backend_wal;
+const manifest_set = local.storage_lsm_backend_manifest_set;
 const A = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
@@ -78,6 +79,7 @@ pub const OrdinaryInput = struct {
     transfer_keyring: ?[]const u8,
     max_bytes: u64,
     audit_wal_ciphers: bool = false,
+    audit_manifest_ciphers: bool = false,
 };
 
 pub const Input = struct {
@@ -88,6 +90,7 @@ pub const Input = struct {
     transfer_keyring: []const u8,
     max_bytes: u64,
     audit_wal_ciphers: bool = false,
+    audit_manifest_ciphers: bool = false,
 };
 
 pub const PrimaryInput = struct {
@@ -154,6 +157,21 @@ const WalCipherEvidence = struct {
     xchacha20_poly1305_records: u64 = 0,
 };
 
+const ManifestCipherEvidence = struct {
+    journals: usize = 0,
+    checkpoints: usize = 0,
+    unverified_checkpoints: usize = 0,
+    links: usize = 0,
+    aes256_gcm_frames: u64 = 0,
+    chacha20_poly1305_frames: u64 = 0,
+
+    fn add(self: *ManifestCipherEvidence, evidence: manifest_set.CipherVerification) [32]u8 {
+        self.aes256_gcm_frames += evidence.aes256_gcm_frames;
+        self.chacha20_poly1305_frames += evidence.chacha20_poly1305_frames;
+        return evidence.sha256;
+    }
+};
+
 const Paths = struct {
     const wal = "raft-log/state-wal";
     const sentinel = "managed-apply/data-apply-store";
@@ -209,6 +227,7 @@ pub fn verify(alloc: A, io: std.Io, input: Input) ![]u8 {
         },
         .remaining = input.max_bytes,
         .wal_ciphers = if (input.audit_wal_ciphers) .{} else null,
+        .manifest_ciphers = if (input.audit_manifest_ciphers) .{} else null,
     };
     defer scan.deinit();
     try scan.auditOwnerDirectories(root, desc.group, desc.wal_owner, apply_scope, directories.provider());
@@ -240,6 +259,7 @@ pub fn verify(alloc: A, io: std.Io, input: Input) ![]u8 {
         .wrappers = scan.wrappers.items,
         .files = scan.members.items.len,
         .wal_ciphers = scan.wal_ciphers,
+        .manifest_ciphers = scan.manifest_ciphers,
     }, .{});
 }
 
@@ -277,9 +297,11 @@ pub fn verifyOrdinary(alloc: A, io: std.Io, input: OrdinaryInput) ![]u8 {
         .snapshot_keys = snapshot_keys,
         .remaining = input.max_bytes,
         .wal_ciphers = if (input.audit_wal_ciphers) .{} else null,
+        .manifest_ciphers = if (input.audit_manifest_ciphers) .{} else null,
     };
     defer scan.deinit();
-    if (input.audit_wal_ciphers) try scan.auditOwnerDirectories(root, desc.group, desc.wal_owner, apply_scope, directories.provider());
+    const inspect_members = input.audit_wal_ciphers or input.audit_manifest_ciphers;
+    if (inspect_members) try scan.auditOwnerDirectories(root, desc.group, desc.wal_owner, apply_scope, directories.provider());
     // Walk these paths relative to the retained node directory. Anything
     // under the scoped trees that lacks a known format fails the scan.
     for ([_][]const u8{ "raft-log", "managed-apply", "snapshots" }) |name| {
@@ -287,7 +309,7 @@ pub fn verifyOrdinary(alloc: A, io: std.Io, input: OrdinaryInput) ![]u8 {
         defer dir.close(io);
         try scan.walk(dir, name);
     }
-    if (!input.audit_wal_ciphers) try scan.auditOwnerDirectories(root, desc.group, desc.wal_owner, apply_scope, directories.provider());
+    if (!inspect_members) try scan.auditOwnerDirectories(root, desc.group, desc.wal_owner, apply_scope, directories.provider());
     const digest = try scan.finishDigest(root, before, "antfly/raft/retained-ordinary-state/v1\x00");
     return std.json.Stringify.valueAlloc(alloc, .{
         .format = "raft_ordinary_state",
@@ -296,6 +318,7 @@ pub fn verifyOrdinary(alloc: A, io: std.Io, input: OrdinaryInput) ![]u8 {
         .wrappers = scan.wrappers.items,
         .files = scan.members.items.len,
         .wal_ciphers = scan.wal_ciphers,
+        .manifest_ciphers = scan.manifest_ciphers,
     }, .{});
 }
 
@@ -335,10 +358,12 @@ const Scan = struct {
     directories: std.ArrayList(struct { path: []const u8, stat: std.Io.Dir.Stat }) = .empty,
     visited: usize = 0,
     wal_ciphers: ?WalCipherEvidence = null,
-    wal_keys: [3]?lsm_wal.Protection = @splat(null),
+    manifest_ciphers: ?ManifestCipherEvidence = null,
+    owner_keys: [3]?lsm_wal.Protection = @splat(null),
+    manifest_owners: [3]ManifestOwner = @splat(.{}),
 
     fn deinit(self: *Scan) void {
-        for (&self.wal_keys) |*owner| if (owner.*) |*key| {
+        for (&self.owner_keys) |*owner| if (owner.*) |*key| {
             key.deinit();
         };
     }
@@ -351,13 +376,23 @@ const Scan = struct {
             try apply_keys.directory(self.a, group),
         };
         const roles = [_][]const u8{ "consensus_wal", "apply_sentinel", "apply_group" };
-        for (self.paths.owners(), roles, keys, &self.wal_keys) |path, role, managed, *wal_key| {
-            try self.auditDirectoryKey(root, path, role, managed, wal_key);
+        for (self.paths.owners(), roles, keys, 0..) |path, role, managed, index| {
+            const owner_key = &self.owner_keys[index];
+            try self.auditDirectoryKey(root, path, role, managed, owner_key);
+            if (self.manifest_ciphers != null) {
+                const descriptor_path = try std.fs.path.join(self.a, &.{ path, "manifest.bin" });
+                const key = if (owner_key.*) |*protection| protection else return error.InvalidManagedApplyIdentity;
+                const raw = try self.readMember(root, descriptor_path, manifest_set.descriptorLen(key));
+                self.manifest_owners[index].descriptor = try manifest_set.decodeDescriptor(raw, key);
+            }
         }
     }
 
     fn finishDigest(self: *Scan, root: std.Io.Dir, before: std.Io.Dir.Stat, domain: []const u8) ![32]u8 {
         if (self.expected_snapshots.count() != 0) return error.InvalidSnapshot;
+        if (self.manifest_ciphers != null) for (self.manifest_owners) |owner| {
+            if (!owner.saw_checkpoint or !owner.saw_first_journal) return error.InvalidManifest;
+        };
         std.mem.sort(Member, self.members.items, {}, struct {
             fn lessThan(_: void, lhs: Member, rhs: Member) bool {
                 return std.mem.lessThan(u8, lhs.path, rhs.path);
@@ -383,13 +418,13 @@ const Scan = struct {
         return hash.finalResult();
     }
 
-    fn auditDirectoryKey(self: *Scan, root: std.Io.Dir, path: []const u8, role: []const u8, managed: directory_key.Managed, wal_key: *?lsm_wal.Protection) !void {
+    fn auditDirectoryKey(self: *Scan, root: std.Io.Dir, path: []const u8, role: []const u8, managed: directory_key.Managed, owner_key: *?lsm_wal.Protection) !void {
         const member = try std.fs.path.join(self.a, &.{ path, directory_key.basename });
         const encoded = try self.readMember(root, member, directory_key.max_envelope_bytes);
         var material = try directory_key.open(self.a, managed, encoded);
         defer material.deinit();
         if (material.index_format != .primary) return error.UnsupportedSnapshotFormat;
-        if (self.wal_ciphers != null) wal_key.* = lsm_wal.Protection.initForManaged(self.io, &material);
+        if (self.wal_ciphers != null or self.manifest_ciphers != null) owner_key.* = lsm_wal.Protection.initForManaged(self.io, &material);
         try self.wrappers.append(self.a, .{ .role = role, .wrapping_key_id = (try record.decode(encoded)).key_id, .path = member });
     }
 
@@ -459,14 +494,17 @@ const Scan = struct {
 
         const cut = self.expected_snapshots.fetchRemove(path);
         var wal_member: ?WalMember = null;
+        var manifest_member: ?ManifestMember = null;
         if (cut == null and !std.mem.eql(u8, path, Paths.primary)) {
             for (self.paths.owners(), 0..) |base, owner| {
                 if (childOf(path, base)) |child| {
                     if (oneOf(child, &.{ "writer.lock", "wal.lock", directory_key.basename })) {
                         return;
                     }
+                    if (self.manifest_ciphers != null and std.mem.eql(u8, child, "manifest.bin")) return;
                     wal_member = try WalMember.parse(child, owner);
-                    if (wal_member != null or knownLsmFile(child)) break;
+                    manifest_member = ManifestMember.parse(child, owner);
+                    if (wal_member != null or manifest_member != null or knownLsmFile(child)) break;
                     return error.UnsupportedSnapshotFormat;
                 }
             } else return error.UnsupportedSnapshotFormat;
@@ -479,6 +517,8 @@ const Scan = struct {
             try self.auditSnapshot(expected.key, expected.value, stat.size)
         else if (wal_member != null and self.wal_ciphers != null)
             try self.auditWal(file, stat.size, wal_member.?)
+        else if (manifest_member != null and self.manifest_ciphers != null)
+            try self.auditLsmManifest(file, stat.size, manifest_member.?)
         else
             try hashFile(self.io, file, stat.size);
         if (!sameVersion(stat, try file.stat(self.io))) return error.SourceFileChanged;
@@ -486,7 +526,7 @@ const Scan = struct {
     }
 
     fn auditWal(self: *Scan, file: std.Io.File, size: u64, member: WalMember) ![32]u8 {
-        const key = if (self.wal_keys[member.owner]) |*protection| protection else return error.InvalidManagedApplyIdentity;
+        const key = if (self.owner_keys[member.owner]) |*protection| protection else return error.InvalidManagedApplyIdentity;
         var buffer: [64 * 1024]u8 = undefined;
         var input = file.reader(self.io, &buffer);
         const evidence = try lsm_wal.verifyRetainedSegment(self.scratch, &input.interface, size, key, member.lane, member.segment);
@@ -495,6 +535,50 @@ const Scan = struct {
         counts.aes256_gcm_records += evidence.aes256_gcm_records;
         counts.xchacha20_poly1305_records += evidence.xchacha20_poly1305_records;
         return evidence.sha256;
+    }
+
+    fn auditLsmManifest(self: *Scan, file: std.Io.File, size: u64, member: ManifestMember) ![32]u8 {
+        const key = if (self.owner_keys[member.owner]) |*protection| protection else return error.InvalidManagedApplyIdentity;
+        const owner = &self.manifest_owners[member.owner];
+        const descriptor = owner.descriptor orelse return error.InvalidManifest;
+        const counts = &self.manifest_ciphers.?;
+        var buffer: [64 * 1024]u8 = undefined;
+        var input = file.reader(self.io, &buffer);
+        switch (member.kind) {
+            .journal => {
+                const is_first = member.id == descriptor.first_segment;
+                if (is_first and owner.saw_first_journal) return error.InvalidManifest;
+                const expected = if (is_first) std.math.add(u64, descriptor.sequence, 1) catch return error.InvalidManifest else null;
+                const evidence = try manifest_set.verifyJournalCiphertext(&input.interface, size, key, member.id, expected);
+                if (is_first) owner.saw_first_journal = true;
+                counts.journals += 1;
+                return counts.add(evidence);
+            },
+            .checkpoint => {
+                // A historical checkpoint's sequence isn't in its filename.
+                if (member.id != descriptor.checkpoint) {
+                    counts.unverified_checkpoints += 1;
+                    return hashFile(self.io, file, size);
+                }
+                if (owner.saw_checkpoint) return error.InvalidManifest;
+                const source = local.segment_source.Source.borrowedFileReader(&input, size);
+                const evidence = try manifest_set.verifyCheckpointCiphertext(self.scratch, source, key, member.id, descriptor.sequence);
+                owner.saw_checkpoint = true;
+                counts.checkpoints += 1;
+                return counts.add(evidence);
+            },
+            .next => {
+                const length = manifest_set.segmentHeaderLen(key);
+                if (size != length) return error.InvalidManifest;
+                const raw = buffer[0..length];
+                if (try file.readPositionalAll(self.io, raw, 0) != length) return error.SourceFileChanged;
+                try manifest_set.verifyRetainedLink(raw, key, member.id);
+                counts.links += 1;
+                var digest: [32]u8 = undefined;
+                Sha256.hash(raw, &digest, .{});
+                return digest;
+            },
+        }
     }
 
     fn auditSnapshot(self: *Scan, path: []const u8, expected: CutIdentity, size: u64) ![32]u8 {
@@ -565,13 +649,30 @@ fn numbered(name: []const u8, suffix: []const u8) bool {
 
 fn knownLsmFile(path: []const u8) bool {
     if (oneOf(path, &.{ "manifest.bin", "wal.protection", "wal/index", "wal/checkpoint.index", "wal/replay.index", "wal/replay.segments", "wal/replay-main.segments" })) return true;
-    if (std.mem.startsWith(u8, path, "manifest-")) {
-        const name = path["manifest-".len..];
-        return numbered(name, ".checkpoint") or numbered(name, ".journal");
-    }
     if (childOf(path, "runs")) |name| return numbered(name, ".tbl");
     return false;
 }
+
+const ManifestOwner = struct {
+    descriptor: ?manifest_set.Descriptor = null,
+    saw_checkpoint: bool = false,
+    saw_first_journal: bool = false,
+};
+
+const ManifestMember = struct {
+    owner: usize,
+    kind: manifest_set.Kind,
+    id: u64,
+
+    fn parse(path: []const u8, owner: usize) ?ManifestMember {
+        if (std.mem.indexOfScalar(u8, path, '/') != null) return null;
+        const member = manifest_set.identify(path) orelse return null;
+        if (member.id == 0) return null;
+        const digits = path["manifest-".len .. path.len - @tagName(member.kind).len - 1];
+        for (digits) |byte| if (!std.ascii.isDigit(byte)) return null;
+        return .{ .owner = owner, .kind = member.kind, .id = member.id };
+    }
+};
 
 const WalMember = struct {
     owner: usize,
@@ -728,6 +829,53 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
     }, audit_report.value.wal_ciphers.?);
     replay_wire[replay_wire.len - 1] ^= 1;
     try tmp.dir.writeFile(io, .{ .sub_path = "node-4/raft-log/state-wal/" ++ replay_segment, .data = replay_wire });
+    try std.testing.expectError(error.AuthenticationFailed, verifyOrdinary(a, io, audit_input));
+    replay_wire[replay_wire.len - 1] ^= 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = "node-4/raft-log/state-wal/" ++ replay_segment, .data = replay_wire });
+
+    const manifest = local.storage_lsm_manifest;
+    const checkpoint_bytes = try manifest.encodeJournalFrameAlloc(a, 5, true, &.{}, &.{}, .{ .next_run_id = 1, .runs = &.{} });
+    defer a.free(checkpoint_bytes);
+    _ = try manifest_set.writeEncodedCheckpoint(a, storage, memory_root ++ "/manifest-4.checkpoint", 4, 5, checkpoint_bytes, &wal_key);
+    try manifest_set.createSegmentScoped(a, storage, memory_root, 5, 6, &wal_key);
+    try manifest_set.rotateScoped(a, storage, memory_root, 5, 6, 6, &wal_key);
+    try manifest_set.publishScoped(a, storage, memory_root, .{
+        .checkpoint = 4,
+        .first_segment = 5,
+        .sequence = 5,
+    }, &wal_key);
+    _ = try manifest_set.writeEncodedCheckpoint(a, storage, memory_root ++ "/manifest-7.checkpoint", 7, 5, checkpoint_bytes, &wal_key);
+    for (owners) |owner| {
+        var dir = try tmp.dir.openDir(io, owner.dir, .{});
+        defer dir.close(io);
+        inline for (.{ "manifest.bin", "manifest-4.checkpoint", "manifest-5.journal", "manifest-5.next", "manifest-6.journal", "manifest-7.checkpoint" }) |name| {
+            const bytes = try storage.readFileAlloc(a, memory_root ++ "/" ++ name, 4096);
+            defer a.free(bytes);
+            try dir.writeFile(io, .{ .sub_path = name, .data = bytes });
+        }
+    }
+    audit_input.audit_manifest_ciphers = true;
+    const manifest_report = try verifyOrdinary(a, io, audit_input);
+    defer a.free(manifest_report);
+    const ManifestReport = struct { sha256: []const u8, manifest_ciphers: ManifestCipherEvidence };
+    const parsed_manifest = try std.json.parseFromSlice(ManifestReport, a, manifest_report, .{ .ignore_unknown_fields = true });
+    defer parsed_manifest.deinit();
+    try std.testing.expectEqual(ManifestCipherEvidence{
+        .journals = 6,
+        .checkpoints = 3,
+        .unverified_checkpoints = 3,
+        .links = 3,
+        .aes256_gcm_frames = 3,
+    }, parsed_manifest.value.manifest_ciphers);
+    const pinned_manifests = try verifyOrdinary(a, io, input);
+    defer a.free(pinned_manifests);
+    const parsed_pinned = try std.json.parseFromSlice(EvidenceReport, a, pinned_manifests, .{ .ignore_unknown_fields = true });
+    defer parsed_pinned.deinit();
+    try std.testing.expectEqualStrings(parsed_pinned.value.sha256, parsed_manifest.value.sha256);
+    const damaged_link = try storage.readFileAlloc(a, memory_root ++ "/manifest-5.next", 4096);
+    defer a.free(damaged_link);
+    damaged_link[damaged_link.len - 1] ^= 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = "node-4/raft-log/state-wal/manifest-5.next", .data = damaged_link });
     try std.testing.expectError(error.AuthenticationFailed, verifyOrdinary(a, io, audit_input));
 
     const extra = "node-4/snapshots/state-27-2.snap";
