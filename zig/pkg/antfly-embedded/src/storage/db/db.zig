@@ -59770,6 +59770,35 @@ fn oldestTargetAdvanceStuck(ctx: *AsyncContext, timeout_ns: u64, now_ns: u64) !?
     return ctx.target_advance.oldestStuck(ctx.alloc, timeout_ns, now_ns);
 }
 
+test "db apply fences wait through their borrowed runtime only for mandatory flushes" {
+    var apply_mutex: apply_rw_lock_mod.ApplyRwLock = .{};
+    var resource_manager = resource_manager_mod.ResourceManager.init(.{});
+    defer resource_manager.deinit(std.testing.allocator);
+    var ctx = AsyncContext{
+        .alloc = std.testing.allocator,
+        .resource_manager = &resource_manager,
+        .store = undefined,
+        .index_manager = undefined,
+        .apply_mutex = &apply_mutex,
+    };
+    defer ctx.deinit(std.testing.allocator);
+    try ctx.applied_sequence_coalescer.note(ctx.alloc, "text", 41);
+    try ctx.applied_sequence_coalescer.note(ctx.alloc, "vec", 42);
+    var completed = false;
+    {
+        apply_mutex.lockExclusive();
+        defer apply_mutex.unlockExclusive();
+        try std.testing.expect(!try flushPendingAppliedSequencesLocked(&ctx, false, &completed));
+    }
+    try std.testing.expect(!completed);
+    try std.testing.expectEqual(0, ctx.applied_sequence_coalescer.last_flush_ns);
+    try std.testing.expectEqual(41, ctx.applied_sequence_coalescer.pending.get("text").?);
+    try std.testing.expectEqual(42, ctx.applied_sequence_coalescer.pending.get("vec").?);
+    try ctx.applied_sequence_coalescer.note(ctx.alloc, "vec", 43);
+    try std.testing.expectEqual(43, ctx.applied_sequence_coalescer.pending.get("vec").?);
+    try std.testing.expectEqual(1, ctx.stats.applied_sequence.skipped_flush_calls.load(.monotonic));
+}
+
 test "async context dense catch-up session tracking suppresses local bulk sessions" {
     var apply_mutex: apply_rw_lock_mod.ApplyRwLock = .{};
     var resource_manager = resource_manager_mod.ResourceManager.init(.{});
@@ -67662,21 +67691,41 @@ fn flushPendingAppliedSequencesLocked(
 ) !bool {
     if (ctx.applied_sequence_coalescer.pending.count() == 0) return false;
 
+    var admitted_at: ?u64 = null;
+    defer if (admitted_at) |started| ctx.apply_mutex.unlockSharedTraced(started, @src());
     const flush_start_ns = monotonicTimeNs();
     var updates = std.ArrayListUnmanaged(apply_state.AppliedSequenceUpdate).empty;
     defer updates.deinit(ctx.alloc);
 
+    // One admission decision covers the entire pending map. Rechecking
+    // per index could skip entries yet report their watermark as durable.
+    if (shouldDeferAppliedSequenceFlush(ctx, force)) return false;
+    const coalescer = &ctx.applied_sequence_coalescer;
+    switch (coalescer.admission(flush_start_ns, force)) {
+        .defer_flush => {
+            _ = ctx.stats.applied_sequence.skipped_flush_calls.fetchAdd(1, .monotonic);
+            return false;
+        },
+        .try_shared => {
+            try enforcePortableRuntimeGateOptional(&ctx.portable_runtime_activation_pending);
+            if (!ctx.apply_mutex.tryLockShared()) {
+                coalescer.noteBusy(flush_start_ns);
+                _ = ctx.stats.applied_sequence.skipped_flush_calls.fetchAdd(1, .monotonic);
+                return false;
+            }
+            admitted_at = ctx.apply_mutex.sharedTraceStart();
+            try enforcePortableRuntimeGateOptional(&ctx.portable_runtime_activation_pending);
+        },
+        .wait_shared => {},
+    }
+    try updates.ensureTotalCapacity(ctx.alloc, ctx.applied_sequence_coalescer.pending.count());
     var it = ctx.applied_sequence_coalescer.pending.iterator();
     while (it.next()) |entry| {
-        if (!force and shouldDeferAppliedSequenceFlush(ctx, false)) continue;
-        try updates.append(ctx.alloc, .{
+        updates.appendAssumeCapacity(.{
             .index_name = entry.key_ptr.*,
             .sequence = entry.value_ptr.*,
         });
     }
-    if (updates.items.len == 0) return false;
-    const enriched_updates = try appliedSequenceUpdatesWithConfigHashes(ctx.alloc, ctx.index_manager, updates.items);
-    defer ctx.alloc.free(enriched_updates);
     const sync_ns: u64 = 0;
     var posting_publish_ns: u64 = 0;
     var projection_metadata_ns: u64 = 0;
@@ -67688,9 +67737,13 @@ fn flushPendingAppliedSequencesLocked(
     // index generation. Shared holders may proceed concurrently; index
     // replacement and teardown require the exclusive lease.
     const save_ns = blk: {
-        try lockApplySharedForPortableRuntimeAsync(ctx);
-        const shared_started = ctx.apply_mutex.sharedTraceStart();
-        defer ctx.apply_mutex.unlockSharedTraced(shared_started, @src());
+        if (admitted_at == null) {
+            try lockApplySharedForPortableRuntimeAsync(ctx);
+            admitted_at = ctx.apply_mutex.sharedTraceStart();
+        }
+        const hold_start = monotonicTimeNs();
+        const enriched_updates = try appliedSequenceUpdatesWithConfigHashes(ctx.alloc, ctx.index_manager, updates.items);
+        defer ctx.alloc.free(enriched_updates);
         var generic_updates = std.ArrayListUnmanaged(apply_state.AppliedSequenceUpdate).empty;
         defer generic_updates.deinit(ctx.alloc);
         try generic_updates.ensureTotalCapacity(ctx.alloc, enriched_updates.len);
@@ -67738,7 +67791,9 @@ fn flushPendingAppliedSequencesLocked(
             try DB.saveIndexStatusSnapshots(ctx.alloc, ctx.store, ctx.index_manager, enriched_updates);
             status_snapshot_ns +|= elapsedSince(status_started);
         }
-        break :blk elapsedSince(save_start_ns);
+        const finished = monotonicTimeNs();
+        ctx.applied_sequence_coalescer.published(finished, finished -| hold_start, ctx.apply_mutex.exclusive_waiters.load(.acquire) != 0);
+        break :blk finished -| save_start_ns;
     };
     ctx.applied_sequence_coalescer.clearPending(ctx.alloc);
     ctx.applied_sequence_coalescer.last_flush_ns = monotonicTimeNs();
