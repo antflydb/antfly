@@ -14,7 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
-const store_mod = @import("raft_apply_store.zig");
+const store_mod = @import("apply_store.zig");
 const shard = @import("shard_state_store.zig");
 const batch = @import("../raft_batch.zig");
 const types = @import("antfly_local_sources").storage_db_types;

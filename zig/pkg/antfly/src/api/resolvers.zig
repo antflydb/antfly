@@ -838,7 +838,7 @@ fn scanEntityConsumers(server: anytype, owner: std.mem.Allocator, snapshot: anyt
 /// Both expected and replacement carry the full queue. Reserve terminal growth
 /// on both sides, plus room for the bounded logical relation-owner guard.
 fn validateProposalPublicationCapacity(alloc: std.mem.Allocator, table: @import("../metadata/table_manager.zig").TableRecord, state: resolver.curation.State) !void {
-    const codec = @import("../metadata/storage/raft_apply_store.zig");
+    const codec = @import("../metadata/storage/apply_store.zig");
     const protocol = @import("../metadata/topology_protocol.zig");
     // Index JSON is a length-framed byte string in the codec. Size its two
     // copies arithmetically instead of copying queue evidence into a probe.

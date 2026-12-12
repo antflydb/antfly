@@ -15,7 +15,7 @@
 
 //! Persisted source intake closure and lifecycle work-counter qualification.
 const std = @import("std");
-const store_mod = @import("raft_apply_store.zig");
+const store_mod = @import("apply_store.zig");
 const Store = store_mod.RaftApplyStore;
 const metadata = @import("../table_manager.zig");
 const control = @import("../source_control.zig");

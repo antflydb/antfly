@@ -2720,7 +2720,7 @@ pub const RaftTableApplyStateMachine = struct {
         }
 
         fn applyNativeThenProjection(self: *@This(), profile: NativeFirst, group_id: u64, entry: raft_engine.core.Entry, req: antfly.db.types.BatchRequest) !QuePaxaCheckpoint.Observation {
-            const RowProjectionOutcome = @import("storage/raft_apply_store.zig").RowProjectionOutcome;
+            const RowProjectionOutcome = @import("storage/apply_store.zig").RowProjectionOutcome;
             const table = self.table;
             const projection = table.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
             const outcome = (projection.rowProjectionBeforeNative(group_id, entry, req) catch |err| return normalizeProjectionRetry(err)) orelse blk: {
@@ -37839,7 +37839,7 @@ const RemoteMetadataSource = struct {
         return rows.toOwnedSlice(alloc);
     }
 
-    fn remoteCompareAndSetBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, write: @import("../metadata/storage/raft_apply_store.zig").BackupCohortWrite, request: antfly.public_api.operation.RequestContext) !void {
+    fn remoteCompareAndSetBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, write: @import("../metadata/storage/apply_store.zig").BackupCohortWrite, request: antfly.public_api.operation.RequestContext) !void {
         var authorized = request;
         authorized.setting_admin = true;
         const bytes = try remoteSystemCatalog(ptr, alloc, authorized, .{ .backup_cohort_write = write });
@@ -57359,7 +57359,7 @@ fn consumerTests() type {
                 const feed_driver = @import("../metadata/root_control_driver.zig");
                 const feed_fixture = @import("../pg_spool_cleanup_test.zig");
                 const feed_policy = @import("../metadata/root_control_driver_test.zig").Policy;
-                const FeedStore = @import("../metadata/storage/raft_apply_store.zig").RaftApplyStore;
+                const FeedStore = @import("../metadata/storage/apply_store.zig").ApplyStore;
                 const meta_path = try std.fmt.allocPrint(a, "{s}/feed-control-meta", .{root});
                 defer a.free(meta_path);
                 const meta_store = try a.create(FeedStore);

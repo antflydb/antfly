@@ -1454,7 +1454,7 @@ fn advanceConnectionWithContext(server: *@import("../../http_server.zig").ApiHtt
 }
 
 test "SQL command producer native outbox aborts every staged write before WAL publication" {
-    const native = @import("../../../metadata/storage/raft_apply_store.zig");
+    const native = @import("../../../metadata/storage/apply_store.zig");
     const DocStore = @import("antfly_local_sources").storage_docstore.DocStore;
     const Fault = struct {
         txn: *DocStore.Txn,
@@ -1524,7 +1524,7 @@ test "SQL command producer native outbox aborts every staged write before WAL pu
 }
 
 test "SQL command producer native begin observation cannot erase TEMP namespace cleanup ownership" {
-    const native = @import("../../../metadata/storage/raft_apply_store.zig");
+    const native = @import("../../../metadata/storage/apply_store.zig");
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1562,7 +1562,7 @@ test "SQL command producer native begin observation cannot erase TEMP namespace 
 }
 
 test "SQL relation lifetime background pending controls rejoin only the current live TEMP owner" {
-    const storage = @import("../../../metadata/storage/raft_apply_store.zig");
+    const storage = @import("../../../metadata/storage/apply_store.zig");
     const lifetimes = @import("../catalog/relation_lifetimes.zig");
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

@@ -3455,7 +3455,7 @@ test "SQL prepared transaction catalog writer rejoins exact durable cohort and r
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog-cohort-terminal", .{tmp.sub_path});
-    const Store = @import("../metadata/storage/raft_apply_store.zig").RaftApplyStore;
+    const Store = @import("../metadata/storage/apply_store.zig").ApplyStore;
     var job_buf: [128]u8 = undefined;
     const job_key = try staging.jobKey(&job_buf, group, cohort.id);
     var progress_buf: [128]u8 = undefined;
@@ -3471,7 +3471,7 @@ test "SQL prepared transaction catalog writer rejoins exact durable cohort and r
         try std.testing.expectError(error.CatalogPublicationProofPending, controller.observeCatalogReservation(&store, a, group, participant));
         const reserve: staging.Command = .{ .id = cohort.id, .action = .reserve, .plan = cohort };
         const body = try std.json.Stringify.valueAlloc(a, reserve, .{});
-        const metadata = @import("../metadata/storage/raft_apply_store.zig");
+        const metadata = @import("../metadata/storage/apply_store.zig");
         const wire = try metadata.encodeTransitionCommand(a, .{ .reserve_sql_catalog_restore = body });
         const decoded = (try metadata.decodeTransitionCommand(a, wire)).?;
         try std.testing.expectEqualStrings(body, decoded.reserve_sql_catalog_restore);

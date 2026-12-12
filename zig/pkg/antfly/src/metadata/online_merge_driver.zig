@@ -190,7 +190,7 @@ pub const Catalog = struct {
         admission: *const fn (*anyopaque, Allocator, state_mod.MergeTransitionRecord, operation.RequestContext) anyerror!Context,
         routes: *const fn (*anyopaque, Allocator, u64, u64, ?u64, operation.RequestContext) anyerror!Routes,
         admit: *const fn (*anyopaque, Context, online.State, operation.RequestContext) anyerror!void,
-        compare_and_set: *const fn (*anyopaque, online.State, online.State, bool, ?@import("storage/raft_apply_store.zig").OnlineMergeCutoverBounds) anyerror!bool,
+        compare_and_set: *const fn (*anyopaque, online.State, online.State, bool, ?@import("storage/apply_store.zig").OnlineMergeCutoverBounds) anyerror!bool,
         io: *const fn (*anyopaque) anyerror!std.Io,
     };
 };
@@ -669,7 +669,7 @@ const Adapter = struct {
             if (!std.meta.eql(receiver.scope, previous.scope) or finished.phase != .finalized or !finished.bootstrap_complete or
                 finished.bootstrap_applied_index != previous.final_applied_index or receipt.phase != .complete or receipt.final_applied_index != previous.final_applied_index or
                 !receipt.source.eql(try previous.sourceIdentity()) or !std.mem.eql(u8, &receipt.final_cut_digest, &previous.final_cut_digest)) return error.OnlineMergeReceiptMismatch;
-            return self.catalog.vtable.compare_and_set(self.catalog.ptr, previous, next, cancel, @import("storage/raft_apply_store.zig").OnlineMergeCutoverBounds.fromRanges(finished.receiver_base_range, finished.merged_range orelse return error.OnlineMergeReceiptMismatch));
+            return self.catalog.vtable.compare_and_set(self.catalog.ptr, previous, next, cancel, @import("storage/apply_store.zig").OnlineMergeCutoverBounds.fromRanges(finished.receiver_base_range, finished.merged_range orelse return error.OnlineMergeReceiptMismatch));
         }
         if (self.catalog.require_receiver_cutover_receipt and previous.phase == .release and next.phase == .complete) {
             const owned = try self.begin(previous, true);

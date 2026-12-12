@@ -2361,7 +2361,7 @@ pub const StatusSource = struct {
         mutate_lake_index_lifecycle: ?*const fn (ptr: *anyopaque, table_id: u64, revision: u64, mutation: @import("../metadata/lake_index_lifecycle.zig").Mutation, request: api_operation.RequestContext) anyerror!void = null,
         get_backup_cohort: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, job_id: u64, request: api_operation.RequestContext) anyerror!?[]u8 = null,
         list_backup_cohorts: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, after: ?[]const u8, limit: usize, request: api_operation.RequestContext) anyerror![]@import("antfly_local_sources").storage_docstore.OwnedKVPair = null,
-        compare_and_set_backup_cohort: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, write: @import("../metadata/storage/raft_apply_store.zig").BackupCohortWrite, request: api_operation.RequestContext) anyerror!void = null,
+        compare_and_set_backup_cohort: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, write: @import("../metadata/storage/apply_store.zig").BackupCohortWrite, request: api_operation.RequestContext) anyerror!void = null,
         get_restore_staging: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, id: [16]u8, request: api_operation.RequestContext) anyerror!?[]u8 = null,
         get_restore_staging_authority: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("../metadata/restore_staging.zig").AuthorityRequest, request: api_operation.RequestContext) anyerror!@import("../metadata/restore_staging.zig").AuthorityResponse = null,
         get_restore_staging_progress: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, id: [16]u8, request: api_operation.RequestContext) anyerror!?@import("../metadata/restore_staging.zig").Progress = null,
@@ -2634,7 +2634,7 @@ pub const StatusSource = struct {
         return BoundaryAbi.call("list_backup_cohorts", self.boundary_dispatch, callback, .{ self.ptr, alloc, after, limit, request });
     }
 
-    pub fn compareAndSetBackupCohort(self: StatusSource, alloc: std.mem.Allocator, write: @import("../metadata/storage/raft_apply_store.zig").BackupCohortWrite, request: api_operation.RequestContext) !void {
+    pub fn compareAndSetBackupCohort(self: StatusSource, alloc: std.mem.Allocator, write: @import("../metadata/storage/apply_store.zig").BackupCohortWrite, request: api_operation.RequestContext) !void {
         const callback = self.vtable.compare_and_set_backup_cohort orelse return error.UnsupportedOperation;
         return BoundaryAbi.call("compare_and_set_backup_cohort", self.boundary_dispatch, callback, .{ self.ptr, alloc, write, request });
     }
@@ -2978,7 +2978,7 @@ pub const StatusSource = struct {
                 return store.listBackupCohorts(alloc, svc.metadata_group_id, after, limit);
             }
 
-            fn compareAndSetBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, write: @import("../metadata/storage/raft_apply_store.zig").BackupCohortWrite, request: api_operation.RequestContext) !void {
+            fn compareAndSetBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, write: @import("../metadata/storage/apply_store.zig").BackupCohortWrite, request: api_operation.RequestContext) !void {
                 return @import("../metadata/backup_cohort_control.zig").compareAndSet(cast(ptr), alloc, write, request);
             }
 
@@ -68034,7 +68034,7 @@ test "SQL pgwire native recovery rejection requires an authoritative abort befor
 
 test "SQL pgwire native prepared metadata survives retention and refused admission leaves no orphan" {
     const a = std.testing.allocator;
-    const Store = @import("../metadata/storage/raft_apply_store.zig").RaftApplyStore;
+    const Store = @import("../metadata/storage/apply_store.zig").ApplyStore;
     const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
     const Fixture = struct {
         metadata: *Store,
@@ -68222,7 +68222,7 @@ test "SQL policy publication submission distinguishes preflight refusal from unk
 
 test "SQL pgwire native schema rewrite pre-submission failure retires its prepared proof" {
     const a = std.testing.allocator;
-    const Store = @import("../metadata/storage/raft_apply_store.zig").RaftApplyStore;
+    const Store = @import("../metadata/storage/apply_store.zig").ApplyStore;
     const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
     const Fixture = struct {
         metadata: *Store,
@@ -68386,7 +68386,7 @@ test "SQL pgwire native catalog forwarding preserves native read authority" {
 
 test "SQL pgwire native CREATE preflight failure retires prepared owner" {
     const a = std.testing.allocator;
-    const Store = @import("../metadata/storage/raft_apply_store.zig").RaftApplyStore;
+    const Store = @import("../metadata/storage/apply_store.zig").ApplyStore;
     const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
     const Fixture = struct {
         metadata: *Store,

@@ -216,7 +216,7 @@ pub fn testRetainedNativeLossCustody(comptime Observer: type) !void {
     const records = local.common_topology_records;
     const group = local.common_group_ids.main_metadata_group_id;
     const P = @import("../../../system_catalog/prepared_transactions.zig");
-    const Store = @import("../../storage/raft_apply_store.zig").RaftApplyStore;
+    const Store = @import("../../storage/apply_store.zig").ApplyStore;
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();

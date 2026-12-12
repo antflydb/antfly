@@ -17060,7 +17060,7 @@ test "SQL generation intents frozen births survive key reuse cold reopen and sav
         try std.testing.expectEqual(live_cursor.rows, partial.rows);
         try std.testing.expectError(error.InvalidRestoreStaging, tally.accept(receipt, 1, stream.manifest.source_rows));
         try std.testing.expectError(error.InvalidRestoreStaging, partial.accept(receipt, 2, stream.manifest.source_rows + 1));
-        const metadata = @import("../metadata/storage/raft_apply_store.zig");
+        const metadata = @import("../metadata/storage/apply_store.zig");
         const protocol = @import("../metadata/topology_protocol.zig");
         var metadata_dir = std.testing.tmpDir(.{});
         defer metadata_dir.cleanup();

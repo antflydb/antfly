@@ -17,7 +17,7 @@
 //! exact receipt completion. Logical and physical table identities are separate.
 const std = @import("std");
 const domain = @import("antfly_local_sources").system_catalog_domain;
-const storage = @import("../metadata/storage/raft_apply_store.zig");
+const storage = @import("../metadata/storage/apply_store.zig");
 const protocol = @import("../metadata/topology_protocol.zig");
 const operation = @import("antfly_local_sources").api_operation;
 const tables_api = @import("../api/tables.zig");

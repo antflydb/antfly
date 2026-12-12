@@ -1674,7 +1674,7 @@ const LocalStandaloneMetadata = struct {
         defer self.mutex.unlock();
         return (self.lifecycle_store orelse return error.UnsupportedOperation).getRestoreJobRecord(alloc, group_ids.main_metadata_group_id, key);
     }
-    fn applyJobCommandLocked(self: *LocalStandaloneMetadata, command: @import("../metadata/storage/raft_apply_store.zig").TransitionCommand) !void {
+    fn applyJobCommandLocked(self: *LocalStandaloneMetadata, command: @import("../metadata/storage/apply_store.zig").TransitionCommand) !void {
         const store = self.lifecycle_store orelse return error.UnsupportedOperation;
         try store.applyStandaloneCommand(group_ids.main_metadata_group_id, command);
         self.refreshLifecycleProjectionLocked() catch return error.MetadataMutationOutcomeUnknown;
@@ -1693,7 +1693,7 @@ const LocalStandaloneMetadata = struct {
     /// untouched. Bumping it here would force every reader to rebuild
     /// catalog-wide routing state on every status upsert, including idle
     /// streaming polls.
-    fn applyCdcStatusCommandLocked(self: *LocalStandaloneMetadata, command: @import("../metadata/storage/raft_apply_store.zig").TransitionCommand) !void {
+    fn applyCdcStatusCommandLocked(self: *LocalStandaloneMetadata, command: @import("../metadata/storage/apply_store.zig").TransitionCommand) !void {
         const store = self.lifecycle_store orelse return error.UnsupportedOperation;
         try store.applyStandaloneCommand(group_ids.main_metadata_group_id, command);
         self.durable_revision = @max(1, try store.standaloneRevision());
@@ -1784,7 +1784,7 @@ const LocalStandaloneMetadata = struct {
         return value;
     }
 
-    fn compareAndSetBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, write: @import("../metadata/storage/raft_apply_store.zig").BackupCohortWrite, request: LifecycleRequest) !void {
+    fn compareAndSetBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, write: @import("../metadata/storage/apply_store.zig").BackupCohortWrite, request: LifecycleRequest) !void {
         try request.ensureActive();
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         if (!self.coordinated_lifecycle_allowed) return error.CoordinatedStandaloneHAMetadataRequired;
@@ -2804,7 +2804,7 @@ const LocalStandaloneMetadata = struct {
         if (range.table_id != runtime.table_id or !std.mem.eql(u8, table.name, runtime.table_name) or
             !std.mem.eql(u8, &authority.namespace, &@import("antfly_local_sources").storage_db_online_source_contract.namespaceBytes(namespace))) return error.IndexOwnerReceiptChanged;
         const reports = @import("../metadata/store_report_update.zig");
-        const physical = @import("../metadata/storage/raft_apply_store.zig");
+        const physical = @import("../metadata/storage/apply_store.zig");
         const header = (try store.readStore(self.alloc, group_ids.main_metadata_group_id, registration.identity.store_id, false)) orelse return error.StoreRootEnrollmentChanged;
         defer antfly.metadata.table_manager.freeStore(self.alloc, header);
         const base = try store.reportCursor(group_ids.main_metadata_group_id, header.store_id);
@@ -4471,7 +4471,7 @@ const LocalStandaloneMetadata = struct {
                 const Adapter = struct {
                     store: *antfly.metadata.RaftApplyStore,
                     metadata_group_id: u64 = group_ids.main_metadata_group_id,
-                    pub fn proposeTransitionCommandWithReceipt(self_: *@This(), command: @import("../metadata/storage/raft_apply_store.zig").TransitionCommand) !void {
+                    pub fn proposeTransitionCommandWithReceipt(self_: *@This(), command: @import("../metadata/storage/apply_store.zig").TransitionCommand) !void {
                         try self_.store.applyStandaloneCommand(self_.metadata_group_id, command);
                     }
                     pub fn waitForTransitionAppliedWithContext(_: *@This(), _: void, ctx: antfly.public_api.operation.RequestContext) !void {
@@ -5845,7 +5845,7 @@ const LocalStandaloneMetadata = struct {
             lifecycle.freeReplicationSourceStatuses(alloc, records);
         }
 
-        fn apply(self: CdcService, command: @import("../metadata/storage/raft_apply_store.zig").TransitionCommand) !void {
+        fn apply(self: CdcService, command: @import("../metadata/storage/apply_store.zig").TransitionCommand) !void {
             var lock = try self.metadata.lockMutation();
             defer lock.deinit();
             try self.metadata.applyCdcStatusCommandLocked(command);
@@ -17243,7 +17243,7 @@ fn testIndexCancellationCatalog(source: *antfly.metadata.RaftApplyStore, ack: @i
 }
 
 test "standalone native index owner catalog calls commit enrolled receipts and resolve lost replies" {
-    try @import("../metadata/storage/raft_apply_store.zig").OwnerAckTestFixture.run(struct {
+    try @import("../metadata/storage/apply_store.zig").OwnerAckTestFixture.run(struct {
         pub fn enroll(store: *antfly.metadata.RaftApplyStore, request: @import("../metadata/store_root_enrollment.zig").Request) !void {
             try withOwnerCatalogForTest(store, request, enrollThroughCatalog);
         }
@@ -17279,7 +17279,7 @@ test "standalone native index owner catalog calls commit enrolled receipts and r
             try std.testing.expectEqual(revision + 1, try metadata.lifecycle_store.?.standaloneRevision());
         }
 
-        pub fn apply(store: *antfly.metadata.RaftApplyStore, ack: @import("../metadata/relational_index/publication.zig").Ack, _: @import("../metadata/storage/raft_apply_store.zig").TransitionCommand) !void {
+        pub fn apply(store: *antfly.metadata.RaftApplyStore, ack: @import("../metadata/relational_index/publication.zig").Ack, _: @import("../metadata/storage/apply_store.zig").TransitionCommand) !void {
             try withOwnerCatalogForTest(store, ack, ackThroughCatalog);
             if (ack.signed.receipt.action == .fenced) try testIndexCancellationCatalog(store, ack);
         }

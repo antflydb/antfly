@@ -46679,7 +46679,7 @@ fn implementationTests() type {
             const native = @import("../metadata/native_source_delivery.zig");
             const admission = @import("antfly_local_sources").api_local_table_writes.source_admission;
             const control = @import("../metadata/source_control.zig");
-            const Store = @import("../metadata/storage/raft_apply_store.zig").RaftApplyStore;
+            const Store = @import("../metadata/storage/apply_store.zig").ApplyStore;
             const Context = struct {
                 cancellation: db_mod.types.CancellationToken = .none,
                 pub fn ensureActive(_: @This()) !void {}
@@ -47122,7 +47122,7 @@ fn implementationTests() type {
         test "native history consumer control adapter recovers metadata and root after lost progress replies" {
             const root_adapter = @import("../metadata/native_changefeed_root.zig");
             const control = @import("../metadata/changefeed_control.zig");
-            const Store = @import("../metadata/storage/raft_apply_store.zig").RaftApplyStore;
+            const Store = @import("../metadata/storage/apply_store.zig").ApplyStore;
             const Table = @import("../metadata/domain.zig").TableRecord;
             const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
             const Harness = struct {

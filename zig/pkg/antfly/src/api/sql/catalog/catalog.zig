@@ -3282,7 +3282,7 @@ test "SQL catalog DDL authorizes before lookup and handles atomic conditional ou
 
 test "SQL UUID prepared CREATE TABLE commits and replays catalog topology only on execute" {
     // sql-0004: exact original PREPARE/EXECUTE, then metadata and owner recovery.
-    const metadata_store = @import("../../../metadata/storage/raft_apply_store.zig");
+    const metadata_store = @import("../../../metadata/storage/apply_store.zig");
     const table_manager = @import("../../../metadata/table_manager.zig");
     const Source = struct {
         store: *metadata_store.RaftApplyStore,
