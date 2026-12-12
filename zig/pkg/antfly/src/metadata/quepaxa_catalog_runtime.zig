@@ -196,6 +196,13 @@ pub fn Server(comptime voters: usize) type {
             self.ready.store(true, .release);
         }
 
+        pub fn activateWithExtensionPackages(self: *Self, io: std.Io, root_path: []const u8) !void {
+            try self.host.activate();
+            const count = try catalog_http.syncExtensionPackageStore(&self.host.voter.catalog, io, root_path);
+            if (count != 0) std.log.info("metadata synced extension package store path={s} packages={d}", .{ root_path, count });
+            self.ready.store(true, .release);
+        }
+
         pub fn baseUri(self: *Self, a: std.mem.Allocator) ![]u8 {
             const address = self.http_server.boundAddress() orelse return error.AddressNotAvailable;
             return std.fmt.allocPrint(a, "http://{f}", .{address});

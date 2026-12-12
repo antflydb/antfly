@@ -1421,11 +1421,6 @@ pub fn runFromIterator(
     }
     try server.start();
     try server.bootstrapCluster(metadata_group_id, local_node_id, cluster_peers);
-    const synced_extension_packages = try server.server.svc.syncExtensionPackageStore(setup_io.io(), resolved.extension_package_store_dir);
-    if (synced_extension_packages > 0) {
-        std.log.info("metadata synced extension package store path={s} packages={d}", .{ resolved.extension_package_store_dir, synced_extension_packages });
-    }
-
     const base_uri = try server.baseUri(alloc);
     defer alloc.free(base_uri);
     std.debug.print("metadata raft api listening on {s}\n", .{base_uri});
@@ -1478,6 +1473,8 @@ pub fn runFromIterator(
     const preferred_bootstrap_campaigner = metadataClusterPreferredCampaigner(cluster_peers, local_node_id);
     const bootstrap_campaign_retry_interval_ns = metadataBootstrapCampaignRetryIntervalNs(cli.raft_tick_ms);
     var last_bootstrap_campaign_retry_ns = platform_time.monotonicNs();
+    var package_store_term: ?u64 = null;
+    var package_store_retry_at_ns: u64 = 0;
     try supervisor.publishReady();
     while (!supervisor.shouldStop(termination_signals.cancellationRequested())) {
         const agent_failure = activation.failure.load(.acquire);
@@ -1493,6 +1490,23 @@ pub fn runFromIterator(
                 if (server.campaignMetadataGroupIfBootstrapLeaderless(metadata_group_id, local_node_id) catch |err| return supervisor.fail("metadata", "bootstrap-campaign", err)) {
                     std.log.warn("metadata bootstrap campaign retry node_id={}", .{local_node_id});
                     last_bootstrap_campaign_retry_ns = now_ns;
+                }
+            }
+        }
+        const now_ns = platform_time.monotonicNs();
+        if (now_ns >= package_store_retry_at_ns) {
+            if (server.server.svc.localMetadataLeadershipTerm()) |term| {
+                if (package_store_term != term) {
+                    // Package publication requires a live majority and a running
+                    // progress driver, including on first bootstrap.
+                    if (server.server.svc.syncExtensionPackageStore(setup_io.io(), resolved.extension_package_store_dir)) |count| {
+                        package_store_term = term;
+                        if (count != 0) std.log.info("metadata synced extension package store path={s} packages={d}", .{ resolved.extension_package_store_dir, count });
+                    } else |err| {
+                        if (!isExpectedControlRoundError(err)) return supervisor.fail("metadata", "extension-package-store", err);
+                        package_store_retry_at_ns = now_ns +| std.time.ns_per_s;
+                        std.log.warn("metadata extension package store deferred err={s}", .{@errorName(err)});
+                    }
                 }
             }
         }
@@ -1572,10 +1586,10 @@ fn mountCatalog(comptime voters: usize, alloc: std.mem.Allocator, io: std.Io, su
     const admin_uri = try server.baseUri(alloc);
     defer alloc.free(admin_uri);
     std.debug.print("metadata QuePaxa peer listening on {s}\nmetadata admin api listening on {s}\n", .{ server.peer_listener.base_uri, admin_uri });
-    return runCatalog(server, io, supervisor, signals, options.allocation);
+    return runCatalog(server, io, supervisor, signals, options.allocation, options.api.extension_package_store_dir orelse unreachable);
 }
 
-fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope, allocation: antfly.metadata.reconciler.Reconciler.Config) !void {
+fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope, allocation: antfly.metadata.reconciler.Reconciler.Config, package_store_path: []const u8) !void {
     const Runtime = @TypeOf(server.*);
     var active = false;
     var relation_at_ns: u64 = 0;
@@ -1591,8 +1605,8 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
     while (!supervisor.shouldStop(signals.cancellationRequested())) {
         if (server.runtimeFailure()) |err| return supervisor.fail("metadata", "quepaxa-catalog-http", err);
         if (!active) {
-            server.activate() catch |err| switch (err) {
-                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.CatalogPublicationProofPending => {
+            server.activateWithExtensionPackages(io, package_store_path) catch |err| switch (err) {
+                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.CatalogPublicationProofPending, error.MetadataSnapshotUnavailable, error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown, error.DeadlineExceeded, error.NotLeader => {
                     try std.Io.sleep(io, .fromSeconds(1), .awake);
                     continue;
                 },

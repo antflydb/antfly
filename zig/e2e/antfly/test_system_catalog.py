@@ -15,7 +15,9 @@
 
 """System catalog identity, placement, and qualified restore regressions."""
 
+import hashlib
 import json
+import os
 import subprocess
 import tempfile
 import threading
@@ -560,6 +562,159 @@ def test_distributed_sql_native_indexes_survive_cold_majority(
             assert wait_until(removed, timeout_s=30), cluster.debug_logs()
         assert cluster.metadata_procs[0].poll() is not None
         assert cluster.data_procs[0].poll() is not None
+
+
+@pytest.fixture
+def sql_extension_store(tmp_path, monkeypatch):
+    if not os.environ.get("ANTFLY_WASMTIME_LIB"):
+        pytest.skip("set ANTFLY_WASMTIME_LIB to run SQL extension lifecycle tests")
+    path = tmp_path / "extensions"
+    name = "catalog_marker"
+    # A core module with one memory page. The three ABI exports allocate at
+    # 4096, free as a no-op, and return a 31-byte SQL result at address zero.
+    module = bytes.fromhex(
+        "0061736d0100000001130360017f017f60027f7f0060047f7f7f7f017e030403000102"
+        "050401010101075f04066d656d6f7279020016616e74666c795f657874656e73696f6e5f"
+        "616c6c6f6300001c616e74666c795f657874656e73696f6e5f667265655f627566666572"
+        "00011a616e74666c795f657874656e73696f6e5f63616c6c5f746f6f6c00020a140305"
+        "004180200b02000b09004280808080f0030b0b25010041000b1f7b2273716c5f6e756c"
+        "6c223a66616c73652c2274657874223a22313031227d"
+    )
+
+    def publish_package(version, marker, updates_from=()):
+        assert len(marker) == 3 and module.count(b'"101"') == 1
+        wasm = module.replace(b'"101"', f'"{marker}"'.encode())
+        artifact_digest = hashlib.sha256(wasm).hexdigest()
+        digest = hashlib.sha256(f"{name}:{version}:{artifact_digest}".encode()).digest()
+        package = path / "sha256" / digest.hex()
+        package.mkdir(parents=True)
+        (package / "marker.wasm").write_bytes(wasm)
+        (package / "extension.json").write_text(
+            json.dumps(
+                {
+                    "name": name,
+                    "version": version,
+                    "digest": f"sha256:{digest.hex()}",
+                    "artifacts": [
+                        {
+                            "kind": "wasm",
+                            "path": "marker.wasm",
+                            "digest": f"sha256:{artifact_digest}",
+                        }
+                    ],
+                    "install": {
+                        "scopes_supported": ["embedded_db"],
+                        "runtimes": [
+                            {"name": "sql", "mode": "wasm", "artifact": "marker.wasm"}
+                        ],
+                    },
+                    "sql": {
+                        "default_version": "1.0.0",
+                        "updates_from": list(updates_from),
+                        "exports": [
+                            {
+                                "name": "extension_marker",
+                                "runtime": "sql",
+                                "export_name": "extension_marker",
+                                "result": {"scalar": "int64"},
+                                "volatility": "immutable",
+                            }
+                        ],
+                    },
+                }
+            )
+        )
+        return digest
+
+    def publish_update():
+        digest = publish_package("2.0.0", "202", updates_from=("1.0.0",))
+        identity = hashlib.sha256(
+            f"antfly:sql-extension-package-control:v1:{name}".encode()
+        ).digest()
+        path.with_suffix(".sql-controls.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "name": name,
+                        "identity": list(identity),
+                        "expected_generation": 1,
+                        "version": "2.0.0",
+                        "package_digest": list(digest),
+                        "nonce": list(uuid.uuid4().bytes),
+                    }
+                ]
+            )
+        )
+
+    publish_package("1.0.0", "101")
+    monkeypatch.setenv("ANTFLY_EXTENSION_PACKAGE_STORE", str(path))
+    return publish_update
+
+
+@both_replication_backends
+def test_distributed_sql_extension_package_lifecycle(
+    sql_extension_store, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    writer, reader, observer = cluster.data_api_urls
+    with requests.Session() as session:
+
+        def sql(origin, statement):
+            return _execute_distributed_sql(cluster, session, origin, statement)
+
+        def ddl(origin, statement):
+            token = sql(origin, statement)["catalog_receipt"]["recovery_token"]
+            return token, _committed_sql_catalog_receipt(
+                cluster, session, origin, token
+            )
+
+        def assert_marker(origin, expected):
+            result = sql(origin, "SELECT extension_marker()")
+            assert result["rows"] == [[expected]], result
+
+        def package_sync_count(package_count):
+            return sum(
+                path.read_text().count(f" packages={package_count}\n")
+                for path in cluster.metadata_log_paths
+            )
+
+        def wait_for_package_sync(package_count, previous=0):
+            assert wait_until(
+                lambda: package_sync_count(package_count) > previous, timeout_s=30
+            ), (package_count, cluster.debug_logs())
+
+        wait_for_package_sync(1)
+        created, create_receipt = ddl(writer, "CREATE EXTENSION catalog_marker")
+        assert_marker(reader, "101")
+
+        sql_extension_store()
+        _restart_cold_majority(cluster, metadata=True)
+        wait_for_package_sync(2)
+        assert_marker(reader, "101")
+        assert (
+            _committed_sql_catalog_receipt(cluster, session, observer, created)
+            == create_receipt
+        )
+        updated, update_receipt = ddl(reader, "ALTER EXTENSION catalog_marker UPDATE")
+        assert_marker(observer, "202")
+
+        previous = package_sync_count(2)
+        _restart_cold_majority(cluster, metadata=True)
+        wait_for_package_sync(2, previous)
+        assert (
+            _committed_sql_catalog_receipt(cluster, session, observer, updated)
+            == update_receipt
+        )
+        assert_marker(observer, "202")
+        ddl(observer, "DROP EXTENSION catalog_marker")
+        missing = session.post(
+            reader + "/sql", json={"statement": "SELECT extension_marker()"}, timeout=20
+        )
+        assert missing.json()["code"] == "42883", missing.text
+        _, recreated = ddl(reader, "CREATE EXTENSION catalog_marker")
+        assert recreated["object_id"] != create_receipt["object_id"]
+        assert_marker(writer, "202")
+        assert cluster.metadata_procs[0].poll() is not None
 
 
 @both_replication_backends

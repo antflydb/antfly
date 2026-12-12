@@ -2987,6 +2987,30 @@ pub fn callBackupRestore(svc: anytype, alloc: std.mem.Allocator, context: operat
     };
 }
 
+pub fn callSqlExtension(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    return switch (input) {
+        .sql_extension_mutate => |request| mutateSqlExtension(svc, alloc, context, request),
+        .sql_extension_snapshot => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try @import("../metadata/service.zig").ensureSqlExtensionCapabilityWithContext(svc, context);
+            try context.ensureActive();
+            try request.validate();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.sqlExtensionSnapshot(alloc, svc.metadata_group_id, request, context);
+        },
+        .sql_extension_outcome => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            try request.validate();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.sqlExtensionOutcome(alloc, svc.metadata_group_id, request);
+        },
+        else => unreachable,
+    };
+}
+
 pub fn callSqlNativeIndex(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
     return switch (input) {
         .sql_native_index_mutate => |request| mutateSqlNativeIndex(svc, alloc, context, request),
@@ -3517,24 +3541,10 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .sql_native_index_prepare,
         .sql_native_index_outcome,
         => callSqlNativeIndex(svc, alloc, context, input),
-        .sql_extension_mutate => |request| mutateSqlExtension(svc, alloc, context, request),
-        .sql_extension_snapshot => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try @import("../metadata/service.zig").ensureSqlExtensionCapabilityWithContext(svc, context);
-            try context.ensureActive();
-            try request.validate();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlExtensionSnapshot(alloc, svc.metadata_group_id, request, context);
-        },
-        .sql_extension_outcome => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try request.validate();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlExtensionOutcome(alloc, svc.metadata_group_id, request);
-        },
+        .sql_extension_mutate,
+        .sql_extension_snapshot,
+        .sql_extension_outcome,
+        => callSqlExtension(svc, alloc, context, input),
         .sql_graph_preparation_read => |request| blk: {
             if (!context.setting_admin) return error.Forbidden;
             try context.ensureActive();

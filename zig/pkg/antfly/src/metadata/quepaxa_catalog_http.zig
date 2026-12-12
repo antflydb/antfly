@@ -801,6 +801,72 @@ fn AdapterFor(comptime Group: type) type {
             try retryUnapplied(session, request, changefeed_control.mutateOnService, .{ a, write, request });
         }
 
+        const ExtensionPublisher = struct {
+            const extensions = @import("../extensions/mod.zig");
+            group: *Group,
+
+            fn session(self: @This()) CatalogMutation {
+                const now = @import("antfly_platform").time.monotonicNs();
+                return CatalogMutation.init(self.group, .{ .deadline_ns = now +| 5 * std.time.ns_per_s });
+            }
+
+            pub fn upsertExtensionPackage(self: @This(), record: extensions.PackageManifest) !void {
+                var mutation = self.session();
+                return retryUnapplied(&mutation, mutation.request, register, .{record});
+            }
+
+            fn packageMatches(mutation: *CatalogMutation, arena: std.mem.Allocator, record: extensions.PackageManifest) !bool {
+                const store = mutation.group.store;
+                const packages = try store.listExtensionPackages(arena, mutation.metadata_group_id);
+                for (packages) |package| {
+                    if (!std.mem.eql(u8, package.name, record.name) or !std.mem.eql(u8, package.version, record.version)) continue;
+                    return std.mem.eql(u8, try std.json.Stringify.valueAlloc(arena, package, .{}), try std.json.Stringify.valueAlloc(arena, record, .{}));
+                }
+                return false;
+            }
+
+            fn register(mutation: *CatalogMutation, record: extensions.PackageManifest) !void {
+                try mutation.ensureLinearizableReadWithContext(mutation.request);
+                var arena = std.heap.ArenaAllocator.init(mutation.alloc);
+                defer arena.deinit();
+                const a = arena.allocator();
+                if (try packageMatches(mutation, a, record)) return;
+                try mutation.group.store.prepareExtensionPackageRegistration(a, mutation.metadata_group_id, record);
+                if (record.sql != null) try mutation.ensureSubmissionDecoder(mutation.request, topology_protocol.sql_extension_version);
+                _ = try transition_commit.apply(mutation, mutation.request, .{ .upsert_extension_package = record });
+                if (!try packageMatches(mutation, a, record)) return error.MetadataMutationOutcomeUnknown;
+            }
+
+            pub fn promoteSqlExtensionDefault(self: @This(), a: std.mem.Allocator, request: extensions.sql_package.Promotion) !extensions.sql_package.PromotionReceipt {
+                var mutation = self.session();
+                return retryUnapplied(&mutation, mutation.request, promote, .{ a, request });
+            }
+
+            fn promotionReceipt(mutation: *CatalogMutation, a: std.mem.Allocator, scratch: std.mem.Allocator, request: extensions.sql_package.Promotion) !?extensions.sql_package.PromotionReceipt {
+                const control = (try mutation.group.store.getSqlExtensionControl(scratch, mutation.metadata_group_id, request.name)) orelse return null;
+                for (control.promotions) |receipt| {
+                    if (!std.mem.eql(u8, &receipt.nonce, &request.nonce)) continue;
+                    if (!std.mem.eql(u8, &receipt.request_digest, &(try request.digest(scratch)))) return error.SqlExtensionPromotionNonceConflict;
+                    var owned = receipt;
+                    owned.version = try a.dupe(u8, receipt.version);
+                    return owned;
+                }
+                return null;
+            }
+
+            fn promote(mutation: *CatalogMutation, a: std.mem.Allocator, request: extensions.sql_package.Promotion) !extensions.sql_package.PromotionReceipt {
+                try mutation.ensureLinearizableReadWithContext(mutation.request);
+                var arena = std.heap.ArenaAllocator.init(mutation.alloc);
+                defer arena.deinit();
+                const scratch = arena.allocator();
+                if (try promotionReceipt(mutation, a, scratch, request)) |receipt| return receipt;
+                _ = try mutation.group.store.prepareSqlExtensionDefault(scratch, mutation.metadata_group_id, request);
+                try mutation.ensureSubmissionDecoder(mutation.request, topology_protocol.sql_extension_version);
+                _ = try transition_commit.apply(mutation, mutation.request, .{ .promote_sql_extension_default = request });
+                return (try promotionReceipt(mutation, a, scratch, request)) orelse error.MetadataMutationOutcomeUnknown;
+            }
+        };
+
         fn systemCatalog(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, unbound: @import("../system_catalog/server_call.zig").Call) ![]u8 {
             const reads = @import("../system_catalog/replicated_reads.zig");
             const operations = @import("../system_catalog/operations.zig");
@@ -846,6 +912,10 @@ fn AdapterFor(comptime Group: type) type {
                     if (!supportsPreparedCatalogMutation(command.mutation, command.sql_view)) return error.UnsupportedOperation;
                     return retryUnapplied(&session, request, operations.mutateSqlCatalog, .{ a, request, command });
                 },
+                .sql_extension_mutate,
+                .sql_extension_snapshot,
+                => return retryUnapplied(&session, request, operations.callSqlExtension, .{ a, request, input }),
+                .sql_extension_outcome => return operations.callSqlExtension(&session, a, request, input),
                 .sql_native_index_mutate => return retryUnapplied(&session, request, operations.callSqlNativeIndex, .{ a, request, input }),
                 .sql_native_index_prepare, .sql_native_index_outcome => return operations.callSqlNativeIndex(&session, a, request, input),
                 .sql_authorization_mutate => return retryUnapplied(&session, request, operations.callSqlAuthorization, .{ a, request, input }),
@@ -1548,6 +1618,11 @@ pub fn probeChangefeedPressure(
         visited = id;
     }
     return page.next;
+}
+
+pub fn syncExtensionPackageStore(group: anytype, io: std.Io, root_path: []const u8) !usize {
+    const Publisher = AdapterFor(@TypeOf(group.*)).ExtensionPublisher;
+    return service.syncExtensionPackageStoreWith(Publisher{ .group = group }, group.peer.alloc, io, root_path);
 }
 
 pub fn changefeedScan(group: anytype) changefeed_metadata.ScanPort {

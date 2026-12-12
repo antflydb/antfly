@@ -5056,6 +5056,19 @@ pub fn ensureSqlTriggerFunctionCapabilityWithContext(service: anytype, context: 
     try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.sql_trigger_function_version);
 }
 
+pub fn syncExtensionPackageStoreWith(publisher: anytype, alloc: std.mem.Allocator, io: std.Io, root_path: []const u8) !usize {
+    const entries = try extension_domain.scanPackageStoreAlloc(alloc, io, root_path);
+    defer extension_domain.freePackageStoreEntries(alloc, entries);
+    for (entries) |entry| try publisher.upsertExtensionPackage(entry.manifest);
+    const promotions = try extension_domain.scanSqlControlPromotionsAlloc(alloc, io, root_path);
+    defer extension_domain.freeSqlControlPromotions(alloc, promotions);
+    for (promotions) |request| {
+        const receipt = try publisher.promoteSqlExtensionDefault(alloc, request);
+        alloc.free(receipt.version);
+    }
+    return entries.len;
+}
+
 pub fn ensureSqlExtensionCapabilityWithContext(service: anytype, context: api_operation.RequestContext) !void {
     try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.sql_extension_version);
 }
@@ -8900,16 +8913,7 @@ pub const MetadataService = struct {
     }
 
     pub fn syncExtensionPackageStore(self: *MetadataService, io: std.Io, root_path: []const u8) !usize {
-        const entries = try extension_domain.scanPackageStoreAlloc(self.alloc, io, root_path);
-        defer extension_domain.freePackageStoreEntries(self.alloc, entries);
-        for (entries) |entry| try self.upsertExtensionPackage(entry.manifest);
-        const promotions = try extension_domain.scanSqlControlPromotionsAlloc(self.alloc, io, root_path);
-        defer extension_domain.freeSqlControlPromotions(self.alloc, promotions);
-        for (promotions) |request| {
-            const receipt = try self.promoteSqlExtensionDefault(self.alloc, request);
-            self.alloc.free(receipt.version);
-        }
-        return entries.len;
+        return syncExtensionPackageStoreWith(self, self.alloc, io, root_path);
     }
 
     pub fn runRound(self: *MetadataService) !void {
@@ -13747,16 +13751,7 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn syncExtensionPackageStore(self: *MetadataHttpService, io: std.Io, root_path: []const u8) !usize {
-        const entries = try extension_domain.scanPackageStoreAlloc(self.alloc, io, root_path);
-        defer extension_domain.freePackageStoreEntries(self.alloc, entries);
-        for (entries) |entry| try self.upsertExtensionPackage(entry.manifest);
-        const promotions = try extension_domain.scanSqlControlPromotionsAlloc(self.alloc, io, root_path);
-        defer extension_domain.freeSqlControlPromotions(self.alloc, promotions);
-        for (promotions) |request| {
-            const receipt = try self.promoteSqlExtensionDefault(self.alloc, request);
-            self.alloc.free(receipt.version);
-        }
-        return entries.len;
+        return syncExtensionPackageStoreWith(self, self.alloc, io, root_path);
     }
 
     pub fn runRound(self: *MetadataHttpService) !void {
