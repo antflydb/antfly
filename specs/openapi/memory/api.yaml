@@ -10912,6 +10912,13 @@ components:
           default: null
           nullable: true
           x-go-type-skip-optional-pointer: false
+        metadata:
+          type: object
+          additionalProperties: true
+          description: Application metadata. String, number and boolean values only,
+            up to 4096 encoded bytes per object.
+          default: null
+          nullable: true
       required:
       - id
       additionalProperties: false
@@ -11149,6 +11156,13 @@ components:
           default: null
           nullable: true
           x-go-type-skip-optional-pointer: false
+        metadata:
+          type: object
+          additionalProperties: true
+          description: Application metadata. String, number and boolean values only,
+            up to 4096 encoded bytes per object.
+          default: null
+          nullable: true
       required:
       - id
       - subject
@@ -12216,6 +12230,13 @@ components:
               default: null
               nullable: true
               x-go-type-skip-optional-pointer: false
+            metadata:
+              type: object
+              additionalProperties: true
+              description: Application metadata. String, number and boolean values
+                only, up to 4096 encoded bytes per object.
+              default: null
+              nullable: true
           required:
           - id
           - subject
@@ -13945,6 +13966,13 @@ components:
                         default: null
                         nullable: true
                         x-go-type-skip-optional-pointer: false
+                      metadata:
+                        type: object
+                        additionalProperties: true
+                        description: Application metadata. String, number and boolean
+                          values only, up to 4096 encoded bytes per object.
+                        default: null
+                        nullable: true
                     required:
                     - id
                     additionalProperties: false
@@ -14269,6 +14297,14 @@ components:
                               default: null
                               nullable: true
                               x-go-type-skip-optional-pointer: false
+                            metadata:
+                              type: object
+                              additionalProperties: true
+                              description: Application metadata. String, number and
+                                boolean values only, up to 4096 encoded bytes per
+                                object.
+                              default: null
+                              nullable: true
                           required:
                           - id
                           additionalProperties: false
@@ -14599,6 +14635,13 @@ components:
               default: null
               nullable: true
               x-go-type-skip-optional-pointer: false
+            metadata:
+              type: object
+              additionalProperties: true
+              description: Application metadata. String, number and boolean values
+                only, up to 4096 encoded bytes per object.
+              default: null
+              nullable: true
           required:
           - id
           - subject
@@ -14968,6 +15011,13 @@ components:
               default: null
               nullable: true
               x-go-type-skip-optional-pointer: false
+            metadata:
+              type: object
+              additionalProperties: true
+              description: Application metadata. String, number and boolean values
+                only, up to 4096 encoded bytes per object.
+              default: null
+              nullable: true
           required:
           - id
           - subject
@@ -15147,6 +15197,22 @@ components:
           items:
             type: object
             properties:
+              evidence_metadata:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    metadata:
+                      type: object
+                      additionalProperties: true
+                      description: Application metadata. String, number and boolean
+                        values only, up to 4096 encoded bytes per object.
+                  required:
+                  - id
+                  - metadata
+                  additionalProperties: false
               memory:
                 type: object
                 properties:
@@ -15384,6 +15450,13 @@ components:
                         default: null
                         nullable: true
                         x-go-type-skip-optional-pointer: false
+                      metadata:
+                        type: object
+                        additionalProperties: true
+                        description: Application metadata. String, number and boolean
+                          values only, up to 4096 encoded bytes per object.
+                        default: null
+                        nullable: true
                     required:
                     - id
                     - subject
@@ -16150,6 +16223,14 @@ components:
                               default: null
                               nullable: true
                               x-go-type-skip-optional-pointer: false
+                            metadata:
+                              type: object
+                              additionalProperties: true
+                              description: Application metadata. String, number and
+                                boolean values only, up to 4096 encoded bytes per
+                                object.
+                              default: null
+                              nullable: true
                           required:
                           - id
                           additionalProperties: false
@@ -16498,6 +16579,13 @@ components:
                     default: null
                     nullable: true
                     x-go-type-skip-optional-pointer: false
+                  metadata:
+                    type: object
+                    additionalProperties: true
+                    description: Application metadata. String, number and boolean
+                      values only, up to 4096 encoded bytes per object.
+                    default: null
+                    nullable: true
                 required:
                 - id
                 - subject
@@ -17626,6 +17714,46 @@ components:
               maximum: 9223372036854775807
               format: int64
               x-go-type: int64
+            recall_index:
+              type: object
+              properties:
+                ready:
+                  type: boolean
+                backfill_complete:
+                  type: boolean
+                pending_items:
+                  type: integer
+                  minimum: 0
+                  maximum: 18446744073709551615
+                  format: uint64
+                  x-go-type: uint64
+                blocked_items:
+                  type: integer
+                  minimum: 0
+                  maximum: 18446744073709551615
+                  format: uint64
+                  x-go-type: uint64
+                counts_truncated:
+                  type: boolean
+                last_progress_at:
+                  type: integer
+                  minimum: -9223372036854775808
+                  maximum: 9223372036854775807
+                  format: int64
+                  x-go-type: int64
+                  nullable: true
+                  x-go-type-skip-optional-pointer: false
+              required:
+              - ready
+              - backfill_complete
+              - pending_items
+              - blocked_items
+              - counts_truncated
+              - last_progress_at
+              additionalProperties: false
+              default: null
+              nullable: true
+              x-go-type-skip-optional-pointer: false
           required:
           - database
           - namespace

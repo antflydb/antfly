@@ -84,6 +84,10 @@ def main():
     exported = json.loads(native)
     mcp_tools = exported.pop("_memory_mcp_tools")
     schemas = convert(exported)
+    # A null (unavailable) index must remain distinct from pending backfill
+    # with zero queued items in the generated Go inspection response.
+    state = schemas["MemoryInspection"]["properties"]["state"]
+    state["properties"]["recall_index"]["x-go-type-skip-optional-pointer"] = False
 
     def pin_integer_contract(value):
         if isinstance(value, list):

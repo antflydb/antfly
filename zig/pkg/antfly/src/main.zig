@@ -287,6 +287,7 @@ fn printUsage(argv0: []const u8) void {
         \\  completion     Generate shell completions (bash, zsh, fish)
         \\
         \\client global options (before command or before its local options):
+        \\  --url <url>                  Server URL for client commands (overrides ANTFLY_URL)
         \\  --agent / --no-agent          Compact bounded JSON with completeness metadata
         \\  --fingerprint ordered|multiset     Compare complete received results (response-local)
         \\  --output auto|json|compact|table   Default: human tables; agent: compact envelope
