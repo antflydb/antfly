@@ -32,7 +32,6 @@ import {
   rerankingSearch,
   rerankingStep,
   searchOrderRows,
-  TEXT_ADDRESS_LIMIT,
   textChunks,
   textRequest,
   textSize,
@@ -171,35 +170,38 @@ describe("the chunking explorer's request", () => {
     );
   });
 
-  it("keeps long typed text whole in this browser and its start in the address", () => {
-    localStorage.clear();
-    const long = "word ".repeat(TEXT_ADDRESS_LIMIT);
-    const form = { ...defaultChunkingForm(), source: "text" as const, text: long };
+  it("never holds typed text, which the form held completes", () => {
+    const form = {
+      ...defaultChunkingForm(),
+      source: "text" as const,
+      text: "marker-chunking-text",
+    };
     const params = chunkingParams(form);
-    expect(params.get("text")).toHaveLength(TEXT_ADDRESS_LIMIT);
-    expect(params.get("text-length")).toBe(`${long.length}`);
-    expect(readChunkingForm(params)?.text).toBe(long);
+    expect(params.toString()).not.toContain("marker-chunking-text");
+    expect(params.has("text")).toBe(false);
     expect(chunkedIn(params)).toBe(true);
-    // Another browser holds only the start: it is loaded and waits for a run.
-    localStorage.clear();
-    expect(readChunkingForm(params)?.text).toBe(long.slice(0, TEXT_ADDRESS_LIMIT));
-    expect(chunkedIn(params)).toBe(false);
+    expect(readChunkingForm(params, form)).toEqual(form);
+    expect(readChunkingForm(params, null)).toBeNull();
+    expect(readChunkingForm(params, defaultChunkingForm())?.source).toBe("text");
+  });
+
+  it("ignores typed text an older address held", () => {
+    const params = new URLSearchParams("source=text&text=marker-old-text&model=fixed");
+    expect(readChunkingForm(params, null)).toBeNull();
+    const held = { ...defaultChunkingForm(), source: "text" as const, text: "held" };
+    expect(readChunkingForm(params, held)?.text).toBe("held");
   });
 
   it("goes to the address and back, with the documents picked once they were chunked", () => {
     const form = { ...defaultChunkingForm(), query: "ants", separator: ". ", documents: "2" };
     const params = chunkingParams(form);
     expect(params.get("separator")).toBe("sentence");
-    expect(readChunkingForm(params)).toEqual(form);
+    expect(readChunkingForm(params, form)).toEqual(form);
     expect(chunkedIn(params)).toBe(false);
     const picked = chunkingParams({ ...form, picks: ["a", "b,c"] }, true);
     expect(chunkedIn(picked)).toBe(true);
-    expect(readChunkingForm(picked)?.picks).toEqual(["a", "b,c"]);
-    const text = { ...defaultChunkingForm(), source: "text" as const, text: "One.\n\nTwo." };
-    const textParams = chunkingParams(text);
-    expect(chunkedIn(textParams)).toBe(true);
-    expect(readChunkingForm(textParams)).toEqual(text);
-    expect(readChunkingForm(new URLSearchParams("model=fixed"))).toBeNull();
+    expect(readChunkingForm(picked, null)?.picks).toEqual(["a", "b,c"]);
+    expect(readChunkingForm(new URLSearchParams("model=fixed"), form)).toBeNull();
   });
 
   it("chunks every document found until the person picks", () => {

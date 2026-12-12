@@ -51,6 +51,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     defer model_manager.deinit();
 
     const model = try model_manager.loadFromDir(opts.model_dir);
+    if (model.manifest.native_arch_hint == .nemotron3_diarization) return error.UnsupportedClassificationExtraction;
     const entailment_idx = opts.entailment_index orelse detectEntailmentIndex(model);
     var pipeline = model.classificationPipeline(allocator, .{
         .max_length = model.manifest.max_position_embeddings,

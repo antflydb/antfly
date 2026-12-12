@@ -89,3 +89,25 @@ test("invalid profiles and sample rates cannot alias valid WASM arguments", () =
   assert.throws(() => openDiarizationStream({}, {}, { profile: "constructor" }), RangeError);
   assert.throws(() => diarize({}, {}, new Float32Array(1), 2 ** 32 + 16000), RangeError);
 });
+
+test("failed push and finish retire the diarization stream exactly once", () => {
+  for (const method of ["push", "finish"]) {
+    const closed = [];
+    const abi = {
+      alloc: () => 1,
+      size: (n) => n,
+      free() {},
+      writeArray() {},
+      invoke(name) {
+        if (name === "diarization_stream_open") return 7;
+        throw new Error("backend failure");
+      },
+      exports: { diarization_stream_close: (handle) => closed.push(handle) },
+    };
+    const stream = openDiarizationStream(abi, { handle: 1 });
+    assert.throws(() => stream[method](new Float32Array(2)), /backend failure/);
+    assert.throws(() => stream.finish(), /closed/);
+    stream.close();
+    assert.deepEqual(closed, [7]);
+  }
+});

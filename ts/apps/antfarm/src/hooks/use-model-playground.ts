@@ -14,13 +14,13 @@ import { useInferenceConnection } from "@/hooks/use-api-connection";
 import { useConnectedModels, useSelectedInferenceModels } from "@/hooks/use-connections";
 import type { ApiConnection } from "@/lib/api-request";
 import {
+  boundDraft,
   CONNECTION_PARAM,
-  clearDraft,
-  keepDraft,
+  clearBoundDraft,
+  keepBoundDraft,
   MODEL_PARAM,
   type ModelTool,
   modelsTaking,
-  readDraft,
   toolConnections,
   toolQueryKey,
 } from "@/lib/model-playground";
@@ -103,33 +103,32 @@ export interface ToolFormBase {
 }
 
 /**
- * The form of a page. It follows the address, which holds the request that
- * was run, as an explorer's does. With no request in the address it starts
- * from the draft this browser kept, and a `model` in the address is chosen.
- * What is filled in and not run is kept as the draft. "Reset request" lets
- * the draft go.
+ * The form of a page. The address holds the choices of the request that was
+ * run, never its texts, and the form follows it, as an explorer's does. The
+ * page starts from the draft this browser kept, when it was entered for the
+ * same connection and the model the address names, with the choices the
+ * address holds, and a `model` in the address is chosen. Nothing runs until
+ * the person runs it. What is filled in is kept as the draft. "Reset request"
+ * lets the draft go.
  */
 export function useToolForm<Form extends ToolFormBase>({
   tool,
   path,
   read,
-  readPartial,
   write,
   initial,
   draft = true,
   shown,
+  strip,
 }: {
   tool: ModelTool;
   path: string;
-  /** The request the address holds, or null when it holds none to run. */
-  read: (params: URLSearchParams) => Form | null;
   /**
-   * The request an address holds only the start of, because its texts were
-   * longer than an address holds and this browser does not keep them whole.
-   * It is loaded into the form and is not run.
+   * The request the address holds, with the texts of `held`, or null when it
+   * holds none to run. With no form held, a request that needs a text is null.
    */
-  readPartial?: (params: URLSearchParams) => Form | null;
-  /** The address of a request, without its model and its connection, which are added. */
+  read: (params: URLSearchParams, held: Form | null) => Form | null;
+  /** The address of a request, without its texts, its model and its connection. */
   write: (form: Form) => URLSearchParams;
   /** The form a page starts with when nothing is kept. */
   initial: () => Form;
@@ -137,17 +136,19 @@ export function useToolForm<Form extends ToolFormBase>({
   draft?: boolean;
   /** Address parameters that choose what is shown of a result, as the view does. */
   shown?: string[];
+  /** Address parameters an older address held texts in, taken out when the page opens. */
+  strip?: string[];
 }) {
   const [params] = useSearchParams();
   const { inferenceConnectionId } = useApiConfig();
   const named = params.get(MODEL_PARAM) ?? "";
+  // The connection the page opens with: the one the address names, or the one in use.
+  const destination = params.get(CONNECTION_PARAM) ?? inferenceConnectionId;
   const start = useCallback((): Form => {
-    const partial = readPartial?.(params) ?? null;
-    if (partial) return partial;
-    const kept = draft ? readDraft<Form>(tool) : null;
+    const kept = draft ? boundDraft<Form>(tool, destination, named) : null;
     const form = { ...initial(), ...(kept ?? {}) } as Form;
     return named ? { ...form, model: named } : form;
-  }, [draft, tool, initial, named, readPartial, params]);
+  }, [draft, tool, initial, named, destination]);
   const writeAll = useCallback(
     (form: Form) => {
       const next = write(form);
@@ -157,18 +158,29 @@ export function useToolForm<Form extends ToolFormBase>({
     },
     [write, inferenceConnectionId]
   );
-  const address = useAddressForm<Form>({ path, read, write: writeAll, initial: start, shown });
+  const address = useAddressForm<Form>({
+    path,
+    read,
+    write: writeAll,
+    initial: start,
+    shown,
+    strip,
+  });
   const { form } = address;
+  // The form the page opened with is not kept over the draft, which may be
+  // another destination's. A form changed since is kept, with its connection.
+  const opened = useRef(form);
   useEffect(() => {
-    if (draft) keepDraft(tool, form);
-  }, [draft, tool, form]);
+    if (!draft || form === opened.current) return;
+    keepBoundDraft(tool, inferenceConnectionId, form);
+  }, [draft, tool, form, inferenceConnectionId]);
   return {
     ...address,
-    /** Runs what the form holds: the address takes it with its model and connection. */
+    /** Runs what the form holds: the address takes its choices, with its model and connection. */
     submit: (refetch: () => void) => address.submit(refetch, writeAll(form)),
     /** Empties the form and the address, and lets the draft go. */
     reset: () => {
-      clearDraft(tool);
+      clearBoundDraft(tool, inferenceConnectionId);
       address.reset();
     },
     /** The connection the address ran on, or null when it names none. */
@@ -210,6 +222,9 @@ export function useToolRun<Request, Result>(
     enabled: asked !== null,
     // A request answers once. It is asked again when the person runs it again.
     staleTime: Number.POSITIVE_INFINITY,
+    // A result no page shows is let go, so a request the person runs again
+    // after the history returns to it is asked again.
+    gcTime: 0,
     retry: false,
   });
   return {

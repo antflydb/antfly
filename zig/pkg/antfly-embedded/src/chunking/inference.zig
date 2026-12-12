@@ -860,13 +860,13 @@ fn decodeModelChunks(a: Allocator, response: inference_api.ChunkEmbeddingRespons
         }
         if (raw.speaker) |label| coordinates.speaker = inference_chunker.diarization.SpeakerId.parse(label) catch return error.InvalidChunkerResponse;
         if (raw.speakers) |labels| {
-            var bits: u8 = 0;
+            var set: inference_chunker.diarization.SpeakerSet = .{};
             for (labels) |label| {
                 const id = inference_chunker.diarization.SpeakerId.parse(label) catch return error.InvalidChunkerResponse;
                 if (id.index >= inference_chunker.diarization.max_speakers) return error.InvalidChunkerResponse;
-                bits |= @as(u8, 1) << @intCast(id.index);
+                set.add(@intCast(id.index));
             }
-            coordinates.speakers = .{ .bits = bits };
+            coordinates.speakers = set;
         }
         var owned_pictures: ?[]u64 = null;
         defer if (owned_pictures) |pictures| a.free(pictures);

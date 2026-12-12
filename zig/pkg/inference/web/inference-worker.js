@@ -1399,15 +1399,20 @@ self.onmessage = async (e) => {
       case 'diarization-stream-push': {
         const stream = diarizationStreams.get(e.data.stream);
         if (!stream) throw new Error('Unknown diarization stream');
-        self.postMessage({ type: 'diarization-stream-push-done', id, result: stream.push(e.data.pcm) });
+        try {
+          self.postMessage({ type: 'diarization-stream-push-done', id, result: stream.push(e.data.pcm) });
+        } catch (error) {
+          diarizationStreams.delete(e.data.stream);
+          stream.close();
+          throw error;
+        }
         break;
       }
       case 'diarization-stream-finish': {
         const stream = diarizationStreams.get(e.data.stream);
         if (!stream) throw new Error('Unknown diarization stream');
-        const result = stream.finish();
-        stream.close();
         diarizationStreams.delete(e.data.stream);
+        const result = stream.finish();
         self.postMessage({ type: 'diarization-stream-finish-done', id, result });
         break;
       }

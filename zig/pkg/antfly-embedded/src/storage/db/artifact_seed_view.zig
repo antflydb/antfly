@@ -67,12 +67,20 @@ fn exportTranscriptSpans(a: Allocator, items: []const std.json.Value) !std.json.
         if (speaker) |value| {
             if (value == .string) try span.put(a, "speaker", value) else if (jsonInteger(value)) |index| if (index >= 0) try span.put(a, "speaker", .{ .string = try speakerLabel(a, @intCast(index)) });
         }
-        if (item.object.get("speakers")) |value| if (jsonInteger(value)) |mask| if (mask != 0) {
-            var labels = std.json.Array.init(a);
-            var bits: u64 = @intCast(mask & 0xff);
-            while (bits != 0) : (bits &= bits - 1) try labels.append(.{ .string = try speakerLabel(a, @ctz(bits)) });
-            try span.put(a, "speakers", .{ .array = labels });
-        };
+        if (item.object.get("speakers")) |value| {
+            const mask = @import("../../chunking/speaker_mask.zig");
+            const low = std.math.cast(u8, jsonInteger(value) orelse 0) orelse return error.InvalidArtifactSeed;
+            var extra: ?mask.Extra = null;
+            if (item.object.get("extra_speakers")) |words| {
+                if (words == .array) extra = try std.json.parseFromValueLeaky(mask.Extra, a, words, .{});
+            }
+            var bits = mask.bits(low, extra);
+            if (bits != 0) {
+                var labels = std.json.Array.init(a);
+                while (bits != 0) : (bits &= bits - 1) try labels.append(.{ .string = try speakerLabel(a, @ctz(bits)) });
+                try span.put(a, "speakers", .{ .array = labels });
+            }
+        }
         try out.append(.{ .object = span });
     }
     return .{ .array = out };

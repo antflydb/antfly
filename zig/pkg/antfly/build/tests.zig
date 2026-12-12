@@ -1211,6 +1211,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "SQL command producer native outbox aborts every staged write before WAL publication",
         "SQL command producer native providers must prove transaction-wide shared writer serialization",
         "SQL command producer native idle facade handoff stages one command and cannot adopt ready or executing SQL",
+        "SQL command producer native restarted process adopts a durable connection with its open transaction",
         "SQL command producer native orphaned connections retire through native fences without evaluating SQL",
         "SQL command producer native closure survives a delayed renewal after its outbox was superseded",
         "SQL command producer native retired sources preserve independent connection begin and terminal reconciliation",
@@ -9435,7 +9436,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.aggregations.",
             "storage.db.aggregation_doc_values.",
             "storage.db.aggregations_contract.",
-            "storage.db.core.",
             "storage.db.apply_rw_lock.",
             "storage.db.artifact_ids.",
             "storage.db.artifact_activation_boundary.",
@@ -9702,7 +9702,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.lsm_vopr.",
         },
         &.{
-            "storage.backend_scan.",
             "storage.backend_adapter.",
             "storage.backend_scan.",
             "storage.transaction_cohort_proof.",

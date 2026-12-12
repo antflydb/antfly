@@ -85,6 +85,8 @@ pub const VideoSpeakerResult = struct {
     pcm: ?@import("media_chunking_audio.zig").Lease = null,
 };
 
+pub const SpeakerTurn = struct { end_ns: i64, heard: chunker.diarization.Heard };
+
 pub const SpeakerAnalysis = struct {
     context: *anyopaque,
     prepare: *const fn (*anyopaque, std.mem.Allocator, @import("media_chunking_audio.zig").Provider, usize, [32]u8, []const u8, bool) anyerror!void,
@@ -95,7 +97,7 @@ pub const SpeakerAnalysis = struct {
     checkpoint: ?*const fn (*anyopaque, bool) void = null,
     /// Idempotent: the provider scope closes first; run() also closes on failure.
     close: ?*const fn (*anyopaque) void = null,
-    boundary: ?*const fn (*anyopaque, i64, i64) anyerror!chunker.diarization.Span = null,
+    boundary: ?*const fn (*anyopaque, i64, i64) anyerror!SpeakerTurn = null,
     /// Only a selected speaker boundary affects parent identities.
     recipe_id: ?[]const u8 = null,
 };
@@ -114,9 +116,9 @@ pub const ShotAnalysis = struct {
 
 /// Stamp a turn's speakers on chunk coordinates: `speaker` when exactly
 /// one person spoke, `speakers` whenever anyone did.
-fn setTurnSpeakers(coordinates: *planning.Coordinates, set: u8) void {
-    coordinates.speaker = if (@popCount(set) == 1) .{ .index = @ctz(set) } else null;
-    coordinates.speakers = if (set == 0) null else .{ .bits = set };
+fn setTurnSpeakers(coordinates: *planning.Coordinates, heard: chunker.diarization.Heard) void {
+    coordinates.speaker = if (heard.single()) |index| .{ .index = index } else null;
+    coordinates.speakers = if (heard.count == 0) null else heard.speakerSet();
 }
 
 pub const Request = struct {
@@ -773,7 +775,7 @@ pub const Runner = struct {
                 const turn = try analysis.boundary.?(analysis.context, descriptor.coordinates.start_ns.?, descriptor.coordinates.end_ns.?);
                 speaker_cut = turn.end_ns < descriptor.coordinates.end_ns.?;
                 descriptor.coordinates.end_ns = turn.end_ns;
-                setTurnSpeakers(&descriptor.coordinates, turn.speakers);
+                setTurnSpeakers(&descriptor.coordinates, turn.heard);
                 cursor.offset_ns = turn.end_ns;
             }
             const first: usize = @intCast(@min(provider.samples, @divFloor(@as(u128, @intCast(descriptor.coordinates.start_ns.?)) * provider.sample_rate + std.time.ns_per_s - 1, std.time.ns_per_s)));
@@ -882,7 +884,7 @@ pub const Runner = struct {
                 if (last < actual_samples) descriptor.coordinates.end_ns = @intCast(@divFloor(@as(u128, last) * std.time.ns_per_s, provider.sample_rate));
                 const analysis = self.request.speaker_analysis.?;
                 const turn = try analysis.boundary.?(analysis.context, descriptor.coordinates.start_ns.?, descriptor.coordinates.end_ns.?);
-                setTurnSpeakers(&descriptor.coordinates, if (turn.end_ns >= descriptor.coordinates.end_ns.?) turn.speakers else 0);
+                setTurnSpeakers(&descriptor.coordinates, if (turn.end_ns >= descriptor.coordinates.end_ns.?) turn.heard else .{});
             }
             if (last < actual_samples) {
                 const stop: i64 = @intCast(@divFloor(@as(u128, last) * std.time.ns_per_s, provider.sample_rate));
@@ -1540,13 +1542,13 @@ pub const Runner = struct {
             cursor.offset_ns = stop;
         }
         if (turn) |found| {
-            setTurnSpeakers(&shape.coordinates, found.heard);
+            setTurnSpeakers(&shape.coordinates, chunker.diarization.Heard.fromTimes(found.times));
             if (found.carried or cut_at_limit) shape.coordinates.speaker = null;
         }
         return shape;
     }
 
-    const VideoTurn = struct { stop: i64, heard: u8, carried: bool };
+    const VideoTurn = struct { stop: i64, times: [chunker.diarization.max_speakers]i64, carried: bool };
 
     /// Where the soundtrack's speaker turns close a window starting at
     /// `start`, or null when the soundtrack cannot be analyzed.
@@ -1564,11 +1566,11 @@ pub const Runner = struct {
         try analysis.ensure_video.?(analysis.context, .{ .ordinal = self.video_ordinal_base + shape.ordinal, .start = start, .end = limit, .extent = range.extent, .first = range.first }, optional_provider, &result);
         if (result.failures[self.boundary_target_index] != null) return null;
         var stop = start;
-        var heard: u8 = 0;
+        var times: [chunker.diarization.max_speakers]i64 = @splat(0);
         var carried = false;
         while (true) {
             const span = try analysis.boundary.?(analysis.context, stop, limit);
-            heard |= span.speakers;
+            for (&times, span.heard.time) |*total, duration| total.* += duration;
             if (span.end_ns <= stop) {
                 stop = limit;
                 break;
@@ -1577,7 +1579,7 @@ pub const Runner = struct {
             if (stop >= limit or stop - start >= minimum) break;
             carried = true;
         }
-        return .{ .stop = @min(stop, limit), .heard = heard, .carried = carried };
+        return .{ .stop = @min(stop, limit), .times = times, .carried = carried };
     }
 
     fn videoCursor(self: *const Runner, duration: i128) !planning.Temporal {
@@ -3844,10 +3846,10 @@ test "model aware media speaker turns preserve hard model caps source clocks and
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.prepared += 1;
         }
-        fn boundary(raw: *anyopaque, start: i64, end: i64) !chunker.diarization.Span {
+        fn boundary(raw: *anyopaque, start: i64, end: i64) !SpeakerTurn {
             const self: *@This() = @ptrCast(@alignCast(raw));
             const stop = self.timeline.turnEnd(start, end);
-            return .{ .start_ns = start, .end_ns = stop, .speakers = self.timeline.heard(start, stop).mask() };
+            return .{ .end_ns = stop, .heard = self.timeline.heard(start, stop) };
         }
         fn accept(raw: *anyopaque, item: Item) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -4379,12 +4381,12 @@ test "model aware media video model windows close at soundtrack speaker turns" {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.analyzed_through = @max(self.analyzed_through, window.end);
         }
-        fn boundary(raw: *anyopaque, start: i64, end: i64) !chunker.diarization.Span {
+        fn boundary(raw: *anyopaque, start: i64, end: i64) !SpeakerTurn {
             const self: *@This() = @ptrCast(@alignCast(raw));
             // Turns are only known where the soundtrack was analyzed.
             try std.testing.expect(end <= self.analyzed_through);
             const stop = self.timeline.turnEnd(start, end);
-            return .{ .start_ns = start, .end_ns = stop, .speakers = self.timeline.heard(start, stop).mask() };
+            return .{ .end_ns = stop, .heard = self.timeline.heard(start, stop) };
         }
         fn accept(raw: *anyopaque, item: Item) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));

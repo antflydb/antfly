@@ -1,10 +1,17 @@
 import type { InferenceGatewayModel } from "@antfly/sdk";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetDraftsForTest, setDraftOwner } from "./drafts";
 import {
+  clearGatewayDraft,
+  DECISION_BATCH,
+  DECISION_IMAGE,
   decisionBatchSample,
+  decisionImageSample,
   defaultGatewayForm,
   GatewayLimitError,
   GatewayRefusal,
+  gatewayDecisionSample,
+  gatewayDraft,
   gatewayEdited,
   gatewayErrorMessage,
   gatewayFailureData,
@@ -14,6 +21,7 @@ import {
   gatewayRequest,
   gatewaySample,
   inferenceGatewayRequest,
+  keepGatewayDraft,
   readGatewayForm,
   runGateway,
 } from "./gateway";
@@ -197,19 +205,119 @@ describe("gateway samples and defaults", () => {
 });
 
 describe("gateway address", () => {
-  it("keeps the operation and the request, and reads them back", () => {
+  const decider = model({ id: "d", task: "decide", gateway_capabilities: { images: "supported" } });
+
+  it("never holds the request's JSON", () => {
+    const sample = defaultGatewayForm("generators/chat");
+    const forms = [
+      sample,
+      gatewayEdited(sample, '{"messages":[{"role":"user","content":"marker-gateway-body"}]}'),
+      gatewayDecisionSample(gatewayEdited(sample, "marker-gateway-body"), DECISION_BATCH, decider),
+    ];
+    for (const form of forms) {
+      const params = gatewayParams(form);
+      expect(params.toString()).not.toContain("marker-gateway-body");
+      expect(params.toString()).not.toContain("messages");
+      expect(params.has("body")).toBe(false);
+    }
+  });
+
+  it("names a sample the person has not edited, and reads it back as that sample", () => {
     const form = { ...defaultGatewayForm("embedders/e"), operation: "embed" as const };
     const params = gatewayParams(form);
+    expect(params.get("op")).toBe("embed");
+    expect(params.get("sample")).toBe("embed");
     params.set("model", "embedders/e");
-    expect(readGatewayForm(params)).toEqual({
+    expect(readGatewayForm(params, null)).toEqual({
+      ...form,
+      request: gatewaySample("embed"),
+      automaticOperation: false,
+      requestIsSample: true,
+    });
+  });
+
+  it("names the decision samples, and reads each back", () => {
+    for (const name of [DECISION_IMAGE, DECISION_BATCH] as const) {
+      const form = gatewayDecisionSample(defaultGatewayForm("d", [decider]), name, decider);
+      const params = gatewayParams(form);
+      expect(params.get("op")).toBe("decisions");
+      expect(params.get("sample")).toBe(name);
+      params.set("model", "d");
+      const read = readGatewayForm(params, null, [decider]);
+      expect(read?.sample).toBe(name);
+      expect(read?.request).toBe(
+        name === DECISION_IMAGE ? decisionImageSample() : decisionBatchSample(decider)
+      );
+    }
+  });
+
+  it("reads an edited request back with the JSON of the form held, and none without it", () => {
+    const form = gatewayEdited(defaultGatewayForm("generators/chat"), '{"messages":[]}');
+    const params = gatewayParams(form);
+    expect(params.has("sample")).toBe(false);
+    params.set("model", "generators/chat");
+    expect(readGatewayForm(params, null)).toBeNull();
+    expect(readGatewayForm(params, form)).toEqual({
       ...form,
       automaticOperation: false,
       requestIsSample: false,
+      sample: null,
     });
   });
-  it("holds no request for an address with only a model", () => {
-    expect(readGatewayForm(new URLSearchParams("model=generators%2Fchat"))).toBeNull();
-    expect(readGatewayForm(new URLSearchParams("op=nothing&body=%7B%7D"))).toBeNull();
+
+  it("holds no request for an address with only a model, and ignores an older body", () => {
+    expect(readGatewayForm(new URLSearchParams("model=generators%2Fchat"), null)).toBeNull();
+    expect(readGatewayForm(new URLSearchParams("op=nothing&body=%7B%7D"), null)).toBeNull();
+    const old = new URLSearchParams("op=chat%2Fcompletions&body=%7B%22secret%22%3A1%7D");
+    expect(readGatewayForm(old, null)).toBeNull();
+    const held = gatewayEdited(defaultGatewayForm(), '{"messages":[]}');
+    expect(readGatewayForm(old, held)?.request).toBe('{"messages":[]}');
+  });
+});
+
+describe("gateway draft", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    resetDraftsForTest();
+  });
+  afterEach(() => {
+    localStorage.clear();
+    resetDraftsForTest();
+  });
+
+  it("restores the draft when the address names no model, or the draft's model", () => {
+    const kept = gatewayEdited(defaultGatewayForm("generators/chat"), '{"kept":true}');
+    keepGatewayDraft(kept);
+    expect(gatewayDraft(new URLSearchParams())?.request).toBe('{"kept":true}');
+    expect(gatewayDraft(new URLSearchParams("model=generators%2Fchat"))).toEqual(kept);
+    expect(gatewayDraft(new URLSearchParams("model=embedders%2Fe"))).toBeNull();
+    clearGatewayDraft();
+    expect(gatewayDraft(new URLSearchParams())).toBeNull();
+  });
+
+  it("holds no draft when none was kept", () => {
+    expect(gatewayDraft(new URLSearchParams())).toBeNull();
+  });
+
+  it("is kept in memory alone, for any owner, and is gone when the page is loaded again", () => {
+    for (const owner of [{ username: "ada" }, "nobody", "none", "unknown"] as const) {
+      resetDraftsForTest();
+      setDraftOwner("/db/v1", owner);
+      keepGatewayDraft(gatewayEdited(defaultGatewayForm("generators/chat"), '{"api_key":"k"}'));
+      expect(localStorage.length).toBe(0);
+      expect(sessionStorage.length).toBe(0);
+      expect(gatewayDraft(new URLSearchParams())?.request).toBe('{"api_key":"k"}');
+    }
+    resetDraftsForTest();
+    setDraftOwner("/db/v1", "nobody");
+    expect(gatewayDraft(new URLSearchParams())).toBeNull();
+  });
+
+  it("is let go when another account signs in", () => {
+    setDraftOwner("/db/v1", { username: "ada" });
+    keepGatewayDraft(gatewayEdited(defaultGatewayForm("generators/chat"), '{"api_key":"k"}'));
+    setDraftOwner("/db/v1", { username: "bob" });
+    expect(gatewayDraft(new URLSearchParams())).toBeNull();
   });
 });
 

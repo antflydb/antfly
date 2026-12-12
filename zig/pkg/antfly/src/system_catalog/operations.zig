@@ -3502,11 +3502,24 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .sql_sequence_counter_mutate,
         .sql_sequence_counter_outcome,
         => callSqlSequence(svc, alloc, context, input),
-        .native_memory_create => |request| blk: {
+        .native_memory_create, .native_memory_drop => blk: {
             if (!context.setting_admin) return error.Forbidden;
+            try input.validateNativeMemoryMutation(context.native_service);
+            var owned = if (input == .native_memory_create) input.native_memory_create else input.native_memory_drop.request;
+            if (input == .native_memory_drop and input.native_memory_drop.prepare) {
+                try context.ensureActive();
+                const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.native_service_tables_version);
+                const target: domain.Target = .{ .database = owned.mutation.database, .namespace = owned.mutation.namespace, .table = owned.mutation.name };
+                try svc.ensureLinearizableReadWithContext(context);
+                const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+                const table = (try store.resolveSystemCatalogIdentity(alloc, svc.metadata_group_id, target)) orelse return error.TableNotFound;
+                defer table.deinit(alloc);
+                if (table.table_id != owned.mutation.expected_resource_id.? or table.native_service != .memory) return error.CatalogGenerationChanged;
+                try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
+                break :blk alloc.dupe(u8, "null");
+            }
             var admitted = context;
             admitted.native_service = .memory;
-            var owned = request;
             owned.mutation.native_service = .memory;
             break :blk mutate(svc, alloc, admitted, owned);
         },

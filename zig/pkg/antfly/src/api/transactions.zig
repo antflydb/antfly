@@ -3559,13 +3559,89 @@ pub const DurableSessionStore = struct {
         return raw[1] == 1;
     }
 
+    pub const SqlConnectionTransactionUse = enum { local, restart };
+
+    /// Recheck the attached transaction in the writer cut that adopts its
+    /// command source. The execution record avoids loading staged SQL rows.
+    pub fn sqlConnectionTransactionOpenTxn(self: *DurableSessionStore, txn: anytype, connection: sql_connection_record.Record, use: SqlConnectionTransactionUse) !bool {
+        const id = connection.active_txn orelse return true;
+        if (try loadConnectionExecutionTxn(txn, id)) |raw| {
+            var hash: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(connection.principal, &hash, .{});
+            return raw[1] == 0 and connectionExecutionOwnerMatches(raw, connection.id, connection.owner_node_id) and
+                std.mem.eql(u8, raw[42..74], &hash) and
+                (use == .local or try self.connectionTransactionHasDurablePayload(txn, id));
+        }
+        // A connection written before the execution index can still be live.
+        var legacy = (try self.loadSessionTxn(txn, id)) orelse return false;
+        defer legacy.deinit(self.alloc);
+        return legacy.sql != null and std.meta.eql(legacy.connection_id, @as(?[32]u8, connection.id)) and
+            legacy.owner_node_id == connection.owner_node_id and std.mem.eql(u8, legacy.principal orelse "", connection.principal) and
+            !legacy.commit_execution_started and !legacy.terminal_abort and legacy.terminal_commit == null and !legacy.external_preparation_prepared and
+            (use == .local or legacy.volatile_payload == null);
+    }
+
+    fn connectionTransactionHasDurablePayload(self: *DurableSessionStore, txn: anytype, id: db_mod.types.TxnId) !bool {
+        const key = try makeSessionKey(self.alloc, id);
+        defer self.alloc.free(key);
+        prefix: {
+            var scope = txn.openReadScope(self.alloc) catch |err| switch (err) {
+                error.Unsupported => break :prefix,
+                else => return err,
+            };
+            defer scope.close();
+            // The canonical encoder places the optional capsule reference
+            // before principal, ahead of every variable-length SQL field.
+            const bytes = scope.probePrefix(key, connection_restart_prefix_len) catch |err| switch (err) {
+                error.NotFound => return false,
+                error.Unsupported, error.EndOfStream => break :prefix,
+                else => return err,
+            };
+            if (try parseConnectionPrefix(bytes) != null) {
+                const capsule = std.mem.indexOf(u8, bytes, ",\"volatile_payload\":") orelse bytes.len;
+                const principal = std.mem.indexOf(u8, bytes, ",\"principal\":") orelse bytes.len;
+                if (capsule < principal) return false;
+                if (principal < bytes.len) return true;
+            }
+        }
+        const raw = txn.get(key) catch |err| return if (err == error.NotFound) false else err;
+        var legacy = try decodeSessionRecord(self.alloc, id, raw);
+        defer legacy.deinit(self.alloc);
+        return legacy.volatile_payload == null;
+    }
+
+    pub fn sqlConnectionTransactionOpen(self: *DurableSessionStore, connection: sql_connection_record.Record, use: SqlConnectionTransactionUse) !bool {
+        switch (self.backend) {
+            .docstore => |store| {
+                var txn = try store.beginReadTxn();
+                defer txn.abort();
+                return self.sqlConnectionTransactionOpenTxn(&txn, connection, use);
+            },
+            .runtime => |store| {
+                var txn = try store.beginRead();
+                defer txn.abort();
+                return self.sqlConnectionTransactionOpenTxn(&txn, connection, use);
+            },
+        }
+    }
+
     fn readConnectionExecutionTxn(txn: anytype, txn_id: db_mod.types.TxnId, connection: [32]u8, node: u64) !?[]const u8 {
+        const raw = (try loadConnectionExecutionTxn(txn, txn_id)) orelse return null;
+        if (!connectionExecutionOwnerMatches(raw, connection, node)) return error.InvalidTransactionSessionRecord;
+        return raw;
+    }
+
+    fn connectionExecutionOwnerMatches(raw: []const u8, connection: [32]u8, node: u64) bool {
+        return std.mem.eql(u8, raw[2..34], &connection) and std.mem.readInt(u64, raw[34..42], .big) == node;
+    }
+
+    fn loadConnectionExecutionTxn(txn: anytype, txn_id: db_mod.types.TxnId) !?[]const u8 {
         var key: [96]u8 = undefined;
         const raw = txn.get(try connectionExecutionKey(&key, txn_id)) catch |err| switch (err) {
             error.NotFound => return null,
             else => return err,
         };
-        if (raw.len != 74 or raw[0] != 1 or raw[1] > 2 or !std.mem.eql(u8, raw[2..34], &connection) or std.mem.readInt(u64, raw[34..42], .big) != node) return error.InvalidTransactionSessionRecord;
+        if (raw.len != 74 or raw[0] != 1 or raw[1] > 2) return error.InvalidTransactionSessionRecord;
         return raw;
     }
 
@@ -11003,6 +11079,7 @@ const sql_field = "\"s1\":\"";
 const payload_len = 65;
 const encoded_len = std.base64.standard.Encoder.calcSize(payload_len);
 const connection_prefix_len = session_record.bound_session_header.len + connection_field.len + encoded_len + 2;
+const connection_restart_prefix_len = 256;
 comptime {
     std.debug.assert(connection_prefix_len + http_authorization_field.len <= session_record.cached_prefix_bytes);
 }
@@ -16040,6 +16117,7 @@ test "distributed txn private COMMIT visibility adoption is monotone across cold
 test "durable SQL connection execution projection bounds reads and avoids unchanged writes" {
     const Probe = struct {
         bytes: [74]u8 = undefined,
+        session_prefix_bytes: ?[]const u8 = null,
         present: bool = false,
         reads: usize = 0,
         writes: usize = 0,
@@ -16055,6 +16133,18 @@ test "durable SQL connection execution projection bounds reads and avoids unchan
             self.present = true;
             self.writes += 1;
         }
+        const Scope = struct {
+            bytes: []const u8,
+            fn close(_: *@This()) void {}
+            fn probePrefix(self: *@This(), key: []const u8, len: usize) anyerror![]const u8 {
+                try std.testing.expect(std.mem.startsWith(u8, key, session_prefix));
+                try std.testing.expectEqual(@as(usize, connection_restart_prefix_len), len);
+                return self.bytes[0..@min(self.bytes.len, len)];
+            }
+        };
+        fn openReadScope(self: *@This(), _: std.mem.Allocator) anyerror!Scope {
+            return .{ .bytes = self.session_prefix_bytes orelse return error.Unsupported };
+        }
     };
     // The unopened backend cannot supply a session payload. All work must use
     // the explicit transaction probe, bounded stack scratch and no allocator.
@@ -16068,6 +16158,21 @@ test "durable SQL connection execution projection bounds reads and avoids unchan
     probe.reads = 0;
     try std.testing.expect(!try store.connectionExecutionPendingTxn(&probe, session.txn_id, connection, "alice", 7));
     try std.testing.expectEqual(@as(usize, 1), probe.reads);
+    const live: sql_connection_record.Record = .{ .id = connection, .principal = "alice", .owner_node_id = 7, .database = "main", .namespace = "public", .expires_at_ms = 1000, .active_txn = session.txn_id, .state = .active };
+    const logged = try encodeSessionRecordUnchecked(std.testing.allocator, session);
+    defer std.testing.allocator.free(logged);
+    probe.session_prefix_bytes = logged;
+    try std.testing.expect(try store.sqlConnectionTransactionOpenTxn(&probe, live, .restart));
+    var changed_owner = live;
+    changed_owner.owner_node_id += 1;
+    try std.testing.expect(!try store.sqlConnectionTransactionOpenTxn(&probe, changed_owner, .restart));
+    var native = session;
+    native.volatile_payload = .{ .digest = @splat(4), .bytes = 512, .generations = @splat(5) };
+    const unlogged = try encodeSessionRecordUnchecked(std.testing.allocator, native);
+    defer std.testing.allocator.free(unlogged);
+    probe.session_prefix_bytes = unlogged;
+    try std.testing.expect(try store.sqlConnectionTransactionOpenTxn(&probe, live, .local));
+    try std.testing.expect(!try store.sqlConnectionTransactionOpenTxn(&probe, live, .restart));
     for (0..100) |_| {
         session.last_touched_timestamp += 1;
         session.sequence_epoch += 1;
@@ -16077,6 +16182,7 @@ test "durable SQL connection execution projection bounds reads and avoids unchan
     session.commit_execution_started = true;
     try store.putConnectionExecutionTxn(&probe, session);
     try std.testing.expect(try store.connectionExecutionPendingTxn(&probe, session.txn_id, connection, "alice", 7));
+    try std.testing.expect(!try store.sqlConnectionTransactionOpenTxn(&probe, live, .restart));
     try std.testing.expectEqual(@as(usize, 2), probe.writes);
     try std.testing.expectError(error.InvalidTransactionSessionRecord, store.connectionExecutionPendingTxn(&probe, session.txn_id, @splat('b'), "alice", 7));
     try std.testing.expectError(error.InvalidTransactionSessionRecord, store.connectionExecutionPendingTxn(&probe, session.txn_id, connection, "bob", 7));
@@ -16084,6 +16190,7 @@ test "durable SQL connection execution projection bounds reads and avoids unchan
     session.terminal_abort = true;
     try store.putConnectionExecutionTxn(&probe, session);
     try std.testing.expect(!try store.connectionExecutionPendingTxn(&probe, session.txn_id, connection, "alice", 7));
+    try std.testing.expect(!try store.sqlConnectionTransactionOpenTxn(&probe, live, .restart));
     try std.testing.expectEqual(@as(usize, 3), probe.writes);
     probe.bytes[1] = 3;
     try std.testing.expectError(error.InvalidTransactionSessionRecord, store.connectionExecutionPendingTxn(&probe, session.txn_id, connection, "alice", 7));

@@ -6,6 +6,7 @@ import httpx
 
 from ... import errors
 from ...client import AuthenticatedClient, Client
+from ...models.list_memories_lifecycle import ListMemoriesLifecycle
 from ...models.memory_error import MemoryError_
 from ...models.memory_record_page import MemoryRecordPage
 from ...types import UNSET, Response, Unset
@@ -16,6 +17,7 @@ def _get_kwargs(
     *,
     cursor: str | Unset = UNSET,
     limit: int | Unset = UNSET,
+    lifecycle: ListMemoriesLifecycle | Unset = UNSET,
     subject: str | Unset = UNSET,
     predicate: str | Unset = UNSET,
     scope: str | Unset = UNSET,
@@ -48,6 +50,12 @@ def _get_kwargs(
     params["cursor"] = cursor
 
     params["limit"] = limit
+
+    json_lifecycle: str | Unset = UNSET
+    if not isinstance(lifecycle, Unset):
+        json_lifecycle = lifecycle.value
+
+    params["lifecycle"] = json_lifecycle
 
     params["subject"] = subject
 
@@ -175,6 +183,7 @@ def sync_detailed(
     client: AuthenticatedClient | Client,
     cursor: str | Unset = UNSET,
     limit: int | Unset = UNSET,
+    lifecycle: ListMemoriesLifecycle | Unset = UNSET,
     subject: str | Unset = UNSET,
     predicate: str | Unset = UNSET,
     scope: str | Unset = UNSET,
@@ -197,6 +206,7 @@ def sync_detailed(
         space (str):
         cursor (str | Unset):
         limit (int | Unset):
+        lifecycle (ListMemoriesLifecycle | Unset):
         subject (str | Unset):
         predicate (str | Unset):
         scope (str | Unset):
@@ -226,6 +236,7 @@ def sync_detailed(
         space=space,
         cursor=cursor,
         limit=limit,
+        lifecycle=lifecycle,
         subject=subject,
         predicate=predicate,
         scope=scope,
@@ -257,6 +268,7 @@ def sync(
     client: AuthenticatedClient | Client,
     cursor: str | Unset = UNSET,
     limit: int | Unset = UNSET,
+    lifecycle: ListMemoriesLifecycle | Unset = UNSET,
     subject: str | Unset = UNSET,
     predicate: str | Unset = UNSET,
     scope: str | Unset = UNSET,
@@ -279,6 +291,7 @@ def sync(
         space (str):
         cursor (str | Unset):
         limit (int | Unset):
+        lifecycle (ListMemoriesLifecycle | Unset):
         subject (str | Unset):
         predicate (str | Unset):
         scope (str | Unset):
@@ -309,6 +322,7 @@ def sync(
         client=client,
         cursor=cursor,
         limit=limit,
+        lifecycle=lifecycle,
         subject=subject,
         predicate=predicate,
         scope=scope,
@@ -334,6 +348,7 @@ async def asyncio_detailed(
     client: AuthenticatedClient | Client,
     cursor: str | Unset = UNSET,
     limit: int | Unset = UNSET,
+    lifecycle: ListMemoriesLifecycle | Unset = UNSET,
     subject: str | Unset = UNSET,
     predicate: str | Unset = UNSET,
     scope: str | Unset = UNSET,
@@ -356,6 +371,7 @@ async def asyncio_detailed(
         space (str):
         cursor (str | Unset):
         limit (int | Unset):
+        lifecycle (ListMemoriesLifecycle | Unset):
         subject (str | Unset):
         predicate (str | Unset):
         scope (str | Unset):
@@ -385,6 +401,7 @@ async def asyncio_detailed(
         space=space,
         cursor=cursor,
         limit=limit,
+        lifecycle=lifecycle,
         subject=subject,
         predicate=predicate,
         scope=scope,
@@ -414,6 +431,7 @@ async def asyncio(
     client: AuthenticatedClient | Client,
     cursor: str | Unset = UNSET,
     limit: int | Unset = UNSET,
+    lifecycle: ListMemoriesLifecycle | Unset = UNSET,
     subject: str | Unset = UNSET,
     predicate: str | Unset = UNSET,
     scope: str | Unset = UNSET,
@@ -436,6 +454,7 @@ async def asyncio(
         space (str):
         cursor (str | Unset):
         limit (int | Unset):
+        lifecycle (ListMemoriesLifecycle | Unset):
         subject (str | Unset):
         predicate (str | Unset):
         scope (str | Unset):
@@ -467,6 +486,7 @@ async def asyncio(
             client=client,
             cursor=cursor,
             limit=limit,
+            lifecycle=lifecycle,
             subject=subject,
             predicate=predicate,
             scope=scope,

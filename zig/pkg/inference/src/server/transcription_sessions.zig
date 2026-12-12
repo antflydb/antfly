@@ -289,6 +289,16 @@ pub const Registry = struct {
         entry.last_used_mono_ns = now_mono_ns;
     }
 
+    /// Retire a busy session without making it available to another
+    /// append in between. The caller gives up its acquisition.
+    pub fn discard(self: *Registry, entry: *Entry, io: std.Io) void {
+        self.lock();
+        defer self.mutex.unlock();
+        std.debug.assert(entry.in_use);
+        _ = self.entries.remove(&entry.id);
+        self.retireLocked(entry, io);
+    }
+
     pub fn remove(self: *Registry, id: []const u8, io: std.Io) error{ SessionNotFound, SessionBusy }!void {
         self.lock();
         defer self.mutex.unlock();
@@ -738,4 +748,18 @@ test "registry keeps a watched entry alive until the last watcher leaves" {
     try std.testing.expect(!(try registry.drain(watched, &drained)).alive);
     registry.unwatch(watched);
     try std.testing.expectEqual(@as(usize, 0), registry.closed.items.len);
+}
+
+test "transcription session with a failed diarization step retires while watched" {
+    const a = std.testing.allocator;
+    var registry = Registry.init(a);
+    defer registry.deinit();
+    var created = try registry.create(a, .{ .id = testId(7), .model = "m", .now_wall_s = 0, .now_mono_ns = 0, .io = std.testing.io });
+    defer created.deinit(a);
+    const watched = try registry.watch(&created.id);
+    defer registry.unwatch(watched);
+    const entry = try registry.acquire(&created.id, 0, std.testing.io);
+    registry.discard(entry, std.testing.io);
+    try std.testing.expect(watched.closed);
+    try std.testing.expectError(error.SessionNotFound, registry.acquire(&created.id, 0, std.testing.io));
 }

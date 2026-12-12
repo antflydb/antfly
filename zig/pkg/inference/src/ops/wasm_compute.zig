@@ -1436,11 +1436,10 @@ pub const WasmCompute = struct {
             uploaded[i] = GpuInputTensor.fromBuf(buf);
             ready += 1;
         }
-        const out = try self.allocator.alloc(f32, count);
-        errdefer self.allocator.free(out);
-        var out_gpu = GpuTensor.create(count * @sizeOf(f32));
+        var out_gpu = GpuTensor.create(try dotGpuByteLen(count));
+        if (out_gpu.id == wasm_extern.invalid_buffer) return error.OutOfMemory;
         wasm_extern.gpu_relative_attention(uploaded[0].id, uploaded[1].id, uploaded[2].id, uploaded[3].id, uploaded[4].id, out_gpu.id, @intCast(seq_len), @intCast(num_heads), @intCast(head_dim), scale);
-        return fromBuf(try setBufShape2D(WasmBuf.fromSliceWithGpu(self.allocator, out, true, out_gpu.detach(), true), seq_len, width));
+        return try self.kernelOutput(&out_gpu, count, &.{ @intCast(seq_len), @intCast(width) });
     }
 
     fn linearNoBiasOp(ctx: *anyopaque, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!CT {
@@ -1903,12 +1902,24 @@ pub const WasmCompute = struct {
     /// host copy is allocated by the first download (`ensureHostData`): most
     /// intermediates never leave the GPU.
     fn kernelOutput(self: *WasmCompute, result: *GpuTensor, len: usize, shape: ?[]const i64) !CT {
-        const bytes = result.bytes;
-        const buf = WasmBuf.fromSliceWithGpu(self.allocator, &.{}, true, result.detach(), true);
-        buf.len = len;
-        buf.gpu_bytes = bytes;
-        errdefer buf.deinit();
-        if (shape) |dims| buf.setShapeOwned(try self.allocator.dupe(i64, dims));
+        // Consume the GPU allocation on every path, including failures
+        // allocating its wrapper or copying its shape.
+        if (result.id == wasm_extern.invalid_buffer) return error.OutOfMemory;
+        errdefer if (result.id != 0) result.deinit();
+        const buf = try self.allocator.create(WasmBuf);
+        errdefer self.allocator.destroy(buf);
+        const dims = if (shape) |source| try self.allocator.dupe(i64, source) else null;
+        buf.* = .{
+            .allocator = self.allocator,
+            .data = &.{},
+            .len = len,
+            .owned = true,
+            .shape = dims,
+            .gpu_tensor = result.detach(),
+            .gpu_tensor_owned = true,
+            .gpu_bytes = result.bytes,
+            .host_data_valid = false,
+        };
         return fromBuf(buf);
     }
 
@@ -6714,4 +6725,26 @@ fn erfApprox(x: f32) f32 {
     const t = 1.0 / (1.0 + p * ax);
     const poly = ((((a5 * t + a4) * t + a3) * t + a2) * t + a1) * t;
     return sign * (1.0 - poly * @exp(-ax * ax));
+}
+
+test "wasm compute kernel output consumes GPU ownership even on allocation failure" {
+    const Exercise = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var compute = WasmCompute.init(a);
+            defer compute.computeBackend().deinit();
+            var result = GpuTensor{ .id = 42, .bytes = 24 };
+            const output = compute.kernelOutput(&result, 6, &.{ 2, 3 }) catch |err| {
+                try std.testing.expectEqual(0, result.id);
+                return err;
+            };
+            const buf = toBuf(output);
+            defer buf.deinit();
+            try std.testing.expectEqual(0, result.id);
+            try std.testing.expectEqual(0, buf.data.len);
+            try std.testing.expectEqual(6, buf.len);
+            try std.testing.expectEqualSlices(i64, &.{ 2, 3 }, buf.shape.?);
+            try std.testing.expect(!buf.host_data_valid);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Exercise.run, .{});
 }

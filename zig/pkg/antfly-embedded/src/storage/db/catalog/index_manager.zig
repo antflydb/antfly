@@ -3532,6 +3532,10 @@ pub const IndexManager = struct {
     }
 
     pub const GraphIndex = struct {
+        // Operational counters for the lifetime of this open index. A render
+        // publishes one delta per artifact, never one atomic per relation.
+        relation_drops: types.GraphRelationDrops = .{},
+
         read_owner: ?*GraphReadOwner = null,
         /// Volatile source refresh frontier for enrichment adjacency. Protected
         /// by apply_mutex; never certifies consumer completion or replay retention.
@@ -3555,6 +3559,20 @@ pub const IndexManager = struct {
         rebuild_root_path: []u8,
         inline_writer: @import("../../commit_participant.zig").WriterViewQueue(graph_mod.GraphIndex.InlineWriterView) = .{},
         index: graph_mod.GraphIndex,
+
+        pub fn recordDrops(self: *GraphIndex, drops: types.GraphRelationDrops) void {
+            inline for (@typeInfo(types.GraphRelationDrops).@"struct".field_names) |field| {
+                const delta = @field(drops, field);
+                if (delta != 0) _ = @atomicRmw(u64, &@field(self.relation_drops, field), .Add, delta, .monotonic);
+            }
+        }
+
+        pub fn relationDrops(self: *const GraphIndex) types.GraphRelationDrops {
+            var result: types.GraphRelationDrops = .{};
+            inline for (@typeInfo(types.GraphRelationDrops).@"struct".field_names) |field|
+                @field(result, field) = @atomicLoad(u64, &@field(self.relation_drops, field), .monotonic);
+            return result;
+        }
 
         pub fn invalidateNeighborSource(self: *@This()) void {
             self.neighbor_source_sequence = 0;
@@ -56669,6 +56687,9 @@ test "detached posting input pins native references across source replacement an
     try std.testing.expectEqual(@as(usize, 0), prepared.input_rows);
     try std.testing.expect(entry.apply_mutex.tryLock());
     entry.apply_mutex.unlock();
+    // Prepared vectors are in the index's rotated coordinate system.
+    var expected: [2]f32 = undefined;
+    _ = prepared.rot.transform(&.{ 1, 2 }, &expected);
     // CURRENT now contains a tombstone. Detached work must retain the old
     // source and old metadata, never consult this replacement generation.
     try ann.appendBatch(2, &.{.{ .kind = .tombstone, .key = artifact_key, .source_sequence = 2, .revision = 2 }}, 2, .{});
@@ -56676,7 +56697,7 @@ test "detached posting input pins native references across source replacement an
     manager.installVectorBlockGeneration(next);
     try std.testing.expect(try manager.remove(&primary, "model"));
     try prepared.build();
-    try std.testing.expectEqualSlices(f32, &.{ 1, 2 }, prepared.vectors);
+    try std.testing.expectEqualSlices(f32, &expected, prepared.vectors);
     try std.testing.expectEqual(@as(usize, 1), prepared.input_rows);
     try std.testing.expect(prepared.input == null);
     const result = try manager.publishPreparedDensePostingRefresh(prepared);

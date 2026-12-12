@@ -390,7 +390,8 @@ which is a workbench. Each artifact it finds has its own detail page.
 - **Request:** Document key.
 - **Run:** "Look up artifacts".
 - **Address:** the key that was looked up (`key`) and the view (`view=raw`; the table
-  needs none). An address that holds a key looks it up.
+  needs none). An address that holds a key looks it up, since a look-up only reads the
+  table.
 - **Result:** facts Artifacts and Document. One row per artifact of that document: Name,
   Status (Ready, Merging, Failed, Unsupported), Units, Chunks, Generation. Each row opens
   the artifact, which holds its content type, route, ranges, merge, error log, manifest and
@@ -544,8 +545,15 @@ them.
   The line beside the button says what running does with the request as it is: "This
   runs a semantic search on the documents the filters match."
 - **Address:** the request that was run: `q`, `index`, `text-index`, `fields`, `filter`,
-  `limit`, `offset`, `order`, `aggregations` and `trace`, or `request` for one written as
-  JSON; and the view (`view`). An address that holds a request runs it.
+  `limit`, `offset`, `order`, `aggregations` and `trace`, or `mode=json` for one written
+  as JSON, whose JSON is never held; and the view (`view`). An address that holds a
+  request of the form runs it, since such a request only reads the table and its indexes,
+  and a semantic search embeds its query with the index's own embedder. An address with
+  `mode=json` opens the JSON editor and runs nothing until "Run search". The history
+  returning to a request written as JSON that was run in this visit runs it again when it
+  only reads the table. A request with any other part, such as a generator, a reranker,
+  an evaluation, or a model or connection of its own, is filled in and waits for "Run
+  search". An older address that holds `request` opens without it.
 - **Result:** the facts of the run (Documents, as "10 of 41", the model that embedded the
   query of a semantic search, and the time), then the aggregations, the documents and
   the trace, one under another. Views: List, Table, Raw (the request as it is sent and
@@ -579,7 +587,8 @@ them.
   what is needed, and the component built last stays. What was typed into the working
   component's query box is kept when it is built again. The header holds "Reset
   component".
-- **Address:** the component built last (`component`) and the view (`view`).
+- **Address:** the component built last (`component`) and the view (`view`). An address
+  that holds a component builds it, since the working component only searches the table.
 - **Result:** the facts of the component (Search, its fields or vector indexes, Facets).
   Views: Preview (the working component, which searches the table as a person types),
   Code (the React code), Raw (the component as it is built). "Copy code" is the action.
@@ -668,7 +677,8 @@ them.
   status line says so in place of the button.
 - **Address:** the request that was run: `timestamp`, `measurement`, `group`,
   `interval`, `origin`, `start`, `end`, `filter` (one for each dimension filter) and
-  `fill`; and the view (`view`). An address that holds a request runs it.
+  `fill`; and the view (`view`). An address that holds a request runs it, since the query
+  only reads the table.
 - **Result:** facts: Series, Time, Buckets, and while the refresh is on, Updated. Up to 20
   series, one chart per series with its unit, each with its values as a table (UTC
   bucket, Count, Average, Min, Max) that is drawn while it is open, a hundred buckets at a
@@ -697,7 +707,7 @@ them.
 - **Address:** the request that was run: `index`, `mode`, `start`, `target`, `depth`,
   `limit`, `objective`, `weight`, `type` (one for each edge type) and `paths`; and the
   view (`view`: `table` or `raw`; the graph needs none). An address that holds a request
-  runs it.
+  runs it, since the query only reads the table's graph index.
 - **Result:** facts Nodes, the time, Edges and, for a path, Paths. Views: Graph (the drawn
   graph; under it what is known about the chosen document, its key, depth, path and
   document as JSON, or a sentence asking to choose one; and the first 40 edges with their
@@ -713,8 +723,9 @@ them.
 
 ### Eval sets (`T/evals`, List)
 
-Eval sets are kept in this browser and belong to no table, so the same sets are listed
-under every table. The page says so in its description. An evaluation runs against the
+Eval sets are kept in this browser for the person using it, and belong to no table, so
+the same sets are listed under every table. The page says so in its description. When
+Antfarm does not know who is signed in, the sets last as long as the page (section 7). An evaluation runs against the
 table the page is under.
 
 - **Columns:** Name, Items, Created. All three sort.
@@ -795,7 +806,7 @@ found", with the way back to Eval sets.
 - **Request:** Index (a vector index of the table), Query, Limit.
 - **Run:** "Run search".
 - **Address:** the request that was run: `q`, `index` and `limit`; and the view (`view`).
-  An address that holds a request runs it.
+  An address that holds a request fills the form in, and runs nothing until "Run search".
 - **Result bar:** Documents, Model (the index's embedding model), Time, Index; "Copy
   documents" copies each document with its score as JSON.
 - **Result:** the documents nearest the query. Views: Table (Rank, Document, Score), Raw.
@@ -825,7 +836,7 @@ found", with the way back to Eval sets.
   the reranking.
 - **Address:** the request that was run: `q`, `index`, `model`, `field` and `limit`;
   `step=rerank` once the documents were reranked; and the view (`view`). An address
-  that holds a request runs it.
+  that holds a request fills the form in, and runs neither step until the person runs it.
 - **Result bar:** Documents, Model and Time (the reranking's), Search time, Index; "Copy
   documents" copies each document with both positions and both scores as JSON.
 - **Result:** Orders: the search order, and beside it the reranked order, one row per
@@ -857,9 +868,12 @@ found", with the way back to Eval sets.
   retries the chunking. Typed text: "Chunk text". The text of a document is its text
   fields, or the whole document as JSON. Each text is chunked by one request.
 - **Address:** the request that was run: `q`, `index` and `documents`, or `key`, or
-  `source=text` and `text`; `model`, `target`, `overlap`, `separator`, `threshold` and
-  `chunks`; `step=chunk` and a `pick` for each document once documents were chunked; and
-  the view (`view`). An address that holds a request runs it.
+  `source=text`; `model`, `target`, `overlap`, `separator`, `threshold` and `chunks`;
+  `step=chunk` and a `pick` for each document once documents were chunked; and the view
+  (`view`). An address that holds a request of documents fills the form in, and runs
+  neither step until the person runs it. Typed text is never held: it stays in the form
+  and its draft, and an address with `source=text` loads the settings and runs the text
+  when asked. An older address that holds `text` opens without it.
 - **Result bar:** Chunks, Model, Time, and Documents or the size of the text; "Copy
   chunks" copies the chunks of each text as JSON.
 - **Result:** after "Find documents", the documents found, each with its size. After a
@@ -1042,8 +1056,13 @@ address (`connection`), and the first connection that lists models is shown with
   a line on the chosen one's availability), Operation (chosen from the model's task until
   the person chooses one), the JSON request (the operation's sample until it is edited).
   `?model=` opens a model, as the Models page's "Open in Inference gateway" does. The
-  address keeps the operation and the request that was run, and opening it fills the form
-  without sending the request.
+  address keeps the operation (`op`), the model and the sample the request came from
+  (`sample`), and opening it fills the form without sending the request. The JSON request
+  is never held: an edited request stays in the form and its draft, and an older address
+  that holds `body` opens without it. A request can hold a provider's API key, so its
+  draft is kept in memory while the page is open: it stays when the person moves between
+  operations and views or leaves the page and comes back, is gone when the page is loaded
+  again, and is never read from or written to the browser's storage.
 - **Run:** "Run request".
 - **Result:** the response as a code block, shown as it arrives, or an audio player.
   Facts: model, time, request ID, size. At most 2 MiB of text and 64 MiB of audio.
@@ -1058,7 +1077,11 @@ address (`connection`), and the first connection that lists models is shown with
 
 Seven pages, each its own sidebar item. A playground page tries a model on text, documents,
 images or audio a person enters, and reads no table. A table's explorers try a model on
-that table's documents. The model and connection are kept in the address.
+that table's documents. The model, the connection, the settings and a query are kept in
+the address; a text, a document, a prompt, an image and audio never are. They stay in the
+form and its draft, so an address opened again loads the settings and runs the request
+when asked. The draft is filled back in only for the connection it was entered for, and
+for the model the address names when it names one. An older address that holds a text, a document or a prompt opens without it.
 Extract keeps the lowest confidence shown (`lowest`) and Embed whether the vectors are shown
 (`vectors=hidden`) in the address beside the view, without a run.
 
@@ -1271,12 +1294,36 @@ All of it is kept in this browser. It is reached from the account menu.
   order of the grammar: how it runs, its steps, its layout, its first view, its views, what
   it compares and its samples. "Raw" is the view the template adds.
 - **Address state.** Sort order, filters, the page of a list, the chosen result view and
-  the identifying parts of a workbench request are kept in the address. A page under a
-  table reads the table from the `{table}` route parameter.
+  the identifying parts of a workbench request are kept in the address. An address that
+  holds a request, opened from a link, a reload or the history, runs it when the request
+  only reads the server's own tables and indexes: Search, the search component, Time
+  series, Graph index and Artifacts. A request that sends what a person entered to a
+  model, a generator or an inference connection, or whose address can choose the model or
+  connection that receives it, fills the form in and runs only when the person runs it:
+  the model playground, the gateway, the explorers, Ask, Answer pipeline, Evaluate, and a
+  search with a generator, a reranker or a model of its own. Nothing that writes runs from
+  the address. A page that runs as the person types or as a field changes declares which
+  kind its request is (`run.onlyReadsServer`), and otherwise starts once the person
+  changes something on it. A page under a table reads the table from the `{table}` route
+  parameter.
 - **Browser state.** Eval sets and the runtime profile stay in `localStorage`, behind the
   same query hooks. Graph query keeps the record of its last write there. Preferences are
   kept by the providers that apply them: the theme, the density, the default generator and
   the API addresses.
+- **What belongs to one person.** The drafts of the workbenches, the eval sets and the
+  record of a graph write are kept for one server and one person (`src/lib/drafts.ts`).
+  They are kept in `localStorage` only when Antfarm knows who that is: a person signed in
+  through Antfarm, or the one person of a server that asks nobody to sign in. With
+  `authMode: "external"`, which does not say who is signed in, they last as long as the
+  page and are neither read from nor written to `localStorage`, and what earlier versions
+  kept there for every account is removed when the console starts. A draft whose field
+  can hold a credential, the gateway's request body, is kept in memory for the page
+  alone whoever is signed in, and a gateway draft found in `localStorage` is removed when
+  the console starts. The other drafts hold plain inputs: the playground forms (texts,
+  documents, a query, labels, a prompt and settings), the chunking explorer's text. A person's drafts are
+  removed when they sign out or another account signs in; their eval sets stay. The
+  runtime profile and the preferences describe the server and the browser, not a person,
+  and are kept for everyone who uses the browser.
 - **Sign-in.** Where Antfarm handles sign-in, a request made with `apiRequest` carries the
   signed-in person's `Authorization` header and none of the browser's own credentials. A
   server with sign-in on answers a refusal with a Basic challenge, and without this the

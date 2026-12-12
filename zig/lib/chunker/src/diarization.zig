@@ -77,14 +77,37 @@ pub const SpeakerId = struct {
     }
 };
 
-/// A set of speakers serialized as an array of labels, ordered by index.
+/// A set of speakers serialized as an array of labels, preserving speaking-time order.
 pub const SpeakerSet = struct {
     bits: u8 = 0,
 
+    // Three bits per index. A zero rank list defaults to ascending ID.
+    order: u24 = 0,
+
+    pub fn add(self: *SpeakerSet, index: u3) void {
+        const bit = @as(u8, 1) << index;
+        if (self.bits & bit != 0) return;
+        self.order |= @as(u24, index) << @intCast(@as(u8, @popCount(self.bits)) * 3);
+        self.bits |= bit;
+    }
+
+    pub fn indices(self: SpeakerSet) [max_speakers]u8 {
+        var out: [max_speakers]u8 = @splat(0);
+        var bits = self.bits;
+        var order = self.order;
+        for (out[0..@popCount(bits)]) |*item| {
+            const index: u3 = if (self.order == 0) @intCast(@ctz(bits)) else @truncate(order);
+            item.* = index;
+            bits &= ~(@as(u8, 1) << index);
+            order >>= 3;
+        }
+        return out;
+    }
+
     pub fn jsonStringify(self: SpeakerSet, writer: anytype) !void {
         try writer.beginArray();
-        var bits = self.bits;
-        while (bits != 0) : (bits &= bits - 1) try writer.write(SpeakerId{ .index = @ctz(bits) });
+        const ids = self.indices();
+        for (ids[0..@popCount(self.bits)]) |id| try writer.write(SpeakerId{ .index = id });
         try writer.endArray();
     }
 
@@ -99,12 +122,12 @@ pub const SpeakerSet = struct {
     }
 
     fn fromIds(ids: []const SpeakerId) !SpeakerSet {
-        var bits: u8 = 0;
+        var set: SpeakerSet = .{};
         for (ids) |id| {
             if (id.index >= max_speakers) return error.UnexpectedToken;
-            bits |= @as(u8, 1) << @intCast(id.index);
+            set.add(@intCast(id.index));
         }
-        return .{ .bits = bits };
+        return set;
     }
 };
 
@@ -128,6 +151,27 @@ pub const Heard = struct {
     count: u8 = 0,
     /// Speaking time per speaker index, in nanoseconds.
     time: [max_speakers]i64 = @splat(0),
+
+    pub fn fromTimes(time: [max_speakers]i64) Heard {
+        var out = Heard{ .time = time };
+        for (0..max_speakers) |speaker| if (time[speaker] > 0) {
+            out.order[out.count] = @intCast(speaker);
+            out.count += 1;
+        };
+        std.sort.insertion(u8, out.order[0..out.count], &time, struct {
+            fn longer(totals: *const [max_speakers]i64, a: u8, b: u8) bool {
+                if (totals[a] != totals[b]) return totals[a] > totals[b];
+                return a < b;
+            }
+        }.longer);
+        return out;
+    }
+
+    pub fn speakerSet(self: *const Heard) SpeakerSet {
+        var result: SpeakerSet = .{};
+        for (self.slice()) |index| result.add(@intCast(index));
+        return result;
+    }
 
     pub fn slice(self: *const Heard) []const u8 {
         return self.order[0..self.count];
@@ -169,18 +213,7 @@ pub fn Queries(comptime Self: type) type {
                 var bits = span.speakers;
                 while (bits != 0) : (bits &= bits - 1) time[@ctz(bits)] += overlap;
             }
-            var out = Heard{ .time = time };
-            for (0..max_speakers) |speaker| if (time[speaker] > 0) {
-                out.order[out.count] = @intCast(speaker);
-                out.count += 1;
-            };
-            std.sort.insertion(u8, out.order[0..out.count], &time, struct {
-                fn longer(totals: *const [max_speakers]i64, a: u8, b: u8) bool {
-                    if (totals[a] != totals[b]) return totals[a] > totals[b];
-                    return a < b;
-                }
-            }.longer);
-            return out;
+            return Heard.fromTimes(time);
         }
 
         /// The one speaker heard in `[start, end)`, if exactly one.
@@ -339,4 +372,15 @@ test "media speaker labels must fit the source speaker mask" {
         try std.testing.expectError(error.InvalidSpeakerLabel, SpeakerId.parse(bad));
     }
     try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(SpeakerId, std.testing.allocator, "\"SPEAKER_08\"", .{}));
+}
+
+test "diarization coordinates preserve descending speaking time through JSON" {
+    const a = std.testing.allocator;
+    const heard = Heard.fromTimes(.{ 100, 0, 250, 0, 0, 0, 0, 250 });
+    const json = try std.json.Stringify.valueAlloc(a, heard.speakerSet(), .{});
+    defer a.free(json);
+    try std.testing.expectEqualStrings("[\"SPEAKER_02\",\"SPEAKER_07\",\"SPEAKER_00\"]", json);
+    var parsed = try std.json.parseFromSlice(SpeakerSet, a, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(heard.speakerSet(), parsed.value);
 }

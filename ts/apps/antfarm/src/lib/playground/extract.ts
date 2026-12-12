@@ -9,10 +9,8 @@ import { ApiRequestError } from "@/lib/api-request";
 import {
   MODEL_PARAM,
   type ModelRun,
-  readAddressTexts,
   type ToolFailureWords,
   timedRun,
-  writeAddressTexts,
 } from "@/lib/model-playground";
 import { PLAYGROUND } from "@/lib/routes";
 
@@ -266,22 +264,30 @@ export function extractRequest(form: ExtractForm): {
 
 // The address.
 
+/** Parameters an older address held the text in. They are not read, and are taken out of the address. */
+export const EXTRACT_OLD_PARAMS = ["text", "text-length"];
+
+/** A schema as the address holds it: each structure's name with its fields' names and types. */
+function schemaText(structures: ExtractStructure[]): string {
+  return JSON.stringify(
+    structures.map((structure) => [
+      structure.name,
+      structure.fields.map((field) => [field.name, field.type]),
+    ])
+  );
+}
+
+/**
+ * The address of a request: the labels, or the schema and its options. The
+ * text stays in the form and its draft.
+ */
 export function extractParams(form: ExtractForm): URLSearchParams {
   const params = new URLSearchParams();
   if (form.mode === "structured") params.set("mode", "structured");
-  writeAddressTexts(params, "extract", "text", [form.text]);
   if (form.mode === "entities") {
     for (const label of form.labels) params.append("label", label);
   } else {
-    params.set(
-      "schema",
-      JSON.stringify(
-        form.structures.map((structure) => [
-          structure.name,
-          structure.fields.map((field) => [field.name, field.type]),
-        ])
-      )
-    );
+    params.set("schema", schemaText(form.structures));
     params.set("threshold", form.threshold);
     if (form.confidence) params.set("confidence", "true");
     if (form.spans) params.set("spans", "true");
@@ -313,12 +319,22 @@ function readSchema(text: string | null): ExtractStructure[] | null {
   }
 }
 
-function formOf(params: URLSearchParams, text: string): ExtractForm | null {
+/**
+ * The request an address holds, with the text of `held`, or null when it holds
+ * none. Without a form held it is null: the address alone is not a request. A
+ * held form with no text gives the settings, and the text is still to enter.
+ * A schema the same as the held form's keeps the held structures.
+ */
+export function readExtractForm(
+  params: URLSearchParams,
+  held: ExtractForm | null
+): ExtractForm | null {
+  if (!held) return null;
   const base = defaultExtractForm();
   const form: ExtractForm = {
     ...base,
     model: params.get(MODEL_PARAM) ?? "",
-    text,
+    text: held.text,
     mode: params.get("mode") === "structured" ? "structured" : "entities",
   };
   if (form.mode === "entities") {
@@ -329,7 +345,11 @@ function formOf(params: URLSearchParams, text: string): ExtractForm | null {
       labels: [...new Set(labels)],
     };
   }
-  const structures = readSchema(params.get("schema"));
+  const schema = params.get("schema");
+  const structures =
+    schema !== null && schema === schemaText(held.structures)
+      ? held.structures
+      : readSchema(schema);
   if (!structures || structures.length === 0) return null;
   return {
     ...form,
@@ -338,25 +358,6 @@ function formOf(params: URLSearchParams, text: string): ExtractForm | null {
     confidence: params.get("confidence") === "true",
     spans: params.get("spans") === "true",
   };
-}
-
-/**
- * The request an address holds, or null when it holds none. An address whose
- * text this browser does not hold whole is loaded into the form and is not run.
- */
-export function readExtractForm(params: URLSearchParams): ExtractForm | null {
-  const { texts, whole } = readAddressTexts(params, "extract", "text");
-  const text = texts[0];
-  if (!text || !whole) return null;
-  return formOf(params, text);
-}
-
-/** The form an address holds whose text is only partly in it, to be checked and run again. */
-export function readPartialExtractForm(params: URLSearchParams): ExtractForm | null {
-  const { texts, whole } = readAddressTexts(params, "extract", "text");
-  const text = texts[0];
-  if (!text || whole) return null;
-  return formOf(params, text);
 }
 
 // Running.

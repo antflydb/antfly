@@ -702,6 +702,8 @@ function SearchComponent({ table, indexes }: { table: Table; indexes: SearchInde
   const at = { url: new URL(connection.apiUrl, window.location.origin).href, table: table.name };
   const spec = built && !componentProblem(built) ? componentSpec(built, at) : null;
   const code = spec ? componentCode(spec) : null;
+  // Raw reads the component the form holds, before it is built.
+  const drafted = needs ? null : componentSpec(form, at);
   const typed = useRef("");
 
   // The form runs as it is filled in, after a pause: the address takes each component the form can build.
@@ -729,7 +731,8 @@ function SearchComponent({ table, indexes }: { table: Table; indexes: SearchInde
       description={COMPONENT_DESCRIPTION}
       parents={[tableCrumb(table.name)]}
       reset={{ label: "Reset component", onSelect: reset }}
-      run={{ on: "typing", request: componentParam(form), needs }}
+      // The preview searches the table with its own indexes and their embedders, and reads nothing else.
+      run={{ on: "typing", request: componentParam(form), needs, onlyReadsServer: true }}
       onRun={build}
       onCancel={() => {}}
     >
@@ -770,7 +773,7 @@ function SearchComponent({ table, indexes }: { table: Table; indexes: SearchInde
               value === "code" || value === "raw" ? value : "preview"
             ),
         }}
-        raw={{ request: spec ? JSON.stringify(spec, null, 2) : null }}
+        raw={{ request: drafted ? JSON.stringify(drafted, null, 2) : null }}
         copy={code ? { label: "Copy code", value: code } : undefined}
       >
         {spec && code ? (

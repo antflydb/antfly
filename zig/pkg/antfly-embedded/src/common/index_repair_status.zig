@@ -115,3 +115,17 @@ test "repair lifecycle separates serving availability from convergence" {
     try std.testing.expect(!healthy.present);
     try std.testing.expect(!healthy.active_generation_serviceable);
 }
+
+pub const GraphRelationDrops = struct {
+    unmatched: u64 = 0,
+    ambiguous: u64 = 0,
+    unresolved: u64 = 0,
+
+    pub fn add(self: *@This(), other: @This()) void {
+        inline for (@typeInfo(@This()).@"struct".field_names) |field| @field(self, field) +|= @field(other, field);
+    }
+
+    pub fn any(self: @This()) bool {
+        return self.unmatched != 0 or self.ambiguous != 0 or self.unresolved != 0;
+    }
+};

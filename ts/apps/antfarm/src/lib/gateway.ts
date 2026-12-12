@@ -10,14 +10,8 @@
 
 import type { AntflyClient, InferenceGatewayModel, InferenceGatewayOperation } from "@antfly/sdk";
 import { ApiRequestError, statusOfError } from "@/lib/api-request";
-import {
-  busyWait,
-  MODEL_PARAM,
-  readAddressTexts,
-  toolErrorMessage,
-  toolFailureData,
-  writeAddressTexts,
-} from "@/lib/model-playground";
+import { draftKey, memoryDraftStore } from "@/lib/drafts";
+import { busyWait, MODEL_PARAM, toolErrorMessage, toolFailureData } from "@/lib/model-playground";
 import { GATEWAY_PATH as PATH } from "@/lib/routes";
 
 export const GATEWAY_PATH = PATH;
@@ -170,6 +164,11 @@ export interface GatewayForm {
   automaticOperation: boolean;
   /** True while the request is a sample the person has not edited, which a model change replaces. */
   requestIsSample: boolean;
+  /**
+   * The name of another sample the request holds unedited, as "Load sample"
+   * names it: "decisions with an image". Null for any other request.
+   */
+  sample: string | null;
 }
 
 /** The form for a model, with the sample of its operation. */
@@ -184,6 +183,7 @@ export function defaultGatewayForm(
       request: gatewaySample("chat/completions"),
       automaticOperation: true,
       requestIsSample: true,
+      sample: null,
     },
     model,
     catalog
@@ -210,6 +210,7 @@ export function gatewayModelDefaults(
     model,
     operation,
     request: form.requestIsSample ? gatewaySample(operation, target) : form.request,
+    sample: model === form.model ? form.sample : null,
   };
 }
 
@@ -228,12 +229,27 @@ export function gatewayOperation(
       catalog.find((entry) => entry.id === form.model)
     ),
     requestIsSample: true,
+    sample: null,
   };
 }
 
 /** The form with a request the person wrote. It belongs to the operation in use from then on. */
 export function gatewayEdited(form: GatewayForm, request: string): GatewayForm {
-  return { ...form, request, requestIsSample: false, automaticOperation: false };
+  return { ...form, request, requestIsSample: false, automaticOperation: false, sample: null };
+}
+
+/** The samples a decision model offers besides its operation's own, by the name "Load sample" gives them. */
+export const DECISION_IMAGE = "decisions with an image";
+export const DECISION_BATCH = "decisions in a batch";
+
+/** The form with one of the decision samples, which belongs to "decisions". */
+export function gatewayDecisionSample(
+  form: GatewayForm,
+  name: typeof DECISION_IMAGE | typeof DECISION_BATCH,
+  model?: InferenceGatewayModel
+): GatewayForm {
+  const request = name === DECISION_IMAGE ? decisionImageSample() : decisionBatchSample(model);
+  return { ...gatewayEdited(form, request), operation: "decisions", sample: name };
 }
 
 // The request.
@@ -315,33 +331,105 @@ export function gatewayOperationPath(operation: InferenceGatewayOperation): stri
 // The address.
 
 const OPERATION_PARAM = "op";
-const BODY_PARAM = "body";
+const SAMPLE_PARAM = "sample";
 
-/** The address of a request that was run, without its model, which is added. */
+/**
+ * Parameters an older address held the request's JSON in. The address never
+ * holds it now: they are not read, and are taken out of the address.
+ */
+export const GATEWAY_OLD_PARAMS = ["body", "body-length"];
+
+/**
+ * The address of a request that was run, without its model, which is added:
+ * the operation, and the name of the sample when the request is one the person
+ * has not edited. The request's JSON is never in the address.
+ */
 export function gatewayParams(form: GatewayForm): URLSearchParams {
   const params = new URLSearchParams();
   params.set(OPERATION_PARAM, form.operation);
-  writeAddressTexts(params, "gateway", BODY_PARAM, [form.request]);
+  const sample = form.requestIsSample ? form.operation : form.sample;
+  if (sample) params.set(SAMPLE_PARAM, sample);
   return params;
 }
 
 /**
- * The request an address holds, or null when it holds none. A request longer
- * than the address holds, and that this browser did not keep, comes back as
- * its start.
+ * The request an address holds, or null when it holds none. A sample the
+ * address names is filled in for the model. Any other request takes its JSON
+ * from `held`, the form the page holds, and is null without one.
  */
-export function readGatewayForm(params: URLSearchParams): GatewayForm | null {
+export function readGatewayForm(
+  params: URLSearchParams,
+  held: GatewayForm | null,
+  catalog: readonly InferenceGatewayModel[] = []
+): GatewayForm | null {
   const operation = params.get(OPERATION_PARAM) as InferenceGatewayOperation | null;
   if (!operation || !GATEWAY_OPERATIONS.includes(operation)) return null;
-  const { texts } = readAddressTexts(params, "gateway", BODY_PARAM);
-  const request = texts[0];
-  if (request === undefined) return null;
-  return {
-    model: params.get(MODEL_PARAM) ?? "",
+  const model = params.get(MODEL_PARAM) ?? "";
+  const base: GatewayForm = {
+    model,
     operation,
-    request,
+    request: "",
     automaticOperation: false,
     requestIsSample: false,
+    sample: null,
+  };
+  const target = catalog.find((entry) => entry.id === model);
+  const sample = params.get(SAMPLE_PARAM);
+  if (sample === operation) {
+    return { ...base, request: gatewaySample(operation, target), requestIsSample: true };
+  }
+  if (operation === "decisions" && (sample === DECISION_IMAGE || sample === DECISION_BATCH)) {
+    return gatewayDecisionSample(base, sample, target);
+  }
+  if (!held) return null;
+  if (held.requestIsSample) {
+    return { ...base, request: gatewaySample(operation, target), requestIsSample: true };
+  }
+  return { ...base, request: held.request };
+}
+
+// The draft. A request body can hold a provider's API key, so the draft is
+// kept in this page's memory and never in the browser's storage: it stays
+// while the page is open, and is gone when the page is loaded again.
+
+const GATEWAY_DRAFT = "playground.gateway.draft";
+
+/** Keeps the gateway's form for as long as the page is open. */
+export function keepGatewayDraft(form: GatewayForm): void {
+  memoryDraftStore().setItem(draftKey(GATEWAY_DRAFT), JSON.stringify(form));
+}
+
+/** Lets the gateway's draft go. */
+export function clearGatewayDraft(): void {
+  memoryDraftStore().removeItem(draftKey(GATEWAY_DRAFT));
+}
+
+/**
+ * The draft of the gateway's form kept while the page is open, when it is for
+ * the model the address names. An address that names no model takes the
+ * draft's.
+ */
+export function gatewayDraft(params: URLSearchParams): GatewayForm | null {
+  let kept: Partial<GatewayForm> | null;
+  try {
+    kept = JSON.parse(memoryDraftStore().getItem(draftKey(GATEWAY_DRAFT)) ?? "null");
+  } catch {
+    return null;
+  }
+  if (!kept || typeof kept !== "object") return null;
+  if (typeof kept.request !== "string" || typeof kept.model !== "string") return null;
+  const named = params.get(MODEL_PARAM);
+  if (named !== null && named !== kept.model) return null;
+  const operation = GATEWAY_OPERATIONS.includes(kept.operation as InferenceGatewayOperation)
+    ? (kept.operation as InferenceGatewayOperation)
+    : "chat/completions";
+  return {
+    model: kept.model,
+    operation,
+    request: kept.request,
+    automaticOperation: kept.automaticOperation === true,
+    requestIsSample: kept.requestIsSample === true,
+    sample: typeof kept.sample === "string" ? kept.sample : null,
   };
 }
 

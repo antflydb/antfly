@@ -203,6 +203,15 @@ const Markers = struct {
 /// normalizer/subword semantics; this function deliberately uses encode(),
 /// which adds no BOS/CLS/SEP and performs no length truncation.
 pub fn prepare(allocator: Allocator, tokenizer: Tokenizer, items: []const Item, options: Options) !PreparedBatch {
+    return prepareImpl(allocator, tokenizer, items, options, false);
+}
+
+/// Only a body overflow can be fixed by reducing a document window.
+pub fn prepareWindow(allocator: Allocator, tokenizer: Tokenizer, item: Item, options: Options) !PreparedBatch {
+    return prepareImpl(allocator, tokenizer, &.{item}, options, true);
+}
+
+fn prepareImpl(allocator: Allocator, tokenizer: Tokenizer, items: []const Item, options: Options, comptime window: bool) !PreparedBatch {
     if (items.len == 0 or items.len > options.max_batch_items or options.max_batch_items > 1024 or
         options.max_text_bytes == 0 or options.max_text_words == 0 or options.max_total_words == 0 or
         options.max_sequence_tokens == 0 or options.max_sequence_tokens > std.math.maxInt(i32) or
@@ -218,7 +227,7 @@ pub fn prepare(allocator: Allocator, tokenizer: Tokenizer, items: []const Item, 
     for (items, samples) |item, *sample| {
         try options.check();
         var builder = Builder{ .allocator = alloc, .tokenizer = tokenizer, .markers = markers, .options = options };
-        sample.* = try builder.build(item);
+        sample.* = try builder.build(item, window);
         actual_tokens = std.math.add(usize, actual_tokens, sample.input_ids.len) catch return error.BoundaryBatchLimitExceeded;
         if (actual_tokens > options.max_batch_tokens) return error.BoundaryBatchLimitExceeded;
     }
@@ -325,7 +334,7 @@ const Builder = struct {
     classifications: std.ArrayListUnmanaged(ClassificationLabel) = .empty,
     enum_choices: std.ArrayListUnmanaged(EnumChoice) = .empty,
 
-    fn build(self: *Builder, item: Item) !Sample {
+    fn build(self: *Builder, item: Item, comptime window: bool) !Sample {
         if (item.text.len > self.options.max_text_bytes) return error.BoundaryTextLimitExceeded;
         if (!std.unicode.utf8ValidateSlice(item.text)) return error.InvalidUtf8;
         const schema = item.schema.schema;
@@ -374,6 +383,9 @@ const Builder = struct {
         try self.appendMarker(.sep_text);
         try self.addEnumPrefix(schema.structures);
         const prefix_count = self.words.items.len;
+        // Every window needs at least one body token, including the
+        // synthetic period for empty text. Shrinking cannot free prefix space.
+        if (window and self.ids.items.len == self.options.max_sequence_tokens) return error.BoundarySequenceLimitExceeded;
         const terminal_period = original_text.len == 0 or (original_text[original_text.len - 1] != '.' and original_text[original_text.len - 1] != '!' and original_text[original_text.len - 1] != '?');
         const effective_text = if (terminal_period) try std.mem.concat(self.allocator, u8, &.{ original_text, "." }) else original_text;
         var pos: usize = 0;
@@ -388,7 +400,10 @@ const Builder = struct {
             pos = wordEnd(effective_text, pos, self.options.word_splitter);
             const lowered = try lowerTextWord(self.allocator, effective_text[start..pos]);
             const source: ?ByteRange = if (start < original_text.len) .{ .start = start, .end = @min(pos, original_text.len) } else null;
-            try self.appendWord(lowered, source, pos > original_text.len);
+            self.appendWord(lowered, source, pos > original_text.len) catch |err| {
+                if (window and err == error.BoundarySequenceLimitExceeded) return error.WindowBodyTooLong;
+                return err;
+            };
         }
         const body_count = self.words.items.len - prefix_count;
         return .{

@@ -18828,6 +18828,105 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/InstalledExtension'
+  /memory/v1/spaces/{space}/join:
+    post:
+      operationId: joinMemoryClaims
+      tags:
+        - memory
+      parameters:
+        - name: space
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: X-Antfly-Database
+          in: header
+          schema:
+            type: string
+            default: default
+            x-go-type-skip-optional-pointer: false
+          description: Catalog scope for this memory space.
+        - name: X-Antfly-Namespace
+          in: header
+          schema:
+            type: string
+            default: public
+            x-go-type-skip-optional-pointer: false
+          description: Catalog scope for this memory space.
+        - name: X-Antfly-Memory-Branch
+          in: header
+          schema:
+            type: string
+            default: ''
+            x-go-type-skip-optional-pointer: false
+          description: Catalog scope for this memory space.
+      responses:
+        '200':
+          description: Accepted durable operation or requested memory result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryJoinResult'
+        '400':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '401':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '403':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '404':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '409':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '413':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '422':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '429':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '503':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemoryJoinRequest'
   /memory/v1/spaces:
     post:
       operationId: createMemorySpace
@@ -19035,6 +19134,111 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/MemorySpaceConfig'
+    delete:
+      operationId: deleteMemorySpace
+      tags:
+        - memory
+      parameters:
+        - name: space
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: X-Antfly-Database
+          in: header
+          schema:
+            type: string
+            default: default
+            x-go-type-skip-optional-pointer: false
+          description: Catalog scope for this memory space.
+        - name: X-Antfly-Namespace
+          in: header
+          schema:
+            type: string
+            default: public
+            x-go-type-skip-optional-pointer: false
+          description: Catalog scope for this memory space.
+        - name: X-Antfly-Memory-Branch
+          in: header
+          schema:
+            type: string
+            default: ''
+            x-go-type-skip-optional-pointer: false
+          description: Catalog scope for this memory space.
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            maxLength: 256
+          description: Stable per-principal operation key. Conflicting reuse returns 409.
+      responses:
+        '200':
+          description: Accepted durable operation or requested memory result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryDeleteSpaceResult'
+        '400':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '401':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '403':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '404':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '409':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '413':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '422':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '429':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+        '503':
+          description: Memory validation, authorization, concurrency, capability, or execution error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryError'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemoryDeleteSpaceRequest'
     get:
       operationId: getMemorySpace
       tags:
@@ -23807,6 +24011,16 @@ paths:
             type: integer
             minimum: 1
             maximum: 256
+            x-go-type-skip-optional-pointer: false
+        - name: lifecycle
+          in: query
+          schema:
+            type: string
+            enum:
+              - active
+              - disputed
+              - superseded
+              - retracted
             x-go-type-skip-optional-pointer: false
         - name: subject
           in: query
@@ -42503,6 +42717,12 @@ components:
                 - str
                 - list
               x-go-type-skip-optional-pointer: false
+            require_literal:
+              type: boolean
+              default: false
+              description: Only admit choices mentioned literally in the input for GLiNER boundary extraction.
+                Requires choices or enum.
+              x-go-type-skip-optional-pointer: false
             choices:
               type: array
               minItems: 2
@@ -47240,7 +47460,8 @@ components:
           description: >
             RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created.
 
-            HBC (default 4, or 1 for a single dimension): values above 1 also store extended RaBitQ codes and use them to rescore
+            HBC (default 4, or 1 for a single dimension): values above 1 also store extended RaBitQ codes
+            and use them to rescore
 
             candidates, which improves recall and reduces exact reranking at the cost of index size
 
@@ -52139,6 +52360,24 @@ components:
           type: integer
           format: uint64
           description: Total number of edges in the graph
+        dropped_relations:
+          type: object
+          description: Cumulative relation skips during materialization since each shard opened its graph
+            index. Replays may repeat a skip or later resolve it. Each skipped relation counts once at
+            its first failing endpoint.
+          properties:
+            unmatched:
+              type: integer
+              format: uint64
+              description: Endpoint has no matching mention or usable document reference.
+            ambiguous:
+              type: integer
+              format: uint64
+              description: Repeated mention text without a unique exact span match.
+            unresolved:
+              type: integer
+              format: uint64
+              description: Matched mention awaiting a canonical document identity.
         counts_pending:
           x-go-type-skip-optional-pointer: true
           type: boolean
@@ -66021,6 +66260,10 @@ components:
                 - model
               default: explicit
               x-go-type-skip-optional-pointer: false
+            prefer_authority:
+              type: boolean
+              default: false
+              x-go-type-skip-optional-pointer: false
           additionalProperties: false
         intake_screening:
           $ref: '#/components/schemas/MemoryIntakeScreening'
@@ -66695,6 +66938,15 @@ components:
     MemoryObservationRequest:
       type: object
       properties:
+        recorded_at:
+          type: integer
+          minimum: -9223372036854775808
+          maximum: 9223372036854775807
+          format: int64
+          x-go-type: int64
+          default: null
+          nullable: true
+          x-go-type-skip-optional-pointer: false
         scoped_evidence_ids:
           type: boolean
           default: false
@@ -67012,8 +67264,55 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/MemoryAssertion'
-      required:
-        - assertions
+        append_support:
+          type: object
+          properties:
+            id:
+              type: string
+            expected_revision:
+              type: integer
+              minimum: 0
+              maximum: 18446744073709551615
+              format: uint64
+              x-go-type: uint64
+            evidence:
+              type: array
+              items:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  span:
+                    type: object
+                    properties:
+                      start:
+                        type: integer
+                        minimum: 0
+                        maximum: 4294967295
+                        format: uint32
+                        x-go-type: uint32
+                      end:
+                        type: integer
+                        minimum: 0
+                        maximum: 4294967295
+                        format: uint32
+                        x-go-type: uint32
+                    required:
+                      - start
+                      - end
+                    additionalProperties: false
+                    default: null
+                    nullable: true
+                required:
+                  - id
+                additionalProperties: false
+          required:
+            - id
+            - expected_revision
+            - evidence
+          additionalProperties: false
+          default: null
+          nullable: true
       additionalProperties: false
     MemoryCorrection:
       type: object
@@ -67124,6 +67423,16 @@ components:
     MemoryRecallRequest:
       type: object
       properties:
+        lifecycle:
+          type: string
+          enum:
+            - active
+            - disputed
+            - superseded
+            - retracted
+          default: null
+          nullable: true
+          x-go-type-skip-optional-pointer: false
         graph:
           type: object
           properties:
@@ -72396,6 +72705,10 @@ components:
                         - model
                       default: explicit
                       x-go-type-skip-optional-pointer: false
+                    prefer_authority:
+                      type: boolean
+                      default: false
+                      x-go-type-skip-optional-pointer: false
                   additionalProperties: false
                 intake_screening:
                   type: object
@@ -72768,6 +73081,10 @@ components:
                         - deterministic
                         - model
                       default: explicit
+                      x-go-type-skip-optional-pointer: false
+                    prefer_authority:
+                      type: boolean
+                      default: false
                       x-go-type-skip-optional-pointer: false
                   additionalProperties: false
                 intake_screening:
@@ -73642,6 +73959,71 @@ components:
         - revision
         - config_generation
       additionalProperties: false
+    MemoryJoinRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - table
+        - query
+      properties:
+        table:
+          type: string
+        query:
+          type: object
+          additionalProperties: true
+        graph:
+          type: string
+          description: Traversal name to join on node keys instead of hit IDs.
+        claims:
+          $ref: '#/components/schemas/MemoryRecallRequest'
+    MemoryJoinResult:
+      type: object
+      required:
+        - claims
+        - result
+        - matches
+      properties:
+        claims:
+          $ref: '#/components/schemas/MemoryRecordPage'
+        result:
+          type: object
+          additionalProperties: true
+        matches:
+          type: array
+          items:
+            type: object
+            required:
+              - row
+              - claim
+            properties:
+              row:
+                type: integer
+                minimum: 0
+              claim:
+                type: integer
+                minimum: 0
+    MemoryDeleteSpaceRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - expected_revision
+        - table_id
+      properties:
+        expected_revision:
+          type: integer
+          format: uint64
+          minimum: 1
+        table_id:
+          type: integer
+          format: uint64
+          minimum: 1
+    MemoryDeleteSpaceResult:
+      type: object
+      required:
+        - deleted
+      properties:
+        deleted:
+          type: boolean
     MemoryCreateSpaceRequest:
       type: object
       additionalProperties: false
@@ -73671,6 +74053,10 @@ components:
           type: string
         retryable:
           type: boolean
+        evidence_id:
+          type: string
+        detector:
+          type: string
     ChangefeedCursor:
       type: string
       pattern: ^[a-fA-F0-9]{64}$

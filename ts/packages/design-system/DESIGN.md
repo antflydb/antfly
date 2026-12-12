@@ -303,9 +303,34 @@ its result looks like and which controls its request uses are its own.
   When the request can still be filled in and partly used, the notice stands above a
   working request. Only when nothing on the page can work does the notice take the place
   of the request and the result.
-- The address holds the experiment: the request that was run and the chosen view, so a
-  link restores it. A workbench may also keep input that was not sent in the browser
-  between visits. That is a draft. It has no name, no list and no address.
+- The address holds the choices of the experiment, so a link can be shared: the
+  operation, the model, the connection, the index, the sample by its name, structured
+  settings, a short query or question, and the chosen view. It never holds a text the
+  person wrote or pasted, or any part of one: a JSON body, a document or a passage, an
+  uploaded file, a free-form prompt, or any field that can hold a credential. An older
+  address that holds one opens the page as if it did not, and loses it.
+- Arriving at a workbench from a link, a reload or the history runs the request in its
+  address only when that request reads nothing but the server's own tables and indexes:
+  a search, a time series, a graph query or a look-up, where any embedding is done by
+  the index's own embedder. A request that sends what a person entered to a model, a
+  generator or an inference connection, or whose address can choose the model or
+  connection that receives it, is filled in and waits for the person: the run button,
+  or a change in this visit on a workbench that runs without it. A request that writes
+  or changes data never runs from the address. `WorkbenchPage` holds to this for its
+  automatic runs: they wait for a change by the person unless the page declares
+  `run.onlyReadsServer`.
+- A workbench may keep input in the browser between visits. That is a draft. It has no
+  name, no list and no address. A draft belongs to one person on one server, and is kept
+  in the browser's storage only when the console knows who that person is. When it does
+  not, as when the page that loads the console signs people in and does not say who, the
+  draft lasts as long as the page, and nothing is read from or written to the browser's
+  storage. The same holds for anything else a console keeps in the browser for a person.
+  A draft is filled back in only where it was entered: for the same connection and the
+  same model. A link that names another one opens the page without it.
+- A field that can hold a credential, such as a raw request body that may carry a
+  provider's API key, is never kept in the browser's storage. It is kept in memory for
+  as long as the page is open, so it stays while the person moves between the
+  workbench's operations and views, and is gone when the page is loaded again.
 - A workbench creates no nouns. Anything a person keeps is a noun with its own pages. A
   workbench may link to the thing it runs against, and may show it beside the request
   (the items of an eval set) with the action that edits it, which opens that noun's own
@@ -315,7 +340,7 @@ its result looks like and which controls its request uses are its own.
 
 | Choice | Options |
 |--------|---------|
-| How it runs | On the button. When a field changes. As the person types, after a short pause. A workbench that runs without the button has no run button: a status line in its place says how the page runs, and says what is still needed. |
+| How it runs | On the button. When a field changes. As the person types, after a short pause. The last two start once the person has changed something in this visit, or at once for a request that only reads the server's own tables and indexes. A workbench that runs without the button has no run button: a status line in its place says how the page runs, and says what is still needed. |
 | Steps | One run. Two named steps, where the second needs the first's result ("Search documents", then "Rerank results"). One run with at most two plain buttons beside the run button that run the same request another way ("Explain statement", "Profile statement"). In each, the button that accepts a proposal may also run ("Use filters and run"). |
 | Layout | Request beside result. Stacked, for a request that needs the full width (a statement editor): the request, then the result. Conversation, for an exchange with a model: the turns first, each appended to the result, and the request under them. Enter sends, Shift+Enter starts a new line, the turns scroll in a region of their own that follows the newest one until the person scrolls back, and "Clear conversation" empties the result. |
 | First view | A table or text. A drawing made for the purpose, when the drawing is what the tool is for. A table or text view is among the views either way. |

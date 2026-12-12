@@ -103,15 +103,27 @@ fn stampTranscriptChunksImpl(a: std.mem.Allocator, chunks: []@import("../../../c
             chunk.start_time_ms = @as(f32, @floatFromInt(begin)) / std.time.ns_per_ms;
             chunk.end_time_ms = @as(f32, @floatFromInt(end)) / std.time.ns_per_ms;
             chunk.media_spans_json = try std.json.Stringify.valueAlloc(a, .{ .source_artifact_name = source_name, .media_chunk_artifact_name = asset.value.source_artifact_name, .start_ns = begin, .end_ns = end, .transcript_spans = spans.items }, .{ .emit_null_optional_fields = false });
-            // Everyone heard across the spans this chunk covers; the chunk
-            // belongs to one speaker only when exactly one was heard.
-            var heard: u8 = 0;
+            // A gap containing text or an unlabelled phrase prevents
+            // attributing the entire chunk to a single speaker.
+            var heard: @import("speaker_times.zig").Times = .{};
+            var covered: usize = 0;
+            var complete = true;
+            if (!ordered) std.mem.sort(TranscriptSpan, spans.items, {}, struct {
+                fn before(_: void, left: TranscriptSpan, right: TranscriptSpan) bool {
+                    return left.char_start < right.char_start;
+                }
+            }.before);
+            const text = asset.value.text[first..last];
             for (spans.items) |span| {
-                if (span.speaker) |id| heard |= @as(u8, 1) << @intCast(id.index);
-                if (span.speakers) |set| heard |= set.bits;
+                if (span.char_start > covered and std.mem.trim(u8, text[covered..span.char_start], " \r\n\t").len != 0) complete = false;
+                covered = @max(covered, span.char_end);
+                var bits: u8 = if (span.speakers) |set| set.bits else 0;
+                if (span.speaker) |id| bits |= @as(u8, 1) << @intCast(id.index);
+                if (bits == 0) complete = false;
+                heard.add(bits, @intCast(span.end_ns - span.start_ns));
             }
-            chunk.speakers = heard;
-            if (@popCount(heard) == 1) chunk.speaker_index = @ctz(heard);
+            if (std.mem.trim(u8, text[covered..], " \r\n\t").len != 0) complete = false;
+            try heard.stamp(a, chunk, complete);
         }
     }
 }
@@ -279,4 +291,15 @@ test "benchmark transcript span stamping full scan and ordered sweep" {
         if (mode == 0) previous = chunks else for (previous.?, chunks) |old, new| try std.testing.expectEqualStrings(old.media_spans_json.?, new.media_spans_json.?);
     }
     std.debug.print("transcript chunks={d} spans={d} full_scan_ns={d} sweep_ns={d} equal_outputs=true\n", .{ n, n, times[0], times[1] });
+}
+
+test "model aware media transcript gaps prevent exclusive speaker attribution" {
+    const a = std.testing.allocator;
+    var chunks = [_]@import("../../../chunking/chunk.zig").Chunk{.{ .chunk_id = 0, .start_offset = 0, .end_offset = 7 }};
+    defer chunks[0].deinit(a);
+    try stampTranscriptChunks(a, &chunks,
+        \\{"text":"one two","transcript_spans":[{"char_start":0,"char_end":3,"start_ns":0,"end_ns":100,"parent_ordinal":0,"sub_index":0,"speaker":"SPEAKER_02"}]}
+    , "transcript");
+    try std.testing.expectEqual(4, chunks[0].speakers);
+    try std.testing.expect(chunks[0].speaker_index == null);
 }

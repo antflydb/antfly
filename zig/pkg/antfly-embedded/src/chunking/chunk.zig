@@ -77,9 +77,10 @@ pub const Chunk = struct {
     /// and exactly one person spoke in it. Stored as the index the unit's
     /// transcript spans carry; the document field is its label.
     speaker_index: ?u8 = null,
-    /// Every speaker heard in this chunk, one bit per dense speaker index.
-    /// An empty set means the chunk was not diarized, or nothing was heard.
+    /// Compact mask for the eight local speakers.
     speakers: u8 = 0,
+    /// Owned when ordering matters or a provider uses indices beyond seven.
+    speaker_order: []const u8 = &.{},
     /// Owned exact phrase clocks and parent media selectors for transcript chunks.
     media_spans_json: ?[]const u8 = null,
     frame_index: ?u32 = null,
@@ -87,6 +88,7 @@ pub const Chunk = struct {
     metadata: ?*@import("inference_chunker").types.ModelMetadata = null,
 
     pub fn deinit(self: *Chunk, alloc: Allocator) void {
+        alloc.free(self.speaker_order);
         if (self.media_spans_json) |json| alloc.free(json);
         if (self.metadata) |metadata| metadata.deinit(alloc);
         if (self.text) |text| alloc.free(text);
@@ -258,8 +260,8 @@ pub fn appendArtifactFieldsWithProvenance(
         const label = std.fmt.bufPrint(&label_buf, "SPEAKER_{d:0>2}", .{index}) catch unreachable;
         try obj.put(alloc, try alloc.dupe(u8, "_speaker"), .{ .string = try alloc.dupe(u8, label) });
     }
-    if (chunk.speakers != 0) {
-        try obj.put(alloc, try alloc.dupe(u8, "_speakers"), .{ .array = try speakerLabelsJsonArray(alloc, chunk.speakers) });
+    if (chunk.speakers != 0 or chunk.speaker_order.len != 0) {
+        try obj.put(alloc, try alloc.dupe(u8, "_speakers"), .{ .array = try speakerLabelsJsonArray(alloc, chunk.speakers, chunk.speaker_order) });
     }
     if (chunk.media_spans_json) |json| {
         var parsed_media = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
@@ -364,8 +366,8 @@ fn appendProvenanceFields(
         const label = std.fmt.bufPrint(&label_buf, "SPEAKER_{d:0>2}", .{index}) catch unreachable;
         try putString(alloc, &provenance, "speaker", label);
     }
-    if (chunk.speakers != 0) {
-        try provenance.put(alloc, try alloc.dupe(u8, "speakers"), .{ .array = try speakerLabelsJsonArray(alloc, chunk.speakers) });
+    if (chunk.speakers != 0 or chunk.speaker_order.len != 0) {
+        try provenance.put(alloc, try alloc.dupe(u8, "speakers"), .{ .array = try speakerLabelsJsonArray(alloc, chunk.speakers, chunk.speaker_order) });
     }
     try putString(alloc, &provenance, "source_field", source_field);
     try putString(alloc, &provenance, "offset_basis", switch (options.scope) {
@@ -541,19 +543,20 @@ fn putOwnedValue(alloc: Allocator, object: *std.json.ObjectMap, key: []const u8,
     try object.put(alloc, owned_key, value);
 }
 
-/// `SPEAKER_NN` labels for every bit set in `bits`, ascending by index.
-fn speakerLabelsJsonArray(alloc: Allocator, bits: u8) !std.json.Array {
+fn speakerLabelsJsonArray(alloc: Allocator, bits: u256, order: []const u8) !std.json.Array {
     var array = std.json.Array.init(alloc);
     errdefer {
         for (array.items) |item| freeJsonValue(alloc, item);
         array.deinit();
     }
     var remaining = bits;
-    while (remaining != 0) : (remaining &= remaining - 1) {
-        const index: u8 = @ctz(remaining);
-        var label_buf: [16]u8 = undefined;
-        const label = std.fmt.bufPrint(&label_buf, "SPEAKER_{d:0>2}", .{index}) catch unreachable;
-        try array.append(.{ .string = try alloc.dupe(u8, label) });
+    const count = if (order.len > 0) order.len else @popCount(bits);
+    try array.ensureTotalCapacity(count);
+    for (0..count) |i| {
+        const index: u8 = if (order.len > 0) order[i] else @intCast(@ctz(remaining));
+        if (order.len == 0) remaining &= remaining - 1;
+        const label = try std.fmt.allocPrint(alloc, "SPEAKER_{d:0>2}", .{index});
+        array.appendAssumeCapacity(.{ .string = label });
     }
     return array;
 }
@@ -990,8 +993,9 @@ pub fn appendTranscriptSpans(alloc: Allocator, object: *std.json.ObjectMap, span
             const label = std.fmt.bufPrint(&label_buf, "SPEAKER_{d:0>2}", .{speaker}) catch unreachable;
             try putString(alloc, &item, "speaker", label);
         }
-        if (span.speakers != 0) {
-            try item.put(alloc, try alloc.dupe(u8, "speakers"), .{ .array = try speakerLabelsJsonArray(alloc, span.speakers) });
+        const mask = if (comptime @hasDecl(@TypeOf(span), "speakerBits")) span.speakerBits() else span.speakers;
+        if (mask != 0) {
+            try item.put(alloc, try alloc.dupe(u8, "speakers"), .{ .array = try speakerLabelsJsonArray(alloc, mask, &.{}) });
         }
         try selected.append(.{ .object = item });
     }

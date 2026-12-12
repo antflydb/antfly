@@ -70,9 +70,14 @@ pub const LiveSpeakers = struct {
     /// Feed 16 kHz session audio and analyze every complete step.
     pub fn feed(self: *LiveSpeakers, samples: []const f32) !void {
         if (self.finished) return error.SessionClosed;
-        try self.pending.appendSlice(self.allocator, samples);
-        self.received += samples.len;
-        try self.run(null);
+        // The browser also feeds whole recordings here. Bound the FFT
+        // and embedding workspaces independently of the input duration.
+        var packets = std.mem.window(f32, samples, analysis.sample_rate, analysis.sample_rate);
+        while (packets.next()) |packet| {
+            try self.pending.appendSlice(self.allocator, packet);
+            self.received += packet.len;
+            try self.run(null);
+        }
     }
 
     /// The session ended: analyze what remains and close the timeline.

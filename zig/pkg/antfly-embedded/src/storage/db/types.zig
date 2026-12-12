@@ -5647,6 +5647,8 @@ pub const IndexLifecycleWorkClass = enum {
     repair,
 };
 
+pub const GraphRelationDrops = index_repair_status.GraphRelationDrops;
+
 pub const DBIndexStats = struct {
     name: []const u8,
     kind: IndexKind,
@@ -5693,6 +5695,7 @@ pub const DBIndexStats = struct {
     edge_count: u64 = 0,
     node_count: u64 = 0,
     graph_counts_pending: bool = false,
+    graph_relation_drops: GraphRelationDrops = .{},
     root_node: u64 = 0,
     // Exact physical artifact cardinality owned by this index incarnation.
     // Unlike source coverage, this remains correct for chunked projections

@@ -25503,6 +25503,8 @@ pub const GraphIndexStats = struct {
     @"error": ?[]const u8 = null,
     /// Total number of edges in the graph
     total_edges: ?u64 = null,
+    /// Cumulative relation skips during materialization since each shard opened its graph index. Replays may repeat a skip or later resolve it. Each skipped relation counts once at its first failing endpoint.
+    dropped_relations: ?std.json.Value = null,
     /// True while ownership cleanup is pending on any observed shard. Counts are physical upper bounds until cleanup completes; serving adjacency already enforces ownership.
     counts_pending: ?bool = null,
     /// Count of edges per edge type
@@ -25583,6 +25585,7 @@ pub const GraphIndexStats = struct {
         .{ "milestones", "milestones", true },
         .{ "error", "error", true },
         .{ "total_edges", "total_edges", true },
+        .{ "dropped_relations", "dropped_relations", true },
         .{ "counts_pending", "counts_pending", true },
         .{ "edge_types", "edge_types", true },
         .{ "rebuilding", "rebuilding", true },
@@ -25677,6 +25680,10 @@ pub const GraphIndexStats = struct {
         }
         if (self.total_edges) |value| {
             try jw.objectField("total_edges");
+            try jw.write(value);
+        }
+        if (self.dropped_relations) |value| {
+            try jw.objectField("dropped_relations");
             try jw.write(value);
         }
         if (self.counts_pending) |value| {
@@ -40392,7 +40399,42 @@ pub const MemoryAssertion = struct {
 };
 
 pub const MemoryAssertionRequest = struct {
-    assertions: []const MemoryAssertion,
+    assertions: ?[]const MemoryAssertion = null,
+    append_support: OpenApiOptionalNullable(std.json.Value) = .absent,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "assertions", "assertions", true },
+        .{ "append_support", "append_support", false },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.assertions) |value| {
+            try jw.objectField("assertions");
+            try jw.write(value);
+        }
+        switch (self.append_support) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("append_support");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("append_support");
+                try jw.write(value);
+            },
+        }
+        try jw.endObject();
+    }
 };
 
 pub const MemoryBrief = struct {
@@ -40800,6 +40842,15 @@ pub const MemoryCreateSpaceRequest = struct {
         }
         try jw.endObject();
     }
+};
+
+pub const MemoryDeleteSpaceRequest = struct {
+    expected_revision: u64,
+    table_id: u64,
+};
+
+pub const MemoryDeleteSpaceResult = struct {
+    deleted: bool,
 };
 
 pub const MemoryEmbeddingBatch = struct {
@@ -41884,6 +41935,44 @@ pub const MemoryError = struct {
     code: []const u8,
     @"error": []const u8,
     retryable: bool,
+    evidence_id: ?[]const u8 = null,
+    detector: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "code", "code", false },
+        .{ "error", "error", false },
+        .{ "retryable", "retryable", false },
+        .{ "evidence_id", "evidence_id", true },
+        .{ "detector", "detector", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("code");
+        try jw.write(self.code);
+        try jw.objectField("error");
+        try jw.write(self.@"error");
+        try jw.objectField("retryable");
+        try jw.write(self.retryable);
+        if (self.evidence_id) |value| {
+            try jw.objectField("evidence_id");
+            try jw.write(value);
+        }
+        if (self.detector) |value| {
+            try jw.objectField("detector");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
 };
 
 pub const MemoryEvaluationCase = struct {
@@ -43685,6 +43774,53 @@ pub const MemoryIntakeScreeningReport = struct {
     }
 };
 
+pub const MemoryJoinRequest = struct {
+    table: []const u8,
+    query: std.json.ArrayHashMap(std.json.Value),
+    /// Traversal name to join on node keys instead of hit IDs.
+    graph: ?[]const u8 = null,
+    claims: ?MemoryRecallRequest = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "table", "table", false },
+        .{ "query", "query", false },
+        .{ "graph", "graph", true },
+        .{ "claims", "claims", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("table");
+        try jw.write(self.table);
+        try jw.objectField("query");
+        try jw.write(self.query);
+        if (self.graph) |value| {
+            try jw.objectField("graph");
+            try jw.write(value);
+        }
+        if (self.claims) |value| {
+            try jw.objectField("claims");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const MemoryJoinResult = struct {
+    claims: MemoryRecordPage,
+    result: std.json.ArrayHashMap(std.json.Value),
+    matches: []const std.json.Value,
+};
+
 pub const MemoryLineageCheckpointRequest = struct {
     id: []const u8,
     expected_revision: u64,
@@ -43855,6 +43991,7 @@ pub const MemoryLineageRevert = struct {
 };
 
 pub const MemoryObservationRequest = struct {
+    recorded_at: OpenApiOptionalNullable(i64) = .absent,
     scoped_evidence_ids: ?bool = null,
     origin: OpenApiOptionalNullable(std.json.Value) = .absent,
     context_evidence_ids: ?[]const []const u8 = null,
@@ -43865,6 +44002,7 @@ pub const MemoryObservationRequest = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "recorded_at", "recorded_at", false },
         .{ "scoped_evidence_ids", "scoped_evidence_ids", true },
         .{ "origin", "origin", false },
         .{ "context_evidence_ids", "context_evidence_ids", true },
@@ -43884,6 +44022,17 @@ pub const MemoryObservationRequest = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        switch (self.recorded_at) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("recorded_at");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("recorded_at");
+                try jw.write(value);
+            },
+        }
         if (self.scoped_evidence_ids) |value| {
             try jw.objectField("scoped_evidence_ids");
             try jw.write(value);
@@ -44147,6 +44296,7 @@ pub const MemoryPin = struct {
 };
 
 pub const MemoryRecallRequest = struct {
+    lifecycle: OpenApiOptionalNullable([]const u8) = .absent,
     graph: OpenApiOptionalNullable(std.json.Value) = .absent,
     query: ?[]const u8 = null,
     relationship: OpenApiOptionalNullable([]const u8) = .absent,
@@ -44171,6 +44321,7 @@ pub const MemoryRecallRequest = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "lifecycle", "lifecycle", false },
         .{ "graph", "graph", false },
         .{ "query", "query", true },
         .{ "relationship", "relationship", false },
@@ -44204,6 +44355,17 @@ pub const MemoryRecallRequest = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        switch (self.lifecycle) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("lifecycle");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("lifecycle");
+                try jw.write(value);
+            },
+        }
         switch (self.graph) {
             .absent => {},
             .null_value => {

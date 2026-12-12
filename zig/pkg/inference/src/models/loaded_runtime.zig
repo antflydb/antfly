@@ -1611,6 +1611,7 @@ pub const Runtime = struct {
     }
 
     pub fn supportsClassification(self: *LoadedModel) bool {
+        if (self.manifest.native_arch_hint == .nemotron3_diarization) return false;
         if (self.manifest.gliner_specialty_profile) |profile| return profile == .gliguard;
         return model_caps.modelSupportsCapability(
             @tagName(self.manifest.model_type),

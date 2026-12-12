@@ -14,6 +14,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { useSearchParams } from "react-router-dom";
 import { ChoiceField, TextField } from "@/components/fields";
 import { useAppleOcr } from "@/hooks/use-apple-ocr";
 import {
@@ -40,6 +41,7 @@ import {
   READ_EMPTY,
   READ_FAILURE,
   READ_IMAGE_EMPTY,
+  READ_OLD_PARAMS,
   READ_PATH,
   READ_SAMPLE,
   READ_VIEWS,
@@ -79,10 +81,13 @@ export function ReadPlaygroundPage() {
     read: readReadForm,
     write: readParams,
     initial: defaultReadForm,
-    draft: false,
     shown: [IMAGE_PARAM],
+    strip: READ_OLD_PARAMS,
   });
   const { form, ran, setForm } = address;
+  // The run the address holds, said before it is run again, since its images are not kept.
+  const [params] = useSearchParams();
+  const addressed = ran ?? readReadForm(params, null);
   const set = (patch: Partial<ReadForm>) => setForm((held) => ({ ...held, ...patch }));
 
   // The images of the form, and the images of the run in the address, which stay with its result.
@@ -267,7 +272,9 @@ export function ReadPlaygroundPage() {
       </WorkbenchRequest>
       <WorkbenchResult
         title="Text"
-        before={ran && ranImages.length === 0 ? readImagesMissing(ran.images) : READ_BEFORE}
+        before={
+          addressed && ranImages.length === 0 ? readImagesMissing(addressed.images) : READ_BEFORE
+        }
         summary={result && !nothing ? readSummary(result, model) : undefined}
         ran={
           result

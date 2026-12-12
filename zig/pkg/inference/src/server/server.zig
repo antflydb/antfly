@@ -4489,7 +4489,7 @@ test "specialty request tasks and routing never inherit Decide or other legacy h
 /// A cheap listing selects the V2 route; the consumed manifest closes the
 /// fallback if that listing changed before the model was acquired.
 fn requireLegacyClassification(manifest: manifest_mod.ModelManifest) !void {
-    if (requiresQualifiedSpanClassification(manifest)) return error.UnsupportedClassificationExtraction;
+    if (manifest.native_arch_hint == .nemotron3_diarization or requiresQualifiedSpanClassification(manifest)) return error.UnsupportedClassificationExtraction;
 }
 
 fn spanV2BackendSupported(config: span_v2_executor.EncoderConfig, backend: backends_mod.BackendType, qualified_variant: ?gliner_decide_qualification.QualifiedVariant) bool {
@@ -27794,7 +27794,7 @@ pub const Node = struct {
             error.SessionNotFound, error.SessionExpired => return transcriptionSessionNotFound(ctx),
             error.SessionBusy => return transcriptionSessionBusy(ctx),
         };
-        defer self.transcription_sessions.release(entry, platform.time.monotonicNs());
+        defer SessionSpeakers.release(&self.transcription_sessions, entry, ctx.io);
 
         var transcriber = TranscriberRuntime{ .node = self, .allocator = ctx.allocator };
         defer transcriber.deinit();
@@ -27815,13 +27815,7 @@ pub const Node = struct {
             };
         }
 
-        // Speaker analysis runs first so endpointing sees the newest turns.
-        const live_speakers: ?*SessionSpeakers = if (entry.speakers) |speakers| @ptrCast(@alignCast(speakers.context)) else null;
-        if (live_speakers) |live| {
-            const added: usize = @intCast(entry.session.total_samples - total_before);
-            const buffer = entry.session.buffer.items;
-            live.feed(buffer[buffer.len - @min(added, buffer.len) ..], entry.session.config.sample_rate, execution_control) catch |err| return documentFailureResponse(ctx, err);
-        }
+        SessionSpeakers.feedAppend(entry, total_before, execution_control) catch |err| return documentFailureResponse(ctx, err);
 
         if (entry.parakeet_revision == null) {
             if (try self.loadSessionTranscriber(ctx, entry, &transcriber, execution_control)) |response| return response;
@@ -27834,7 +27828,7 @@ pub const Node = struct {
             for (events.items) |*event| event.deinit(entry.session.allocator);
             events.deinit(entry.session.allocator);
         }
-        entry.session.process(&pipeline, &events, commit) catch |err| switch (err) {
+        SessionSpeakers.process(entry, &pipeline, &events, commit) catch |err| switch (err) {
             error.AudioTooLarge => return audioTooLargeResponse(ctx),
             error.ResourceLimitExceeded => return modelResourceLimitResponse(ctx),
             error.OutOfMemory => return err,
@@ -27845,7 +27839,6 @@ pub const Node = struct {
             else
                 return ctx.status(500).json(.{ .@"error" = "INFERENCE_FAILED", .message = internalErrorMessage("INFERENCE_FAILED", err) }),
         };
-        if (live_speakers) |live| try live.relabel(entry.session.allocator, &events, commit);
         defer self.publishSessionEvents(ctx, entry, &events);
 
         var api_events = try transcriptionEventsToApi(ctx.allocator, events.items);
@@ -27905,6 +27898,53 @@ pub const Node = struct {
         runner: diarization_session.Runner,
         live: @import("../pipelines/live_speakers.zig").LiveSpeakers,
         hold: @import("../pipelines/live_speakers.zig").Holdback(streaming_transcription.Event) = .{},
+
+        failed: bool = false,
+
+        fn fromEntry(entry: *transcription_sessions.Entry) ?*SessionSpeakers {
+            const speakers = entry.speakers orelse return null;
+            return @ptrCast(@alignCast(speakers.context));
+        }
+
+        fn release(registry: *transcription_sessions.Registry, entry: *transcription_sessions.Entry, io: std.Io) void {
+            if (fromEntry(entry)) |live| if (live.failed) return registry.discard(entry, io);
+            registry.release(entry, platform.time.monotonicNs());
+        }
+
+        /// Both append transports feed exactly the session-rate samples
+        /// just accepted, before endpointing consults the turn timeline.
+        fn feedAppend(entry: *transcription_sessions.Entry, before: u64, control: InferenceExecutionControl) !void {
+            const live = fromEntry(entry) orelse return;
+            const added: usize = @intCast(entry.session.total_samples - before);
+            const buffer = entry.session.buffer.items;
+            // A backend failure may have consumed only part of the audio.
+            // The speaker timeline can no longer track the session clock.
+            errdefer live.failed = true;
+            try live.feed(buffer[buffer.len - added ..], entry.session.config.sample_rate, control);
+        }
+
+        fn process(entry: *transcription_sessions.Entry, pipeline: *TranscriberPipeline, events: *std.ArrayListUnmanaged(streaming_transcription.Event), commit: bool) !void {
+            const live = fromEntry(entry) orelse return entry.session.process(pipeline, events, commit);
+            try entry.session.processWithHoldback(pipeline, events, commit, &live.hold.queue);
+            try live.relabel(entry.session.allocator, events, commit);
+            const stats = entry.session.stats();
+            live.trimTimeline(stats.total_ms -| stats.buffered_ms);
+        }
+
+        fn trimTimeline(self: *SessionSpeakers, buffered_start_ms: u64) void {
+            // Keep the one-second dominant-speaker search margin for both
+            // undecoded audio and held finals, plus the contiguous append tail.
+            const timeline = &self.live.timeline;
+            if (timeline.len() < 2) return;
+            var earliest = buffered_start_ms;
+            for (self.hold.queue.items) |event| earliest = @min(earliest, event.start_ms);
+            const before = (earliest -| 1001) * std.time.ns_per_ms;
+            const drop = @min(timeline.first(@intCast(before)), timeline.len() - 1);
+            if (drop == 0) return;
+            const items = timeline.spans.items;
+            std.mem.copyForwards(lib_chunker.diarization.Span, items[0 .. items.len - drop], items[drop..]);
+            timeline.spans.shrinkRetainingCapacity(items.len - drop);
+        }
 
         const Options = @typeInfo(@FieldType(api.TranscriptionSessionRequest, "diarization")).optional.child;
 
@@ -28159,7 +28199,7 @@ pub const Node = struct {
             error.SessionNotFound, error.SessionExpired => return transcriptionSessionNotFound(ctx),
             error.SessionBusy => return transcriptionSessionBusy(ctx),
         };
-        defer self.transcription_sessions.release(entry, platform.time.monotonicNs());
+        defer SessionSpeakers.release(&self.transcription_sessions, entry, ctx.io);
 
         var transcriber = TranscriberRuntime{ .node = self, .allocator = ctx.allocator };
         defer transcriber.deinit();
@@ -28206,14 +28246,14 @@ pub const Node = struct {
             };
             if (chunk.items.len < chunk_bytes) continue;
             const usable = chunk.items.len - (chunk.items.len % bytes_per_sample);
-            healthy = self.streamSessionChunk(ctx, entry, &pipeline, chunk.items[0..usable], format, sample_rate, false, &events, &writer, &payload, session_id);
+            healthy = self.streamSessionChunk(ctx, entry, execution_control, &pipeline, chunk.items[0..usable], format, sample_rate, false, &events, &writer, &payload, session_id);
             const remainder = chunk.items.len - usable;
             std.mem.copyForwards(u8, chunk.items[0..remainder], chunk.items[usable..]);
             chunk.items.len = remainder;
         }
         if (healthy) {
             const usable = chunk.items.len - (chunk.items.len % bytes_per_sample);
-            _ = self.streamSessionChunk(ctx, entry, &pipeline, chunk.items[0..usable], format, sample_rate, commit, &events, &writer, &payload, session_id);
+            _ = self.streamSessionChunk(ctx, entry, execution_control, &pipeline, chunk.items[0..usable], format, sample_rate, commit, &events, &writer, &payload, session_id);
         }
         const stats = entry.session.stats();
         writeSessionStreamMessage(&writer, &payload, .{
@@ -28234,6 +28274,7 @@ pub const Node = struct {
         self: *Node,
         ctx: *httpx.Context,
         entry: *transcription_sessions.Entry,
+        control: InferenceExecutionControl,
         pipeline: *TranscriberPipeline,
         bytes: []const u8,
         format: api.TranscriptionAudioFormat,
@@ -28244,6 +28285,7 @@ pub const Node = struct {
         payload: *std.Io.Writer.Allocating,
         session_id: []const u8,
     ) bool {
+        const total_before = entry.session.total_samples;
         if (bytes.len > 0) {
             const samples = rawPcmToSamples(ctx.allocator, bytes, format) catch {
                 writeSessionStreamError(writer, payload, session_id, "UNSUPPORTED_AUDIO", "raw PCM chunk does not match the declared format");
@@ -28261,7 +28303,11 @@ pub const Node = struct {
                 return false;
             };
         } else if (!commit) return true;
-        entry.session.process(pipeline, events, commit) catch |err| {
+        SessionSpeakers.feedAppend(entry, total_before, control) catch |err| {
+            writeSessionStreamError(writer, payload, session_id, "INFERENCE_FAILED", @errorName(err));
+            return false;
+        };
+        SessionSpeakers.process(entry, pipeline, events, commit) catch |err| {
             const code = switch (err) {
                 error.AudioTooLarge => "AUDIO_TOO_LARGE",
                 error.ResourceLimitExceeded => "MODEL_RESOURCE_LIMIT",
@@ -55139,11 +55185,11 @@ const MediaOutputExecution = struct {
     fn wantsSpeakerAnalysis(self: *const MediaOutputExecution, target: outputs.Target) bool {
         return target.hasDiarization() and ((self.speaker_outputs and target.execute) or (self.speaker_turns and std.mem.eql(u8, target.name, self.config.boundary_model)));
     }
-    fn speakerBoundary(raw: *anyopaque, start: i64, end: i64) !speakers.Span {
+    fn speakerBoundary(raw: *anyopaque, start: i64, end: i64) !chunks.SpeakerTurn {
         const self: *MediaOutputExecution = @ptrCast(@alignCast(raw));
         const state = self.speaker_states[try self.boundaryIndex()] orelse return error.SpeakerAnalysisUnavailable;
         const stop = state.timeline.turnEnd(start, end);
-        return .{ .start_ns = start, .end_ns = stop, .speakers = state.timeline.heard(start, stop).mask() };
+        return .{ .end_ns = stop, .heard = state.timeline.heard(start, stop) };
     }
     fn speakerAdmission(raw: *anyopaque, bytes: usize) !runtime.tier.memory.AdmissionLease {
         const node: *Node = @ptrCast(@alignCast(raw));
@@ -63679,4 +63725,60 @@ test "Parakeet serves dictation and streaming partials and finals through one ma
     defer node.transcription_sessions.release(entry, platform.time.monotonicNs());
     try std.testing.expectEqual(@as(u64, 500), entry.session.stats().total_ms);
     try std.testing.expectEqual(@as(u64, 0), entry.session.stats().buffered_ms);
+}
+
+test "diarization session appends feed only new audio and release held finals" {
+    const a = std.testing.allocator;
+    var fake = SilentDiarizer{};
+    const fixture = fake.analysis();
+    var live = Node.SessionSpeakers{
+        .allocator = a,
+        .handle = undefined,
+        .runner = undefined,
+        .live = try @import("../pipelines/live_speakers.zig").LiveSpeakers.init(a, fixture.config, fixture.backend, .low_latency, 8),
+    };
+    defer live.live.deinit();
+    defer live.hold.deinit(a);
+    var registry = transcription_sessions.Registry.init(a);
+    defer registry.deinit();
+    var created = try registry.create(a, .{
+        .id = transcription_sessions.formatId(@splat(1)),
+        .model = "m",
+        .now_wall_s = 0,
+        .now_mono_ns = 0,
+        .io = std.testing.io,
+        .speakers = .{ .context = &live, .destroy = struct {
+            fn noop(_: *anyopaque) void {}
+        }.noop },
+    });
+    defer created.deinit(a);
+    const entry = try registry.acquire(&created.id, 0, std.testing.io);
+    defer Node.SessionSpeakers.release(&registry, entry, std.testing.io);
+    for (0..2) |_| {
+        const before = entry.session.total_samples;
+        try entry.session.append(&@as([8000]f32, @splat(0)), 16000);
+        try Node.SessionSpeakers.feedAppend(entry, before, .{});
+    }
+    try std.testing.expectEqual(16000, live.live.received);
+    var events = std.ArrayListUnmanaged(streaming_transcription.Event).empty;
+    defer events.deinit(a);
+    try events.append(a, .{ .kind = .final, .sequence = 1, .text = &.{}, .stable_text = &.{}, .language = null, .start_ms = 0, .end_ms = 1000 });
+    try live.relabel(a, &events, false);
+    try std.testing.expectEqual(0, events.items.len);
+    try live.live.timeline.append(a, .{ .start_ns = 0, .end_ns = std.time.ns_per_s, .speakers = 2 });
+    try live.live.timeline.append(a, .{ .start_ns = std.time.ns_per_s, .end_ns = 2 * std.time.ns_per_s, .speakers = 1 });
+    live.trimTimeline(4000);
+    try std.testing.expectEqual(2, live.live.timeline.len());
+    try live.relabel(a, &events, false);
+    try std.testing.expectEqual(1, events.items.len);
+    live.trimTimeline(4000);
+    try std.testing.expectEqual(1, live.live.timeline.len());
+    try std.testing.expectEqual(@as(?u8, 1), events.items[0].speaker);
+}
+
+test "diarization frame classifiers cannot enter text classification without a tokenizer" {
+    var model: model_manager_mod.LoadedModel = undefined;
+    model.manifest = .{ .allocator = std.testing.allocator, .model_type = .classifier, .native_arch_hint = .nemotron3_diarization };
+    try std.testing.expect(!model.supportsClassification());
+    try std.testing.expectError(error.UnsupportedClassificationExtraction, requireLegacyClassification(model.manifest));
 }
