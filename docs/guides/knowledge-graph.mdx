@@ -245,7 +245,7 @@ The scorer compares each mention with up to 32 candidates. An exact name clears 
 
 With a scorer, `exact_key` checks the rendered key alone. `prefix` searches a bounded set under a shared key prefix. End `candidate_key_prefix` with `/`. The key template and all alias keys and targets must start with that prefix.
 
-For vector search (`ann`), create a dense index over canonical names on the destination table. Set `candidate_ann_index` to that index on the resolver and configure `name_embedding` and `name_embedding_dims` to use the same model and dimensions.
+For vector search, create a dense index over `canonical_name` on the destination table. Set `candidate_search` to `ann` and `candidate_ann_index` to the index name. Set `name_embedding` to the name of the embedding artifact used by that index and `name_embedding_dims` to its vector dimension. For a shorthand index with no separate artifact name, use the index name for both lookups. A model ID alone won't select the configured embedder.
 
 The default `type_must_match: true` filters scored candidates. Use a label in the key template when new keys also need to stay separate by type.
 
@@ -272,7 +272,13 @@ Add `adjudicate` alongside the preceding `scorer` after configuring a decision m
 }
 ```
 
-A model failure or a choice below 0.9 leaves the pair for review. For manual corrections, append `:merge`, `:unmerge`, `:suppress` or `:unsuppress` to `POST /db/v1/tables/entities/entities/{key}`. URL-encode the entity key, including any slashes. Inspect redirects and suppressions with `GET /db/v1/tables/docs/resolvers/entities/redirects` and `GET /db/v1/tables/docs/resolvers/entities/suppressions`.
+With this policy, a confident “same” links the mention and a confident “different” creates a new identity. A model failure or a choice below 0.9 leaves the pair for review.
+
+### Review a mention or correct an entity
+
+List pending mentions with `GET /db/v1/tables/docs/resolvers/entities/reviews`. Pass each non-null `next_cursor` as `cursor`, even after an empty page. Stop when `next_cursor` is `null`. To link just the “Relai” mention to “Relay”, send `{"decision":"match","key":"entity/relay"}` to `POST /db/v1/tables/docs/resolvers/entities/reviews/{id}` with the URL-encoded review ID. If the review is stale, fetch the current list before deciding again.
+
+For entity-wide corrections, append `:merge`, `:unmerge`, `:suppress` or `:unsuppress` to `POST /db/v1/tables/entities/entities/{key}`. URL-encode the entity key, including any slashes. Inspect redirects and suppressions with `GET /db/v1/tables/docs/resolvers/entities/redirects` and `GET /db/v1/tables/docs/resolvers/entities/suppressions`.
 
 ## Multiple Seeds and Permissions
 
