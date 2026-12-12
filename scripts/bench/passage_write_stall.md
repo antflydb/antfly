@@ -3606,3 +3606,100 @@ peak charged bytes and no directory. The first warm unique passes took
 controls. The second passes took 4.53 and 5.95 ms versus 5.56 and
 4.46 ms. These are totals for the 1,334 lookups. They cannot establish
 the warm p95 gate. No warm pass issued a lower-device read.
+
+### Streaming HTTP comparison with distinct-sample growth
+
+The v0.3.x ReleaseFast Linux arm64 server at `a285d026c7` had SHA-256
+`62e8cde29a9da5131d06aa9e30607d49e836a86714d1f04d46ffd339bb032faf`.
+Use the synthetic command above with `--preload 8192 --rows 24576
+--require-pressure` for each distribution. The VM had four vCPUs and
+8 GiB of RAM. The entire series shared a cgroup with 768 MiB memory.high,
+4 GiB memory.max and no swap. Each arm reported reclaim events.
+No device rate limit applied during ingestion. The earlier 512 MiB
+diagnostics included timeouts with sharing both on and off. A full
+backing image interrupted that campaign. Those runs are excluded here.
+
+Each cell below gives control and enabled medians, two observations per
+setting. The two control trials bracketed the enabled trials. Reclaim,
+checkpoint timing and other activity varied between trials. These
+measurements can reject rollout without establishing how much of the
+variation was caused by sampling.
+
+| Input | Rows/s | Write p95 ms | Serving-only p95 ms | Concurrent p95 ms | Document ready ms | Dense ready ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Duplicate | 1,775 / 1,469 | 162 / 248 | 19.4 / 21.0 | 249 / 1,133 | 1,295 / 1,197 | 1,554 / 1,205 |
+| Mixed | 1,945 / 1,693 | 134 / 151 | 21.1 / 17.8 | 316 / 1,454 | 1,391 / 658 | 1,090 / 631 |
+| Unique | 1,957 / 1,802 | 153 / 164 | 20.3 / 19.7 | 534 / 1,071 | 855 / 893 | 887 / 890 |
+
+All 12 trials verified 40,960 documents and their vectors each after
+restart. All 384 serving-only and 365 concurrent scheduled requests
+completed without errors or skips. Each replacement reached rank one
+in the original process. All three candidate / AFVMETA1 reader /
+candidate round trips preserved the sampled payloads and ordered IDs.
+The unique runs emitted no representative directory. An 8,192-row
+mixed checkpoint kept 1,976 matches with 2,501,760 charged scratch bytes,
+down from 19,736,448 with frequency-based growth. Sharing remains opt-in.
+All three distributions missed the throughput and write p95 thresholds.
+
+On the duplicate database, the uncapped controls issued 588 and 589
+cold reads versus 33 and 37 with redirects. Wave times overlapped
+(20.79 and 17.78 ms versus 18.90 and 26.54 ms). In a separate sensitivity
+test at 300 read IOPS on the parent device, the same streaming-built
+database gave the following results. These are eight simultaneous
+requests with only vector blocks evicted. They exclude opening time.
+The counter for opening plus cold reads includes startup.
+
+| Mode in run order | Cold reads | Open plus cold reads | Cold wave ms | Slowest ms | Warm wave ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Disabled | 847 | 1,291 | 2,873 | 2,872 | 29.2 |
+| Enabled | 88 | 251 | 216 | 215 | 14.9 |
+| Enabled | 87 | 267 | 302 | 300 | 23.5 |
+| Disabled | 624 | 804 | 2,089 | 2,087 | 28.4 |
+
+To repeat only this sensitivity test, use the stopped first enabled
+synthetic database on the same Linux filesystem. Run from
+`scripts/bench` under the desired cgroup I/O limit, verify `io.max`
+for its parent block device and supply absolute paths. Reopening the
+disposable database can update its files.
+
+```sh
+python3 - "$candidate" "$trial/1" <<'PY'
+from pathlib import Path
+from types import SimpleNamespace
+import json, sys
+from passage_sharing import ARMS, cold_gate, cold_trial, digest
+root = Path(sys.argv[2])
+data = json.loads((root / "summary.json").read_text())
+args = SimpleNamespace(binary=Path(sys.argv[1]), port=19836, timeout=180,
+                       preload=data["preload_per_table"])
+assert data["complete"] and data["binary_sha256"] == digest(args.binary)
+assert data["source_sharing"] == "1" and data["payload_distribution"] == "duplicate"
+runs = [cold_trial(root, args, arm) for arm in ARMS]
+print(json.dumps(runs, indent=2))
+assert cold_gate(runs)
+PY
+```
+
+### Retained two-tenant diagnostic on the same binary
+
+The preexisting serving generation used retrofitted metadata in this
+separate bounded diagnostic. Each arm loaded the same 1,334 vectors
+in eight batches with zero fallback. Enabled arms redirected 736 each.
+All four arms acknowledged 32 writes of 32 rows, converged without a
+restart and returned the final witness at rank one. Scheduled reads
+continued until convergence, so the arrival counts vary.
+
+| Mode | Arrivals served | Write p95 ms | Targeted hit s | Caught up s | Broad rank one s | First correct document after restart s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Disabled | 106/106 | 757 | 39.64 | 40.89 | 41.36 | 1.79 |
+| Enabled | 28/28 | 491 | 4.57 | 5.00 | 4.92 | 2.05 |
+| Enabled | 22/22 | 1,010 | 2.04 | 2.40 | 2.14 | 1.97 |
+| Disabled | 22/22 | 652 | 2.03 | 2.66 | 2.81 | 1.93 |
+
+The post-ack probes sampled each milestone independently. Each arm
+exceeded the two-second targeted visibility budget. The two control
+arms varied substantially, so the first control's long catch-up cannot
+be attributed to disabling redirects. After first success, 1,032 checks
+over at least 12 seconds per trial returned the expected contents for
+owned keys and 404 for foreign and absent keys in default and stale
+modes. These runs did not reproduce the historical startup failures.
