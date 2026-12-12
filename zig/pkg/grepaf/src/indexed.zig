@@ -498,7 +498,7 @@ fn streamReadiness(search: anytype, http: *httpx.Client, config: Config, table: 
         if (credential) |token| try headers.append(a, .{ "Authorization", try std.fmt.allocPrint(a, "Bearer {s}", .{token}) });
         if (table.source_id) |id| {
             try headers.append(a, .{ "X-Antfly-Source-ID", id });
-            const proof = if (search.options.source_session) |session| session.sourceProof(id) else table.access_id;
+            const proof = if (search.options.fenced()) search.options.source_session.?.sourceProof(id) else table.access_id;
             if (proof) |value| try headers.append(a, .{ "X-Antfly-Source-Access", value });
             if (search.options.source_session) |session| if (session.sourcePublication(id)) |fence| try headers.append(a, .{ "X-Antfly-Source-Publication", fence });
         }
@@ -1539,7 +1539,7 @@ const Fetch = struct {
         if (credential) |token| try headers.append(a, .{ "Authorization", try std.fmt.allocPrint(a, "Bearer {s}", .{token}) });
         if (self.source_id) |id| {
             try headers.append(a, .{ "X-Antfly-Source-ID", id });
-            const proof = if (self.options.source_session) |session| session.sourceProof(id) else self.access_id;
+            const proof = if (self.options.fenced()) self.options.source_session.?.sourceProof(id) else self.access_id;
             if (proof) |access| try headers.append(a, .{ "X-Antfly-Source-Access", access });
             if (self.options.source_session) |session| if (session.sourcePublication(id)) |fence| {
                 try headers.append(a, .{ "X-Antfly-Source-Publication", fence });

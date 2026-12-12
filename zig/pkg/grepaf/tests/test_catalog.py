@@ -73,6 +73,9 @@ class CatalogTests(unittest.TestCase):
             def reply(self, status, value):
                 raw = json.dumps(value).encode()
                 self.send_response(status)
+                if test.mode == "changed_protocol" and len(test.pages) == 2:
+                    self.send_header("X-Antfly-Subject", "reader")
+                    self.send_header("X-Antfly-Catalog-Access", "proof")
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
@@ -130,6 +133,11 @@ class CatalogTests(unittest.TestCase):
                 if self.path != "/db/v1/tables/documents/query":
                     self.reply(404, {})
                     return
+                if (
+                    test.mode == "direct_helper"
+                    and self.headers.get("X-Antfly-Source-Access") != "local-proof"
+                ):
+                    return self.reply(409, {})
                 test.content_requests.append(body)
                 test.content_source_ids.append(self.headers.get("X-Antfly-Source-ID"))
                 if not body.get("remote_snapshot"):
@@ -293,6 +301,22 @@ class CatalogTests(unittest.TestCase):
                 self.assertIn(b"70 searchable sources", result.stderr)
         self.assertFalse(self.content_requests)
 
+    def test_direct_snapshot_cannot_switch_to_managed_discovery(self):
+        self.mode = "changed_protocol"
+        result = subprocess.run(
+            [BINARY, "sources"],
+            env={
+                "HOME": self.temp.name,
+                "ANTFLY_URL": self.endpoint,
+                "ANTFLY_TOKEN": "table-token",
+            },
+            capture_output=True,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(b"DiscoveryChanged", result.stderr)
+        self.assertFalse(result.stdout)
+
     def test_standard_connection_and_current_profile(self):
         home = Path(self.temp.name)
         env = {
@@ -311,6 +335,8 @@ class CatalogTests(unittest.TestCase):
         (root / "sources" / "sources.json").write_text(
             json.dumps({"endpoint": self.endpoint, "principals": ["local:reader"]})
         )
+        self.mode = "direct_helper"
+        self.records[0]["_source"]["source"]["access_id"] = "local-proof"
         (root / "current").write_text("demo\n")
         (root / "profiles" / "demo.json").write_text(
             json.dumps(
