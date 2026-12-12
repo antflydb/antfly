@@ -3283,7 +3283,10 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
     try:
         table = f"encrypted_journal_{time.time_ns()}"
         marker = "quepaxa-private-" + secrets.token_hex(32)
+        text_term = "privateterm" + secrets.token_hex(16)
         row = {"body": marker}
+        if storage_mode == "document":
+            row["content"] = text_term
         definition = {"num_shards": 1}
         if storage_mode == "relational":
             definition["schema"] = {
@@ -3332,6 +3335,32 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 _batch_cluster_docs_when_writable(
                     cluster, session, table, inserts={"retained": row}
                 )
+
+            def search_retained(api_url):
+                response = session.post(
+                    f"{api_url}/tables/{table}/query",
+                    json={
+                        "full_text_search": {
+                            "match": {"field": "content", "text": text_term}
+                        },
+                        "limit": 5,
+                    },
+                    timeout=3,
+                )
+                if response.status_code in (404, 409, 503):
+                    return False
+                results = _check_response(response)["responses"]
+                return any(
+                    hit["_id"] == "retained"
+                    for result in results
+                    for hit in result.get("hits", {}).get("hits", [])
+                )
+
+            if storage_mode == "document":
+                for api_url in cluster.data_api_urls:
+                    assert wait_until(
+                        lambda: search_retained(api_url), timeout_s=30.0
+                    ), cluster.debug_logs()
 
             def read_retained(api_url):
                 if storage_mode == "document":
@@ -3477,6 +3506,18 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 ).hexdigest()
                 verify_key(primary, primary_owner, primary_ring)
                 verify_key(primary / "change_journal", journal_owner, primary_ring)
+                if storage_mode == "document":
+                    index_root = primary / "indexes" / "full_text_index_v0"
+                    segments = set((index_root / "segments").glob("*.seg"))
+                    assert segments, f"missing text segment under {index_root}"
+                    for path in index_root.rglob("*"):
+                        if not path.is_file():
+                            continue
+                        contents = path.read_bytes()
+                        if path in segments:
+                            # AFSR v1 places its 84-byte footer after the pages.
+                            assert contents[-84:-79] == b"AFSR\x01", path
+                        assert text_term.encode() not in contents, path
                 for store in (journal, projection, primary):
                     segments = list((store / "wal").glob("*.log"))
                     assert segments
@@ -3501,6 +3542,10 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     ),
                     timeout_s=30.0,
                 ), cluster.debug_logs()
+                if storage_mode == "document":
+                    assert wait_until(
+                        lambda: search_retained(api_url), timeout_s=30.0
+                    ), cluster.debug_logs()
     finally:
         cluster.stop()
 

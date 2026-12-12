@@ -88,6 +88,14 @@ voter confirms support. These gates cover the shared cohort audience
 bindings for portable archives and ordinary native-format cluster backups.
 Encrypted native-primary restore uses a separate proof gate.
 
+The stripped macOS arm64 CLI `a0d702da8bfc` passed the expanded QuePaxa
+cold-recovery drill for a ranked document search and an indexed relational
+lookup. On each data voter, the document drill found a full-text segment in
+the protected page format and scanned the persisted index directory for
+the private search term. The term was absent from every file scanned.
+Every data endpoint returned the search hit after all three data voters
+restarted. This covers the default full-text index on a fresh enrollment.
+
 The stripped macOS arm64 CLI `5e5f0a1abf0f` passed the portable mixed
 restore with encrypted QuePaxa journals, catalog and data projections,
 snapshot transfer, and table primaries. The drill recovered both tables
