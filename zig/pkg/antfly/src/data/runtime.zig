@@ -10016,11 +10016,11 @@ pub const DataServer = struct {
         const recovery = try local.storage_db_artifact_publication_transport.RecoveryHint.decode(command);
         const legacy_catalog = std.mem.startsWith(u8, command, "ACP1");
         const class: artifact_publication_dispatch.Queue.Class = if (catalog_proposal or recovery != null or local.storage_db_artifact_publication_transport_codec.controlAdmissionHint(command) or (route == .mounted and legacy_catalog)) .control else .producer;
-        const work_token: ?@import("quepaxa_table.zig").WorkToken = switch (route) {
-            .raft => null,
+        const acquire_work_token = switch (route) {
+            .raft => false,
             .unavailable => unreachable,
-            .mounted => |host| work: {
-                if (authored_work) |token| break :work token;
+            .mounted => work: {
+                if (authored_work != null) break :work false;
                 // Catalog and receipt-guarded control pages can take a fresh
                 // assignment here. Inference results carry their own proof.
                 if (!catalog_proposal and !legacy_catalog) {
@@ -10034,7 +10034,7 @@ pub const DataServer = struct {
                     }
                     if (!std.mem.eql(u8, &namespace, &decoded.command.namespace)) return error.IdentityNamespaceMismatch;
                 }
-                break :work try self.availableShardWork(host, group_id);
+                break :work true;
             },
         };
         const proposal = (try self.artifact_publication_queue.reserveTracked(io, self.alloc, group_id, namespace, command, class, receipt)) orelse return;
@@ -10045,7 +10045,7 @@ pub const DataServer = struct {
         };
         const job = try self.alloc.create(ArtifactPublicationJob);
         errdefer self.alloc.destroy(job);
-        job.* = .{ .server = self, .proposal = proposal, .io = io, .work_token = work_token };
+        job.* = .{ .server = self, .proposal = proposal, .io = io, .work_token = authored_work, .acquire_work_token = acquire_work_token };
         try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .run = runArtifactPublicationJob, .deinit = deinitArtifactPublicationJob });
     }
 
@@ -10081,6 +10081,7 @@ pub const DataServer = struct {
         graph_publication: bool = false,
         table_name: ?[]u8 = null,
         work_token: ?@import("quepaxa_table.zig").WorkToken = null,
+        acquire_work_token: bool = false,
         work_fence: ?antfly.metadata_api.CatalogRouteFence = null,
     };
 
@@ -10206,6 +10207,16 @@ pub const DataServer = struct {
         const self = job.server;
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
+        if (job.acquire_work_token and job.work_token == null) {
+            // Owner open and catalog reconciliation can enqueue this work.
+            // A quorum read here may need that same owner to finish replay.
+            const host = self.quepaxa_shards orelse return error.TopologyChanged;
+            const mounted = switch (host.route(job.proposal.group_id)) {
+                .mounted => |table_host| table_host,
+                .unavailable, .raft => return error.TopologyChanged,
+            };
+            job.work_token = try self.availableShardWork(mounted, job.proposal.group_id);
+        }
         if (job.work_token == null) {
             if (self.group_leadership_source) |leadership|
                 if (!leadership.isLocalLeader(job.proposal.group_id)) return error.NotLeader;

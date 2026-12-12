@@ -21,7 +21,7 @@ import time
 
 import requests
 import test_backup_restore as backups
-from helpers import wait_until
+from helpers import PhaseTimings, wait_until
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 
@@ -38,6 +38,7 @@ def test_direct_gate_commits_extraction_transforms_deletes_and_transactions(
 @backups.both_replication_backends
 def test_distributed_direct_enrichment_gate(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
+    timings = PhaseTimings(f"direct_enrichment:{cluster.backend}")
     with requests.Session() as client:
 
         def create_table(name):
@@ -61,20 +62,28 @@ def test_distributed_direct_enrichment_gate(three_by_three_backup_cluster):
                 process.kill()
             for process in cluster.data_procs:
                 process.wait(timeout=10)
+            timings.mark("cold.voters_stopped")
             for index in range(len(cluster.data_procs) // 2 + 1):
                 cluster.restart_crashed_node(metadata=False, index=index)
+            timings.mark("cold.majority_listening")
             return cluster.data_api_urls[1]
 
         try:
             _exercise_direct_enrichment_gate(
-                client, cluster.data_api_urls[0], create_table, reopen_data_majority
+                client,
+                cluster.data_api_urls[0],
+                create_table,
+                reopen_data_majority,
+                timings,
             )
         except (AssertionError, requests.RequestException) as error:
             error.add_note(cluster.debug_logs())
             raise
 
 
-def _exercise_direct_enrichment_gate(client, url, create_table, reopen_data=None):
+def _exercise_direct_enrichment_gate(
+    client, url, create_table, reopen_data=None, timings=None
+):
     def call(method, path, body=None, headers=None):
         response = client.request(
             method, url + path, json=body, headers=headers, timeout=30
@@ -89,6 +98,8 @@ def _exercise_direct_enrichment_gate(client, url, create_table, reopen_data=None
     audit = f"{table}_audit"
     identified_group = create_table(table)
     create_table(audit)
+    if timings:
+        timings.mark("tables.placed")
     call(
         "PUT",
         f"/tables/{table}/artifacts/extraction/enrichment",
@@ -151,6 +162,8 @@ def _exercise_direct_enrichment_gate(client, url, create_table, reopen_data=None
     first = reply.json()
     assert first["status"].startswith("committed"), first
     assert_extracted("doc")
+    if timings:
+        timings.mark("producer.first_prepared_write")
 
     changed = call(
         "POST",
@@ -246,6 +259,8 @@ def _exercise_direct_enrichment_gate(client, url, create_table, reopen_data=None
     )
     original = call("GET", artifact_path)
     assert original["manifest_json"], original
+    if timings:
+        timings.mark("warm.workload_verified")
     url = reopen_data()
 
     last_read = None
@@ -267,6 +282,8 @@ def _exercise_direct_enrichment_gate(client, url, create_table, reopen_data=None
     recovered = wait_until(recovered_document, timeout_s=45, interval_s=0.2)
     expected_counter = 3 if identified_group is not None else 2
     assert recovered and recovered["counter"] == expected_counter, last_read
+    if timings:
+        timings.mark("cold.strong_read")
     assert lookup(audit, "accepted")["counter"] == 1
     assert lookup(table, "transactional")["counter"] == 1
     assert call("GET", artifact_path)["manifest_json"] == original["manifest_json"]
@@ -284,3 +301,5 @@ def _exercise_direct_enrichment_gate(client, url, create_table, reopen_data=None
         conflict = client.post(url + route, json=mutation, headers=headers, timeout=30)
         assert conflict.status_code == 409, conflict.text
         assert lookup(table, "doc")["counter"] == 3
+    if timings:
+        timings.mark("cold.workload_verified")
