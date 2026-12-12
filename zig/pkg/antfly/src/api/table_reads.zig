@@ -4411,7 +4411,11 @@ pub const ProvisionedTableReadSource = struct {
         const plan = planFanout(.query, self.io_impl, group_ids.len);
         if (!plan.parallel) {
             for (group_ids) |group_id| {
-                try prepareProvisionedGroupConsistency(self.read_safety_barrier, group_id, request, consistency, allow_stale_fallback);
+                prepareProvisionedGroupConsistency(self.read_safety_barrier, group_id, request, consistency, allow_stale_fallback) catch |err| {
+                    if (request == .lookup and @import("antfly_local_sources").storage_db_types.write_stall_trace.enabled())
+                        std.log.info("antfly_stall_point group={d} phase=routed_read_barrier consistency={s} err={s} at_ns={d}", .{ group_id, @tagName(consistency), @errorName(err), platform_time.monotonicNs() });
+                    return err;
+                };
             }
             return;
         }
