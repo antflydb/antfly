@@ -457,6 +457,14 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool) !void {
     const previous_log_level = std.testing.log_level;
     if (db_types.write_stall_trace.enabled()) std.testing.log_level = .info;
     defer std.testing.log_level = previous_log_level;
+    // Exercise the status cache miss while recovery still owns the slot.
+    // The observer must yield to the opening-group report before the watchdog.
+    {
+        var observed = try Source.localRuntimeStatusGroupLocal(&reader, a, 2, "docs");
+        defer if (observed) |*status| status.deinit(a);
+        try std.testing.expect(observed == null);
+        try std.testing.expect(!f.expired.load(.acquire));
+    }
     Source.publishRuntimeStatuses(&reader);
     try std.testing.expectEqual(@as(usize, 0), try f.reportedGroups(&cache, routed.source()));
     try probe.check("?consistency=stale", false);
@@ -5370,8 +5378,12 @@ pub const ProvisionedKernelOwnerSource = struct {
     ) !?Lease {
         var descriptor = try self.loadDescriptor(self.alloc, group_id, table_name);
         defer descriptor.deinit(self.alloc);
-        lock(&self.mutex);
+        // Observation cannot change residency. A cold open reserves lifecycle
+        // changes until dense recovery completes, but only the short state
+        // lock is needed to borrow a validated, already resident sibling.
+        lock(&self.mutex.state);
         defer self.mutex.unlock();
+        if (self.quiescing or self.mutex.reservations.forGroup(group_id) != null) return null;
         for (self.entries.items) |entry| {
             if (entry.group_id != group_id or !std.mem.eql(u8, entry.table_name, table_name)) continue;
             if (!residentObservationMatches(entry, &descriptor)) return null;
