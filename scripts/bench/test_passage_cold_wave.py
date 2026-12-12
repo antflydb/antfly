@@ -40,6 +40,43 @@ class ColdWaveTest(unittest.TestCase):
         warm = dict(wave, physical_reads=0)
         self.assertFalse(opening_control_signature(warm, 40)["matched"])
 
+    def test_projection_image_rejects_warm_leakage_and_incomplete_coverage(self):
+        from passage_cold_wave import projection_image
+
+        sample = """passage_image_build mode=use count=100 size=6250 ns=40 reads=100 bytes=409600
+passage_image_evicted pages=2
+passage_image_hit rows=100 first_load_ns=23 warm=false
+passage_image_hit rows=100 first_load_ns=23 warm=true"""
+        self.assertEqual(projection_image(sample.splitlines(), 1)["first_load_ns"], 23)
+        control = sample.replace("mode=use", "mode=control").replace(
+            "rows=100 first_load_ns=23", "rows=0 first_load_ns=0"
+        )
+        self.assertEqual(projection_image(control.splitlines(), 1)["first_load_ns"], 0)
+        proof = ["passage_presence_proof rows=100 warm=" + x for x in ("false", "true")]
+        self.assertTrue(
+            projection_image(sample.splitlines() + proof, 1)["presence_proof"]
+        )
+        self.assertFalse(projection_image(sample.splitlines(), 1)["presence_proof"])
+        for bad in (
+            proof,
+            proof[:1] + sample.splitlines(),
+            control.splitlines() + proof,
+            sample.splitlines() + proof[::-1],
+            sample.splitlines() + proof * 2,
+        ):
+            with self.assertRaises(ValueError):
+                projection_image(bad, 1)
+        for bad in (
+            sample.replace("rows=100", "rows=99"),
+            sample.replace("pages=2", "pages=1"),
+            sample.replace("ns=23 warm=true", "ns=24 warm=true"),
+            sample.replace("mode=use", "mode=control"),
+            sample.split("warm=true")[0],
+            sample.replace("warm=true", "warm=false"),
+        ):
+            with self.assertRaises(ValueError):
+                projection_image(bad.splitlines(), 1)
+
     def test_db_precision_requires_its_own_scope_and_recall_receipts(self):
         plan = [dict(ordinal=0, eligible=150, candidates=220)]
         receipt = f"""passage_page_eviction pages=105

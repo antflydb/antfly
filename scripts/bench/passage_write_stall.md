@@ -2826,3 +2826,59 @@ All 136 cold and warm responses across the twelve trials matched the
 independent ordered and scoped checks, with the same exhaustive overlap
 per ordinal. Warm device reads were zero. Two singleton repeats cannot
 establish warm p95. These runs exclude concurrent recovery and HTTP.
+
+#### Cold projection and document presence
+
+Use the 1 MiB ordered read configuration above with the 64 KiB
+projection gap, cold primary eviction and two waves. Set
+`ANTFLY_BENCH_COLD_PROJECTION` to `control`, `use`, `use`, `control`
+for each width. Run the same sequence with
+`ANTFLY_BENCH_IMAGE_PRESENCE=1` in both arms. Leave the filter and
+prepared projection covers off.
+
+Both arms build the same private image from the frozen primary before
+eviction. It stores exact keys and page projections for 290,936 rows
+in 42,177,685 bytes. The presence variant also checks each key against
+the primary before sealing. The benchmark checks primary and dense
+sequences on reopen, then verifies eviction of all 10,298 image pages.
+The control continues to read primary storage. The use arm pays for
+loading and verifying the entire image on first access. Only the
+presence variant can also satisfy the ordinary document existence
+check from that image. This requires the pinned owner, index, primary
+sequence, exact key and projected bytes to match. Scoped filtering
+remains active. The fixture assumes an immutable source throughout.
+It does not model concurrent publication, mutation or eviction.
+
+The Linux v0.3.x binaries had SHA-256
+`cb0ce419f422f701f965ef6c3050a8ef25513cd782d943dca57cd57da87c2596`
+for projection only and
+`f13158862dcb1047bd5f7c8538d6c7c0ccfb2b80a884a7787300b331ce83c2df`
+for the additional presence check.
+
+Each comparison below has its own two controls. All rows used the same
+4-vCPU, 8-GiB VM at 300 read IOPS. Time includes the first image load.
+The two eight-query repeats used the same four-second arrival schedule.
+
+| Image contents used | Callers | Control reads | Image reads | Control wave s | Image wave s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Page | 8 | 1,509–1,630 | 1,688–1,689 | 5.492–5.496 | 5.768–6.221 |
+| Page | 1 | 503–504 | 556–564 | 1.702–2.599 | 1.882–2.190 |
+| Page and presence | 8 | 1,546–1,568 | 960–979 | 5.197–5.206 | 4.478–4.487 |
+| Page and presence | 1 | 494 | 445–447 | 1.793–2.098 | 1.789–2.024 |
+
+Page projection alone retained a second primary lookup for presence.
+With both lookups covered, the slowest of eight requests took
+2.603–2.713 s versus 3.803–3.906 s. Cold traffic rose to 172.72–174.47 MB
+from 152.28–152.83 MB. Cold RSS growth rose to 210.9–211.4 MiB from
+175.3–175.4 MiB. First load took 0.511–1.317 s. Warm maxima were
+49.5–50.4 ms versus 50.6–54.1 ms. The single-caller variant read
+170.35 MB versus 137.55–137.61 MB. Its latency overlapped controls
+and missed the one-second goal.
+
+The presence series spent 24.09–24.73 s and 6,886–6,892 reads preparing
+the image outside the wave. Native preparation took another 170–180 s.
+Across both series all 144 cold and warm responses matched the scoped
+ordered reference and projected pages. Warm waves issued zero device
+reads. These DB trials exclude HTTP and concurrent recovery. A production
+design would need bounded residency, invalidation and publication tied
+to the authoritative primary read view.

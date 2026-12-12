@@ -60694,7 +60694,7 @@ pub const DB = struct {
         chunk_backed: bool,
     ) anyerror!types.SearchResult {
         const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-        var presence = VectorSearchPresenceContext{ .db = self };
+        var presence = VectorSearchPresenceContext{ .db = self, .ordinary = !chunk_backed };
         var preparing = true;
         errdefer if (preparing) {
             var owned = raw;
@@ -67318,6 +67318,7 @@ fn filterStoredSearchCandidatesMany(
 
 const VectorSearchPresenceContext = struct {
     db: *DB,
+    ordinary: bool = false,
     embedding_presence_name: ?[]const u8 = null,
 };
 
@@ -67327,7 +67328,22 @@ fn filterVectorSearchCandidatesManyCallback(
     hits: []const types.SearchHit,
 ) anyerror![]bool {
     const presence: *const VectorSearchPresenceContext = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-    const present = try filterPresentSearchHitsMany(presence.db, alloc, hits, presence.embedding_presence_name, null);
+    const present = present: {
+        if (builtin.is_test and presence.ordinary and presence.embedding_presence_name == null) {
+            if (@import("passage_cover.zig").active) |cover| {
+                if (cover.prove_presence) {
+                    const db = presence.db;
+                    const vec = db.core.denseIndex("vec") orelse return error.StaleProjectionOwner;
+                    if (try cover.proves(db, vec.index, db.core.store.nextReplaySequence(1), hits)) {
+                        const confirmed = try alloc.alloc(bool, hits.len);
+                        @memset(confirmed, true);
+                        break :present confirmed;
+                    }
+                }
+            }
+        }
+        break :present try filterPresentSearchHitsMany(presence.db, alloc, hits, presence.embedding_presence_name, null);
+    };
     errdefer alloc.free(present);
     if (ttlDurationNs(presence.db) == 0) return present;
     const visible = try filterVisibleSearchHitsMany(presence.db, alloc, hits, false);
@@ -161964,6 +161980,67 @@ test "filtered passage page projects top 100 with bounded source reads" {
     if (!native and legacy_precision == null and platform.env.getenv("ANTFLY_BENCH_DB_BITS") != null) return error.MissingPrecisionFixture;
     const evict_primary = platform.env.getenvBool("ANTFLY_BENCH_PASSAGE_EVICT_PRIMARY");
     if (evict_primary and (frozen == null or builtin.os.tag != .linux)) return error.RequiresFrozenLinuxFixture;
+    const cold_cover = @import("passage_cold_cover.zig");
+    const cold_mode = platform.env.getenv("ANTFLY_BENCH_COLD_PROJECTION");
+    const certify = platform.env.getenvBool("ANTFLY_BENCH_IMAGE_PRESENCE");
+    if (certify and cold_mode == null) return error.InvalidColdProjectionMode;
+    var cold_file: ?std.Io.File = null;
+    var cold_tmp: ?std.testing.TmpDir = null;
+    var image: ?cold_cover.Image = null;
+    defer if (cold_tmp) |*scratch| scratch.cleanup();
+    defer if (cold_file) |file| file.close(std.testing.io);
+    defer if (image) |*sealed| sealed.deinit();
+    if (cold_mode) |mode| {
+        if (!native or !evict_primary or (platform.env.getenv("ANTFLY_BENCH_PASSAGE_COVER_KEYS") != null) or
+            (platform.env.getenv("ANTFLY_BENCH_DB_FILTER_COVER") != null) or platform.env.getenvBool("ANTFLY_BENCH_DB_COVER_CONTROL") or
+            (!std.mem.eql(u8, mode, "use") and !std.mem.eql(u8, mode, "control"))) return error.InvalidColdProjectionMode;
+        // Build on a separate owner before any fixture eviction. No key
+        // directory, value allocations or DB handles survive into serving.
+        const io = std.testing.io;
+        const begin = platform_time.monotonicNs();
+        const counters = @import("../benchmark_device_io.zig").Device;
+        const before = try counters.baseline() orelse return error.MissingBenchmarkDevice;
+        cold_tmp = std.testing.tmpDir(.{});
+        cold_file = try cold_tmp.?.dir.createFile(io, "projections", .{ .read = true });
+        {
+            const alloc = std.heap.page_allocator;
+            var primary = try DB.open(a, path, opts);
+            defer primary.close();
+            const seq = (primary.core.denseIndex("vec") orelse return error.IndexNotFound).index.experimentalPostingDurableAppliedSequence() orelse return error.NoNativeSequence;
+            var image_input = try std.Io.Dir.cwd().openDir(io, platform.env.getenv("ANTFLY_BENCH_DB_REBUILD").?, .{});
+            defer image_input.close(io);
+            const raw = try image_input.readFileAlloc(io, "docids", alloc, .limited(64 << 20));
+            defer alloc.free(raw);
+            if (raw.len % 64 != 0) return error.InvalidFixture;
+            const keys = try alloc.alloc([]const u8, raw.len / 64);
+            defer alloc.free(keys);
+            for (keys, 0..) |*key, n| key.* = raw[n * 64 ..][0..64];
+            std.mem.sort([]const u8, keys, {}, struct {
+                fn lt(_: void, x: []const u8, y: []const u8) bool {
+                    return std.mem.order(u8, x, y) == .lt;
+                }
+            }.lt);
+            var builder = try cold_cover.Builder.init(alloc, keys.len);
+            defer builder.deinit(alloc);
+            var pos: usize = 0;
+            while (pos < keys.len) : (pos += 256) {
+                const batch = keys[pos..@min(keys.len, pos + 256)];
+                const values = try primary.loadProjectedSearchDocumentMany(a, .{ .fields = &.{"page"}, .include_all_fields = false }, batch);
+                defer freeOptionalOwnedBytes(a, values);
+                if (certify) {
+                    var hits: [256]types.SearchHit = undefined;
+                    for (batch, hits[0..batch.len]) |key, *hit| hit.* = .{ .id = @constCast(key), .score = 0 };
+                    const present = try filterPresentSearchHitsMany(&primary, a, hits[0..batch.len], null, null);
+                    defer a.free(present);
+                    for (present) |exists| if (!exists) return error.MissingCoverKey;
+                }
+                for (batch, values) |key, value| try builder.add(alloc, key, value orelse return error.MissingCoverKey);
+            }
+            image = try builder.seal(cold_file.?, primary.core.store.nextReplaySequence(1), seq);
+        }
+        const after = try counters.sample() orelse return error.MissingBenchmarkDevice;
+        std.debug.print("passage_image_build mode={s} count={d} size={d} ns={d} reads={d} bytes={d}\n", .{ mode, image.?.count, image.?.size, platform_time.monotonicNs() - begin, after.reads - before.reads, after.bytes - before.bytes });
+    }
     if (builtin.os.tag == .linux) {
         var dir = try std.Io.Dir.cwd().openDir(std.testing.io, path, .{ .iterate = true });
         defer dir.close(std.testing.io);
@@ -162118,6 +162195,16 @@ test "filtered passage page projects top 100 with bounded source reads" {
             std.debug.print("passage_cover rows={d} payload_bytes={d} ns={d} reads={d} bytes={d}\n", .{ cover.rows.count(), cover.payload_bytes, platform_time.monotonicNs() - start_cover, after.reads - b.reads, after.bytes - b.bytes });
         }
     }
+    if (image) |*sealed| {
+        try sealed.check(db.core.store.nextReplaySequence(1), sequence.?, precision.?.ids.count());
+        const mapping = try std.posix.mmap(null, sealed.size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, sealed.file.handle, 0);
+        defer std.posix.munmap(mapping);
+        const pages = try @import("../benchmark_device_io.zig").evictMappedFile(a, sealed.file, mapping);
+        std.debug.print("passage_image_evicted pages={d}\n", .{pages});
+        if (std.mem.eql(u8, cold_mode.?, "use")) cover.image = sealed;
+        cover.prove_presence = certify and cover.image != null;
+    }
+    const use_cover = cover.image != null or (use_projection and cover.rows.count() != 0);
     const Wave = struct {
         cover: ?*const covering.Cover,
         capture_shortlist: bool,
@@ -162321,7 +162408,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
     if (crc_hints) _ = segment_mod.MappedSectionCrc.issued.swap(0, .monotonic);
     var cold_orders: [8][32]u8 = undefined;
     for (0..waves) |repetition| {
-        var wave: Wave = .{ .cover = if (use_projection and cover.rows.count() != 0) &cover else null, .capture_shortlist = capture and repetition == 0, .width = width, .admission = if (limit < width) .{ .permits = limit } else null };
+        var wave: Wave = .{ .cover = if (use_cover) &cover else null, .capture_shortlist = capture and repetition == 0, .width = width, .admission = if (limit < width) .{ .permits = limit } else null };
         var readers: [8]Reader = undefined;
         var threads: [8]std.Thread = undefined;
         var spawned: usize = 0;
@@ -162381,6 +162468,16 @@ test "filtered passage page projects top 100 with bounded source reads" {
             if (fixture.enabled and repetition == 0 and redirects == 0) return error.FrozenAliasPathNotExercised;
         }
         if ((precision != null or cover.rows.count() != 0) and wave_error != null) return wave_error.?;
+        if (image) |*sealed| {
+            const served = cover.served.swap(0, .monotonic);
+            if ((sealed.data != null) != use_cover or served != (if (use_cover) width * 100 else 0)) return error.ProjectionCoverMismatch;
+            if (certify) {
+                const proven = cover.proven.swap(0, .monotonic);
+                if (proven != served) return error.ProjectionPresenceMismatch;
+                std.debug.print("passage_presence_proof rows={d} warm={}\n", .{ proven, repetition != 0 });
+            }
+            std.debug.print("passage_image_hit rows={d} first_load_ns={d} warm={}\n", .{ served, sealed.load_ns, repetition != 0 });
+        }
         if (cover.rows.count() != 0) {
             const served = cover.served.swap(0, .monotonic);
             if ((use_projection and served < width * 100) or (!use_projection and served != 0)) return error.ProjectionCoverMismatch;
