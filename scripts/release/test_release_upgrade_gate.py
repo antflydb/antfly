@@ -32,7 +32,7 @@ STEP = WORKFLOW.split(
     "      - name: Qualify in-place upgrade from released v0.3.0 data\n", 1
 )[1].split("      - name:", 1)[0]
 SCRIPT = textwrap.dedent(STEP.split("        run: |\n", 1)[1])
-PIN = "ae1cf137fae51ed79e6ebee5d4da4e22e48bce79f74e4a93cc9782a942b4b51b"
+PIN = "3ac909e8a4ba5dee9187a1a427e86d347eb9d18861e68ce3a611dffa03bfeedb"
 
 
 class ReleaseUpgradeGateTests(unittest.TestCase):
@@ -53,7 +53,8 @@ class ReleaseUpgradeGateTests(unittest.TestCase):
             if corrupt:
                 archive.write_bytes(b"corrupt download")
             pack(
-                root / "dist/release-archives/antfly_0.4.0-rc.1_Darwin_arm64.tar.gz",
+                root
+                / "dist/release-archives/antfly_0.4.0-rc.1_Linux_x86_64_gnu.tar.gz",
                 b"candidate-rc1",
             )
             commands = root / "commands"
@@ -119,35 +120,25 @@ class ReleaseUpgradeGateTests(unittest.TestCase):
         self.assertTrue(called)
 
     def test_gate_and_evidence_cover_v04_and_maintenance_releases(self):
-        evidence = WORKFLOW.split(
-            "      - name: Upload in-place upgrade evidence\n", 1
-        )[1].split("      - name:", 1)[0]
-        for step in (STEP, evidence):
-            condition = step.split("        if: ${{ ", 1)[1].split(" }}", 1)[0]
-            expression = (
-                condition.replace("inputs.release_line", "release_line")
-                .replace("||", "or")
-                .replace("&&", "and")
-                .replace("always()", "True")
-            )
-            for line, expected in (
-                ("0.3", True),
-                ("0.4", True),
-                ("nightly", True),
-                ("0.2", False),
-            ):
-                with self.subTest(step=step[:30], line=line):
-                    self.assertEqual(
-                        eval(expression, {"__builtins__": {}}, {"release_line": line}),
-                        expected,
-                    )
+        job = WORKFLOW.split("  test-linux-upgrade:\n", 1)[1].split(
+            "\n  package-cli-artifacts:", 1
+        )[0]
+        self.assertIn("runs-on: ubuntu-latest", job)
+        self.assertIn("name: antfly-zig-linux-amd64-gnu", job)
+        self.assertIn(
+            "    if: ${{ inputs.release_line == '0.3' || inputs.release_line == '0.4' "
+            "|| inputs.release_line == 'nightly' }}",
+            job,
+        )
+        self.assertIn(
+            "      - name: Upload in-place upgrade evidence\n        if: ${{ always() }}",
+            job,
+        )
 
     def test_upgrade_is_required_before_recording_release(self):
-        self.assertIn("inputs.release_line == '0.3'", STEP)
-        self.assertIn("inputs.release_line == 'nightly'", STEP)
         self.assertNotIn("continue-on-error", STEP)
         record = WORKFLOW.split("  release-request:\n", 1)[1]
-        self.assertIn("      - test-macos-homebrew\n", record)
+        self.assertIn("      - test-linux-upgrade\n", record)
 
 
 if __name__ == "__main__":
