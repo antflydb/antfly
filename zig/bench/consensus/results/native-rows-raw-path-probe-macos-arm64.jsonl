@@ -1,0 +1,8 @@
+{"binary_sha256": "f89a1b4b908b7813a3c536d679d3f737194fd31861b1b7de16b09d3ed8b4d4a2", "timed_rows": 96, "pair": 1, "path": "raw", "rows_per_s": 456.65, "verified_rows": 98}
+{"binary_sha256": "f89a1b4b908b7813a3c536d679d3f737194fd31861b1b7de16b09d3ed8b4d4a2", "timed_rows": 96, "pair": 1, "path": "native", "rows_per_s": 311.32, "batch_p50_ms": 2.807, "batch_p99_ms": 15.993, "verified_rows": 96}
+{"binary_sha256": "f89a1b4b908b7813a3c536d679d3f737194fd31861b1b7de16b09d3ed8b4d4a2", "timed_rows": 96, "pair": 2, "path": "native", "rows_per_s": 345.79, "batch_p50_ms": 2.774, "batch_p99_ms": 8.946, "verified_rows": 96}
+{"binary_sha256": "f89a1b4b908b7813a3c536d679d3f737194fd31861b1b7de16b09d3ed8b4d4a2", "timed_rows": 96, "pair": 2, "path": "raw", "rows_per_s": 475.46, "verified_rows": 98}
+{"binary_sha256": "f89a1b4b908b7813a3c536d679d3f737194fd31861b1b7de16b09d3ed8b4d4a2", "timed_rows": 96, "pair": 3, "path": "raw", "rows_per_s": 476.16, "verified_rows": 98}
+{"binary_sha256": "f89a1b4b908b7813a3c536d679d3f737194fd31861b1b7de16b09d3ed8b4d4a2", "timed_rows": 96, "pair": 3, "path": "native", "rows_per_s": 330.46, "batch_p50_ms": 2.853, "batch_p99_ms": 8.446, "verified_rows": 96}
+{"binary_sha256": "f89a1b4b908b7813a3c536d679d3f737194fd31861b1b7de16b09d3ed8b4d4a2", "timed_rows": 96, "pair": 4, "path": "native", "rows_per_s": 333.31, "batch_p50_ms": 2.849, "batch_p99_ms": 8.448, "verified_rows": 96}
+{"binary_sha256": "f89a1b4b908b7813a3c536d679d3f737194fd31861b1b7de16b09d3ed8b4d4a2", "timed_rows": 96, "pair": 4, "path": "raw", "rows_per_s": 436.99, "verified_rows": 98}

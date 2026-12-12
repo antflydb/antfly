@@ -56,15 +56,23 @@ pub fn requiresAdmissionAuthority(bytes: []const u8) bool {
 pub fn requiredDecoderVersion(bytes: []const u8) u16 {
     const protocol = @import("../topology_protocol.zig");
     if (!requiresAdmissionAuthority(bytes)) return protocol.schema_validation_publication_version;
-    if (bytes.len < 48) return protocol.sql_sequence_retirement_version;
+    const manifest = decoderJson(bytes) orelse return protocol.sql_sequence_retirement_version;
+    if (@import("../schema_reader_wire.zig").requiresPartitionMembership(manifest)) return protocol.sql_partition_membership_version;
+    if (@import("../schema_reader_wire.zig").requiresRetirementCohort(manifest)) return protocol.table_retirement_survivors_version;
+    if (@import("../schema_reader_wire.zig").requiresObjectRenames(manifest)) return protocol.sql_object_annotations_version;
+    if (@import("../schema_reader_wire.zig").requiresSequenceRetirement(manifest)) return protocol.sql_sequence_retirement_version;
+    if (@import("../schema_reader_wire.zig").requiresSqlDomainEpoch(manifest)) return protocol.sql_domain_epoch_version;
+    return if (@import("../schema_reader_wire.zig").requiresTypeCohort(manifest)) protocol.sql_type_epoch_version else protocol.schema_validation_publication_version;
+}
+
+/// Capability checks inspect the command manifest. Binary owner inputs are
+/// covered by the enclosing command's normal preflight and digest checks.
+pub fn decoderJson(bytes: []const u8) ?[]const u8 {
+    if (!requiresAdmissionAuthority(bytes)) return bytes;
+    if (bytes.len < 48) return null;
     const size: usize = std.mem.readInt(u32, bytes[8..12], .little);
-    if (size == 0 or size > bytes.len - 48 or size > plan_mod.max_bytes * 2) return protocol.sql_sequence_retirement_version;
-    if (@import("../schema_reader_wire.zig").requiresPartitionMembership(bytes[16..][0..size])) return protocol.sql_partition_membership_version;
-    if (@import("../schema_reader_wire.zig").requiresRetirementCohort(bytes[16..][0..size])) return protocol.table_retirement_survivors_version;
-    if (@import("../schema_reader_wire.zig").requiresObjectRenames(bytes[16..][0..size])) return protocol.sql_object_annotations_version;
-    if (@import("../schema_reader_wire.zig").requiresSequenceRetirement(bytes[16..][0..size])) return protocol.sql_sequence_retirement_version;
-    if (@import("../schema_reader_wire.zig").requiresSqlDomainEpoch(bytes[16..][0..size])) return protocol.sql_domain_epoch_version;
-    return if (@import("../schema_reader_wire.zig").requiresTypeCohort(bytes[16..][0..size])) protocol.sql_type_epoch_version else protocol.schema_validation_publication_version;
+    if (size == 0 or size > bytes.len - 48 or size > plan_mod.max_bytes * 2) return null;
+    return bytes[16..][0..size];
 }
 
 pub const Decision = struct { lookup: Lookup, revision: u64 };

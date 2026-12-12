@@ -869,26 +869,42 @@ pub const HostedParticipantWorker = struct {
         return .{ .deadline_ns = self.executor.monotonicNs() +| duration_ns, .deadline_io = self.executor.clock_io };
     }
 
+    /// A recovery ACK requires confirmed participant application.
+    pub fn deliverRecoveryDecision(self: *HostedParticipantWorker, alloc: std.mem.Allocator, group: u64, table: []const u8, req: TxnResolveRequest) !void {
+        if (req.status == .pending or req.sync_level != .write) return error.InvalidTxnRequest;
+        const key = self.internal_service_secret orelse return error.Unauthorized;
+        if (key.len < @import("internal_service_auth.zig").minimum_secret_bytes) return error.Unauthorized;
+        return resolveGroupWithin(self, alloc, group, table, req, .none, self.recovery_deadline_ns, true);
+    }
+
     fn resolveGroup(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest) !void {
         try resolveGroupWithCancellation(ptr, alloc, group_id, table_name, req, .none);
     }
 
     fn resolveGroupWithCancellation(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, cancellation: db_mod.types.CancellationToken) !void {
         const self: *HostedParticipantWorker = @ptrCast(@alignCast(ptr));
-        try resolveGroupWithin(ptr, alloc, group_id, table_name, req, cancellation, self.recovery_deadline_ns);
+        try resolveGroupWithin(ptr, alloc, group_id, table_name, req, cancellation, self.recovery_deadline_ns, false);
     }
 
     fn resolveGroupUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64) !void {
-        try resolveGroupWithin(ptr, alloc, group_id, table_name, req, .none, deadline_ns);
+        try resolveGroupWithin(ptr, alloc, group_id, table_name, req, .none, deadline_ns, false);
     }
 
-    fn resolveGroupWithin(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, cancellation: db_mod.types.CancellationToken, deadline_ns: ?u64) !void {
+    fn resolveGroupWithin(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, cancellation: db_mod.types.CancellationToken, deadline_ns: ?u64, through_service: bool) !void {
         const self: *HostedParticipantWorker = @ptrCast(@alignCast(ptr));
         if (deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
         var deadline_cancellation = DecisionRecoveryCancellation{ .deadline_ns = deadline_ns orelse 0 };
         const operation_cancellation = if (deadline_ns != null) deadline_cancellation.token() else cancellation;
         var route = (try (if (req.route_fence) |fence| table_router.resolveCapturedGroupRoute(alloc, self.catalog, self.router, fence, .prefer_leader) else table_router.resolveGroupRoute(alloc, self.catalog, self.router, group_id, .prefer_leader))) orelse return error.UnknownGroup;
         defer route.deinit(alloc);
+        if (through_service and route == .local) {
+            // Recovery may execute on a host that also has a standalone write
+            // source. Require the participant service's durable reply for a
+            // co-located group just as we do for a remote member.
+            const node_id = self.router.localNodeId();
+            const uri = try self.router.nodeBaseUriForGroup(alloc, group_id, node_id) orelse return error.GroupLeaderUnavailable;
+            route = .{ .remote = .{ .node_id = node_id, .base_uri = uri } };
+        }
         if (deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
         switch (route) {
             .local => _ = (try resolveGroupLocalWithRequest(self.writes, alloc, group_id, table_name, req, operation_cancellation)) orelse return error.UnknownGroup,

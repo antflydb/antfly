@@ -7296,7 +7296,8 @@ fn decoderBlockImpl(
         defer if (q_projected_owned) freeTensorWithCleanup(cb, q_projected, raw_overrides.cleanup);
         const separate_kv_prefill = cb.kind() == .metal and a4b_feature_flags.resident_decode_request and
             total > 1 and hidden_size == 2816 and num_kv_heads * head_dim == 2048 and
-            getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_SEPARATE_KV");
+            (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_SEPARATE_KV") or
+                (total == 870 and getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_F32_KV")));
         const k: CT, const v_omitted_local: bool, const v_local: CT = if (shares_kv)
             .{ try createZeroCT(cb, allocator, total, kv_dim), false, try createZeroCT(cb, allocator, total, kv_dim) }
         else if (attn_k_slot != null and attn_v_slot != null and (config.family == .qwen3 or config.family == .qwen3_vl)) blk_kv: {
@@ -7391,17 +7392,51 @@ fn decoderBlockImpl(
     defer if (q_gate) |gate| freeTensorWithCleanup(cb, gate, raw_overrides.cleanup);
     defer freeTensorWithCleanup(cb, K, raw_overrides.cleanup);
 
+    const paged_heads: ?CT = if (comptime build_options.enable_metal) fused: {
+        if ((total != 896 and total != 166) or trace_sink != null or cb.kind() != .metal or
+            batch != 1 or shares_kv or q_gate != null or !gemma4_runtime.isQualifiedA4bArchitecture(config) or
+            config.global_head_dim == 0 or config.position_encoding != .rope or config.rope_layout == .consecutive_pairs) break :fused null;
+        errdefer if (!v_omitted) freeTensorWithCleanup(cb, V, raw_overrides.cleanup);
+        const dc = decode_context orelse break :fused null;
+        if (dc.selection_query_capture != null or dc.forward_kv_reuse != null or dc.kv_batch != null or
+            (layer + 1 == config.num_hidden_layers and (dc.discard_a4b_prefill_tail or dc.packed_terminal_rows != null))) break :fused null;
+        const metal = @import("../ops/metal/families/gemma4.zig");
+        if (!metal.prefillSplitHeadsAvailable(cb) or debugTensorStatsEnabled() or debugLastRowEnabled() or shouldDumpGatedLayer(layer) or
+            getenvBool("ANTFLY_METAL_DISABLE_PAGED_SLOT_ATTENTION") or getenvBool("ANTFLY_METAL_DISABLE_RUNTIME_ATTENTION_F32") or
+            getenvBool("ANTFLY_METAL_DISABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED") or getenvBool("ANTFLY_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION")) break :fused null;
+        var weights: [2]CT = undefined;
+        var count: usize = 0;
+        defer for (weights[0..count]) |weight| cb.free(weight);
+        for ([_][]const u8{ "q", "k" }, 0..) |proj, i| {
+            const name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.self_attn.{s}_norm.weight", .{ layer, proj });
+            const base = getModelWeight(cb, config, name) catch |err| switch (err) {
+                error.MissingWeight, error.WeightNotFound => break :fused null,
+                else => return err,
+            };
+            errdefer cb.free(base);
+            weights[i] = try adjustDecoderNormWeight(cb, allocator, config, base, head_dim, if (i == 0) .query else .key);
+            if (weights[i] != base) cb.free(base);
+            count += 1;
+        }
+        var attention = attentionContext(seq_len, dc);
+        attention.layer_index = kv_layer_index;
+        setLayerAttentionWindow(&attention, config, layer, dc);
+        if (disableSlidingAttentionDebug()) attention.sliding_window = 0;
+        break :fused try metal.trySplitHeadPrefillAttention(cb, Q, K, V, weights[0], weights[1], attention, num_heads, num_kv_heads, head_dim, config.layerRopeActiveDim(layer), config.layerRopeEffectiveTheta(layer), config.rope_freq_scale, config.norm_eps);
+    } else null;
+    defer if (paged_heads) |out| freeTensorWithCleanup(cb, out, raw_overrides.cleanup);
+
     // Gemma 4: apply bare RMS normalization to V (no weight, matching HF v_norm with_scale=False).
     // Use all-ones weight since bare RMS norm is rmsNorm(x, ones, dim, eps).
     const V_normed = blk: {
-        if (config.global_head_dim == 0 or shares_kv) break :blk V; // Not Gemma 4 or shared KV
+        if (paged_heads != null or config.global_head_dim == 0 or shares_kv) break :blk V;
+        defer if (!v_omitted) freeTensorWithCleanup(cb, V, raw_overrides.cleanup);
         const v_dim: usize = head_dim;
         if (try cb.reshape2d(V, total * num_kv_heads, v_dim)) |reshaped| {
             defer freeTensorWithCleanup(cb, reshaped, raw_overrides.cleanup);
             if (try cb.rmsNormBare(reshaped, v_dim, config.norm_eps)) |normed_flat| {
                 defer freeTensorWithCleanup(cb, normed_flat, raw_overrides.cleanup);
                 const result = try reshape2dOwnedWithCleanup(cb, allocator, normed_flat, total, kv_dim, decode_context, raw_overrides.cleanup);
-                if (!v_omitted) freeTensorWithCleanup(cb, V, raw_overrides.cleanup); // V = K when omitted, don't double-free
                 break :blk result;
             }
         }
@@ -7419,15 +7454,13 @@ fn decoderBlockImpl(
             const normed_flat = try cb.rmsNorm(reshaped, ones_ct, v_dim, config.norm_eps);
             defer freeTensorWithCleanup(cb, normed_flat, raw_overrides.cleanup);
             const result = try reshape2dOwnedWithCleanup(cb, allocator, normed_flat, total, kv_dim, decode_context, raw_overrides.cleanup);
-            if (!v_omitted) freeTensorWithCleanup(cb, V, raw_overrides.cleanup); // V = K when omitted, don't double-free
             break :blk result;
         }
         // CPU fallback (native — rmsNorm handles chunked dim natively).
         const result = try cb.rmsNorm(V, ones_ct, v_dim, config.norm_eps);
-        if (!v_omitted) freeTensorWithCleanup(cb, V, raw_overrides.cleanup); // V = K when omitted, don't double-free
         break :blk result;
     };
-    defer freeTensorWithCleanup(cb, V_normed, raw_overrides.cleanup); // Either V_normed is new (V already freed above), or V_normed == V
+    defer if (V_normed != K) freeTensorWithCleanup(cb, V_normed, raw_overrides.cleanup);
 
     try maybeDebugLayerTensorLastRow(cb, allocator, layer, "q", Q, num_heads * head_dim);
     try maybeDebugLayerTensorLastRow(cb, allocator, layer, "k", K, num_kv_heads * head_dim);
@@ -7439,10 +7472,10 @@ fn decoderBlockImpl(
     try maybeCaptureActivationTrace(trace_sink, cb, allocator, "k_raw", layer, K, num_kv_heads * head_dim);
     try maybeCaptureActivationTrace(trace_sink, cb, allocator, "v_norm", layer, V_normed, num_kv_heads * head_dim);
 
-    var qk_already_roped = projected.prepared_rope;
+    var qk_already_roped = paged_heads != null or projected.prepared_rope;
     var fused_q_rope: ?CT = null;
     var fused_k_rope: ?CT = null;
-    if (!shares_kv and config.family == .gemma and config.position_encoding == .rope and batch == 1) fused_blk: {
+    if (paged_heads == null and !shares_kv and config.family == .gemma and config.position_encoding == .rope and batch == 1) fused_blk: {
         const rope_dim = config.layerRopeActiveDim(layer);
         const rope_theta = config.layerRopeEffectiveTheta(layer);
         const offset = positionOffset(seq_len, total, decode_context);
@@ -7459,7 +7492,7 @@ fn decoderBlockImpl(
         qk_already_roped = true;
     }
 
-    const Q_attn = if (projected.prepared_rope)
+    const Q_attn = if (paged_heads != null or projected.prepared_rope)
         Q
     else if (fused_q_rope) |roped_q|
         roped_q
@@ -7470,7 +7503,7 @@ fn decoderBlockImpl(
     defer if (Q_attn != Q) freeTensorWithCleanup(cb, Q_attn, raw_overrides.cleanup);
 
     // Shared KV layers skip K head norm (K is read from the donor layer's cache).
-    const K_attn = if (projected.prepared_rope)
+    const K_attn = if (paged_heads != null or projected.prepared_rope)
         K
     else if (fused_k_rope) |roped_k|
         roped_k
@@ -7688,11 +7721,11 @@ fn decoderBlockImpl(
 
         // Attention (with optional RoPE)
         const attn_core_started_at = monotonicNowNs();
-        const attn_out = if (qk_already_roped)
+        const attn_out = paged_heads orelse if (qk_already_roped)
             try applyPreparedAttention(cb, config, Q_for_attn, K_attn, V_normed, batch, seq_len, num_heads, num_kv_heads, head_dim, layer, kv_layer_index, shares_kv, decode_context)
         else
             try applyAttentionWithCleanup(cb, config, Q_for_attn, K_attn, V_normed, batch, seq_len, num_heads, num_kv_heads, head_dim, layer, kv_layer_index, shares_kv, decode_context, raw_overrides.cleanup);
-        defer freeTensorWithCleanup(cb, attn_out, raw_overrides.cleanup);
+        defer if (paged_heads == null) freeTensorWithCleanup(cb, attn_out, raw_overrides.cleanup);
         debug_timing_stats.attention_core_nanos += @intCast(monotonicNowNs() - attn_core_started_at);
         if (decode_context) |dc| {
             if (dc.discard_a4b_prefill_tail and layer + 1 == config.num_hidden_layers and trace_sink == null) {

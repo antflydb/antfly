@@ -220,12 +220,14 @@ pub fn loadSplitDeltaFinalSeq(alloc: Allocator, store: anytype) !u64 {
     defer runtime.deinit();
     var txn = try runtime.store.beginProbe();
     defer txn.abort();
-    const borrowed = txn.get(split_delta_final_seq_key) catch |err| switch (err) {
-        error.NotFound => return 0,
+    return (try readSplitDeltaFinalSeq(&txn)) orelse 0;
+}
+
+fn readSplitDeltaFinalSeq(txn: anytype) !?u64 {
+    const raw = txn.get(split_delta_final_seq_key) catch |err| switch (err) {
+        error.NotFound => return null,
         else => return err,
     };
-    const raw = try alloc.dupe(u8, borrowed);
-    defer alloc.free(raw);
     if (raw.len != 8) return error.InvalidSplitDeltaFinalSeq;
     return std.mem.readInt(u64, raw[0..8], .little);
 }
@@ -258,6 +260,33 @@ pub fn loadSplitBootstrapMarker(alloc: Allocator, store: anytype) !?SplitBootstr
     defer runtime.deinit();
     var txn = try runtime.store.beginProbe();
     defer txn.abort();
+    return readSplitBootstrapMarker(&txn);
+}
+
+pub const SplitImportProgress = struct {
+    marker: SplitBootstrapMarker,
+    sequence: u64,
+};
+
+/// Both facts must describe the same committed destination state.
+pub fn loadSplitImportProgress(alloc: Allocator, store: anytype, expected: docstore_mod.ByteRange) !?SplitImportProgress {
+    var runtime = try initRuntimeStore(alloc, store);
+    defer runtime.deinit();
+    var txn = try runtime.store.beginProbe();
+    defer txn.abort();
+    const marker = (try readSplitBootstrapMarker(&txn)) orelse return null;
+    const encoded_range = txn.get(range_key) catch |err| switch (err) {
+        error.NotFound => return null,
+        else => return err,
+    };
+    const range = try decodeRangeBorrowed(encoded_range);
+    if (!std.mem.eql(u8, range.start, expected.start) or !std.mem.eql(u8, range.end, expected.end))
+        return null;
+    const sequence = (try readSplitDeltaFinalSeq(&txn)) orelse return null;
+    return .{ .marker = marker, .sequence = sequence };
+}
+
+fn readSplitBootstrapMarker(txn: anytype) !?SplitBootstrapMarker {
     const borrowed = txn.get(split_bootstrap_marker_key) catch |err| switch (err) {
         error.NotFound => return null,
         else => return err,

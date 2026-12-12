@@ -1225,6 +1225,94 @@ pub fn finishA4bMoeLayerFromAttentionOutputMt(
     return current;
 }
 
+pub fn prefillSplitHeadsAvailable(cb: *const ops.ComputeBackend) bool {
+    if (cb.kind() != .metal) return false;
+    const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+    return metal_runtime.antfly_metal_prefill_heads_pages_available(self.provider_impl.raw_decode_runtime);
+}
+
+pub fn trySplitHeadPrefillAttention(cb: *const ops.ComputeBackend, q: CT, k: CT, v: CT, qw: CT, kw: CT, attention: ops.AttentionContext, heads: usize, kv_heads: usize, width: usize, rotary_width: usize, theta: f32, freq_scale: f32, eps: f32) !?CT {
+    if (!prefillSplitHeadsAvailable(cb) or attention.mode != .paged_prefill or attention.skip_kv_write or
+        attention.attn_or_mask != null or attention.kv_batch != null or attention.attention_sink.hasMetadata() or
+        attention.forward_kv_reuse != null or heads != 16 or
+        !((width == 256 and kv_heads == 8) or (width == 512 and kv_heads == 2))) return null;
+    const rows = attention.query_sequence_len;
+    if ((rows != 896 and rows != 166) or rows > attention.total_sequence_len or
+        attention.total_sequence_len > std.math.maxInt(u32) or rotary_width == 0 or rotary_width > width or rotary_width % 2 != 0) return null;
+    const kv = attention.kv_cache orelse return null;
+    const storage = attention.kv_storage orelse return null;
+    const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+    const runtime = self.provider_impl.raw_decode_runtime.?;
+    if (kv.pool_id != storage.poolId() or (kv.kv_storage != null and kv.kv_storage != storage) or
+        attention.read_only_kv_owner != null) return null;
+    const store = @import("../../../backends/metal_kv_storage.zig").MetalKvStorage;
+    const write: @import("../../../runtime/kv/storage_runtime.zig").KvSuffixWrite = .{
+        .sequence_id = kv.sequence_id,
+        .layer_index = attention.layer_index,
+        .total_token_count = attention.kv_sequence_len,
+        .suffix_token_count = rows,
+        .position_offset = attention.kv_position_offset,
+        .num_kv_heads = @intCast(kv_heads),
+        .head_dim = @intCast(width),
+        .sliding_window = attention.sliding_window,
+        .max_inflight_tokens = kv.max_inflight_tokens,
+        .allow_swa_ring = kv.allow_swa_ring,
+    };
+    const owner = store.prefillHeadOwner(storage, runtime, write) orelse return null;
+    var inputs: [5]MetalTensor = undefined;
+    var acquired: usize = 0;
+    defer for (inputs[0..acquired]) |*input| self.retireTemporaryWorkspaceValue(input);
+    for ([_]CT{ q, k, v, qw, kw }, [_]usize{ rows * heads * width, rows * kv_heads * width, rows * kv_heads * width, width, width }, &inputs) |ct, count, *input| {
+        input.* = self.ownedDeviceMetalTensorFromCt(ct) catch |err| switch (err) {
+            error.UnsupportedTensorType, error.UnsupportedShape => return null,
+            else => return err,
+        };
+        acquired += 1;
+        if (!input.isDevice() or input.dtype != .f32 or input.elemCount() != count or input.deviceByteLen() < count * 4 or
+            input.device.?.ref.runtime != @as(*anyopaque, @ptrCast(runtime))) return null;
+        try input.retainForActiveFrame();
+    }
+    var query = try MetalTensor.deviceAllocate(runtime, rows * heads * width * 4, .shared, &.{ @intCast(rows), @intCast(heads * width) });
+    defer self.retireTemporaryWorkspaceValue(&query);
+    try query.retainForActiveFrame();
+    const view = metal_runtime.HeadBufferView.from;
+    const transforms: metal_runtime.PrefillSplitHeads = .{
+        .query = view(inputs[0]),
+        .query_weight = view(inputs[3]),
+        .key_weight = view(inputs[4]),
+        .query_output = view(query),
+        .rotary_width = @intCast(rotary_width),
+        .position = @intCast(attention.total_sequence_len - rows),
+        .theta = theta,
+        .freq_scale = freq_scale,
+        .eps = eps,
+        .query_scale = @sqrt(@as(f32, @floatFromInt(width))),
+    };
+    const pages = try owner.tryWritePrefillHeads(storage, write, .{ .handle = inputs[1].deviceHandle().?, .byte_offset = inputs[1].deviceByteOffset(), .byte_len = inputs[1].deviceByteLen() }, .{ .handle = inputs[2].deviceHandle().?, .byte_offset = inputs[2].deviceByteOffset(), .byte_len = inputs[2].deviceByteLen() }, &transforms) orelse return null;
+    defer pages.deinit();
+
+    // Use the physical mapping that the writer resolved after copy-on-write,
+    // including reserved tail pages that may be absent from the request.
+    const output = (try metal_runtime.decoderRuntimeApplyPagedKvAttentionSlotOnActiveFrame(self.provider_impl, .{
+        .q = query,
+        .slot = pages.slot,
+        .format = @as(u32, 3),
+        .block_token_offsets = pages.offsets.values(),
+        .page_size = pages.page_size,
+        .kv_tokens = attention.kv_sequence_len,
+        .num_heads = heads,
+        .num_kv_heads = kv_heads,
+        .head_dim = width,
+        .key_row_bytes = pages.layout.key_row_bytes,
+        .base_key_row_bytes = pages.layout.base_key_row_bytes,
+        .query_position = attention.total_sequence_len - 1,
+        .query_position_offset = attention.total_sequence_len - rows,
+        .kv_position_offset = attention.kv_position_offset,
+        .sliding_window = attention.sliding_window,
+    })) orelse return error.PreparedPagedAttentionFailed;
+    return try self.takeTensor(output);
+}
+
 pub fn runActiveA4bMoeLayerDeviceMt(
     self: *MetalCompute,
     request: *const ops.DecoderRuntimeDecodeRequest,

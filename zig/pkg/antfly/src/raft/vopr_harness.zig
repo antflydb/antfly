@@ -19,7 +19,7 @@ const host = @import("host.zig");
 const managed_host = @import("managed_host.zig");
 const metadata_mod = @import("../metadata/mod.zig");
 const metadata_apply = @import("metadata_apply.zig");
-const peer_resolver = @import("peer_resolver.zig");
+const peer_resolver = @import("../replication/peer_resolver.zig");
 const read_gate = @import("read_gate.zig");
 const runtime_loop = @import("runtime_loop.zig");
 const service = @import("service.zig");
@@ -415,6 +415,11 @@ pub const VirtualHttpNetwork = struct {
     /// established nested-drain semantics used by metadata control loops.
     pub fn useSerializedDrains(self: *VirtualHttpNetwork) void {
         self.serialize_drains = true;
+    }
+
+    /// True while a serialized drain is in progress.
+    pub fn serializedDrainBusy(self: *const VirtualHttpNetwork) bool {
+        return self.serialize_drains and self.drain_in_progress.load(.acquire);
     }
 
     pub fn queuedCount(self: *const VirtualHttpNetwork) usize {
@@ -2244,8 +2249,10 @@ const SimulationDescriptorFactory = struct {
                 .storage = self.store.storage(),
             },
             .bootstrap = switch (record.bootstrap_mode) {
+                .quepaxa_genesis => unreachable,
                 .empty => .empty,
                 .persisted => .persisted,
+                .native_raft_return => return error.ReplicaAdmissionRejected,
                 .fetch_snapshot => blk: {
                     const from = self.fetch_from orelse return error.MissingSnapshotBootstrap;
                     const snapshot_id = self.fetch_snapshot_id orelse return error.MissingSnapshotBootstrap;

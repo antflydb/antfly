@@ -1101,6 +1101,12 @@ pub const Status = enum(u32) {
     semantic_index_required = 1147,
     ambiguous_semantic_index = 1148,
     ambiguous_text_index = 1149,
+    wrong_application_history = 1150,
+    noncontiguous_application = 1151,
+    split_bootstrap_incomplete = 1152,
+    stale_split_bootstrap = 1153,
+    split_replication_sequence_gap = 1154,
+    conflicting_split_transition = 1155,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

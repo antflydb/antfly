@@ -19149,7 +19149,7 @@ pub const IndexManager = struct {
                 }
             }
             const stream_started = nowNs();
-            _ = try src_entry.index.streamSplitMembers(split_key, dense_split_batch_size, &ctx, Context.consume);
+            _ = try src_entry.index.streamSplitMembersTo(dest_entry.index, split_key, dense_split_batch_size, &ctx, Context.consume);
             handoffs[i].stream_ns += elapsedSince(stream_started);
 
             const before_insert = dest_entry.index.getWriteProfile();
@@ -38313,7 +38313,8 @@ const DenseConfig = struct {
     use_random_ortho_trans: bool = false,
     /// `quantization_bits` in the index config (1 to 8). Above 1 also turns
     /// on `use_random_ortho_trans`, which extended RaBitQ codes assume.
-    quantization_bits: u8 = 1,
+    /// Zero defers selection to HBC creation or persisted metadata.
+    quantization_bits: u8 = 0,
     quantization_refine: @FieldType(hbc_mod.HBCConfig, "quantization_refine") = .near_cutoff,
     lazy_posting_maintenance: bool = false,
     auto_posting_maintenance_max_postings: usize = 0,
@@ -39279,6 +39280,7 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
     const field = root.object.get("field") orelse return error.InvalidIndexConfig;
     const dims = root.object.get("dims") orelse return error.InvalidIndexConfig;
     const metric = root.object.get("metric");
+    const leann = try parseLeannDenseOptions(root.object);
 
     const embedding_names = try parseArtifactSourcesAlloc(alloc, root.object);
     errdefer {
@@ -39297,7 +39299,7 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
         else
             null,
         .embedding_names = embedding_names,
-        .leann = try parseLeannDenseOptions(root.object),
+        .leann = leann,
         .external = if (root.object.get("external")) |value|
             switch (value) {
                 .bool => value.bool,
@@ -39358,7 +39360,7 @@ fn parseDenseConfig(alloc: Allocator, raw: []const u8) !DenseConfig {
         .quantization_bits = if (root.object.get("quantization_bits")) |value| blk: {
             if (value != .integer or value.integer < 1 or value.integer > 8) return error.InvalidIndexConfig;
             break :blk @intCast(value.integer);
-        } else 1,
+        } else if (leann != null) 1 else 0, // LEANN keeps an empty HBC root.
         .quantization_refine = if (root.object.get("quantization_refine")) |value| blk: {
             if (value != .string) return error.InvalidIndexConfig;
             break :blk std.meta.stringToEnum(@FieldType(hbc_mod.HBCConfig, "quantization_refine"), value.string) orelse return error.InvalidIndexConfig;
@@ -39413,6 +39415,14 @@ pub const TextArtifactConsumer = struct {
         return self.config.source_artifact_names.len == 0 and include_default;
     }
 };
+
+/// Configurations reconstructible from the local committed document store.
+pub fn isReplicaLocalIndex(alloc: Allocator, config: types.IndexConfig) !bool {
+    if (config.kind != .full_text) return false;
+    const text = try parseTextConfig(alloc, config.config_json);
+    defer text.deinit(alloc);
+    return text.source_artifact_name == null and text.source_artifact_names.len == 0;
+}
 
 fn parseTextConfig(alloc: Allocator, raw: []const u8) !TextConfig {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});

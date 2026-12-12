@@ -1140,6 +1140,12 @@ const mappings = [_]Mapping{
     .{ .status = .graph_constraint_not_validated, .err = error.GraphConstraintNotValidated },
     .{ .status = .graph_constraint_already_exists, .err = error.GraphConstraintAlreadyExists },
     .{ .status = .transaction_prepare_aborted_graph_cycle, .err = error.TransactionPrepareAbortedGraphCycle },
+    .{ .status = .wrong_application_history, .err = error.WrongApplicationHistory },
+    .{ .status = .noncontiguous_application, .err = error.NoncontiguousApplication },
+    .{ .status = .split_bootstrap_incomplete, .err = error.SplitBootstrapIncomplete },
+    .{ .status = .stale_split_bootstrap, .err = error.StaleSplitBootstrap },
+    .{ .status = .split_replication_sequence_gap, .err = error.SplitReplicationSequenceGap },
+    .{ .status = .conflicting_split_transition, .err = error.ConflictingSplitTransition },
 };
 
 pub fn statusFromError(err: anyerror) abi.Status {

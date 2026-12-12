@@ -28,6 +28,259 @@ import pytest
 import requests
 from conftest import E2E_BACKUP_CONNECTION
 from helpers import wait_until
+from test_backup_restore import both_replication_backends
+from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
+
+three_by_three_backup_cluster = _cluster_fixture
+
+
+@both_replication_backends
+def test_distributed_catalog_renames_preserve_table_identity(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    db = f"catalog_{uuid.uuid4().hex[:12]}"
+    database = f"/databases/{db}"
+    namespace = f"{database}/namespaces/serving"
+    source = f"{namespace}/tables/events"
+    renamed_database = f"{database}_renamed"
+    renamed_namespace = f"{renamed_database}/namespaces/reports"
+    target = f"{renamed_namespace}/tables/archive"
+    writer = cluster.data_api_urls[0]
+    rows = {"0:event": {"title": "hello"}, "z:event": {"title": "world"}}
+
+    with requests.Session() as session:
+
+        def post(path, body):
+            response = session.post(writer + path, json=body, timeout=15)
+            assert response.ok, (
+                f"{path}: {response.status_code} {response.text}\n{cluster.debug_logs()}"
+            )
+            return response
+
+        database_id = post(database, {}).json()["database_id"]
+        namespace_id = post(namespace, {}).json()["namespace_id"]
+        created = post(source, {"num_shards": 2}).json()
+        assert len(created["shards"]) == 2
+
+        def write_row(path, key, row):
+            response = session.post(
+                writer + path + "/batch",
+                json={"inserts": {key: row}, "sync_level": "full_index"},
+                timeout=10,
+            )
+            if (
+                response.status_code == 503
+                and response.text.strip() == "write unavailable"
+            ):
+                return False
+            assert response.ok, (
+                f"{response.status_code} {response.text}\n{cluster.debug_logs()}"
+            )
+            return True
+
+        for key, row in rows.items():
+            assert wait_until(
+                lambda: write_row(source, key, row), timeout_s=30, interval_s=0.25
+            ), cluster.debug_logs()
+        post(source + "/rename", {"name": "logs"})
+        for statement in (
+            "ALTER TABLE serving.logs RENAME TO archive",
+            f"COMMENT ON DATABASE {db} IS 'catalog database'",
+            "COMMENT ON SCHEMA serving IS 'catalog namespace'",
+        ):
+            sql = post("/sql", {"database": db, "statement": statement})
+            assert sql.status_code == 200, sql.text
+        post(namespace + "/rename", {"name": "reports"})
+        post(database + "/rename", {"name": db + "_renamed"})
+
+        def get(base, path, **kwargs):
+            try:
+                return session.get(base + path, timeout=5, **kwargs)
+            except (requests.ConnectionError, requests.Timeout):
+                return None
+
+        def renamed_row_visible(base):
+            table = get(base, target)
+            if table is None or table.status_code in (404, 503):
+                return False
+            table.raise_for_status()
+            current = table.json()
+            assert current["table_id"] == created["table_id"]
+            assert {
+                group: shard["byte_range"] for group, shard in current["shards"].items()
+            } == {
+                group: shard["byte_range"] for group, shard in created["shards"].items()
+            }
+            for key, row in rows.items():
+                document = get(
+                    base,
+                    target + f"/documents/{key}",
+                    params={"consistency": "read_index"},
+                )
+                if document is None or document.status_code in (404, 503):
+                    return False
+                document.raise_for_status()
+                assert document.json() == row
+            old = get(base, source)
+            return old is not None and old.status_code == 404
+
+        assert wait_until(lambda: renamed_row_visible(writer), timeout_s=30), (
+            cluster.debug_logs()
+        )
+        for metadata, processes in (
+            (True, cluster.metadata_procs),
+            (False, cluster.data_procs),
+        ):
+            for process in processes[:2]:
+                process.kill()
+            for index, process in enumerate(processes[:2]):
+                process.wait(timeout=10)
+                cluster.restart_crashed_node(metadata=metadata, index=index)
+
+        # Require the restarted replicas to serve after losing the warm voters.
+        for process in (cluster.metadata_procs[2], cluster.data_procs[2]):
+            process.kill()
+            process.wait(timeout=10)
+        for base in cluster.data_api_urls[:2]:
+            assert wait_until(lambda: renamed_row_visible(base), timeout_s=30), (
+                cluster.debug_logs()
+            )
+            database_status = session.get(base + renamed_database, timeout=5)
+            database_status.raise_for_status()
+            assert database_status.json()["database_id"] == database_id
+            assert database_status.json()["description"] == "catalog database"
+            namespaces = session.get(base + renamed_database + "/namespaces", timeout=5)
+            namespaces.raise_for_status()
+            reports = next(
+                entry for entry in namespaces.json() if entry["name"] == "reports"
+            )
+            assert reports["namespace_id"] == namespace_id
+            assert reports["description"] == "catalog namespace"
+        queried = post(
+            target + "/query", {"full_text_search": {"match_all": {}}, "limit": 10}
+        ).json()
+        result = queried["responses"][0]
+        assert result["table"] == f"{db}_renamed.reports.archive"
+        assert {hit["_id"] for hit in result["hits"]["hits"]} == rows.keys()
+        rows["0:event"] = {"title": "after rename"}
+        assert wait_until(
+            lambda: write_row(target, "0:event", rows["0:event"]),
+            timeout_s=30,
+            interval_s=0.25,
+        ), cluster.debug_logs()
+        assert wait_until(
+            lambda: renamed_row_visible(cluster.data_api_urls[1]), timeout_s=30
+        ), cluster.debug_logs()
+
+
+@both_replication_backends
+def test_distributed_sql_scope_retirement(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    database = f"retire_{uuid.uuid4().hex[:12]}"
+    namespace = "retired"
+    db_path = f"/databases/{database}"
+    retired_table = f"{db_path}/namespaces/{namespace}/tables/events"
+    preserved_table = f"{db_path}/namespaces/public/tables/sentinel"
+    writer = cluster.data_api_urls[0]
+    row_key = "doc:one"
+    document = {"title": "before retirement"}
+
+    with requests.Session() as session:
+
+        def post(path, body):
+            response = session.post(writer + path, json=body, timeout=15)
+            assert response.ok, (
+                f"{path}: {response.status_code} {response.text}\n{cluster.debug_logs()}"
+            )
+            return response.json()
+
+        last_receipt = None
+
+        def retired(token):
+            nonlocal last_receipt
+            for base in cluster.data_api_urls:
+                try:
+                    response = session.post(
+                        base + "/sql/operations/status",
+                        json={"recovery_token": token},
+                        timeout=5,
+                    )
+                except (requests.ConnectionError, requests.Timeout):
+                    continue
+                last_receipt = {"status": response.status_code}
+                if response.status_code in (404, 503):
+                    continue
+                response.raise_for_status()
+                result = response.json()
+                last_receipt["state"] = result.get("state")
+                last_receipt["diagnostic"] = result.get("diagnostic")
+                assert result["state"] != "rejected", result
+                if result["state"] == "committed":
+                    assert int(result["catalog_revision"]) > 0, result
+                    return result
+            return None
+
+        def retire(statement, target_database):
+            result = post("/sql", {"database": target_database, "statement": statement})
+            token = result["catalog_receipt"]["recovery_token"]
+            assert wait_until(lambda: retired(token), timeout_s=90, interval_s=0.5), (
+                f"{statement} did not commit, last observation {last_receipt}\n"
+                f"{cluster.debug_logs()}"
+            )
+            return token
+
+        original = post(db_path, {})
+        post(f"{db_path}/namespaces/{namespace}", {})
+        for table in (retired_table, preserved_table):
+            post(table, {"num_shards": 1})
+
+            def seed():
+                response = session.post(
+                    writer + table + "/batch",
+                    json={"inserts": {row_key: document}, "sync_level": "write"},
+                    timeout=10,
+                )
+                if (
+                    response.status_code == 503
+                    and response.text.strip() == "write unavailable"
+                ):
+                    return False
+                response.raise_for_status()
+                return True
+
+            assert wait_until(seed, timeout_s=30, interval_s=0.25), cluster.debug_logs()
+
+        schema_receipt = retire(f"DROP SCHEMA {namespace} CASCADE", database)
+        reader = cluster.data_api_urls[1]
+
+        def namespace_retired():
+            response = session.get(reader + retired_table, timeout=5)
+            if response.status_code != 404:
+                if response.status_code != 503:
+                    response.raise_for_status()
+                return False
+            survivor = session.get(
+                reader + preserved_table + "/documents/" + row_key,
+                params={"consistency": "read_index"},
+                timeout=5,
+            )
+            if survivor.status_code in (404, 503):
+                return False
+            survivor.raise_for_status()
+            assert survivor.json() == document, survivor.text
+            return True
+
+        assert wait_until(namespace_retired, timeout_s=30, interval_s=0.5), (
+            cluster.debug_logs()
+        )
+        database_receipt = retire(f"DROP DATABASE {database} WITH (FORCE)", "default")
+        replacement = post(db_path, {})
+        assert replacement["database_id"] != original["database_id"]
+        assert retired(schema_receipt) and retired(database_receipt)
+        fresh = session.get(reader + db_path, timeout=5)
+        fresh.raise_for_status()
+        assert fresh.json()["database_id"] == replacement["database_id"]
 
 
 def test_catalog_rename_restart_and_placement(stateful_api):

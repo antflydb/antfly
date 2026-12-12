@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isProductEnabled } from "@/config/products";
 import { useApiConfig } from "@/hooks/use-api-config";
+import { useApiConnection } from "@/hooks/use-api-connection";
+import { sessionFetch, sessionFetchFor } from "@/lib/api-request";
 
 export type ServerStatus =
   | "connected"
@@ -38,6 +40,8 @@ function shouldRetry(status: ServerStatus): boolean {
 
 export function useConnectionStatus(): ConnectionStatus {
   const { apiUrl, inferenceApiUrl } = useApiConfig();
+  // The check is made as the signed-in person, so a server with sign-in on answers it.
+  const { authorization } = useApiConnection();
   const [antflyStatus, setAntflyStatus] = useState<ServerStatus>("checking");
   const [inferenceStatus, setInferenceStatus] = useState<ServerStatus>("checking");
   const isMountedRef = useRef(true);
@@ -50,8 +54,11 @@ export function useConnectionStatus(): ConnectionStatus {
       }
 
       try {
-        const response = await fetch(`${apiUrl}/status`, {
+        // sessionFetch sends none of the browser's own credentials where Antfarm
+        // handles sign-in, so a refusal is reported in the banner, not in a prompt.
+        const response = await sessionFetchFor(apiUrl)(`${apiUrl}/status`, {
           method: "GET",
+          headers: authorization ? { Authorization: authorization } : undefined,
           signal: checkSignal(signal),
         });
         if (isMountedRef.current && !signal?.aborted) {
@@ -63,7 +70,7 @@ export function useConnectionStatus(): ConnectionStatus {
         }
       }
     },
-    [apiUrl]
+    [apiUrl, authorization]
   );
 
   const checkInference = useCallback(
@@ -74,7 +81,7 @@ export function useConnectionStatus(): ConnectionStatus {
       }
 
       try {
-        const response = await fetch(`${inferenceApiUrl}/healthz`, {
+        const response = await sessionFetch(`${inferenceApiUrl}/healthz`, {
           method: "GET",
           signal: checkSignal(signal),
         });

@@ -32,6 +32,17 @@ test "proved aborted graph policy denial retains its stable boundary identity" {
     try std.testing.expectEqual(error.TransactionPrepareAbortedRowPolicyDenied, errorFromStatus(value));
 }
 
+test "identified batch failures preserve meaning across API and data callbacks" {
+    const unsupported = statusFromError(error.IdentifiedBatchUnsupported);
+    try std.testing.expectEqual(@backingInt(Code.unsupported), unsupported.code);
+    try std.testing.expectEqual(@as(c_int, 1230), unsupported.detail);
+    try std.testing.expectEqual(error.IdentifiedBatchUnsupported, errorFromStatus(unsupported));
+    const conflict = statusFromError(error.RequestConflict);
+    try std.testing.expectEqual(@backingInt(Code.conflict), conflict.code);
+    try std.testing.expectEqual(@as(c_int, 1231), conflict.detail);
+    try std.testing.expectEqual(error.RequestConflict, errorFromStatus(conflict));
+}
+
 test "artifact seed rejections keep their identity across runtime callbacks" {
     for ([_]anyerror{ error.InvalidArtifactSeed, error.UnknownArtifactSeed, error.ArtifactSeedNotAccepted, error.ArtifactSeedDocumentNotFound, error.ArtifactSeedSourceBindingRequired, error.ArtifactSeedConflict, error.ArtifactSeedMissing, error.ArtifactSeedSourceMismatch }) |err| {
         const transported = statusFromError(err);
@@ -1324,6 +1335,9 @@ pub const Detail = enum(c_int) {
     semantic_index_required = 1232,
     ambiguous_semantic_index = 1233,
     ambiguous_text_index = 1234,
+    identified_batch_unsupported = 1235,
+    request_conflict = 1236,
+    sql_dependent_objects_exist = 1237,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2399,6 +2413,8 @@ pub fn statusFromError(err: anyerror) Status {
         error.BodyTooLarge => status(.invalid_argument, .body_too_large),
         error.BodyCapacityExceeded => status(.retryable, .body_capacity_exceeded),
         error.BodyBufferAllocationFailed => status(.unavailable, .body_buffer_allocation_failed),
+        error.IdentifiedBatchUnsupported => status(.unsupported, .identified_batch_unsupported),
+        error.RequestConflict => status(.conflict, .request_conflict),
         error.BodyReadFailed => status(.unavailable, .body_read_failed),
         error.InferenceProviderFailure => status(.internal, .inference_provider_failure),
         error.InferenceWorkerExecutableNotConfigured => status(.invalid_argument, .inference_worker_executable_not_configured),
@@ -2646,6 +2662,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.GraphConstraintNotValidated => status(.retryable, .graph_constraint_not_validated),
         error.GraphConstraintAlreadyExists => status(.conflict, .graph_constraint_already_exists),
         error.TransactionPrepareAbortedGraphCycle => status(.conflict, .transaction_prepare_aborted_graph_cycle),
+        error.SqlDependentObjectsExist => status(.conflict, .sql_dependent_objects_exist),
 
         else => blk: {
             // Private error identities cannot cross this stable ABI. Retain
@@ -3119,6 +3136,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .graph_constraint_not_validated => "GraphConstraintNotValidated",
         .graph_constraint_already_exists => "GraphConstraintAlreadyExists",
         .transaction_prepare_aborted_graph_cycle => "TransactionPrepareAbortedGraphCycle",
+        .sql_dependent_objects_exist => "SqlDependentObjectsExist",
         .sql_invalid_power_argument => "SqlInvalidPowerArgument",
         .invalid_schema_reader_requirements => "InvalidSchemaReaderRequirements",
         .sql_feature_not_supported => "SqlFeatureNotSupported",
@@ -3749,6 +3767,8 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .semantic_index_required => "SemanticIndexRequired",
         .ambiguous_semantic_index => "AmbiguousSemanticIndex",
         .ambiguous_text_index => "AmbiguousTextIndex",
+        .identified_batch_unsupported => "IdentifiedBatchUnsupported",
+        .request_conflict => "RequestConflict",
         .body_read_failed => "BodyReadFailed",
         .inference_provider_failure => "InferenceProviderFailure",
         .inference_worker_executable_not_configured => "InferenceWorkerExecutableNotConfigured",
@@ -4604,6 +4624,13 @@ test "materialized view mutation rejection retains exact runtime boundary identi
     try std.testing.expectEqual(@backingInt(Code.forbidden), result.code);
     try std.testing.expectEqual(error.MaterializedViewReadOnly, errorFromStatus(result));
     try std.testing.expectEqual(error.MaterializedViewReadOnly, errorFromStableName("MaterializedViewReadOnly").?);
+}
+
+test "dependent catalog objects retain their conflict across runtime callbacks" {
+    const result = statusFromError(error.SqlDependentObjectsExist);
+    try std.testing.expectEqual(@backingInt(Code.conflict), result.code);
+    try std.testing.expectEqual(@as(c_int, 1232), result.detail);
+    try std.testing.expectEqual(error.SqlDependentObjectsExist, errorFromStatus(result));
 }
 
 test "reader failures preserve retry semantics and GCS failures preserve scope semantics" {

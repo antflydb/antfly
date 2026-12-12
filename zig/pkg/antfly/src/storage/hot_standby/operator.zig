@@ -25,9 +25,9 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const admin_api = @import("../../admin/mod.zig");
 const admin_cli = @import("admin_cli.zig");
-const fencing = @import("fencing.zig");
-const primary_mod = @import("primary.zig");
-const rejoin = @import("rejoin.zig");
+const fencing = @import("../../replication/hot_standby/fencing.zig");
+const primary_mod = @import("../../replication/hot_standby/primary.zig");
+const rejoin = @import("../../replication/hot_standby/rejoin.zig");
 const slot_store = @import("slot_store.zig");
 const status = @import("status.zig");
 

@@ -301,7 +301,7 @@ The [inference runtime reference](../reference/inference-runtime.md) covers weig
 
 ### Loading models in Antfarm
 
-Antfarm's Models page shows whether a local model is available, loading, loaded, or in use. **Load model** warms the same cache used by ordinary inference. **Unload** releases an idle model; it does not delete downloaded files. These are dashboard controls, not public model-instance resources or SDK operations.
+Antfarm's Models page (`/models`) shows whether a local model is available, loading, loaded, or in use. **Load model**, on a model's page, warms the same cache used by ordinary inference. **Unload instance** releases an idle model; it does not delete downloaded files. These are dashboard controls, not public model-instance resources or SDK operations.
 
 The controls affect the shared local inference process, not just the current browser tab. Loading does not pin weights: normal idle and memory-pressure eviction still applies. Loaded models may use streamed or backend-managed weights rather than full GPU residency. Models that are loading, serving requests, or managed by startup preload configuration cannot be unloaded from the dashboard.
 

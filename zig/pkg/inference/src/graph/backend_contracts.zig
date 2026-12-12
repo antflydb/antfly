@@ -1386,6 +1386,8 @@ pub const DecoderRuntimeLayerSpec = struct {
     intermediate_size: usize,
     kv_layer_index: usize,
     shares_kv: bool,
+    /// Key and value consume the same raw projection before their distinct head norms.
+    tied_kv_projection: bool = false,
     sliding_window: usize,
     /// Frequency-domain width retained for planning and provenance.
     rope_dim: usize,

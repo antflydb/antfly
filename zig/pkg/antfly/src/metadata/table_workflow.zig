@@ -419,7 +419,7 @@ fn validateMergeIntentDocIdentity(current: metadata_reconciler.CurrentMetadataSt
     if (!runtimeDocIdentitySameNamespace(donor.doc_identity, receiver.doc_identity)) return error.DocIdentityNamespaceMismatch;
 }
 
-fn normalizeMergeIntentDocIdentity(
+pub fn normalizeMergeIntentDocIdentity(
     current: metadata_reconciler.CurrentMetadataState,
     intent: table_manager.MergeIntent,
     requires_reassignment: bool,

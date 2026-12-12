@@ -1,0 +1,735 @@
+{
+  "host": "Stinkbug, Apple M4 Max",
+  "captured_projection_sha256": "45455dee3e3266a145876fe2c328932fabc9349851fc0421dd08f0a48b55b5c6",
+  "projection_input": [
+    870,
+    2816
+  ],
+  "projection_output_each": [
+    870,
+    2048
+  ],
+  "replay": {
+    "timings": {
+      "control": {
+        "median_ms": 4.8326,
+        "differing_fp32_words": 0
+      },
+      "two_tiles": {
+        "median_ms": 1.935,
+        "differing_fp32_words": 3562860
+      },
+      "cast_control": {
+        "median_ms": 4.8345,
+        "differing_fp32_words": 3562925
+      }
+    },
+    "template": {
+      "control": {
+        "median_ms": 4.8326,
+        "differing_fp32_words": 0
+      },
+      "two_tiles": {
+        "median_ms": 1.9832,
+        "differing_fp32_words": 3136489,
+        "relative_l2": 1.67770375e-7
+      },
+      "cast_control": {
+        "median_ms": 4.8326,
+        "differing_fp32_words": 3562925
+      }
+    },
+    "fp32": {
+      "control": {
+        "median_ms": 9.0393,
+        "differing_fp32_words": 0,
+        "relative_l2": 0
+      },
+      "two_tiles": {
+        "median_ms": 4.0899,
+        "differing_fp32_words": 3136489,
+        "relative_l2": 1.67770375e-7
+      },
+      "cast_control": {
+        "median_ms": 9.2853,
+        "differing_fp32_words": 3562925,
+        "relative_l2": 0.0000841895133
+      }
+    },
+    "deltas": {
+      "control": {
+        "median_ms": 9.5655,
+        "differing_fp32_words": 0,
+        "relative_l2": 0
+      },
+      "two_tiles": {
+        "median_ms": 3.8388,
+        "differing_fp32_words": 3562860,
+        "relative_l2": 0.0000841889944
+      },
+      "cast_control": {
+        "median_ms": 8.3283,
+        "differing_fp32_words": 3562925,
+        "relative_l2": 0.0000841895133
+      }
+    }
+  },
+  "coalesced_decode": {
+    "native_whole": {
+      "early_us": {
+        "local": 293.29,
+        "global": 387.29
+      },
+      "late_us": {
+        "local": 303.58,
+        "global": 409.08
+      }
+    },
+    "native_phases": {
+      "early_us": {
+        "local_attention": 129.17,
+        "local_ffn": 170.17,
+        "global_attention": 215.67,
+        "global_ffn": 171.21
+      },
+      "late_us": {
+        "local_attention": 132.88,
+        "local_ffn": 169.17,
+        "global_attention": 244.58,
+        "global_ffn": 170.5
+      }
+    },
+    "pinned_whole": {
+      "early_us": {
+        "local": 257.5,
+        "global": 283.17
+      },
+      "late_us": {
+        "local": 264.08,
+        "global": 298.67
+      }
+    },
+    "pinned_phases": {
+      "early_us": {
+        "local_attention": 108.92,
+        "local_ffn": 151.08,
+        "global_attention": 135.12,
+        "global_ffn": 153.33
+      },
+      "late_us": {
+        "local_attention": 117.17,
+        "local_ffn": 152.17,
+        "global_attention": 150.96,
+        "global_ffn": 152.88
+      }
+    }
+  },
+  "matched_native_layer_output_hashes": 20,
+  "probe_note": "The observer splits encoders only at the selected boundaries. Early and late medians each cover five steps, layers 4 and 5, on the frozen 870/512 history. Subspan sums come from a separate run from whole-layer measurements.",
+  "replay_note": "timings uses FP16 input staging. template uses the generated mixed-input kernel. fp32 and deltas include numerical comparison overhead between rotations. Use template and timings to compare warm GPU times.",
+  "pinned_medium_512": {
+    "key": "medium",
+    "fresh_s": 8.397407708,
+    "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+    "history_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+    "replayed_ids": 512,
+    "decode_reported_ms": 5277.7,
+    "prefill_ms": 646.23
+  },
+  "matched_trace_note": "On the original 3,750-token prompt both hosts dispatched q4_0_f32_dense_pair_32x64 on the 896-row chunks with fragment loads enabled. The 870-row separate K/V experiment targets a different dispatch.",
+  "decode_screen_columns": [
+    "arm",
+    "output_count",
+    "all_frozen_ids_match",
+    "decode_ms"
+  ],
+  "long_prefill_chunks": {
+    "wolfspider": [
+      {
+        "rows": 896,
+        "dispatch_sha256": "9b8fd51353eed83498a7d87b94e839822109189e27cf74ca836ee4655b6c5908",
+        "exclusive_ms": {
+          "q4_0_f32_dense_pair_32x64": 49.88,
+          "antfly_paged_attention_prefill_flash_generated_msl_v1_paired_heads": 25.31,
+          "q4_0_f32_routed_projection_32x64": 181.27,
+          "antfly_q4_0_linear_mm_sg_aligned": 213.91,
+          "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1_paired_heads": 9.96
+        },
+        "dense_pair_dispatches": 25
+      },
+      {
+        "rows": 896,
+        "dispatch_sha256": "f7e142827705095633076e9ae5b2eae179a32c5aa1c40fbf9bdd8278bfbba8c8",
+        "exclusive_ms": {
+          "antfly_q4_0_linear_mm_sg_aligned": 220.47,
+          "q4_0_f32_dense_pair_32x64": 47.93,
+          "antfly_paged_attention_prefill_flash_generated_msl_v1_paired_heads": 51.32,
+          "q4_0_f32_routed_projection_32x64": 171.28,
+          "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1_paired_heads": 27.12
+        },
+        "dense_pair_dispatches": 25
+      },
+      {
+        "rows": 896,
+        "dispatch_sha256": "f7e142827705095633076e9ae5b2eae179a32c5aa1c40fbf9bdd8278bfbba8c8",
+        "exclusive_ms": {
+          "antfly_q4_0_linear_mm_sg_aligned": 220.43,
+          "q4_0_f32_dense_pair_32x64": 47.93,
+          "antfly_paged_attention_prefill_flash_generated_msl_v1_paired_heads": 51.78,
+          "q4_0_f32_routed_projection_32x64": 168.82,
+          "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1_paired_heads": 44.65
+        },
+        "dense_pair_dispatches": 25
+      },
+      {
+        "rows": 896,
+        "dispatch_sha256": "f7e142827705095633076e9ae5b2eae179a32c5aa1c40fbf9bdd8278bfbba8c8",
+        "exclusive_ms": {
+          "antfly_q4_0_linear_mm_sg_aligned": 220.47,
+          "q4_0_f32_dense_pair_32x64": 47.93,
+          "antfly_paged_attention_prefill_flash_generated_msl_v1_paired_heads": 51.8,
+          "q4_0_f32_routed_projection_32x64": 168.05,
+          "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1_paired_heads": 62.27
+        },
+        "dense_pair_dispatches": 25
+      },
+      {
+        "rows": 166,
+        "dispatch_sha256": "6c7d881b5fbab3da1c5771aed7d760042b3f233e8a56fac002cbee370e0e9175",
+        "exclusive_ms": {
+          "antfly_q4_0_linear_mm_sg_aligned_tail": 56.42,
+          "q4_0_f32_dense_pair_32x64": 12.66,
+          "antfly_paged_attention_prefill_flash_generated_msl_v1_paired_heads": 15.82,
+          "q4_0_f32_routed_projection_32x64": 42.67,
+          "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1_paired_heads": 16.22
+        },
+        "dense_pair_dispatches": 25
+      }
+    ],
+    "stinkbug": [
+      {
+        "rows": 896,
+        "dispatch_sha256": "9b8fd51353eed83498a7d87b94e839822109189e27cf74ca836ee4655b6c5908",
+        "exclusive_ms": {
+          "q4_0_f32_dense_pair_32x64": 49.57,
+          "antfly_paged_attention_prefill_flash_generated_msl_v1_paired_heads": 24.85,
+          "q4_0_f32_routed_projection_32x64": 175.28,
+          "antfly_q4_0_linear_mm_sg_aligned": 213.51,
+          "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1_paired_heads": 9.87
+        },
+        "dense_pair_dispatches": 25
+      },
+      {
+        "rows": 896,
+        "dispatch_sha256": "f7e142827705095633076e9ae5b2eae179a32c5aa1c40fbf9bdd8278bfbba8c8",
+        "exclusive_ms": {
+          "antfly_q4_0_linear_mm_sg_aligned": 220.29,
+          "q4_0_f32_dense_pair_32x64": 47.68,
+          "antfly_paged_attention_prefill_flash_generated_msl_v1_paired_heads": 51.02,
+          "q4_0_f32_routed_projection_32x64": 170.96,
+          "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1_paired_heads": 27
+        },
+        "dense_pair_dispatches": 25
+      },
+      {
+        "rows": 896,
+        "dispatch_sha256": "f7e142827705095633076e9ae5b2eae179a32c5aa1c40fbf9bdd8278bfbba8c8",
+        "exclusive_ms": {
+          "antfly_q4_0_linear_mm_sg_aligned": 220.33,
+          "q4_0_f32_dense_pair_32x64": 47.68,
+          "antfly_paged_attention_prefill_flash_generated_msl_v1_paired_heads": 51.48,
+          "q4_0_f32_routed_projection_32x64": 168.52,
+          "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1_paired_heads": 44.44
+        },
+        "dense_pair_dispatches": 25
+      },
+      {
+        "rows": 896,
+        "dispatch_sha256": "f7e142827705095633076e9ae5b2eae179a32c5aa1c40fbf9bdd8278bfbba8c8",
+        "exclusive_ms": {
+          "antfly_q4_0_linear_mm_sg_aligned": 220.34,
+          "q4_0_f32_dense_pair_32x64": 47.69,
+          "antfly_paged_attention_prefill_flash_generated_msl_v1_paired_heads": 51.47,
+          "q4_0_f32_routed_projection_32x64": 167.75,
+          "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1_paired_heads": 61.73
+        },
+        "dense_pair_dispatches": 25
+      },
+      {
+        "rows": 166,
+        "dispatch_sha256": "6c7d881b5fbab3da1c5771aed7d760042b3f233e8a56fac002cbee370e0e9175",
+        "exclusive_ms": {
+          "antfly_q4_0_linear_mm_sg_aligned_tail": 56.36,
+          "q4_0_f32_dense_pair_32x64": 12.68,
+          "antfly_paged_attention_prefill_flash_generated_msl_v1_paired_heads": 15.82,
+          "q4_0_f32_routed_projection_32x64": 42.68,
+          "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1_paired_heads": 16.14
+        },
+        "dense_pair_dispatches": 25
+      }
+    ]
+  },
+  "decode_screens": [
+    [
+      "block-control-a",
+      128,
+      true,
+      1465
+    ],
+    [
+      "block-concurrent",
+      128,
+      true,
+      1468
+    ],
+    [
+      "block-dag",
+      128,
+      true,
+      1474
+    ],
+    [
+      "block-control-b",
+      128,
+      true,
+      1466
+    ],
+    [
+      "mmv-nr4-nsg4",
+      128,
+      true,
+      1464
+    ],
+    [
+      "mmv-nr4-nsg2",
+      128,
+      true,
+      1501
+    ],
+    [
+      "mmv-nr8-nsg2",
+      128,
+      true,
+      1603
+    ],
+    [
+      "mmv-legacy",
+      128,
+      true,
+      1519
+    ],
+    [
+      "global-first-before",
+      128,
+      true,
+      1465
+    ],
+    [
+      "global-first-tile",
+      128,
+      true,
+      1457
+    ],
+    [
+      "global-first-after",
+      128,
+      true,
+      1466
+    ],
+    [
+      "fixed-control1",
+      128,
+      true,
+      1466
+    ],
+    [
+      "global-fixed",
+      128,
+      true,
+      1453
+    ],
+    [
+      "small-fixed",
+      128,
+      true,
+      1444
+    ],
+    [
+      "fixed-control2",
+      128,
+      true,
+      1468
+    ],
+    [
+      "combo-control-a",
+      128,
+      true,
+      1363
+    ],
+    [
+      "combined-a",
+      128,
+      true,
+      1333
+    ],
+    [
+      "combined-b",
+      128,
+      true,
+      1331
+    ],
+    [
+      "combo-control-b",
+      128,
+      true,
+      1363
+    ],
+    [
+      "combo512-control-a",
+      512,
+      true,
+      5416
+    ],
+    [
+      "combined512-a",
+      512,
+      true,
+      5347
+    ],
+    [
+      "combined512-b",
+      512,
+      true,
+      5409
+    ],
+    [
+      "combo512-control-b",
+      512,
+      true,
+      5465
+    ]
+  ],
+  "decode_combined": "Shader substitution in the previous package: specialize the Q4 matvec inner loop at the observed block counts for the small and full kernels, and skip zero-accumulator rescaling on the first global attention stripe. Interleaved ABBA 128- and 512-token screens. The 512-token candidate still trails pinned, with identical native output IDs.",
+  "fixture_note": "The control compares both K and V ordered FP32 projections. Projection replay covers 3,563,520 output words and includes both writes. The generated template retains FP32 activations and FP16 dequantized weights.",
+  "checked_in_replay": {
+    "control": {
+      "gpu_ms": [
+        9.395875,
+        4.834375,
+        4.833625,
+        4.831708,
+        4.83275,
+        4.830625,
+        4.832583,
+        4.83325,
+        4.831792
+      ],
+      "median_ms": 4.83275
+    },
+    "two_tiles": {
+      "gpu_ms": [
+        1.98475,
+        1.983458,
+        1.983125,
+        1.983042,
+        1.98325,
+        1.983,
+        1.982583,
+        1.984125,
+        1.983083
+      ],
+      "median_ms": 1.983125
+    },
+    "cast_control": {
+      "gpu_ms": [
+        4.831542,
+        4.829875,
+        4.832292,
+        4.829875,
+        4.830125,
+        4.829958,
+        4.831625,
+        4.832083,
+        4.8295
+      ],
+      "median_ms": 4.830125
+    }
+  },
+  "package_sha256": "101e3e78c06b4b580f624132e81d131791f172b28dd89d1a15e5d82450dd46b1",
+  "package_build": "Wolfspider Nix Zig, fast native Metal inference package; tile and quant kernel generation checks succeeded, all 31 build steps succeeded.",
+  "packaged_runs": {
+    "wolfspider": [
+      {
+        "prompt": "alternate",
+        "arm": "kvpkg-control-both",
+        "exact": true,
+        "prefill_ms": 3137,
+        "decode_ms": 389,
+        "fresh_s": 8.699264332884923,
+        "first_difference": null,
+        "output_count": 32
+      },
+      {
+        "prompt": "alternate",
+        "arm": "kvpkg-f32kv-both",
+        "exact": true,
+        "prefill_ms": 3139,
+        "decode_ms": 390,
+        "fresh_s": 8.621911500114948,
+        "first_difference": null,
+        "output_count": 32
+      },
+      {
+        "prompt": "medium",
+        "arm": "kvpkg-control32-a",
+        "exact": true,
+        "prefill_ms": 932,
+        "decode_ms": 389,
+        "fresh_s": 6.7698162090964615,
+        "first_difference": null,
+        "output_count": 32
+      },
+      {
+        "prompt": "medium",
+        "arm": "kvpkg-control32-b",
+        "exact": true,
+        "prefill_ms": 924,
+        "decode_ms": 403,
+        "fresh_s": 6.297015167074278,
+        "first_difference": null,
+        "output_count": 32
+      },
+      {
+        "prompt": "medium",
+        "arm": "kvpkg-control512",
+        "exact": true,
+        "prefill_ms": 924,
+        "decode_ms": 5790,
+        "fresh_s": 9.279497458133847,
+        "first_difference": null,
+        "output_count": 512
+      },
+      {
+        "prompt": "medium",
+        "arm": "kvpkg-f32kv-warm32",
+        "exact": true,
+        "prefill_ms": 851,
+        "decode_ms": 387,
+        "fresh_s": 6.33566587488167,
+        "first_difference": null,
+        "output_count": 32
+      },
+      {
+        "prompt": "medium",
+        "arm": "kvpkg-f32kv32-a",
+        "exact": true,
+        "prefill_ms": 870,
+        "decode_ms": 392,
+        "fresh_s": 6.954198542051017,
+        "first_difference": null,
+        "output_count": 32
+      },
+      {
+        "prompt": "medium",
+        "arm": "kvpkg-f32kv32-b",
+        "exact": true,
+        "prefill_ms": 860,
+        "decode_ms": 390,
+        "fresh_s": 1.5744751249440014,
+        "first_difference": null,
+        "output_count": 32
+      },
+      {
+        "prompt": "medium",
+        "arm": "kvpkg-f32kv512",
+        "exact": true,
+        "prefill_ms": 853,
+        "decode_ms": 5867,
+        "fresh_s": 11.671844250056893,
+        "first_difference": null,
+        "output_count": 512
+      },
+      {
+        "prompt": "medium",
+        "arm": "kvpkg-warm32",
+        "exact": true,
+        "prefill_ms": 925,
+        "decode_ms": 397,
+        "fresh_s": 6.554771082941443,
+        "first_difference": null,
+        "output_count": 32
+      },
+      {
+        "prompt": "original",
+        "arm": "kvpkg-control-both",
+        "exact": true,
+        "prefill_ms": 3172,
+        "decode_ms": 381,
+        "fresh_s": 11.192277165828273,
+        "first_difference": null,
+        "output_count": 32
+      },
+      {
+        "prompt": "original",
+        "arm": "kvpkg-f32kv-both",
+        "exact": true,
+        "prefill_ms": 3143,
+        "decode_ms": 388,
+        "fresh_s": 8.818471250124276,
+        "first_difference": null,
+        "output_count": 32
+      }
+    ],
+    "stinkbug": [
+      {
+        "prompt": "medium",
+        "arm": "kvpkg-control32-a",
+        "exact": true,
+        "prefill_ms": 4641,
+        "decode_ms": 375,
+        "fresh_s": 11.04176016699057,
+        "first_difference": null,
+        "output_count": 32
+      },
+      {
+        "prompt": "medium",
+        "arm": "kvpkg-control32-b",
+        "exact": true,
+        "prefill_ms": 948,
+        "decode_ms": 375,
+        "fresh_s": 6.250980874989182,
+        "first_difference": null,
+        "output_count": 32
+      },
+      {
+        "prompt": "medium",
+        "arm": "kvpkg-control32-c",
+        "exact": true,
+        "prefill_ms": 935,
+        "decode_ms": 378,
+        "fresh_s": 1.7883960829349235,
+        "first_difference": null,
+        "output_count": 32
+      },
+      {
+        "prompt": "medium",
+        "arm": "kvpkg-control512",
+        "exact": true,
+        "prefill_ms": 1022,
+        "decode_ms": 5607,
+        "fresh_s": 12.251879792078398,
+        "first_difference": null,
+        "output_count": 512
+      },
+      {
+        "prompt": "medium",
+        "arm": "kvpkg-f32kv32-a",
+        "exact": true,
+        "prefill_ms": 873,
+        "decode_ms": 382,
+        "fresh_s": 6.268946083029732,
+        "first_difference": null,
+        "output_count": 32
+      },
+      {
+        "prompt": "medium",
+        "arm": "kvpkg-f32kv32-b",
+        "exact": true,
+        "prefill_ms": 872,
+        "decode_ms": 377,
+        "fresh_s": 1.5532155830878764,
+        "first_difference": null,
+        "output_count": 32
+      },
+      {
+        "prompt": "medium",
+        "arm": "kvpkg-f32kv32-c",
+        "exact": true,
+        "prefill_ms": 877,
+        "decode_ms": 377,
+        "fresh_s": 6.090217791963369,
+        "first_difference": null,
+        "output_count": 32
+      },
+      {
+        "prompt": "medium",
+        "arm": "kvpkg-f32kv512",
+        "exact": true,
+        "prefill_ms": 875,
+        "decode_ms": 5489,
+        "fresh_s": 9.002410584012978,
+        "first_difference": null,
+        "output_count": 512
+      }
+    ]
+  },
+  "packaged_pinned": {
+    "stinkbug": {
+      "key": "medium",
+      "fresh_s": 7.206270834,
+      "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+      "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "history_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+      "replayed_ids": 512,
+      "decode_reported_ms": 5164.87,
+      "prefill_ms": 649.32
+    },
+    "wolfspider": {
+      "key": "medium",
+      "fresh_s": 7.001687791,
+      "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+      "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "history_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+      "replayed_ids": 512,
+      "decode_reported_ms": 5320.47,
+      "prefill_ms": 672.49
+    }
+  },
+  "stinkbug_load_note": "An unrelated Zig test was compiling on Stinkbug during the packaged screens. The first 32-token control was a cold outlier. Retain all trials and use Wolfspider's warmed brackets for independent confirmation.",
+  "reproduce": {
+    "model": "gemma-4-26B_q4_0-it.gguf",
+    "medium_prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+    "frozen_512_ids_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+    "native_args": [
+      "generate",
+      "MODEL",
+      "--prompt-file",
+      "PROMPT",
+      "--backend",
+      "metal",
+      "--mode",
+      "eager",
+      "--a4b-residency-mode",
+      "resident",
+      "--a4b-memory-budget-mb",
+      "14500",
+      "--kv-budget-mb",
+      "5120",
+      "--backend-budget-mb",
+      "20480",
+      "--combined-budget-mb",
+      "40960",
+      "--raw-prompt",
+      "--ignore-eos",
+      "--temperature",
+      "0",
+      "--cache-dtype",
+      "f16",
+      "--max-tokens",
+      "512",
+      "--json-timing",
+      "RECEIPT"
+    ],
+    "medium_variant": "ANTFLY_INFERENCE_METAL_PREFILL_F32_KV=1",
+    "long_settings": "Both HD256_FRAGMENT_LOAD and HD512_FRAGMENT_LOAD enabled using the ANTFLY_INFERENCE_METAL_ prefix. Long prefill used --a4b-metal-long-prefill --prefill-chunk-size 896.",
+    "pinned": "llama-completion-replay, -b 870 -ub 870 -c 4352 -ngl 999 -fa on -ctk f16 -ctv f16; replay frozen native IDs. Read the GGUF into the OS file cache before each launch.",
+    "projection_replay": "clang++ -O2 -std=c++17 -fobjc-arc -framework Metal -framework Foundation a4b-metal-two-tile-replay.mm -o replay; ./replay capture-u32.bin package-template.metal capture-ref.msl",
+    "projection_sources_sha256": {
+      "template": "79ef5fdd5f1517a7dada2fe6476117d39c04c9c5052e46d9f4a9ae4bab88d28c",
+      "ordered": "4a3ed36a8edf59250d2a92852d70fb486e1cc45fed420209ca985919136fa6af"
+    },
+    "probe": "clang -fobjc-arc -dynamiclib -framework Metal -framework Foundation a4b-metal-layer-window.m -o layer-window.dylib. Inject with DYLD_INSERT_LIBRARIES on the probe package. Set A4B_LAYER_SUBLAYERS=1 for the attention/FFN split, A4B_LAYER_PINNED=1 when observing the pinned binary. The observer asserts it saw the recorded pipeline boundaries."
+  },
+  "probe_package_sha256": "024a5b44c2c1c38f9de2f9c4644900e4e8bdfc6aad87e9814210ffdc56dabc8c"
+}

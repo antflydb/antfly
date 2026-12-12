@@ -128,6 +128,7 @@ class CAbiPackagingTests(unittest.TestCase):
             REPO_ROOT / ".github" / "workflows" / "antfly-artifact-build.yml"
         ).read_text()
         job = workflow_job(workflow, "test-macos-homebrew")
+        self.assertIn("needs.release-plan.outputs.publish_homebrew == 'true'", job)
         self.assertIn("runs-on: macos-15", job)
         self.assertIn("scripts/packaging/test_homebrew_install.sh", job)
         self.assertIn(

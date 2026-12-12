@@ -1,0 +1,243 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Maintain a replica's durable application between client operations.
+//! Each source has at most one follower poll in flight.
+const std = @import("std");
+
+pub fn Follower(comptime Peer: type, comptime Sink: type) type {
+    return struct {
+        const Self = @This();
+        const voter_count = @typeInfo(@TypeOf(@as(Peer.Config, undefined).endpoints)).array.len;
+
+        peer: *Peer,
+        sink: *Sink,
+        idle_ms: u32,
+        entry_budget: usize,
+        tasks: std.Io.Group = .init,
+        started: bool = false,
+        stopping: std.atomic.Value(bool) = .init(false),
+        failure: std.atomic.Value(u16) = .init(0),
+        scheduler: ?*Scheduler = null,
+        polls: [voter_count]Poll = undefined,
+
+        const Poll = struct {
+            node: std.DoublyLinkedList.Node = .{},
+            follower: *Self,
+            voter: usize,
+            ready_at: i96 = 0,
+            state: enum { queued, running, stopped } = .queued,
+        };
+
+        /// Share a fixed number of polling workers across a data server's
+        /// mounted shards. Each new mount adds queue entries to the same workers.
+        pub const Scheduler = struct {
+            io: std.Io,
+            workers: std.Io.Group = .init,
+            mutex: std.Io.Mutex = .init,
+            changed: std.Io.Condition = .init,
+            drained: std.Io.Condition = .init,
+            queue: std.DoublyLinkedList = .{},
+
+            pub fn start(self: *Scheduler, worker_count: usize) !void {
+                std.debug.assert(worker_count != 0);
+                errdefer self.stop();
+                for (0..worker_count) |_| try self.workers.concurrent(self.io, run, .{self});
+            }
+
+            pub fn stop(self: *Scheduler) void {
+                std.debug.assert(self.queue.first == null);
+                self.workers.cancel(self.io);
+            }
+
+            fn register(self: *Scheduler, follower: *Self) void {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                follower.scheduler = self;
+                for (&follower.polls, 0..) |*poll, voter| {
+                    poll.* = .{ .follower = follower, .voter = voter };
+                    self.queue.append(&poll.node);
+                }
+                self.changed.broadcast(self.io);
+            }
+
+            fn unregister(self: *Scheduler, follower: *Self) void {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                follower.scheduler = null;
+                for (&follower.polls) |*poll| {
+                    if (poll.state == .queued) {
+                        self.queue.remove(&poll.node);
+                        poll.state = .stopped;
+                    }
+                }
+                for (&follower.polls) |*poll| {
+                    while (poll.state == .running) self.drained.waitUncancelable(self.io, &self.mutex);
+                }
+            }
+
+            fn take(self: *Scheduler) !*Poll {
+                try self.mutex.lock(self.io);
+                defer self.mutex.unlock(self.io);
+                while (true) {
+                    const now = std.Io.Clock.now(.awake, self.io).nanoseconds;
+                    var earliest: ?i96 = null;
+                    var next = self.queue.first;
+                    while (next) |node| : (next = node.next) {
+                        const poll: *Poll = @alignCast(@fieldParentPtr("node", node));
+                        if (poll.ready_at <= now) {
+                            self.queue.remove(node);
+                            poll.state = .running;
+                            return poll;
+                        }
+                        earliest = @min(earliest orelse poll.ready_at, poll.ready_at);
+                    }
+                    if (earliest) |at| {
+                        self.changed.waitTimeout(self.io, &self.mutex, .{
+                            .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = at } },
+                        }) catch |err| if (err != error.Timeout) return err;
+                    } else {
+                        try self.changed.wait(self.io, &self.mutex);
+                    }
+                }
+            }
+
+            fn finish(self: *Scheduler, poll: *Poll, result: ?Peer.FollowStatus) void {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                const follower = poll.follower;
+                if (result) |status| {
+                    if (status != .sealed and follower.scheduler != null) {
+                        const delay = if (status == .more) 0 else follower.idle_ms;
+                        poll.ready_at = std.Io.Clock.now(.awake, self.io).nanoseconds + @as(i96, delay) * std.time.ns_per_ms;
+                        poll.state = .queued;
+                        self.queue.append(&poll.node);
+                        self.changed.signal(self.io);
+                        return;
+                    }
+                }
+                poll.state = .stopped;
+                if (follower.scheduler == null) self.drained.broadcast(self.io);
+            }
+
+            fn run(self: *Scheduler) void {
+                while (true) {
+                    std.Io.checkCancel(self.io) catch return;
+                    const poll = self.take() catch return;
+                    const status = poll.follower.follow(poll.voter);
+                    self.finish(poll, status);
+                }
+            }
+        };
+
+        /// The host owns start/stop and keeps the peer, routes, WAL and sink
+        /// alive until stop returns. Start only after all endpoints are set.
+        pub fn start(self: *@This()) !void {
+            if (self.started) return error.AlreadyStarted;
+            if (self.idle_ms == 0 or self.entry_budget == 0) return error.InvalidFollowBudget;
+            self.started = true;
+            errdefer self.stop();
+            for (self.peer.log.config.members, 0..) |_, voter| {
+                try self.tasks.concurrent(self.peer.io, drive, .{ self, voter });
+            }
+        }
+
+        pub fn stop(self: *@This()) void {
+            self.stopping.store(true, .release);
+            if (self.scheduler) |scheduler| {
+                scheduler.unregister(self);
+                return;
+            }
+            self.tasks.cancel(self.peer.io);
+        }
+
+        pub fn startScheduled(self: *Self, scheduler: *Scheduler) !void {
+            if (self.started) return error.AlreadyStarted;
+            if (self.idle_ms == 0 or self.entry_budget == 0) return error.InvalidFollowBudget;
+            self.started = true;
+            scheduler.register(self);
+        }
+
+        pub fn check(self: *const @This()) !void {
+            const failure = self.failure.load(.acquire);
+            if (failure != 0) return @errorFromInt(failure);
+        }
+
+        fn follow(self: *Self, voter: usize) ?Peer.FollowStatus {
+            if (self.failure.load(.acquire) != 0) return null;
+            return self.peer.followUntil(voter, self.sink, self.entry_budget, &self.stopping) catch |err| {
+                if (err != error.Canceled) _ = self.failure.cmpxchgStrong(0, @intFromError(err), .release, .monotonic);
+                return null;
+            };
+        }
+
+        fn drive(self: *Self, voter: usize) void {
+            while (true) {
+                std.Io.checkCancel(self.peer.io) catch return;
+                const status = self.follow(voter) orelse return;
+                switch (status) {
+                    .sealed => return,
+                    .more => continue,
+                    .idle, .unavailable => self.peer.io.sleep(.fromMilliseconds(self.idle_ms), .awake) catch return,
+                }
+            }
+        }
+    };
+}
+
+test "QuePaxa scheduled followers share bounded executor capacity across shards" {
+    const Counts = [3]std.atomic.Value(u8);
+    const Peer = struct {
+        pub const Config = struct { endpoints: [3][]const u8 };
+        pub const FollowStatus = enum { idle, more, unavailable, sealed };
+        io: std.Io,
+
+        fn followUntil(_: *@This(), voter: usize, seen: *Counts, _: usize, _: ?*const std.atomic.Value(bool)) !FollowStatus {
+            return if (seen[voter].fetchAdd(1, .release) == 0) .idle else .sealed;
+        }
+    };
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(3) });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const TestFollower = Follower(Peer, Counts);
+    var scheduler: TestFollower.Scheduler = .{ .io = io };
+    try scheduler.start(2);
+    defer scheduler.stop();
+    var peer: Peer = .{ .io = io };
+    var seen: [20]Counts = @splat(@splat(.init(0)));
+    var followers: [seen.len]TestFollower = undefined;
+    var initialized: usize = 0;
+    defer for (followers[0..initialized]) |*follower| follower.stop();
+    for (&followers, &seen) |*follower, *voters| {
+        follower.* = .{ .peer = &peer, .sink = voters, .idle_ms = 25, .entry_budget = 1 };
+        try follower.startScheduled(&scheduler);
+        initialized += 1;
+    }
+
+    const Foreground = struct {
+        fn run() u64 {
+            return 1;
+        }
+    };
+    var foreground = try io.concurrent(Foreground.run, .{});
+    try std.testing.expectEqual(1, foreground.await(io));
+    const end = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(2) });
+    for (&seen) |*voters| for (voters) |*calls| {
+        while (calls.load(.acquire) < 2 and !std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, end)) {
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        try std.testing.expectEqual(2, calls.load(.acquire));
+    };
+}

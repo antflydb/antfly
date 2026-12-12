@@ -132,6 +132,8 @@ pub const http_disconnect_vopr = @import("vopr/http_disconnect.zig");
 
 // Raft integration
 pub const raft = @import("raft/mod.zig");
+pub const quepaxa = @import("quepaxa/mod.zig");
+pub const replication = @import("replication/mod.zig");
 pub const raft_vopr = @import("raft/vopr.zig");
 pub const admin = @import("admin/mod.zig");
 pub const extensions = @import("extensions/mod.zig");

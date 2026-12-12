@@ -3,6 +3,7 @@
 import { Switch as SwitchPrimitive } from "radix-ui";
 import type * as React from "react";
 
+import { TARGET_AREA } from "@/lib/target-area";
 import { cn } from "@/lib/utils";
 
 function Switch({ className, ...props }: React.ComponentProps<typeof SwitchPrimitive.Root>) {
@@ -14,6 +15,7 @@ function Switch({ className, ...props }: React.ComponentProps<typeof SwitchPrimi
         // (compact / comfortable) doesn't distort the thumb fit. Flex centers
         // the thumb vertically; px-[1px] gives the 1px inset on each side.
         "inline-flex items-center shrink-0 w-[38px] h-[20px] px-[1px]",
+        TARGET_AREA,
         "rounded-full border-(length:--border-width) border-input bg-transparent",
         // checked: ink fill — amber is reserved for the primary action
         "data-[state=checked]:bg-foreground data-[state=checked]:border-foreground",

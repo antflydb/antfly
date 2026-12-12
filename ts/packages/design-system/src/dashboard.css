@@ -39,3 +39,19 @@
     max-width: 100%;
   }
 }
+
+/* A person who asks for less motion gets none on a console page: transitions and
+   animations end at once, and scrolling jumps. The rule reaches the menus, dialogs
+   and popovers the page opens outside its own element, and stays outside the layers
+   so a utility does not win over it. */
+@media (prefers-reduced-motion: reduce) {
+  html:has(.af-dashboard),
+  body:has(.af-dashboard) *,
+  body:has(.af-dashboard) *::before,
+  body:has(.af-dashboard) *::after {
+    animation-duration: 0.01ms;
+    animation-iteration-count: 1;
+    transition-duration: 0.01ms;
+    scroll-behavior: auto;
+  }
+}

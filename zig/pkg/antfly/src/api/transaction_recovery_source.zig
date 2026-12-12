@@ -33,6 +33,17 @@ pub const Options = struct {
 pub const Source = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
+    scope_port: ?ScopePort = null,
+
+    pub const Scope = struct {
+        source: Source,
+        close: *const fn (*Scope) void,
+    };
+
+    pub const ScopePort = struct {
+        ptr: *anyopaque,
+        open: *const fn (*anyopaque, u64, []const u8) anyerror!?*Scope,
+    };
 
     pub const VTable = struct {
         options: *const fn (ptr: *anyopaque) Options,
