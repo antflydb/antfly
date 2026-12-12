@@ -261,6 +261,7 @@ fn AdapterFor(comptime Group: type) type {
             drop_table_id: ?u64 = null,
             restore_control: bool = false,
             restore_worker: ?WorkToken = null,
+            changefeed_worker: ?WorkToken = null,
 
             fn init(group: *Group, request: operation.RequestContext) @This() {
                 return .{ .group = group, .request = request, .alloc = group.peer.alloc, .metadata_group_id = group.peer.log.config.group };
@@ -304,7 +305,7 @@ fn AdapterFor(comptime Group: type) type {
             }
 
             pub fn ensureLinearizableReadWithContext(self: *@This(), request: operation.RequestContext) !void {
-                const read_cut = if (self.restore_worker) |owner|
+                const read_cut = if (self.changefeed_worker orelse self.restore_worker) |owner|
                     runRequest(Catalog.ReadCut, self.group, request, Group.readWorkCut, .{ self.group, owner })
                 else
                     runRequest(Catalog.ReadCut, self.group, request, Group.readCut, .{self.group});
@@ -436,7 +437,12 @@ fn AdapterFor(comptime Group: type) type {
                     (activation != null and activation.?.version > Catalog.restore_topology_version)) return error.TableTopologyProtocolUpgradeRequired;
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
                 const id = entropy.interface().int(u128) | 1;
-                return runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeAfter, .{ self.group, cut, id, command }) catch |err| switch (err) {
+                const proposed = if (self.changefeed_worker) |owner|
+                    runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.publishWorkAfter, .{ self.group, owner, cut, id, command })
+                else
+                    runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeAfter, .{ self.group, cut, id, command });
+                return proposed catch |err| switch (err) {
+                    error.NotLeader => return error.NotLeader,
                     error.PrefixChanged => return error.MetadataMutationNotApplied,
                     error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
                     error.FrameTooLarge, error.MetadataTopologyCommandTooLarge => return error.MetadataTopologyCommandTooLarge,
@@ -1356,6 +1362,21 @@ pub fn adminSource(group: anytype) http.AdminSource {
         .mutate_fn = Adapter.mutateChangefeed,
         .authority_fn = Adapter.changefeedAuthority,
     } };
+}
+
+pub fn expireChangefeeds(group: anytype, owner: WorkToken, now: u64, after: ?changefeed_control.Id, request: operation.RequestContext) !?changefeed_control.Id {
+    const Mutation = AdapterFor(@TypeOf(group.*)).CatalogMutation;
+    var session = Mutation.init(group, request);
+    session.changefeed_worker = owner;
+    try session.ensureLinearizableReadWithContext(request);
+    const page = try group.store.scanChangefeedMaintenance(session.alloc, owner.group, now, after);
+    for (page.items()) |id| {
+        changefeed_control.expireOnService(&session, group.store, session.alloc, id, now, request) catch |err| switch (err) {
+            error.ChangefeedConflict => continue,
+            else => return err,
+        };
+    }
+    return page.next;
 }
 
 pub fn changefeedScan(group: anytype) changefeed_metadata.ScanPort {

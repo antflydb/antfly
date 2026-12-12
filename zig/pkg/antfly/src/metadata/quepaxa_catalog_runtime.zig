@@ -238,6 +238,8 @@ pub const Server = struct {
         var generation: ?u64 = null;
         var last_error: ?anyerror = null;
         var last_restore_error: ?anyerror = null;
+        var last_expiry_error: ?anyerror = null;
+        var expiry_after: ?@import("changefeed_control.zig").Id = null;
         while (true) {
             const owner = if (self.reconcileWorkOwnership(time.monotonicNs())) |local| owner: {
                 last_error = null;
@@ -260,9 +262,27 @@ pub const Server = struct {
                 }
             }
             if (owner) |token| {
-                if (generation != token.generation)
+                if (generation != token.generation) {
+                    expiry_after = null;
                     std.log.info("QuePaxa metadata work assigned node={d} generation={d}", .{ token.node, token.generation });
+                }
                 generation = token.generation;
+                const request: @import("antfly_local_sources").api_operation.RequestContext = .{
+                    .deadline_ns = time.monotonicNs() +| std.time.ns_per_s / 4,
+                    .principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
+                };
+                if (catalog_http.expireChangefeeds(&self.host.voter.catalog, token, time.realtimeNs() / std.time.ns_per_s, expiry_after, request)) |next| {
+                    expiry_after = next;
+                    last_expiry_error = null;
+                } else |err| switch (err) {
+                    error.Canceled, error.Cancelled => return,
+                    error.NotLeader, error.DeadlineExceeded, error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown => {},
+                    else => {
+                        if (last_expiry_error == null or last_expiry_error.? != err)
+                            std.log.warn("QuePaxa changefeed expiry deferred err={s}", .{@errorName(err)});
+                        last_expiry_error = err;
+                    },
+                }
             } else if (generation) |previous| {
                 std.log.info("QuePaxa metadata work suspended generation={d}", .{previous});
                 generation = null;

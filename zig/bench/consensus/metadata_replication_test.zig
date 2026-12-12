@@ -1543,7 +1543,46 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
     const queued = "{\"job_id\":42,\"phase\":\"queued\"}";
     const running = "{\"job_id\":42,\"phase\":\"running\"}";
     try std.testing.expectEqualStrings(queued, try first_jobs.create(tmp, key, queued, initial.generation));
+    const feed_table: antfly.metadata.TableRecord = .{ .table_id = 8, .name = "feed_source" };
+    const table_receipt = try first.propose(2, .{ .upsert_table = feed_table });
+    _ = try first.waitForApplied(table_receipt);
+    const stored_table = (try first_store.getTable(tmp, group, feed_table.table_id)).?;
+    const feed_binding = (try antfly.metadata.table_manager.cloneRoutingTable(tmp, stored_table)).routing_storage_binding.?;
+    const feed_port = antfly.metadata.quepaxa_catalog_http.adminSource(&first).changefeeds.?;
+    const feed_id: [16]u8 = @splat(9);
+    const maintenance: antfly.public_api.operation.RequestContext = .{
+        .principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
+    };
+    try feed_port.mutate(tmp, .{
+        .id = feed_id,
+        .authority = @splat(1),
+        .owner = @splat(2),
+        .authorization = @splat(3),
+        .expected_revision = 0,
+        .expected_epoch = 0,
+        .mutation = .{ .create = .{
+            .id = feed_id,
+            .now = 10,
+            .expires_at = 20,
+            .definition = .{
+                .owner = @splat(2),
+                .authorization = @splat(3),
+                .tables = &.{.{ .table_id = stored_table.table_id, .binding = feed_binding, .policy_revision = 1, .contract = .native_document }},
+            },
+        } },
+    }, maintenance);
+    const enrolling = try feed_port.read(tmp, feed_id, maintenance);
     const successor = try second.claimWork(initial.generation);
+    const expire = antfly.metadata.quepaxa_catalog_http.expireChangefeeds;
+    try std.testing.expectError(error.NotLeader, expire(&first, initial, 20, null, maintenance));
+    try std.testing.expectEqualStrings(enrolling, try feed_port.read(tmp, feed_id, maintenance));
+    try std.testing.expectEqual(null, try expire(&second, successor, 20, null, maintenance));
+    const expired = try std.json.parseFromSlice(struct {
+        state: struct { phase: []const u8, reset_reason: []const u8 },
+    }, tmp, try feed_port.read(tmp, feed_id, maintenance), .{ .ignore_unknown_fields = true });
+    defer expired.deinit();
+    try std.testing.expectEqualStrings("reset_required", expired.value.state.phase);
+    try std.testing.expectEqualStrings("lease_expired", expired.value.state.reset_reason);
     try std.testing.expectError(error.NotLeader, first.publishWork(initial, 1, command));
     try std.testing.expectError(error.NotLeader, second.publishWork(initial, 1, command));
     try std.testing.expectError(error.NotLeader, first_jobs.put(key, running, initial.generation));
