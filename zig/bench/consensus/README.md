@@ -877,6 +877,15 @@ update and strong read after activation. The fixture checks that the old
 placement cannot claim work, finalizes removal only after the drain is
 complete, and verifies the exact counter totals on both cold survivors.
 
+The shared scaling test also drains one node in a five-shard table with three
+voters per shard. In a local run with stripped binaries, the previous QuePaxa
+worker took 16.0 seconds from an observed drain request to safe termination.
+The updated worker took 5.5 and 6.9 seconds in two runs. All three QuePaxa runs
+moved five shards and used the same data binary. The worker now starts handoff
+in the same step as reservation and follows successful work with a shorter
+delay. The Raft runs moved three shards, which makes their elapsed times a
+separate reference. [Shared scaling test](../../e2e/antfly/test_scaling.py)
+
 Use `--cross-shard-voter-replacement` to exercise the same drain on two
 shards. Each public transaction reads versions from both tables and writes a
 unique pair of documents. The fixture requires committed requests during

@@ -424,21 +424,21 @@ pub fn Server(comptime voters: usize) type {
             var cursor: successor_reconciliation.Reconciler = .{};
             var last_error: ?anyerror = null;
             while (true) {
-                if (self.reconcileSuccessorStep(&cursor, client)) {
-                    last_error = null;
-                } else |err| {
+                const worked = self.reconcileSuccessorStep(&cursor, client) catch |err| retry: {
                     if (err == error.Canceled) return;
                     if (err != error.NotLeader and (last_error == null or last_error.? != err))
                         std.log.warn("QuePaxa voter replacement deferred err={s}", .{@errorName(err)});
                     last_error = err;
-                }
-                std.Io.sleep(io, .fromSeconds(1), .awake) catch return;
+                    break :retry false;
+                };
+                if (worked) last_error = null;
+                std.Io.sleep(io, .fromMilliseconds(if (worked) 100 else 1000), .awake) catch return;
             }
         }
 
-        fn reconcileSuccessorStep(self: *Self, cursor: *successor_reconciliation.Reconciler, client: successor_reconciliation.Client) !void {
+        fn reconcileSuccessorStep(self: *Self, cursor: *successor_reconciliation.Reconciler, client: successor_reconciliation.Client) !bool {
             const catalog = &self.host.voter.catalog;
-            try cursor.step(catalog, try catalog.acquireWork(), client, self.host.profile.repair_placements, self.host.profile.repair_failed_stores);
+            return cursor.step(catalog, try catalog.acquireWork(), client, self.host.profile.repair_placements, self.host.profile.repair_failed_stores);
         }
 
         pub fn currentAuthority(self: *const Self) !?SchemaScope {

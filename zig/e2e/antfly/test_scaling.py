@@ -2732,7 +2732,11 @@ def test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads(
         f"snapshot: {cluster.metadata_snapshot()}\n"
         f"{cluster.debug_logs()}"
     )
-    timings.record("drain_requested_to_safe_to_terminate", phase_started)
+    timings.record(
+        "drain_requested_to_safe_to_terminate",
+        phase_started,
+        affected_shards=sum(node_to_stop in voters for voters in before.values()),
+    )
 
     cluster.stop_data_node(node_to_stop)
     cluster.finalize_node_shutdown(node_to_stop)
@@ -2847,11 +2851,16 @@ class _ScalingPhaseTimings:
         self.started = time.monotonic()
         self.enabled = os.getenv("ANTFLY_E2E_PHASE_TIMINGS") == "1"
 
-    def record(self, name: str, started: float) -> None:
+    def record(
+        self, name: str, started: float, *, affected_shards: int | None = None
+    ) -> None:
         elapsed = time.monotonic() - started
         if self.enabled:
+            scope = (
+                "" if affected_shards is None else f" affected_shards={affected_shards}"
+            )
             print(
-                f"E2E_PHASE table={self.table_name} phase={name} seconds={elapsed:.3f}",
+                f"E2E_PHASE table={self.table_name} phase={name} seconds={elapsed:.3f}{scope}",
                 flush=True,
             )
 

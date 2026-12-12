@@ -148,31 +148,36 @@ pub const Reconciler = struct {
     probes: Cursor = .{},
     failures: FailureTracker = .{},
     probe_owner: ?jobs.WorkToken = null,
+    last_probe_ns: ?u64 = null,
 
-    pub fn step(self: *Reconciler, group: anytype, work: jobs.WorkToken, client: Client, repair_placements: bool, repair_failed_stores: bool) !void {
+    pub fn step(self: *Reconciler, group: anytype, work: jobs.WorkToken, client: Client, repair_placements: bool, repair_failed_stores: bool) !bool {
         var arena = std.heap.ArenaAllocator.init(group.peer.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const cut = try group.readWorkCut(work);
+        var cut = try group.readWorkCut(work);
         const bytes = try group.store.pendingQuePaxaSuccessorJson(a, cut.group, self.pending.after());
         const page = try std.json.parseFromSliceLeaky(successor.PlanPage, a, bytes, .{});
         try self.pending.advance(page.after);
-        const plan = page.plan orelse {
-            if (repair_placements or repair_failed_stores) {
-                var confirmed: [successor.StoreObservation.max_failures]successor.StoreObservation = undefined;
-                const planning_cut = if (repair_failed_stores) after_probes: {
-                    try self.probeStores(a, group, cut.group, work, client);
-                    break :after_probes try group.readWorkCut(work);
-                } else cut;
-                const candidates = try group.store.quepaxaRepairCandidatePageJson(a, planning_cut.group, .{
-                    .after = self.repairs.after(),
-                    .failures = if (repair_failed_stores) self.failures.confirmed(time.monotonicNs(), &confirmed) else &.{},
-                });
-                const repairs = try std.json.parseFromSliceLeaky(successor.PlanPage, a, candidates, .{});
-                if (repairs.plan) |candidate| try group.reserveRepairAt(planning_cut, candidate);
+        const plan = page.plan orelse repair: {
+            if (!repair_placements and !repair_failed_stores) return false;
+            if (repair_failed_stores and try self.probeStores(a, group, cut.group, work, client))
+                cut = try group.readWorkCut(work);
+            var confirmed: [successor.StoreObservation.max_failures]successor.StoreObservation = undefined;
+            const candidates = try group.store.quepaxaRepairCandidatePageJson(a, cut.group, .{
+                .after = self.repairs.after(),
+                .failures = if (repair_failed_stores) self.failures.confirmed(time.monotonicNs(), &confirmed) else &.{},
+            });
+            const repairs = try std.json.parseFromSliceLeaky(successor.PlanPage, a, candidates, .{});
+            if (repairs.plan) |candidate| {
+                try group.reserveRepairAt(cut, candidate);
                 try self.repairs.advance(repairs.after);
+                // Reservation changed the prefix. Start the sealed handoff
+                // from a new ownership-checked cut in this same step.
+                cut = try group.readWorkCut(work);
+                break :repair candidate;
             }
-            return;
+            try self.repairs.advance(repairs.after);
+            return false;
         };
         if (plan.metadata_group != cut.group or !std.meta.eql(plan.metadata_incarnation, cut.incarnation) or
             !@import("initial_placement.zig").supportsHostedVoterCount(plan.predecessor.len) or plan.successor.len != plan.predecessor.len) return error.InvalidSuccessorPlan;
@@ -183,10 +188,10 @@ pub const Reconciler = struct {
         // catalog. The original donor may already have stopped.
         if (try group.store.quepaxaSuccessorReadyCut(cut.group, plan.group, plan.predecessor_epoch)) |ready| {
             _ = try group.activateSuccessorWithWork(ready, work);
-            return;
+            return true;
         }
-        if (try group.store.quepaxaSuccessorActiveCut(cut.group, plan.group, plan.predecessor_epoch) != null) return;
-        const table = (try group.store.getTable(a, cut.group, plan.table_id)) orelse return;
+        if (try group.store.quepaxaSuccessorActiveCut(cut.group, plan.group, plan.predecessor_epoch) != null) return false;
+        const table = (try group.store.getTable(a, cut.group, plan.table_id)) orelse return false;
         const path = try std.fmt.allocPrint(a, "/internal/v1/groups/{d}/tables/{s}{s}", .{
             plan.group,
             try @import("http_client.zig").percentEncodePathComponent(a, table.name),
@@ -231,19 +236,22 @@ pub const Reconciler = struct {
                 if (count == majority) {
                     _ = try group.recordSuccessorReadinessWithWork(.{ .ready = sealed.ready, .receipts = receipts[0..count] }, work);
                     _ = try group.activateSuccessorWithWork(sealed.ready, work);
-                    return;
+                    return true;
                 }
             }
         }
         return error.IncompleteSuccessorReadiness;
     }
 
-    fn probeStores(self: *Reconciler, a: std.mem.Allocator, group: anytype, metadata_group: u64, work: jobs.WorkToken, client: Client) !void {
+    fn probeStores(self: *Reconciler, a: std.mem.Allocator, group: anytype, metadata_group: u64, work: jobs.WorkToken, client: Client) !bool {
         if (!std.meta.eql(self.probe_owner, @as(?jobs.WorkToken, work))) {
             self.probe_owner = work;
             self.probes = .{};
             self.failures = .{};
+            self.last_probe_ns = null;
         }
+        const now = time.monotonicNs();
+        if (self.last_probe_ns) |last| if (now -| last < std.time.ns_per_s) return false;
         const bytes = try group.store.quepaxaStoreProbePageJson(a, metadata_group, self.probes.after());
         const page = try std.json.parseFromSliceLeaky(successor.ProbePage, a, bytes, .{});
         for (page.targets) |target| {
@@ -251,6 +259,8 @@ pub const Reconciler = struct {
             self.failures.observe(target.observed, failed, time.monotonicNs());
         }
         try self.probes.advance(page.after);
+        self.last_probe_ns = now;
+        return true;
     }
 };
 
