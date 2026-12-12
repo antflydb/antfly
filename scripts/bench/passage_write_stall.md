@@ -3191,3 +3191,71 @@ with the total block count on the initial writable source open.
 `compact_bytes` counts the aggregate image slices actually admitted,
 excluding framing. Record partial coverage explicitly, including any
 fallback on restart.
+
+#### Bounded HTTP comparison on `be32b3c7bb`
+
+The Linux aarch64 ReleaseFast server had SHA-256
+`c0816d03b81265199211a5131169421f307cdfccf181c8fd56f0c9a76be275b5`.
+Repeat the plan and authentication setup of the `bc16ec69f2` HTTP
+trial on four fresh overlays in the order below. Keep the original
+lower files read-only. Prepare the same 24 metadata images in each
+overlay and set `ANTFLY_EXPERIMENT_VECTOR_METADATA` to 0 for native
+and 1 for compact. Check all 910,292 source block and image pages
+are nonresident before each start. Other files and host caches remain
+uncontrolled. The VM has 4 vCPUs and 8 GiB, with no per-container
+IOPS limit. Each initial compact open admitted 3,072 of 3,072 blocks
+and 139,473,268 image bytes. Neither native open used an image.
+
+| Arm | Offline preparation s | Initial block open s | Restart block open s | Restart to authorized document s |
+| --- | ---: | ---: | ---: | ---: |
+| Native | 65.35 | 81.845 | 0.032 | 1.605 |
+| Compact | 2.72 | 8.151 | 0.389 | 1.761 |
+| Compact | 72.99 | 0.426 | 0.368 | 1.731 |
+| Native | 6.71 | 64.912 | 0.041 | 1.650 |
+
+Offline preparation ran before eviction in every arm to control
+the file set. It incurred 8,183, 0, 9,444 and 0 device reads
+respectively. A native deployment needs no such preparation.
+The block timer covers only the source catalog. The restart reused
+guest pages. These observations do not establish faster public
+readiness or a fixed cold-open speedup.
+
+Each process acknowledged 32 batches of 32 rows at write sync.
+The active probe checked a known positive on a separate serving
+table at two arrivals per second. The replacement probes measured
+elapsed time from final acknowledgement. Polls run independently,
+so broad rank one can precede observation of the final sequence.
+
+| Arm | Rows/s | Write p95 / max ms | Active successes / scheduled | Active p95 / p99 / max ms | Targeted s | Caught up s | Broad rank one s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native | 92.0 | 884 / 1,059 | 57/57 | 155 / 871 / 871 | 16.61 | 17.12 | 17.51 |
+| Compact | 112.3 | 931 / 1,089 | 54/54 | 153 / 244 / 244 | 16.51 | 17.89 | 17.91 |
+| Compact | 154.9 | 393 / 541 | 46/46 | 151 / 153 / 153 | 16.34 | 16.42 | 16.35 |
+| Native | 117.2 | 586 / 975 | 47/47 | 154 / 156 / 156 | 14.52 | 15.16 | 15.12 |
+
+All four processes reached 9110/9110 from 9078 before restart.
+The active checks verified identity, tenant and projection on all
+204 arrivals, including 70 during writes. There were no skips,
+replacement probe errors or observed scope violations. Each restart
+passed 252 post-readiness probes over 12 seconds using two tenant
+identities, both consistency modes, owned documents, foreign keys
+and absent keys. Only the second compact run met the 500 ms write
+p95 target. All four missed the 2 s targeted and 10 s convergence
+and broad-rank targets.
+
+| Arm | Post-ack device reads | Replay apply s | Find leaf s | Split leaf s | Split vector load s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native | 3,000 | 14.385 | 7.104 | 7.000 | 6.991 |
+| Compact | 3,530 | 15.985 | 0.091 | 15.390 | 15.382 |
+| Compact | 4,476 | 9.230 | 0.057 | 8.950 | 8.942 |
+| Native | 3,396 | 13.697 | 6.739 | 6.599 | 6.591 |
+
+Device counts span final acknowledgement through probe completion
+for the server cgroup. They include other activity. Replay timers
+cover the derived batch and can overlap foreground writes. Vector
+load is nested within split time. Compact metadata reduced cold
+source open time in both trials, but neither compact run beat both
+controls on visibility. Both compact runs spent over 96% of replay
+apply time loading split vectors. A useful next control would replay
+the same split membership and payload locations with bounded grouped
+reads, checking every exact vector and the resulting partitions.
