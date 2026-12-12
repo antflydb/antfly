@@ -81,7 +81,7 @@ pub fn step(alloc: std.mem.Allocator, io: std.Io, location: *backups.BackupLocat
 
 /// Portable uses the identical durable SHA prefix as native objects, followed
 /// by an atomic logical-object/row cursor inside a disposable LSM decoder.
-pub fn stepPortableWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.BackupLocation, source: @import("../metadata/restore_staging.zig").SourceArtifact, scope: staging.Scope, owner_range: @import("antfly_local_sources").storage_docstore.ByteRange, root: []const u8, cancellation: @import("antfly_cancellation").CancellationToken, byte_budget: usize) !bool {
+pub fn stepPortableWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.BackupLocation, source: @import("../metadata/restore_staging.zig").SourceArtifact, scope: staging.Scope, owner_range: @import("antfly_local_sources").storage_docstore.ByteRange, root: []const u8, protection: ?directory_key.Managed, cancellation: @import("antfly_cancellation").CancellationToken, byte_budget: usize) !bool {
     if (byte_budget == 0 or byte_budget > chunk_bytes or source.format != .portable or !std.mem.eql(u8, &try source.digest(alloc), &scope.source_descriptor_digest)) return error.RestoreSourceProofMissing;
     if (@as(u8, @intFromBool(source.cohort_seal != null)) + @intFromBool(source.rewrite != null) + @intFromBool(source.repository_schema_digest != null) != 1) return error.RestoreSourceProofMissing;
     try cancellation.check();
@@ -130,12 +130,12 @@ pub fn stepPortableWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *b
     var finished_digest: [32]u8 = undefined;
     finished_hash.final(&finished_digest);
     if (!std.mem.eql(u8, &finished_digest, &source.artifact_sha256)) return error.InvalidRestoreSourceCheckpoint;
-    return stepPortableDecoder(alloc, io, artifact, source, scope, owner_range, root, cancellation);
+    return stepPortableDecoder(alloc, io, artifact, source, scope, owner_range, root, protection, cancellation);
 }
 
 /// Shared bounded logical import after either repository checksum verification
 /// or the peer transport's exact immutable certificate verification.
-pub fn stepPortableDecoder(alloc: std.mem.Allocator, io: std.Io, artifact: std.Io.File, source: @import("../metadata/restore_staging.zig").SourceArtifact, scope: staging.Scope, owner_range: @import("antfly_local_sources").storage_docstore.ByteRange, root: []const u8, cancellation: @import("antfly_cancellation").CancellationToken) !bool {
+pub fn stepPortableDecoder(alloc: std.mem.Allocator, io: std.Io, artifact: std.Io.File, source: @import("../metadata/restore_staging.zig").SourceArtifact, scope: staging.Scope, owner_range: @import("antfly_local_sources").storage_docstore.ByteRange, root: []const u8, protection: ?directory_key.Managed, cancellation: @import("antfly_cancellation").CancellationToken) !bool {
     try cancellation.check();
     if (source.format != .portable or (@as(u8, @intFromBool(source.cohort_seal != null)) + @intFromBool(source.rewrite != null) + @intFromBool(source.repository_schema_digest != null) != 1) or
         !std.mem.eql(u8, &try source.digest(alloc), &scope.source_descriptor_digest)) return error.RestoreSourceProofMissing;
@@ -145,7 +145,7 @@ pub fn stepPortableDecoder(alloc: std.mem.Allocator, io: std.Io, artifact: std.I
         .applied_index = rewrite.source_applied_index,
         .retained_start = rewrite.retained_start,
     } } else if (source.repository_schema_digest) |schema_digest| .{ .repository_snapshot = .{ .namespace = scope.source_namespace, .schema_digest = schema_digest, .artifact_digest = source.artifact_sha256 } } else .{ .cohort = .{ .seal = source.cohort_seal.?, .namespace = scope.source_namespace } };
-    return decoder.step(alloc, io, artifact, .{ .proof = proof, .artifact_size = source.artifact_size_bytes, .scope = scope.digest(), .owner_range = owner_range, .root = root }, cancellation);
+    return decoder.step(alloc, io, artifact, .{ .proof = proof, .artifact_size = source.artifact_size_bytes, .scope = scope.digest(), .owner_range = owner_range, .root = root, .directory_key = protection }, cancellation);
 }
 
 /// Portable archives intentionally omit routing metadata. Only a private,

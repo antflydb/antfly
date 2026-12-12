@@ -62,7 +62,7 @@ fn save(alloc: std.mem.Allocator, io: std.Io, root: []const u8, receipt: Receipt
     try fs.syncDirPortable(io, root);
 }
 
-pub fn step(alloc: std.mem.Allocator, io: std.Io, source: contract.Source, scope: staging.Scope, owner_range: @import("antfly_local_sources").storage_docstore.ByteRange, root: []const u8, chunk: ?transfer.ReadResponse, cancellation: Cancellation, byte_budget: usize) !Result {
+pub fn step(alloc: std.mem.Allocator, io: std.Io, source: contract.Source, scope: staging.Scope, owner_range: @import("antfly_local_sources").storage_docstore.ByteRange, root: []const u8, chunk: ?transfer.ReadResponse, protection: ?@import("antfly_local_sources").common_directory_key.Managed, cancellation: Cancellation, byte_budget: usize) !Result {
     try cancellation.check();
     const descriptor = source.peer_descriptor orelse return error.RestoreSourceProofMissing;
     try contract.validatePeerSource(source, scope, descriptor);
@@ -112,5 +112,5 @@ pub fn step(alloc: std.mem.Allocator, io: std.Io, source: contract.Source, scope
     if (size != receipt.total) return error.InvalidRestoreSourceCheckpoint;
     const verified = try @import("antfly_local_sources").storage_portable_source_verifier.step(alloc, io, artifact, root, scope.digest(), descriptor.certificate, cancellation, .{ .bytes = @min(byte_budget, transfer.max_chunk_bytes) });
     if (!verified.complete) return .{ .complete = false, .next_offset = receipt.next };
-    return .{ .complete = try @import("restore_materialization.zig").stepPortableDecoder(alloc, io, artifact, source.artifact, scope, owner_range, root, cancellation), .next_offset = receipt.next };
+    return .{ .complete = try @import("restore_materialization.zig").stepPortableDecoder(alloc, io, artifact, source.artifact, scope, owner_range, root, protection, cancellation), .next_offset = receipt.next };
 }

@@ -26,6 +26,7 @@ pub const Plan = struct {
     scope: [32]u8,
     owner_range: @import("byte_range.zig").ByteRange,
     root: []const u8,
+    directory_key: ?@import("../common/directory_key.zig").Managed = null,
 };
 
 // All backend work, including its close/drain, finishes inside this call.
@@ -36,6 +37,7 @@ pub fn step(alloc: std.mem.Allocator, io: std.Io, artifact: std.Io.File, plan: P
     const directory = try std.fs.path.join(alloc, &.{ plan.root, "files" });
     defer alloc.free(directory);
     var configuration = @import("db/config.zig").portable_decoder_lsm_options_default;
+    configuration.directory_key = plan.directory_key;
     configuration.read_runtime = @import("lsm_backend/storage_io.zig").ReadRuntime.init(io);
     var backend = try @import("lsm_backend.zig").Backend.open(alloc, directory, configuration);
     defer backend.close();

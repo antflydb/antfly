@@ -107,6 +107,19 @@ The native restore depends on recovering the archived wrapping key with the
 deployed recovery identity.
 [Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Mixed-version catalog test](bench/consensus/metadata_replication_test.zig)
 
+When a restore targets a protected directory primary, portable import uses a
+separate encrypted LSM decoder with an owner identity bound to the restore
+scope and destination owner. Repository and peer imports use this policy
+for the decoded rows and the durable import cursor. Owner tests verified
+reopening after interrupted publication, rejection of a damaged envelope,
+and rejection under a different restore scope. The stripped macOS arm64 CLI
+`11305cbf541d` passed both mixed QuePaxa restore drills with protected
+directory primaries, coordinator loss, and a data voter restart. The
+downloaded archive and peer transfer spool still rely on encrypted staging
+volumes. Rolling upgrades that encounter an existing plaintext decoder need
+migration and recovery qualification.
+[Restore owner tests](pkg/antfly/src/storage/restore_owner.zig) · [Cluster recovery cases](e2e/antfly/test_backup_restore.py)
+
 ## Implementation coverage
 
 | Scope | Evidence on the implementation branch | Qualification still needed |
