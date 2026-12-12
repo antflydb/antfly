@@ -3369,3 +3369,55 @@ the very reads the experiment avoids. A production trial should
 construct verified representatives on the write or checkpoint path,
 bind their lifetime to the data generation, and charge preparation
 and reopening separately. No production read policy changes here.
+
+#### Checkpoint representatives without a future request list
+
+With both `ANTFLY_EXPERIMENT_VECTOR_METADATA=1` and
+`ANTFLY_EXPERIMENT_SOURCE_SHARING=1`, the optional cache writer
+records a shard and one-based row for identical float32 vectors in
+the same generation. It runs after checkpoint publication, outside
+writer admission, while still holding the checkpoint builder
+reservation. The lookup table holds up to 131,072 distinct checksum
+entries. A CRC match requires byte comparison before an alias is
+written. The metadata digest covers the representatives. Oversized
+images retry without aliases. Older readers ignore the new cache
+version and can still open the original native blocks.
+
+After normal visibility resolution, both files must share the same
+admitted directory lease. Compaction can remove the representative,
+in which case the original payload remains usable. Reads preserve
+the logical revision and sequence and verify the selected payload.
+WAL locations stay unchanged. Enable benchmark metrics and inspect
+`native_redirects` in the dense matrix summary to confirm use after
+reopening. Existing mappings do not switch directories in place.
+
+Use `ANTFLY_BENCH_SPLIT_PREFETCH=checkpoint_series` with the same
+private plan and location flags as above. The test constructs complete
+images in a temporary directory over read-only source files, evicts
+the images and reopens them before resolving any requested locations.
+Both arms retain the images and pre-resolve the original rows.
+Only the middle two passes consult the representative directory
+during timing. Each pass checks all 1,334 destination vectors.
+
+The main Linux standalone executable (SHA-256
+`1ee9cf0aeb568bf4c87b8d914c2c87e7246833d3acc0c721a2708fed9708db80`)
+ran on the same VM at 300 read IOPS before the server counter was
+added. It admitted all 3,072 source blocks. The 1,228 mapped inputs
+contained 475 distinct float32 payloads, or 496 when counted separately
+in each generation. Restricting sharing to each file would leave 1,202.
+
+| Mode | Redirects | Reads | Bytes | Cold s | Warm ms | RSS after cold KiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control | 0 | 1,331 | 8,761,344 | 4.347 | 1.28 | 171,980 |
+| Checkpoint | 736 | 555 | 3,592,192 | 1.843 | 2.73 | 166,888 |
+| Checkpoint | 736 | 552 | 3,592,192 | 1.708 | 2.61 | 166,908 |
+| Control | 0 | 1,319 | 8,761,344 | 4.316 | 2.95 | 171,976 |
+
+All warm passes issued zero reads. Time ranges overlapped when warm.
+The complete offline retrofit took 145.88 s and 26,883 reads
+(2,702,249,984 bytes), including writing and evicting the images.
+Images grew from 139,597,108 to 148,587,852 bytes. Source reopening
+took 2.04 s. Peak RSS including preparation reached 3,730,348 KiB.
+The retrofit starts with the original catalog open. It differs from
+building one incremental checkpoint at a time. The split results
+exclude foreground writes, partitioning, publication and HTTP.
