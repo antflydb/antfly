@@ -453,6 +453,14 @@ pub fn sqlSnapshotCohort(svc: anytype, alloc: std.mem.Allocator, context: operat
     return bytes;
 }
 
+pub fn sqlPublicationCaptureWork(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("replication/installation.zig").WorkRequest) ![]u8 {
+    try context.ensureActive();
+    if (!context.setting_admin) return error.Forbidden;
+    try svc.ensureLinearizableReadWithContext(context);
+    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    return store.sqlPublicationCaptureWork(alloc, svc.metadata_group_id, request, context);
+}
+
 pub fn callSqlPrepared(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
     return switch (input) {
         .sql_prepared_mutate => |request| mutateSqlPrepared(svc, alloc, context, request),
@@ -3410,13 +3418,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             try svc.waitForTransitionAppliedWithContext(receipt, context);
             break :blk alloc.dupe(u8, "null");
         },
-        .sql_publication_capture_work => |request| blk: {
-            try context.ensureActive();
-            if (!context.setting_admin) return error.Forbidden;
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlPublicationCaptureWork(alloc, svc.metadata_group_id, request, context);
-        },
+        .sql_publication_capture_work => |request| sqlPublicationCaptureWork(svc, alloc, context, request),
         .sql_catalog_prepare => |request| prepareSqlCatalog(svc, alloc, context, request),
         .sql_catalog_mutate => |command| mutateSqlCatalog(svc, alloc, context, command),
         .sql_catalog_outcome => |request| blk: {

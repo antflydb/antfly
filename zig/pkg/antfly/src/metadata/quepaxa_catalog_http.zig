@@ -715,6 +715,7 @@ fn AdapterFor(comptime Group: type) type {
                 .sql_prepared_mutate => return retryUnapplied(&session, request, operations.callSqlPrepared, .{ a, request, input }),
                 .sql_prepared_read, .sql_prepared_outcome => return operations.callSqlPrepared(&session, a, request, input),
                 .sql_snapshot_cohort => |scope| return operations.sqlSnapshotCohort(&session, a, request, scope),
+                .sql_publication_capture_work => |work| return operations.sqlPublicationCaptureWork(&session, a, request, work),
                 .setting_snapshot => |scope| return operations.settingSnapshotJson(&session, a, request, scope),
                 .backup_cohort_read,
                 .backup_cohort_first,
