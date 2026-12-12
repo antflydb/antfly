@@ -24,11 +24,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	sources "github.com/antflydb/antfly/go/pkg/sources"
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
+
+	sources "github.com/antflydb/antfly/go/pkg/sources"
 )
 
 func main() {
@@ -38,6 +40,13 @@ func main() {
 	}
 }
 func run() error {
+	if len(os.Args) == 2 && (os.Args[1] == "--help" || os.Args[1] == "-h") {
+		fmt.Println("antfly-source init [--url URL]\nantfly-source add google-drive --name NAME [--shared-drive-id ID] [--folder-id ID]\nantfly-source sync [--config FILE --state-dir DIR]\nOther commands include serve, search, processing, knowledge and migrate-local.")
+		return nil
+	}
+	if len(os.Args) >= 2 && (os.Args[1] == "init" || os.Args[1] == "add") {
+		return configureSource(os.Args[1], os.Args[2:])
+	}
 	if len(os.Args) >= 2 && os.Args[1] == "connect" {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
@@ -75,6 +84,15 @@ func run() error {
 	if err := flags.Parse(os.Args[2:]); err != nil {
 		return err
 	}
+	defaults := *profile == "" && *state == ""
+	if defaults {
+		home, err := sourceHome()
+		if err != nil {
+			return err
+		}
+		*profile = filepath.Join(home, "sources.json")
+		*state = filepath.Join(home, "state")
+	}
 	if flags.NArg() != 0 || *profile == "" || *state == "" {
 		return fmt.Errorf("config and state-dir are required")
 	}
@@ -86,6 +104,23 @@ func run() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	runner := sources.Runner{MicrosoftGraphKey: sources.OSMicrosoftGraphKey, KnowledgeAudience: *knowledgeAudience, Profile: configuration, StateDir: *state, CatalogPath: *catalog, Restart: *restart, SourceID: *sourceID, RetryQuarantined: *retryQuarantined}
+	if defaults {
+		if len(configuration.Sources) == 0 {
+			return errors.New("add a source before syncing")
+		}
+		conn, err := activeConnection(os.Getenv("ANTFLY_URL"))
+		if err != nil {
+			return err
+		}
+		if conn.URL != "" && conn.URL != configuration.Endpoint {
+			return errors.New("Antfly connection differs from initialized destination")
+		}
+		if len(conn.Command) > 0 {
+			runner.Publisher = conn.publisher(configuration.Endpoint)
+		} else if (conn.URL == "" || os.Getenv("ANTFLY_URL") != "") && os.Getenv("ANTFLY_TOKEN") != "" {
+			runner.Profile.DataPlaneTokenEnv = "ANTFLY_TOKEN"
+		}
+	}
 	return runner.Sync(ctx)
 }
 

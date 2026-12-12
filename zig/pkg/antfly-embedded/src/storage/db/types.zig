@@ -2490,6 +2490,15 @@ pub const QueryInferenceBinding = struct {
     metadata_json: []const u8 = "",
 };
 
+/// A failed dispatch can already own retained cuts on a subset of shards.
+pub const QueryReadiness = struct {
+    captured: bool = false,
+
+    pub fn canRetry(self: QueryReadiness, timeout_ns: u64) bool {
+        return timeout_ns != 0 and !self.captured;
+    }
+};
+
 pub const SearchRequest = struct {
     pub fn usesInferenceBinding(self: @This()) bool {
         if (self.evaluation_limit > 0) return true;
@@ -2523,6 +2532,8 @@ pub const SearchRequest = struct {
     /// Retained after native filters are consumed; never encoded on the wire.
     value_search_candidate_keys: []const []const u8 = &.{},
     value_search_work: ?*@import("../../search/value_query.zig").Work = null,
+    /// Selected under the read lease. Never trust a caller-supplied plan.
+    primary_value_scan: bool = false,
     value_search_scope: ?@import("../../search/value_membership.zig").Scope = null,
     native_text_tie_rank: ?@import("../../search/scorer.zig").TieRank = null,
     text_navigation_plan: ?*const @import("../../search/search.zig").TextNavigationPlan = null,
@@ -2788,6 +2799,7 @@ const hierarchy_children_supported_internal_fields = [_][]const u8{
     "field_projection_transport",
     "value_search_candidate_keys",
     "value_search_work",
+    "primary_value_scan",
     "value_search_scope",
     "document_authority_mode",
     "document_authority_group",

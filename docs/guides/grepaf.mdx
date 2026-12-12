@@ -196,11 +196,11 @@ The same command searches other things once they are set up. Each needs configur
 |---|---|---|
 | Files with a question in plain language | `--ask 'Where is the retry budget set?'` | A decision model: `GREPAF_MODEL`, and `GREPAF_ENDPOINT` if it is not the local default |
 | Tables in an Antfly you run | `--table-config tables.json --table NAME` | A table profile file, and `GREPAF_TABLE_TOKEN` when the instance requires auth |
-| Sources connected in Antfly Cloud | `--source NAME`, or `--source all` for every source | `antfly-cloud login` and a selected instance |
+| Sources connected in Antfly Cloud | `--source NAME`, or `--source all` for every source | `antfly-cloud login` and `antfly-cloud use INSTANCE` |
 
-`--source-list` prints each connected source's ID, alias, and publication status, and `--source-list --json` prints the same as a JSON array. Run it first to see what `--source` accepts. Without a model, `--ask` stops with `DecisionModelRequired` and exit status `2`.
+`grepaf sources` lists names, providers, publication status and last sync times. Use `grepaf sources --json` for IDs and aliases. Run it first to see what `--source` accepts. Without a model, `--ask` stops with `DecisionModelRequired` and exit status `2`.
 
-The hook in step 4 covers local files only. For an agent that should also search connected sources, add this to the project's agent instructions: "For connected content, run `grepaf --source-list --json`, then search the chosen ID with `grepaf --source ID PATTERN`. Use `--source all` when the user requests all sources."
+The hook in step 4 covers local files only. For an agent that should also search connected sources, add this to the project's agent instructions: "For connected content, run `grepaf sources --json`, then search the chosen ID with `grepaf --source ID PATTERN`. Use `--source all` when the user requests all sources."
 
 ## Next Steps
 
