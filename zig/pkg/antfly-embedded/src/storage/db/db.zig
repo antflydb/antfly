@@ -63197,7 +63197,13 @@ pub const DB = struct {
         if (builtin.is_test) if (@import("passage_cover.zig").active) |cover| {
             if (!req.include_all_fields and !req.defer_stored_projection and req.fields.len == 1 and
                 std.mem.eql(u8, req.fields[0], "page"))
+            {
+                if (cover.generation) |generation| {
+                    const entry = self.core.denseIndex(req.index_name) orelse return error.StaleProjectionOwner;
+                    if (@as(*const anyopaque, entry.index) != generation) return error.StaleProjectionOwner;
+                }
                 return cover.load(self, alloc, keys);
+            }
         };
         return try self.loadProjectedSearchDocumentMany(alloc, req, keys);
     }
@@ -161735,7 +161741,7 @@ const PassagePrecision = struct {
 
     // Scratch generation only. Its metadata is the actual DB document key,
     // and all measured vector reads use the retained store's normal loaders.
-    fn prepare(a: Allocator, root: []const u8, scratch: [*:0]const u8, plan: anytype) !@This() {
+    fn prepare(a: Allocator, root: []const u8, scratch: [*:0]const u8, plan: anytype, native_sequence: ?u64) !@This() {
         const io = std.testing.io;
         const bits = try std.fmt.parseInt(u8, platform.env.getenv("ANTFLY_BENCH_DB_BITS") orelse return error.MissingPrecision, 10);
         if (bits != 1 and bits != 4) return error.UnsupportedPrecision;
@@ -161774,7 +161780,8 @@ const PassagePrecision = struct {
             idx.setExternalVectorLoader(&vectors, PassageSourceVectors.load);
             try idx.bulkBuildWithMetadataOptions(items, .{ .skip_vector_store = true });
             try idx.rebuildAllQuantizedForExperiment();
-            try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(1, .{ .flatten = false });
+            if (native_sequence != null) idx.setExperimentalPostingAuthorityTransitionPermitted(true);
+            try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(native_sequence orelse 1, .{ .flatten = false, .make_authoritative = native_sequence != null });
         }
         std.debug.print("passage_db_rebuild bits={d} rows={d} ns={d}\n", .{ bits, items.len, platform_time.monotonicNs() - start });
         var dir = try std.Io.Dir.cwd().openDir(io, std.mem.span(scratch), .{ .iterate = true });
@@ -161924,11 +161931,15 @@ test "filtered passage page projects top 100 with bounded source reads" {
     }
     // Evict only clean files belonging to this fixture. Database open may
     // subsequently warm metadata; other processes keep their page caches.
-    const precision: ?PassagePrecision = if (platform.env.getenv("ANTFLY_BENCH_DB_REBUILD")) |root| blk: {
+    const native = platform.env.getenvBool("ANTFLY_BENCH_DB_NATIVE");
+    if (native and (platform.env.getenv("ANTFLY_BENCH_DB_REBUILD") == null or frozen == null or owner_mode != null or builtin.os.tag != .linux)) return error.RequiresReadOnlyFrozenLinuxFixture;
+    const pin_budget = if (platform.env.getenv("ANTFLY_BENCH_DB_PIN_BYTES")) |value| try std.fmt.parseInt(usize, value, 10) else 0;
+    if (pin_budget != 0 and !native) return error.RequiresNativeRebuild;
+    const legacy_precision: ?PassagePrecision = if (native) null else if (platform.env.getenv("ANTFLY_BENCH_DB_REBUILD")) |root| blk: {
         if (frozen == null or owner_mode != null or builtin.os.tag != .linux) return error.RequiresReadOnlyFrozenLinuxFixture;
-        break :blk try PassagePrecision.prepare(plan_arena.allocator(), root, tmp.path().ptr, plan.?);
+        break :blk try PassagePrecision.prepare(plan_arena.allocator(), root, tmp.path().ptr, plan.?, null);
     } else null;
-    if (precision == null and platform.env.getenv("ANTFLY_BENCH_DB_BITS") != null) return error.MissingPrecisionFixture;
+    if (!native and legacy_precision == null and platform.env.getenv("ANTFLY_BENCH_DB_BITS") != null) return error.MissingPrecisionFixture;
     const evict_primary = platform.env.getenvBool("ANTFLY_BENCH_PASSAGE_EVICT_PRIMARY");
     if (evict_primary and (frozen == null or builtin.os.tag != .linux)) return error.RequiresFrozenLinuxFixture;
     if (builtin.os.tag == .linux) {
@@ -161980,6 +161991,14 @@ test "filtered passage page projects top 100 with bounded source reads" {
     const open_start = platform_time.monotonicNs();
     var db = try DB.open(a, path, opts);
     defer db.close();
+    // Rebuild only private state. The external vector store is versioned: its
+    // sequence must match the posting generation for native location fetches.
+    const sequence = if (native) (db.core.denseIndex("vec") orelse return error.IndexNotFound).index.experimentalPostingDurableAppliedSequence() orelse return error.NoNativeSequence else null;
+    const prep_start = platform_time.monotonicNs();
+    const prep_io = if (native) try Device.sample() else null;
+    const precision = if (native) try PassagePrecision.prepare(plan_arena.allocator(), platform.env.getenv("ANTFLY_BENCH_DB_REBUILD").?, tmp.path().ptr, plan.?, sequence) else legacy_precision;
+    const prep_end_io = if (native) try Device.sample() else null;
+    const prep_ns = if (native) platform_time.monotonicNs() - prep_start else 0;
     var replacement: hbc_mod.HBCIndex = undefined;
     var previous: ?*hbc_mod.HBCIndex = null;
     // No workers or mutations on this private read-only owner. Restore its
@@ -161994,16 +162013,63 @@ test "filtered passage page projects top 100 with bounded source reads" {
         errdefer replacement.close();
         if (replacement.config.quantization_bits != fixture.bits or replacement.stats().active_count != fixture.ids.count() or entry.index.stats().active_count != fixture.ids.count()) return error.InvalidRebuiltGeneration;
         try index_manager_mod.IndexManager.bindPassageLoaders(entry, &replacement);
+        if (sequence) |seq| {
+            try replacement.activateExperimentalPostingReads(seq);
+            if (pin_budget != 0) try replacement.benchmarkPinServingMetadata(pin_budget);
+            if (replacement.experimentalPostingDurableAppliedSequence() != seq) return error.UncoveredNativeGeneration;
+            std.debug.print("passage_db_native sequence={d} preparation_ns={d}\n", .{ seq, prep_ns });
+        }
         previous = entry.index;
         entry.index = &replacement;
     }
-    const open_ns = platform_time.monotonicNs() - open_start;
+    const open_ns = platform_time.monotonicNs() - open_start - prep_ns;
     if (before_open) |first| {
         const last = try Device.baseline() orelse return error.MissingBenchmarkDevice;
-        std.debug.print("passage_page_open ns={d} reads={d} bytes={d}\n", .{ open_ns, last.reads - first.reads, last.bytes - first.bytes });
+        std.debug.print("passage_page_open ns={d} reads={d} bytes={d}\n", .{ open_ns, last.reads - first.reads - (if (native) prep_end_io.?.reads - prep_io.?.reads else 0), last.bytes - first.bytes - (if (native) prep_end_io.?.bytes - prep_io.?.bytes else 0) });
+    }
+    const filter_mode = platform.env.getenv("ANTFLY_BENCH_DB_FILTER_COVER");
+    const use_filters = if (filter_mode) |mode| std.mem.eql(u8, mode, "use") else false;
+    var selections: [8]?*db_query_search.PassageFilter = @splat(null);
+    if (filter_mode) |mode| {
+        if (!native or (!use_filters and !std.mem.eql(u8, mode, "control"))) return error.InvalidCoverMode;
+        const start = platform_time.monotonicNs();
+        const arena = plan_arena.allocator();
+        var distinct: usize = 0;
+        var bytes: usize = 0;
+        const before = try Device.baseline();
+        for (plan.?, 0..) |q, i| {
+            for (plan.?[0..i], 0..) |prior, n| {
+                if (std.mem.eql(u8, q.filter, prior.filter)) {
+                    selections[i] = selections[n];
+                    break;
+                }
+            }
+            if (selections[i] != null) continue;
+            const selection = try arena.create(db_query_search.PassageFilter);
+            selection.* = .{ .arena = arena, .generation = &replacement, .predicate = q.filter };
+            db_query_search.passage_filter = selection;
+            defer db_query_search.passage_filter = null;
+            const request: types.SearchRequest = .{ .index_name = "vec", .primary_text_index_name = "full_text_index_v0", .limit = 100, .filter_query_json = q.filter, .fields = &.{"page"}, .include_all_fields = false, .dense = .{ .vector = &q.vector, .k = 100 } };
+            if (db.search(a, request)) |result| {
+                var unexpected = result;
+                unexpected.deinit();
+                return error.PassagePreparationReachedSearch;
+            } else |err| if (err != error.PassageFilterPrepared) return err;
+            if (selection.value == null) return error.NoPreparedFilter;
+            selection.preparing = false;
+            selections[i] = selection;
+            distinct += 1;
+            bytes += selection.bytes();
+            if (bytes > 64 * 1024 * 1024) return error.FilterCoverTooLarge;
+        }
+        if (before) |b| {
+            const after = try Device.baseline() orelse return error.MissingBenchmarkDevice;
+            std.debug.print("passage_filter_cover enabled={} predicates={d} bytes={d} ns={d} reads={d} input_bytes={d}\n", .{ use_filters, distinct, bytes, platform_time.monotonicNs() - start, after.reads - b.reads, after.bytes - b.bytes });
+        }
     }
     const covering = @import("passage_cover.zig");
-    var cover: covering.Cover = .{ .owner = &db };
+    const use_projection = !platform.env.getenvBool("ANTFLY_BENCH_DB_COVER_CONTROL");
+    var cover: covering.Cover = .{ .owner = &db, .generation = if (native) &replacement else null };
     if (platform.env.getenv("ANTFLY_BENCH_PASSAGE_COVER_KEYS")) |key_file| {
         if (frozen == null or writer or opts.open_mode != .query_readonly) return error.RequiresReadOnlyFrozenLinuxFixture;
         const start_cover = platform_time.monotonicNs();
@@ -162017,11 +162083,16 @@ test "filtered passage page projects top 100 with bounded source reads" {
             const batch = keys[pos..@min(keys.len, pos + 256)];
             const values = try db.loadProjectedSearchDocumentMany(a, .{ .fields = &.{"page"}, .include_all_fields = false }, batch);
             defer freeOptionalOwnedBytes(a, values);
-            for (batch, values) |key, value| try cover.add(arena, key, try arena.dupe(u8, value orelse return error.MissingCoverKey));
+            for (batch, values) |key, value| {
+                if (precision) |*fixture| if (!fixture.ids.contains(key)) return error.UnknownMember;
+                const projection = value orelse return error.MissingCoverKey;
+                if (cover.payload_bytes +| projection.len > 128 * 1024 * 1024) return error.CoverBudgetExceeded;
+                try cover.add(arena, key, try arena.dupe(u8, projection));
+            }
         }
         if (before) |b| {
             const after = try Device.baseline() orelse return error.MissingBenchmarkDevice;
-            std.debug.print("passage_cover rows={d} payload_bytes={d} ns={d} reads={d} bytes={d}\\n", .{ cover.rows.count(), cover.payload_bytes, platform_time.monotonicNs() - start_cover, after.reads - b.reads, after.bytes - b.bytes });
+            std.debug.print("passage_cover rows={d} payload_bytes={d} ns={d} reads={d} bytes={d}\n", .{ cover.rows.count(), cover.payload_bytes, platform_time.monotonicNs() - start_cover, after.reads - b.reads, after.bytes - b.bytes });
         }
     }
     const Wave = struct {
@@ -162042,6 +162113,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
         queued_ns: u64 = 0,
         target: usize,
         frozen_query: ?FrozenQuery,
+        selection: ?*db_query_search.PassageFilter,
         rebuilt: ?*const PassagePrecision,
         overlap: usize = 0,
         order: [32]u8 = undefined,
@@ -162113,6 +162185,8 @@ test "filtered passage page projects top 100 with bounded source reads" {
             vector[1] = 1;
             const waiting = platform_time.monotonicNs();
             if (r.wave.admission) |*gate| gate.waitUncancelable(std.testing.io);
+            db_query_search.passage_filter = r.selection;
+            defer db_query_search.passage_filter = null;
             covering.active = r.wave.cover;
             defer covering.active = null;
             const account_io = r.frozen_query != null and platform.env.getenvBool("ANTFLY_BENCH_PASSAGE_THREAD_IO");
@@ -162212,7 +162286,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
     if (capture and plan == null) return error.RequiresFrozenServingManifest;
     var cold_orders: [8][32]u8 = undefined;
     for (0..waves) |repetition| {
-        var wave: Wave = .{ .cover = if (cover.rows.count() != 0) &cover else null, .capture_shortlist = capture and repetition == 0, .width = width, .admission = if (limit < width) .{ .permits = limit } else null };
+        var wave: Wave = .{ .cover = if (use_projection and cover.rows.count() != 0) &cover else null, .capture_shortlist = capture and repetition == 0, .width = width, .admission = if (limit < width) .{ .permits = limit } else null };
         var readers: [8]Reader = undefined;
         var threads: [8]std.Thread = undefined;
         var spawned: usize = 0;
@@ -162231,7 +162305,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
                 for (threads[0..spawned]) |t| t.join();
             }
             for (readers[0..width], threads[0..width], 0..) |*reader, *t, i| {
-                reader.* = .{ .rebuilt = if (precision) |*fixture| fixture else null, .profiled = !public_mix or (if (plan) |queries| queries[i].ordinal == 0 else i == 0), .db = &db, .wave = &wave, .target = if (i % 2 == 0) 0 else 254, .frozen_query = if (plan) |queries| queries[i] else null };
+                reader.* = .{ .selection = if (use_filters) selections[i] else null, .rebuilt = if (precision) |*fixture| fixture else null, .profiled = !public_mix or (if (plan) |queries| queries[i].ordinal == 0 else i == 0), .db = &db, .wave = &wave, .target = if (i % 2 == 0) 0 else 254, .frozen_query = if (plan) |queries| queries[i] else null };
                 t.* = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Reader.run, .{reader});
                 spawned += 1;
             }
@@ -162269,6 +162343,16 @@ test "filtered passage page projects top 100 with bounded source reads" {
             std.debug.print("passage_alias_reads redirects={d} warm={}\n", .{ redirects, repetition != 0 });
             if (fixture.enabled and repetition == 0 and redirects == 0) return error.FrozenAliasPathNotExercised;
         }
+        if ((precision != null or cover.rows.count() != 0) and wave_error != null) return wave_error.?;
+        if (cover.rows.count() != 0) {
+            const served = cover.served.swap(0, .monotonic);
+            if ((use_projection and served < width * 100) or (!use_projection and served != 0)) return error.ProjectionCoverMismatch;
+            std.debug.print("passage_projection_served rows={d} warm={}\n", .{ served, repetition != 0 });
+        }
+        if (use_filters) for (selections[0..width]) |selection| {
+            if (selection.?.hits.load(.monotonic) < repetition + 1) return error.CoverNotExercised;
+        };
+        if (pin_budget != 0) std.debug.print("passage_metadata_charge bytes={d} warm={}\n", .{ try replacement.benchmarkPinnedBytes(), repetition != 0 });
         if (precision) |fixture| for (readers[0..width], 0..) |r, n| {
             if (r.err) |err| return err;
             if (repetition == 0) cold_orders[n] = r.order else if (!std.mem.eql(u8, &cold_orders[n], &r.order)) return error.WarmRankingMismatch;

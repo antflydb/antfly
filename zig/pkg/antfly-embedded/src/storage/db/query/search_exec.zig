@@ -2205,6 +2205,71 @@ const NativeDenseConstraints = struct {
     }
 };
 
+// The frozen owner has one index, immutable primary data and a fixed policy.
+// Materialize its actual native selection, never IDs from the scoring oracle.
+// Only the explicit fixture sets this thread-local for a single search call.
+pub const PassageFilter = struct {
+    arena: Allocator,
+    generation: *const anyopaque,
+    predicate: []const u8,
+    value: ?NativeDenseConstraints = null,
+    preparing: bool = true,
+    hits: std.atomic.Value(usize) = .init(0),
+
+    fn copy(input: NativeDenseConstraints, a: Allocator) !NativeDenseConstraints {
+        var result = input;
+        result.filter_ids_owned = false;
+        result.exclude_ids_owned = false;
+        result.broad_live_exclude_ids_owned = false;
+        result.ordinal_hint.ordinals = &.{};
+        errdefer result.deinit(a);
+        result.filter_ids = try a.dupe(u64, input.filter_ids);
+        result.filter_ids_owned = true;
+        result.exclude_ids = try a.dupe(u64, input.exclude_ids);
+        result.exclude_ids_owned = true;
+        result.broad_live_exclude_ids = try a.dupe(u64, input.broad_live_exclude_ids);
+        result.broad_live_exclude_ids_owned = true;
+        result.ordinal_hint.ordinals = try a.dupe(u32, input.ordinal_hint.ordinals);
+        return result;
+    }
+    pub fn bytes(self: *const @This()) usize {
+        const v = self.value.?;
+        return 8 * (v.filter_ids.len + v.exclude_ids.len + v.broad_live_exclude_ids.len) + 4 * v.ordinal_hint.ordinals.len;
+    }
+    fn read(self: *@This(), a: Allocator, generation: *const anyopaque, rev: u64, predicate: []const u8) !NativeDenseConstraints {
+        const stored = self.value orelse return error.NoPreparedFilter;
+        if (generation != self.generation or stored.ordinal_hint.revision != rev or !std.mem.eql(u8, predicate, self.predicate)) return error.StalePreparedFilter;
+        _ = self.hits.fetchAdd(1, .monotonic);
+        return copy(stored, a);
+    }
+};
+pub threadlocal var passage_filter: ?*PassageFilter = null;
+
+test "passage cover retains exclusions and refuses stale generation, predicate or ordinal identity" {
+    const a = std.testing.allocator;
+    var first: u8 = 0;
+    var second: u8 = 1;
+    const original = NativeDenseConstraints{
+        .positive_filter = true,
+        .filter_ids = &.{ 12, 27 },
+        .exclude_ids = &.{27},
+        .broad_live_exclude_ids = &.{27},
+        .ordinal_hint = .{ .revision = 4, .ordinals = &.{ 7, 8 } },
+    };
+    var selection = PassageFilter{ .arena = a, .generation = &first, .predicate = "tenant-a", .value = try PassageFilter.copy(original, a), .preparing = false };
+    defer selection.value.?.deinit(a);
+    var borrowed = try selection.read(a, &first, 4, "tenant-a");
+    defer borrowed.deinit(a);
+    try std.testing.expectEqualSlices(u64, original.filter_ids, borrowed.filter_ids);
+    try std.testing.expectEqualSlices(u32, original.ordinal_hint.ordinals, borrowed.ordinal_hint.ordinals);
+    try std.testing.expectEqualSlices(u64, original.exclude_ids, borrowed.exclude_ids);
+    try std.testing.expectEqualSlices(u64, original.broad_live_exclude_ids, borrowed.broad_live_exclude_ids);
+    try std.testing.expectError(error.StalePreparedFilter, selection.read(a, &second, 4, "tenant-a"));
+    try std.testing.expectError(error.StalePreparedFilter, selection.read(a, &first, 5, "tenant-a"));
+    try std.testing.expectError(error.StalePreparedFilter, selection.read(a, &first, 4, "tenant-b"));
+    try std.testing.expectEqual(1, selection.hits.load(.monotonic));
+}
+
 const NativeDocIdConstraints = struct {
     positive_filter: bool = false,
     legacy_filter: doc_set.ResolvedDocSet = .none,
@@ -19261,9 +19326,18 @@ fn searchDenseInternal(
         constraint_req.exclusion_query_json = "";
     }
     const mapping_revision = entry.ordinal_vector_ids.revision();
-    var native_constraints = try deriveNativeDenseConstraintsAlloc(alloc, constraint_req, executor, req.index_name orelse entry.config.name, true, chunk_backed);
+    const prepared: ?*PassageFilter = if (builtin.is_test) passage_filter else null;
+    if (prepared != null and (chunk_backed or multi_source_members or req.native_key_predicate != null or req.filter_ids.len != 0 or req.exclude_ids.len != 0 or req.exclusion_query_json.len != 0)) return error.UnsupportedPreparedFilter;
+    var native_constraints = if (prepared != null and !prepared.?.preparing) try prepared.?.read(alloc, entry.index, mapping_revision, req.filter_query_json) else try deriveNativeDenseConstraintsAlloc(alloc, constraint_req, executor, req.index_name orelse entry.config.name, true, chunk_backed);
     defer native_constraints.deinit(alloc);
     native_constraints.ordinal_hint.revision = mapping_revision;
+    if (prepared) |snapshot| {
+        if (snapshot.preparing) {
+            if (@as(*const anyopaque, entry.index) != snapshot.generation or !std.mem.eql(u8, snapshot.predicate, req.filter_query_json) or !native_constraints.positive_filter or native_constraints.filter_ids.len == 0 or entry.ordinal_vector_ids.revision() != mapping_revision) return error.UnstablePreparedFilter;
+            snapshot.value = try PassageFilter.copy(native_constraints, snapshot.arena);
+            return error.PassageFilterPrepared;
+        }
+    }
     var dense_residual = true;
     if (!chunk_backed and !multi_source_members) if (req.native_key_predicate) |predicate| if (predicate.select_dense) |select| {
         if (try select(predicate.ptr, alloc)) |selection| {

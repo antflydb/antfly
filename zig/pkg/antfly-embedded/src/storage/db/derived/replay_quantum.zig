@@ -32,3 +32,23 @@ test "interactive replay always grants a window and preserves smaller envelopes 
     try std.testing.expectEqual(full, quantum(full, 0, true, true).bytes);
     try std.testing.expectEqual(0, quantum(full, 0, true, true).windows);
 }
+
+// Pace only between successful publications. A foreground session never
+// vetoes the next window. A 1:4 run/yield ratio targets a fifth of wall
+// time per worker, with a hard ceiling on the delay under persistent demand.
+pub fn delayMs(work_ns: u64, foreground: bool, forced: bool, backlog: bool) u64 {
+    if (!foreground or forced or !backlog or work_ns == 0) return 0;
+    const ms = @import("std").time.ns_per_ms;
+    return @min(50, ((work_ns *| 4) +| (ms - 1)) / ms);
+}
+
+test "interactive scheduling makes progress under continuous pressure and drains without delay" {
+    const std = @import("std");
+    const ms = std.time.ns_per_ms;
+    try std.testing.expectEqual(4, delayMs(ms, true, false, true));
+    try std.testing.expectEqual(1, delayMs(1, true, false, true));
+    try std.testing.expectEqual(50, delayMs(std.math.maxInt(u64), true, false, true));
+    try std.testing.expectEqual(0, delayMs(ms, true, true, true));
+    try std.testing.expectEqual(0, delayMs(ms, false, false, true));
+    try std.testing.expectEqual(0, delayMs(ms, true, false, false));
+}
