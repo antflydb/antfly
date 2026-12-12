@@ -18,7 +18,10 @@ Raft replica rotation and the opt-in QuePaxa cluster backup and restore
 in one 44.25-second run. The first packaged run passed QuePaxa recovery
 and returned an intermittent internal-service error during the Raft
 recipient restart. The Raft scenario passed twice afterward on the same
-package. All 25 QuePaxa protocol tests passed.
+package. All 25 QuePaxa protocol tests, the QuePaxa shard split drill,
+and the stripped storage-owner build and tests passed. The QuePaxa
+online merge drill admitted the merge and timed out before source
+release.
 
 ## Implementation coverage
 
