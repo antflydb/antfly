@@ -3505,3 +3505,25 @@ by default.
 The respective Linux benchmark SHA-256 digests were
 `91b06e8be73d6cefa4081c4525230f11cb6bc8f361b71e3f56ac69c936abbfb7`
 and `0bf4ee142b642a8a13e49e88ec73d2d11f67de1ba5a0cbd4774736bc7071c0fe`.
+
+### Mixed incremental checkpoint at the shared budget
+
+The incremental suite also exercises one 65,536-row generation with
+49,152 singletons and 16,384 rows cycling through 64 hot values.
+The fixture sets a 256 MiB WAL admission threshold and checks that no
+checkpoint ran before timing. Production admission is unchanged.
+On the same VM, with standalone binary SHA-256
+`6aae4996242a49d052de14d8c2571563eeae592cd9b20e0179cd021fceb734d6`,
+all four trials reopened and verified every artifact.
+
+| Arm in run order | Seconds | Native bytes | Image bytes | Device reads | Redirects |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control | 5.738 | 209,203,712 | 8,144,424 | 0 | 0 |
+| Streaming | 3.818 | 209,203,712 | 8,669,224 | 0 | 16,320 |
+| Streaming | 4.507 | 209,203,712 | 8,669,224 | 8 | 16,320 |
+| Control | 2.922 | 209,203,712 | 8,144,424 | 0 | 0 |
+
+The eight lower-device reads totaled 32 KiB. Device counters are
+system-wide. These trials show no bulk reread of the native generation.
+Timing variation exceeds the difference between arms. This fixture
+uses a single builder without concurrent serving or memory pressure.
