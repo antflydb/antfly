@@ -454,6 +454,8 @@ successor roster. The process test verifies that the drained voter loses work
 authority, checks the sealed predecessor archive, and recovers the activated
 roster on a cold metadata majority. A cold data majority that includes the
 spare recovers the original write receipt and commits a new write.
+The outage variant kills one voter and exercises automatic failure detection
+before the same cold recovery checks.
 The hosted scenario uses the stripped metadata and data
 binaries with `--five-voter-data --quepaxa-data --data-binary zig-out/bin/antfly-data`.
 

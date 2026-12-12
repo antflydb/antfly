@@ -723,6 +723,8 @@ The fixture checks the retired voter's work authority and the sealed archive,
 then reopens a metadata majority and a data majority that includes the spare.
 The data majority must recover the exact original receipt, reject a changed
 payload under the same key, and serve a fresh write.
+Use `--five-voter-outage-replacement` to trigger the same handoff by killing
+the old data process and waiting for automatic failure detection.
 
 Use `--compacted-voter-replacement` to stage a fresh voter from an
 authenticated application snapshot with compacted history. The fixture checks

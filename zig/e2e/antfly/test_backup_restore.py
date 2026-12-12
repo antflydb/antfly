@@ -2875,10 +2875,9 @@ def _admit_metadata_transition(
             ):
                 observation_only = True
                 continue
-            assert (
-                response.status_code == 503
-                and outcome == "not-proposed-v1"
-                and not_admitted
+            assert response.status_code == 503 and (
+                outcome == "not-applied-v1"
+                or (outcome == "not-proposed-v1" and not_admitted)
             ), last
         sleep(min(0.1, max(0, deadline - clock())))
     raise AssertionError(f"metadata transition admission deadline exceeded: {last}")

@@ -2139,7 +2139,10 @@ def test_online_fk_merge_preserves_shadow_claims_and_retained_references(
 
 
 @pytest.mark.parametrize("lost_reply", [False, True])
-def test_merge_admission_observes_uncertain_submission_without_replaying(lost_reply):
+@pytest.mark.parametrize("first_outcome", ["not-proposed-v1", "not-applied-v1"])
+def test_merge_admission_observes_uncertain_submission_without_replaying(
+    lost_reply, first_outcome
+):
     attempts, observations = [], []
     now = [0.0]
 
@@ -2152,9 +2155,9 @@ def test_merge_admission_observes_uncertain_submission_without_replaying(lost_re
         result.status_code = 503
         result._content = b"metadata authority unavailable"
         result.headers["X-Antfly-Raft-Mutation-Outcome"] = (
-            "not-proposed-v1" if len(attempts) == 1 else "unknown-v1"
+            first_outcome if len(attempts) == 1 else "unknown-v1"
         )
-        if len(attempts) == 1:
+        if len(attempts) == 1 and first_outcome == "not-proposed-v1":
             result.headers["X-Antfly-Metadata-Mutation-Not-Admitted"] = "true"
         return result
 

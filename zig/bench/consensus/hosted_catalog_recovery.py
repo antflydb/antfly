@@ -2704,6 +2704,7 @@ def assert_initial_placement(
         assert status == 503, (status, body)
 
     def assert_five_voter_replacement(stores, placed):
+        live_drain = voter_replacement == "automatic"
         group = placed[0]["record"]["group_id"]
         predecessor = placed[0]["peer_node_ids"]
         retired = ids[-1]
@@ -2747,8 +2748,12 @@ def assert_initial_placement(
             raise AssertionError("replacement store failed to register")
 
         shutdown = f"/internal/v1/nodes/{retired}/shutdown"
-        status, body = request(cluster, node, "PUT", shutdown, {"type": "remove"})
-        assert status == 202, (status, body)
+        if live_drain:
+            status, body = request(cluster, node, "PUT", shutdown, {"type": "remove"})
+            assert status == 202, (status, body)
+        else:
+            processes[retired].kill()
+            processes[retired].wait(timeout=15)
         ready_query = {
             "quepaxa_successor_ready_cut": {
                 "group": group,
@@ -2757,6 +2762,7 @@ def assert_initial_placement(
             }
         }
         deadline = time.monotonic() + 90
+        drained = None
         while time.monotonic() < deadline:
             ready = catalog_call(cluster, node, ready_query)
             view, stores = snapshot()
@@ -2765,10 +2771,11 @@ def assert_initial_placement(
                 for intent in view["placement_intents"]
                 if intent["record"]["group_id"] == group
             ]
-            status, body = request(cluster, node, "GET", shutdown)
-            assert status == 200, (status, body)
-            drained = json.loads(body)
-            if ready is not None and drained["safe_to_terminate"]:
+            if live_drain:
+                status, body = request(cluster, node, "GET", shutdown)
+                assert status == 200, (status, body)
+                drained = json.loads(body)
+            if ready is not None and (drained is None or drained["safe_to_terminate"]):
                 assert {intent["record"]["local_node_id"] for intent in current} == set(
                     successor
                 ), current
@@ -2788,25 +2795,31 @@ def assert_initial_placement(
         assert [member["node_id"] for member in plan["predecessor"]] == predecessor
         assert [member["node_id"] for member in plan["successor"]] == successor
 
-        old_placement = next(
-            intent["record"]
-            for intent in placed
-            if intent["record"]["local_node_id"] == retired
-        )
-        status, body = json_request(
-            stores[retired]["api_url"]
-            + f"/internal/v1/groups/{group}/quepaxa/work-owner",
-            "POST",
-            {
-                "metadata_group": plan["metadata_group"],
-                "metadata_incarnation": plan["metadata_incarnation"],
-                "table_id": plan["table_id"],
-                "node": retired,
-                "placement_version": old_placement["metadata_version"],
-            },
-            headers={"X-Antfly-Trusted-Principal": service_token(cluster.credentials)},
-        )
-        assert status == 503 and body == b"shard work owner unavailable", (status, body)
+        if live_drain:
+            old_placement = next(
+                intent["record"]
+                for intent in placed
+                if intent["record"]["local_node_id"] == retired
+            )
+            status, body = json_request(
+                stores[retired]["api_url"]
+                + f"/internal/v1/groups/{group}/quepaxa/work-owner",
+                "POST",
+                {
+                    "metadata_group": plan["metadata_group"],
+                    "metadata_incarnation": plan["metadata_incarnation"],
+                    "table_id": plan["table_id"],
+                    "node": retired,
+                    "placement_version": old_placement["metadata_version"],
+                },
+                headers={
+                    "X-Antfly-Trusted-Principal": service_token(cluster.credentials)
+                },
+            )
+            assert status == 503 and body == b"shard work owner unavailable", (
+                status,
+                body,
+            )
 
         archive_path = f"{group}-1/archive.v1.json"
         deadline = time.monotonic() + 30
@@ -4391,7 +4404,7 @@ def assert_initial_placement(
                             ):
                                 time.sleep(0.2)
                                 continue
-                            if voter_replacement == "automatic":
+                            if voter_replacement in ("automatic", "outage"):
                                 assert_five_voter_replacement(stores, intents)
                             else:
                                 assert_five_voter_data(stores, shard)
@@ -5787,6 +5800,13 @@ if __name__ == "__main__":
         help="Drain and replace a five-voter QuePaxa replica, then reopen a cold successor majority",
     )
     qualification.add_argument(
+        "--five-voter-outage-replacement",
+        dest="voter_replacement",
+        action="store_const",
+        const="five-outage",
+        help="Automatically replace a failed five-voter QuePaxa replica",
+    )
+    qualification.add_argument(
         "--cross-shard-voter-replacement",
         dest="voter_replacement",
         action="store_const",
@@ -6053,6 +6073,7 @@ if __name__ == "__main__":
             )
             raise SystemExit(0)
         if args.mixed_rows or matching_backend_scenario:
+            five_voter_modes = {"five-live": "automatic", "five-outage": "outage"}
             exercise_placed(
                 args.binary.resolve(),
                 Path(root),
@@ -6074,12 +6095,10 @@ if __name__ == "__main__":
                 read_concurrency=args.mixed_read_concurrency,
                 read_voters=args.mixed_read_voters,
                 voter_rejoin=args.voter_rejoin,
-                voter_replacement=(
-                    "automatic"
-                    if args.voter_replacement == "five-live"
-                    else args.voter_replacement
+                voter_replacement=five_voter_modes.get(
+                    args.voter_replacement, args.voter_replacement
                 ),
-                data_voters=5 if args.voter_replacement == "five-live" else 3,
+                data_voters=5 if args.voter_replacement in five_voter_modes else 3,
             )
             if args.voter_replacement:
                 print(
