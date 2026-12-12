@@ -45,6 +45,20 @@ With `ANTFLY_QUEPAXA_WAL_KEYRING` enabled, the package passed QuePaxa
 online merge, automatic shard split, and backup and restore in 44.10 seconds.
 [QuePaxa recovery test](e2e/antfly/test_backup_restore.py)
 
+After merging `490ca80237`, the stripped macOS arm64 CLI `15f696b1dd09`
+passed QuePaxa cold recovery, online merge, shard split, and backup and
+restore with both keyring settings enabled in 54.95 seconds. The cold
+recovery removed one projection, verified that startup left it absent,
+restored it, then rewrapped its key. The voter rejected the previous
+wrapping key and rejoined with the replacement. QuePaxa backup and restore
+with keyrings disabled and encrypted Raft rotation passed on the same CLI
+in 51.84 seconds. The follow-up stripped CLI `fa6914b88926` passed the
+catalog rewrap case again and gave co-located agent replay the catalog's
+thread stack budget. The unencrypted control and encrypted agent deployment
+both recovered an acknowledged job across quorum loss and worker handoff.
+The encrypted drill authenticated all three agent projection envelopes.
+[Catalog recovery](e2e/antfly/test_backup_restore.py) · [Agent recovery drill](bench/consensus/hosted_agent_recovery.py)
+
 ## Implementation coverage
 
 | Scope | Evidence on the implementation branch | Qualification still needed |
