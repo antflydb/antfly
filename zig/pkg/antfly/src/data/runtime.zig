@@ -7140,10 +7140,7 @@ pub const DataServer = struct {
         owner_source.runtime_status_change_hook = self.localChangeHook();
         _ = owner_source.withNativeMigrationPolicy(self.provisioned_storage.denseNativeMigrationPolicySource());
         _ = owner_source.withGroupVisibleRootGeneration(self.provisioned_storage.groupVisibleRootGenerationSource());
-        var transaction_recovery = self.write_source.transactionRecoverySource();
-        if (self.quepaxa_shards != null) transaction_recovery.scope_port = .{ .ptr = self, .open = QuePaxaRecoveryScope.open };
-        _ = owner_source.withTransactionRecoverySource(transaction_recovery);
-        owner_source.completion_recovery = self.completionRecoveryScheduler();
+        self.configureKernelTransactionRecovery(owner_source);
         _ = owner_source.withRestoreDescriptorRecovery(.{ .ptr = self, .recover_fn = recoverRestoreDescriptor });
         _ = owner_source.withRemoteContent(self.api_server_cfg.remote_content);
         _ = owner_source.withCoordinatedTtl(.{ .ptr = self, .expire_fn = expireRelationalRows });
@@ -9780,6 +9777,14 @@ pub const DataServer = struct {
         };
     }
 
+    pub fn configureKernelTransactionRecovery(self: *DataServer, owner_source: *antfly.public_api.ProvisionedKernelOwnerSource) void {
+        var source = self.write_source.transactionRecoverySource();
+        if (self.quepaxa_shards != null)
+            source.scope_port = .{ .ptr = self, .open = QuePaxaRecoveryScope.open, .may_schedule = QuePaxaRecoveryScope.maySchedule };
+        _ = owner_source.withTransactionRecoverySource(source);
+        owner_source.completion_recovery = self.completionRecoveryScheduler();
+    }
+
     const QuePaxaRecoveryScope = struct {
         const recovery = @import("../api/transaction_recovery_source.zig");
         const txn = antfly.public_api.distributed_txn;
@@ -9792,6 +9797,20 @@ pub const DataServer = struct {
         table: []const u8,
         token: ?WorkToken,
         deadline_ns: u64,
+
+        fn maySchedule(ptr: *anyopaque, participant: []const u8) bool {
+            const server: *DataServer = @ptrCast(@alignCast(ptr));
+            if (server.background_jobs_shutdown.load(.acquire)) return false;
+            const owner = txn.parseParticipantRef(participant) orelse return false;
+            const host = server.quepaxa_shards orelse return false;
+            // Native maintenance may be holding a DB lease. Inspect only
+            // local routing here and leave all quorum work to the job.
+            return switch (host.route(owner.group_id)) {
+                .raft => server.write_source.storageOwnerOwnsTransactionRecovery(participant),
+                .unavailable => false,
+                .mounted => owner.restore_staging_scope == null,
+            };
+        }
 
         fn open(ptr: *anyopaque, group: u64, participant: []const u8) anyerror!?*recovery.Source.Scope {
             const server: *DataServer = @ptrCast(@alignCast(ptr));

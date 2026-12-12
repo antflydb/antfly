@@ -2188,10 +2188,14 @@ const QuePaxaWorkHandoff = struct {
         runtime_value: backend.BackendRuntime,
         original_lane: backend.DurableJobLane,
         server: runtime.DataServer,
+        io: std.Io,
+        pending_mutex: std.Io.Mutex = .init,
         pending: ?backend.Job = null,
 
         fn init(self: *Dispatcher, io: std.Io, voter: *Voter, catalog: CatalogSource) !void {
             self.* = undefined;
+            self.io = io;
+            self.pending_mutex = .init;
             self.pending = null;
             self.runtime_value = try backend.BackendRuntime.init(a, .{ .backend = .manual, .borrowed_io = .{ .general = io } });
             self.original_lane = self.runtime_value.durable_jobs;
@@ -2202,7 +2206,7 @@ const QuePaxaWorkHandoff = struct {
                 .quepaxa_shards = voter.host,
                 .provisioned_storage = app.public_api.ProvisionedGroupStorage.init(a),
                 .read_source = app.public_api.ProvisionedTableReadSource.init(voter.root, catalog, voter.table_host.readSafetyBarrier()),
-                .write_source = app.public_api.ProvisionedTableWriteSource.init(voter.root, catalog),
+                .write_source = app.public_api.ProvisionedTableWriteSource.initWithBackendRuntime(voter.root, catalog, &self.runtime_value),
                 .status_source = undefined,
                 .api_server_cfg = .{},
                 .query_async_limit = .nothing,
@@ -2225,23 +2229,42 @@ const QuePaxaWorkHandoff = struct {
 
         fn enqueue(ptr: *anyopaque, job: backend.Job) !void {
             const self: *Dispatcher = @ptrCast(@alignCast(ptr));
+            self.pending_mutex.lockUncancelable(self.io);
+            defer self.pending_mutex.unlock(self.io);
             if (self.pending != null) return error.ConcurrencyUnavailable;
             self.pending = job;
         }
 
         fn drain(ptr: *anyopaque, _: u64) void {
             const self: *Dispatcher = @ptrCast(@alignCast(ptr));
-            if (self.pending) |job| job.deinit(job.ptr);
-            self.pending = null;
+            if (self.takeJob()) |job| job.deinit(job.ptr);
         }
 
         fn poll(_: *anyopaque, _: usize) !usize {
             return 0;
         }
 
-        fn run(self: *Dispatcher) !void {
-            const job = self.pending orelse return error.MissingPublicationJob;
+        fn takeJob(self: *Dispatcher) ?backend.Job {
+            self.pending_mutex.lockUncancelable(self.io);
+            defer self.pending_mutex.unlock(self.io);
+            const job = self.pending;
             self.pending = null;
+            return job;
+        }
+
+        fn run(self: *Dispatcher) !void {
+            try runJob(self.takeJob() orelse return error.MissingPublicationJob);
+        }
+
+        fn runDiscoveredJob(self: *Dispatcher, deadline: std.Io.Timestamp) !void {
+            while (std.Io.Clock.now(.awake, self.io).nanoseconds < deadline.nanoseconds) {
+                if (self.takeJob()) |job| return runJob(job);
+                try self.io.sleep(.fromMilliseconds(10), .awake);
+            }
+            return error.MissingDiscoveredRecoveryJob;
+        }
+
+        fn runJob(job: backend.Job) !void {
             defer job.deinit(job.ptr);
             try job.run(job.ptr);
         }
@@ -3027,8 +3050,25 @@ const QuePaxaWorkHandoff = struct {
         const unpublished = try survivor.server.historyPublicationPort().read(a, fences[0], binding.table, publication, .{});
         try std.testing.expect(unpublished.publication == null);
 
-        const replacement = try voters[1].table_host.claimWork(group, work.generation, .none);
+        const kernel = voters[1].bound.owner;
+        _ = kernel.retireAll();
+        survivor.server.configureKernelTransactionRecovery(kernel);
+        defer {
+            survivor.server.background_jobs_shutdown.store(true, .release);
+            kernel.quiesce(io) catch unreachable;
+        }
+        // Open the surviving storage owner with the production recovery
+        // callbacks. Its own maintenance scan must discover the retained row.
+        try voters[1].expectRowInGroup(io, group, keys[0], "{\"side\":1}");
+        const deadline = std.Io.Clock.now(.awake, io).addDuration(.fromMilliseconds(20_000));
+        const coordinator_result = recovered: while (true) {
+            try survivor.runDiscoveredJob(deadline);
+            const result = try survivor.server.historyPublicationPort().read(a, fences[0], binding.table, publication, .{});
+            if (result.publication != null) break :recovered result;
+        } else unreachable;
+        const replacement = try voters[1].table_host.acquireWork(group, .none);
         try std.testing.expect(replacement.generation > work.generation);
+
         const scheduler = survivor.server.completionRecoveryScheduler();
         const job: recovery_wire.Request = .{
             .owner = owner,
@@ -3038,10 +3078,6 @@ const QuePaxaWorkHandoff = struct {
             .resolution_timestamp_ns = 2000,
             .collect_ordinary = true,
         };
-        try scheduler.enqueue(job);
-        try survivor.run();
-
-        const coordinator_result = try survivor.server.historyPublicationPort().read(a, fences[0], binding.table, publication, .{});
         const certificate = coordinator_result.publication orelse return error.MissingCompletionPublication;
         var follower_publication = publication;
         follower_publication.owner = follower;

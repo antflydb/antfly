@@ -760,7 +760,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         const WorkProbe = struct {
             const interval_ns = 250 * std.time.ns_per_ms;
             const grace_ns = 2 * std.time.ns_per_s;
-            const max_gap_ns = 5 * std.time.ns_per_s;
+            // Transaction recovery scans every five seconds. Allow for
+            // scheduler jitter and a delayed scan between owner probes.
+            const max_gap_ns = 15 * std.time.ns_per_s;
 
             owner: WorkToken,
             checked_ns: i128,

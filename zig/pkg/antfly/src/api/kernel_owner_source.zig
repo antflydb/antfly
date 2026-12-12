@@ -6218,6 +6218,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         owner_participant: abi.BorrowedBytes,
     ) callconv(.c) u8 {
         const source: *const transaction_recovery_source.Source = @ptrCast(@alignCast(ptr orelse return 0));
+        if (source.scope_port) |port|
+            return @intFromBool(port.may_schedule(port.ptr, owner_participant.slice()));
         return @intFromBool(source.owns(owner_participant.slice()));
     }
 
@@ -6293,24 +6295,27 @@ pub const ProvisionedKernelOwnerSource = struct {
         const source = if (self.transaction_recovery_source) |*value| value else return .{};
         const options = source.options();
         if (!options.enabled) return .{};
+        // A scoped resolver is installed for distributed owners, including
+        // those opened before the write source has a Raft batcher.
+        const replicated = options.replicated_metadata or source.scope_port != null;
         return .{
             .enabled = 1,
-            .lease_owned = @intFromBool(options.lease_owned),
-            .replicated_metadata = @intFromBool(options.replicated_metadata),
+            .lease_owned = @intFromBool(options.lease_owned and !replicated),
+            .replicated_metadata = @intFromBool(replicated),
             .interval_ms = options.interval_ms,
             .cutoff_ns = options.cutoff_ns,
             .callback_ctx = source,
             .completion_ctx = self,
-            .open_scope_fn = if (source.scope_port != null and options.replicated_metadata) openTransactionRecoveryScope else null,
-            .close_scope_fn = if (source.scope_port != null and options.replicated_metadata) closeTransactionRecoveryScope else null,
+            .open_scope_fn = if (source.scope_port != null) openTransactionRecoveryScope else null,
+            .close_scope_fn = if (source.scope_port != null) closeTransactionRecoveryScope else null,
             .owner_id = .fromSlice(options.owner_id),
             .resolve_participant_fn = transactionRecoveryResolve,
             .resolve_external_participant_fn = transactionRecoveryResolveExternal,
-            .owns_recovery_fn = if (options.replicated_metadata) transactionRecoveryOwns else null,
-            .acknowledge_participant_fn = if (options.replicated_metadata) transactionRecoveryAcknowledge else null,
-            .acknowledge_participants_fn = if (options.replicated_metadata) transactionRecoveryAcknowledgeMany else null,
-            .cleanup_transaction_fn = if (options.replicated_metadata) transactionRecoveryCleanup else null,
-            .enqueue_completion_fn = if (options.replicated_metadata and self.completion_recovery != null) enqueueCompletionRecovery else null,
+            .owns_recovery_fn = if (replicated) transactionRecoveryOwns else null,
+            .acknowledge_participant_fn = if (replicated) transactionRecoveryAcknowledge else null,
+            .acknowledge_participants_fn = if (replicated) transactionRecoveryAcknowledgeMany else null,
+            .cleanup_transaction_fn = if (replicated) transactionRecoveryCleanup else null,
+            .enqueue_completion_fn = if (replicated and self.completion_recovery != null) enqueueCompletionRecovery else null,
         };
     }
 
