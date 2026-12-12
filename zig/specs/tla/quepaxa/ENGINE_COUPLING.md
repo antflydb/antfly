@@ -34,6 +34,18 @@ model is changed.
 | `metadata/AntflyNodeDrainLifecycle` | `LeaderChange` drops in-flight proposals | no: apply-time checks in one ordered log | `quepaxa_catalog_http.zig` node lifecycle, linearizable admin reads | a |
 | `storage/db/*`, `AntflyLsmLifecycle`, `serverless/*`, `storage/hot_standby/*` | none (local storage, DB lease epoch, object-store CAS, Kubernetes Lease) | no | `data/quepaxa_recovery.zig` drives the same transaction recovery | a |
 
+## Raft's own ownership fence
+
+Raft orders the log by term, but a proposal carries no expected term, and
+`pkg/antfly/src/raft/leader_runtime.zig` tracks leadership as a boolean per
+group. A node that loses and regains leadership between polls emits no
+event, and work it prepared before can still be appended. In seam terms,
+Raft provides `Fence = "leader"`, not `"generation"`
+(`ReplicatedGroupBadLeadRaftLeaderCheckOnly`). Models above Raft get single
+ownership from apply-time checks such as split and merge attempt epochs.
+A class b model moved onto the seam should name the apply-time check it
+relies on, not "the leader".
+
 ## What each class b–d change would be
 
 - **AntflyShardSplit**: rename the metadata leader to the catalog WorkToken

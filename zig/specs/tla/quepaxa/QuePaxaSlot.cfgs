@@ -5,7 +5,7 @@
 \* an auxiliary invariant.
 
 ==== positive tier=fast
-\* One round, two proposers, backup priorities all equal (ties broken by author).
+\* One round, two proposers offered different values, backup priorities all equal.
 
 SPECIFICATION Spec
 
@@ -17,7 +17,8 @@ CONSTANTS
     MaxRound = 1
     MaxCrashes = 0
     Crashable = {0}
-    HeldSteps = {4}
+    HeldSteps = {}
+    SameInput = FALSE
     BuggyForgetBinding = FALSE
     BuggyFastAny = FALSE
     BuggyNoCarry = FALSE
@@ -33,10 +34,48 @@ INVARIANTS
     Validity
     OneFastValue
     DecisionLocks
-    RecorderMonotone
+    RecorderAggregateCoversFirst
+
+PROPERTIES
+    RecorderProgress
+
+==== same-input tier=fast
+\* Both proposers offered value 1: Validity rules out deciding the empty proposal's 0.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Recorders = {r1, r2, r3}
+    Proposers = {0, 1}
+    Values = {0, 1}
+    High = 2
+    MaxRound = 1
+    MaxCrashes = 0
+    Crashable = {0}
+    HeldSteps = {}
+    SameInput = TRUE
+    BuggyForgetBinding = FALSE
+    BuggyFastAny = FALSE
+    BuggyNoCarry = FALSE
+    BuggySingleQuorum = FALSE
+    BuggyKeepPreviousOnSkip = FALSE
+    BuggyIgnoreSubmitted = FALSE
+
+SYMMETRY RecorderSymmetry
+
+INVARIANTS
+    TypeOK
+    Agreement
+    Validity
+    OneFastValue
+    DecisionLocks
+    RecorderAggregateCoversFirst
+
+PROPERTIES
+    RecorderProgress
 
 ==== heavy-priorities tier=heavy
-\* One round with two backup priority levels: every relative order and tie.
+\* One round with two backup priority levels (414,398 states).
 
 SPECIFICATION Spec
 
@@ -48,7 +87,8 @@ CONSTANTS
     MaxRound = 1
     MaxCrashes = 0
     Crashable = {0}
-    HeldSteps = {4}
+    HeldSteps = {}
+    SameInput = FALSE
     BuggyForgetBinding = FALSE
     BuggyFastAny = FALSE
     BuggyNoCarry = FALSE
@@ -64,10 +104,13 @@ INVARIANTS
     Validity
     OneFastValue
     DecisionLocks
-    RecorderMonotone
+    RecorderAggregateCoversFirst
+
+PROPERTIES
+    RecorderProgress
 
 ==== heavy-rounds tier=heavy
-\* Two rounds: leaderless round 2 after round 1 fails to decide.
+\* Two rounds: leaderless round 2 after round 1 fails to decide (786,525 states).
 
 SPECIFICATION Spec
 
@@ -79,7 +122,8 @@ CONSTANTS
     MaxRound = 2
     MaxCrashes = 0
     Crashable = {0}
-    HeldSteps = {4}
+    HeldSteps = {}
+    SameInput = FALSE
     BuggyForgetBinding = FALSE
     BuggyFastAny = FALSE
     BuggyNoCarry = FALSE
@@ -95,10 +139,13 @@ INVARIANTS
     Validity
     OneFastValue
     DecisionLocks
-    RecorderMonotone
+    RecorderAggregateCoversFirst
 
-==== heavy-crash tier=heavy
-\* One restart of either proposer, with step-4 replies held across it.
+PROPERTIES
+    RecorderProgress
+
+==== heavy-crash-preferred tier=heavy
+\* One restart of the preferred proposer, including after it decided.
 
 SPECIFICATION Spec
 
@@ -109,8 +156,9 @@ CONSTANTS
     High = 2
     MaxRound = 1
     MaxCrashes = 1
-    Crashable = {0, 1}
-    HeldSteps = {4}
+    Crashable = {0}
+    HeldSteps = {}
+    SameInput = FALSE
     BuggyForgetBinding = FALSE
     BuggyFastAny = FALSE
     BuggyNoCarry = FALSE
@@ -126,7 +174,117 @@ INVARIANTS
     Validity
     OneFastValue
     DecisionLocks
-    RecorderMonotone
+    RecorderAggregateCoversFirst
+
+PROPERTIES
+    RecorderProgress
+
+==== heavy-crash-backup tier=heavy
+\* One restart of the backup with any value, including after it decided.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Recorders = {r1, r2, r3}
+    Proposers = {0, 1}
+    Values = {0, 1}
+    High = 2
+    MaxRound = 1
+    MaxCrashes = 1
+    Crashable = {1}
+    HeldSteps = {}
+    SameInput = FALSE
+    BuggyForgetBinding = FALSE
+    BuggyFastAny = FALSE
+    BuggyNoCarry = FALSE
+    BuggySingleQuorum = FALSE
+    BuggyKeepPreviousOnSkip = FALSE
+    BuggyIgnoreSubmitted = FALSE
+
+SYMMETRY RecorderSymmetry
+
+INVARIANTS
+    TypeOK
+    Agreement
+    Validity
+    OneFastValue
+    DecisionLocks
+    RecorderAggregateCoversFirst
+
+PROPERTIES
+    RecorderProgress
+
+==== held-replies tier=manual
+\* Replies to step-4 requests held across one preferred restart. Did not finish
+\* in 15 minutes (over 15M states); run with a larger heap and time budget.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Recorders = {r1, r2, r3}
+    Proposers = {0, 1}
+    Values = {0, 1}
+    High = 2
+    MaxRound = 1
+    MaxCrashes = 1
+    Crashable = {0}
+    HeldSteps = {4}
+    SameInput = FALSE
+    BuggyForgetBinding = FALSE
+    BuggyFastAny = FALSE
+    BuggyNoCarry = FALSE
+    BuggySingleQuorum = FALSE
+    BuggyKeepPreviousOnSkip = FALSE
+    BuggyIgnoreSubmitted = FALSE
+
+SYMMETRY RecorderSymmetry
+
+INVARIANTS
+    TypeOK
+    Agreement
+    Validity
+    OneFastValue
+    DecisionLocks
+    RecorderAggregateCoversFirst
+
+PROPERTIES
+    RecorderProgress
+
+==== priorities-rounds tier=manual
+\* Two rounds with two backup priority levels: the bounds at which
+\* BadKeepPreviousOnSkip fails. Did not finish in 15 minutes (over 20M states).
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Recorders = {r1, r2, r3}
+    Proposers = {0, 1}
+    Values = {0, 1}
+    High = 3
+    MaxRound = 2
+    MaxCrashes = 0
+    Crashable = {0}
+    HeldSteps = {}
+    SameInput = FALSE
+    BuggyForgetBinding = FALSE
+    BuggyFastAny = FALSE
+    BuggyNoCarry = FALSE
+    BuggySingleQuorum = FALSE
+    BuggyKeepPreviousOnSkip = FALSE
+    BuggyIgnoreSubmitted = FALSE
+
+SYMMETRY RecorderSymmetry
+
+INVARIANTS
+    TypeOK
+    Agreement
+    Validity
+    OneFastValue
+    DecisionLocks
+    RecorderAggregateCoversFirst
+
+PROPERTIES
+    RecorderProgress
 
 ==== BadFastAny expect=Agreement
 \* Fast decision on one high reply: the backup can win the other majority.
@@ -141,7 +299,8 @@ CONSTANTS
     MaxRound = 1
     MaxCrashes = 0
     Crashable = {0}
-    HeldSteps = {4}
+    HeldSteps = {}
+    SameInput = FALSE
     BuggyForgetBinding = FALSE
     BuggyFastAny = TRUE
     BuggyNoCarry = FALSE
@@ -167,7 +326,8 @@ CONSTANTS
     MaxRound = 1
     MaxCrashes = 0
     Crashable = {0}
-    HeldSteps = {4}
+    HeldSteps = {}
+    SameInput = FALSE
     BuggyForgetBinding = FALSE
     BuggyFastAny = FALSE
     BuggyNoCarry = FALSE
@@ -193,7 +353,8 @@ CONSTANTS
     MaxRound = 1
     MaxCrashes = 1
     Crashable = {0}
-    HeldSteps = {4}
+    HeldSteps = {}
+    SameInput = FALSE
     BuggyForgetBinding = TRUE
     BuggyFastAny = FALSE
     BuggyNoCarry = FALSE
@@ -219,7 +380,8 @@ CONSTANTS
     MaxRound = 2
     MaxCrashes = 0
     Crashable = {0}
-    HeldSteps = {4}
+    HeldSteps = {}
+    SameInput = FALSE
     BuggyForgetBinding = FALSE
     BuggyFastAny = FALSE
     BuggyNoCarry = TRUE
@@ -232,24 +394,59 @@ SYMMETRY RecorderSymmetry
 INVARIANTS
     Agreement
 
-==== keep-previous-on-skip tier=manual
-\* Not a mutant: Algorithm 3 resets the prior-step aggregate when a recorder
-\* skips steps, and this checks that agreement survives without the reset at
-\* these bounds (786,525 states, about 30 s). A 10-minute random simulation
-\* with three proposers, three rounds and High = 3 (about 100,000 traces)
-\* also found no violation. If this ever fails, the reset is load-bearing.
+==== skip-witness tier=fast spec=QuePaxaSlotSkipWitness
+\* The BadKeepPreviousOnSkip schedule against the real Recorder.after: it runs
+\* to its end and both proposers decide value 1.
 
-SPECIFICATION Spec
+SPECIFICATION WitnessFairSpec
 
 CONSTANTS
-    Recorders = {r1, r2, r3}
+    a = a
+    b = b
+    c = c
+    Recorders = {a, b, c}
     Proposers = {0, 1}
     Values = {0, 1}
-    High = 2
+    High = 3
     MaxRound = 2
     MaxCrashes = 0
     Crashable = {0}
-    HeldSteps = {4}
+    HeldSteps = {}
+    SameInput = FALSE
+    BuggyForgetBinding = FALSE
+    BuggyFastAny = FALSE
+    BuggyNoCarry = FALSE
+    BuggySingleQuorum = FALSE
+    BuggyKeepPreviousOnSkip = FALSE
+    BuggyIgnoreSubmitted = FALSE
+
+INVARIANTS
+    Agreement
+
+PROPERTIES
+    ScriptCompletes
+
+==== BadKeepPreviousOnSkip spec=QuePaxaSlotSkipWitness expect=Agreement
+\* A recorder jumping from step 4 to 7 reports its stale step-4 aggregate as
+\* previous, so the preferred proposer adopts H and decides 0 after the backup
+\* decided 1 (schedule in QuePaxaSlotSkipWitness; found by the omp critic).
+\* Exhaustive search at these bounds is the manual priorities-rounds section.
+
+SPECIFICATION WitnessSpec
+
+CONSTANTS
+    a = a
+    b = b
+    c = c
+    Recorders = {a, b, c}
+    Proposers = {0, 1}
+    Values = {0, 1}
+    High = 3
+    MaxRound = 2
+    MaxCrashes = 0
+    Crashable = {0}
+    HeldSteps = {}
+    SameInput = FALSE
     BuggyForgetBinding = FALSE
     BuggyFastAny = FALSE
     BuggyNoCarry = FALSE
@@ -257,15 +454,8 @@ CONSTANTS
     BuggyKeepPreviousOnSkip = TRUE
     BuggyIgnoreSubmitted = FALSE
 
-SYMMETRY RecorderSymmetry
-
 INVARIANTS
-    TypeOK
     Agreement
-    Validity
-    OneFastValue
-    DecisionLocks
-    RecorderMonotone
 
 ==== BadIgnoreSubmitted tier=heavy expect=Agreement
 \* A pre-crash request delivered after the backup restarts with a new value is
@@ -282,6 +472,7 @@ CONSTANTS
     MaxCrashes = 1
     Crashable = {1}
     HeldSteps = {}
+    SameInput = FALSE
     BuggyForgetBinding = FALSE
     BuggyFastAny = FALSE
     BuggyNoCarry = FALSE

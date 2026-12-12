@@ -27,26 +27,33 @@
       nondeterministically. A reply sent before a proposer crash and counted
       after its restart has no such reduction, so Deliver may keep the reply
       in `inflight` while a crash remains in the budget, for requests whose
-      step is in HeldSteps. Held replies multiply the state space, so the
-      positive crash sections hold only step-4 replies: a restarted
-      incarnation starts at step 4, where it re-sends an identical request
-      most easily (the preferred voter's bound value at priority High). A
-      pre-crash request that is delivered only after the restart needs no
-      held reply: Exchange counts it against the new incarnation, which is
-      the case Proposer.receive's `submitted` comparison rejects
-      (BadIgnoreSubmitted).
+      step is in HeldSteps. HeldSteps limits coverage; it is not a sound
+      reduction. A restarted incarnation can catch up to a later step with
+      the same proposal and accept a held reply recorded there, and a reply
+      to a request delivered after the last restart can also wait. Held
+      replies multiply the state space, so only the manual `held-replies`
+      section holds any. A pre-crash request delivered only after the
+      restart needs no held reply: Exchange counts it against the new
+      incarnation, which is the case Proposer.receive's `submitted`
+      comparison rejects (BadIgnoreSubmitted).
     - Priorities come from 1..High-1 for backups and High for the preferred
       voter's step-4 request, as in Proposer.request. Ties between backups
-      are broken by author and then value, as in Proposal.best.
+      are broken by author and then value, as in Proposal.best. High = 2
+      makes every backup draw equal; High = 3 gives two levels, which is the
+      least that exposes BadKeepPreviousOnSkip; three distinct draws need
+      High = 4.
+    - Proposer i is first offered value i % 2, or 1 when SameInput holds.
+      This is not a symmetry reduction: with more than two proposers, or
+      after restarts, which proposers share a value matters.
+    - Proposer.decide is volatile until ReplicaLog.receive persists the
+      decision, so a proposer may restart after deciding; `decisions` keeps
+      every value it returned.
     - Liveness is probabilistic in QuePaxa (each leaderless round decides
       with probability >= 1/2 against a content-oblivious scheduler), so it
       is not checked here.
 
-  Buggy* constants each remove one mechanism from the Zig code. Every one but
-  BuggyKeepPreviousOnSkip has a Bad* section in QuePaxaSlot.cfgs that must
-  produce two decided values. Removing Algorithm 3's prior-aggregate reset
-  produced no violation at any bound tried, so that variant is a manual
-  section that is expected to pass.
+  Buggy* constants each remove one mechanism from the Zig code, and each has
+  a Bad* section in QuePaxaSlot.cfgs that must produce two decided values.
 *)
 EXTENDS Naturals, FiniteSets, TLC
 
@@ -59,6 +66,7 @@ CONSTANTS
     MaxCrashes,     \* proposer restarts across the whole run
     Crashable,      \* proposers that may crash and restart
     HeldSteps,      \* steps whose replies the network may hold across a restart
+    SameInput,      \* every proposer is first offered value 1 (checks Validity)
     BuggyForgetBinding,       \* restarted preferred proposer offers a new value
     BuggyFastAny,             \* fast path on any high reply, not all of a quorum
     BuggyNoCarry,             \* phase 3 keeps its own proposal, not best previous
@@ -66,7 +74,7 @@ CONSTANTS
     BuggyKeepPreviousOnSkip,  \* a recorder skipping steps keeps its old aggregate
     BuggyIgnoreSubmitted      \* count a reply without matching what this incarnation sent
 
-ASSUME /\ Recorders # {} /\ 0 \in Proposers /\ Proposers \subseteq Nat
+ASSUME /\ SameInput \in BOOLEAN /\ Recorders # {} /\ 0 \in Proposers /\ Proposers \subseteq Nat
        /\ Values \subseteq Nat /\ {0, 1} \subseteq Values
        /\ High \in Nat /\ High >= 2 /\ MaxRound \in Nat \ {0} /\ MaxCrashes \in Nat
        /\ Crashable \subseteq Proposers
@@ -127,9 +135,9 @@ Start(i, v, pv) ==
        /\ prop' = [prop EXCEPT ![i] = Entering(FirstStep, proposal, pv)]
        /\ sent' = sent \cup Requests(i, FirstStep, proposal, pv)
 
-(* Proposer i is offered value i % 2, so with two proposers the values
-   conflict from the start; restarts may offer any value. *)
-InitialValue(i) == i % 2
+(* With two proposers the first values conflict unless SameInput holds;
+   restarts may offer any value. *)
+InitialValue(i) == IF SameInput THEN 1 ELSE i % 2
 
 Init ==
     /\ rec = [j \in Recorders |-> EmptyRecorder]
@@ -163,7 +171,7 @@ Deliver(req, keep) ==
     IN /\ rec' = [rec EXCEPT ![req.to] = r]
        /\ IF keep
           THEN /\ crashes < MaxCrashes /\ req.from \in Crashable
-               /\ req.step \in HeldSteps /\ ~prop[req.from].decided
+               /\ req.step \in HeldSteps
                /\ inflight' = inflight \cup {ReplyFor(r, req)}
           ELSE /\ r # rec[req.to]
                /\ UNCHANGED inflight
@@ -239,11 +247,10 @@ Receive(rep, tie) ==
 
 (* Proposer.init after a crash. The preferred voter's store.bind returns the
    value bound before its first send; any other proposer may now be offered
-   a different client value. A proposer that returned a decision has
-   persisted it and does not restart into the slot. *)
+   a different client value. A proposer may also restart after returning a
+   decision, before ReplicaLog.receive persisted it. *)
 Restart(i, v, pv) ==
     /\ crashes < MaxCrashes /\ i \in Crashable
-    /\ ~prop[i].decided
     /\ (i = Preferred /\ ~BuggyForgetBinding) => v = bound
     /\ Start(i, v, pv)
     /\ inputs' = inputs \cup {v}
@@ -273,7 +280,9 @@ TypeOK ==
 (* Consensus agreement: every decision any proposer returns has one value. *)
 Agreement == \A d1, d2 \in decisions : d1.val = d2.val
 
-(* Validity: a decided value was offered to some proposer. *)
+(* Validity: a decided value was offered to some proposer. Meaningful only
+   when some value is not offered, as in the same-input section: the empty
+   proposal carries value 0. *)
 Validity == \A d \in decisions : d.val \in inputs
 
 (* The preferred voter never sends two values at step 4. This is what the
@@ -295,9 +304,20 @@ DecisionLocks ==
         req.step >= LockFrom(d.step) => req.proposal.val = d.val
 
 (* A recorder's aggregate for its step dominates the first value it saw. *)
-RecorderMonotone == \A j \in Recorders : Best(rec[j].current, rec[j].first) = rec[j].current
+RecorderAggregateCoversFirst == \A j \in Recorders : Best(rec[j].current, rec[j].first) = rec[j].current
 
-Safety == TypeOK /\ Agreement /\ Validity /\ DecisionLocks /\ RecorderMonotone
+(* Recorder.after never moves a recorder back: its step does not decrease,
+   and within one step first and previous are fixed and the aggregate only
+   grows. *)
+RecorderProgress ==
+    [][\A j \in Recorders :
+         /\ rec'[j].step >= rec[j].step
+         /\ rec'[j].step = rec[j].step =>
+               /\ rec'[j].first = rec[j].first
+               /\ rec'[j].previous = rec[j].previous
+               /\ Best(rec[j].current, rec'[j].current) = rec'[j].current]_rec
+
+Safety == TypeOK /\ Agreement /\ Validity /\ OneFastValue /\ DecisionLocks /\ RecorderAggregateCoversFirst
 
 =============================================================================
 \* Copyright 2026 Antfly, Inc.

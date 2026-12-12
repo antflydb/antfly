@@ -4,9 +4,9 @@
   so that models above consensus do not name Raft or QuePaxa.
 
   An engine provides an agreed, totally ordered log of decided entries.
-  Agreement itself is a premise here; etcdraft.tla proves it for Raft and
-  quepaxa/QuePaxaSlot.tla for one QuePaxa slot. On top of the log the host
-  needs three things:
+  Agreement itself is a premise here; etcdraft.tla and quepaxa/QuePaxaSlot.tla
+  bounded-check it for Raft and for one QuePaxa slot. On top of the log the
+  host needs three things:
 
     1. Ownership. Background work (reconciliation, splits, merges, repairs,
        jobs) runs under exactly one owner at a time. An owner is defined by
@@ -20,42 +20,58 @@
            QuePaxaJobOwner.tla models it). There is no leader to inherit.
 
     2. Owner-gated entries. An owner prepares work from its applied state and
-       proposes a `work` entry stamped with its generation. The engine or the
-       host must ensure such an entry takes effect only inside its own
-       grant's interval. Two mechanisms exist:
-         - Fence = "generation" (Raft): the entry can be decided only while
-           no later grant has been decided. Raft provides this
-           structurally: a deposed leader's uncommitted entries are
-           overwritten, and committed ones precede the next term's first
-           entry. Other entries (client commands) may interleave between
-           prepare and publish.
+       proposes a `work` entry stamped with the generation it prepared
+       under. Something must ensure the entry takes effect only inside that
+       grant's interval. The fences below fence publication, not execution:
+       a deposed owner may still be preparing (and, outside the log, acting)
+       until it learns of the next grant.
          - Fence = "slot" (QuePaxa): the publication pins the exact slot after
            the prefix it was prepared on (QuePaxaJobOwner's PinSlot). Nothing
            may interleave.
-         - Fence = "none" is the bug both prevent.
+         - Fence = "generation": the entry is admitted only while the grant
+           it was prepared under is still the last one, by an expected-term
+           check at append or a generation check at apply. Client commands
+           may interleave between prepare and publish.
+         - Fence = "leader" (Raft as the engine provides it): the entry is
+           admitted while its node is the owner at append. Raft orders the
+           log by term (a deposed leader's committed entries precede the next
+           term's first entry), but a proposal carries no expected term: work
+           prepared in term T can be appended in term T+2 after the same node
+           loses and regains leadership. pkg/antfly/src/raft/leader_runtime.zig
+           tracks leadership as a boolean per group and emits no event for a
+           loss and regain between polls. Raft-backed host code therefore
+           needs its own apply-time check (attempt epochs, expected state) to
+           get OwnerOrdered; BadLeadRaftLeaderCheckOnly shows the gap.
+         - Fence = "none" is the bug the others prevent.
 
     3. Fresh reads. A read that starts after an entry was decided returns
        state that includes it (Raft ReadIndex; QuePaxa read barrier,
        QuePaxaRead.tla).
 
   Properties a model above the seam may assume:
-    - OwnerOrdered: every effective work entry lies after its own grant and
-      before the next grant, and came from that grant's node. Both fences
-      give this.
+    - OwnerOrdered: every work entry lies after the grant it was prepared
+      under and before the next grant, and came from that grant's node.
+      The slot and generation fences give this; the leader fence does not.
     - PreparedOnCurrentState: the work entry immediately follows the prefix
-      it was prepared on. Only Fence = "slot" gives this; a model that needs
-      it is relying on QuePaxa's pin, not on anything Raft provides.
-    - FreshRead.
+      it was prepared on. Only Fence = "slot" gives this.
+    - FreshRead: a read reflects every entry decided before it began.
+
+  Premises this module does not model, which host models also rely on:
+  durable, contiguous application (and durable results); deduplication of
+  retried commands; group and configuration identity (incarnation); and
+  invalidation of ownership inherited across a configuration change. On
+  QuePaxa, grants acquired at or before a successor's inherited cut expire
+  (lib/quepaxa/README.md, "Membership changes"); `Owner` here never expires.
 *)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
     Nodes,
     MaxLen,     \* bound on the decided log
-    Fence,      \* "generation" | "slot" | "none"
+    Fence,      \* "slot" | "generation" | "leader" | "none"
     BuggyServeEarly \* serve a read before applying its floor
 
-ASSUME Fence \in {"generation", "slot", "none"}
+ASSUME Fence \in {"slot", "generation", "leader", "none"}
 
 VARIABLES
     log,        \* decided entries: [kind, node, gen, basis]
@@ -66,7 +82,7 @@ VARIABLES
 
 vars == <<log, applied, pending, read, staleServed>>
 
-NoWork == [gen |-> 0, basis |-> 0]
+NoWork == [node |-> "none", gen |-> 0, basis |-> 0]
 NoRead == [node |-> "none", floor |-> 0]
 
 GrantsIn(k) == {i \in 1..k : log[i].kind = "grant"}
@@ -106,12 +122,13 @@ Apply(n) ==
 Prepare(n) ==
     /\ pending[n] = NoWork
     /\ Owner(applied[n]) = n
-    /\ pending' = [pending EXCEPT ![n] = [gen |-> LastGrant(applied[n]), basis |-> applied[n]]]
+    /\ pending' = [pending EXCEPT ![n] = [node |-> n, gen |-> LastGrant(applied[n]), basis |-> applied[n]]]
     /\ UNCHANGED <<log, applied, read, staleServed>>
 
 Admissible(w) ==
-    CASE Fence = "generation" -> LastGrant(Len(log)) = w.gen
-      [] Fence = "slot"       -> Len(log) = w.basis
+    CASE Fence = "slot"       -> Len(log) = w.basis
+      [] Fence = "generation" -> LastGrant(Len(log)) = w.gen
+      [] Fence = "leader"     -> Owner(Len(log)) = w.node
       [] Fence = "none"       -> TRUE
 
 Publish(n) ==

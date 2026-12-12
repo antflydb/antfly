@@ -396,17 +396,29 @@ through the same dispatcher (`make tla-check-quepaxa-*` are aliases).
   (bounded by `MaxRound`), following `Slot` in `lib/quepaxa/src/root.zig`.
   Competing proposers draw per-recorder priorities nondeterministically.
   Requests may be lost, delayed, duplicated or reordered, and proposers may
-  restart with a new value. Besides `Agreement` and `Validity` it checks
-  `DecisionLocks`: once a value is decided, every later round's request
-  carries it. Each mutant removes one mechanism of the Zig code and produces
-  two decided values: the all-high fast-path test, the majority quorum, the
-  preferred voter's durable binding, the phase-3 carry, and the comparison
-  of `submitted` against what this incarnation sent. That last one is a
-  short trace: a pre-crash request delivered after a restart would otherwise
-  count as an acknowledgement of the new proposal. The manual
-  `keep-previous-on-skip` section is expected to pass. It records that
-  dropping Algorithm 3's prior-aggregate reset produced no violation within
-  the bounds tried. Liveness is probabilistic in QuePaxa and is not checked.
+  restart with a new value, also after deciding. Besides `Agreement` and
+  `Validity` it checks `DecisionLocks` (once a value is decided, every later
+  round's request carries it) and the action property `RecorderProgress`.
+  Each mutant removes one mechanism of the Zig code and produces two decided
+  values:
+  - the all-high fast-path test;
+  - the majority quorum;
+  - the preferred voter's durable binding;
+  - the phase-3 carry;
+  - the comparison of `submitted` against what this incarnation sent;
+  - the recorder's prior-aggregate reset when it skips steps.
+
+  The last two are not obvious. Without the `submitted` check, a pre-crash
+  request delivered after a restart counts as an acknowledgement of the new
+  proposal. The skip reset needs two backup priority levels and two rounds,
+  deeper than exhaustive search reaches. That mutant runs on a scripted
+  schedule (`QuePaxaSlotSkipWitness`). The same schedule against the real
+  code is the `skip-witness` section, whose liveness property shows that
+  every scripted step was taken.
+
+  The model's bounds are listed in its header. Held replies across a restart
+  and multi-level priorities across rounds are `manual` sections that have
+  not finished. Liveness is probabilistic in QuePaxa and is not checked.
 - The other `QuePaxa*` models came from upstream (#2093), where they ran
   from plain `.cfg` files. Each correctness switch (`PinSlot`, `FastAll`,
   `RememberBinding`, ...) is now a `Bad*` section pinned to the property it
@@ -415,8 +427,14 @@ through the same dispatcher (`make tla-check-quepaxa-*` are aliases).
 
 `replication/ReplicatedGroup` states what host code needs from either engine:
 an agreed log, single ownership defined by the last decided grant, and fresh
-reads. Raft fences owner work by term order (`-generation`). QuePaxa pins the
-slot (`positive`), which also guarantees that the work was computed on the
-immediately preceding state. `BadGenerationNotPinned` records that Raft does
-not give that guarantee. `quepaxa/ENGINE_COUPLING.md` classifies each
-existing model by how much of it depends on Raft specifically.
+reads. QuePaxa pins the publication slot (`positive`), which also
+guarantees the work was computed on the immediately preceding state. An
+expected-generation check (`-generation`) gives single ownership but not
+that guarantee (`BadGenerationNotPinned`). Raft by itself gives less.
+Entries are ordered by term, but a proposal carries no expected term, and
+`raft/leader_runtime.zig` tracks leadership as a boolean, so work prepared
+before a lose-and-regain can be published afterwards
+(`BadLeadRaftLeaderCheckOnly`). Raft-backed host code gets single ownership
+only from its own apply-time checks. `quepaxa/ENGINE_COUPLING.md`
+classifies each existing model by how much of it depends on Raft
+specifically.

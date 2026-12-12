@@ -1,8 +1,10 @@
 \* All TLC check configs for ReplicatedGroup.tla, one section per check.
 \* Sections are verbatim TLC config syntax extracted by scripts/tla-check.sh.
-\* `positive` is the QuePaxa slot pin and `generation` is Raft's structural
-\* fence. BadGenerationNotPinned records that Raft's fence does not give
-\* PreparedOnCurrentState; a model that assumes it relies on QuePaxa's pin.
+\* `positive` is the QuePaxa slot pin; `generation` is an expected-generation
+\* check (at append or at apply). BadGenerationNotPinned records that the
+\* generation fence does not give PreparedOnCurrentState, and
+\* BadLeadRaftLeaderCheckOnly that Raft's own leader check does not give
+\* OwnerOrdered.
 
 ==== positive tier=fast
 \* Fence = "slot": QuePaxaJobOwner's PinSlot.
@@ -22,7 +24,7 @@ INVARIANTS
     FreshRead
 
 ==== generation tier=fast
-\* Fence = "generation": Raft's term order.
+\* Fence = "generation": expected-generation check at append or apply.
 
 SPECIFICATION Spec
 
@@ -78,3 +80,20 @@ CONSTANTS
 
 INVARIANTS
     FreshRead
+
+==== BadLeadRaftLeaderCheckOnly expect=OwnerOrdered
+\* Raft as the engine provides it: a node that loses and regains leadership
+\* publishes work prepared under its earlier term. A lead for host code that
+\* relies on leadership alone; most Raft transition commands carry their own
+\* apply-time checks (attempt epochs), which this module does not model.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Nodes = {a, b}
+    MaxLen = 4
+    Fence = "leader"
+    BuggyServeEarly = FALSE
+
+INVARIANTS
+    OwnerOrdered
