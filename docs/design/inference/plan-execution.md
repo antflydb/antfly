@@ -132,19 +132,22 @@ normalization. Against the host front end the largest difference is 5e-5.
 
 ## Users
 
+Plans are opt-in until they pass parity on Metal, CUDA and WebGPU hardware.
+
 `plan.Session` holds a model's plan and its retry rules: rerun once after
 `PlanDiverged`, turn the plan off for good after `PlanUnsupportedOp`.
 
 | Model | Forwards | Switch |
 |---|---|---|
-| TransNet V2 (`native_transnetv2.zig`) | one per window length | `ModelOptions.plan`, `shots --no-plan` |
-| Nemotron 3 and Sortformer diarization (`native_nemotron3_diarization.zig`) | `embedPcm` (raw audio) or `embed` per frame count, `stepLogits` per row count | `ANTFLY_INFERENCE_PLAN=0`, `ANTFLY_DIARIZATION_DEVICE_FRONTEND` |
-| Parakeet (`native_parakeet.zig`) | `encodePcm`: front end, subsampling and encoder to host hidden states; decoding stays eager | `ANTFLY_INFERENCE_PLAN=0`, `ANTFLY_PARAKEET_DEVICE_FRONTEND` |
+| TransNet V2 (`native_transnetv2.zig`) | one per window length | `ModelOptions.plan`, `shots --plan` |
+| Nemotron 3 and Sortformer diarization (`native_nemotron3_diarization.zig`) | `embedPcm` (raw audio) or `embed` per frame count, `stepLogits` per row count | `ANTFLY_INFERENCE_PLAN=1`, `ANTFLY_DIARIZATION_DEVICE_FRONTEND` |
+| Parakeet (`native_parakeet.zig`) | `encodePcm`: front end, subsampling and encoder to host hidden states; decoding stays eager | `ANTFLY_INFERENCE_PLAN=1`, `ANTFLY_PARAKEET_DEVICE_FRONTEND` |
 
-The device front end defaults on for Metal, CUDA and WebGPU and off for the
-native CPU backend, where the host front end is faster. If the device front
-end fails, the forward falls back to host features with a warning. Parakeet
-plans are off when section profiling is on.
+The device front end exists only when plans are on. It then defaults on for
+Metal, CUDA and WebGPU and off for the native CPU backend, where the host
+front end is faster. If the device front end fails, the forward falls back
+to host features with a warning. Parakeet plans are off when section
+profiling is on.
 
 On the native CPU backend the Nemotron 3 embedding and step forwards for 96
 feature frames are 900 nodes in 4 segments; 15.9 MB of activations fit a

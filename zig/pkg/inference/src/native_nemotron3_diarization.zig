@@ -187,7 +187,7 @@ pub const Model = struct {
         errdefer opened.owner.deinit(backend_allocator, opened.compute);
         const silence = try arch.silenceEmbedding(&opened.compute, allocator, config);
         errdefer allocator.free(silence);
-        var frontend: ?log_mel_graph.Frontend = if (deviceFrontend(opened.compute.kind()))
+        var frontend: ?log_mel_graph.Frontend = if (planEnabled() and deviceFrontend(opened.compute.kind()))
             try log_mel_graph.Frontend.init(&opened.compute, allocator, featureConfigOf(config))
         else
             null;
@@ -310,7 +310,7 @@ pub const Model = struct {
         };
     }
 
-    /// Whether whole-recording forwards start from PCM on the backend.
+    /// Whether planned whole-recording forwards start from PCM on the backend.
     /// Device backends do; a host backend keeps its FFT, which is cheaper
     /// than the front end's matrix DFT. `ANTFLY_DIARIZATION_DEVICE_FRONTEND`
     /// (`0` or `1`) overrides.
@@ -374,10 +374,10 @@ pub const Model = struct {
         return .{ .data = try self.embed(allocator, features.data, features.frames), .frames = features.frames };
     }
 
-    /// `ANTFLY_INFERENCE_PLAN=0` runs forwards on the backend directly.
+    /// Plans are opt-in (`ANTFLY_INFERENCE_PLAN=1`) until they pass parity
+    /// on Metal, CUDA and WebGPU; otherwise forwards run on the backend.
     fn planEnabled() bool {
-        const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN") orelse return true;
-        return !std.mem.eql(u8, value, "0");
+        return plan_mod.requested();
     }
 
     const Forward = struct {
@@ -723,6 +723,9 @@ test "nemotron3 diarization matches the transformers reference" {
 test "diarization plan execution matches eager calls" {
     const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
+    // Plans are opt-in; turn this model's on.
+    plan_mod.test_override = true;
+    defer plan_mod.test_override = null;
     var model = try Model.load(a, null, model_dir, .native);
     defer model.deinit();
     const plan = model.session.plan orelse return error.TestUnexpectedResult;
@@ -769,6 +772,8 @@ test "diarization plan execution matches eager calls" {
 test "diarization plan from raw audio matches the host front end" {
     const model_dir = platform.env.getenv("ANTFLY_NEMOTRON3_DIARIZATION_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
+    plan_mod.test_override = true;
+    defer plan_mod.test_override = null;
     var model = try Model.load(a, null, model_dir, .native);
     defer model.deinit();
     // The native backend keeps its host front end unless asked.

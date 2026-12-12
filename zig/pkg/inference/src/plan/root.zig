@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const ops = @import("../ops/ops.zig");
+const platform = @import("antfly_platform");
 
 pub const compute = @import("compute.zig");
 pub const memory = @import("memory.zig");
@@ -35,6 +36,20 @@ pub const Stats = compute.Stats;
 /// command frames only mark where to submit, so every segment is one.
 /// Metal frames restrict which entries may run inside them, so a model
 /// opts in itself once its forward is known to be frame-safe.
+/// Set by tests to turn plans on or off without the environment.
+pub var test_override: ?bool = null;
+
+/// Whether the process asked for plan execution. Plans are opt-in
+/// (`ANTFLY_INFERENCE_PLAN=1`) until they pass parity on Metal, CUDA and
+/// WebGPU hardware.
+pub fn requested() bool {
+    if (@import("builtin").is_test) {
+        if (test_override) |value| return value;
+    }
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN") orelse return false;
+    return std.mem.eql(u8, value, "1");
+}
+
 pub fn optionsFor(backend: *const ops.ComputeBackend) Options {
     return .{ .frames = switch (backend.kind()) {
         .webgpu, .wasm => true,

@@ -450,10 +450,10 @@ pub const Model = struct {
         self.vocab.deinit();
     }
 
-    /// `ANTFLY_INFERENCE_PLAN=0` runs the encoder on the backend directly.
+    /// Plans are opt-in (`ANTFLY_INFERENCE_PLAN=1`) until they pass parity
+    /// on Metal, CUDA and WebGPU; otherwise the encoder runs on the backend.
     fn planEnabled() bool {
-        const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN") orelse return true;
-        return !std.mem.eql(u8, value, "0");
+        return plan_mod.requested();
     }
 
     /// Whether the encoder plan starts from PCM on the backend. Device
@@ -1005,6 +1005,8 @@ test "parakeet plan encoder matches eager transcription" {
     const a = std.testing.allocator;
     const weights = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
     defer a.free(weights);
+    plan_mod.test_override = true;
+    defer plan_mod.test_override = null;
     var model = try Model.load(a, null, model_dir, weights, .native, false);
     defer model.deinit();
     const plan = model.session.plan orelse return error.TestUnexpectedResult;
