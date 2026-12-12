@@ -2423,7 +2423,10 @@ while its derived artifact and dependency report are withheld, including
 after a cold restart. The ranked snapshot regression checks the same
 withholding even when the row filter allows the returned hit. The
 reader's access to that hit does not establish access to the corpus that
-determined its ranking.
+determined its ranking. The stripped macOS arm64 CLI `3a8d76f1fbb7`
+passed the five projection, row-image and ranked cases in one run.
+The remaining context-source case hit a Raft readiness timeout during
+a write in that run and passed when rerun in isolation.
 [Artifact source authorization tests](e2e/antfly/test_context_sources_auth.py)
 
 Forward artifact dependency reports require read access to the configured
@@ -4551,7 +4554,9 @@ Both drills authenticated six new store IDs across the successor
 primaries and change journals, verified that the original wrapping key
 could not open their envelopes, and served indexed reads after restarting
 all three data voters with only the successor key mounted. The retained
-native backup still required the historical key.
+native backup still required the historical key. The relational
+replacement and cold recovery also passed on the stripped macOS arm64
+CLI `3a8d76f1fbb7`.
 [QuePaxa rotation drill](e2e/antfly/test_backup_restore.py)
 
 The retirement audit can require a complete `directory.key` inventory
