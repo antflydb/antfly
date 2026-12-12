@@ -43778,9 +43778,8 @@ pub const RaftApplyStore = struct {
         const view: system_catalog_storage.View = .{ .alloc = a, .txn = txn, .group_id = group, .meta = meta };
         for (plan.targets) |target| {
             if (target.materialized_view != null) continue;
-            const same_object = target.replace != null and target.schema_only_snapshot == null and (target.empty_generation or target.rewrite != null or plan.catalog_binding != null);
             const binding = target.catalog_binding orelse continue;
-            if (same_object) {
+            if (restore_staging.preservesLogicalRelationId(plan, target)) {
                 const prior = (try view.byId(.table, target.replace.?.table.table_id)) orelse return error.InvalidRestoreStaging;
                 if (prior.sql_relation_id) |assigned| {
                     if (binding.sql_relation_id != assigned) return error.InvalidRestoreStaging;
