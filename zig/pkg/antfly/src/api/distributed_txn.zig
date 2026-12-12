@@ -3098,6 +3098,7 @@ fn executeMultiTableCommitOnce(
     if (participants.items.len > 0) coordinator_begin: {
         const participant = participants.items[0];
         worker.beginGroup(alloc, participant.group_id, participant.table_name, .{
+            .route_fence = participant.route_fence,
             .source_producer = participant.source_producer,
             .txn_id = txn_id,
             .begin_timestamp = begin_timestamp,
@@ -3113,11 +3114,16 @@ fn executeMultiTableCommitOnce(
                 abort_on_error = false;
                 return reason;
             }
+            if (!options.retain_terminal and beginDefinitelyCreatedNoState(err)) {
+                abort_on_error = false;
+                return .{ .conflict = participantUnavailableConflict(participant, .begin) };
+            }
             if (participant.source_producer != .unlabelled and err != error.DecisionConflict) {
                 // An older peer can reject the envelope while still exposing
                 // an unlabelled committed record. Plain status is not origin
                 // evidence. Retry BEGIN until the original class is checked.
                 abort_on_error = false;
+                std.log.debug("producer transaction begin outcome unknown group={} err={s}", .{ participant.group_id, @errorName(err) });
                 return error.CommitDecisionUnknown;
             }
             if (options.retain_terminal or err == error.DecisionConflict) {
@@ -3159,10 +3165,6 @@ fn executeMultiTableCommitOnce(
                 // permanent 409 on the next commit attempt.
                 abort_on_error = false;
                 return error.CommitDecisionUnknown;
-            }
-            if (!options.retain_terminal and (err == error.UnknownGroup or err == error.PreDecisionNotProposed)) {
-                abort_on_error = false;
-                return .{ .conflict = participantUnavailableConflict(participant, .begin) };
             }
             // The failed call may have applied before its response failed,
             // so include it in abort delivery. A retained ID may also have
@@ -3714,6 +3716,7 @@ const BeginFanoutTask = struct {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         worker.beginGroup(arena.allocator(), participant.group_id, participant.table_name, .{
+            .route_fence = participant.route_fence,
             .source_producer = participant.source_producer,
             .txn_id = txn_id,
             .begin_timestamp = begin_timestamp,
@@ -8296,7 +8299,7 @@ fn consumerTests() type {
 
             const Recorder = struct {
                 reject_origin: bool = false,
-                ambiguous_labelled_begin: bool = false,
+                labelled_begin_failure: ?anyerror = null,
                 status_calls: usize = 0,
                 begins: std.ArrayListUnmanaged(u64) = .empty,
                 prepares: std.ArrayListUnmanaged(u64) = .empty,
@@ -8324,7 +8327,7 @@ fn consumerTests() type {
 
                 fn worker(self: *@This()) ParticipantWorker {
                     return .{
-                        .supports_transaction_producers = self.ambiguous_labelled_begin,
+                        .supports_transaction_producers = self.labelled_begin_failure != null,
                         .ptr = self,
                         .vtable = &.{
                             .begin_group = begin,
@@ -8339,7 +8342,7 @@ fn consumerTests() type {
                 fn begin(ptr: *anyopaque, _: std.mem.Allocator, group_id: u64, _: []const u8, req: TxnBeginRequest) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (self.reject_origin) return error.SourceTransactionIdentityConflict;
-                    if (self.ambiguous_labelled_begin) return error.UnexpectedHttpStatus;
+                    if (self.labelled_begin_failure) |err| return err;
                     try std.testing.expectEqual(@as(usize, if (self.includes_audit) 3 else 2), req.participants.len);
                     if (self.includes_audit) {
                         try std.testing.expectEqualStrings("table2:00000004:docs:7002", req.participants[0]);
@@ -8409,7 +8412,7 @@ fn consumerTests() type {
                 fn status(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId) !db_mod.types.TxnStatus {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.status_calls += 1;
-                    return if (self.reject_origin or self.ambiguous_labelled_begin) .committed else .pending;
+                    return if (self.reject_origin or self.labelled_begin_failure != null) .committed else .pending;
                 }
 
                 fn acknowledge(ptr: *anyopaque, _: std.mem.Allocator, group_id: u64, _: []const u8, req: TxnAcknowledgeRequest) !void {
@@ -8446,12 +8449,22 @@ fn consumerTests() type {
                     try std.testing.expectEqual(producer == .legacy_cdc, intent.completion_legacy_producer);
                 }
                 {
-                    var ambiguous: Recorder = .{ .ambiguous_labelled_begin = true };
+                    var ambiguous: Recorder = .{ .labelled_begin_failure = error.UnexpectedHttpStatus };
                     defer ambiguous.deinit(a);
                     try std.testing.expectError(error.CommitDecisionUnknown, executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), ambiguous.worker(), @splat(28), 10, 11, &labelled, .write, null, .{ .retain_terminal = true }));
                     try std.testing.expectEqual(@as(usize, 0), ambiguous.status_calls);
                     try std.testing.expectEqual(@as(usize, 0), ambiguous.prepares.items.len);
                     try std.testing.expectEqual(@as(usize, 0), ambiguous.resolves.items.len);
+                }
+                {
+                    var unproposed: Recorder = .{ .labelled_begin_failure = error.PreDecisionNotProposed };
+                    defer unproposed.deinit(a);
+                    const conflict = try executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), unproposed.worker(), @splat(28), 10, 11, &labelled, .write, null, .{});
+                    try std.testing.expectEqual(.conflict, std.meta.activeTag(conflict));
+                    try std.testing.expectEqual(.begin, conflict.conflict.phase.?);
+                    try std.testing.expectEqual(@as(usize, 0), unproposed.status_calls);
+                    try std.testing.expectEqual(@as(usize, 0), unproposed.prepares.items.len);
+                    try std.testing.expectEqual(@as(usize, 0), unproposed.resolves.items.len);
                 }
                 var untouched = Recorder{};
                 defer untouched.deinit(a);
