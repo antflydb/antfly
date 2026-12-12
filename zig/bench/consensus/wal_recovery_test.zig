@@ -106,6 +106,50 @@ test "QuePaxa acknowledged votes survive loss of all unsynced device state" {
     }
 }
 
+test "QuePaxa compacted voter WAL preserves records across modeled power loss" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, WAL);
+    const config: Log.Config = .{ .group = 7, .node = 1, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true };
+    var device = @import("wal").storage_sim.ModeledDevice.init(a);
+    defer device.deinit();
+    const options: @import("wal").WalOptions = .{ .backend = .lsm, .storage = device.storage(), .no_sync = true };
+    const original = "/quepaxa/live-compaction/source";
+    const candidate = "/quepaxa/live-compaction/candidate";
+    const command: *const [8192]u8 = &@as([8192]u8, @splat(42));
+    const decided = Log.digest(1, command);
+    const unsettled = Log.digest(2, "recorded before rewriting");
+    const vote: Log.Request = .{ .slot = .{ .group = 7, .configuration = 1, .index = 2 }, .step = 4, .proposal = .{ .value = unsettled, .priority = 1, .author = 0 } };
+    var compaction: Log.Compaction = undefined;
+    var cut: qp.membership.Anchor = undefined;
+    {
+        var source_wal = try WAL.open(original, options);
+        defer source_wal.abandonAfterCrash();
+        var source = try Log.create(a, &source_wal, config);
+        defer source.deinit();
+        try source.catchUp(2, try source.slot(1), decided, 1, command);
+        try source.retain(unsettled, 2, "recorded before rewriting");
+        _ = try source.record(vote);
+        compaction = .{ .snapshot = .{ .index = 1, .hash = try source.prefixHash(1) }, .key = @splat(3) };
+        var output = try WAL.open(candidate, options);
+        defer output.abandonAfterCrash();
+        cut = try source.writeCompactedVoter(a, &output, compaction);
+        try device.device().crash();
+    }
+
+    var wal = try WAL.open(candidate, options);
+    defer wal.close();
+    var voter = try Log.recoverCompactedVoter(a, &wal, config, cut, compaction);
+    defer voter.deinit();
+    try std.testing.expectError(error.SnapshotRequired, voter.record(vote));
+    try voter.confirmCompactedApplication(compaction.snapshot);
+    try std.testing.expectEqual(@as(u64, 2), try voter.readUpperBound());
+    try std.testing.expectEqual(@as(?u64, 1), try voter.receipt(1, decided));
+    const reply = try voter.record(vote);
+    try std.testing.expectEqualDeep(vote.proposal, reply.first);
+    try voter.learnFrom(2, vote.slot, unsettled);
+    try std.testing.expectEqual(@as(?u64, 2), try voter.receipt(2, unsettled));
+}
+
 test "QuePaxa persists payload and initial consensus transition together" {
     const a = std.testing.allocator;
     const Log = qp.ReplicaLog(3, WAL);

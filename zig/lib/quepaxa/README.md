@@ -113,6 +113,15 @@ This protocol pauses new writes between the terminal decision and activation of 
 
 When a compacted voter retires, the data host publishes a sealed read-only archive before reclaiming its replica WAL. A fresh voter can also recover inherited history from an active successor that retains the snapshot. Keep a donor for the sealed cut available until a successor majority has installed it durably. A surviving old majority can recover a chosen terminal entry whose proposer crashed before announcing it. [Hosted replacement trials](../../bench/consensus/README.md#quepaxa-voter-replacement) measure the public write interruption during automatic replacement and verify cold recovery after restoring an admitted voter's original WAL. Learner pre-copy and compaction for continuously active voters remain release work.
 
+`ReplicaLog.writeCompactedVoter` prepares a private WAL for the same ordered
+voter and epoch. It keeps request receipts, the replay suffix, unresolved
+recorder transitions, and payloads already retained for other voters. An
+authenticated completion record covers every staged frame. Recovery checks the
+committed cut and requires a durable application checkpoint before accepting
+new votes. Old slots retain their decisions and reject delayed proposals. The
+host still needs atomic publication of the WAL and application image and a
+catch-up path for followers that need pruned bytes.
+
 ## Peer transport and application
 
 Antfly's `HttpHostDeps.quepaxa_peer` accepts a `QuePaxaRouter` executor. A single `POST /quepaxa/v1/peer` listener can serve multiple metadata or data groups and both epochs during a handoff. The router reads the group, epoch and recipient to locate a mounted replica. That replica authenticates the original bytes before processing them. Mounting a replica returns a registration bound to that route and mount generation. Its unmount operation closes inbound admission and waits for admitted peer calls to finish. A delayed registration cannot retire a later mount of the same peer. Other mounted groups continue serving. Before closing the WAL, the host must also drain its local proposers, readers and apply workers. Each versioned frame authenticates both endpoints, the slot and its contents with HMAC-SHA256 under a dedicated group key. Responses bind to the MAC of the exact request. The key is shared by trusted crash-fault replicas. Transport confidentiality and key provisioning belong to the host.

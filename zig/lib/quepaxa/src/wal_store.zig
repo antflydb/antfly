@@ -215,6 +215,11 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             return .{ .slot = event.slot, .value = event.proposal.value };
         }
 
+        pub fn recorderFrame(self: *Self, data: []const u8) !struct { slot: SlotId, value: Value } {
+            const event = try self.decode(data);
+            return .{ .slot = event.slot, .value = event.proposal.value };
+        }
+
         fn decode(self: *Self, data: []const u8) !Event {
             if (data.len != @sizeOf(Frame) or !std.mem.eql(u8, data[0..4], "QPX1") or
                 data[4] != voters or std.mem.readInt(u16, data[6..8], .little) != bytes)

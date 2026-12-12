@@ -1064,15 +1064,27 @@ test "snapshot-compacted history authenticates receipts and retains replay after
     const conflict = Log.digest(9, "conflicting identity");
     try second.catchUp(2, try second.slot(4), conflict, 9, "conflicting identity");
     try second.catchUp(2, try second.slot(5), repeated, 12, "repeat in the suffix");
+    const compaction: Log.Compaction = .{
+        .snapshot = .{ .index = 4, .hash = try second.prefixHash(4) },
+        .key = @splat(51),
+    };
+    {
+        var voter_wal: TestWal = .{ .allocator = a };
+        defer voter_wal.deinit();
+        const cut = try second.writeCompactedVoter(a, &voter_wal, compaction);
+        var voter = try Log.recoverCompactedVoter(a, &voter_wal, second.config, cut, compaction);
+        defer voter.deinit();
+        try voter.confirmCompactedApplication(compaction.snapshot);
+        try std.testing.expectEqual(@as(u64, 5), try voter.readUpperBound());
+        const inherited = (try voter.committedRequest(9)).?;
+        try std.testing.expectEqual(@as(u64, 1), inherited.index);
+        try std.testing.expectEqual(pruned, inherited.value);
+    }
     const plan: [32]u8 = @splat(6);
     const final_seal = try qp.membership.encodePlanned(a, 3, &.{3}, plan);
     defer a.free(final_seal);
     try second.catchUp(2, try second.slot(6), Log.sealDigest(final_seal), 0, final_seal);
     const sealed = (try second.handoffInfo(a)).anchor;
-    const compaction: Log.Compaction = .{
-        .snapshot = .{ .index = 4, .hash = try second.prefixHash(4) },
-        .key = @splat(51),
-    };
     var archive: TestWal = .{ .allocator = a };
     defer archive.deinit();
     var wrong = compaction;
@@ -1213,6 +1225,104 @@ test "snapshot-compacted history authenticates receipts and retains replay after
         try std.testing.expectEqual(try second.prefixHash(index), position.hash);
         prior = position.hash;
     }
+}
+
+test "compacting an ordered voter preserves receipts and unresolved recorder state" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, TestWal);
+    const config: Log.Config = .{ .node = 1, .group = 4, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true };
+    var wal: TestWal = .{ .allocator = a };
+    defer wal.deinit();
+    var source = try Log.create(a, &wal, config);
+    defer source.deinit();
+    const command: *const [8192]u8 = &@as([8192]u8, @splat(42));
+    const pruned = Log.digest(1, command);
+    const shared = Log.digest(2, "referenced by an unresolved vote");
+    const suffix = Log.digest(3, "needed after snapshot");
+    const retained = Log.digest(4, "later vote");
+    const unbound = Log.digest(5, "held without a local vote");
+    try source.catchUp(2, try source.slot(1), pruned, 1, command);
+    try source.catchUp(2, try source.slot(2), shared, 2, "referenced by an unresolved vote");
+    try source.catchUp(2, try source.slot(3), suffix, 3, "needed after snapshot");
+    try source.retain(retained, 4, "later vote");
+    try source.retain(unbound, 5, "held without a local vote");
+    const pending = try source.slot(4);
+    _ = try source.propose(4, shared);
+    const vote: Log.Request = .{ .slot = pending, .step = 4, .proposal = .{ .value = shared, .priority = 1, .author = 0 } };
+    _ = try source.record(vote);
+    var advance = vote;
+    advance.step = 5;
+    advance.proposal.value = retained;
+    const recorded = try source.record(advance);
+
+    const Fingerprint = struct {
+        fn hash(bytes: []const u8) !?Log.RequestFingerprint {
+            var digest: Log.RequestFingerprint = undefined;
+            std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+            return digest;
+        }
+    };
+    const options: Log.Compaction = .{
+        .snapshot = .{ .index = 2, .hash = try source.prefixHash(2) },
+        .key = @splat(12),
+        .fingerprint = Fingerprint.hash,
+    };
+    var compacted: TestWal = .{ .allocator = a };
+    defer compacted.deinit();
+    const cut = try source.writeCompactedVoter(a, &compacted, options);
+    try std.testing.expectEqual(3, cut.index);
+    try std.testing.expectEqual(@as(u64, 4), try source.readUpperBound());
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recover(a, &compacted, config));
+    var partial: TestWal = .{ .allocator = a };
+    defer partial.deinit();
+    const frames = compacted.rows.items;
+    for (frames[0 .. frames.len - 1]) |frame| _ = try partial.append(frame);
+    try std.testing.expectError(error.IncompleteVoterCompaction, Log.recoverCompactedVoter(a, &partial, config, cut, options));
+    var missing_vote: TestWal = .{ .allocator = a };
+    defer missing_vote.deinit();
+    for (frames[0 .. frames.len - 2]) |frame| _ = try missing_vote.append(frame);
+    _ = try missing_vote.append(frames[frames.len - 1]);
+    try std.testing.expectError(error.InvalidConsensusRecord, Log.recoverCompactedVoter(a, &missing_vote, config, cut, options));
+
+    var recovered = try Log.recoverCompactedVoter(a, &compacted, config, cut, options);
+    defer recovered.deinit();
+    try std.testing.expectError(error.SnapshotRequired, recovered.readUpperBound());
+    try std.testing.expectError(error.SnapshotRequired, recovered.confirmCompactedApplication(.{ .index = 1, .hash = try source.prefixHash(1) }));
+    try recovered.confirmCompactedApplication(options.snapshot);
+    try std.testing.expectEqual(cut.hash, try recovered.prefixHash(cut.index));
+    try std.testing.expectEqual(@as(u64, 4), try recovered.readUpperBound());
+    try std.testing.expectEqual(@as(?u64, 1), try recovered.receipt(1, pruned));
+    try std.testing.expectEqual(try Fingerprint.hash(command), try recovered.requestFingerprint(a, pruned, Fingerprint.hash));
+    try std.testing.expectError(error.SnapshotRequired, recovered.fetch(a, pruned));
+    var delayed = vote;
+    delayed.slot = try recovered.slot(2);
+    try std.testing.expectError(error.HistoricalSlot, recovered.record(delayed));
+    try std.testing.expectEqualDeep(recorded, try recovered.record(advance));
+    try std.testing.expectEqualDeep(try source.store.load(pending), try recovered.store.load(pending));
+    const custody = try recovered.fetch(a, unbound);
+    defer custody.deinit(a);
+    try std.testing.expectEqualStrings("held without a local vote", custody.bytes());
+    const replay = (try recovered.next(a, options.snapshot.index)).?;
+    defer replay.content.deinit(a);
+    try std.testing.expectEqualStrings("needed after snapshot", replay.content.bytes());
+    try recovered.learnFrom(2, pending, retained);
+
+    var reopened = try Log.recoverCompactedVoter(a, &compacted, config, cut, options);
+    defer reopened.deinit();
+    try reopened.confirmCompactedApplication(options.snapshot);
+    try std.testing.expectEqual(@as(?u64, 4), try reopened.receipt(4, retained));
+
+    var next_wal: TestWal = .{ .allocator = a };
+    defer next_wal.deinit();
+    var updated = options;
+    updated.snapshot = .{ .index = 4, .hash = try reopened.prefixHash(4) };
+    const next_cut = try reopened.writeCompactedVoter(a, &next_wal, updated);
+    var rewritten = try Log.recoverCompactedVoter(a, &next_wal, config, next_cut, updated);
+    defer rewritten.deinit();
+    try rewritten.confirmCompactedApplication(updated.snapshot);
+    try std.testing.expectEqual(@as(?u64, 1), try rewritten.receipt(1, pruned));
+    try std.testing.expectEqual(@as(?u64, 4), try rewritten.receipt(4, retained));
+    try std.testing.expectEqual(try Fingerprint.hash(command), try rewritten.requestFingerprint(a, pruned, Fingerprint.hash));
 }
 
 test "a Raft return seals exactly its authorized slot and survives an ambiguous sync" {
