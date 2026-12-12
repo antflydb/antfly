@@ -234,7 +234,7 @@ pub const Command = struct {
         if (self.canceling_restore and self.restore_reservation == null) return error.InvalidInitialPlacement;
         if (self.restore_reservation) |proof| {
             try proof.validate();
-            if (self.fk_reservation != null or mode != .quepaxa_genesis or !supportsHostedVoterCount(self.placements.len))
+            if (self.fk_reservation != null or (mode == .quepaxa_genesis and !supportsHostedVoterCount(self.placements.len)))
                 return error.InvalidInitialPlacement;
         }
         if (self.split_reservation) |proof| {
@@ -313,8 +313,11 @@ pub fn supportsHostedVoterCount(count: usize) bool {
     return count == 3 or count == max_hosted_voters;
 }
 
-pub fn eligibleRestore(table: manager.TableRecord) bool {
-    return table.sql_persistence == null and supportsHostedVoterCount(table.desired_replica_count);
+pub fn eligibleRestore(table: manager.TableRecord, backend: Backend) bool {
+    return table.sql_persistence == null and switch (backend) {
+        .raft => table.desired_replica_count != 0,
+        .quepaxa => supportsHostedVoterCount(table.desired_replica_count),
+    };
 }
 
 pub fn eligible(table: manager.TableRecord, range: manager.RangeRecord) bool {

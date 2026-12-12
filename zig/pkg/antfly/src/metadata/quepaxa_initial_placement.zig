@@ -59,7 +59,7 @@ const Capture = struct {
         var used: std.AutoHashMapUnmanaged(u64, void) = .empty;
         for (fences) |fence| try used.put(self.a, fence.group_id, {});
         for (self.placements) |row| try used.put(self.a, row.record.group_id, {});
-        if (self.backend == .quepaxa) try self.captureHiddenOwners(&used);
+        try self.captureHiddenOwners(&used);
         var eligible_count: usize = 0;
         for (self.ranges) |range| {
             if (used.contains(range.group_id)) continue;
@@ -82,6 +82,7 @@ const Capture = struct {
         // local to the planner and carry the exact hidden reservation.
         const private = try self.store.capturePrivateProvisioningCatalog(self.a, self.group);
         const initial_owners = owners: {
+            if (self.backend == .raft) break :owners private.initial_fk_owners[0..0];
             if (private.initial_fk_owners.len == 0) break :owners private.initial_fk_owners;
             const work = try self.store.fkInitialCreateWorkJson(self.a, self.group, 0);
             defer self.a.free(work);
@@ -125,7 +126,7 @@ const Capture = struct {
             const job = try std.json.parseFromSliceLeaky(restore_staging.Job, self.a, bytes, .{});
             if (!job.state.allowsInitialRestorePlacement()) continue;
             for (job.plan.targets) |target| {
-                if (!initial.eligibleRestore(target.table)) continue;
+                if (!initial.eligibleRestore(target.table, self.backend)) continue;
                 const table = for (private.tables) |table| {
                     if (table.table_id == target.table.table_id) break table;
                 } else return error.InvalidRestoreStaging;
@@ -144,7 +145,7 @@ const Capture = struct {
                 }
             }
         }
-        const splits = try self.store.listSplitTransitions(self.a, self.group);
+        const splits = if (self.backend == .quepaxa) try self.store.listSplitTransitions(self.a, self.group) else &.{};
         for (splits) |record| {
             if (record.phase != .bootstrap_peer or record.rollback_reason != null or
                 record.table_contract.integrity_protocol != .none or used.contains(record.destination_group_id)) continue;
@@ -267,6 +268,17 @@ pub fn run(group: anytype, previous: ?u64, backend: initial.Backend) !?u64 {
             .canceling_restore = if (restore) |entry| entry.canceling else false,
             .split_reservation = split,
         };
+        if (restore != null and backend == .raft) {
+            const enrolled = group.enrollRaftRestorePlacementAt(cut) catch |err| switch (err) {
+                error.ApplicationDecoderUnavailable => {
+                    blocked_hidden = true;
+                    continue;
+                },
+                else => return err,
+            };
+            // Enrollment changes the prefix. Rebuild the placement from a fresh cut.
+            if (enrolled) return null;
+        }
         const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
         publish(group, cut, .{ .apply_initial_placements = bytes }) catch |err| {
             if ((restore == null and split == null) or err != error.ApplicationDecoderUnavailable) return err;

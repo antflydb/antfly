@@ -566,8 +566,13 @@ qualification, model checking across later agreement rounds, disk
 exhaustion across deployment targets, power loss, and deployment-scale
 performance under failover.
 
-Both backends publish a staged column rename and recover its original job and
-replacement shard after cold metadata and data restarts. The shared
+The shared schema lifecycle suite exercises staged column renames and cold
+recovery with Raft throughout, QuePaxa throughout, and QuePaxa metadata with
+Raft data. The mixed deployment recovers the original job and replacement shard.
+Its hidden placement checks the exact restore plan and requires all metadata
+voters to support its decoder before first use. One all-QuePaxa run encountered
+stale storage descriptors after cold restart and timed out serving the rewritten
+table. The shared
 six-shard test recovers from coordinator loss and a dropped publication reply.
 It checks that an acknowledged concurrent update is retained and that the
 replacement shards rebuild generated values and enforce uniqueness, foreign
@@ -576,8 +581,7 @@ work route. The data shard checks the committed assignment, and the metadata
 quorum checks the requested action against the exact rewrite scope, current
 restore worker, donor placement, and durable phase. The donor refuses reads
 without a quorum and a replacement worker recovers the same proof after a cold
-restart. Hidden rewrite shard placement in a mixed deployment with QuePaxa
-metadata and Raft data still requires qualification.
+restart.
 [Schema lifecycle tests](../../e2e/antfly/test_system_catalog.py) ·
 [Dependency cohort recovery tests](../../e2e/antfly/test_relational_integrity_recovery.py)
 

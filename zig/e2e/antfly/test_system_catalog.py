@@ -1158,7 +1158,15 @@ def test_distributed_sql_rewrite_donor_requires_current_work_and_quorum(
         assert stale.status_code == 409, stale.text
 
 
-@both_replication_backends
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        pytest.param({"backend": "raft"}, id="raft"),
+        _quepaxa_backend(data_backend="raft", test_id="quepaxa-metadata-raft-data"),
+        _quepaxa_backend(),
+    ],
+    indirect=True,
+)
 def test_distributed_sql_schema_rewrite_survives_cold_majority(
     three_by_three_backup_cluster,
 ):

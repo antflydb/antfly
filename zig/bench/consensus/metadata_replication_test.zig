@@ -198,6 +198,115 @@ test "QuePaxa HTTP private placement requires every catalog voter to decode it" 
     _ = try mounted.waitForApplied(receipt);
     // A decoder quorum grants no placement authority by itself.
     try std.testing.expect((try store.quepaxaPlacementGenesis(a, group, shard)) == null);
+
+    for (placements) |*placement| placement.record.bootstrap_mode = .empty;
+    const raft_restore = try std.json.Stringify.valueAlloc(a, .{
+        .table_id = @as(u64, 17),
+        .group_id = @as(u64, shard),
+        .placements = placements,
+        .restore_reservation = .{ .plan_id = @as([16]u8, @splat(6)), .plan_digest = @as([32]u8, @splat(7)) },
+    }, .{});
+    defer a.free(raft_restore);
+    const restore_command: antfly.metadata.TransitionCommand = .{ .apply_initial_placements = raft_restore };
+    const decoder = antfly.metadata.topology_protocol.quepaxa_raft_restore_placement_version;
+    for (cluster.peers[0..2]) |*peer| Set.decoder(peer, decoder);
+    const before_enrollment = try mounted.readCut();
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.enrollRaftRestorePlacementAt(before_enrollment));
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.proposeAfter(before_enrollment, 2, restore_command));
+
+    Set.decoder(&cluster.peers[2], decoder);
+    try std.testing.expect(try mounted.enrollRaftRestorePlacementAt(before_enrollment));
+    cluster.stop(2);
+    const applied = try mounted.proposeAfter(try mounted.readCut(), 2, restore_command);
+    _ = try mounted.waitForApplied(applied);
+    const intents = try store.listShardPlacementIntents(a, group, shard);
+    defer store.freePlacementIntents(a, intents);
+    try std.testing.expectEqual(@as(usize, 0), intents.len);
+}
+
+test "QuePaxa HTTP catalog cancellation retires reserved Raft placements after snapshot restore" {
+    const group = (@as(u64, 1) << 63) | 1;
+    const shard = 701;
+    const table_id = 17;
+    const node = 100;
+    const id: [16]u8 = @splat(8);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/raft-placement", .{tmp.sub_path});
+    defer a.free(path);
+    const reopened_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/reopened", .{tmp.sub_path});
+    defer a.free(reopened_path);
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    try store.applyStandaloneCommand(group, .{ .register_node = .{ .node_id = node, .role = "data" } });
+    try store.applyStandaloneCommand(group, .{ .register_store = .{
+        .store_id = node,
+        .node_id = node,
+        .role = "data",
+        .live = true,
+        .raft_url = "http://127.0.0.1:10000",
+        .api_url = "http://127.0.0.1:10001",
+    } });
+    const Driver = struct {
+        fn restore(target: *MetadataStore, metadata_group: u64, command: anytype) !void {
+            const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
+            defer a.free(bytes);
+            try target.applyStandaloneCommand(metadata_group, .{ .apply_restore_staging = bytes });
+        }
+    };
+    try Driver.restore(&store, group, .{ .id = id, .action = "reserve", .plan = .{
+        .id = id,
+        .cohort_digest = @as([32]u8, @splat(9)),
+        .targets = .{.{
+            .source_table_id = @as(u64, 1),
+            .table = antfly.metadata.TableRecord{ .table_id = table_id, .name = "raft_restore_cancel", .schema_json = "{}", .desired_replica_count = 1 },
+            .ranges = &[_]antfly.metadata.RangeRecord{.{
+                .group_id = shard,
+                .table_id = table_id,
+                .range_id = shard,
+                .doc_identity_shard_id = shard,
+                .doc_identity_range_id = shard,
+                .start_key = "",
+            }},
+        }},
+    } });
+    try Driver.restore(&store, group, .{ .id = id, .action = "begin_cancel", .expected_revision = @as(u64, 1) });
+    var job = (try store.loadRestoreStaging(a, group, id)) orelse return error.RestoreAuthorityFixtureNotAdmitted;
+    defer job.deinit();
+    const bytes = try std.json.Stringify.valueAlloc(a, .{
+        .group_id = @as(u64, shard),
+        .table_id = @as(u64, table_id),
+        .canceling_restore = true,
+        .restore_reservation = .{ .plan_id = id, .plan_digest = job.value.plan_digest },
+        .placements = &[_]antfly.raft.reconciler.PlacementIntent{.{
+            .record = .{ .group_id = shard, .replica_id = 1, .local_node_id = node, .bootstrap_mode = .empty },
+            .store_id = node,
+            .peer_node_ids = &.{node},
+        }},
+    }, .{});
+    defer a.free(bytes);
+    try store.applyStandaloneCommand(group, .{ .apply_initial_placements = bytes });
+    const image = try store.snapshotBuilder().buildSnapshot(a, group);
+    defer a.free(image);
+    var reopened = try MetadataStore.init(a, .{ .root_dir = reopened_path });
+    defer reopened.deinit();
+    try std.testing.expect(try reopened.snapshotBuilder().installSnapshot(a, group, 1, image));
+    const initial = try reopened.listShardPlacementIntents(a, group, shard);
+    defer reopened.freePlacementIntents(a, initial);
+    try std.testing.expectEqual(@as(usize, 1), initial.len);
+    try std.testing.expectEqual(.empty, initial[0].record.bootstrap_mode);
+
+    try Driver.restore(&reopened, group, .{ .id = id, .action = "canceled", .expected_revision = @as(u64, 2), .receipt = .{
+        .group_id = @as(u64, shard),
+        .range_id = @as(u64, shard),
+        .plan_digest = job.value.plan_digest,
+        .completion_digest = @as([32]u8, @splat(5)),
+    } });
+    try Driver.restore(&reopened, group, .{ .id = id, .action = "finish_cancel", .expected_revision = @as(u64, 2) });
+    try reopened.applyStandaloneCommand(group, .{ .apply_initial_placements = bytes });
+    const remaining = try reopened.listShardPlacementIntents(a, group, shard);
+    defer reopened.freePlacementIntents(a, remaining);
+    try std.testing.expectEqual(@as(usize, 0), remaining.len);
 }
 
 test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after rollback" {

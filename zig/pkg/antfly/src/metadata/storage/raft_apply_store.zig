@@ -45413,6 +45413,8 @@ pub const RaftApplyStore = struct {
                         for (target.ranges) |range| {
                             if (command.action == .finish_cancel)
                                 try self.removeCanceledRestorePlacementsTxn(catalog_arena.allocator(), txn, group_id, range.group_id, command.id, job.value.plan_digest);
+                            const raft_placement_key = try restore_staging.raftPlacementKey(&key_buf, group_id, range.group_id);
+                            if (try stagingGet(txn, raft_placement_key) != null) try txn.delete(raft_placement_key);
                             const owner_key = try restoreRoutineOwnerKey(&key_buf, group_id, command.id, range.group_id);
                             if (try stagingGet(txn, owner_key) != null) try txn.delete(owner_key);
                         }
@@ -55031,14 +55033,38 @@ pub const RaftApplyStore = struct {
     }
 
     fn removeCanceledRestorePlacementsTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, shard: u64, plan_id: restore_staging.Id, plan_digest: restore_staging.Digest) !void {
-        var genesis = (try loadQuePaxaPlacementGenesisTxn(a, txn, group, shard)) orelse return;
-        defer genesis.deinit();
-        const proof = genesis.value.restore_reservation orelse return;
-        if (!std.mem.eql(u8, &proof.plan_id, &plan_id) or !std.mem.eql(u8, &proof.plan_digest, &plan_digest))
+        if (try loadQuePaxaPlacementGenesisTxn(a, txn, group, shard)) |loaded| {
+            var genesis = loaded;
+            defer genesis.deinit();
+            const proof = genesis.value.restore_reservation orelse return;
+            if (!std.mem.eql(u8, &proof.plan_id, &plan_id) or !std.mem.eql(u8, &proof.plan_digest, &plan_digest))
+                return error.InvalidRestoreStaging;
+            // Keep the genesis and placement fences as tombstones.
+            for (genesis.value.members) |member|
+                try self.applyPlacementRemoveIfVersionTxn(txn, group, shard, member.node_id, 1, null);
+            return;
+        }
+
+        var key: [256]u8 = undefined;
+        const placed = (try stagingGet(txn, try restore_staging.raftPlacementKey(&key, group, shard))) orelse return;
+        if (!std.mem.eql(u8, placed, &plan_digest)) return error.InvalidRestoreStaging;
+        const reserved = (try stagingGet(txn, try restore_staging.identityKey(&key, group, .group, shard))) orelse
             return error.InvalidRestoreStaging;
-        // Retain the genesis and placement fences as tombstones.
-        for (genesis.value.members) |member|
-            try self.applyPlacementRemoveIfVersionTxn(txn, group, shard, member.node_id, 1, null);
+        if (!std.mem.eql(u8, reserved, &plan_id)) return error.InvalidRestoreStaging;
+        const prefix = try std.fmt.bufPrint(&key, "\x00\x00__metadata__:metadata_placement:{d}:{d}:", .{ group, shard });
+        var placements: std.ArrayList(struct { node: u64, version: u64 }) = .empty;
+        {
+            var cursor = try txn.openCursor();
+            defer cursor.close();
+            var row = try cursor.seekAtOrAfter(prefix);
+            while (row) |entry| : (row = try cursor.next()) {
+                if (!std.mem.startsWith(u8, entry.key, prefix)) break;
+                const intent = try decodePlacementIntent(a, entry.value);
+                try placements.append(a, .{ .node = intent.record.local_node_id, .version = intent.record.metadata_version });
+            }
+        }
+        for (placements.items) |placement|
+            try self.applyPlacementRemoveIfVersionTxn(txn, group, shard, placement.node, placement.version, null);
     }
 
     const SplitPlacementTarget = struct {
@@ -55246,7 +55272,11 @@ pub const RaftApplyStore = struct {
             const table_bytes = (try stagingGet(txn, try tableKeyForGroup(&key, group, command.table_id))) orelse return;
             break :public .{ try decodeTableRecord(a, table_bytes), range };
         };
-        const eligible = if (command.restore_reservation != null) initial_placement.eligibleRestore(table) else initial_placement.eligible(table, range);
+        const quepaxa = command.placements[0].record.bootstrap_mode == .quepaxa_genesis;
+        const eligible = if (command.restore_reservation != null)
+            initial_placement.eligibleRestore(table, if (quepaxa) .quepaxa else .raft)
+        else
+            initial_placement.eligible(table, range);
         if (!eligible or table.desired_replica_count != command.placements.len or
             (command.split_reservation == null and (try self.loadTableTransitionFenceTxn(txn, group, table.table_id)).active())) return;
 
@@ -55257,7 +55287,6 @@ pub const RaftApplyStore = struct {
         if (command.fk_reservation == null and
             try stagingGet(txn, try fk_generation_publication.initialGroupKey(&key, group, command.group_id)) != null) return;
         if (try stagingGet(txn, try placementGenesisKeyForGroup(&key, group, command.group_id)) != null) return;
-        const quepaxa = command.placements[0].record.bootstrap_mode == .quepaxa_genesis;
         const members = if (quepaxa) try self.alloc.alloc(initial_placement.Genesis.Member, command.placements.len) else null;
         defer if (members) |roster| self.alloc.free(roster);
         for (command.placements, 0..) |placement, i| {
@@ -55284,6 +55313,10 @@ pub const RaftApplyStore = struct {
             const encoded = try std.json.Stringify.valueAlloc(self.alloc, genesis, .{});
             defer self.alloc.free(encoded);
             try txn.put(try placementGenesisKeyForGroup(&key, group, command.group_id), encoded);
+        } else if (command.restore_reservation) |proof| {
+            // Identify placements admitted by the mixed-backend command so
+            // terminal cancellation can retire them without a QuePaxa genesis.
+            try txn.put(try restore_staging.raftPlacementKey(&key, group, command.group_id), &proof.plan_digest);
         }
         // All rows share one write transaction and the same bootstrap voter
         // set. The ordinary placement path issues the per-replica version.

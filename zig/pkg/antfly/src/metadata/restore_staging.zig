@@ -2658,6 +2658,10 @@ pub fn sourceArtifactKey(buf: []u8, metadata_group_id: u64, id: Id, target_group
 /// One point-read index per plan/node; the value is a group whose existing
 /// permanent placement-version fence proves this node really owned the plan.
 /// This shares the plan's snapshot/tombstone lifetime, not a separate ledger.
+pub fn raftPlacementKey(buf: []u8, metadata_group_id: u64, target_group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:restore_staging:{d}:raft_placement:{d}", .{ metadata_group_id, target_group });
+}
+
 pub fn authorityNodeKey(buf: []u8, metadata_group_id: u64, id: Id, node_id: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:restore_staging:{d}:authority:{s}:{d}", .{ metadata_group_id, std.fmt.bytesToHex(id, .lower), node_id });
 }

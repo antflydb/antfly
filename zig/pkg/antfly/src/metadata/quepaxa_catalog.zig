@@ -43,6 +43,7 @@ const activation_request = 0;
 const owner_key = @import("quepaxa_owner.zig").catalog_key;
 const restore_placement_key = "quepaxa/catalog-restore-placement-v1";
 const restore_cancel_placement_key = "quepaxa/catalog-restore-cancel-placement-v1";
+const raft_restore_placement_key = "quepaxa/catalog-raft-restore-placement-v1";
 const successor_decoder_key = "quepaxa/catalog-successor-decoder-v1";
 const successor_five_voter_decoder_key = "quepaxa/catalog-successor-five-voters-v1";
 const split_cutover_decoder_key = "quepaxa/catalog-split-cutover-decoder-v1";
@@ -58,7 +59,8 @@ fn splitDecoderKey(source_epoch: ?u64, voters: usize) []const u8 {
 
 fn reservedJobAuthorityKey(key: []const u8) bool {
     return std.mem.eql(u8, key, owner_key) or std.mem.eql(u8, key, restore_placement_key) or
-        std.mem.eql(u8, key, restore_cancel_placement_key) or std.mem.eql(u8, key, successor_decoder_key) or
+        std.mem.eql(u8, key, restore_cancel_placement_key) or std.mem.eql(u8, key, raft_restore_placement_key) or
+        std.mem.eql(u8, key, successor_decoder_key) or
         std.mem.eql(u8, key, successor_five_voter_decoder_key) or
         std.mem.eql(u8, key, split_cutover_decoder_key) or
         std.mem.eql(u8, key, split_successor_cutover_decoder_key) or
@@ -697,6 +699,10 @@ pub fn Group(comptime Peer: type) type {
             };
         }
 
+        pub fn enrollRaftRestorePlacementAt(self: *Self, cut: ReadCut) !bool {
+            return self.enrollDecoderCapabilityAt(cut, raft_restore_placement_key, topology_protocol.quepaxa_raft_restore_placement_version);
+        }
+
         /// Enroll the voter set before starting irreversible source finalization.
         /// Publication can then proceed on the surviving decoder quorum.
         pub fn ensureSplitCutoverReady(self: *Self, source_epoch: ?u64, voters: usize) !void {
@@ -809,14 +815,20 @@ pub fn Group(comptime Peer: type) type {
                 }
                 if (decoded.value.restore_reservation != null) {
                     if (prefix == null) return error.WrongCatalogCut;
-                    const key = if (decoded.value.canceling_restore) restore_cancel_placement_key else restore_placement_key;
-                    const version = if (decoded.value.canceling_restore) restore_cancel_placement_decoder_version else restore_placement_decoder_version;
-                    if (decoded.value.placements.len == 5) {
-                        try self.peer.requireDecoderVersion(topology_protocol.quepaxa_five_voter_restore_version);
-                    } else if (try self.decoderCapabilityReady(key, version)) {
+                    if (decoded.value.placements[0].record.bootstrap_mode == .empty) {
+                        const version = topology_protocol.quepaxa_raft_restore_placement_version;
+                        if (!try self.decoderCapabilityReady(raft_restore_placement_key, version)) return error.ApplicationDecoderUnavailable;
                         try self.peer.requireDecoderQuorum(version);
                     } else {
-                        try self.peer.requireDecoderVersion(version);
+                        const key = if (decoded.value.canceling_restore) restore_cancel_placement_key else restore_placement_key;
+                        const version = if (decoded.value.canceling_restore) restore_cancel_placement_decoder_version else restore_placement_decoder_version;
+                        if (decoded.value.placements.len == 5) {
+                            try self.peer.requireDecoderVersion(topology_protocol.quepaxa_five_voter_restore_version);
+                        } else if (try self.decoderCapabilityReady(key, version)) {
+                            try self.peer.requireDecoderQuorum(version);
+                        } else {
+                            try self.peer.requireDecoderVersion(version);
+                        }
                     }
                 }
             }
