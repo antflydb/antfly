@@ -1673,7 +1673,7 @@ pub const SegmentReader = struct {
     fn pageView(self: *const SegmentReader, field_name: []const u8, kind: SectionType) !?@import("segment_source.zig").View {
         const pages = self.mapped_pages orelse return null;
         const field = findSegmentField(FieldInfo, self.fields, self.fields_sorted, field_name) orelse return null;
-        for (field.sections) |section| {
+        for (field.sections) |*section| {
             if (section.section_type != kind or section.length == 0) continue;
             if (section.validation.load(.acquire) == integrity_invalid) return error.CrcMismatch;
             return try @import("segment_source.zig").View.init(pages.source(), section.offset, section.length);

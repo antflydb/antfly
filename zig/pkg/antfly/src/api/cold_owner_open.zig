@@ -76,6 +76,7 @@ pub const ColdOwnerOpen = struct {
         io: std.Io,
         pending: bool = false,
         group: u64 = 0,
+        request_group: ?u64 = null,
         point_read: bool = false,
     };
 
@@ -112,12 +113,18 @@ pub const ColdOwnerOpen = struct {
         self.signalLocked(group, true);
     }
 
-    fn signalLocked(self: *@This(), group: u64, points_only: bool) void {
+    fn signalLocked(self: *@This(), group: u64, primary_only: bool) void {
         var next = self.waiters.first;
         while (next) |node| {
             next = node.next;
             const waiter: *Waiter = @fieldParentPtr("node", node);
-            if (waiter.group != group or (points_only and !waiter.point_read)) continue;
+            const disjoint = if (waiter.request_group) |requested| requested != waiter.group else false;
+            if (primary_only) {
+                if (waiter.group != group or (!waiter.point_read and !disjoint)) continue;
+            } else if (waiter.group != group and !disjoint) continue;
+            // A disjoint request may enter when its blocker publishes the
+            // primary or either reservation finishes. Admission rechecks all
+            // root, descriptor and capacity fences before using the slot.
             self.waiters.remove(node);
             waiter.done.set(waiter.io);
         }
@@ -283,4 +290,29 @@ test "cold serving wave completes while unrelated replacement open stays paused"
         try std.testing.expect(gate.contains(replacement));
         gate.finish(replacement);
     }
+}
+
+test "disjoint readers recheck admission when primary readiness or either slot allows entry" {
+    var gate: ColdOwnerOpen = .{};
+    gate.begin(7);
+    var same: ColdOwnerOpen.Waiter = .{ .io = std.testing.io, .request_group = 7 };
+    var other: ColdOwnerOpen.Waiter = .{ .io = std.testing.io, .request_group = 9 };
+    try std.testing.expect(gate.subscribe(&same, 7));
+    try std.testing.expect(gate.subscribe(&other, 7));
+    gate.primaryAvailable(7);
+    try std.testing.expect(!same.done.isSet());
+    try std.testing.expect(other.done.isSet());
+    gate.unsubscribe(&other);
+
+    // Both reservations held a primary when the request hit the slot limit.
+    // It subscribed to 8, but the earlier slot can free first.
+    gate.begin(8);
+    try std.testing.expect(gate.subscribe(&other, 8));
+    gate.finish(7);
+    try std.testing.expect(same.done.isSet());
+    try std.testing.expect(other.done.isSet());
+    gate.unsubscribe(&same);
+    gate.unsubscribe(&other);
+    gate.finish(8);
+    try std.testing.expect(!gate.hasPendingRechecks());
 }

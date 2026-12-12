@@ -55,7 +55,8 @@ def build(plan, questions, members, source_files, packed, k=100):
             for line in stream:
                 src = json.loads(line)
                 page = src["page"]
-                for tenant, view in src["views"].items():
+                # Every source page has a public row and optional tenant views.
+                for tenant, view in {"public": {}, **src["views"]}.items():
                     doc = hashlib.sha256((tenant + "\0" + page).encode()).hexdigest()
                     occurrences = pending.get(doc)
                     if occurrences is None:

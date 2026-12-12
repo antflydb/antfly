@@ -484,6 +484,30 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool) !void {
             .point_request = &point,
             .execution_deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s,
         });
+        const RetryPrimary = struct {
+            read: abi.OpeningLookup,
+            ctx: ?*anyopaque,
+            attempts: usize = 0,
+
+            fn lookup(raw: ?*anyopaque, request: *const abi.JsonOperationRequest, out: *abi.VersionedOwnedBytes) callconv(.c) abi.Status {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                self.attempts += 1;
+                if (self.attempts == 1) return .storage_read_temporarily_unavailable;
+                return self.read(self.ctx, request, out);
+            }
+        };
+        Source.lock(&reader.mutex.state);
+        const opening = reader.mutex.reservations.forGroup(2).?.lookup.?;
+        var retry: RetryPrimary = .{ .read = opening.read.?, .ctx = opening.ctx };
+        opening.read = RetryPrimary.lookup;
+        opening.ctx = &retry;
+        reader.mutex.unlock();
+        defer {
+            Source.lock(&reader.mutex.state);
+            opening.read = retry.read;
+            opening.ctx = retry.ctx;
+            reader.mutex.unlock();
+        }
         try std.testing.expectError(error.OpeningPointReadCompleted, reader.acquireDescriptorAfterTransition(
             2,
             "docs",
@@ -494,6 +518,7 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool) !void {
             controls,
             error.StorageKernelOwnerRegistryContended,
         ));
+        try std.testing.expectEqual(@as(usize, 2), retry.attempts);
         try std.testing.expect(point.found);
         try std.testing.expectEqualStrings(doc.json, point.response.bytes());
     }
@@ -9671,7 +9696,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var polled_ns: u64 = 0;
         defer if (controls.trace_query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=owner_retry_summary initial={s} registry={d} transition={d} slot={d} poll_ns={d} elapsed_ns={d} at_ns={d}", .{ id, group_id, @errorName(initial_error), registry_retries, transition_retries, slot_retries, polled_ns, platform_time.monotonicNs() -| trace_start, platform_time.monotonicNs() });
         var reason = initial_error;
-        var waiter: ColdOwnerOpen.Waiter = .{ .io = wait_io, .point_read = controls.point_request != null };
+        var waiter: ColdOwnerOpen.Waiter = .{ .io = wait_io, .request_group = group_id, .point_read = controls.point_request != null };
         defer self.cold_open.unsubscribe(&waiter);
         var retry_controls = controls;
         if (controls.recovery == .join) retry_controls.cold_recheck = &waiter;
@@ -10061,7 +10086,11 @@ pub const ProvisionedKernelOwnerSource = struct {
                         return error.OpeningPointReadCompleted;
                     }
                     kernel_error_identity.statusToError(status) catch |err| switch (err) {
-                        error.StorageReadTemporarilyUnavailable => {},
+                        // The primary is already published. A transient read
+                        // failure needs another admission attempt, just like a
+                        // saturated borrower pool. No second readiness wake
+                        // will arrive while the dense open still owns the slot.
+                        error.StorageReadTemporarilyUnavailable => return error.StorageKernelOwnerTransitionRequired,
                         else => {
                             return tracePointError(group_id, point.consistency, "opening_kernel_lookup", err);
                         },
