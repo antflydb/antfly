@@ -1902,6 +1902,15 @@ pub fn mappedEmptyGenerationHandoffForGroup(alloc: std.mem.Allocator, plan: Plan
     return null;
 }
 
+/// A catalog-bound replacement populated from the current transaction rows
+/// publishes a new generation of the replaced relation, like an empty
+/// generation or a rewrite, so it keeps that relation's SQL identity.
+pub fn isCatalogPopulationReplacement(plan: Plan, target: Target) bool {
+    const capture = target.population orelse return false;
+    const rows = capture.transaction_rows orelse return false;
+    return plan.catalog_binding != null and target.replace != null and rows.image == .current;
+}
+
 pub fn emptyGenerationDestinationFence(plan: Plan, target: Target, range: records.RangeRecord, handoff: GenerationHandoffRange, scope: @import("antfly_local_sources").storage_db_restore_staging_contract.Scope) !@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence {
     const catalog_replacement = plan.catalog_binding != null and target.replace != null and scope.isCatalogCurrentPopulation();
     if (!(target.empty_generation or target.rewrite != null or catalog_replacement) or range.group_id != handoff.target_group_id or

@@ -105,7 +105,8 @@ pub fn verifyDirectory(backing: A, reader: anytype, group: u64, rows: anytype, c
             const oid = binding.sql_relation_id orelse continue;
             try binding.validateLogicalRelationId();
             if (oid >= meta.next_id or binding.id != target.table.table_id or !std.mem.eql(u8, binding.storage_name, target.table.name)) return error.InvalidRestoreStaging;
-            const same_object = target.replace != null and target.schema_only_snapshot == null and (target.empty_generation or target.rewrite != null);
+            const same_object = target.replace != null and target.schema_only_snapshot == null and
+                (target.empty_generation or target.rewrite != null or stages.isCatalogPopulationReplacement(job.plan, target));
             // A canceled independent destination still burned its allocation.
             // Same-object generation histories legitimately reuse one OID.
             if (!same_object and (try fresh_history.getOrPut(backing, oid)).found_existing) return error.InvalidRestoreStaging;
@@ -262,4 +263,51 @@ test "SQL relation OID cold reservations include hidden jobs and reject missing 
     plan.targets = &.{second};
     try db.json(try stages.jobKey(&key, 17, plan.id), stages.Job{ .plan = plan, .plan_digest = try plan.digest(a) });
     try std.testing.expect(try verifyDirectory(a, &db, 17, &rows, null));
+    // Repeated catalog population replacements of OID 7 publish successive
+    // generations of one relation; their shared OID is not a duplicate claim.
+    const population = @import("antfly_local_sources").storage_db_relational_population_contract;
+    const catalog: @import("prepared_transactions.zig").CatalogBinding = .{
+        .fence = .{ .group = 17, .backend = .{ .incarnation = @splat(1), .id = @splat(2), .fence = 3 }, .command = .{ .sequence = 4, .nonce = @splat(5), .executor = @splat(6) }, .database = 2, .principal = @splat(7), .standalone = false },
+        .transaction = @splat(8),
+        .operation = @splat(9),
+        .intent_digest = @splat(10),
+    };
+    const capture: population.Capture = .{
+        .transaction_rows = .{ .transaction = @splat(8), .generation_nonce = @splat(11), .source_rows = 1, .partitions = &.{.{ .partition = 1, .rows = 1, .content = @splat(12) }} },
+        .capture_id = @splat(13),
+        .expires_at_ms = 9000000000000,
+        .definition = @splat(14),
+        .source_definition = @splat(15),
+        .target_schema = @splat(16),
+        .principal_instance = @splat(17),
+        .catalog_revision = 18,
+        .write_version = 19,
+    };
+    var replaced = target.table;
+    for ([_]u8{ 20, 21 }, [_]u64{ 101, 102 }) |plan_id, table_id| {
+        var generation = target;
+        generation.table.table_id = table_id;
+        generation.catalog_binding.?.id = table_id;
+        generation.population = capture;
+        generation.replace = .{ .table = replaced, .ranges = &.{} };
+        replaced = generation.table;
+        const replacement: stages.Plan = .{ .id = @splat(plan_id), .cohort_digest = @splat(2), .catalog_binding = catalog, .targets = &.{generation} };
+        try std.testing.expect(stages.isCatalogPopulationReplacement(replacement, generation));
+        try db.json(try stages.jobKey(&key, 17, replacement.id), stages.Job{ .plan = replacement, .plan_digest = try replacement.digest(a) });
+        try db.json(try stages.progressKey(&key, 17, replacement.id), stages.Progress{ .state = .published });
+    }
+    try std.testing.expect(try verifyDirectory(a, &db, 17, &rows, null));
+    // A frozen-image population is not the replaced relation's current rows,
+    // so it claims a fresh OID and collides with the importing job's OID 7.
+    var frozen = target;
+    frozen.table.table_id = 103;
+    frozen.catalog_binding.?.id = 103;
+    frozen.population = capture;
+    frozen.population.?.transaction_rows.?.image = .frozen;
+    frozen.replace = .{ .table = replaced, .ranges = &.{} };
+    const frozen_plan: stages.Plan = .{ .id = @splat(22), .cohort_digest = @splat(2), .catalog_binding = catalog, .targets = &.{frozen} };
+    try std.testing.expect(!stages.isCatalogPopulationReplacement(frozen_plan, frozen));
+    try db.json(try stages.jobKey(&key, 17, frozen_plan.id), stages.Job{ .plan = frozen_plan, .plan_digest = try frozen_plan.digest(a) });
+    try db.json(try stages.progressKey(&key, 17, frozen_plan.id), stages.Progress{ .state = .published });
+    try std.testing.expectError(error.InvalidRestoreStaging, verifyDirectory(a, &db, 17, &rows, null));
 }
