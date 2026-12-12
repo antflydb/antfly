@@ -2925,3 +2925,62 @@ identify the cause. In eight later traced diagnostic starts, all 648
 public probes were correct despite 22 internal owner admission
 timeouts. Neither injected failure identifies an individual historical
 HTTP failure conclusively.
+
+#### Matched HTTP trial on `bc16ec69f2`
+
+The Linux aarch64 ReleaseFast executable had SHA-256
+`26108012b7dba25bda987f8a73bdd942bd67692c6fedc664820d9b68a5f578ee`.
+Both starts used a fresh writable overlay on the same retained lower
+volume, 4 vCPUs, 8 GiB, the same deterministic plan
+`fc8bea839cef84e266d70d77969b063f789afaa57369918656e82471b1462190`
+and 32 sequential HTTP batches of 32 supplied vectors at write sync.
+The active and replacement probes used scoped API keys. The batch
+writer used administrator Basic authentication. No cache eviction or
+per-container IOPS limit was set between runs. The second start could
+reuse lower-file pages. This was a diagnostic pair, separate from the
+300-IOPS scheduled 4-bit DB trials. Neither server used the test-only
+projection image. The first run included five seconds of process-wide
+major-fault sampling during replacement.
+
+| Measurement | First | Repeat |
+| --- | ---: | ---: |
+| Acknowledged rows | 1,024 | 1,024 |
+| Dispatch through final acknowledgement (s) | 13.85 | 8.84 |
+| Acknowledged rows/s | 73.9 | 115.8 |
+| Batch p95 / p99 / max (ms) | 753 / 1,018 / 1,018 | 830 / 1,176 / 1,176 |
+| Verified active reads during writes | 27 | 17 |
+| Verified active arrivals through convergence | 262/262 | 23/23 |
+| Active arrival p95 / p99 / max (ms) | 155 / 1,310 / 2,310 | 154 / 155 / 155 |
+| First targeted hit after last ack (s) | 100.37 | 0.61 |
+| Applied reached target after last ack (s) | 112.45 | 0.74 |
+| Broad rank one after last ack (s) | 117.40 | 2.71 |
+| Slowest broad replacement lookup (s) | 64.37 | 1.14 |
+| Lower device reads after ack through completion | 21,620 | 634 |
+| Lower device MB in that window | 320.52 | 11.99 |
+| Restart to first correct authorized document (s) | 1.92 | 1.96 |
+
+Both processes advanced from 9078 to 9110/9110 before restart with
+zero skipped arrivals, query errors or observed scope violations.
+The probes checked one known-positive active hit throughout. Ordinary
+misses before replacement visibility count toward freshness latency.
+Both failed the 500 ms batch p95 gate. Only the repeat met the
+2 s targeted and 10 s sequence and broad gates. On restart, two and
+five transport attempts respectively preceded the first correct read.
+After that read each start passed 252 checks over twelve seconds.
+Both tenants saw the expected page and tenant for their own key and
+404 for foreign and absent keys in both consistency modes. Neither
+run recorded a shared-owner retention event, so these outcomes cannot
+establish a causal effect of the new retirement rule.
+
+The first start spent 106.13 s opening 3,072 source-vector blocks,
+versus 0.030 s on repeat. A maintenance open had already hit its
+deadline. Applying the 1,024-row dense replay window took 91.09 s
+versus 0.182 s. The first broad request spent 64.36 s inside kernel
+query execution. During a five-second sample, 162 of 170 process
+major faults mapped to posting files and eight to vector blocks.
+This sample includes concurrent replay and cannot allocate those
+faults to a single query. The first run had thirteen apply waits over
+200 ms, all with one shared reader observed at queue time. Its slowest
+write waited 872 ms for apply. The two slowest repeat writes spent
+731 and 1,067 ms respectively in the source WAL sync interval. The
+identity of the shared reader remains unverified.
