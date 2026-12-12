@@ -34,6 +34,12 @@ export class InferenceWeb {
     await fixture.loadWhisper?.(files, precision, progress);
     return { precision: precision ?? "fp32", bytes: 16, ...fixture.info };
   }
+  async loadParakeetBundle(files, progress, precision) {
+    const fixture = globalThis.inferenceFixture;
+    fixture.loads.push(files);
+    await fixture.loadParakeet?.(files, precision, progress);
+    return { precision: precision ?? "q4_0", bytes: 16, ...fixture.info };
+  }
   async transcribe(request) {
     const value = (await globalThis.inferenceFixture.transcribe?.(request)) ?? { text: "" };
     return { value, elapsedMs: 1, wasmBytes: 1024 };

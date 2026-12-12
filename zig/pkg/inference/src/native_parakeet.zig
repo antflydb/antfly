@@ -453,6 +453,7 @@ pub const Model = struct {
             var transcript = try parakeet_arch.transcribeFeaturesWithOptions(cb, allocator, self.config, features.data, features.frames, positions, &self.convolutions, self.profile_sections, decoder_cb, .{
                 .control = options.control,
                 .max_tokens = if (options.max_tokens) |limit| limit - token_count else null,
+                .dictionary_sequences = options.dictionary_sequences,
             });
             defer transcript.deinit(allocator);
             timing.encoder_ns += transcript.timing.encoder_ns;

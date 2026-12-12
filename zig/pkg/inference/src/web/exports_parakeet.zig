@@ -115,6 +115,13 @@ export fn parakeet_transcribe_alloc(
     return @intCast(text.len);
 }
 
+/// Names to prefer, as a JSON array of strings. Returns how many are in use;
+/// zero with a recorded error means the call failed.
+export fn parakeet_set_dictionary(handle: u32, entries_ptr: [*]const u8, entries_len: Len) u32 {
+    diagnostics.clear();
+    return api.setDictionary(handle, web_host.sliceConst(u8, entries_ptr, entries_len)) catch |err| fail(err);
+}
+
 /// Writes [encoder_frames, tokens, audio_seconds] and returns the count.
 export fn parakeet_last_stats(handle: u32, out_ptr: [*]f64, out_capacity: Len) u32 {
     diagnostics.clear();

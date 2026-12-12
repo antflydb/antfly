@@ -46,6 +46,7 @@ pub extern "webgpu" fn gpu_modern_op(input: GpuBufferId, indices: GpuBufferId, o
 /// FastConformer relative-position attention (generated `tile_relative_attention_*`).
 pub extern "webgpu" fn gpu_relative_attention(q_content: GpuBufferId, q_position: GpuBufferId, k: GpuBufferId, v: GpuBufferId, positions: GpuBufferId, out: GpuBufferId, seq_len: u32, heads: u32, head_dim: u32, scale: f32) void;
 pub extern "webgpu" fn gpu_conv1d_im2col(input: GpuBufferId, out: GpuBufferId, len: u32, channels: u32, time: u32, kernel: u32, stride: u32, padding: u32, out_time: u32, time_major: u32) void;
+pub extern "webgpu" fn gpu_parakeet_conv2d(input: GpuBufferId, weight: GpuBufferId, bias: GpuBufferId, out: GpuBufferId, batch: u32, in_channels: u32, out_channels: u32, height: u32, width: u32, kernel_h: u32, kernel_w: u32, stride_h: u32, stride_w: u32, pad_h: u32, pad_w: u32, groups: u32, out_h: u32, out_w: u32) void;
 pub extern "webgpu" fn gpu_attention_local(q: GpuBufferId, k: GpuBufferId, v: GpuBufferId, mask: GpuBufferId, out: GpuBufferId, batch: u32, seq: u32, heads: u32, dim: u32, window: u32) void;
 extern "webgpu" fn gpu_add(a: GpuBufferId, b: GpuBufferId, out: GpuBufferId, len: u32) void;
 extern "webgpu" fn gpu_add_broadcast(a: GpuBufferId, b: GpuBufferId, out: GpuBufferId, len: u32, a_len: u32, b_len: u32) void;

@@ -19,7 +19,7 @@ import { streamRegisterGguf } from './runtime/gguf-stream.js';
 import { ExtractionSession } from './runtime/extraction-session.js';
 import { WhisperSession } from './runtime/whisper-session.js';
 import { blobReader, diarize, loadDiarizer, openDiarizationStream, unloadDiarizer } from './runtime/diarization-session.js';
-import { loadParakeet, transcribeParakeet, unloadParakeet } from './runtime/parakeet-session.js';
+import { ParakeetSession } from './runtime/parakeet-session.js';
 
 // Replaced with a content identity when preparing the npm runtime assets.
 const INFERENCE_RUNTIME_ID = '__ANTFLY_RUNTIME_ID__';
@@ -212,6 +212,7 @@ function getGpuImports(memoryFn) {
     gpu_conv1d_im2col: (input, out, len, channels, time, kernel, stride, padding, outTime, timeMajor) => gpuAsync({ cmd: 'conv1d_im2col', input, out, len, channels, time, kernel, stride, padding, outTime, timeMajor }),
     gpu_relative_attention: (qContent, qPosition, k, v, positions, out, seqLen, heads, headDim, scale) => gpuAsync({ cmd: 'relative_attention', qContent, qPosition, k, v, positions, out, seqLen, heads, headDim, scale }),
     gpu_attention_local: (q, k, v, mask, out, batch, seqLen, numHeads, headDim, window) => gpuAsync({ cmd: 'attention_local', q, k, v, mask, out, batch, seqLen, numHeads, headDim, window }),
+    gpu_parakeet_conv2d: (input, weight, bias, out, batch, inChannels, outChannels, height, width, kernelH, kernelW, strideH, strideW, padH, padW, groups, outH, outW) => gpuAsync({ cmd: 'parakeet_conv2d', input, weight, bias, out, batch, inChannels, outChannels, height, width, kernelH, kernelW, strideH, strideW, padH, padW, groups, outH, outW }),
 
     gpu_add: (a, b, out, len) => {
       gpuAsync({ cmd: 'add', a, b, out, len });
@@ -661,6 +662,7 @@ self.onmessage = async (e) => {
             gpu_modern_op: () => {},
             gpu_conv1d_im2col: () => {},
             gpu_relative_attention: () => {},
+            gpu_parakeet_conv2d: () => {},
             gpu_deberta_disentangled_attention: () => {},
             gpu_causal_attention: () => {},
             gpu_gqa_causal_attention: () => {},
@@ -681,6 +683,7 @@ self.onmessage = async (e) => {
         wasm.init();
         extraction = new ExtractionSession(wasm, abi);
         whisper = new WhisperSession(abi);
+        parakeet = new ParakeetSession(abi);
 
         self.postMessage({ type: 'init-done', id, runtimeId: INFERENCE_RUNTIME_ID });
         break;
@@ -1350,6 +1353,24 @@ self.onmessage = async (e) => {
         break;
       }
 
+      // --- Parakeet worker handlers ---
+
+      case 'parakeet-load': {
+        const model = await parakeet.load(e.data.files, e.data.precision, progress => self.postMessage({ type: 'progress', id, ...progress }));
+        self.postMessage({ type: 'parakeet-load-done', id, model });
+        break;
+      }
+      case 'parakeet-run': {
+        const result = parakeet.transcribe(e.data.pcm, undefined, undefined, e.data.dictionary, e.data.maxDuration);
+        self.postMessage({ type: 'parakeet-run-done', id, result });
+        break;
+      }
+      case 'parakeet-unload': {
+        parakeet.unload();
+        self.postMessage({ type: 'parakeet-unload-done', id });
+        break;
+      }
+
       // --- Whisper worker handlers ---
 
       case 'whisper-load': {
@@ -1365,38 +1386,6 @@ self.onmessage = async (e) => {
       case 'whisper-unload': {
         whisper.unload();
         self.postMessage({ type: 'whisper-unload-done', id });
-        break;
-      }
-
-      // --- Parakeet worker handlers ---
-
-      case 'parakeet-load': {
-        const files = e.data.files;
-        if (parakeet) unloadParakeet(abi, parakeet);
-        parakeet = null;
-        const weights = files.get('model.safetensors') ?? [...files].find(([name]) => name.endsWith('.gguf'))?.[1];
-        parakeet = await loadParakeet({
-          abi,
-          config: new Uint8Array(await files.get('config.json').arrayBuffer()),
-          processor: files.has('processor_config.json') ? new Uint8Array(await files.get('processor_config.json').arrayBuffer())
-            : files.has('preprocessor_config.json') ? new Uint8Array(await files.get('preprocessor_config.json').arrayBuffer()) : null,
-          tokenizer: new Uint8Array(await files.get('tokenizer.json').arrayBuffer()),
-          weights: blobReader(weights),
-          onProgress: progress => self.postMessage({ type: 'progress', id, ...progress }),
-        });
-        self.postMessage({ type: 'parakeet-load-done', id, model: { format: parakeet.format, weightBytes: parakeet.weightBytes, tensorCount: parakeet.tensorCount } });
-        break;
-      }
-      case 'parakeet-run': {
-        if (!parakeet) throw new Error('No Parakeet model is loaded');
-        const result = transcribeParakeet(abi, parakeet, e.data.pcm, e.data.sampleRate);
-        self.postMessage({ type: 'parakeet-run-done', id, result });
-        break;
-      }
-      case 'parakeet-unload': {
-        if (parakeet) unloadParakeet(abi, parakeet);
-        parakeet = null;
-        self.postMessage({ type: 'parakeet-unload-done', id });
         break;
       }
 

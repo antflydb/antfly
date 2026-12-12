@@ -22,6 +22,11 @@
 // A reader is `{ size, read(offset, length) -> Promise<Uint8Array> }`.
 // `blobReader(blob)` adapts a File/Blob; Node callers can wrap a file handle.
 
+import { inspectBundle } from './extraction-bundle.js';
+import { verifyBundlePins } from './bundle-integrity.js';
+
+export const PARAKEET_ABI_VERSION = 2;
+
 const SAFETENSORS_TYPES = { F32: 0, F16: 1, BF16: 30 };
 const GGUF_BLOCK = {
   0: [1, 4], 1: [1, 2], 30: [1, 2], // F32, F16, BF16
@@ -284,6 +289,113 @@ export function transcribeParakeet(abi, model, pcm, sampleRate) {
   }
 }
 
+/** Names to prefer in the transcriptions that follow (TDT checkpoints). Replaces
+ * any earlier list; an empty list clears it. Returns how many entries are in use. */
+export function setParakeetDictionary(abi, model, entries) {
+  if (!Array.isArray(entries) || entries.some(entry => typeof entry !== 'string')) {
+    throw new TypeError('dictionary must be an array of strings');
+  }
+  const bytes = textEncoder.encode(JSON.stringify(entries));
+  const ptr = abi.alloc(bytes.length);
+  if (!ptr) throw abi.error(`WASM alloc failed for ${bytes.length} bytes`);
+  try {
+    abi.writeArray(Uint8Array, ptr, bytes);
+    return abi.invoke('parakeet_set_dictionary', [model.handle, ptr, abi.size(bytes.length)]);
+  } finally {
+    abi.free(ptr, bytes.length);
+  }
+}
+
 export function unloadParakeet(abi, model) {
   if (model?.handle) abi.exports.parakeet_unload(model.handle);
+}
+
+export function validateParakeetRequest({ prompt, max_tokens, dictionary }) {
+  if (prompt !== undefined) throw new TypeError('Parakeet does not support prompt; use dictionary for names and terms');
+  if (max_tokens !== undefined) throw new TypeError('Parakeet does not support max_tokens');
+  if (dictionary !== undefined && (!Array.isArray(dictionary) || dictionary.some(entry => typeof entry !== 'string')))
+    throw new TypeError('dictionary must be an array of strings');
+}
+
+// Owns one streamed model. Decoding and dictionary biasing stay in the shared
+// native/WASM implementation; only audio downmixing and request lifetime live here.
+export class ParakeetSession {
+  constructor(abi) {
+    this.abi = abi;
+  }
+
+  async load(files, precision, progress) {
+    if (this.loading) throw new Error('Parakeet bundle load in progress');
+    if (this.bundle) throw new Error('Unload the current Parakeet model first');
+    this.loading = true;
+    try {
+      const abi = this.abi;
+      if (abi.exports.parakeet_abi_version?.() !== PARAKEET_ABI_VERSION ||
+          !['parakeet_create', 'parakeet_register_tensor', 'parakeet_finalize', 'parakeet_set_dictionary',
+            'parakeet_transcribe_alloc', 'parakeet_last_stats', 'parakeet_unload'].every(name => typeof abi.exports[name] === 'function'))
+        throw Object.assign(new Error('Parakeet WASM ABI mismatch; rebuild browser assets'), { code: 'RUNTIME_INCOMPATIBLE' });
+      const info = await inspectBundle(files, precision);
+      if (info.architecture !== 'parakeet') throw new Error('Expected a Parakeet bundle');
+      await verifyBundlePins(abi, info, progress);
+      const file = info.weights[0];
+      const tokenizer = await info.files.get('tokenizer.json').text();
+      progress?.({ stage: 'weights', file, loaded: 0, total: info.bytes });
+      const model = await loadParakeet({
+        abi, config: info.config, processor: info.processor, tokenizer, weights: blobReader(info.files.get(file)),
+        onProgress: p => progress?.({ stage: 'weights', file, loaded: p.loaded, total: p.total }),
+      });
+      try {
+        progress?.({ stage: 'weights', file, loaded: info.bytes, total: info.bytes });
+        this.bundle = { model, config: info.config };
+        const { files: _, processor: _processor, ...publicInfo } = info;
+        return { ...publicInfo, format: model.format, weightBytes: model.weightBytes, tensorCount: model.tensorCount };
+      } catch (error) {
+        if (!abi.invalidated) unloadParakeet(abi, model);
+        throw error;
+      }
+    } finally {
+      this.loading = false;
+    }
+  }
+
+  unload() {
+    if (this.loading) throw new Error('Parakeet bundle load in progress');
+    if (!this.bundle) return;
+    const { model } = this.bundle;
+    this.bundle = undefined;
+    unloadParakeet(this.abi, model);
+  }
+
+  transcribe({ samples, sampleRate, channels }, max_tokens, prompt, dictionary, maxDuration = 30) {
+    validateParakeetRequest({ max_tokens, prompt, dictionary });
+    if (!this.bundle) throw new Error('Load a Parakeet bundle before transcribing');
+    if (!(samples instanceof Float32Array) || !Number.isInteger(channels) || channels <= 0 || samples.length % channels ||
+        !Number.isInteger(sampleRate) || sampleRate <= 0)
+      throw new TypeError('Parakeet requires interleaved Float32 PCM with valid channels and sample rate');
+    if (!samples.length) throw new Error('Decoded audio clip is empty');
+    if (samples.length / channels / sampleRate > maxDuration) throw new Error(`Audio clip exceeds ${maxDuration} seconds; split it before transcribing`);
+    const { model, config } = this.bundle;
+    if (dictionary?.length && config.model_type !== 'parakeet_tdt')
+      throw new Error('Parakeet dictionary biasing requires a TDT model');
+    const abi = this.abi, start = performance.now();
+    let pcm = samples;
+    if (channels !== 1) {
+      pcm = new Float32Array(samples.length / channels);
+      for (let frame = 0; frame < pcm.length; frame++) {
+        let sum = 0;
+        for (let channel = 0; channel < channels; channel++) sum += samples[frame * channels + channel];
+        pcm[frame] = sum / channels;
+      }
+    }
+    let used = 0;
+    try {
+      if (dictionary?.length) used = setParakeetDictionary(abi, model, dictionary);
+      const { text, stats } = transcribeParakeet(abi, model, pcm, sampleRate);
+      return { value: { text, dictionary_entries_used: used }, stats, elapsedMs: performance.now() - start, wasmBytes: abi.exports.memory.buffer.byteLength };
+    } finally {
+      // The low-level ABI stores a model-wide dictionary; public requests must
+      // never inherit it, including when transcription returns an error.
+      if (used && !abi.invalidated) setParakeetDictionary(abi, model, []);
+    }
+  }
 }

@@ -37,6 +37,8 @@ export * from "./contracts.js";
 export * from "./lifecycle.js";
 export { RUNTIME_COMPATIBILITY } from "./runtime-compatibility.js";
 
+const WEBGPU_BUFFER_BUDGET = 1024 ** 3;
+
 type BundleInfo = {
   architecture: string;
   family: ModelFamily;
@@ -66,6 +68,11 @@ type Runtime = {
     precision?: WeightPrecision,
     progress?: (p: InferenceProgress) => void
   ) => Promise<BundleInfo>;
+  loadParakeetBundle: (
+    files: BundleFiles,
+    progress?: (p: InferenceProgress) => void,
+    precision?: WeightPrecision
+  ) => Promise<BundleInfo>;
   transcribe: (
     request: TranscribeRequest
   ) => Promise<Omit<RunResult<TranscribeResponse>, "backend">>;
@@ -77,7 +84,7 @@ type Runtime = {
   destroy: (reason?: Error) => void;
 };
 type Gpu = {
-  init: () => Promise<boolean>;
+  init: (options?: { parakeet: boolean }) => Promise<boolean>;
   destroy: () => void;
   device?: {
     lost: Promise<{ message: string }>;
@@ -266,7 +273,11 @@ export class Inference {
       precision: result.precision,
       bytes: result.bytes,
       qualified: false as const,
-      cpuReason: result.cpuReason,
+      cpuReason:
+        result.cpuReason ??
+        (result.architecture === "parakeet" && result.bytes >= WEBGPU_BUFFER_BUDGET
+          ? "This Parakeet checkpoint exceeds the browser WebGPU weight budget. Use WASM CPU or quantized weights."
+          : undefined),
       tasks: result.tasks ?? [],
       capabilities: result.capabilities ?? [],
       execution: result.execution,
@@ -362,9 +373,11 @@ export class Inference {
         const { WebGPUOps } = await moduleAt(this.assets, "webgpu-ops.js");
         check();
         pendingGpu = new WebGPUOps();
-        pendingGpu.maxBufferBytes = 1024 ** 3;
+        pendingGpu.maxBufferBytes = WEBGPU_BUFFER_BUDGET;
         progress({ stage: "gpu-init", loaded: 0, total: 1 });
-        const initialized = await pendingGpu.init();
+        const initialized = await (inspected.architecture === "parakeet"
+          ? pendingGpu.init({ parakeet: true })
+          : pendingGpu.init());
         check();
         if (!initialized) {
           fallbackReason = pendingGpu.lastInitError ?? "WebGPU initialization failed";
@@ -420,7 +433,9 @@ export class Inference {
       check();
       const loaded = await (inspected.architecture === "whisper"
         ? runtime.loadWhisperBundle(files, options.precision, progress)
-        : runtime.loadExtractionBundle(files, options.precision, progress));
+        : inspected.architecture === "parakeet"
+          ? runtime.loadParakeetBundle(files, progress, options.precision)
+          : runtime.loadExtractionBundle(files, options.precision, progress));
       check();
       this.files = files;
       this.precision = options.precision;

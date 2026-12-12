@@ -437,7 +437,7 @@ test("transcription selects the Whisper loader and preserves binary audio, promp
   client.dispose();
 });
 
-test("non-Whisper models reject transcription without losing the loaded model", async () => {
+test("non-transcription models reject transcription without losing the loaded model", async () => {
   const client = new Inference(assets);
   const model = await client.loadModel(bundle());
   await assert.rejects(client.transcribe({ audio: new Blob(["audio"]) }), code("UNSUPPORTED_TASK"));
@@ -515,4 +515,42 @@ test("Whisper uses the last decoder row and accepts EOS on the first token", asy
   const logits = Float32Array.of(100, 0, 0, 0, 0, 1, 2, 4, 3, 200);
   assert.equal(selectWhisperToken(logits, 5, controls, true), null);
   assert.equal(selectWhisperToken(logits, 5, controls, false), 3);
+});
+
+test("Parakeet exposes transcription and opts into only its GPU shaders", async () => {
+  whisperInfo();
+  inferenceFixture.info = {
+    ...inferenceFixture.info,
+    family: "parakeet",
+    architecture: "parakeet",
+    runtimeArchitecture: "parakeet",
+  };
+  gpuAvailable();
+  inferenceFixture.initGpu = async (_gpu, options) => {
+    assert.deepEqual(options, { parakeet: true });
+    return true;
+  };
+  inferenceFixture.load = () => assert.fail("Parakeet must not enter extraction");
+  inferenceFixture.loadWhisper = () => assert.fail("Parakeet must not enter Whisper");
+  inferenceFixture.loadParakeet = (_files, precision) => assert.equal(precision, "q4_0");
+  inferenceFixture.run = () => assert.fail("Audio must not enter extraction JSON");
+  const client = new Inference(assets);
+  const model = await client.loadModel(bundle(), { precision: "q4_0" });
+  assert.equal(model.family, "parakeet");
+  assert.equal(model.architecture, "parakeet");
+  assert.equal(model.backend, "webgpu");
+  assert.equal(model.precision, "q4_0");
+  const audio = new Uint8Array([1, 2, 3]), dictionary = ["Kwabena Osei"];
+  inferenceFixture.transcribe = async (request) => {
+    assert.equal(request.audio, audio);
+    assert.equal(request.dictionary, dictionary);
+    return { text: "Kwabena Osei", dictionary_entries_used: 1 };
+  };
+  assert.deepEqual((await client.transcribe({ audio, dictionary })).value, {
+    text: "Kwabena Osei",
+    dictionary_entries_used: 1,
+  });
+  await assert.rejects(client.extract(request), code("UNSUPPORTED_TASK"));
+  await assert.rejects(client.embed({ input: "hello" }), code("UNSUPPORTED_TASK"));
+  client.dispose();
 });

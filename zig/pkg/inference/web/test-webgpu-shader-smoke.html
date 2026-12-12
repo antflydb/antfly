@@ -297,6 +297,178 @@
       return readF32(scratchPtr, len);
     }
 
+    function relativeAttentionReference(qU, qV, k, v, r, frames, heads, dim, scale) {
+      const stride = heads * dim;
+      const result = new Array(frames * stride);
+      for (let query = 0; query < frames; query++) {
+        for (let head = 0; head < heads; head++) {
+          const scores = new Float64Array(frames);
+          const qBase = query * stride + head * dim;
+          let maximum = -Infinity;
+          for (let key = 0; key < frames; key++) {
+            let content = 0, position = 0;
+            const kBase = key * stride + head * dim;
+            const rBase = (frames - 1 + key - query) * stride + head * dim;
+            for (let d = 0; d < dim; d++) {
+              content += qU[qBase + d] * k[kBase + d];
+              position += qV[qBase + d] * r[rBase + d];
+            }
+            scores[key] = content * scale + position * scale;
+            maximum = Math.max(maximum, scores[key]);
+          }
+          let sum = 0;
+          for (let key = 0; key < frames; key++) {
+            scores[key] = Math.exp(scores[key] - maximum);
+            sum += scores[key];
+          }
+          for (let d = 0; d < dim; d++) {
+            let value = 0;
+            for (let key = 0; key < frames; key++) value += scores[key] * v[key * stride + head * dim + d];
+            result[qBase + d] = value / sum;
+          }
+        }
+      }
+      return result;
+    }
+
+    async function runParakeetRelativeAttention(gpu, imports) {
+      for (const [frames, heads, dim, worker] of [
+        [1, 2, 64, false], [3, 2, 128, true], [17, 3, 128, false],
+        [35, 2, 64, true],
+      ]) {
+        const ids = [];
+        try {
+          const size = frames * heads * dim;
+          const qU = Float32Array.from({ length: size }, (_, i) => ((i * 13 + 5) % 37 - 18) / 16);
+          const qV = Float32Array.from({ length: size }, (_, i) => ((i * 7 + 3) % 43 - 21) / 32);
+          const k = Float32Array.from({ length: size }, (_, i) => ((i * 17 + 1) % 47 - 23) / 16);
+          const v = Float32Array.from({ length: size }, (_, i) => ((i * 5 + 9) % 53 - 26) / 32);
+          const r = Float32Array.from({ length: (2 * frames - 1) * heads * dim }, (_, i) =>
+            ((i * 19 + 11) % 59 - 29) / 16 + Math.floor(i / (heads * dim)) / 32);
+          for (const values of [qU, qV, k, v, r]) ids.push(await uploadF32(gpu, imports, values));
+          const out = gpu.createBuffer(size * 4);
+          ids.push(out);
+          const scale = Math.fround(0.37);
+          if (worker) {
+            await gpu.handleWorkerCommand({
+              cmd: 'relative_attention', qContent: ids[0], qPosition: ids[1], k: ids[2],
+              v: ids[3], positions: ids[4], out, seqLen: frames, heads, headDim: dim, scale,
+            }, new SharedArrayBuffer(64));
+          } else {
+            imports.gpu_relative_attention(...ids, frames, heads, dim, scale);
+          }
+          expectClose(`relative attention T${frames}/H${heads}/D${dim}${worker ? ' worker' : ''}`,
+            await downloadF32(gpu, imports, out, size),
+            relativeAttentionReference(qU, qV, k, v, r, frames, heads, dim, scale));
+        } finally {
+          for (const id of ids) gpu.freeBuffer(id);
+        }
+      }
+    }
+
+    function conv2dNchwReference(input, weight, bias, p) {
+      const { batch, inChannels, outChannels, height, width, kernelH, kernelW,
+        strideH, strideW, padH, padW, groups, outH, outW } = p;
+      const result = new Array(batch * outChannels * outH * outW);
+      const inGroup = inChannels / groups, outGroup = outChannels / groups;
+      for (let b = 0; b < batch; b++) for (let oc = 0; oc < outChannels; oc++) {
+        for (let oy = 0; oy < outH; oy++) for (let ox = 0; ox < outW; ox++) {
+          let sum = 0;
+          for (let ic = 0; ic < inGroup; ic++) {
+            const channel = Math.floor(oc / outGroup) * inGroup + ic;
+            for (let ky = 0; ky < kernelH; ky++) for (let kx = 0; kx < kernelW; kx++) {
+              const iy = oy * strideH + ky - padH, ix = ox * strideW + kx - padW;
+              if (iy >= 0 && iy < height && ix >= 0 && ix < width) {
+                sum += input[((b * inChannels + channel) * height + iy) * width + ix]
+                  * weight[((oc * inGroup + ic) * kernelH + ky) * kernelW + kx];
+              }
+            }
+          }
+          result[((b * outChannels + oc) * outH + oy) * outW + ox] = sum + (bias ? bias[oc] : 0);
+        }
+      }
+      return result;
+    }
+
+    async function runParakeetConv2d(gpu, imports) {
+      // First stem layer, ragged regular/grouped tiles, spatial and temporal
+      // depthwise, and pointwise K/channel tails all retain NCHW storage.
+      const cases = [
+        ['first layer', 1, 1, 256, 9, 11, 3, 3, 2, 2, 1, 1, 1, true, false],
+        ['regular', 2, 3, 5, 5, 7, 3, 2, 2, 1, 1, 0, 1, true, true],
+        ['grouped', 2, 6, 10, 7, 5, 3, 3, 2, 1, 1, 2, 2, false, false],
+        ['depthwise', 2, 5, 5, 5, 7, 3, 3, 2, 1, 1, 1, 5, true, true],
+        ['temporal depthwise', 1, 1024, 1024, 17, 1, 9, 1, 1, 1, 4, 0, 1024, false, false],
+        ['pointwise', 2, 19, 21, 3, 5, 1, 1, 1, 1, 0, 0, 1, true, true],
+      ];
+      for (const [name, batch, inChannels, outChannels, height, width, kernelH,
+        kernelW, strideH, strideW, padH, padW, groups, hasBias, worker] of cases) {
+        const ids = [];
+        try {
+          const outH = Math.floor((height + 2 * padH - kernelH) / strideH) + 1;
+          const outW = Math.floor((width + 2 * padW - kernelW) / strideW) + 1;
+          const p = { batch, inChannels, outChannels, height, width, kernelH, kernelW,
+            strideH, strideW, padH, padW, groups, outH, outW };
+          const input = Float32Array.from({ length: batch * inChannels * height * width }, (_, i) => ((i * 7 + 3) % 37 - 18) / 16);
+          const weight = Float32Array.from({ length: outChannels * (inChannels / groups) * kernelH * kernelW }, (_, i) => ((i * 13 + 9) % 43 - 21) / 32);
+          const bias = hasBias ? Float32Array.from({ length: outChannels }, (_, i) => (i % 11 - 5) / 16) : null;
+          const x = await uploadF32(gpu, imports, input); ids.push(x);
+          const w = await uploadF32(gpu, imports, weight); ids.push(w);
+          const biasId = bias ? await uploadF32(gpu, imports, bias) : 0;
+          if (biasId) ids.push(biasId);
+          const size = batch * outChannels * outH * outW;
+          const out = gpu.createBuffer(size * 4); ids.push(out);
+          if (worker) {
+            await gpu.handleWorkerCommand({ cmd: 'parakeet_conv2d', input: x, weight: w, bias: biasId, out, ...p },
+              new SharedArrayBuffer(64));
+          } else {
+            imports.gpu_parakeet_conv2d(x, w, biasId, out, batch, inChannels, outChannels,
+              height, width, kernelH, kernelW, strideH, strideW, padH, padW, groups, outH, outW);
+          }
+          expectClose(`NCHW convolution ${name}${worker ? ' worker' : ''}`,
+            await downloadF32(gpu, imports, out, size), conv2dNchwReference(input, weight, bias, p));
+        } finally {
+          for (const id of ids) gpu.freeBuffer(id);
+        }
+      }
+    }
+
+    async function runParakeetModernOps(gpu, imports) {
+      const ids = [];
+      try {
+        const dim = 7, rows = 3;
+        const values = Float32Array.from({ length: rows * dim * 2 }, (_, i) => ((i * 7) % 29 - 14) / 4);
+        const input = await uploadF32(gpu, imports, values); ids.push(input);
+        const out = gpu.createBuffer(values.length * 4); ids.push(out);
+        imports.gpu_modern_op(input, 0, out, rows * dim, 6, dim, 0, 0, 0, 0);
+        const glu = Array.from({ length: rows * dim }, (_, i) => {
+          const source = Math.floor(i / dim) * 2 * dim + i % dim;
+          return values[source] * (1 / (1 + Math.exp(-values[source + dim])));
+        });
+        expectClose('GLU distinct row gates', await downloadF32(gpu, imports, out, glu.length), glu);
+        imports.gpu_modern_op(input, 0, out, values.length, 8, 0, 0, 0, 0, 0);
+        expectClose('SiLU', await downloadF32(gpu, imports, out, values.length),
+          Array.from(values, x => x / (1 + Math.exp(-x))));
+        imports.gpu_modern_op(input, 0, out, values.length, 9, 0, 0, 0, 0, 0.5);
+        expectClose('scalar multiply', await downloadF32(gpu, imports, out, values.length),
+          Array.from(values, x => x * 0.5));
+        const batch = 2, channels = 3, time = 5, width = 2;
+        const source = Float32Array.from({ length: batch * channels * time * width }, (_, i) => i - 17);
+        const transposeInput = await uploadF32(gpu, imports, source); ids.push(transposeInput);
+        const transposeOut = gpu.createBuffer(source.length * 4); ids.push(transposeOut);
+        imports.gpu_modern_op(transposeInput, 0, transposeOut, source.length, 7, width, time, channels, 0, 0);
+        const expected = [];
+        for (let b = 0; b < batch; b++) for (let t = 0; t < time; t++) {
+          for (let c = 0; c < channels; c++) for (let w = 0; w < width; w++) {
+            expected.push(source[((b * channels + c) * time + t) * width + w]);
+          }
+        }
+        expectClose('NCHW to NTCW transpose', await downloadF32(gpu, imports, transposeOut, expected.length), expected, 0);
+      } finally {
+        for (const id of ids) gpu.freeBuffer(id);
+      }
+    }
+
     async function runAttention(gpu, imports, name) {
       const ids = [];
       try {
@@ -639,7 +811,7 @@
         if (!navigator.gpu) throw new Error('navigator.gpu is unavailable');
 
         const gpu = new WebGPUOps();
-        const ok = await gpu.init();
+        const ok = await gpu.init({ parakeet: true });
         if (!ok) throw new Error(gpu.lastInitError ?? 'WebGPU init failed');
 
         const imports = gpu.getImports(memory);
@@ -738,6 +910,9 @@
         await runBroadcast(gpu, imports);
         await runResidentTransformerBlock(gpu, imports);
         await runConvolutionStem(gpu, imports);
+        await runParakeetRelativeAttention(gpu, imports);
+        await runParakeetConv2d(gpu, imports);
+        await runParakeetModernOps(gpu, imports);
 
         log('RESULT: PASS');
         document.body.dataset.result = 'PASS';

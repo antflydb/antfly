@@ -96,6 +96,10 @@ for (const format of GENERATED_QUANT_FORMATS) {
   SHADER_PATHS[`matmulTransB${format}Mmv`] = `./shaders/generated/quant_mmv_${format.toLowerCase()}.wgsl`;
 }
 
+const PARAKEET_SHADER_PATHS = {
+  conv2dNchwF32: './shaders/conv2d_nchw_f32.wgsl',
+};
+
 const TILE = 16;
 const GQA_K_FORMAT_F32 = 0;
 const GQA_K_FORMAT_POLAR4 = 1;
@@ -127,9 +131,9 @@ async function loadShaderText(path) {
   return resp.text();
 }
 
-async function loadShaderSources() {
+async function loadShaderSources(paths = SHADER_PATHS) {
   const entries = await Promise.all(
-    Object.entries(SHADER_PATHS).map(async ([key, path]) => [key, await loadShaderText(path)]),
+    Object.entries(paths).map(async ([key, path]) => [key, await loadShaderText(path)]),
   );
   return Object.fromEntries(entries);
 }
@@ -152,7 +156,7 @@ export class WebGPUOps {
    * Initialize WebGPU device and compile shaders.
    * @returns {boolean} true if WebGPU is available
    */
-  async init() {
+  async init({ parakeet = false } = {}) {
     this.lastInitError = null;
     if (!navigator.gpu) {
       this.lastInitError = 'navigator.gpu is unavailable';
@@ -186,7 +190,7 @@ export class WebGPUOps {
 
     let shaderSources;
     try {
-      shaderSources = await loadShaderSources();
+      shaderSources = await loadShaderSources(SHADER_PATHS);
     } catch (err) {
       this.lastInitError = err?.message ?? String(err);
       return false;
@@ -570,7 +574,29 @@ export class WebGPUOps {
       },
     });
 
+    if (parakeet) await this.enableParakeetKernels(shaderSources.modernOps);
+
     return true;
+  }
+
+  async enableParakeetKernels(modernOps) {
+    if (this.pipelines.conv2dNchwTiledF32) return;
+    const shaders = await loadShaderSources(modernOps === undefined
+      ? { ...PARAKEET_SHADER_PATHS, modernOps: SHADER_PATHS.modernOps } : PARAKEET_SHADER_PATHS);
+    this.pipelines.parakeetActivation = this.device.createComputePipeline({
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.matmulBindGroupLayout] }),
+      compute: { module: this.device.createShaderModule({ code: modernOps ?? shaders.modernOps }), entryPoint: 'parakeet_activation' },
+    });
+    const convModule = this.device.createShaderModule({ code: shaders.conv2dNchwF32 });
+    const layout = this.device.createPipelineLayout({ bindGroupLayouts: [this.normBindGroupLayout] });
+    for (const [key, entryPoint] of [
+      ['conv2dNchwTiledF32', 'conv2d_nchw_tiled_f32'],
+      ['conv2dNchwDepthwiseF32', 'conv2d_nchw_depthwise_f32'],
+    ]) {
+      this.pipelines[key] = this.device.createComputePipeline({
+        layout, compute: { module: convModule, entryPoint },
+      });
+    }
   }
 
   /** A worker assigns `assignedId` itself (from 2^30 up) to skip a round trip. */
@@ -678,6 +704,7 @@ export class WebGPUOps {
       gpu_conv1d_im2col: (...args) => this._dispatchConv1dIm2col(...args),
       gpu_relative_attention: (...args) => this._dispatchRelativeAttention(...args),
       gpu_attention_local: (...args) => this._dispatchAttention(...args),
+      gpu_parakeet_conv2d: (...args) => this._dispatchParakeetConv2d(...args),
 
       gpu_add: (aId, bId, outId, len) => {
         this._dispatchVectorBinary('add', aId, bId, outId, len);
@@ -1341,6 +1368,8 @@ export class WebGPUOps {
   }
 
   _dispatchModern(input, indices, out, len, mode, dim, stride, offset, seq, theta) {
+    const pipeline = mode < 6 ? this.pipelines.modernOps : this.pipelines.parakeetActivation;
+    if (!pipeline) throw new Error('Parakeet WebGPU kernels require init({ parakeet: true })');
     const data = new ArrayBuffer(32);
     new Uint32Array(data).set([len, mode, dim, stride, offset, seq]);
     new Float32Array(data)[6] = theta;
@@ -1353,7 +1382,7 @@ export class WebGPUOps {
       { binding: 3, resource: { buffer: params } },
     ] });
     const encoder = this.device.createCommandEncoder(), pass = encoder.beginComputePass();
-    pass.setPipeline(this.pipelines.modernOps); pass.setBindGroup(0, group);
+    pass.setPipeline(pipeline); pass.setBindGroup(0, group);
     this._dispatchElements(pass, len); pass.end();
     this.device.queue.submit([encoder.finish()]); params.destroy();
   }
@@ -1394,6 +1423,37 @@ export class WebGPUOps {
     pass.setPipeline(this.pipelines.conv1dIm2col); pass.setBindGroup(0, group);
     this._dispatchElements(pass, len); pass.end();
     this.device.queue.submit([encoder.finish()]); params.destroy();
+  }
+
+  _dispatchParakeetConv2d(input, weight, bias, out, batch, inChannels, outChannels, height, width, kernelH, kernelW, strideH, strideW, padH, padW, groups, outH, outW) {
+    if (!this.pipelines.conv2dNchwTiledF32) throw new Error('Parakeet WebGPU kernels require init({ parakeet: true })');
+    const depthwise = groups === inChannels && outChannels === inChannels;
+    const grid = [Math.ceil(outH * outW / TILE), Math.ceil((outChannels / groups) / TILE), batch * groups];
+    if (!depthwise && grid.some(value => value > this.device.limits.maxComputeWorkgroupsPerDimension)) {
+      throw new RangeError('Parakeet convolution exceeds the device dispatch limit');
+    }
+    const buffers = [input, weight, bias || input, out].map(id => this.buffers.get(id));
+    if (buffers.some(buffer => !buffer)) return;
+    const params = this.device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.device.queue.writeBuffer(params, 0, new Uint32Array([
+      batch, inChannels, outChannels, height, width, kernelH, kernelW, strideH,
+      strideW, padH, padW, groups, outH, outW, bias !== 0 ? 1 : 0, 0,
+    ]));
+    const group = this.device.createBindGroup({
+      layout: this.normBindGroupLayout,
+      entries: [
+        ...buffers.map((buffer, binding) => ({ binding, resource: { buffer } })),
+        { binding: 4, resource: { buffer: params } },
+      ],
+    });
+    const encoder = this.device.createCommandEncoder(), pass = encoder.beginComputePass();
+    pass.setPipeline(depthwise ? this.pipelines.conv2dNchwDepthwiseF32 : this.pipelines.conv2dNchwTiledF32);
+    pass.setBindGroup(0, group);
+    if (depthwise) this._dispatchElements(pass, batch * outChannels * outH * outW);
+    else pass.dispatchWorkgroups(...grid);
+    pass.end();
+    this.device.queue.submit([encoder.finish()]);
+    params.destroy();
   }
 
   _dispatchAttention(qId, kId, vId, maskId, outId, batch, seqLen, numHeads, headDim, window = 0) {
@@ -1747,6 +1807,9 @@ export class WebGPUOps {
         break;
       case 'attention_local':
         this._dispatchAttention(msg.q, msg.k, msg.v, msg.mask, msg.out, msg.batch, msg.seqLen, msg.numHeads, msg.headDim, msg.window);
+        break;
+      case 'parakeet_conv2d':
+        this._dispatchParakeetConv2d(msg.input, msg.weight, msg.bias, msg.out, msg.batch, msg.inChannels, msg.outChannels, msg.height, msg.width, msg.kernelH, msg.kernelW, msg.strideH, msg.strideW, msg.padH, msg.padW, msg.groups, msg.outH, msg.outW);
         break;
 
       case 'create_buffer': {

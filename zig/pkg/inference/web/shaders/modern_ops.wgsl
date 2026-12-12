@@ -57,3 +57,26 @@ fn modern_op(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgro
         default: { output[i] = input[i]; }
     }
 }
+
+@compute @workgroup_size(256)
+fn parakeet_activation(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let i = gid.y * grid.x * 256u + gid.x;
+    if (i >= p.len) { return; }
+    switch p.mode {
+        case 6u: { // GLU: each contiguous row contains [value, gate].
+            let source = (i / p.dim) * 2u * p.dim + i % p.dim;
+            let gate = 1.0 / (1.0 + exp(-input[source + p.dim]));
+            output[i] = input[source] * gate;
+        }
+        case 7u: { // [B,C,T,W] -> [B,T,C,W]: dim=W, stride=T, offset=C.
+            let row = i / p.dim;
+            let channel = row % p.offset;
+            let time = (row / p.offset) % p.stride;
+            let batch = row / (p.offset * p.stride);
+            output[i] = input[((batch * p.offset + channel) * p.stride + time) * p.dim + i % p.dim];
+        }
+        case 8u: { let x = input[i]; output[i] = x / (1.0 + exp(-x)); }
+        case 9u: { output[i] = input[i] * p.theta; }
+        default: { output[i] = input[i]; }
+    }
+}
