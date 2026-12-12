@@ -2165,3 +2165,87 @@ activity, no revalidation in an identical warm wave, and compare ordered
 results, device requests, bytes and memory. Count metadata/open I/O
 separately. The selective path may cost more when an access touches
 nearly every page of many small sections.
+
+### Matched 4-bit read-ahead trials
+
+Each trial rebuilt a scratch index with shared exact payloads on the
+four-vCPU, 8 GiB Linux VM capped at 300 reads/s. All eight scheduled
+queries reproduced the ordered 800 scoped results and projections on
+both passes. Warm passes issued zero physical reads. RSS includes
+preparation. MB is decimal. Cold read totals use cgroup counters before
+device merging.
+
+| Treatment in run order | Prep s | Cold reads | MB | Wave s | Slowest s | Warm max ms | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 175.8 | 4215 | 152.79 | 14.378 | 14.378 | 65.2 | 4235 |
+| Wider | 182.4 | 4510 | 150.60 | 15.022 | 15.020 | 49.8 | 4190 |
+| Combined | 177.3 | 3095 | 147.59 | 10.306 | 10.223 | 52.1 | 3733 |
+| Text | 185.1 | 3275 | 146.90 | 10.913 | 10.912 | 58.2 | 3733 |
+| Narrow | 179.7 | 4009 | 146.79 | 13.309 | 13.214 | 68.4 | 2847 |
+| Shared selections | 178.8 | 3481 | 147.56 | 11.603 | 11.603 | 50.5 | 3733 |
+| Combined | 188.5 | 3574 | 147.84 | 11.902 | 11.902 | 53.8 | 4235 |
+| Wider | 180.8 | 4600 | 147.09 | 15.303 | 15.303 | 51.2 | 3733 |
+| Baseline | 184.3 | 4043 | 146.82 | 13.415 | 13.412 | 55.1 | 3733 |
+
+In the first baseline and first combined traces, issued text-index
+requests fell from 588 to 21 for the same 2,408,448 bytes. Wider
+grouping alone lost to both controls and narrow grouping issued no
+grouped hints. The single text trial falls between the combined trials.
+
+On Linux, `ANTFLY_EXPERIMENT_MAPPED_TEXT_CRC=1` enables the same bounded
+read-ahead for mapped sections that still need a complete checksum.
+It operates independently of page verification. Both are off by default.
+
+### Whole-section and selective checks on the same scheduled queries
+
+The ABBA trial used the same VM, 4-bit reference and shared exact
+payloads. Both arms used bounded whole-section read-ahead. Only B
+enabled mapped v5 page validation. Posting grouping was off. The DB
+fixture binary had SHA-256
+`297f12d2733feb238bb720aed43222d9e4242bed7601dba7524a97b670db08d8`.
+This experiment preceded the correction to avoid copying atomic section
+state in the page-view lookup. It measures the DB fixture with recovery
+paused, outside HTTP and the full replay. All 64 cold and warm responses
+matched. The warm waves issued zero physical reads.
+
+| Arm | Prep s | Open s | Open reads | Open MB | Cold reads | Cold MB | Wave s | Slowest s | Warm max ms | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 177.4 | 30.13 | 9047 | 395.32 | 3142 | 151.76 | 10.424 | 10.420 | 65.7 | 4235 |
+| B | 176.1 | 30.03 | 9036 | 395.16 | 3168 | 147.57 | 10.595 | 10.424 | 64.9 | 3002 |
+| B | 174.5 | 30.02 | 9035 | 395.16 | 3392 | 147.42 | 11.302 | 11.207 | 68.0 | 3333 |
+| A | 173.8 | 30.00 | 9037 | 395.32 | 3334 | 152.00 | 11.122 | 10.999 | 65.4 | 4220 |
+
+Both B trials validated 42 pages cold and zero warm. The first pair's
+block traces account for all cgroup reads and bytes at queue time.
+Device merging reduced the totals to 3,046 and 3,054 issued requests.
+
+| File class | A issued reads | B issued reads |
+| --- | ---: | ---: |
+| Native posting files | 1605 | 1647 |
+| Primary store | 803 | 800 |
+| Exact vector bytes | 556 | 554 |
+| Text index | 22 | 53 |
+| Unassigned or crossing extents | 60 | 0 |
+
+Text traffic increased from 2,412,544 to 2,859,008 bytes. Neither page
+trial beat both controls. Keep selective verification experimental.
+The corrupt-tail ordinal test verifies sparse access separately.
+Both traces show 118,341,632 unique posting bytes and zero duplicate
+bytes, spread over 100 and 97 contiguous sector runs after sorting.
+Those counts bound potential locality. They do not establish which
+ranges can be combined as queries arrive.
+
+### Startup status under a cold open
+
+On diagnostic build `a17ea4db15`, eight serialized starts issued two
+status checks per start before probing documents. Four first responses
+reported a missing group. Three took 26.23–32.72 s. All 636 subsequent
+point probes returned correct responses. Seven internal admission
+timeouts were recorded across those starts. These trials did not
+reproduce the historical public 503 responses.
+
+The focused owner test checks a local status cache miss with the dense
+open paused. The observer can borrow an already resident sibling and
+leaves an opening owner to the recovery report. The report distinguishes
+missing, recovering and primary-readable recovering groups. Only the
+regular readiness checks can establish queryability.
