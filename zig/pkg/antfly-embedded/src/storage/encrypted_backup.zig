@@ -759,10 +759,11 @@ test "inspection retains small authenticated frames and leaves larger bodies spa
     defer a.free(path);
     var keys: @import("../common/secret_keyring.zig").Keyring = .{ .alloc = a, .io = io, .path = path };
 
-    for ([_]struct { len: usize, manifest: []const u8 }{
+    for ([_]struct { len: usize, manifest: []const u8, first_frame: usize = 64 }{
         .{ .len = chunk_bytes + 16, .manifest = "" },
         .{ .len = chunk_bytes + 16, .manifest = "companion" },
         .{ .len = IndexedFile.resident_limit + 1, .manifest = "" },
+        .{ .len = IndexedFile.resident_limit + 1, .manifest = "companion", .first_frame = 63 },
     }) |fixture| {
         const len = fixture.len;
         const payload = try a.alloc(u8, len);
@@ -774,9 +775,9 @@ test "inspection retains small authenticated frames and leaves larger bodies spa
         var writer = file.writer(io, &buf);
         var sealer = try Sealer.init(a, io, keys.provider(), fixture.manifest, &writer.interface);
         defer sealer.deinit(a);
-        try sealer.interface.writeAll(payload[0..64]);
+        try sealer.interface.writeAll(payload[0..fixture.first_frame]);
         try sealer.interface.flush();
-        try sealer.interface.writeAll(payload[64..]);
+        try sealer.interface.writeAll(payload[fixture.first_frame..]);
         try sealer.finish();
         try writer.end();
         const wire_size = (try file.stat(io)).size;
@@ -836,7 +837,7 @@ test "inspection retains small authenticated frames and leaves larger bodies spa
             try std.testing.expectError(error.EndOfStream, IndexedFile.initWithCachePolicy(a, io, file, keys.provider(), wire_size, max_plain, .none, .retain_small_body));
         } else {
             const first = view.groups.items[0];
-            const ciphertext_offset = first.wire + 64 + 2 * (4 + tag_length);
+            const ciphertext_offset = first.wire + fixture.first_frame + 2 * (4 + tag_length);
             var original: [1]u8 = undefined;
             try std.testing.expectEqual(1, try file.readPositionalAll(io, &original, ciphertext_offset));
             try file.writePositionalAll(io, &.{original[0] ^ 1}, ciphertext_offset);
@@ -844,6 +845,23 @@ test "inspection retains small authenticated frames and leaves larger bodies spa
             try std.testing.expectError(error.InvalidEncryptedBackup, view.readAt(&out, 0));
             try std.testing.expectEqualSlices(u8, &(@as([out.len]u8, @splat(0xa5))), &out);
             try file.writePositionalAll(io, &original, ciphertext_offset);
+
+            // A different frame may still authenticate with the same key. The
+            // replay pin must bind reads to the bytes seen in the initial scan.
+            var original_frame: [4 + tag_length + 64]u8 = @splat(0);
+            const old_frame = original_frame[0 .. 4 + tag_length + fixture.first_frame];
+            try std.testing.expectEqual(old_frame.len, try file.readPositionalAll(io, old_frame, first.wire));
+            var changed_frame = original_frame;
+            const new_frame = changed_frame[0..old_frame.len];
+            var new_payload = payload[0..64].*;
+            new_payload[0] ^= 1;
+            var epoch: GcmEpoch = .{};
+            defer epoch.clear();
+            encryptFrame(view.header.cipher, &epoch, new_frame[4 + tag_length ..], new_frame[4..][0..tag_length], new_payload[0..fixture.first_frame], &view.header.prefix, first.ordinal, view.header.key.bytes[0..@sizeOf(record.DataKey)].*);
+            try file.writePositionalAll(io, new_frame, first.wire);
+            try std.testing.expectError(error.SourceFileChanged, view.readAt(&out, 0));
+            try std.testing.expectEqualSlices(u8, &(@as([out.len]u8, @splat(0xa5))), &out);
+            try file.writePositionalAll(io, old_frame, first.wire);
             try std.testing.expectEqual(out.len, try view.readAt(&out, 0));
             try std.testing.expectEqualSlices(u8, payload[0..out.len], &out);
         }

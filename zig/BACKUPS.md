@@ -355,12 +355,28 @@ destination key and an unavailable scratch path. The benchmark verifies
 every restored value and checks that neither build can open its output
 without the destination key. Fixture setup and verification run outside
 the timed restore. The JSON includes each sample and each build's median.
+Add `--without-text-index` to isolate archive and primary storage costs.
 
 ```sh
 python3 scripts/bench/lite_backup_encryption.py --binary zig/zig-out/bin/antfly \
   --restore-baseline /opt/previous/antfly --work-dir /mnt/encrypted/bench \
-  --cipher aes256-gcm --rows 1024 --value-bytes 32768 --repeats 2
+  --cipher aes256-gcm --without-text-index --rows 1536 --value-bytes 65536 \
+  --repeats 3
 ```
+
+Two experiments compared the stripped Debug CLI `c2935ef189f2` with a
+candidate on the same 128.29 MiB AES-256-GCM archive on encrypted APFS.
+Each run verified every restored value and the archive's SHA-256 across
+all six trials. Both experiments increased median CPU time. The archive
+reader uses an independent SHA-256 pin for each reread group. An engine
+regression rewrites an already authenticated frame with a different
+plaintext and a valid tag and verifies that the reader rejects the
+change before returning bytes.
+
+| Candidate | Baseline CPU | Candidate CPU | Baseline elapsed | Candidate elapsed |
+| --- | ---: | ---: | ---: | ---: |
+| BLAKE3 reread pins | 25.23 s | 26.97 s | 27.94 s | 29.89 s |
+| Aligned SHA-256 checkpoints | 25.31 s | 26.05 s | 28.18 s | 29.15 s |
 
 Two macOS arm64 Debug runs used 1,024 documents with 32 KiB of seeded random
 input per document. Three alternating trials per format in each run verified

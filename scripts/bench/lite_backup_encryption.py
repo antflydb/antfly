@@ -103,10 +103,10 @@ def benchmark(args, root):
             stdout=subprocess.DEVNULL,
         )
 
-    def verify_index_configuration(database, file_credentials):
+    def verify_index_configuration(database, file_credentials, *, cli=lite):
         if args.without_text_index and json.loads(
             subprocess.check_output(
-                [*lite, *file_credentials, "index", "list", database]
+                [*cli, *file_credentials, "index", "list", database]
             )
         ):
             raise ValueError("the no-index fixture contains a configured index")
@@ -259,6 +259,9 @@ def benchmark(args, root):
                         ]
                     )
                     verify_all_rows(restored, destination_credentials, cli=cli)
+                    verify_index_configuration(
+                        restored, destination_credentials, cli=cli
+                    )
                     verify_destination_key(restored, cli=cli)
                     samples.append({"trial": trial + 1, "build": build, **cost})
         if archive_sha256(archive) != before:
@@ -270,6 +273,7 @@ def benchmark(args, root):
             "verified_values_per_output": args.rows,
             "archive_bytes": archive.stat().st_size,
             "archive_sha256": before,
+            "default_text_index": not args.without_text_index,
             "samples": samples,
             "median_restore_seconds": {
                 build: statistics.median(
@@ -302,12 +306,13 @@ def benchmark(args, root):
                             *rotation,
                         ]
                     )
-                    verify(
-                        output,
+                    file_credentials = (
                         ["--file-keyring", target_key]
                         if rotation
-                        else source_credentials,
+                        else source_credentials
                     )
+                    verify(output, file_credentials)
+                    verify_index_configuration(output, file_credentials)
                     samples.append(
                         {
                             "trial": trial + 1,
@@ -322,6 +327,7 @@ def benchmark(args, root):
             "raw_value_bytes_per_row": args.value_bytes,
             "verified_values_per_output": args.rows if args.verify_all else len(probes),
             "source_bytes": source.stat().st_size,
+            "default_text_index": not args.without_text_index,
             "samples": samples,
         }
 
@@ -495,6 +501,7 @@ def benchmark(args, root):
         "encrypted_source_and_destination": args.encrypted_files,
         "verified_values_per_output": args.rows if args.verify_all else len(probes),
         "samples": samples,
+        "default_text_index": not args.without_text_index,
         "median_encrypted_to_plain_time": ratios,
     }
 
@@ -546,14 +553,12 @@ def main():
     parser.add_argument(
         "--without-text-index",
         action="store_true",
-        help="Disable the default text index for the archive cipher comparison",
+        help="Disable the default text index for the source fixture",
     )
     parser.add_argument("--rows", type=int, default=512)
     parser.add_argument("--value-bytes", type=int, default=1024)
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
-    if args.without_text_index and not args.compare_archive_ciphers:
-        parser.error("--without-text-index requires --compare-archive-ciphers")
     if args.compare_archive_ciphers:
         if args.rotation or args.restore_baseline or args.cipher:
             parser.error("--compare-archive-ciphers selects both archive ciphers")
