@@ -1437,6 +1437,30 @@ def test_derived_index_lsm_audit_requires_scope_and_logical_index_name(
 
 
 @pytest.mark.parametrize(
+    ("format_name", "ordinary_tables"),
+    [
+        ("managed_afe", "ordinary"),
+        ("managed_afe", ["ordinary", "ordinary"]),
+        ("managed_afe", ["reports"]),
+        ("afe", ["ordinary"]),
+    ],
+)
+def test_mixed_archive_inventory_rejects_invalid_classification(
+    format_name, ordinary_tables
+):
+    copy = dict(
+        ref="mixed",
+        path="archive.afe",
+        format=format_name,
+        sha256="ab" * 32,
+        tables=["reports"],
+        ordinary_tables=ordinary_tables,
+    )
+    with pytest.raises(ValueError, match="managed_afe"):
+        retention.inventory(json.dumps(dict(version=1, copies=[copy])))
+
+
+@pytest.mark.parametrize(
     ("mode", "exit_code", "status"),
     [
         ("complete", 1, "requires_key"),
@@ -1480,8 +1504,9 @@ def test_managed_archive_audits_restored_keys_and_cleans_scratch(
 
     def scan(command, **kwargs):
         if command[2] == "--managed-restore-worker":
-            sent_options, tables = json.loads(kwargs["input"])
+            sent_options, tables, ordinary_tables = json.loads(kwargs["input"])
             assert tables == ["reports"]
+            assert ordinary_tables == []
             assert sent_options["field_keyring"] == str(tmp_path / "field")
             (Path(command[5]) / "temporary-database").touch()
             if mode == "failed_restore":
@@ -1612,7 +1637,8 @@ def test_managed_recovery_profiles_require_the_inventorys_exact_selection(
         if command[2] == "--managed-restore-worker":
             name = Path(command[4]).parent.name
             assert Path(command[6]) == trusted / name / "operator"
-            sent_options, _ = json.loads(kwargs["input"])
+            sent_options, _, ordinary_tables = json.loads(kwargs["input"])
+            assert ordinary_tables == []
             assert sent_options["field_keyring"] == str(trusted / name / "field")
             report = [
                 dict(

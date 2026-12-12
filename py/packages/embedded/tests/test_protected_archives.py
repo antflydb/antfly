@@ -363,6 +363,10 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
         "file_keyring": str(write_ring(tmp_path / "file.keys")),
         "field_keyring": str(write_ring(tmp_path / "field.keys")),
     }
+    field_keyring = Path(options["field_keyring"])
+    field_keys = json.loads(field_keyring.read_bytes())
+    field_keys["active"] = field_keys["keys"][0]["id"] = "retained-field"
+    field_keyring.write_text(json.dumps(field_keys))
     secret = secrets.token_bytes(32)
     private = "protected-" + secrets.token_hex(32)
     document = {"visits": 1, "patient": {"notes": private, "department": "A"}}
@@ -395,6 +399,9 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
     with af.open(source, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         db.batch_json({"inserts": {"root-entry": {"public": True}}})
+        db.create_table("ordinary", {})
+        with db.open_table("ordinary") as table:
+            table.batch_json({"inserts": {"row": {"public": True}}})
         for name, schema in schemas.items():
             db.create_table(name, schema)
             table = db.protected_table(name)
@@ -438,6 +445,57 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
     success = restore(options, secret)
     assert success.returncode == 0, success.stderr
     assert json.loads(success.stdout) == {"format": "directory", "path": str(target)}
+    retained = tmp_path / "retention.json"
+    operator = tmp_path / "operator.key"
+    with os.fdopen(os.open(operator, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
+        stream.write(secret)
+    scratch = tmp_path / "audit"
+    scratch.mkdir()
+    copy = {"format": "managed_afe", "path": archive.name, "sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}
+    retained.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "copies": [
+                    {**copy, "ref": "mixed", "tables": ["reports", "vitals"], "ordinary_tables": ["ordinary"]},
+                    {**copy, "ref": "omitted", "tables": ["reports", "vitals"]},
+                    {**copy, "ref": "misclassified", "tables": ["reports"], "ordinary_tables": ["ordinary", "vitals"]},
+                ],
+            }
+        )
+    )
+    verifier = Path(__file__).resolve().parents[4] / "scripts/verify_retained_backup_keys.py"
+    audit = subprocess.run(
+        [
+            sys.executable,
+            verifier,
+            retained,
+            "--antfly",
+            binary,
+            "--archive-keyring",
+            archive_key,
+            "--managed-options",
+            config,
+            "--managed-operator-secret",
+            operator,
+            "--staging-dir",
+            scratch,
+            "--retiring-key",
+            "retained-field",
+        ],
+        capture_output=True,
+        timeout=60,
+    )
+    assert audit.returncode == 2, audit.stderr
+    mixed, omitted, misclassified = json.loads(audit.stdout)["copies"]
+    assert mixed["status"] == "requires_key"
+    assert mixed["ordinary_tables"] == ["ordinary"]
+    assert {table["table"] for table in mixed["tables"]} == {"reports", "vitals"}
+    assert {table["field_wrapping_key_id"] for table in mixed["tables"]} == {"retained-field"}
+    for rejected in (omitted, misclassified):
+        assert rejected["status"] == "unverified"
+        assert rejected["reason"] == "managed_recovery_failed"
+    assert not list(scratch.iterdir())
     archive.unlink()
     archive_key.unlink()
     with af.open(

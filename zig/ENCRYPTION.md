@@ -4874,6 +4874,12 @@ authenticates each protected table and verifies its field key before
 publishing. Keep the historical table-file and field keys available for the
 retained archive. Configure the authority when reopening the protected tables.
 
+Register a retained mixed archive as `managed_afe`. Record the managed
+table names in `tables` and the ordinary named tables in
+`ordinary_tables`. The retirement audit recovers the exact table
+inventory and reports dependencies on historical file and field keys.
+[Retirement audit runbook](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
+
 The physical backup qualification compared the installed full-text segment
 with the captured ciphertext before opening the restored database. After the
 source was deleted, the recovery owner served the original term using the

@@ -332,14 +332,23 @@ def inventory(raw):
             and "index_name" in copy
         ):
             raise ValueError(f"index name requires an index LSM scope at index {i}")
+        if "ordinary_tables" in copy and fmt != "managed_afe":
+            raise ValueError(f"ordinary_tables requires managed_afe at index {i}")
         if fmt == "managed_afe":
             tables = copy.get("tables")
+            ordinary_tables = copy.get("ordinary_tables", [])
             if (
                 not isinstance(tables, list)
                 or not tables
-                or any(not isinstance(name, str) or not name.strip() for name in tables)
-                or len(set(tables)) != len(tables)
+                or not isinstance(ordinary_tables, list)
             ):
+                raise ValueError(
+                    f"managed_afe requires a managed table inventory at index {i}"
+                )
+            names = [*tables, *ordinary_tables]
+            if any(
+                not isinstance(name, str) or not name.strip() for name in names
+            ) or len(set(names)) != len(names):
                 raise ValueError(
                     f"managed_afe requires unique table names at index {i}"
                 )
@@ -615,17 +624,25 @@ def managed_restore(archive, archive_keyring, scratch, operator_path):
         operator = stream.read(33)
     if len(operator) != 32:
         raise ValueError("expected a 32-byte operator secret")
-    options, tables = json.load(sys.stdin)
+    options, tables, ordinary_tables = json.load(sys.stdin)
     with af.open(Path(scratch) / "database", storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=operator)
         initial_tables = set(db.list_tables())
-        if initial_tables.intersection(tables):
-            raise ValueError("expected explicitly named managed tables")
+        if initial_tables.intersection([*tables, *ordinary_tables]):
+            raise ValueError("expected explicitly named tables")
         db.import_encrypted_file(archive, keyring=archive_keyring, staging_dir=scratch)
-    with af.open(Path(scratch) / "database", storage=af.Storage.DIRECTORY) as db:
+    with af.open(
+        Path(scratch) / "database",
+        storage=af.Storage.DIRECTORY,
+        mode=af.OpenMode.READONLY,
+    ) as db:
         db.configure_protected_tables(options, signing_secret=operator)
-        if set(db.list_tables()) != initial_tables.union(tables):
+        if set(db.list_tables()) != initial_tables.union(tables, ordinary_tables):
             raise ValueError("restored table inventory differs")
+        for name in ordinary_tables:
+            # Generic handles reject protected tables even with authority mounted.
+            with db.open_table(name):
+                pass
         return [
             db.protected_table(name).key_dependencies(operator_secret=operator)
             for name in tables
@@ -753,7 +770,9 @@ def managed_dependencies(copy, args, source, deadline, profile):
                 operator,
             ],
             deadline - time.monotonic(),
-            request=json.dumps([options, tables]).encode(),
+            request=json.dumps(
+                [options, tables, sorted(copy.get("ordinary_tables", []))]
+            ).encode(),
         )
     if not isinstance(dependencies, list) or len(dependencies) != len(tables):
         raise ValueError("incomplete managed dependency report")
@@ -1579,6 +1598,8 @@ def verify(copy, args, verified_sources, blob_reports=None):
             "scope": "archive_and_managed_table_wrapping_keys",
             "tables": dependencies,
         }
+        if "ordinary_tables" in copy:
+            managed_report["ordinary_tables"] = sorted(copy["ordinary_tables"])
     verified_sources[copy["ref"]] = observed
     result = {
         **retirement_result(args, keys, ciphers),

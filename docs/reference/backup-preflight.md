@@ -216,21 +216,31 @@ profile. An unknown profile makes the copy unverified. The shared
 `--manifest-openssl-library` option still applies. Copies without a profile
 continue to use their inventory policy and the command-line keyrings.
 
-Use `managed_afe` for an embedded `.afe` export containing only named
-managed tables. Set `tables` to the complete list of exported names from
-the retention catalog. Run with a compatible `antfly_embedded` SDK and
-native library, `--archive-keyring` for the outer archive, and
-`--managed-options` for the trusted JSON options used by
-`configure_protected_tables`. File and field keyring paths in those options
-are relative to the options file or absolute. Supply the 32-byte operator
-secret through `--managed-operator-secret` as a file path. Set
-`--staging-dir` to private scratch on an encrypted volume. The audit
-verifies the archive digest, restores and cold-opens a private temporary
-database there, checks the exact named table list and authenticates each
-table's file and field key envelopes. The report includes both key IDs,
-the file ID and the policy ID for each table. Missing keys or differing
-table lists make the copy unverified. The audit removes its temporary
-database on normal completion or restore timeout.
+Use `managed_afe` for any embedded `.afe` export containing managed tables,
+including a full database archive that also contains ordinary tables.
+Set `tables` to the complete list of managed table names and
+`ordinary_tables` to the complete list of ordinary named tables. Omit
+`ordinary_tables` for a managed-only export. The implicit `default` table
+does not need an inventory entry. A plain `afe` inventory entry covers
+the archive wrapper alone.
+
+Run with a compatible `antfly_embedded` SDK and native library,
+`--archive-keyring` for the outer archive, and `--managed-options` for the
+trusted JSON options used by `configure_protected_tables`. File and field
+keyring paths in those options are relative to the options file or
+absolute. Supply the 32-byte operator secret through
+`--managed-operator-secret` as a file path. Set `--staging-dir` to private
+scratch on an encrypted volume since ordinary rows may be materialized
+there during verification.
+
+The audit verifies the archive digest, restores and cold-opens a
+temporary database, and checks the exact named table inventory. It opens
+ordinary tables through the generic API, which rejects protected tables.
+For each managed table the audit authenticates both the file and field
+key envelopes and reports their key IDs, the file ID and the policy ID.
+Missing keys, omitted tables and incorrect table classifications make
+the copy unverified. The audit removes its temporary database on normal
+completion or restore timeout.
 
 For copies that need different keyrings or operator identities, set the
 copy's `recovery_profile` to a name from `--managed-recovery-profiles`.
