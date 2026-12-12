@@ -113,336 +113,338 @@ pub const ServiceAuth = struct {
     }
 };
 
-pub const Server = struct {
-    pub const Host = hosted.Host(3);
-    const Self = @This();
-    const SchemaScope = struct { metadata_incarnation: [32]u8 };
-    pub const Address = struct { host: []const u8, port: u16 };
+pub fn Server(comptime voters: usize) type {
+    return struct {
+        pub const Host = hosted.Host(voters);
+        const Self = @This();
+        const SchemaScope = struct { metadata_incarnation: [32]u8 };
+        pub const Address = struct { host: []const u8, port: u16 };
 
-    alloc: std.mem.Allocator,
-    host: *Host,
-    admin: routes.MetadataHttpServer,
-    registration: @import("node_operations.zig").RegistrationBackend,
-    http_server: httpx.Server,
-    admin_listener: httpx.ListenerTask,
-    peer_listener: transport.HttpxRuntime,
-    service_auth: ServiceAuth,
-    ready: std.atomic.Value(bool) = .init(false),
-    schema_reconciliation: schema_coordinator.Coordinator = .{},
-    scope_retirement_cursor: u64 = 0,
-    work_coordinator: @import("quepaxa_catalog.zig").WorkCoordinator = .{},
+        alloc: std.mem.Allocator,
+        host: *Host,
+        admin: routes.MetadataHttpServer,
+        registration: @import("node_operations.zig").RegistrationBackend,
+        http_server: httpx.Server,
+        admin_listener: httpx.ListenerTask,
+        peer_listener: transport.HttpxRuntime,
+        service_auth: ServiceAuth,
+        ready: std.atomic.Value(bool) = .init(false),
+        schema_reconciliation: schema_coordinator.Coordinator = .{},
+        scope_retirement_cursor: u64 = 0,
+        work_coordinator: @import("quepaxa_catalog.zig").WorkCoordinator = .{},
 
-    pub fn start(a: std.mem.Allocator, io: std.Io, host: *Host, peer: Address, admin: Address, credentials: ServiceAuth) !*Self {
-        try auth.validateRuntimeConfig(credentials.primary.secret, credentials.verification_secret, credentials.primary.issuer);
-        try auth.validateCredentialIsolation(credentials.primary.secret, credentials.setting_authority_secret);
-        try auth.validateCredentialIsolation(credentials.verification_secret, credentials.setting_authority_secret);
-        if (host.profile.runsSuccessorWorker() and (credentials.setting_authority_secret == null or credentials.setting_authority_issuer == null))
-            return error.SettingAuthorityUnavailable;
-        const self = try a.create(Self);
-        errdefer a.destroy(self);
-        self.* = .{
-            .alloc = a,
-            .host = host,
-            .admin = routes.MetadataHttpServer.init(a, .{
-                .setting_authority_secret = credentials.setting_authority_secret,
-                .setting_authority_issuer = credentials.setting_authority_issuer,
-            }, catalog_http.adminSource(&host.voter.catalog)),
-            .registration = catalog_http.nodeRegistrationBackend(&host.voter.catalog),
-            .http_server = httpx.Server.initWithConfig(a, io, .{ .host = admin.host, .port = admin.port }),
-            .admin_listener = undefined,
-            .peer_listener = undefined,
-            .service_auth = credentials,
-        };
-        errdefer self.admin.deinit();
-        errdefer self.http_server.deinit();
-        try self.http_server.use(httpx.Middleware.bind("catalog-internal-service-auth", &self.service_auth, ServiceAuth.enforce));
-        try self.http_server.get("/healthz", httpx.Handler.bind(self, health));
-        try self.http_server.get("/readyz", httpx.Handler.bind(self, readiness));
-        try self.admin.registerAuthoritativeRoutingReads(&self.http_server);
-        try self.admin.registerCatalogCompatibilityReads(&self.http_server);
-        try self.admin.registerLinearizableAdminSnapshot(&self.http_server);
-        try self.admin.registerProvisioningSnapshot(&self.http_server);
-        try self.admin.registerRestoreStagingAuthority(&self.http_server);
-        try self.admin.registerCatalogSnapshotTransfer(&self.http_server);
-        try routes.MetadataHttpServer.registerNodeRegistrationBackend(&self.http_server, &self.registration);
-        try self.admin.registerNodeLifecycle(&self.http_server);
-        try self.admin.registerStoreReadiness(&self.http_server);
-        try self.admin.registerStoreReporting(&self.http_server);
-        try self.admin.registerSchemaProgress(&self.http_server);
-        try self.admin.registerSystemCatalog(&self.http_server);
-        try self.admin.registerSchemaValidation(&self.http_server);
-        try self.admin.registerTableRetirement(&self.http_server);
-        try self.admin.registerScopeRetirement(&self.http_server);
-        try self.admin.registerCatalogPublicationChecks(&self.http_server);
-        self.admin.changefeed_scan = catalog_http.changefeedScan(&host.voter.catalog);
-        try self.admin.registerChangefeedState(&self.http_server);
-        try self.admin.registerCatalogHeads(&self.http_server);
-        try self.admin.registerRuntimeTopology(&self.http_server);
-        try self.admin.registerStatus(&self.http_server);
-        try self.admin.registerTableLifecycleMutations(&self.http_server);
-        try self.admin.registerTableDefinitionMutations(&self.http_server);
-        try self.admin.registerTableMerge(&self.http_server);
-        if (credentials.restore) |restore| try restore.register(restore.ptr, &self.http_server);
-        self.peer_listener = try transport.HttpxRuntime.startQuePaxa(a, io, host.router.executor(), peer.host, peer.port, host.voter.catalog.peer.config.max_frame_bytes);
-        errdefer self.peer_listener.deinitWithTimeout(0) catch {};
-        self.admin_listener = httpx.ListenerTask.init(&self.http_server);
-        try self.admin_listener.start();
-        return self;
-    }
-
-    pub fn activate(self: *Self) !void {
-        try self.host.activate();
-        self.ready.store(true, .release);
-    }
-
-    pub fn baseUri(self: *Self, a: std.mem.Allocator) ![]u8 {
-        const address = self.http_server.boundAddress() orelse return error.AddressNotAvailable;
-        return std.fmt.allocPrint(a, "http://{f}", .{address});
-    }
-
-    pub fn runtimeFailure(self: *Self) ?anyerror {
-        return self.admin_listener.runtimeFailure() orelse self.peer_listener.listener.runtimeFailure();
-    }
-
-    pub fn reconcileSchema(self: *Self, now_ns: u64) !void {
-        // Every activated voter may compute a decision. Publication is
-        // admitted against the exact catalog cut and job revision.
-        _ = try self.schema_reconciliation.step(self.alloc, self.host.profile.group, self, now_ns);
-    }
-
-    pub fn reconcileScopeRetirement(self: *Self) !void {
-        if (!self.ready.load(.acquire)) return;
-        const source = self.admin.source;
-        const driver: @import("../api/scope_retirement_coordinator.zig").CatalogDriver = .{
-            .alloc = self.alloc,
-            .io = self.host.voter.catalog.peer.io,
-            .source = source.ptr,
-            .call = source.vtable.system_catalog orelse return error.UnsupportedOperation,
-            .group = self.host.profile.group,
-        };
-        self.scope_retirement_cursor = try driver.step(self.scope_retirement_cursor, .{
-            .deadline_ns = time.monotonicNs() +| std.time.ns_per_s,
-            .setting_admin = true,
-            .schema_validation_authority = true,
-        });
-    }
-
-    pub fn reconcileWorkOwnership(self: *Self, now_ns: u64) !?@import("job_state.zig").WorkToken {
-        if (!self.ready.load(.acquire)) return null;
-        return self.work_coordinator.step(&self.host.voter.catalog, now_ns);
-    }
-
-    pub fn runWorkOwnership(self: *Self, io: std.Io) void {
-        const restore = self.service_auth.restore;
-        defer if (restore) |worker| worker.update(worker.ptr, null) catch {};
-        var generation: ?u64 = null;
-        var last_error: ?anyerror = null;
-        var last_restore_error: ?anyerror = null;
-        var last_expiry_error: ?anyerror = null;
-        var expiry_after: ?@import("changefeed_control.zig").Id = null;
-        while (true) {
-            const owner = if (self.reconcileWorkOwnership(time.monotonicNs())) |local| owner: {
-                last_error = null;
-                break :owner local;
-            } else |err| owner: {
-                if (err == error.Canceled) return;
-                if (last_error == null or last_error.? != err)
-                    std.log.warn("QuePaxa metadata work ownership deferred err={s}", .{@errorName(err)});
-                last_error = err;
-                break :owner null;
+        pub fn start(a: std.mem.Allocator, io: std.Io, host: *Host, peer: Address, admin: Address, credentials: ServiceAuth) !*Self {
+            try auth.validateRuntimeConfig(credentials.primary.secret, credentials.verification_secret, credentials.primary.issuer);
+            try auth.validateCredentialIsolation(credentials.primary.secret, credentials.setting_authority_secret);
+            try auth.validateCredentialIsolation(credentials.verification_secret, credentials.setting_authority_secret);
+            if (host.profile.runsSuccessorWorker() and (credentials.setting_authority_secret == null or credentials.setting_authority_issuer == null))
+                return error.SettingAuthorityUnavailable;
+            const self = try a.create(Self);
+            errdefer a.destroy(self);
+            self.* = .{
+                .alloc = a,
+                .host = host,
+                .admin = routes.MetadataHttpServer.init(a, .{
+                    .setting_authority_secret = credentials.setting_authority_secret,
+                    .setting_authority_issuer = credentials.setting_authority_issuer,
+                }, catalog_http.adminSource(&host.voter.catalog)),
+                .registration = catalog_http.nodeRegistrationBackend(&host.voter.catalog),
+                .http_server = httpx.Server.initWithConfig(a, io, .{ .host = admin.host, .port = admin.port }),
+                .admin_listener = undefined,
+                .peer_listener = undefined,
+                .service_auth = credentials,
             };
-            if (restore) |worker| {
-                if (worker.update(worker.ptr, owner)) {
-                    last_restore_error = null;
-                } else |err| {
-                    if (err == error.Canceled) return;
-                    if (last_restore_error == null or last_restore_error.? != err)
-                        std.log.warn("QuePaxa restore worker deferred err={s}", .{@errorName(err)});
-                    last_restore_error = err;
-                }
-            }
-            if (owner) |token| {
-                if (generation != token.generation) {
-                    expiry_after = null;
-                    std.log.info("QuePaxa metadata work assigned node={d} generation={d}", .{ token.node, token.generation });
-                }
-                generation = token.generation;
-                const request: @import("antfly_local_sources").api_operation.RequestContext = .{
-                    .deadline_ns = time.monotonicNs() +| std.time.ns_per_s / 4,
-                    .principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
-                };
-                if (catalog_http.expireChangefeeds(&self.host.voter.catalog, token, time.realtimeNs() / std.time.ns_per_s, expiry_after, request)) |next| {
-                    expiry_after = next;
-                    last_expiry_error = null;
-                } else |err| switch (err) {
-                    error.Canceled, error.Cancelled => return,
-                    error.NotLeader, error.DeadlineExceeded, error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown => {},
-                    else => {
-                        if (last_expiry_error == null or last_expiry_error.? != err)
-                            std.log.warn("QuePaxa changefeed expiry deferred err={s}", .{@errorName(err)});
-                        last_expiry_error = err;
-                    },
-                }
-            } else if (generation) |previous| {
-                std.log.info("QuePaxa metadata work suspended generation={d}", .{previous});
-                generation = null;
-            }
-            std.Io.sleep(io, .fromSeconds(1), .awake) catch return;
+            errdefer self.admin.deinit();
+            errdefer self.http_server.deinit();
+            try self.http_server.use(httpx.Middleware.bind("catalog-internal-service-auth", &self.service_auth, ServiceAuth.enforce));
+            try self.http_server.get("/healthz", httpx.Handler.bind(self, health));
+            try self.http_server.get("/readyz", httpx.Handler.bind(self, readiness));
+            try self.admin.registerAuthoritativeRoutingReads(&self.http_server);
+            try self.admin.registerCatalogCompatibilityReads(&self.http_server);
+            try self.admin.registerLinearizableAdminSnapshot(&self.http_server);
+            try self.admin.registerProvisioningSnapshot(&self.http_server);
+            try self.admin.registerRestoreStagingAuthority(&self.http_server);
+            try self.admin.registerCatalogSnapshotTransfer(&self.http_server);
+            try routes.MetadataHttpServer.registerNodeRegistrationBackend(&self.http_server, &self.registration);
+            try self.admin.registerNodeLifecycle(&self.http_server);
+            try self.admin.registerStoreReadiness(&self.http_server);
+            try self.admin.registerStoreReporting(&self.http_server);
+            try self.admin.registerSchemaProgress(&self.http_server);
+            try self.admin.registerSystemCatalog(&self.http_server);
+            try self.admin.registerSchemaValidation(&self.http_server);
+            try self.admin.registerTableRetirement(&self.http_server);
+            try self.admin.registerScopeRetirement(&self.http_server);
+            try self.admin.registerCatalogPublicationChecks(&self.http_server);
+            self.admin.changefeed_scan = catalog_http.changefeedScan(&host.voter.catalog);
+            try self.admin.registerChangefeedState(&self.http_server);
+            try self.admin.registerCatalogHeads(&self.http_server);
+            try self.admin.registerRuntimeTopology(&self.http_server);
+            try self.admin.registerStatus(&self.http_server);
+            try self.admin.registerTableLifecycleMutations(&self.http_server);
+            try self.admin.registerTableDefinitionMutations(&self.http_server);
+            try self.admin.registerTableMerge(&self.http_server);
+            if (credentials.restore) |restore| try restore.register(restore.ptr, &self.http_server);
+            self.peer_listener = try transport.HttpxRuntime.startQuePaxa(a, io, host.router.executor(), peer.host, peer.port, host.voter.catalog.peer.config.max_frame_bytes);
+            errdefer self.peer_listener.deinitWithTimeout(0) catch {};
+            self.admin_listener = httpx.ListenerTask.init(&self.http_server);
+            try self.admin_listener.start();
+            return self;
         }
-    }
 
-    pub fn runChangefeedPressure(self: *Self, io: std.Io) void {
-        const catalog = &self.host.voter.catalog;
-        var after: ?@import("changefeed_control.zig").Id = null;
-        var generation: u64 = 0;
-        var last_error: ?anyerror = null;
-        while (true) {
-            if (catalog.acquireWork()) |owner| {
-                if (generation != owner.generation) {
-                    after = null;
-                    generation = owner.generation;
-                }
-                const request: @import("antfly_local_sources").api_operation.RequestContext = .{
-                    .deadline_ns = time.monotonicNs() +| 2 * std.time.ns_per_s,
-                    .principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
-                };
-                if (catalog_http.probeChangefeedPressure(catalog, owner, self.service_auth.primary, time.realtimeNs() / std.time.ns_per_s, after, request)) |next| {
-                    after = next;
+        pub fn activate(self: *Self) !void {
+            try self.host.activate();
+            self.ready.store(true, .release);
+        }
+
+        pub fn baseUri(self: *Self, a: std.mem.Allocator) ![]u8 {
+            const address = self.http_server.boundAddress() orelse return error.AddressNotAvailable;
+            return std.fmt.allocPrint(a, "http://{f}", .{address});
+        }
+
+        pub fn runtimeFailure(self: *Self) ?anyerror {
+            return self.admin_listener.runtimeFailure() orelse self.peer_listener.listener.runtimeFailure();
+        }
+
+        pub fn reconcileSchema(self: *Self, now_ns: u64) !void {
+            // Every activated voter may compute a decision. Publication is
+            // admitted against the exact catalog cut and job revision.
+            _ = try self.schema_reconciliation.step(self.alloc, self.host.profile.group, self, now_ns);
+        }
+
+        pub fn reconcileScopeRetirement(self: *Self) !void {
+            if (!self.ready.load(.acquire)) return;
+            const source = self.admin.source;
+            const driver: @import("../api/scope_retirement_coordinator.zig").CatalogDriver = .{
+                .alloc = self.alloc,
+                .io = self.host.voter.catalog.peer.io,
+                .source = source.ptr,
+                .call = source.vtable.system_catalog orelse return error.UnsupportedOperation,
+                .group = self.host.profile.group,
+            };
+            self.scope_retirement_cursor = try driver.step(self.scope_retirement_cursor, .{
+                .deadline_ns = time.monotonicNs() +| std.time.ns_per_s,
+                .setting_admin = true,
+                .schema_validation_authority = true,
+            });
+        }
+
+        pub fn reconcileWorkOwnership(self: *Self, now_ns: u64) !?@import("job_state.zig").WorkToken {
+            if (!self.ready.load(.acquire)) return null;
+            return self.work_coordinator.step(&self.host.voter.catalog, now_ns);
+        }
+
+        pub fn runWorkOwnership(self: *Self, io: std.Io) void {
+            const restore = self.service_auth.restore;
+            defer if (restore) |worker| worker.update(worker.ptr, null) catch {};
+            var generation: ?u64 = null;
+            var last_error: ?anyerror = null;
+            var last_restore_error: ?anyerror = null;
+            var last_expiry_error: ?anyerror = null;
+            var expiry_after: ?@import("changefeed_control.zig").Id = null;
+            while (true) {
+                const owner = if (self.reconcileWorkOwnership(time.monotonicNs())) |local| owner: {
                     last_error = null;
+                    break :owner local;
+                } else |err| owner: {
+                    if (err == error.Canceled) return;
+                    if (last_error == null or last_error.? != err)
+                        std.log.warn("QuePaxa metadata work ownership deferred err={s}", .{@errorName(err)});
+                    last_error = err;
+                    break :owner null;
+                };
+                if (restore) |worker| {
+                    if (worker.update(worker.ptr, owner)) {
+                        last_restore_error = null;
+                    } else |err| {
+                        if (err == error.Canceled) return;
+                        if (last_restore_error == null or last_restore_error.? != err)
+                            std.log.warn("QuePaxa restore worker deferred err={s}", .{@errorName(err)});
+                        last_restore_error = err;
+                    }
+                }
+                if (owner) |token| {
+                    if (generation != token.generation) {
+                        expiry_after = null;
+                        std.log.info("QuePaxa metadata work assigned node={d} generation={d}", .{ token.node, token.generation });
+                    }
+                    generation = token.generation;
+                    const request: @import("antfly_local_sources").api_operation.RequestContext = .{
+                        .deadline_ns = time.monotonicNs() +| std.time.ns_per_s / 4,
+                        .principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
+                    };
+                    if (catalog_http.expireChangefeeds(&self.host.voter.catalog, token, time.realtimeNs() / std.time.ns_per_s, expiry_after, request)) |next| {
+                        expiry_after = next;
+                        last_expiry_error = null;
+                    } else |err| switch (err) {
+                        error.Canceled, error.Cancelled => return,
+                        error.NotLeader, error.DeadlineExceeded, error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown => {},
+                        else => {
+                            if (last_expiry_error == null or last_expiry_error.? != err)
+                                std.log.warn("QuePaxa changefeed expiry deferred err={s}", .{@errorName(err)});
+                            last_expiry_error = err;
+                        },
+                    }
+                } else if (generation) |previous| {
+                    std.log.info("QuePaxa metadata work suspended generation={d}", .{previous});
+                    generation = null;
+                }
+                std.Io.sleep(io, .fromSeconds(1), .awake) catch return;
+            }
+        }
+
+        pub fn runChangefeedPressure(self: *Self, io: std.Io) void {
+            const catalog = &self.host.voter.catalog;
+            var after: ?@import("changefeed_control.zig").Id = null;
+            var generation: u64 = 0;
+            var last_error: ?anyerror = null;
+            while (true) {
+                if (catalog.acquireWork()) |owner| {
+                    if (generation != owner.generation) {
+                        after = null;
+                        generation = owner.generation;
+                    }
+                    const request: @import("antfly_local_sources").api_operation.RequestContext = .{
+                        .deadline_ns = time.monotonicNs() +| 2 * std.time.ns_per_s,
+                        .principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
+                    };
+                    if (catalog_http.probeChangefeedPressure(catalog, owner, self.service_auth.primary, time.realtimeNs() / std.time.ns_per_s, after, request)) |next| {
+                        after = next;
+                        last_error = null;
+                    } else |err| switch (err) {
+                        error.Canceled, error.Cancelled => return,
+                        error.DeadlineExceeded, error.MetadataMutationOutcomeUnknown, error.MetadataSnapshotUnavailable, error.NotLeader => {},
+                        else => {
+                            if (last_error == null or last_error.? != err)
+                                std.log.warn("QuePaxa changefeed pressure probe deferred err={s}", .{@errorName(err)});
+                            last_error = err;
+                        },
+                    }
                 } else |err| switch (err) {
                     error.Canceled, error.Cancelled => return,
-                    error.DeadlineExceeded, error.MetadataMutationOutcomeUnknown, error.MetadataSnapshotUnavailable, error.NotLeader => {},
-                    else => {
-                        if (last_error == null or last_error.? != err)
-                            std.log.warn("QuePaxa changefeed pressure probe deferred err={s}", .{@errorName(err)});
-                        last_error = err;
-                    },
+                    else => {},
                 }
-            } else |err| switch (err) {
-                error.Canceled, error.Cancelled => return,
-                else => {},
+                std.Io.sleep(io, .fromSeconds(if (after == null) 5 else 1), .awake) catch return;
             }
-            std.Io.sleep(io, .fromSeconds(if (after == null) 5 else 1), .awake) catch return;
         }
-    }
 
-    pub fn runSplitReconciliation(self: *Self, io: std.Io, allocation: @import("reconciler.zig").Reconciler.Config) void {
-        const splitting = @import("quepaxa_split_reconciliation.zig");
-        var config = allocation;
-        config.automatic_split_backend = .quepaxa;
-        var planner = @import("reconciler.zig").Reconciler.initWithConfig(self.alloc, config);
-        defer planner.deinit();
-        const catalog = &self.host.voter.catalog;
-        var cursor: splitting.Reconciler = .{};
-        var last_admission_error: ?anyerror = null;
-        var last_error: ?anyerror = null;
-        while (true) {
-            {
-                var arena = std.heap.ArenaAllocator.init(self.alloc);
-                defer arena.deinit();
-                var client = @import("../api/http_client.zig").ApiHttpClient.init(arena.allocator(), catalog.peer.transport);
-                _ = client.withInternalServiceAuth(self.service_auth.primary.secret, self.service_auth.primary.issuer);
-                if (catalog.acquireWork()) |work| {
-                    if (splitting.admitAutomatic(catalog, work, &client, &planner)) {
-                        last_admission_error = null;
+        pub fn runSplitReconciliation(self: *Self, io: std.Io, allocation: @import("reconciler.zig").Reconciler.Config) void {
+            const splitting = @import("quepaxa_split_reconciliation.zig");
+            var config = allocation;
+            config.automatic_split_backend = .quepaxa;
+            var planner = @import("reconciler.zig").Reconciler.initWithConfig(self.alloc, config);
+            defer planner.deinit();
+            const catalog = &self.host.voter.catalog;
+            var cursor: splitting.Reconciler = .{};
+            var last_admission_error: ?anyerror = null;
+            var last_error: ?anyerror = null;
+            while (true) {
+                {
+                    var arena = std.heap.ArenaAllocator.init(self.alloc);
+                    defer arena.deinit();
+                    var client = @import("../api/http_client.zig").ApiHttpClient.init(arena.allocator(), catalog.peer.transport);
+                    _ = client.withInternalServiceAuth(self.service_auth.primary.secret, self.service_auth.primary.issuer);
+                    if (catalog.acquireWork()) |work| {
+                        if (splitting.admitAutomatic(catalog, work, &client, &planner)) {
+                            last_admission_error = null;
+                        } else |err| {
+                            if (err == error.Canceled or err == error.Cancelled) return;
+                            if (err != error.NotLeader and err != error.PrefixChanged and (last_admission_error == null or last_admission_error.? != err))
+                                std.log.warn("QuePaxa automatic split admission deferred err={s}", .{@errorName(err)});
+                            last_admission_error = err;
+                        }
+                        if (cursor.step(catalog, work, &client)) {
+                            last_error = null;
+                        } else |err| {
+                            if (err == error.Canceled or err == error.Cancelled) return;
+                            if (err != error.NotLeader and err != error.PrefixChanged and (last_error == null or last_error.? != err))
+                                std.log.warn("QuePaxa split cutover deferred err={s}", .{@errorName(err)});
+                            last_error = err;
+                        }
                     } else |err| {
-                        if (err == error.Canceled or err == error.Cancelled) return;
-                        if (err != error.NotLeader and err != error.PrefixChanged and (last_admission_error == null or last_admission_error.? != err))
-                            std.log.warn("QuePaxa automatic split admission deferred err={s}", .{@errorName(err)});
-                        last_admission_error = err;
+                        if (err == error.Canceled) return;
                     }
-                    if (cursor.step(catalog, work, &client)) {
-                        last_error = null;
-                    } else |err| {
-                        if (err == error.Canceled or err == error.Cancelled) return;
-                        if (err != error.NotLeader and err != error.PrefixChanged and (last_error == null or last_error.? != err))
-                            std.log.warn("QuePaxa split cutover deferred err={s}", .{@errorName(err)});
-                        last_error = err;
-                    }
+                }
+                std.Io.sleep(io, .fromSeconds(1), .awake) catch return;
+            }
+        }
+
+        pub fn runOnlineMergeReconciliation(self: *Self, io: std.Io) void {
+            const catalog = &self.host.voter.catalog;
+            var reconciliation: @import("quepaxa_online_merge.zig").Reconciler = .{};
+            var last_error: ?anyerror = null;
+            while (true) {
+                const worked = self.stepOnlineMerge(catalog, &reconciliation) catch |err| retry: {
+                    if (err == error.Canceled or err == error.Cancelled) return;
+                    if (err != error.NotLeader and err != error.PrefixChanged and (last_error == null or last_error.? != err))
+                        std.log.warn("QuePaxa merge reconciliation deferred err={s}", .{@errorName(err)});
+                    last_error = err;
+                    break :retry false;
+                };
+                if (worked) last_error = null;
+                std.Io.sleep(io, .fromMilliseconds(if (worked) 100 else 1000), .awake) catch return;
+            }
+        }
+
+        fn stepOnlineMerge(self: *Self, catalog: anytype, reconciliation: *@import("quepaxa_online_merge.zig").Reconciler) !bool {
+            const work = try catalog.acquireWork();
+            return reconciliation.step(catalog, work, self.service_auth.primary, catalog.allow_online_merge_admissions);
+        }
+
+        pub fn runSuccessorReconciliation(self: *Self, io: std.Io) void {
+            const catalog = &self.host.voter.catalog;
+            const client: successor_reconciliation.Client = .{
+                .executor = catalog.peer.transport,
+                .service = self.service_auth.primary,
+                .setting_secret = self.service_auth.setting_authority_secret.?,
+                .setting_issuer = self.service_auth.setting_authority_issuer.?,
+            };
+            var cursor: successor_reconciliation.Reconciler = .{};
+            var last_error: ?anyerror = null;
+            while (true) {
+                if (self.reconcileSuccessorStep(&cursor, client)) {
+                    last_error = null;
                 } else |err| {
                     if (err == error.Canceled) return;
+                    if (err != error.NotLeader and (last_error == null or last_error.? != err))
+                        std.log.warn("QuePaxa voter replacement deferred err={s}", .{@errorName(err)});
+                    last_error = err;
                 }
+                std.Io.sleep(io, .fromSeconds(1), .awake) catch return;
             }
-            std.Io.sleep(io, .fromSeconds(1), .awake) catch return;
         }
-    }
 
-    pub fn runOnlineMergeReconciliation(self: *Self, io: std.Io) void {
-        const catalog = &self.host.voter.catalog;
-        var reconciliation: @import("quepaxa_online_merge.zig").Reconciler = .{};
-        var last_error: ?anyerror = null;
-        while (true) {
-            const worked = self.stepOnlineMerge(catalog, &reconciliation) catch |err| retry: {
-                if (err == error.Canceled or err == error.Cancelled) return;
-                if (err != error.NotLeader and err != error.PrefixChanged and (last_error == null or last_error.? != err))
-                    std.log.warn("QuePaxa merge reconciliation deferred err={s}", .{@errorName(err)});
-                last_error = err;
-                break :retry false;
-            };
-            if (worked) last_error = null;
-            std.Io.sleep(io, .fromMilliseconds(if (worked) 100 else 1000), .awake) catch return;
+        fn reconcileSuccessorStep(self: *Self, cursor: *successor_reconciliation.Reconciler, client: successor_reconciliation.Client) !void {
+            const catalog = &self.host.voter.catalog;
+            try cursor.step(catalog, try catalog.acquireWork(), client, self.host.profile.repair_placements, self.host.profile.repair_failed_stores);
         }
-    }
 
-    fn stepOnlineMerge(self: *Self, catalog: anytype, reconciliation: *@import("quepaxa_online_merge.zig").Reconciler) !bool {
-        const work = try catalog.acquireWork();
-        return reconciliation.step(catalog, work, self.service_auth.primary, catalog.allow_online_merge_admissions);
-    }
-
-    pub fn runSuccessorReconciliation(self: *Self, io: std.Io) void {
-        const catalog = &self.host.voter.catalog;
-        const client: successor_reconciliation.Client = .{
-            .executor = catalog.peer.transport,
-            .service = self.service_auth.primary,
-            .setting_secret = self.service_auth.setting_authority_secret.?,
-            .setting_issuer = self.service_auth.setting_authority_issuer.?,
-        };
-        var cursor: successor_reconciliation.Reconciler = .{};
-        var last_error: ?anyerror = null;
-        while (true) {
-            if (self.reconcileSuccessorStep(&cursor, client)) {
-                last_error = null;
-            } else |err| {
-                if (err == error.Canceled) return;
-                if (err != error.NotLeader and (last_error == null or last_error.? != err))
-                    std.log.warn("QuePaxa voter replacement deferred err={s}", .{@errorName(err)});
-                last_error = err;
-            }
-            std.Io.sleep(io, .fromSeconds(1), .awake) catch return;
+        pub fn currentAuthority(self: *const Self) !?SchemaScope {
+            if (!self.ready.load(.acquire)) return null;
+            return .{ .metadata_incarnation = self.host.profile.incarnation };
         }
-    }
 
-    fn reconcileSuccessorStep(self: *Self, cursor: *successor_reconciliation.Reconciler, client: successor_reconciliation.Client) !void {
-        const catalog = &self.host.voter.catalog;
-        try cursor.step(catalog, try catalog.acquireWork(), client, self.host.profile.repair_placements, self.host.profile.repair_failed_stores);
-    }
+        pub fn systemCatalog(self: *Self, a: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const source = self.admin.source;
+            return (source.vtable.system_catalog orelse return error.UnsupportedOperation)(source.ptr, a, context, call);
+        }
 
-    pub fn currentAuthority(self: *const Self) !?SchemaScope {
-        if (!self.ready.load(.acquire)) return null;
-        return .{ .metadata_incarnation = self.host.profile.incarnation };
-    }
+        pub fn deinit(self: *Self, deadline: lifecycle.ShutdownDeadline) void {
+            self.ready.store(false, .release);
+            self.admin_listener.shutdown(deadline.remainingMilliseconds());
+            self.admin_listener.join() catch |err| std.log.err("QuePaxa catalog admin listener shutdown err={s}", .{@errorName(err)});
+            self.http_server.deinit();
+            self.admin.deinit();
+            self.peer_listener.deinitWithTimeout(deadline.remainingMilliseconds()) catch |err| std.log.err("QuePaxa catalog peer listener shutdown err={s}", .{@errorName(err)});
+            self.alloc.destroy(self);
+        }
 
-    pub fn systemCatalog(self: *Self, a: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-        const source = self.admin.source;
-        return (source.vtable.system_catalog orelse return error.UnsupportedOperation)(source.ptr, a, context, call);
-    }
+        fn health(_: *Self, ctx: *httpx.Context) !httpx.Response {
+            return ctx.text("ok");
+        }
 
-    pub fn deinit(self: *Self, deadline: lifecycle.ShutdownDeadline) void {
-        self.ready.store(false, .release);
-        self.admin_listener.shutdown(deadline.remainingMilliseconds());
-        self.admin_listener.join() catch |err| std.log.err("QuePaxa catalog admin listener shutdown err={s}", .{@errorName(err)});
-        self.http_server.deinit();
-        self.admin.deinit();
-        self.peer_listener.deinitWithTimeout(deadline.remainingMilliseconds()) catch |err| std.log.err("QuePaxa catalog peer listener shutdown err={s}", .{@errorName(err)});
-        self.alloc.destroy(self);
-    }
-
-    fn health(_: *Self, ctx: *httpx.Context) !httpx.Response {
-        return ctx.text("ok");
-    }
-
-    fn readiness(self: *Self, ctx: *httpx.Context) !httpx.Response {
-        if (!self.ready.load(.acquire)) return ctx.status(503).text("catalog activation pending");
-        return ctx.text("ok");
-    }
-};
+        fn readiness(self: *Self, ctx: *httpx.Context) !httpx.Response {
+            if (!self.ready.load(.acquire)) return ctx.status(503).text("catalog activation pending");
+            return ctx.text("ok");
+        }
+    };
+}

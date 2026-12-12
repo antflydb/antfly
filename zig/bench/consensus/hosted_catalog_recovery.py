@@ -4680,6 +4680,82 @@ def exercise(
         assert status == 503, (status, body)
 
 
+def exercise_five_voter_catalog(binary, root):
+    first = (1, 2, 3)
+    cold = (3, 4, 5)
+    voters = (1, 2, 3, 4, 5)
+    table = "/internal/v1/tables/qualified"
+    snapshot = "/internal/v1/catalog/linearizable-snapshot"
+
+    with MetadataCluster(str(binary), root, voters=len(voters)) as cluster:
+        cluster.credentials["ANTFLY_INTERNAL_SERVICE_ROLLOUT_MODE"] = "enforce"
+
+        def start(nodes, mode):
+            for node in nodes:
+                cluster.start(node, mode, catalog=True)
+
+        def read_tables(node):
+            status, body = request(cluster, node, "POST", snapshot, {})
+            assert status == 200, (node, status, body)
+            return json.loads(body)["tables"]
+
+        start(voters[:2], "provision")
+        await_ready(cluster, voters[:2], expected=503)
+        start(voters[2:], "provision")
+        await_ready(cluster, voters)
+        original_owner = await_catalog_work_generation(cluster, 1)
+        for node in (4, 5):
+            cluster.stop(node)
+
+        status, body = request(cluster, 1, "POST", table, {})
+        assert status == 201, (status, body)
+        original = read_tables(2)
+        assert len(original) == 1 and original[0]["name"] == "qualified", original
+        assert original[0]["table_id"] != 0, original
+        for node in first:
+            cluster.stop(node)
+
+        # The cold majority shares one WAL with the write quorum.
+        start(cold[:2], "recover")
+        await_ready(cluster, cold[:2], expected=503)
+        for method, path in (
+            ("POST", snapshot),
+            ("POST", "/internal/v1/tables/minority"),
+        ):
+            status, body = request(cluster, 4, method, path, {})
+            assert status == 503, (method, path, status, body)
+        start(cold[2:], "recover")
+        await_ready(cluster, cold)
+        recovered_owner = await_catalog_work_generation(cluster, 3)
+        assert recovered_owner > original_owner, (original_owner, recovered_owner)
+        for node in cold:
+            entries = [
+                entry for entry in read_tables(node) if entry["name"] == "qualified"
+            ]
+            assert entries == original, entries
+
+        status, body = request(cluster, 5, "DELETE", table)
+        assert status == 200, (status, body)
+        start(voters[:2], "recover")
+        await_ready(cluster, voters)
+        for node in voters:
+            assert "qualified" not in {entry["name"] for entry in read_tables(node)}
+
+        cluster.stop(1)
+        endpoints = cluster.cluster
+        try:
+            cluster.cluster = {str(node): endpoints[str(node)] for node in first}
+            start((1,), "recover")
+            assert cluster.processes[1].wait(timeout=15) != 0
+            assert "ReplicaManifestMismatch" in cluster.logs[1].read_text()
+            cluster.stop(1)
+        finally:
+            cluster.cluster = endpoints
+        start((1,), "recover")
+        await_ready(cluster, (1,))
+        assert "qualified" not in {entry["name"] for entry in read_tables(1)}
+
+
 def await_raft_metadata_leader(cluster):
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
@@ -5254,6 +5330,11 @@ if __name__ == "__main__":
     )
     qualification = parser.add_mutually_exclusive_group()
     qualification.add_argument(
+        "--five-voter-catalog",
+        action="store_true",
+        help="Verify production QuePaxa metadata recovery across cold five-voter quorums",
+    )
+    qualification.add_argument(
         "--restore-voter-mount",
         action="store_true",
         help="Verify hidden QuePaxa restore voter startup and cold recovery of a restore receipt",
@@ -5517,6 +5598,12 @@ if __name__ == "__main__":
         or args.voter_rejoin
         or args.voter_replacement
     )
+    if args.five_voter_catalog and (
+        args.metadata_backend != "quepaxa" or args.data_binary or args.mixed_rows
+    ):
+        parser.error(
+            "--five-voter-catalog requires QuePaxa metadata and runs without a data workload"
+        )
     if args.metadata_backend == "raft":
         if not (
             args.mixed_rows or matching_backend_scenario or args.restore_coordinator
@@ -5596,6 +5683,12 @@ if __name__ == "__main__":
         if args.root is not None
         else tempfile.TemporaryDirectory(prefix="quepaxa-catalog-")
     ) as root:
+        if args.five_voter_catalog:
+            exercise_five_voter_catalog(args.binary.resolve(), Path(root))
+            print(
+                "Five production metadata voters recovered the catalog and transferred work ownership across a cold quorum."
+            )
+            raise SystemExit(0)
         if args.restore_voter_mount:
             exercise_restore_voter_mount(
                 args.binary.resolve(), args.data_binary.resolve(), Path(root)

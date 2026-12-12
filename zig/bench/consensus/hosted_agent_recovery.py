@@ -15,9 +15,10 @@ from pathlib import Path
 
 
 class MetadataCluster:
-    def __init__(self, binary, root):
+    def __init__(self, binary, root, *, voters=3):
         self.binary = binary
         self.root = root
+        self.voters = voters
         self.processes = {}
         self.logs = {}
         self.cluster = {}
@@ -30,11 +31,11 @@ class MetadataCluster:
 
     def __enter__(self):
         try:
-            for _ in range(6):
+            for _ in range(2 * self.voters):
                 sock = socket.socket()
                 self.sockets.append(sock)
                 sock.bind(("127.0.0.1", 0))
-            for idx in range(3):
+            for idx in range(self.voters):
                 peer, admin = self.sockets[2 * idx : 2 * idx + 2]
                 self.cluster[str(idx + 1)] = {
                     "raft_url": f"http://127.0.0.1:{peer.getsockname()[1]}",

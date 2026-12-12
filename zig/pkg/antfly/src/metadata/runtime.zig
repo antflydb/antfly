@@ -1363,24 +1363,30 @@ pub fn runFromIterator(
             .stack_size = @import("antfly_local_sources").common_http_std_http_listener.default_request_stack_size,
         });
         defer catalog_io.deinit();
-        const host = try catalog_runtime.Server.Host.open(alloc, catalog_io.io(), profile.value, node, peers, resolved.replica_root_dir, key, storageKernelContextHandle(storage_kernel_context));
-        defer host.deinit();
-        host.voter.catalog.allow_online_merge_admissions = cli.online_merge_enabled and profile.value.initial_placement_backend == .quepaxa;
-        const Restore = @import("quepaxa_restore_runtime.zig").Runtime(@TypeOf(host.voter.catalog));
-        const restore = try Restore.open(alloc, &host.voter.catalog, resolved.replica_root_dir, api_cfg);
-        defer restore.close();
-        const server = try catalog_runtime.Server.start(alloc, catalog_io.io(), host, .{ .host = peer.bind_host, .port = peer.bind_port }, .{ .host = admin.bind_host, .port = admin.bind_port }, .{
-            .primary = .{ .secret = internal_service_secret.?, .issuer = internal_service_issuer.? },
-            .verification_secret = internal_service_verification_secret,
-            .setting_authority_secret = setting_authority_secret,
-            .setting_authority_issuer = setting_authority_issuer,
-            .restore = restore.port(),
-        });
-        defer server.deinit(supervisor.deadline());
-        const admin_uri = try server.baseUri(alloc);
-        defer alloc.free(admin_uri);
-        std.debug.print("metadata QuePaxa peer listening on {s}\nmetadata admin api listening on {s}\n", .{ server.peer_listener.base_uri, admin_uri });
-        return runCatalog(server, catalog_io.io(), &supervisor, &termination_signals, shardAllocationReconcilerConfig(cfg));
+        const catalog_options: CatalogOptions = .{
+            .profile = profile.value,
+            .node = node,
+            .peers = peers,
+            .root = resolved.replica_root_dir,
+            .key = key,
+            .storage_context = storageKernelContextHandle(storage_kernel_context),
+            .peer = peer,
+            .admin = admin,
+            .api = api_cfg,
+            .credentials = .{
+                .primary = .{ .secret = internal_service_secret.?, .issuer = internal_service_issuer.? },
+                .verification_secret = internal_service_verification_secret,
+                .setting_authority_secret = setting_authority_secret,
+                .setting_authority_issuer = setting_authority_issuer,
+            },
+            .allow_online_merge = cli.online_merge_enabled and profile.value.initial_placement_backend == .quepaxa,
+            .allocation = shardAllocationReconcilerConfig(cfg),
+        };
+        return switch (peers.len) {
+            3 => mountCatalog(3, alloc, catalog_io.io(), &supervisor, &termination_signals, catalog_options),
+            5 => mountCatalog(5, alloc, catalog_io.io(), &supervisor, &termination_signals, catalog_options),
+            else => error.InvalidConfiguration,
+        };
     }
 
     var server = try Server.init(alloc, .{
@@ -1532,7 +1538,41 @@ fn loadQuePaxaPeerKey(alloc: std.mem.Allocator, secret_store: ?*antfly.common.se
     return key;
 }
 
-fn runCatalog(server: *catalog_runtime.Server, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope, allocation: antfly.metadata.reconciler.Reconciler.Config) !void {
+const CatalogOptions = struct {
+    profile: catalog_voter.Profile,
+    node: u64,
+    peers: []const MetadataClusterPeer,
+    root: []const u8,
+    key: [32]u8,
+    storage_context: ?*anyopaque,
+    peer: ListenerConfig,
+    admin: ListenerConfig,
+    api: antfly.public_api.http_server.ApiHttpServerConfig,
+    credentials: catalog_runtime.ServiceAuth,
+    allow_online_merge: bool,
+    allocation: antfly.metadata.reconciler.Reconciler.Config,
+};
+
+fn mountCatalog(comptime voters: usize, alloc: std.mem.Allocator, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope, options: CatalogOptions) !void {
+    const Runtime = catalog_runtime.Server(voters);
+    const host = try Runtime.Host.open(alloc, io, options.profile, options.node, options.peers, options.root, options.key, options.storage_context);
+    defer host.deinit();
+    host.voter.catalog.allow_online_merge_admissions = options.allow_online_merge;
+    const Restore = @import("quepaxa_restore_runtime.zig").Runtime(@TypeOf(host.voter.catalog));
+    const restore = try Restore.open(alloc, &host.voter.catalog, options.root, options.api);
+    defer restore.close();
+    var credentials = options.credentials;
+    credentials.restore = restore.port();
+    const server = try Runtime.start(alloc, io, host, .{ .host = options.peer.bind_host, .port = options.peer.bind_port }, .{ .host = options.admin.bind_host, .port = options.admin.bind_port }, credentials);
+    defer server.deinit(supervisor.deadline());
+    const admin_uri = try server.baseUri(alloc);
+    defer alloc.free(admin_uri);
+    std.debug.print("metadata QuePaxa peer listening on {s}\nmetadata admin api listening on {s}\n", .{ server.peer_listener.base_uri, admin_uri });
+    return runCatalog(server, io, supervisor, signals, options.allocation);
+}
+
+fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope, allocation: antfly.metadata.reconciler.Reconciler.Config) !void {
+    const Runtime = @TypeOf(server.*);
     var active = false;
     var relation_at_ns: u64 = 0;
     var prefer_relation_gc = false;
@@ -1553,13 +1593,13 @@ fn runCatalog(server: *catalog_runtime.Server, io: std.Io, supervisor: *antfly.c
                 },
                 else => return supervisor.fail("metadata", "quepaxa-catalog-activation", err),
             };
-            try workers.concurrent(io, catalog_runtime.Server.runWorkOwnership, .{ server, io });
-            try workers.concurrent(io, catalog_runtime.Server.runChangefeedPressure, .{ server, io });
+            try workers.concurrent(io, Runtime.runWorkOwnership, .{ server, io });
+            try workers.concurrent(io, Runtime.runChangefeedPressure, .{ server, io });
             if (server.host.profile.runsSuccessorWorker())
-                try workers.concurrent(io, catalog_runtime.Server.runSuccessorReconciliation, .{ server, io });
+                try workers.concurrent(io, Runtime.runSuccessorReconciliation, .{ server, io });
             if (server.host.profile.initial_placement_backend == .quepaxa) {
-                try workers.concurrent(io, catalog_runtime.Server.runSplitReconciliation, .{ server, io, allocation });
-                try workers.concurrent(io, catalog_runtime.Server.runOnlineMergeReconciliation, .{ server, io });
+                try workers.concurrent(io, Runtime.runSplitReconciliation, .{ server, io, allocation });
+                try workers.concurrent(io, Runtime.runOnlineMergeReconciliation, .{ server, io });
             }
             try supervisor.publishReady();
             active = true;
