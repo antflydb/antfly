@@ -4268,7 +4268,7 @@ def _exercise_changefeed_pressure(client, api, name, debug_logs, read_state=None
             response = client.post(
                 f"{table}/batch",
                 json={
-                    "inserts": {f"row-{index}": {"payload": payload}},
+                    "inserts": {f"row-{index}": {"payload": payload, "ordinal": index}},
                     "sync_level": "write",
                 },
                 timeout=60,
@@ -4278,6 +4278,27 @@ def _exercise_changefeed_pressure(client, api, name, debug_logs, read_state=None
         if response.status_code == 429:
             assert response.headers.get("Retry-After")
             return False
+        if response.status_code == 409 and response.text == "write outcome unknown":
+            # This unique key was submitted once. Check only the small marker
+            # field so recovery does not depend on forwarding a 9 MiB read.
+            def committed():
+                try:
+                    row = client.get(
+                        f"{table}/documents/row-{index}",
+                        params={"consistency": "read_index", "fields": "ordinal"},
+                        timeout=5,
+                    )
+                except (requests.ConnectionError, requests.Timeout):
+                    return False
+                if row.status_code in (404, 503, 504):
+                    return False
+                row.raise_for_status()
+                return row.json().get("ordinal") == index
+
+            assert wait_until(committed, timeout_s=30, interval_s=0.2), (
+                f"Write {index} remained uncertain\n{debug_logs()}"
+            )
+            return True
         assert response.ok, f"Write {index}: {response.text}\n{debug_logs()}"
         return True
 
@@ -4298,7 +4319,9 @@ def _exercise_changefeed_pressure(client, api, name, debug_logs, read_state=None
             and reply.json()["error"] == "changefeed_resynchronization_required"
         )
 
-    assert wait_until(reset, timeout_s=60), "stalled feed remained active"
+    assert wait_until(reset, timeout_s=60), (
+        f"stalled feed remained active\n{debug_logs()}"
+    )
     expired = client.get(
         f"{path}/events", params={"after": stalled["cursor"]}, timeout=15
     )
