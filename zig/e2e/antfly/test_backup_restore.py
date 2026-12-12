@@ -3186,6 +3186,28 @@ def _replication_backends(**options):
 both_replication_backends = _replication_backends()
 
 
+def _assert_quepaxa_table_protection(cluster, groups, markers):
+    keyring = Path(cluster.process_env["ANTFLY_QUEPAXA_PRIMARY_KEYRING"])
+    key_id = json.loads(keyring.read_text())["active"]
+    stores = set()
+    for node, volume in enumerate(cluster.data_volumes, start=4):
+        root = volume / f"data-{node}-replicas"
+        identity = (root / "root_identity.checkpoint").read_bytes()
+        assert identity.startswith(b"AFROOTI1") and len(identity) == 32
+        for group in groups:
+            table_stores = _quepaxa_table_stores(root, group, identity)
+            for path, owner in table_stores:
+                verified = _verify_directory_key(
+                    cluster.cli_binary, path, owner, keyring, expected_id=key_id
+                )
+                assert verified["store_id"] not in stores, path
+                stores.add(verified["store_id"])
+            for path in table_stores[0][0].rglob("*"):
+                if path.is_file():
+                    contents = path.read_bytes()
+                    assert all(marker not in contents for marker in markers), path
+
+
 @_replication_backends(protect_primary=True)
 def test_three_by_three_automatically_admits_online_document_merge(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
@@ -3215,26 +3237,9 @@ def test_three_by_three_automatically_admits_online_document_merge(
     for process in cluster.data_procs:
         process.wait(timeout=10)
 
-    keyring = Path(cluster.process_env["ANTFLY_QUEPAXA_PRIMARY_KEYRING"])
-    key_id = json.loads(keyring.read_text())["active"]
-    markers = tuple(term.encode() for term in terms)
-    stores = set()
-    for node, volume in enumerate(cluster.data_volumes, start=4):
-        root = volume / f"data-{node}-replicas"
-        identity = (root / "root_identity.checkpoint").read_bytes()
-        assert identity.startswith(b"AFROOTI1") and len(identity) == 32
-        for group in merged[1]:
-            table_stores = _quepaxa_table_stores(root, group, identity)
-            for path, owner in table_stores:
-                verified = _verify_directory_key(
-                    cluster.cli_binary, path, owner, keyring, expected_id=key_id
-                )
-                assert verified["store_id"] not in stores, path
-                stores.add(verified["store_id"])
-            for path in table_stores[0][0].rglob("*"):
-                if path.is_file():
-                    contents = path.read_bytes()
-                    assert all(marker not in contents for marker in markers), path
+    _assert_quepaxa_table_protection(
+        cluster, merged[1], tuple(term.encode() for term in terms)
+    )
 
     for index in range(len(cluster.data_procs)):
         cluster.restart_crashed_node(metadata=False, index=index)
@@ -3461,6 +3466,120 @@ def _indexed_body_schema() -> dict:
         },
         "relational_indexes": [{"name": "by_body", "keys": [{"column": "body"}]}],
     }
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        pytest.param(
+            {
+                "backend": "quepaxa",
+                "automatic_split_bytes": 32 * 1024,
+                "protect_primary": True,
+            },
+            id="quepaxa",
+            marks=pytest.mark.skipif(
+                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+            ),
+        )
+    ],
+    indirect=True,
+)
+def test_encrypted_quepaxa_relational_split_recovers_index(
+    three_by_three_backup_cluster: ThreeByThreeBackupCluster,
+) -> None:
+    cluster = three_by_three_backup_cluster
+    table = f"relational_split_{time.time_ns()}"
+    schema = _indexed_body_schema()
+    row_schema = schema["document_schemas"]["row"]["schema"]
+    row_schema["properties"]["payload"] = {"type": "string"}
+    row_schema["required"].append("payload")
+    rows = {
+        f"row:{index:03d}": {
+            "body": "indexed_" + secrets.token_hex(24),
+            "payload": hashlib.shake_256(str(index).encode()).hexdigest(1024),
+        }
+        for index in range(96)
+    }
+
+    with requests.Session() as session:
+        _create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 1, "schema": schema}
+        )
+        initial = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        assert initial is not None, cluster.debug_logs()
+        url = f"{cluster.data_api_urls[0]}/tables/{table}"
+        schema_version = _check_response(session.get(url, timeout=10))["schema"][
+            "version"
+        ]
+        written = session.post(
+            f"{url}/rows/mutate",
+            json={
+                "schema_version": schema_version,
+                "mutations": [
+                    {"key": key, "expected_version": "0", "row": row}
+                    for key, row in rows.items()
+                ],
+                "sync_level": "write",
+            },
+            timeout=30,
+        )
+        assert written.status_code == 201, written.text
+        split = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=2),
+            timeout_s=180,
+        )
+        assert split is not None, cluster.debug_logs()
+        assert split[0] == initial[0] and initial[1] < split[1]
+
+        for process in cluster.data_procs:
+            process.kill()
+        for process in cluster.data_procs:
+            process.wait(timeout=10)
+        markers = tuple(
+            value.encode()
+            for key in ("row:000", "row:095")
+            for value in rows[key].values()
+        )
+        _assert_quepaxa_table_protection(cluster, split[1], markers)
+        for index in range(len(cluster.data_procs)):
+            cluster.restart_crashed_node(metadata=False, index=index)
+
+        for api_url in cluster.data_api_urls:
+
+            def indexed_rows_match():
+                try:
+                    response = session.post(
+                        f"{api_url}/tables/{table}/rows/query",
+                        json={
+                            "schema_version": schema_version,
+                            "index": "by_body",
+                            "fields": ["body", "payload"],
+                            "limit": 128,
+                            "lower": {"values": ["indexed_"]},
+                            "upper": {"values": ["indexed_z"]},
+                        },
+                        timeout=5,
+                    )
+                except requests.RequestException:
+                    return False
+                if response.status_code in (404, 409, 503):
+                    return False
+                response.raise_for_status()
+                found = [json.loads(line) for line in response.text.splitlines()]
+                return (
+                    len(found) == len(rows)
+                    and {item["_id"]: item["row"] for item in found} == rows
+                )
+
+            assert wait_until(indexed_rows_match, timeout_s=30, interval_s=0.5), (
+                f"split relational index did not return all rows at {api_url}\n"
+                f"{cluster.debug_logs()}"
+            )
 
 
 @pytest.mark.skipif(

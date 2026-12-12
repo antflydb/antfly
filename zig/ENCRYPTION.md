@@ -122,6 +122,12 @@ and change-journal envelopes for both surviving ranges on every voter.
 Four sampled document markers were absent from their primary trees.
 After restarting all three voters, group-local reads recovered all four
 documents from their respective ranges on each voter.
+On the same package, a typed relational table with an indexed column
+split into two replicated ranges. The drill authenticated each range's
+primary and change-journal envelopes on all three stopped voters and
+checked their primary trees for sampled indexed values and row payloads.
+After a cold restart, the secondary-index range query returned all 96
+original rows and payloads through each data endpoint.
 [Topology drills](e2e/antfly/test_backup_restore.py)
 
 Storage owners can use a caller-provided allocator for database work.
