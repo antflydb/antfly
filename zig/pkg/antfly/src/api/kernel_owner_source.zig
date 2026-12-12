@@ -3027,7 +3027,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             raft_term,
             raft_index,
         ) catch |err| {
-            if (terminal_failure) |classify| {
+            if (err == error.StorageReadTemporarilyUnavailable and req.prepared_enrichments_json != null) {
+                // Allow the serving owner to load the committed producer catalog.
+                lease.entry.apply_handoff_until_ns.store(0, .release);
+            } else if (terminal_failure) |classify| {
                 if (classify(err, req)) lease.entry.apply_handoff_until_ns.store(0, .release);
             }
             return err;

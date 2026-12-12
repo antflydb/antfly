@@ -56,16 +56,25 @@ def test_distributed_direct_enrichment_gate(three_by_three_backup_cluster):
             (group,) = topology[1]
             return group
 
+        def reopen_data_majority():
+            for process in cluster.data_procs:
+                process.kill()
+            for process in cluster.data_procs:
+                process.wait(timeout=10)
+            for index in range(len(cluster.data_procs) // 2 + 1):
+                cluster.restart_crashed_node(metadata=False, index=index)
+            return cluster.data_api_urls[1]
+
         try:
             _exercise_direct_enrichment_gate(
-                client, cluster.data_api_urls[0], create_table
+                client, cluster.data_api_urls[0], create_table, reopen_data_majority
             )
         except (AssertionError, requests.RequestException) as error:
             error.add_note(cluster.debug_logs())
             raise
 
 
-def _exercise_direct_enrichment_gate(client, url, create_table):
+def _exercise_direct_enrichment_gate(client, url, create_table, reopen_data=None):
     def call(method, path, body=None, headers=None):
         response = client.request(
             method, url + path, json=body, headers=headers, timeout=30
@@ -229,6 +238,48 @@ def _exercise_direct_enrichment_gate(client, url, create_table):
             outcome = call("POST", route, mutation, headers)
             assert outcome["status"].startswith("committed"), outcome
         assert lookup(table, "doc")["counter"] == 3
+
+    if reopen_data is None:
+        return
+    artifact_path = (
+        f"/tables/{table}/documents/transactional/artifacts/extraction?detail=raw"
+    )
+    original = call("GET", artifact_path)
+    assert original["manifest_json"], original
+    url = reopen_data()
+
+    last_read = None
+
+    def recovered_document():
+        nonlocal last_read
+        path = f"/tables/{table}/documents/doc?consistency=read_index"
+        try:
+            reply = client.get(url + path, timeout=5)
+        except (requests.ConnectionError, requests.Timeout) as err:
+            last_read = str(err)
+            return None
+        last_read = (reply.status_code, reply.text)
+        if reply.status_code in (404, 503):
+            return None
+        reply.raise_for_status()
+        return reply.json()
+
+    recovered = wait_until(recovered_document, timeout_s=45, interval_s=0.2)
+    expected_counter = 3 if identified_group is not None else 2
+    assert recovered and recovered["counter"] == expected_counter, last_read
+    assert lookup(audit, "accepted")["counter"] == 1
+    assert lookup(table, "transactional")["counter"] == 1
+    assert call("GET", artifact_path)["manifest_json"] == original["manifest_json"]
+    for key in ("invalid", "victim"):
+        reply = client.get(
+            f"{url}/tables/{table}/documents/{key}?consistency=read_index",
+            timeout=30,
+        )
+        assert reply.status_code == 404, reply.text
+
+    if identified_group is not None:
+        replay = call("POST", route, mutation, headers)
+        assert replay == outcome, replay
         mutation["transforms"][0]["operations"][0]["value"] = 10
         conflict = client.post(url + route, json=mutation, headers=headers, timeout=30)
         assert conflict.status_code == 409, conflict.text
