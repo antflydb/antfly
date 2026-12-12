@@ -1226,13 +1226,23 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
     try std.testing.expect(!write_source.finishExpiredAutoBulkIngestBestEffort());
     try std.testing.expectEqual(@as(u64, 0), write_source.autoBulkIngestStatsBestEffort().open_entries);
     try std.testing.expectEqual(@as(usize, 1), owner_source.ownerCountForTest());
-    const structural = (try owner_source.writeSource().reconcileTableGroupLocal(
-        7001,
-        "articles",
-        null,
-        false,
-    )).?;
-    try std.testing.expect(structural.state == .complete);
+    // Background work from bulk ingest can briefly hold the DB apply lock.
+    const reconcile_clock = @import("antfly_platform").time;
+    const reconcile_deadline = reconcile_clock.monotonicNs() +| std.time.ns_per_s;
+    while (true) {
+        const structural = (try owner_source.writeSource().reconcileTableGroupLocal(
+            7001,
+            "articles",
+            null,
+            false,
+        )) orelse return error.MissingTable;
+        if (structural.state != .busy) {
+            try std.testing.expectEqual(.complete, structural.state);
+            break;
+        }
+        if (reconcile_clock.monotonicNs() >= reconcile_deadline) return error.TestServingReconcileDidNotComplete;
+        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
     try std.testing.expectEqual(@as(usize, 1), owner_source.ownerCountForTest());
 
     var replicated_descriptor = try owner_source.loadDescriptor(alloc, 7001, "articles");
