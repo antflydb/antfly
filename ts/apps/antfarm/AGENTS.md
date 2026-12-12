@@ -57,7 +57,8 @@ is in `ANTFARM.md`; workspace conventions are in `ts/AGENTS.md`.
   a thing that exists once under a table, for a list the server pages by cursor, and
   for a settings section with a preview: `src/lib/privacy.ts`, `src/pages/privacy/`.
   Search is the noun to copy from for a workbench with a large request: a form with
-  nested repeating groups and "Edit as JSON", a request kept whole in the address, and
+  nested repeating groups and "Edit as JSON", a request kept in the address as the
+  form's fields (a request written as JSON is named there and never held), and
   result views: `src/lib/search.ts` with `search-filters.ts`, `search-request.ts` and
   `search-component.ts`, `src/hooks/use-search.ts`, `src/pages/search/`. Ask is the noun
   to copy from for a conversation workbench and for a result that arrives in parts:
@@ -68,7 +69,12 @@ is in `ANTFARM.md`; workspace conventions are in `ts/AGENTS.md`.
   `src/pages/graph-index/`). A table's explorers are the pages to copy from for a
   workbench that runs a model at the inference address: `src/lib/explorers.ts`,
   `src/hooks/use-explorers.ts`, `src/pages/explorers/`, with `useAddressForm` for a form
-  that follows the request in the address.
+  that follows the request in the address and sends it only when the person runs it.
+  A request that only reads the server's own tables and indexes runs when its address is
+  opened, as Search, Time series and Graph index do; a page that runs without the button
+  says so with `run.onlyReadsServer`. Anything that reaches a model, a generator or an
+  inference connection waits for the person, and so does a search that has a part other
+  than those `searchOnlyReadsServer` in `src/lib/search.ts` allows.
 - A request goes through `@antfly/sdk`, or through `apiRequest` in
   `src/lib/api-request.ts` where the SDK has no method (secrets) or its method throws a
   refusal without its HTTP status (users). A refusal carries its HTTP status. A request a
@@ -102,6 +108,13 @@ is in `ANTFARM.md`; workspace conventions are in `ts/AGENTS.md`.
 - A page under a table reads the table from its address with `useTablePage`, and an
   `index` in its address is its own. There is no "selected table" kept outside the
   address.
+- What belongs to one person and is kept in the browser (a draft, an eval set, the
+  record of a graph write) is read and written through `draftStore()` in
+  `src/lib/drafts.ts`, under `draftKey` or `keptKey`, never through `localStorage`
+  directly. It is the browser's storage only when Antfarm knows who is signed in, and
+  this page's memory otherwise. A draft whose field can hold a credential (the gateway's
+  request body) goes through `memoryDraftStore()`, which is this page's memory for
+  everyone, and its old key is in the list `clearUnownedDrafts` removes.
 - Eval sets are kept in this browser's storage, behind query hooks, and are the noun to
   copy from for state that belongs to the browser and for a workbench whose rows arrive
   one request at a time: `src/lib/eval-sets.ts`, `src/hooks/use-eval-sets.ts`,

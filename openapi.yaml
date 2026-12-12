@@ -52130,6 +52130,24 @@ components:
           type: integer
           format: uint64
           description: Total number of edges in the graph
+        dropped_relations:
+          type: object
+          description: Cumulative relation skips during materialization since each shard opened its graph
+            index. Replays may repeat a skip or later resolve it. Each skipped relation counts once at
+            its first failing endpoint.
+          properties:
+            unmatched:
+              type: integer
+              format: uint64
+              description: Endpoint has no matching mention or usable document reference.
+            ambiguous:
+              type: integer
+              format: uint64
+              description: Repeated mention text without a unique exact span match.
+            unresolved:
+              type: integer
+              format: uint64
+              description: Matched mention awaiting a canonical document identity.
         counts_pending:
           x-go-type-skip-optional-pointer: true
           type: boolean

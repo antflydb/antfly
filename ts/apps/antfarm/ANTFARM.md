@@ -33,7 +33,16 @@ command palette all read. Every address is spelled in `src/lib/routes.ts`, with 
 addresses that lead elsewhere.
 
 A page keeps what it shows in its address: filters, sort, page, the chosen view, and a
-workbench's whole request. Loading or sharing the address shows the same page.
+workbench's choices: its operation, model, connection, sample, settings and a short query.
+Loading or sharing the address shows the same page, with the request filled in. A request
+that only reads the server's own tables and indexes runs when the address is opened:
+Search, the search component, Time series, Graph index and Artifacts. A request that sends
+what a person entered to a model, a generator or an inference connection, or whose address
+chooses the model or connection, waits until the person runs it, and a page that runs as
+the person types starts once the person changes something on it. An address never holds a typed text, a document, a
+request written as JSON or anything uploaded; those stay in the form and its draft, and an
+address that holds one is opened without it and rewritten in place. A playground draft is
+filled back in only for the connection and model it was entered for.
 
 ## Data
 
@@ -47,7 +56,12 @@ through `apiRequest`. A refusal carries its HTTP status, and each noun chooses t
 sentence it shows by that status. Query defaults are in `src/lib/query-client.ts`.
 
 Some things are kept in the browser rather than on the server: eval sets, runtime
-profiles, preferences, and the record of a graph write before it is sent.
+profiles, preferences, the drafts of the workbenches, and the record of a graph write
+before it is sent. Drafts, eval sets and the record of a graph write belong to one
+person on one server, and are kept in the browser's storage only when Antfarm knows who
+is signed in. With `authMode: "external"` it does not, and they last as long as the page.
+A draft whose field can hold a credential, such as the gateway's request body, lasts as
+long as the page whoever is signed in, and is never kept in the browser's storage.
 
 `AGENTS.md` names the noun to copy from for each kind of page and request.
 

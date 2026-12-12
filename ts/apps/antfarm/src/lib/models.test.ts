@@ -187,10 +187,40 @@ describe("downloadCommand", () => {
     );
   });
 
-  it("drops what a shell would read as more than a name", () => {
+  it("quotes a source a shell would read as more than one word", () => {
     expect(downloadCommand({ ...find("acme/embed"), source: "acme/embed; rm -rf ~" })).toBe(
-      "antfly inference pull acme/embedrm-rf"
+      "antfly inference pull 'acme/embed; rm -rf ~'"
     );
+  });
+
+  it("quotes a source with a single quote in it", () => {
+    expect(downloadCommand({ ...find("acme/embed"), source: "acme/it's" })).toBe(
+      "antfly inference pull 'acme/it'\\''s'"
+    );
+  });
+
+  it("quotes a source that starts with a dash", () => {
+    expect(downloadCommand({ ...find("acme/embed"), source: "-rf" })).toBe(
+      "antfly inference pull '-rf'"
+    );
+  });
+
+  it("quotes the source and variant together as one word", () => {
+    expect(
+      downloadCommand({ ...find("acme/embed"), source: "acme/$(id)", variants: ["i8"] }, "i8")
+    ).toBe("antfly inference pull 'acme/$(id):i8'");
+  });
+
+  it("quotes the type of a model the server does not have", () => {
+    // The type is read from the server's answer, which nothing checks against the schema's list.
+    expect(
+      downloadCommand({
+        ...find("acme/embed"),
+        inRegistry: false,
+        type: "embedder;id" as Model["type"],
+        variants: [],
+      })
+    ).toBe("antfly inference pull acme/embed --type 'embedder;id'");
   });
 
   it("has none for a provider's model or a model that is not from Hugging Face", () => {

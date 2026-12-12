@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   cosineSimilarity,
   defaultEmbedForm,
@@ -12,7 +12,6 @@ import {
   embedVectors,
   preferredEmbedder,
   readEmbedForm,
-  readPartialEmbedForm,
   sparklineValues,
 } from "./embed";
 
@@ -46,23 +45,35 @@ describe("embed request", () => {
 });
 
 describe("embed address", () => {
-  beforeEach(() => localStorage.clear());
+  it("holds the query and never the documents", () => {
+    const form = { ...sample(), documents: [embedDocument("marker-embed-document")] };
+    const params = embedParams(form);
+    expect(params.get("q")).toBe(EMBED_SAMPLE.query);
+    expect(params.toString()).not.toContain("marker-embed-document");
+    expect(params.has("doc")).toBe(false);
+  });
 
-  it("round-trips a request through the address", () => {
+  it("reads a request back with the documents of the form held", () => {
     const params = embedParams(sample());
     params.set("model", "mock-embed");
-    const read = readEmbedForm(params);
+    const read = readEmbedForm(params, sample());
     expect(read?.model).toBe("mock-embed");
     expect(read?.query).toBe(EMBED_SAMPLE.query);
     expect(read?.documents.map((document) => document.text)).toEqual(EMBED_SAMPLE.documents);
   });
 
-  it("loads the start of long documents and does not run them", () => {
-    const params = embedParams({ ...sample(), documents: [embedDocument("x".repeat(3000))] });
-    expect(readEmbedForm(params)?.documents[0]?.text.length).toBe(3000);
-    localStorage.clear();
-    expect(readEmbedForm(params)).toBe(null);
-    expect(readPartialEmbedForm(params)?.documents[0]?.text.length).toBeLessThan(3000);
+  it("holds no request without a form held, and gives the query to a form with no documents", () => {
+    const params = embedParams(sample());
+    expect(readEmbedForm(params, null)).toBe(null);
+    const empty = readEmbedForm(params, defaultEmbedForm());
+    expect(empty?.query).toBe(EMBED_SAMPLE.query);
+    expect(empty && embedRequest(empty).request).toBe(null);
+  });
+
+  it("ignores documents an older address held", () => {
+    const params = new URLSearchParams({ q: "plants", doc: "marker-old-document" });
+    expect(readEmbedForm(params, null)).toBe(null);
+    expect(JSON.stringify(readEmbedForm(params, sample()))).not.toContain("marker-old-document");
   });
 });
 

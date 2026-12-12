@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { Link } from "react-router-dom";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { resetDraftsForTest, setDraftOwner } from "@/lib/drafts";
 import { renderConsole } from "@/test-support/console";
 import { GatewayPage } from "./GatewayPage";
 
@@ -29,6 +30,8 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   localStorage.clear();
+  sessionStorage.clear();
+  resetDraftsForTest();
 });
 
 const ROUTES = {
@@ -79,22 +82,52 @@ it("opens a model from the address with the operation of its task, and runs it",
   await screen.findByText("req-7");
   expect(screen.getByText("Request ID")).toBeTruthy();
   expect(screen.getByRole("button", { name: "Copy response" })).toBeTruthy();
-  // The address holds the request that was run.
+  // The address holds the request's choices, and never its JSON.
   const address = screen.getByTestId("address").textContent ?? "";
   expect(address).toContain("op=embeddings");
-  expect(address).toContain("body=");
+  expect(address).toContain("sample=embeddings");
+  expect(address).not.toContain("body=");
+  expect(address).not.toContain("Hello");
 });
 
-it("fills the form from an address that holds a request, and does not send it", async () => {
+it("keeps an edited request out of the address when it runs", async () => {
   client.inference.models.mockResolvedValue({
     object: "list",
-    data: [{ id: "rerankers/r", task: "rerank" }],
+    data: [{ id: "embedders/new", task: "embed" }],
   });
-  const body = JSON.stringify({ query: "plants", documents: ["leaves"] });
-  renderConsole(ROUTES, `/gateway?op=rerank&model=rerankers%2Fr&body=${encodeURIComponent(body)}`);
+  client.inference.invoke.mockResolvedValue(json({ data: [[0.1]] }));
+  renderConsole(ROUTES, "/gateway?model=embedders%2Fnew");
+  await waitFor(() => expect(operation()).toBe("embeddings"));
+  fireEvent.change(request(), { target: { value: '{"input":["marker-gateway-secret"]}' } });
+  fireEvent.click(run());
+  await waitFor(() =>
+    expect(client.inference.invoke).toHaveBeenCalledWith(
+      "embeddings",
+      { input: ["marker-gateway-secret"], model: "embedders/new" },
+      expect.any(AbortSignal)
+    )
+  );
+  const address = screen.getByTestId("address").textContent ?? "";
+  expect(address).toContain("op=embeddings");
+  expect(address).not.toContain("marker-gateway-secret");
+  expect(address).not.toContain("body=");
+});
+
+it("opens an older address that holds a request's JSON, ignores it, and takes it out", async () => {
+  client.inference.models.mockResolvedValue({
+    object: "list",
+    data: [{ id: "x", task: "generate" }],
+  });
+  renderConsole(ROUTES, "/gateway?op=chat/completions&body=%7B%22secret%22%3A1%7D&model=x");
   await waitFor(() => expect(client.inference.models).toHaveBeenCalled());
-  expect(operation()).toBe("rerank");
-  expect(request().value).toBe(body);
+  await waitFor(() =>
+    expect(screen.getByTestId("address").textContent ?? "").not.toContain("body=")
+  );
+  const address = screen.getByTestId("address").textContent ?? "";
+  expect(address).toContain("op=chat");
+  expect(address).toContain("model=x");
+  expect(address).not.toContain("secret");
+  expect(request().value).not.toContain("secret");
   expect(client.inference.invoke).not.toHaveBeenCalled();
 });
 
@@ -174,6 +207,42 @@ it("shows the server's message under a failure", async () => {
   expect(screen.getByRole("group", { name: "The server's message" }).textContent).toContain(
     "Request ID req-9"
   );
+});
+
+it("keeps an edited request in memory while the page is open, and never in the browser's storage", async () => {
+  // A console that knows who is signed in keeps other drafts in the browser's storage.
+  setDraftOwner("/db/v1", "nobody");
+  client.inference.models.mockResolvedValue({
+    object: "list",
+    data: [{ id: "generators/chat", task: "generate" }],
+  });
+  const body = JSON.stringify({
+    messages: [{ role: "user", content: "hello" }],
+    api_key: "marker-gateway-key",
+  });
+  const first = renderConsole(ROUTES, "/gateway?model=generators%2Fchat");
+  await waitFor(() => expect(operation()).toBe("chat/completions"));
+  fireEvent.change(request(), { target: { value: body } });
+  await waitFor(() => expect(request().value).toBe(body));
+  const stored = () =>
+    [localStorage, sessionStorage].flatMap((storage) =>
+      Object.keys(storage).map((key) => `${key}=${storage.getItem(key)}`)
+    );
+  expect(stored().join("\n")).not.toContain("marker-gateway-key");
+
+  // Leaving the page and coming back in the same visit finds the request.
+  first.unmount();
+  renderConsole(ROUTES, "/gateway?model=generators%2Fchat");
+  await waitFor(() => expect(request().value).toBe(body));
+  cleanup();
+
+  // Loading the page again lets it go.
+  resetDraftsForTest();
+  setDraftOwner("/db/v1", "nobody");
+  renderConsole(ROUTES, "/gateway?model=generators%2Fchat");
+  await waitFor(() => expect(operation()).toBe("chat/completions"));
+  expect(request().value).not.toContain("marker-gateway-key");
+  expect(stored().join("\n")).not.toContain("marker-gateway-key");
 });
 
 it("keeps an edited request when the list of models arrives", async () => {

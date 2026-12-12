@@ -26,7 +26,6 @@ const MutationDependencies = struct {
     pub const OpenOptions = DBModule.OpenOptions;
     pub const appendDocumentChildRangeOutboxWrites = DBModule.appendDocumentChildRangeOutboxWrites;
     pub const appendJsonString = DBModule.appendJsonString;
-    pub const appendRelationItem = DBModule.appendRelationItem;
     pub const artifact_repair_completion_state_len = DBModule.artifact_repair_completion_state_len;
     pub const artifact_repair_summary_dirty_marker = DBModule.artifact_repair_summary_dirty_marker;
     pub const async_index_profile_enabled_cache = &DBModule.async_index_profile_enabled_cache;
@@ -49915,6 +49914,7 @@ pub const DB = struct {
                 .graph => {
                     if (self.core.graphIndex(item.name)) |entry| {
                         const graph_stats = entry.index.operationalStats();
+                        item.graph_relation_drops = entry.relationDrops();
                         item.edge_count = graph_stats.edge_count;
                         item.node_count = graph_stats.node_count;
                         item.doc_count = graph_stats.node_count;
@@ -52211,6 +52211,7 @@ pub const DB = struct {
                         {
                             const graph_snapshot = entry.index.operationalStats();
                             item.graph_counts_pending = graph_snapshot.counts_pending;
+                            item.graph_relation_drops = entry.relationDrops();
                             item.edge_count = graph_snapshot.edge_count;
                             item.node_count = graph_snapshot.node_count;
                             item.doc_count = graph_snapshot.node_count;
@@ -52478,6 +52479,7 @@ pub const DB = struct {
                 .graph => {
                     if (self.core.graphIndex(cfg.name)) |entry| {
                         const graph_stats = try entry.index.stats(alloc);
+                        item.graph_relation_drops = entry.relationDrops();
                         item.edge_count = graph_stats.edge_count;
                         item.node_count = graph_stats.node_count;
                         item.doc_count = graph_stats.node_count;
@@ -73340,7 +73342,7 @@ fn materializeGraphSourceArtifactRestorePage(
         if (builtin.is_test) self.graph_restore_parse_count_for_test += 1;
     }
     const cache = &self.graph_restore_parse_cache.?;
-    const page = graphWritesFromArtifactParsedPageAlloc(
+    const page = graph_restore_materialization.renderPage(
         alloc,
         index_name,
         artifact_ref.document_id,
@@ -73352,6 +73354,8 @@ fn materializeGraphSourceArtifactRestorePage(
         2048,
         4 * 1024 * 1024,
         graph_asset_state.hard_max_relation_items_per_artifact,
+        &cache.lookup,
+        true,
     ) catch |err| switch (err) {
         error.OutOfMemory, error.ResourceLimitExceeded => return err,
         else => return error.InvalidGraphArtifact,
@@ -73497,6 +73501,7 @@ fn materializeGraphSourceArtifactRestorePage(
     if (changed_batch.writes.len > 0 or changed_batch.deletes.len > 0) {
         try store.putBatch(changed_batch.writes, changed_batch.deletes);
     }
+    graph_index.recordDrops(page.drops);
     return .{
         .next_item_offset = page.next_item_offset,
         .next_segment_index = next_segment_index,
@@ -73565,13 +73570,7 @@ const graphWritesFromArtifactValueAlloc = local_mutation.graphWritesFromArtifact
 /// a page after a crash deterministically rewrites the same segment.
 const graphWritesFromArtifactParsedPageAlloc = graph_restore_materialization.graphWritesFromArtifactParsedPageAlloc;
 
-const appendRelationItemsFromPath = local_mutation.appendRelationItemsFromPath;
-
 const selectGraphArtifactPath = graph_restore_materialization.selectGraphArtifactPath;
-
-const appendRelationValueItems = local_mutation.appendRelationValueItems;
-
-const appendRelationItem = graph_restore_materialization.appendRelationItem;
 
 const jsonEndpointDocumentId = graph_restore_materialization.jsonEndpointDocumentId;
 
@@ -98631,6 +98630,45 @@ test "db graph visible edge limit applies after identity deduplication" {
     try std.testing.expectEqual(@as(usize, 1), edges.len);
     try std.testing.expectEqualStrings("doc:b", edges[0].target);
     try std.testing.expectApproxEqAbs(@as(f64, 0.9), edges[0].weight, 0.0001);
+}
+
+test "db graph relation artifact materializer resolves spans and reports skipped endpoints" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("graph-span-status");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, std.mem.span(tmp.path().ptr), .{});
+    defer db.close();
+    try db.addIndex(.{
+        .name = "knowledge",
+        .kind = .graph,
+        .config_json =
+        \\{"source":{"artifact":"relations_v1","path":"$.relations[*]","format":"extraction_relation"},
+        \\ "artifact":{"name":"relations_v1","kind":"asset","source":{"type":"field","value":"extraction"},"content_type":"application/json"}}
+        ,
+    });
+    try db.batch(.{
+        .writes = &.{.{
+            .key = "note",
+            .value =
+            \\{"extraction":{"entities":[{"text":"Ledger","start":0,"end":6,"document_id":"first"},{"text":"Ledger","start":13,"end":19,"document_id":"second"}],
+            \\ "relations":[{"type":"uses","target":{"text":"Ledger","start":13,"end":19}},
+            \\              {"type":"uses","target":{"text":"Ledger"}},
+            \\              {"type":"uses","source":{"text":"missing"},"target":"external"}]}}
+            ,
+        }},
+        .sync_level = .enrichments,
+    });
+    try db.runUntilIdle();
+    const edges = try db.getEdges(alloc, "knowledge", "note", "uses", .out);
+    defer graph_mod.GraphIndex.freeEdges(alloc, edges);
+    try std.testing.expectEqual(@as(usize, 1), edges.len);
+    try std.testing.expectEqualStrings("second", edges[0].target);
+    const stats = try db.runtimeStatusStatsConsistent(alloc);
+    defer types.freeDBStats(alloc, stats);
+    const drops = stats.indexes[0].graph_relation_drops;
+    try std.testing.expect(drops.unmatched > 0);
+    try std.testing.expectEqual(drops.unmatched, drops.ambiguous);
+    try std.testing.expectEqual(@as(u64, 0), drops.unresolved);
 }
 
 test "db graph relation artifact materializer resolves entity refs and artifact template values" {

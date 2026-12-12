@@ -1841,53 +1841,130 @@ test "gliner specialty profiles restrict tasks and preserve overlap omission" {
     try std.testing.expectError(error.UnsupportedGlinerSpanV2Task, preflight(&guard, .{ .specialty_profile = .pii }));
 }
 
+const CountingTokenizer = struct {
+    preparations: usize = 0,
+    invalid_marker: bool = false,
+    const names = [_][]const u8{ "[P]", "[C]", "[E]", "[R]", "[L]", "[SEP_STRUCT]", "[SEP_TEXT]", "[DESCRIPTION]", "[EXAMPLE]", "[OUTPUT]" };
+    fn tokenizer(self: *@This()) Tokenizer {
+        return .{ .ptr = self, .vtable = &.{
+            .encode = encode,
+            .encodeInto = encodeInto,
+            .encodeForModel = undefined,
+            .encodeGeneration = undefined,
+            .decode = undefined,
+            .specialTokens = specialTokens,
+            .allSpecialTokenIds = specialIds,
+            .vocabSize = vocabSize,
+            .deinit = undefined,
+        } };
+    }
+    fn encode(raw: *anyopaque, allocator: Allocator, text: []const u8) ![]i32 {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (std.mem.eql(u8, text, names[0])) self.preparations += 1;
+        for (names, 0..) |name, i| if (std.mem.eql(u8, text, name)) {
+            const ids = try allocator.alloc(i32, 1);
+            ids[0] = if (self.invalid_marker) 1 else @intCast(300 + i);
+            return ids;
+        };
+        const ids = try allocator.alloc(i32, text.len);
+        for (text, ids) |byte, *id| id.* = @as(i32, byte) + 10;
+        return ids;
+    }
+    fn encodeInto(raw: *anyopaque, allocator: Allocator, text: []const u8, out: *std.ArrayListUnmanaged(i32)) !void {
+        const ids = try encode(raw, allocator, text);
+        defer allocator.free(ids);
+        try out.appendSlice(allocator, ids);
+    }
+    fn specialTokens(_: *anyopaque) @import("inference_tokenizer").SpecialTokens {
+        return .{ .unk_id = 1 };
+    }
+    fn specialIds(_: *anyopaque, allocator: Allocator) ![]u32 {
+        const ids = try allocator.alloc(u32, names.len);
+        for (ids, 0..) |*id, i| id.* = @intCast(300 + i);
+        return ids;
+    }
+    fn vocabSize(_: *anyopaque) usize {
+        return 512;
+    }
+};
+
+test "gliner span v2 window admission rejects oversized examples once and recovers" {
+    const a = std.testing.allocator;
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(a);
+    try json.appendSlice(a,
+        \\{"schema_version":2,"model":"decide","schema":{"classifications":[{"name":"kind","labels":["yes","no"],"examples":[
+    );
+    const examples_start = json.items.len;
+    for (0..24) |n| {
+        if (n != 0) try json.append(a, ',');
+        try json.print(a, "{{\"input\":\"Quarterly vendor review number {d} was moved to Thursday.\",\"label\":\"yes\"}}", .{n});
+    }
+    const suffix =
+        \\]}]},"inputs":[{"content":"The nightly build passed on all platforms."}],"options":{"long_document":{"mode":"window"}}}
+    ;
+    try json.appendSlice(a, suffix);
+    var tokenizer = CountingTokenizer{};
+    {
+        var request = try wire.parseJson(a, json.items, .{});
+        defer request.deinit();
+        var failure: wire.FailureContext = .{};
+        try std.testing.expectError(error.BoundarySequenceLimitExceeded, plan(a, tokenizer.tokenizer(), &request, .{ .failure = &failure }));
+        try std.testing.expectEqual(@as(usize, 1), tokenizer.preparations);
+        try std.testing.expectEqualStrings("tokenizing", failure.stage);
+        try std.testing.expectEqual(413, wire.errorDetails(error.BoundarySequenceLimitExceeded).?.status);
+    }
+    json.shrinkRetainingCapacity(examples_start);
+    try json.appendSlice(a, suffix);
+    var request = try wire.parseJson(a, json.items, .{});
+    defer request.deinit();
+    var valid = try plan(a, tokenizer.tokenizer(), &request, .{});
+    defer valid.deinit(a);
+    const item = &request.items[0];
+    // The first batch fits. The last word overflows even at minimum
+    // stride, so each retry must release its completed batches exactly once.
+    item.options.long_document.window_words = 5;
+    item.options.long_document.overlap_words = 1;
+    var text: [610]u8 = @splat('x');
+    @memcpy(text[0..10], "a b c d e ");
+    item.text = &text;
+    try std.testing.expectError(error.BoundarySequenceLimitExceeded, prepareItem(a, tokenizer.tokenizer(), item, .{ .max_sequence_tokens = 512 }, .{}));
+}
+
+test "gliner span v2 window retries can advance one source word" {
+    const a = std.testing.allocator;
+    var request = try wire.parseJson(a,
+        \\{"schema_version":2,"model":"decide","schema":{"classifications":[{"name":"kind","labels":["yes","no"]}]},"inputs":[{"content":"aaaaaaaa bbbbbbbb."}],"options":{"long_document":{"mode":"window"}}}
+    , .{});
+    defer request.deinit();
+    const item = &request.items[0];
+    for ([_]processor.WordSplitter{ .char, .whitespace }) |splitter| {
+        item.text = "aaaaaaaa bbbbbbbb";
+        item.options.word_splitter = splitter;
+        item.options.long_document.window_words = if (splitter == .char) 2 else 3;
+        item.options.long_document.overlap_words = 0;
+        var tokenizer: CountingTokenizer = .{};
+        const processor_options: processor.Options = .{ .word_splitter = splitter };
+        var full = try prepareItem(a, tokenizer.tokenizer(), item, processor_options, .{});
+        defer full.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), full.batches.len);
+        const sample = full.batches[0].samples[0];
+        var bounded = processor_options;
+        bounded.max_sequence_tokens = sample.words[sample.prefix_word_count].input_start;
+        tokenizer.preparations = 0;
+        try std.testing.expectError(error.BoundarySequenceLimitExceeded, prepareItem(a, tokenizer.tokenizer(), item, bounded, .{}));
+        try std.testing.expectEqual(@as(usize, 1), tokenizer.preparations);
+
+        bounded.max_sequence_tokens = sample.input_ids.len - 1;
+        var split = try prepareItem(a, tokenizer.tokenizer(), item, bounded, .{});
+        defer split.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), split.batches.len);
+        try std.testing.expectEqualStrings("aaaaaaaa", try split.document.?.windowText(0));
+        try std.testing.expectEqualStrings("bbbbbbbb", try split.document.?.windowText(1));
+    }
+}
+
 test "gliner span v2 disabled task splitting prepares only the composed prompt" {
-    const CountingTokenizer = struct {
-        preparations: usize = 0,
-        invalid_marker: bool = false,
-        const names = [_][]const u8{ "[P]", "[C]", "[E]", "[R]", "[L]", "[SEP_STRUCT]", "[SEP_TEXT]", "[DESCRIPTION]", "[EXAMPLE]", "[OUTPUT]" };
-        fn tokenizer(self: *@This()) Tokenizer {
-            return .{ .ptr = self, .vtable = &.{
-                .encode = encode,
-                .encodeInto = encodeInto,
-                .encodeForModel = undefined,
-                .encodeGeneration = undefined,
-                .decode = undefined,
-                .specialTokens = specialTokens,
-                .allSpecialTokenIds = specialIds,
-                .vocabSize = vocabSize,
-                .deinit = undefined,
-            } };
-        }
-        fn encode(raw: *anyopaque, allocator: Allocator, text: []const u8) ![]i32 {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            if (std.mem.eql(u8, text, names[0])) self.preparations += 1;
-            for (names, 0..) |name, i| if (std.mem.eql(u8, text, name)) {
-                const ids = try allocator.alloc(i32, 1);
-                ids[0] = if (self.invalid_marker) 1 else @intCast(300 + i);
-                return ids;
-            };
-            const ids = try allocator.alloc(i32, text.len);
-            for (text, ids) |byte, *id| id.* = @as(i32, byte) + 10;
-            return ids;
-        }
-        fn encodeInto(raw: *anyopaque, allocator: Allocator, text: []const u8, out: *std.ArrayListUnmanaged(i32)) !void {
-            const ids = try encode(raw, allocator, text);
-            defer allocator.free(ids);
-            try out.appendSlice(allocator, ids);
-        }
-        fn specialTokens(_: *anyopaque) @import("inference_tokenizer").SpecialTokens {
-            return .{ .unk_id = 1 };
-        }
-        fn specialIds(_: *anyopaque, allocator: Allocator) ![]u32 {
-            const ids = try allocator.alloc(u32, names.len);
-            for (ids, 0..) |*id, i| id.* = @intCast(300 + i);
-            return ids;
-        }
-        fn vocabSize(_: *anyopaque) usize {
-            return 512;
-        }
-    };
     const a = std.testing.allocator;
     var request = try wire.parseJson(a,
         \\{"schema_version":2,"model":"guard","schema":{"classifications":[{"name":"one","labels":["yes","no"]},{"name":"two","labels":["yes","no"]},{"name":"three","labels":["yes","no"]},{"name":"four","labels":["yes","no"]},{"name":"five","labels":["yes","no"]},{"name":"six","labels":["yes","no"]}]},"inputs":[{"content":"hello world"}]}

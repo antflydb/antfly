@@ -11,10 +11,8 @@ import { scoreShare } from "@/lib/explorers";
 import {
   MODEL_PARAM,
   type ModelRun,
-  readAddressTexts,
   type ToolFailureWords,
   timedRun,
-  writeAddressTexts,
 } from "@/lib/model-playground";
 import { RERANK_SAMPLE, type RerankDocument, rerankDocument } from "@/lib/playground/rerank";
 import { PLAYGROUND } from "@/lib/routes";
@@ -80,43 +78,28 @@ export function embedRequest(form: EmbedForm): {
 
 // The address.
 
+/** Parameters an older address held the documents in. They are not read, and are taken out of the address. */
+export const EMBED_OLD_PARAMS = ["doc", "doc-length"];
+
+/** The address of a request: the query. The documents stay in the form and its draft. */
 export function embedParams(form: EmbedForm): URLSearchParams {
   const params = new URLSearchParams();
   params.set("q", form.query);
-  writeAddressTexts(
-    params,
-    "embed",
-    "doc",
-    form.documents.map((document) => document.text).filter((text) => text.trim())
-  );
   return params;
 }
 
 /**
- * The request an address holds, or null when it holds none. An address whose
- * documents this browser does not hold whole is loaded into the form and is
- * not run.
+ * The request an address holds, with the documents of `held`, or null when it
+ * holds none. Without a form held it is null: the address alone is not a
+ * request. A held form with no documents gives the query to fill in the rest.
  */
-export function readEmbedForm(params: URLSearchParams): EmbedForm | null {
+export function readEmbedForm(params: URLSearchParams, held: EmbedForm | null): EmbedForm | null {
   const query = params.get("q");
-  const { texts, whole } = readAddressTexts(params, "embed", "doc");
-  if (!query || texts.length === 0 || !whole) return null;
+  if (!query || !held) return null;
   return {
     model: params.get(MODEL_PARAM) ?? "",
     query,
-    documents: texts.map((text) => embedDocument(text)),
-  };
-}
-
-/** The form an address holds whose documents are only partly in it, to be checked and run again. */
-export function readPartialEmbedForm(params: URLSearchParams): EmbedForm | null {
-  const query = params.get("q");
-  const { texts, whole } = readAddressTexts(params, "embed", "doc");
-  if (!query || whole) return null;
-  return {
-    model: params.get(MODEL_PARAM) ?? "",
-    query,
-    documents: texts.map((text) => embedDocument(text)),
+    documents: held.documents,
   };
 }
 

@@ -3665,6 +3665,7 @@ fn runtimeStatusRequiredRecordVersion(record: metadata_table_manager.StoreRecord
         if (status.schema_epoch != 0) return metadata_runtime_status_protocol.schema_epoch_record_version;
     }
     if (record.relational_topology_protocol_version != 0 or record.schema_reader.known() or runtimeGroupsRequireFramedIndexStatus(record.runtime_statuses)) return metadata_runtime_status_protocol.framed_index_record_version;
+    if (metadata_runtime_status_protocol.hasGraphRelationDrops(record.runtime_statuses)) return metadata_runtime_status_protocol.framed_index_record_version;
     if (record.dense_native_storage_protocol_version != 0 or
         storeHasDenseVectorProjectionPending(record) or
         storeHasDenseNativeStorageStatus(record))
@@ -3681,9 +3682,8 @@ fn runtimeStatusRequiredRecordVersion(record: metadata_table_manager.StoreRecord
     return metadata_runtime_status_protocol.v0_2_0_record_version;
 }
 
-/// Every durable fact beyond v12 participates in admission or restore safety
-/// and cannot be erased merely to cross an older proposal boundary. Embedding
-/// activity is deliberately absent: it is an ephemeral observability overlay.
+/// Admission and restore facts must survive every proposal. Diagnostic
+/// extensions can be omitted when the voters only support an older profile.
 fn runtimeStatusMandatoryRecordVersion(record: metadata_table_manager.StoreRecord) u16 {
     for (record.runtime_statuses) |status| {
         if (status.source_authority != null) return metadata_runtime_status_protocol.source_authority_record_version;
@@ -3735,6 +3735,9 @@ fn stripRuntimeStatusAboveVersion(
     }
     if (metadata_runtime_status_protocol.profileSatisfies(supported_version, metadata_runtime_status_protocol.framed_index_record_version)) return;
     stripRuntimeDenseNativeStatus(record);
+    for (record.runtime_statuses) |*status| for (status.indexes) |*index| {
+        index.graph_relation_drops = .{};
+    };
     if (supported_version == metadata_runtime_status_protocol.inference_diagnostics_record_version) return;
     stripRuntimeInferenceDiagnostics(alloc, record);
     if (supported_version == metadata_runtime_status_protocol.previous_record_version) return;
@@ -14312,6 +14315,7 @@ pub const MetadataHttpService = struct {
         snapshot.dense_native_storage_protocol_activated_version =
             self.denseNativeStorageProtocolActivationVersion();
         snapshot.runtime_status_protocol_ready_version = self.runtimeStatusProtocolReadyVersion();
+        snapshot.runtime_status_graph_relation_drops_supported = true;
         if (snapshot.runtime_status_protocol_activated_version ==
             metadata_runtime_status_protocol.current_record_version)
         {
@@ -27119,6 +27123,39 @@ test "metadata.lake combined table features retain the highest decoder floor" {
         table.lake_index_catalog_json = "";
         try std.testing.expectEqual(protocol.lake_index_catalog_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .compare_and_replace_table = .{ .expected = before, .replacement = table } })));
     }
+}
+
+test "metadata runtime status graph drops preserve legacy heartbeat admission" {
+    const FakeService = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        ready_version: u16 = metadata_runtime_status_protocol.positional_record_version,
+        pub fn runtimeStatusProtocolReady(self: *@This(), required: u16) bool {
+            return metadata_runtime_status_protocol.profileSatisfies(self.ready_version, required);
+        }
+    };
+    const a = std.testing.allocator;
+    var indexes = [_]metadata_table_manager.RuntimeIndexStatusReport{.{
+        .name = "graph",
+        .kind = "graph",
+        .edge_count = 7,
+        .graph_relation_drops = .{ .ambiguous = 2 },
+    }};
+    var statuses = [_]metadata_table_manager.RuntimeGroupStatusReport{.{ .group_id = 10, .indexes = &indexes }};
+    const record: metadata_table_manager.StoreRecord = .{ .store_id = 7, .node_id = 9, .runtime_statuses = &statuses };
+    var service: FakeService = .{};
+    {
+        var owned: ?metadata_table_manager.StoreRecord = null;
+        defer if (owned) |value| metadata_table_manager.freeStore(a, value);
+        const accepted = try runtimeStatusProtocolSafeCommand(&service, .{ .upsert_store = record }, &owned);
+        const index = accepted.upsert_store.runtime_statuses[0].indexes[0];
+        try std.testing.expectEqual(@as(u64, 7), index.edge_count);
+        try std.testing.expect(!index.graph_relation_drops.any());
+    }
+    service.ready_version = metadata_runtime_status_protocol.framed_index_record_version;
+    var owned: ?metadata_table_manager.StoreRecord = null;
+    defer if (owned) |value| metadata_table_manager.freeStore(a, value);
+    const accepted = try runtimeStatusProtocolSafeCommand(&service, .{ .upsert_store = record }, &owned);
+    try std.testing.expectEqual(@as(u64, 2), accepted.upsert_store.runtime_statuses[0].indexes[0].graph_relation_drops.ambiguous);
 }
 
 test "metadata runtime status producer completion requires framed transport" {

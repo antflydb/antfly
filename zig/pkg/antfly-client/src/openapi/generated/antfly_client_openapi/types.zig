@@ -25503,6 +25503,8 @@ pub const GraphIndexStats = struct {
     @"error": ?[]const u8 = null,
     /// Total number of edges in the graph
     total_edges: ?u64 = null,
+    /// Cumulative relation skips during materialization since each shard opened its graph index. Replays may repeat a skip or later resolve it. Each skipped relation counts once at its first failing endpoint.
+    dropped_relations: ?std.json.Value = null,
     /// True while ownership cleanup is pending on any observed shard. Counts are physical upper bounds until cleanup completes; serving adjacency already enforces ownership.
     counts_pending: ?bool = null,
     /// Count of edges per edge type
@@ -25583,6 +25585,7 @@ pub const GraphIndexStats = struct {
         .{ "milestones", "milestones", true },
         .{ "error", "error", true },
         .{ "total_edges", "total_edges", true },
+        .{ "dropped_relations", "dropped_relations", true },
         .{ "counts_pending", "counts_pending", true },
         .{ "edge_types", "edge_types", true },
         .{ "rebuilding", "rebuilding", true },
@@ -25677,6 +25680,10 @@ pub const GraphIndexStats = struct {
         }
         if (self.total_edges) |value| {
             try jw.objectField("total_edges");
+            try jw.write(value);
+        }
+        if (self.dropped_relations) |value| {
+            try jw.objectField("dropped_relations");
             try jw.write(value);
         }
         if (self.counts_pending) |value| {

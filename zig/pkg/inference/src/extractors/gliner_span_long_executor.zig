@@ -46,53 +46,61 @@ test "span window limits remain model scoped" {
 
 pub fn prepare(a: A, tokenizer: Tokenizer, item: *const wire.Item, preprocessing: processor.Options, options: executor.Options) !executor.PreparedItem {
     const selected = item.options.long_document;
-    const limits = planningLimits(options);
     var body_words: usize = @min(selected.window_words, preprocessing.max_sequence_tokens);
     if (selected.overlap_words >= body_words) return error.InvalidExtractionOptions;
+    var retrying = false;
     while (true) {
         if (options.control) |control| try control.check();
-        var planned = try document.plan(a, item.text, item.compiled.fingerprint, .{
-            .mode = .windowed,
-            .word_splitter = item.options.word_splitter,
-            .max_window_body_words = body_words,
-            .overlap_words = selected.overlap_words,
-            .max_windows = @min(selected.max_windows, @min(options.max_sequences_per_item, limits.max_windows)),
-            .max_document_bytes = limits.max_document_bytes,
-            .max_document_words = limits.max_document_words,
-            .control = options.control,
-            .inference_fingerprint = @splat(0),
-        });
-        errdefer planned.deinit();
-        const batches = try a.alloc(processor.PreparedBatch, planned.windows.len);
-        errdefer a.free(batches);
-        var built: usize = 0;
-        errdefer for (batches[0..built]) |*batch| batch.deinit();
-        var total: usize = 0;
-        var too_long = false;
-        for (planned.windows, batches) |window, *batch| {
-            var process = preprocessing;
-            process.max_text_words = body_words;
-            batch.* = processor.prepare(a, tokenizer, &.{.{ .text = try planned.windowText(window.index), .schema = &item.compiled }}, process) catch |err| {
-                if (err != error.BoundarySequenceLimitExceeded) return err;
-                too_long = true;
-                break;
-            };
-            built += 1;
-            total = try std.math.add(usize, total, batch.input_ids.len);
-            if (total > @min(options.max_request_tokens, limits.max_request_tokens)) return error.ExtractionRequestLimitExceeded;
-        }
-        if (too_long) {
-            for (batches[0..built]) |*batch| batch.deinit();
-            a.free(batches);
-            planned.deinit();
-            if (body_words <= selected.overlap_words + 2) return error.BoundarySequenceLimitExceeded;
-            body_words = selected.overlap_words + @max((body_words - selected.overlap_words) / 2, 1);
+        return prepareAttempt(a, tokenizer, item, preprocessing, options, body_words) catch |err| {
+            // At minimum stride, a separate synthetic period can leave
+            // no room for a new source word. Preserve the token limit error
+            // that led to trying this geometry.
+            if (retrying and err == error.InvalidLongDocumentLimits and body_words - selected.overlap_words == 1)
+                return error.BoundarySequenceLimitExceeded;
+            if (err != error.WindowBodyTooLong) return err;
+            const stride = body_words - selected.overlap_words;
+            if (stride == 1) return error.BoundarySequenceLimitExceeded;
+            body_words = selected.overlap_words + if (stride == 2) @as(usize, 1) else @max(2, stride / 2);
+            retrying = true;
             continue;
-        }
-        const ranges = try a.alloc(executor.TaskRange, batches.len);
-        for (ranges) |*range| range.* = .{ .start = 0, .end = item.compiled.schema.classifications.len };
-        return .{ .document = planned, .ranges = ranges, .batches = batches, .prompt_tokens = total };
+        };
     }
+}
+
+// One owner per attempt. All failures, including retries after partial batches,
+// release the same resources exactly once through errdefer.
+fn prepareAttempt(a: A, tokenizer: Tokenizer, item: *const wire.Item, preprocessing: processor.Options, options: executor.Options, body_words: usize) !executor.PreparedItem {
+    const selected = item.options.long_document;
+    const limits = planningLimits(options);
+    var planned = try document.plan(a, item.text, item.compiled.fingerprint, .{
+        .mode = .windowed,
+        .word_splitter = item.options.word_splitter,
+        .max_window_body_words = body_words,
+        .overlap_words = selected.overlap_words,
+        .max_windows = @min(selected.max_windows, @min(options.max_sequences_per_item, limits.max_windows)),
+        .max_document_bytes = limits.max_document_bytes,
+        .max_document_words = limits.max_document_words,
+        .control = options.control,
+        .inference_fingerprint = @splat(0),
+    });
+    errdefer planned.deinit();
+    const batches = try a.alloc(processor.PreparedBatch, planned.windows.len);
+    errdefer a.free(batches);
+    var built: usize = 0;
+    errdefer for (batches[0..built]) |*batch| batch.deinit();
+    var total: usize = 0;
+
+    for (planned.windows, batches) |window, *batch| {
+        var process = preprocessing;
+        process.max_text_words = body_words;
+        batch.* = try processor.prepareWindow(a, tokenizer, .{ .text = try planned.windowText(window.index), .schema = &item.compiled }, process);
+        built += 1;
+        total = try std.math.add(usize, total, batch.input_ids.len);
+        if (total > @min(options.max_request_tokens, limits.max_request_tokens)) return error.ExtractionRequestLimitExceeded;
+    }
+    const ranges = try a.alloc(executor.TaskRange, batches.len);
+    for (ranges) |*range| range.* = .{ .start = 0, .end = item.compiled.schema.classifications.len };
+    return .{ .document = planned, .ranges = ranges, .batches = batches, .prompt_tokens = total };
 }
 
 pub fn classificationLogits(cb: *const compute.ComputeBackend, a: A, config: executor.EncoderConfig, item: *const wire.Item, prepared: *const executor.PreparedItem) !executor.ItemLogits {
