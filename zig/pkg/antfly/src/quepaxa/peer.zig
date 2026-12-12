@@ -83,7 +83,7 @@ pub fn Peer(comptime Log: type) type {
                 error.FrameTooLarge => return .{ .status = 413 },
                 error.InvalidFrame, error.InvalidRequest, error.PayloadDigestMismatch, error.UnsupportedPeerProtocol, error.UnexpectedPeerMessage => return .{ .status = 400 },
                 error.ParentNotSealed, error.ParentHistoryRequired, error.SnapshotRequired, error.IncompleteHandoff, error.ConfigurationSealed, error.WrongSuccessor, error.HistoricalSlot, error.MissingCommittedPrefix, error.WrongSlot, error.ConflictingDecision, error.WrongRecipient => return .{ .status = 409 },
-                error.RecoveryRequired => return .{ .status = 503 },
+                error.RecoveryRequired, error.NoSpaceLeft => return .{ .status = 503 },
                 else => return err,
             };
             return .{ .status = 200, .body = body, .owner_allocator = a };

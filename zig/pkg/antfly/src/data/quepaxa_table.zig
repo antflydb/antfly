@@ -739,6 +739,15 @@ pub const TableHost = struct {
     }
 };
 
+/// Normalize replica storage failures before the read or admission callback
+/// crosses a runtime boundary. Dispatched proposals use unknownWriteOutcome.
+fn replicaStorageAvailabilityError(err: anyerror) anyerror {
+    return switch (err) {
+        error.RecoveryRequired, error.ApplicationRecoveryRequired, error.NoSpaceLeft => error.StorageReadTemporarilyUnavailable,
+        else => err,
+    };
+}
+
 pub fn Mount(comptime Peer: type, comptime Sink: type) type {
     return struct {
         const Self = @This();
@@ -1081,7 +1090,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const config = self.peer.log.config;
             if (group != config.group) return error.UnknownGroup;
             const replica_incarnation = config.incarnation orelse return error.ReadUnavailable;
-            const prefix = try self.peer.captureFrozenPrefix(self.sink);
+            const prefix = self.peer.captureFrozenPrefix(self.sink) catch |err| return replicaStorageAvailabilityError(err);
             return .{ .applied_index = prefix.index, .quepaxa = .{
                 .incarnation = replica_incarnation,
                 .configuration = config.epoch,
@@ -1107,7 +1116,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const prefix: Peer.FrozenPrefix = .{ .index = proof.applied_index, .hash = cut.prefix };
             _ = wait.run(.admission, Peer.validateFrozenPrefix, .{ self.peer, self.sink, prefix }) catch |err| switch (err) {
                 error.QuorumUnavailable, error.CatalogRoutingSnapshotTimeout, error.PreDispatchDecisionAdmissionUnavailable => return error.ReadUnavailable,
-                else => return err,
+                else => return replicaStorageAvailabilityError(err),
             };
             if (comptime linked_storage) {
                 const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
@@ -1145,7 +1154,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             wait.run(.admission, Peer.validateRetainedPrefix, .{ self.peer, self.sink, prefix, entropy.interface(), self.max_entries, self.max_rounds }) catch |err| switch (err) {
                 error.QuorumUnavailable, error.CatalogRoutingSnapshotTimeout, error.PreDispatchDecisionAdmissionUnavailable, error.PayloadUnavailable, error.ReadSlotUnavailable, error.ReadApplyBudgetExhausted, error.ProposalBudgetExhausted => return error.ReadUnavailable,
                 error.ConfigurationSealed => return error.SqlRelationOwnerChanged,
-                else => return err,
+                else => return replicaStorageAvailabilityError(err),
             };
         }
 
@@ -1201,7 +1210,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // Let the public read path retry with a fresh route and proof.
                 error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending, error.ConcurrencyUnavailable => return error.StorageReadTemporarilyUnavailable,
                 error.ConfigurationSealed => return error.TopologyChanged,
-                else => return err,
+                else => return replicaStorageAvailabilityError(err),
             };
             var routing = (catalog.authoritativeTableRoutingSnapshot(self.peer.alloc, self.apply.write_source.catalog, self.binding.table, catalog_deadline) catch |err| switch (err) {
                 // A metadata leadership change cannot authorize stale shard reads.
@@ -1852,7 +1861,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 try checkActive(source, fence, cancellation, deadline);
                 const candidate = if (repair_prefix or work.work_token != null) null else self.peer.locallyAppliedPredecessor(self.sink) catch |err| switch (@as(anyerror, err)) {
                     error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => null,
-                    else => return err,
+                    else => return replicaStorageAvailabilityError(err),
                 };
                 const observed = if (work.work_token) |token|
                     quorum.run(.admission, ownedPredecessor, .{ self, token, random })
@@ -1873,7 +1882,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     },
                     error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => return error.StorageReadTemporarilyUnavailable,
                     error.ConfigurationSealed => return error.TopologyChanged,
-                    else => return err,
+                    else => return replicaStorageAvailabilityError(err),
                 };
                 var req = work.req;
                 var lock_arena = std.heap.ArenaAllocator.init(a);

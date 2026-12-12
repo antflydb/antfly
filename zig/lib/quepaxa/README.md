@@ -528,7 +528,10 @@ asynchronous modes. A full device or a torn write during a grouped predecessor
 decision, payload, and vote suppresses the reply and fences the local replica.
 Cold recovery preserves the acknowledged prefix. After the fault clears, the
 same request succeeds and a second crash preserves the new decision, vote,
-and payload. Host disk exhaustion and power loss remain release gates.
+and payload. The [production data-voter test](../../bench/consensus/README.md#a-full-disk-on-a-quepaxa-data-voter)
+also exercises real disk exhaustion on an isolated macOS filesystem,
+including public error handling and a cold majority with the formerly
+full voter.
 
 The bounded [split placement model](../../specs/tla/QuePaxaSplitPlacement.tla)
 checks the race between split admission and replacement reservation. It also
@@ -540,7 +543,8 @@ The release gates include shard merges and relocation coverage, production
 worker fencing across every publishing path, larger membership and
 reconfiguration histories, snapshot compaction and rolling-upgrade
 qualification, model checking across later agreement rounds, disk
-exhaustion, power loss, and deployment-scale performance under failover.
+exhaustion across deployment targets, power loss, and deployment-scale
+performance under failover.
 Changing an existing deployment between replication modes is outside
 this release qualification.
 

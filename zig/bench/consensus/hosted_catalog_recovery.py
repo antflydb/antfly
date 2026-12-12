@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import errno
 import hashlib
 import hmac
 import http.client
@@ -10,16 +11,18 @@ import json
 import math
 import os
 import secrets
+import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from threading import Barrier, BoundedSemaphore, Event, Lock
 from urllib.parse import quote
@@ -2403,6 +2406,76 @@ def assert_public_sql_recovery(
     read([])
 
 
+SCRATCH_VOLUME_BYTES = 256 * 1024 * 1024
+
+
+@contextmanager
+def isolated_full_disk_volume(root):
+    """Mount a bounded scratch filesystem for data voter 100."""
+    home = root / "data-100"
+    home.mkdir()
+    volume = root / "wal-pressure.sparseimage"
+    subprocess.run(
+        [
+            "hdiutil",
+            "create",
+            "-size",
+            f"{SCRATCH_VOLUME_BYTES // (1024 * 1024)}m",
+            "-fs",
+            "APFS",
+            "-volname",
+            "AntflyWALPressure",
+            "-type",
+            "SPARSE",
+            "-o",
+            str(volume),
+        ],
+        check=True,
+    )
+    try:
+        subprocess.run(
+            ["hdiutil", "attach", str(volume), "-nobrowse", "-mountpoint", str(home)],
+            check=True,
+        )
+        if not home.is_mount() or home.stat().st_dev == root.stat().st_dev:
+            raise RuntimeError(
+                "The disk image does not isolate the voter data directory"
+            )
+        yield
+    finally:
+        if home.is_mount():
+            subprocess.run(["hdiutil", "detach", str(home)], check=True)
+        volume.unlink(missing_ok=True)
+
+
+def exhaust_scratch_volume(home):
+    capacity = shutil.disk_usage(home).total
+    if not home.is_mount() or not 0 < capacity <= SCRATCH_VOLUME_BYTES:
+        raise RuntimeError("Expected a dedicated 256 MiB scratch filesystem")
+    device = home.stat().st_dev
+    filler = home / ".antfly-wal-pressure"
+    # Reaching ENOSPC with 1 MiB writes alone can leave room for small WAL records.
+    with filler.open("xb", buffering=0) as out:
+        if os.fstat(out.fileno()).st_dev != device:
+            raise RuntimeError("The filler file opened outside the scratch filesystem")
+        for size in (1024 * 1024, 4096):
+            chunk = os.urandom(size)
+            while True:
+                try:
+                    if out.tell() > capacity:
+                        raise RuntimeError(
+                            "The scratch filesystem failed to enforce capacity"
+                        )
+                    out.write(chunk)
+                    os.fsync(out.fileno())
+                except OSError as err:
+                    if err.errno != errno.ENOSPC:
+                        raise
+                    break
+    assert filler.stat().st_size > 0
+    return filler
+
+
 def assert_initial_placement(
     cluster,
     binary,
@@ -2421,6 +2494,7 @@ def assert_initial_placement(
     mixed_rows=None,
     mixed_profile="custom_schema",
     mixed_voter_crash=False,
+    wal_disk_full=False,
     mixed_row_lifecycle=False,
     mixed_catalog_creates=0,
     follower_data_binary=None,
@@ -2740,7 +2814,11 @@ def assert_initial_placement(
     def start_data(node_id):
         home = cluster.root / f"data-{node_id}"
         home.mkdir(exist_ok=True)
-        logs[node_id] = home / "process.log"
+        logs[node_id] = (
+            cluster.root / "data-100-process.log"
+            if wal_disk_full and node_id == 100
+            else home / "process.log"
+        )
         executable = binary
         if node_id in previous_data_voters:
             executable = previous_replacement_data_binary
@@ -2788,13 +2866,15 @@ def assert_initial_placement(
                 env=environment,
             )
 
-    def cold_open_data_majority(stores, survivors, read_path):
+    def cold_open_data_majority(stores, survivors, read_path, expected_count=1):
         for proc in processes.values():
             proc.kill()
             proc.wait(timeout=15)
         for voter in survivors:
             start_data(voter)
+        return await_data_restarts(stores, survivors, read_path, expected_count)
 
+    def await_data_restarts(stores, survivors, read_path=None, expected_count=1):
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             status, body = request(cluster, node, "POST", admin_route, {})
@@ -2808,18 +2888,166 @@ def assert_initial_placement(
                 != stores[voter]["reporter_incarnation"]
                 for voter in survivors
             ):
+                if read_path is None:
+                    return restarted
                 try:
                     status, body = json_request(
                         restarted[survivors[0]]["api_url"] + read_path, "GET"
                     )
                     if status == 200:
-                        assert json.loads(body)["count"] == 1, body
+                        assert json.loads(body)["count"] == expected_count, body
                         return restarted
                     assert status in (404, 503), (status, body)
                 except (urllib.error.URLError, TimeoutError, ConnectionError):
                     pass
             time.sleep(0.2)
         raise AssertionError("Cold data quorum did not recover the committed row")
+
+    def assert_public_wal_disk_full(stores, group):
+        full, writer, stopped = ids
+        home = cluster.root / f"data-{full}"
+        batch_path = "/db/v1/tables/placed/batch"
+        read_path = "/db/v1/tables/placed/documents/first?consistency=read_index"
+        for voter in ids:
+            assert_mixed_document(stores[voter]["api_url"], "first", 1, False)
+        processes[stopped].kill()
+        processes[stopped].wait(timeout=15)
+        filler = exhaust_scratch_volume(home)
+        # A small record can still fit in a block already allocated to the WAL.
+        payload = base64.b64encode(os.urandom(256 * 1024)).decode()
+        increment = {
+            "transforms": [
+                {
+                    "key": "first",
+                    "operations": [
+                        {"op": "$inc", "path": "count", "value": 1},
+                        {"op": "$set", "path": "payload", "value": payload},
+                    ],
+                },
+            ],
+            "sync_level": "write",
+        }
+        headers = {"Idempotency-Key": f"{group}:full-disk"}
+        endpoint = stores[writer]["api_url"]
+        full_endpoint = stores[full]["api_url"]
+        full_log_offset = logs[full].stat().st_size
+
+        def expect_unavailable_write(status, body):
+            assert status in (409, 503, 504), (status, body)
+            if status == 409:
+                assert b"outcome unknown" in body or b"outcome_unknown" in body, body
+
+        status, body = json_request(
+            endpoint + batch_path, "POST", increment, headers=headers, timeout=35
+        )
+        failed_write = status
+        expect_unavailable_write(status, body)
+        with logs[full].open("rb") as log:
+            log.seek(full_log_offset)
+            fault_log = log.read()
+        assert any(
+            b"lsm appendFileAbsolute write failed" in line
+            and b"/wal/wal/" in line
+            and b"err=NoSpaceLeft" in line
+            for line in fault_log.splitlines()
+        ), fault_log
+        read_statuses = []
+        for gateway in (endpoint, full_endpoint):
+            status, body = json_request(gateway + read_path, "GET", timeout=12)
+            assert status in (503, 504), (gateway, status, body)
+            read_statuses.append(status)
+        status, body = json_request(
+            full_endpoint + batch_path, "POST", increment, headers=headers, timeout=35
+        )
+        expect_unavailable_write(status, body)
+        failed_direct_write = status
+        # The full voter must stay online throughout the fault. Recover a
+        # writable quorum by restarting the other healthy voter first.
+        assert processes[full].poll() is None
+        start_data(stopped)
+        healthy = await_data_restarts(stores, (stopped,))
+        deadline = time.monotonic() + 60
+        while True:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, (status, body)
+            status, body = json_request(
+                endpoint + batch_path,
+                "POST",
+                increment,
+                headers=headers,
+                timeout=remaining,
+            )
+            if status == 201:
+                assert json.loads(body)["status"] == "committed", body
+                break
+            expect_unavailable_write(status, body)
+            time.sleep(0.1)
+
+        def expect_recovered_row(gateway):
+            assert_mixed_document(gateway, "first", 2, False, cold=True)
+            status, body = json_request(gateway + read_path, "GET")
+            assert status == 200, status
+            assert json.loads(body)["payload"] == payload, "recovered payload differs"
+
+        for voter in (writer, stopped):
+            expect_recovered_row(healthy[voter]["api_url"])
+
+        reserved_bytes = filler.stat().st_size
+        filler.unlink()
+        restarted = cold_open_data_majority(
+            healthy, (full, stopped), read_path, expected_count=2
+        )
+        for voter in (full, stopped):
+            status, body = json_request(
+                restarted[voter]["api_url"] + batch_path,
+                "POST",
+                increment,
+                headers=headers,
+                timeout=35,
+            )
+            assert status == 201 and json.loads(body)["status"] == "committed", (
+                voter,
+                status,
+                body,
+            )
+            expect_recovered_row(restarted[voter]["api_url"])
+        status, body = json_request(
+            restarted[full]["api_url"] + batch_path,
+            "POST",
+            {
+                "transforms": [
+                    {
+                        "key": "first",
+                        "operations": [{"op": "$inc", "path": "count", "value": 1}],
+                    }
+                ],
+                "sync_level": "write",
+            },
+            timeout=35,
+        )
+        assert status == 201 and json.loads(body)["status"] == "committed", (
+            status,
+            body,
+        )
+        assert_mixed_document(restarted[stopped]["api_url"], "first", 3, False)
+        assert_scan_and_query(
+            restarted[full]["api_url"], restarted[stopped]["api_url"], 3
+        )
+        print(
+            json.dumps(
+                {
+                    "phase": "quepaxa_wal_disk_full_recovery",
+                    "isolated_volume_bytes_written": reserved_bytes,
+                    "unavailable_write_status": failed_write,
+                    "unavailable_read_statuses": read_statuses,
+                    "unavailable_full_voter_write_status": failed_direct_write,
+                    "cold_voters": [full, stopped],
+                    "recovered_count": 2,
+                    "count_after_fresh_write": 3,
+                }
+            ),
+            flush=True,
+        )
 
     def assert_public_voter_crash(stores, writer_id, group):
         survivor_ids = tuple(voter for voter in ids if voter != writer_id)
@@ -4830,6 +5058,9 @@ def assert_initial_placement(
                         assert (
                             status == 201 and json.loads(body)["status"] == "committed"
                         ), (status, body)
+                        if wal_disk_full:
+                            assert_public_wal_disk_full(stores, next(iter(groups)))
+                            return intents
                         if mixed_voter_crash:
                             assert_public_voter_crash(stores, 100, next(iter(groups)))
                             return intents
@@ -5465,7 +5696,12 @@ def exercise_placed(
     previous_replacement_metadata_binary=None,
     **workload,
 ):
-    with MetadataCluster(str(binary), root) as cluster:
+    disk = (
+        isolated_full_disk_volume(root)
+        if workload.get("wal_disk_full")
+        else nullcontext()
+    )
+    with disk, MetadataCluster(str(binary), root) as cluster:
         cluster.credentials.update(
             ANTFLY_INTERNAL_SERVICE_ROLLOUT_MODE="enforce",
             ANTFLY_SETTING_AUTHORITY_SECRET=secrets.token_hex(32),
@@ -6247,6 +6483,11 @@ if __name__ == "__main__":
         help="Measure concurrent durable updates and strong point reads on the placed shard",
     )
     parser.add_argument(
+        "--quepaxa-wal-disk-full",
+        action="store_true",
+        help="Exhaust an isolated macOS disk image mounted for one QuePaxa data voter.",
+    )
+    parser.add_argument(
         "--mixed-voter-crash",
         action="store_true",
         help="Kill the initial writer during matched public inserts and strong reads, then verify the cold majority",
@@ -6342,6 +6583,24 @@ if __name__ == "__main__":
         or args.voter_rejoin
         or args.voter_replacement
     )
+    if args.quepaxa_wal_disk_full and (
+        sys.platform != "darwin"
+        or args.root is None
+        or args.data_binary is None
+        or args.metadata_backend != "quepaxa"
+        or not args.quepaxa_data
+        or matching_backend_scenario
+        or args.mixed_rows
+        or args.five_voter_data
+        or args.five_voter_catalog
+        or args.restore_voter_mount
+        or args.restore_coordinator
+        or args.sql_sequence
+    ):
+        parser.error(
+            "--quepaxa-wal-disk-full requires macOS, an empty --root, and a dedicated "
+            "three-voter workload with QuePaxa metadata and data."
+        )
     if args.five_voter_data and (
         args.metadata_backend != "quepaxa"
         or not args.quepaxa_data
@@ -6493,7 +6752,7 @@ if __name__ == "__main__":
                 "be repeated safely."
             )
             raise SystemExit(0)
-        if args.mixed_rows or matching_backend_scenario:
+        if args.mixed_rows or matching_backend_scenario or args.quepaxa_wal_disk_full:
             five_voter_modes = {"five-live": "automatic", "five-outage": "outage"}
             exercise_placed(
                 args.binary.resolve(),
@@ -6521,6 +6780,7 @@ if __name__ == "__main__":
                 ),
                 data_voters=5 if args.voter_replacement in five_voter_modes else 3,
                 mixed_voter_crash=args.mixed_voter_crash,
+                wal_disk_full=args.quepaxa_wal_disk_full,
                 previous_replacement_metadata_binary=args.replacement_previous_metadata_binary.resolve()
                 if args.replacement_previous_metadata_binary
                 else None,
@@ -6543,7 +6803,12 @@ if __name__ == "__main__":
                     f"{args.metadata_backend} data voter caught up through a cold majority "
                     "and locally applied the writes it missed while offline."
                 )
-            if args.mixed_rows or args.voter_rejoin or args.voter_replacement:
+            if (
+                args.mixed_rows
+                or args.voter_rejoin
+                or args.voter_replacement
+                or args.quepaxa_wal_disk_full
+            ):
                 raise SystemExit(0)
         else:
             exercise(

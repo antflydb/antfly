@@ -424,6 +424,38 @@ nine of the 55 writes with unresolved outcomes. Both cold gateways agreed
 on every row. The first new acknowledgement ranged from 3.068 to 4.359 s for
 Raft and 29.0 to 51.6 ms for QuePaxa.
 
+#### A full disk on a QuePaxa data voter
+
+On macOS, run this scenario with both production server roles built with
+`-Dstrip=true`. The fixture creates a private 256 MiB APFS disk image for
+data voter 100 and ejects it on exit. Server logs stay in the worktree
+outside the image. Use a fresh root for each run.
+
+```sh
+python3 -u bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
+  --data-binary zig-out/bin/antfly-data \
+  --metadata-backend quepaxa --data-backend quepaxa --quepaxa-wal-disk-full \
+  --root .zig-cache/hosted-wal-disk-full
+```
+
+The fixture stops one healthy voter, fills the image, and checks that the
+mounted voter reports `NoSpaceLeft` in a consensus WAL append. With only
+one writable voter, public writes and strong reads through both gateways
+must report unavailability or an uncertain write outcome. The fixture
+restarts the other healthy voter and retries the same identified mutation.
+It checks the payload and the single increment on the healthy pair, frees
+space, and cold-restarts a majority that includes the formerly full voter.
+That majority must preserve the receipt and commit a fresh update whose
+result is visible through point reads, scans, and queries.
+
+Two runs on macOS 27.0.1 logged `NoSpaceLeft` while appending to the
+consensus WAL. During loss of a writable majority, both gateways returned
+HTTP 503 for strong reads. The healthy gateway reported HTTP 409 for the
+submitted write with an uncertain outcome. The full voter returned HTTP
+503 for its own write request, which failed before admission. Both cold
+majorities recovered the exact identified receipt and row contents. A
+fresh update succeeded with the formerly full voter in the majority.
+
 #### Earlier indexed and unindexed trials
 
 One full-stack comparison using local Debug executables ran 400 updates and
