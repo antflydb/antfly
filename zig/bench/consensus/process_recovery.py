@@ -1255,9 +1255,10 @@ def exercise_routed_table(binary, directory):
             increment.replace("batch docs", "batch-captured ledger"),
             "error TopologyChanged",
         )
+        # This fixture cannot prepare direct enrichments for the routed write.
         a.check(
             'batch docs {"inserts":{"counter":{"count":99}},"commit_requires":"direct_enrichments"}',
-            "error UnsupportedTableCommand",
+            "error CommitRequirementUnavailable",
         )
         b.kill()
         a.kill()
