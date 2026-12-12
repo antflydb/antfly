@@ -160,7 +160,11 @@ normal startup, which installs the selected native image and resolves any
 ambiguous selection. A subsequent offline compaction copies the restored
 voter's durable cursor and result journal into the new generation. Startup
 uses the existing projection and verifies the copied cursor before dropping
-the previous generation.
+the previous generation. A restart with the original WAL still selected also
+clears stages left by crashes before publication. During compaction, recorder
+scans begin after the last durable decision or inherited-prefix activation.
+The compactor still verifies the rewritten history and preserves unresolved
+votes and their payloads.
 
 ## Peer transport and application
 

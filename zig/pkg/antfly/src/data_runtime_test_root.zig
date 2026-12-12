@@ -2466,6 +2466,10 @@ const QuePaxaWorkHandoff = struct {
         try lagging.expectRow(io, "{\"count\":1}");
         const old_index = (try lagging.projection.latestBatch(group)).?.commit_index;
         lagging.host.retire(group);
+        const Generation = @import("quepaxa/voter_wal.zig").Generation;
+        const lagging_root = try std.Io.Dir.cwd().openDir(io, lagging_options.root, .{});
+        defer lagging_root.close(io);
+        const abandoned = try Generation.stageSnapshotInstall(io, lagging_root, .{ .index = old_index, .hash = @splat(1) });
         const after: app.db.types.BatchRequest = .{ .writes = &.{.{ .key = "doc", .value = "{\"count\":2}" }}, .sync_level = .write };
         try donor.table_host.batchIdentified(a, fence, binding.table, after, .none, 42);
         const snapshot_row: app.db.types.BatchRequest = .{ .writes = &.{.{ .key = "doc", .value = "{\"count\":3}" }}, .sync_level = .write };
@@ -2482,6 +2486,7 @@ const QuePaxaWorkHandoff = struct {
         network.isolated.store(members[1].node_id, .release);
         for ([_]bool{ true, false }) |superseded| {
             lagging.replica = try Replica.open(lagging.table_host, &network.router, lagging_options);
+            try std.testing.expectError(error.FileNotFound, lagging_root.access(io, &abandoned.name(), .{}));
             lagging.host.publish(group, .{ .three = lagging.replica }, null);
             try lagging.host.scheduleFollowing(.{ .three = lagging.replica });
             const hint_deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(5) });
@@ -2512,18 +2517,15 @@ const QuePaxaWorkHandoff = struct {
                 if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, stage_deadline)) return error.SnapshotStagingTimeout;
                 try io.sleep(.fromMilliseconds(1), .awake);
             }
-            const root_dir = try std.Io.Dir.cwd().openDir(io, lagging_options.root, .{});
-            defer root_dir.close(io);
-            const Generation = @import("quepaxa/voter_wal.zig").Generation;
-            try std.testing.expectEqual(null, try Generation.read(io, root_dir));
+            try std.testing.expectEqual(null, try Generation.read(io, lagging_root));
             if (superseded) {
                 var changed = lagging_options;
                 changed.authority.assignment.intent.record.metadata_version += 1;
                 try std.testing.expectError(error.WrongReplicaPlacement, lagging.host.finishSnapshotRepair(group, changed));
-                try std.testing.expectEqual(null, try Generation.read(io, root_dir));
+                try std.testing.expectEqual(null, try Generation.read(io, lagging_root));
             } else {
                 try std.testing.expect(try lagging.host.finishSnapshotRepair(group, lagging_options));
-                try std.testing.expect((try Generation.read(io, root_dir)) != null);
+                try std.testing.expect((try Generation.read(io, lagging_root)) != null);
             }
         }
         network.isolated.store(0, .release);

@@ -154,22 +154,29 @@ pub const Generation = struct {
         try fs.syncDirectoryHandlePortable(io, root);
     }
 
-    /// Called under the root lock after verifying the selected WAL, snapshot
-    /// and application. Settle the selector before deleting any older WAL.
-    /// Each selected generation owns its image and any local cursor files.
-    pub fn reclaimSuperseded(self: Generation, io: std.Io, root: std.Io.Dir) !void {
-        if (!std.meta.eql(try read(io, root), @as(?Generation, self))) return error.InvalidVoterWalGeneration;
-        try fs.syncDirectoryHandlePortable(io, root);
+    /// Called under the root lock after startup verifies the active WAL and
+    /// application. An unselected stage can survive a crash even when the
+    /// voter still uses its initial WAL.
+    pub fn reclaimSuperseded(active: ?Generation, io: std.Io, root: std.Io.Dir) !void {
+        if (!std.meta.eql(try read(io, root), active)) return error.InvalidVoterWalGeneration;
         const scan = try root.openDir(io, ".", .{ .iterate = true });
         defer scan.close(io);
-        const selected = self.name();
+        const selected = if (active) |generation| generation.name() else null;
         var entries = scan.iterate();
+        var settled = false;
         while (try entries.next(io)) |entry| {
-            if (entry.kind != .directory or std.mem.eql(u8, entry.name, &selected)) continue;
-            if (std.mem.eql(u8, entry.name, wal_name) or isGenerationName(entry.name))
-                try root.deleteTree(io, entry.name);
+            if (entry.kind != .directory) continue;
+            if (selected) |selected_name_bytes| if (std.mem.eql(u8, entry.name, &selected_name_bytes)) continue;
+            const original_wal = std.mem.eql(u8, entry.name, wal_name);
+            if (!(active != null and original_wal) and !isGenerationName(entry.name)) continue;
+            // Settle the selection before deleting even an unpublished stage.
+            if (!settled) {
+                try fs.syncDirectoryHandlePortable(io, root);
+                settled = true;
+            }
+            try root.deleteTree(io, entry.name);
         }
-        try fs.syncDirectoryHandlePortable(io, root);
+        if (settled) try fs.syncDirectoryHandlePortable(io, root);
     }
 
     fn isGenerationName(candidate: []const u8) bool {

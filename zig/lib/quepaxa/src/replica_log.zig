@@ -196,6 +196,9 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         decisions: std.AutoHashMapUnmanaged(u64, u256) = .{},
         first_requests: std.AutoHashMapUnmanaged(u128, u64) = .{},
         committed: u64 = 0,
+        // An ordered voter cannot record the next unresolved slot before
+        // the preceding decision (or an inherited prefix's activation).
+        recorder_scan_after: u64 = 1,
         highest_observed: u64 = 0,
         sealed: ?u64 = null,
         // One in-memory anchor per 256 committed slots bounds the work for
@@ -377,8 +380,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 }
                 if (!target.activated and target.committed == target.config.parent.?.index) {
                     try target.validateAnchor();
-                    _ = try target.store.appendFrame("QPA1");
-                    target.activated = true;
+                    target.activate(try target.store.appendFrame("QPA1"));
                 }
             }
         }
@@ -396,7 +398,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             const format: HistoryFormat = .{ .cut = cut, .compaction = compaction, .kind = .voter };
             var pending: Values = .empty;
             defer pending.deinit(a);
-            var lsn: u64 = 1;
+            var lsn = self.recorder_scan_after;
             while (lsn < self.store.last_lsn) {
                 lsn += 1;
                 const row = try self.store.wal.readAt(a, lsn) orelse return error.MissingConsensusRecord;
@@ -456,8 +458,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 if (target.sealed != null) return error.ConfigurationSealed;
                 if (!target.activated and target.committed == self.config.parent.?.index) {
                     try target.validateAnchor();
-                    _ = try target.store.appendFrame("QPA1");
-                    target.activated = true;
+                    target.activate(try target.store.appendFrame("QPA1"));
                 }
             }
             try target.verifyArchiveSnapshot(cut, cut);
@@ -475,7 +476,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 defer content.deinit(a);
                 try target.retain(value, content.request, content.bytes());
             }
-            var lsn: u64 = 1;
+            var lsn = self.recorder_scan_after;
             while (lsn < self.store.last_lsn) {
                 lsn += 1;
                 const row = try self.store.wal.readAt(a, lsn) orelse return error.MissingConsensusRecord;
@@ -561,6 +562,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 if (record_fingerprint) self.compacted_fingerprints.putAssumeCapacity(entry.value, fingerprint);
             }
             if (self.activated) {
+                self.recorder_scan_after = self.store.last_lsn;
                 self.installDecision(entry.index, entry.value, request, entry.epoch);
             } else {
                 self.installInheritedDecision(entry, payload);
@@ -921,7 +923,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 count += 1;
             }
             const recorded = try self.store.recordWithFrames(req, frames[0..count]);
-            if (pending_decision) |entry| self.installDecision(entry.index, entry.value, entry.request, self.config.epoch);
+            if (pending_decision) |entry| self.installNativeDecision(entry.index, entry.value, entry.request, recorded.lsn);
             if (prepared) |*p| {
                 p.payload.lsn = recorded.lsn + @intFromBool(pending_decision != null);
                 self.payloads.putAssumeCapacity(req.proposal.value, p.payload);
@@ -964,8 +966,8 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             }
             const payload = try self.nativePayload(value, id.index);
             try self.reserveDecision(payload.request);
-            _ = try self.store.appendFrame(&decisionFrame(id.index, value));
-            self.installDecision(id.index, value, payload.request, self.config.epoch);
+            const lsn = try self.store.appendFrame(&decisionFrame(id.index, value));
+            self.installNativeDecision(id.index, value, payload.request, lsn);
         }
 
         fn decisionFrame(index: u64, value: u256) [44]u8 {
@@ -982,6 +984,11 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             try self.prefix_anchors.ensureTotalCapacity(self.store.a, next_count / hash_stride);
             try self.decisions.ensureUnusedCapacity(self.store.a, 1);
             if (!self.first_requests.contains(request)) try self.first_requests.ensureUnusedCapacity(self.store.a, 1);
+        }
+
+        fn installNativeDecision(self: *Self, index: u64, value: u256, request: u128, lsn: u64) void {
+            self.recorder_scan_after = lsn;
+            self.installDecision(index, value, request, self.config.epoch);
         }
 
         fn installDecision(self: *Self, index: u64, value: u256, request: u128, epoch: u64) void {
@@ -1103,7 +1110,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             try self.checkPayloadSlot(prepared.payload, id.index);
             try self.reserveDecision(request);
             try self.appendPayloadAndDecision(value, prepared, &decisionFrame(id.index, value));
-            self.installDecision(id.index, value, request, id.configuration);
+            self.installNativeDecision(id.index, value, request, self.store.last_lsn);
         }
 
         fn appendPayloadAndDecision(self: *Self, value: u256, prepared: PreparedPayload, decision_frame: []const u8) !void {
@@ -1318,8 +1325,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 );
             }
             try self.validateAnchor();
-            _ = try self.store.appendFrame("QPA1");
-            self.activated = true;
+            self.activate(try self.store.appendFrame("QPA1"));
             return self;
         }
 
@@ -1429,8 +1435,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 try self.copyTransferredDecision(entry, next_entry, compaction, &key);
             }
             try self.validateAnchor();
-            _ = try self.store.appendFrame("QPA1");
-            self.activated = true;
+            self.activate(try self.store.appendFrame("QPA1"));
             return self;
         }
 
@@ -1620,6 +1625,11 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             self.installDecision(entry.index, entry.value, payload.request, entry.epoch);
         }
 
+        fn activate(self: *Self, lsn: u64) void {
+            self.recorder_scan_after = lsn;
+            self.activated = true;
+        }
+
         fn decodePayload(frame: []const u8) !struct { value: u256, request: u128, control: bool } {
             if (frame.len < content_header) return error.InvalidConsensusRecord;
             const control = std.mem.eql(u8, frame[0..4], "QPT1");
@@ -1702,7 +1712,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 self.installInheritedDecision(entry, payload);
             } else if (std.mem.eql(u8, frame, "QPA1")) {
                 try self.validateAnchor();
-                self.activated = true;
+                self.activate(lsn);
             } else if (std.mem.startsWith(u8, frame, "QPD1")) {
                 if (frame.len != 44) return error.InvalidConsensusRecord;
                 const index = std.mem.readInt(u64, frame[4..12], .little);
@@ -1716,7 +1726,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 } else try self.nativePayload(value, index);
                 try self.checkCompactedDecision(index, payload);
                 try self.reserveDecision(payload.request);
-                self.installDecision(index, value, payload.request, self.config.epoch);
+                self.installNativeDecision(index, value, payload.request, lsn);
             } else {
                 if (self.archive_cut != null) return error.InvalidConsensusRecord;
                 const event = try self.store.replay(frame);

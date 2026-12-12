@@ -721,11 +721,10 @@ pub fn Replica(comptime voters: usize) type {
                 }
                 try fs.syncDirectoryHandlePortable(io, dir);
             }
-            if (generation) |selected|
-                selected.reclaimSuperseded(io, self.genesis.dir) catch |err| {
-                    if (err == error.Canceled) return err;
-                    std.log.warn("QuePaxa superseded WAL cleanup deferred group_id={d} err={s}", .{ config.group, @errorName(err) });
-                };
+            voter_wal.Generation.reclaimSuperseded(generation, io, self.genesis.dir) catch |err| {
+                if (err == error.Canceled) return err;
+                std.log.warn("QuePaxa superseded WAL cleanup deferred group_id={d} err={s}", .{ config.group, @errorName(err) });
+            };
             self.peer = .{
                 .alloc = a,
                 .io = io,

@@ -126,9 +126,16 @@ test "QuePaxa compacted voter WAL preserves records across modeled power loss" {
         defer source_wal.abandonAfterCrash();
         var source = try Log.create(a, &source_wal, config);
         defer source.deinit();
-        try source.catchUp(2, try source.slot(1), decided, 1, command);
-        try source.retain(unsettled, 2, "recorded before rewriting");
-        _ = try source.record(vote);
+        try source.retain(decided, 1, command);
+        const before = source_wal.lastLsn();
+        // One durable append writes the predecessor and then the payload
+        // and recorder for the still unresolved next slot.
+        _ = try source.recordWithPredecessor(2, vote, .{
+            .value = unsettled,
+            .request = 2,
+            .bytes = "recorded before rewriting",
+        }, decided);
+        try std.testing.expectEqual(before + 3, source_wal.lastLsn());
         compaction = .{ .snapshot = .{ .index = 1, .hash = try source.prefixHash(1) }, .key = @splat(3) };
         var output = try WAL.open(candidate, options);
         defer output.abandonAfterCrash();
@@ -174,6 +181,11 @@ test "QuePaxa voter WAL publication selects a complete generation" {
         defer source.deinit();
         try source.catchUp(2, try source.slot(1), value, 1, "before publication");
         const cut: qp.membership.Anchor = .{ .index = 1, .hash = try source.prefixHash(1) };
+        const abandoned = try Generation.stage(io, tmp.dir, cut, cut);
+        try Generation.reclaimSuperseded(null, io, tmp.dir);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, &abandoned.name(), .{}));
+        try tmp.dir.access(io, voter_wal.wal_name, .{});
+        try std.testing.expectEqual(@as(?u64, 1), try source.receipt(1, value));
         selected = try Generation.stage(io, tmp.dir, cut, cut);
         const path = try selected.walPath(a, root);
         defer a.free(path);
@@ -235,11 +247,11 @@ test "QuePaxa voter WAL publication selects a complete generation" {
     };
 
     try std.testing.expectEqualDeep(successor, (try Generation.read(io, tmp.dir)).?);
-    try std.testing.expectError(error.InvalidVoterWalGeneration, reopened.reclaimSuperseded(io, tmp.dir));
+    try std.testing.expectError(error.InvalidVoterWalGeneration, Generation.reclaimSuperseded(reopened, io, tmp.dir));
     try tmp.dir.access(io, &reopened.name(), .{});
     try tmp.dir.createDir(io, "quepaxa-wal-operator-file", .default_dir);
-    try successor.reclaimSuperseded(io, tmp.dir);
-    try successor.reclaimSuperseded(io, tmp.dir);
+    try Generation.reclaimSuperseded(successor, io, tmp.dir);
+    try Generation.reclaimSuperseded(successor, io, tmp.dir);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, &reopened.name(), .{}));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, voter_wal.wal_name, .{}));
     try tmp.dir.access(io, "quepaxa-wal-operator-file", .{});

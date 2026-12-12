@@ -1270,7 +1270,11 @@ test "compacting an ordered voter preserves receipts and unresolved recorder sta
     };
     var compacted: TestWal = .{ .allocator = a };
     defer compacted.deinit();
+    wal.reads = 0;
     const cut = try source.writeCompactedVoter(a, &compacted, options);
+    // Payload copies still read their original bytes. Recorder discovery
+    // and transfer skip the settled WAL prefix.
+    try std.testing.expect(wal.reads < 2 * (wal.lastLsn() - 1));
     try std.testing.expectEqual(3, cut.index);
     try std.testing.expectEqual(@as(u64, 4), try source.readUpperBound());
     try std.testing.expectError(error.ReplicaManifestMismatch, Log.recover(a, &compacted, config));
