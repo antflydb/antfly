@@ -219,6 +219,25 @@ test "unrelated cold reads have one reserved slot during background inspection" 
     try std.testing.expect(slots.first() == null);
 }
 
+test "a published primary admits one disjoint reader while dense recovery is pending" {
+    var slots: Reservations(u8) = .{};
+    var primary: u8 = 1;
+    const first = slots.freeSlot();
+    first.* = .{ .group = 2, .path = "old", .background_inspection = false };
+    try std.testing.expectEqual(@as(?u64, 2), slots.blocker(4, "new", true));
+    first.*.?.lookup = &primary;
+    try std.testing.expectEqual(@as(?u64, null), slots.blocker(4, "new", true));
+    try std.testing.expectEqual(@as(?u64, 2), slots.blocker(2, "new", true));
+    try std.testing.expectEqual(@as(?u64, 2), slots.blocker(4, "old", true));
+    try std.testing.expectEqual(@as(?u64, 2), slots.blocker(4, "new", false));
+    const second = slots.freeSlot();
+    second.* = .{ .group = 4, .path = "new", .background_inspection = false, .lookup = &primary };
+    try std.testing.expectEqual(@as(?u64, 4), slots.blocker(6, "third", true));
+    second.* = null;
+    first.*.?.lookup = null;
+    try std.testing.expectEqual(@as(?u64, 2), slots.blocker(4, "new", true));
+}
+
 test "closing serving owner retries teardown while an unrelated open stays paused" {
     var slots: Reservations(void) = .{};
     slots.freeSlot().* = .{ .group = 9, .path = "replacement", .background_inspection = true };

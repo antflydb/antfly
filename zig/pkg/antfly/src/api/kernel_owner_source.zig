@@ -382,6 +382,34 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool) !void {
     var doc = (try Source.lookupGroupLocal(&reader, a, 2, "docs", "last", .{ .include_all_fields = true }, .stale)) orelse return error.MissingAcknowledgedDocument;
     defer doc.deinit(a);
     try f.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    // Reproduce a registry collision *after* primaryAvailable woke the
+    // first read. Waiting for that signal again would strand this lookup
+    // until dense recovery finishes, even though the primary is readable.
+    {
+        var descriptor = try reader.loadDescriptorForAdmission(a, 2, "docs", catalog.budget(null), true);
+        defer descriptor.deinit(a);
+        const encoded = try table_reads.encodeStorageKernelLookupRequest(a, "last", .{ .include_all_fields = true });
+        defer a.free(encoded);
+        var point = Source.OpeningPointRequest{ .json = encoded, .consistency = .stale };
+        defer if (point.found) point.response.deinit();
+        const controls = descriptor.readControls(.{
+            .recovery = .join,
+            .point_request = &point,
+            .execution_deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s,
+        });
+        try std.testing.expectError(error.OpeningPointReadCompleted, reader.acquireDescriptorAfterTransition(
+            2,
+            "docs",
+            descriptor.path,
+            descriptor.view(),
+            false,
+            .resident,
+            controls,
+            error.StorageKernelOwnerRegistryContended,
+        ));
+        try std.testing.expect(point.found);
+        try std.testing.expectEqualStrings(doc.json, point.response.bytes());
+    }
     if (try Source.lookupGroupLocal(&reader, a, 2, "docs", "absent", .{ .include_all_fields = true }, .stale)) |hit| {
         var unexpected = hit;
         defer unexpected.deinit(a);
@@ -5416,7 +5444,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             // the requested owner became warm before the slow path started.
             const joined = switch (reason) {
                 error.StorageKernelColdSlotBusy => waiter.pending,
-                error.StorageKernelOwnerRegistryContended => controls.recovery == .join and self.cold_open.subscribe(&waiter, group_id),
+                // Point requests may have missed primaryAvailable. Only
+                // subscribe after checking the opening lookup under the
+                // registry lock. Dense requests need the final wake anyway.
+                error.StorageKernelOwnerRegistryContended => !waiter.point_read and controls.recovery == .join and self.cold_open.subscribe(&waiter, group_id),
                 else => false,
             };
             if (controls.trace_query_id != null) switch (reason) {
@@ -5728,8 +5759,10 @@ pub const ProvisionedKernelOwnerSource = struct {
                 const current = self.catalog_observations.get(group_id);
                 if (current != null and opening.observation.eql(current.?) and
                     !self.publicationPendingLocked(group_id, table_name) and
-                    opening.matches(group_id, table_name, raw_descriptor, controls.catalog_observation) and opening.users.load(.acquire) < 8)
+                    opening.matches(group_id, table_name, raw_descriptor, controls.catalog_observation))
                 {
+                    // Borrowers release their slots independently of dense open.
+                    if (opening.users.load(.acquire) >= 8) return error.StorageKernelOwnerTransitionRequired;
                     _ = opening.users.fetchAdd(1, .monotonic);
                     self.mutex.unlock();
                     const status = opening.read.?(opening.ctx, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(point.json) }, &point.response.response);
