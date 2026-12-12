@@ -3324,15 +3324,23 @@ pub fn verifyNativeTreeStreaming(alloc: std.mem.Allocator, io: std.Io, location:
     }
 }
 
+const native_seal = @import("../storage/db/native_backup_seal.zig");
+
 const NativeManifestCapture = struct {
     bytes: ?[]u8 = null,
     inventory: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
     receipt_size: u64 = 0,
+    capture_receipt: bool = false,
+    receipt: ?[]u8 = null,
 
     fn reserve(self: *NativeManifestCapture, alloc: std.mem.Allocator, relative_path: []const u8, size: u64) !?[]u8 {
-        if (std.mem.eql(u8, relative_path, @import("../storage/db/native_backup_seal.zig").export_receipt_name)) {
+        if (std.mem.eql(u8, relative_path, native_seal.export_receipt_name)) {
             self.receipt_size = size;
-            return null;
+            if (!self.capture_receipt or size > native_seal.max_export_receipt_bytes) return null;
+            if (self.receipt != null) return error.InvalidNativeBackupManifest;
+            const bytes = try alloc.alloc(u8, @intCast(size));
+            self.receipt = bytes;
+            return bytes;
         }
         if (!std.mem.eql(u8, relative_path, native_backup.manifest_file_name)) {
             hashArtifactBytes(&self.inventory, relative_path);
@@ -3358,11 +3366,26 @@ pub fn verifiedLegacyNativeCheckpointIdentity(
     require_namespace: bool,
     cancellation: CancellationToken,
 ) !?ArtifactIntegrity {
+    return verifiedLegacyNativeManifestIdentity(alloc, io, location, shard, require_namespace, null, cancellation);
+}
+
+/// Also validates the exact receipt bytes from the hashed tree when the
+/// caller has an expected cohort handle.
+pub fn verifiedLegacyNativeManifestIdentity(
+    alloc: std.mem.Allocator,
+    io: ?std.Io,
+    location: *BackupLocation,
+    shard: *const ShardSnapshot,
+    require_namespace: bool,
+    cohort_seal: ?native_seal.Handle,
+    cancellation: CancellationToken,
+) !?ArtifactIntegrity {
     try cancellation.check();
     try validateArtifactRelativePath(shard.snapshot_path);
     if (!isLowerSha256Hex(shard.artifact_sha256)) return error.BackupIntegrityMissing;
-    var capture: NativeManifestCapture = .{};
+    var capture: NativeManifestCapture = .{ .capture_receipt = cohort_seal != null };
     defer if (capture.bytes) |bytes| alloc.free(bytes);
+    defer if (capture.receipt) |bytes| alloc.free(bytes);
     switch (location.*) {
         .file => |root| {
             const filesystem = io orelse return error.BackendRuntimeIoUnavailable;
@@ -3395,7 +3418,7 @@ pub fn verifiedLegacyNativeCheckpointIdentity(
     const raw = capture.bytes orelse return null;
     var manifest = try native_backup.parseManifestBytes(alloc, raw);
     defer manifest.deinit();
-    if (capture.receipt_size > 4096) return null;
+    if (capture.receipt_size > native_seal.max_export_receipt_bytes) return null;
     if (!std.mem.eql(u8, manifest.value().primary.artifact_format, "antfly-lsm-checkpoint") and
         !native_backup.supportsLogicalRestoreDecoder(manifest.value())) return null;
     if (require_namespace) {
@@ -3410,6 +3433,10 @@ pub fn verifiedLegacyNativeCheckpointIdentity(
     // An inventory mismatch goes through the historical restore and repair
     // path, which validates the complete staged tree.
     if (!std.mem.eql(u8, &declared.finalResult(), &capture.inventory.finalResult())) return null;
+    if (cohort_seal) |seal| {
+        const receipt = capture.receipt orelse return error.FileNotFound;
+        _ = try native_seal.exportedBytesFromReceipt(alloc, receipt, seal);
+    }
     return try portableBytesIntegrityAlloc(alloc, raw);
 }
 

@@ -78,6 +78,76 @@ fn save(alloc: std.mem.Allocator, io: std.Io, path: []const u8, checkpoint: Chec
     try writeAtomic(alloc, io, path, encoded);
 }
 
+const local_native_pin_domain = "antfly/restore/legacy-native-manifest/v1";
+const local_native_pin_size = 8 + Sha.digest_length;
+
+pub const LocalNativePin = struct {
+    size: u64,
+    sha256: [64]u8,
+
+    pub fn apply(self: *const LocalNativePin, source: SourceArtifact) SourceArtifact {
+        var result = source;
+        result.native_manifest_size_bytes = self.size;
+        result.native_manifest_sha256 = &self.sha256;
+        return result;
+    }
+};
+
+const SourceArtifact = @import("../metadata/restore_staging.zig").SourceArtifact;
+
+pub fn readLocalNativePin(alloc: std.mem.Allocator, io: std.Io, root: []const u8, scope: staging.Scope, protection: ?directory_key.Managed) !?LocalNativePin {
+    const path = try std.fmt.allocPrint(alloc, "{s}/legacy-manifest/identity.enc", .{root});
+    defer alloc.free(path);
+    const bytes = native.readFileAlloc(alloc, io, path, local_native_pin_size + spool_mod.overhead) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer alloc.free(bytes);
+    if (bytes.len != local_native_pin_size + spool_mod.overhead) return error.InvalidRestoreSourceCheckpoint;
+    const key = protection orelse return error.LsmDirectoryKeyRequired;
+    var cipher = try spool_mod.openCipher(alloc, io, std.fs.path.dirname(path).?, path, key);
+    defer cipher.deinit();
+    var proof: [local_native_pin_size]u8 = undefined;
+    cipher.openAt(local_native_pin_domain, 0, &scope.digest(), bytes, &proof) catch return error.InvalidRestoreSourceCheckpoint;
+    const size = std.mem.readInt(u64, proof[0..8], .little);
+    if (size == 0 or size > native.max_manifest_bytes) return error.InvalidRestoreSourceCheckpoint;
+    return .{ .size = size, .sha256 = std.fmt.bytesToHex(proof[8..].*, .lower) };
+}
+
+/// Upgrade an already authorized whole-tree declaration without changing its
+/// replicated descriptor. The bounded cursor trusts this pin only after local
+/// AEAD verification under the exact original restore scope.
+pub fn pinLegacyNativeForOwner(alloc: std.mem.Allocator, io: std.Io, location: *backups.BackupLocation, shard: *const backups.ShardSnapshot, source: SourceArtifact, root: []const u8, scope: staging.Scope, key: directory_key.Managed, cancellation: @import("antfly_cancellation").CancellationToken) !?LocalNativePin {
+    if (try readLocalNativePin(alloc, io, root, scope, key)) |existing| return existing;
+    var verified = (try local.api_local_backups.verifiedLegacyNativeManifestIdentity(
+        alloc,
+        io,
+        location,
+        shard,
+        source.repository_schema_digest != null,
+        source.cohort_seal,
+        cancellation,
+    )) orelse return null;
+    defer verified.deinit(alloc);
+    try cancellation.check();
+
+    const path = try std.fmt.allocPrint(alloc, "{s}/legacy-manifest/identity.enc", .{root});
+    defer alloc.free(path);
+    const parent = std.fs.path.dirname(path).?;
+    try fs.createDirPathPortable(io, parent);
+    var cipher = try spool_mod.openCipher(alloc, io, parent, path, key);
+    defer cipher.deinit();
+    var proof: [local_native_pin_size]u8 = undefined;
+    std.mem.writeInt(u64, proof[0..8], verified.size_bytes, .little);
+    _ = try std.fmt.hexToBytes(proof[8..], verified.sha256);
+    var sealed: [local_native_pin_size + spool_mod.overhead]u8 = undefined;
+    try cipher.sealAt(io, local_native_pin_domain, 0, &scope.digest(), &proof, &sealed);
+    try writeAtomic(alloc, io, path, &sealed);
+    try fs.syncDirPortable(io, root);
+    try fs.syncDirPortable(io, std.fs.path.dirname(root) orelse return error.InvalidRestoreSourceCheckpoint);
+    return .{ .size = verified.size_bytes, .sha256 = verified.sha256[0..64].* };
+}
+
 fn forgetLegacyNativeProgress(alloc: std.mem.Allocator, io: std.Io, root: []const u8) !void {
     var removed = false;
     for ([_][]const u8{ "progress", "progress.next" }) |name| {
@@ -95,7 +165,7 @@ fn forgetLegacyNativeProgress(alloc: std.mem.Allocator, io: std.Io, root: []cons
 /// Returns an authenticated logical manifest for the logical downloader, or a
 /// physical manifest once its decoder files are durable.
 pub fn step(alloc: std.mem.Allocator, io: std.Io, location: *backups.BackupLocation, source: @import("../metadata/restore_staging.zig").SourceArtifact, scope: staging.Scope, root: []const u8, cancellation: @import("antfly_cancellation").CancellationToken) !?native.LoadedManifest {
-    return stepWithBudget(alloc, io, location, source, scope, root, null, cancellation, chunk_bytes);
+    return stepWithBudget(alloc, io, location, source, null, scope, root, null, cancellation, chunk_bytes);
 }
 
 /// Portable uses the identical durable SHA prefix as native objects, followed
@@ -252,10 +322,12 @@ pub fn bindPortableDecoderRange(alloc: std.mem.Allocator, store: *@import("antfl
     return @import("antfly_local_sources").storage_portable_decoder.bindRange(alloc, store, owner_range);
 }
 
-pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.BackupLocation, source: @import("../metadata/restore_staging.zig").SourceArtifact, scope: staging.Scope, root: []const u8, protection: ?directory_key.Managed, cancellation: @import("antfly_cancellation").CancellationToken, byte_budget: usize) !?native.LoadedManifest {
+pub fn stepWithBudget(alloc: std.mem.Allocator, io: std.Io, location: *backups.BackupLocation, declaration: SourceArtifact, pin: ?*const LocalNativePin, scope: staging.Scope, root: []const u8, protection: ?directory_key.Managed, cancellation: @import("antfly_cancellation").CancellationToken, byte_budget: usize) !?native.LoadedManifest {
     if (byte_budget == 0 or byte_budget > chunk_bytes) return error.InvalidBackupRange;
     try cancellation.check();
-    if (source.native_manifest_size_bytes == 0 or source.native_manifest_sha256.len != 64 or !std.mem.eql(u8, &try source.digest(alloc), &scope.source_descriptor_digest)) return error.RestoreSourceProofMissing;
+    if (!std.mem.eql(u8, &try declaration.digest(alloc), &scope.source_descriptor_digest)) return error.RestoreSourceProofMissing;
+    const source = if (pin) |verified| verified.apply(declaration) else declaration;
+    if (source.native_manifest_size_bytes == 0 or source.native_manifest_sha256.len != 64) return error.RestoreSourceProofMissing;
     try fs.createDirPathPortable(io, root);
     const manifest_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, native.manifest_file_name });
     defer alloc.free(manifest_path);
