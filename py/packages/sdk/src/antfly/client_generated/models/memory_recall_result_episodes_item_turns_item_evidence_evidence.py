@@ -11,6 +11,9 @@ from ..models.memory_recall_result_episodes_item_turns_item_evidence_evidence_vi
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
+    from ..models.memory_recall_result_episodes_item_turns_item_evidence_evidence_metadata_type_0 import (
+        MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceMetadataType0,
+    )
     from ..models.memory_recall_result_episodes_item_turns_item_evidence_evidence_resource_selector_type_0 import (
         MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceResourceSelectorType0,
     )
@@ -44,6 +47,8 @@ class MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidence:
         visibility (MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceVisibility | Unset):  Default:
             MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceVisibility.PRIVATE.
         expires_at (int | None | Unset):
+        metadata (MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceMetadataType0 | None | Unset): Application
+            metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
     """
 
     id: str
@@ -67,8 +72,12 @@ class MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidence:
         MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceVisibility.PRIVATE
     )
     expires_at: int | None | Unset = UNSET
+    metadata: MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceMetadataType0 | None | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
+        from ..models.memory_recall_result_episodes_item_turns_item_evidence_evidence_metadata_type_0 import (
+            MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceMetadataType0,
+        )
         from ..models.memory_recall_result_episodes_item_turns_item_evidence_evidence_resource_selector_type_0 import (
             MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceResourceSelectorType0,
         )
@@ -158,6 +167,14 @@ class MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidence:
         else:
             expires_at = self.expires_at
 
+        metadata: dict[str, Any] | None | Unset
+        if isinstance(self.metadata, Unset):
+            metadata = UNSET
+        elif isinstance(self.metadata, MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceMetadataType0):
+            metadata = self.metadata.to_dict()
+        else:
+            metadata = self.metadata
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -197,11 +214,16 @@ class MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidence:
             field_dict["visibility"] = visibility
         if expires_at is not UNSET:
             field_dict["expires_at"] = expires_at
+        if metadata is not UNSET:
+            field_dict["metadata"] = metadata
 
         return field_dict
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
+        from ..models.memory_recall_result_episodes_item_turns_item_evidence_evidence_metadata_type_0 import (
+            MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceMetadataType0,
+        )
         from ..models.memory_recall_result_episodes_item_turns_item_evidence_evidence_resource_selector_type_0 import (
             MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceResourceSelectorType0,
         )
@@ -343,6 +365,25 @@ class MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidence:
 
         expires_at = _parse_expires_at(d.pop("expires_at", UNSET))
 
+        def _parse_metadata(
+            data: object,
+        ) -> MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceMetadataType0 | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                metadata_type_0 = MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceMetadataType0.from_dict(data)
+
+                return metadata_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceMetadataType0 | None | Unset, data)
+
+        metadata = _parse_metadata(d.pop("metadata", UNSET))
+
         memory_recall_result_episodes_item_turns_item_evidence_evidence = cls(
             id=id,
             source_id=source_id,
@@ -361,6 +402,7 @@ class MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidence:
             managed=managed,
             visibility=visibility,
             expires_at=expires_at,
+            metadata=metadata,
         )
 
         return memory_recall_result_episodes_item_turns_item_evidence_evidence

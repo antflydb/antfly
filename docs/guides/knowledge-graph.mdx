@@ -196,6 +196,13 @@ The example keys entities by name. For names shared by different types, use `"ke
 
 ## Multiple Seeds and Permissions
 
+For all directions (`in`, `out` and `both`), `start.keys` selects documents in
+the queried table. To start from a resolved entity in another table, pass
+`start.identities` with its `table` and `key`. Cross-table results use the
+logical table name, so you can reuse that pair in the next traversal.
+A graph validation error can include the operation name and a JSON pointer
+such as `/graph_queries/neighbors/traverse/fields`.
+
 With `include_paths: true`, traversal keeps a separate visited set for each
 start node. For seeds `a` and `b` on `a -> b -> c`, one request can return both
 `a -> b -> c` and `b -> c`. The first entry in each `path` identifies its root.

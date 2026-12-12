@@ -278,6 +278,26 @@ explicit application/operator calls, and transcript ingestion is never implicit.
 
 Point an agent at `/memory/v1/mcp/agent`. It lists a small toolset: `memory_brief`, `memory_recall`, `memory_observe`, `memory_correct`, `memory_forget`, `memory_outcome`, `memory_get` and `memory_explain`. The tool descriptions say what memory is for rather than prescribing rules. Writes on this endpoint don't need an `idempotency_key`: when one is omitted, Antfly derives it from the tool arguments, so an identical retry replays the first result. Operators and curators use `/memory/v1/mcp`, which lists every action, including proposals, lineage, evaluation, pins and consolidation. The full contract, covering evidence and temporal policy, identity and supersession judging, provenance, and recorded explanations, is in [MEMORY.md](https://github.com/antflydb/antfly/blob/main/zig/MEMORY.md).
 
+## Track sources and indexing
+
+Evidence and assertions each accept an optional `metadata` object, for example
+`{"run":"import-42","score":0.93,"reviewed":true}`. Use strings, numbers or
+booleans and keep each encoded object within 4,096 bytes. Reconciliation
+ignores these fields. Recall returns assertion metadata under
+`memory.assertion.metadata` and metadata for visible citations in
+`evidence_metadata`, keyed by each entry's evidence ID.
+
+After an import, check `state.recall_index` on `GET /memory/v1/spaces/{space}`
+before requesting supersession candidates. Check `ready` even if both queues
+are empty because a backfill may still be running. The service reports
+`pending_items` and `blocked_items` up to 256 each. If `counts_truncated` is
+true, the counts are lower bounds. `last_progress_at` is in Unix milliseconds.
+A null index means indexed retrieval is unavailable.
+
+In Python, `client.memory.wait_for_recall_index("agent", timeout=300)` polls
+inspection until the index is ready. It raises `TimeoutError` with the latest
+progress when the wait expires.
+
 ## Review claims and import history
 
 Use these routes relative to `/memory/v1/spaces/{space}`. Include an `Idempotency-Key` on mutations. If creation returns a retryable 503 while the backing table starts, retry with the original body and key.

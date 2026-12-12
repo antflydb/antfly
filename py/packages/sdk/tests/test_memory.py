@@ -388,3 +388,59 @@ def test_access_usage_statistics_and_review_proposals_share_scope() -> None:
     assert seen[2].url.params["cursor"] == "next"
     assert json.loads(seen[3].content)["cursor"] == "next-review"
     assert json.loads(seen[4].content)["cursor"] == "review"
+
+
+def test_wait_for_recall_index(monkeypatch):
+    client = AntflyClient("http://memory.test")
+    pending = {"ready": False, "pending_items": 1}
+    ready = {"ready": True, "pending_items": 0}
+    states = iter([pending, ready, pending, None])
+
+    def inspect(space, action, **kwargs):
+        assert (space, action) == ("notes", "inspect")
+        assert kwargs["database"] == "team"
+        return {"state": {"recall_index": next(states)}}
+
+    memory = client.memory
+    monkeypatch.setattr(memory, "execute", inspect)
+    monkeypatch.setattr("antfly.memory.time.sleep", lambda _: None)
+    assert memory.wait_for_recall_index("notes", database="team") == ready
+    with pytest.raises(TimeoutError):
+        memory.wait_for_recall_index("notes", database="team", timeout=0)
+    with pytest.raises(RuntimeError):
+        memory.wait_for_recall_index("notes", database="team")
+
+
+def test_wait_for_recall_index_does_not_poll_after_deadline(monkeypatch):
+    memory = AntflyClient("http://memory.test").memory
+    calls = []
+    now = 0.0
+
+    def inspect(*args, **kwargs):
+        calls.append(now)
+        return {"state": {"recall_index": {"ready": len(calls) > 1, "pending_items": 3}}}
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(memory, "execute", inspect)
+    monkeypatch.setattr("antfly.memory.time.monotonic", lambda: now)
+    monkeypatch.setattr("antfly.memory.time.sleep", sleep)
+    with pytest.raises(TimeoutError, match="pending_items"):
+        memory.wait_for_recall_index("notes", timeout=0.25, poll_interval=1)
+    assert calls == [0.0]
+    assert now == 0.25
+
+
+def test_memory_generated_models_preserve_positional_arguments():
+    from antfly.client_generated.models import MemoryAssertion, MemoryAssertionKind, MemoryEvidence
+    from antfly.client_generated.types import UNSET
+
+    evidence = MemoryEvidence("e", "source", "version", "body")
+    assert evidence.source_id == "source"
+    assert evidence.text == "body"
+    assert evidence.metadata is UNSET
+    assertion = MemoryAssertion("a", "s", "p", "v", "statement", [], MemoryAssertionKind.SEMANTIC, "scope")
+    assert assertion.scope == "scope"
+    assert assertion.metadata is UNSET

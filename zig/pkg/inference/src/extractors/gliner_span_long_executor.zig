@@ -72,17 +72,23 @@ pub fn prepare(a: A, tokenizer: Tokenizer, item: *const wire.Item, preprocessing
 fn prepareAttempt(a: A, tokenizer: Tokenizer, item: *const wire.Item, preprocessing: processor.Options, options: executor.Options, body_words: usize) !executor.PreparedItem {
     const selected = item.options.long_document;
     const limits = planningLimits(options);
-    var planned = try document.plan(a, item.text, item.compiled.fingerprint, .{
+    const windows = @min(selected.max_windows, @min(options.max_sequences_per_item, limits.max_windows));
+    var planned = document.plan(a, item.text, item.compiled.fingerprint, .{
         .mode = .windowed,
         .word_splitter = item.options.word_splitter,
         .max_window_body_words = body_words,
         .overlap_words = selected.overlap_words,
-        .max_windows = @min(selected.max_windows, @min(options.max_sequences_per_item, limits.max_windows)),
+        .max_windows = windows,
         .max_document_bytes = limits.max_document_bytes,
         .max_document_words = limits.max_document_words,
         .control = options.control,
         .inference_fingerprint = @splat(0),
-    });
+    }) catch |err| {
+        if (err == error.LongDocumentWindowLimitExceeded) {
+            if (options.failure) |failure| failure.limit = .{ .name = "sequences_per_input", .used = windows +| 1, .allowed = windows, .lower_bound = true };
+        }
+        return err;
+    };
     errdefer planned.deinit();
     const batches = try a.alloc(processor.PreparedBatch, planned.windows.len);
     errdefer a.free(batches);
@@ -96,7 +102,11 @@ fn prepareAttempt(a: A, tokenizer: Tokenizer, item: *const wire.Item, preprocess
         batch.* = try processor.prepareWindow(a, tokenizer, .{ .text = try planned.windowText(window.index), .schema = &item.compiled }, process);
         built += 1;
         total = try std.math.add(usize, total, batch.input_ids.len);
-        if (total > @min(options.max_request_tokens, limits.max_request_tokens)) return error.ExtractionRequestLimitExceeded;
+        const allowed = @min(options.max_request_tokens, limits.max_request_tokens);
+        if (total > allowed) {
+            if (options.failure) |failure| failure.limit = .{ .name = "request_tokens", .used = total, .allowed = allowed, .lower_bound = built < batches.len };
+            return error.ExtractionRequestLimitExceeded;
+        }
     }
     const ranges = try a.alloc(executor.TaskRange, batches.len);
     for (ranges) |*range| range.* = .{ .start = 0, .end = item.compiled.schema.classifications.len };

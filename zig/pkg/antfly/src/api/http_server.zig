@@ -19952,7 +19952,7 @@ pub const ApiHttpServer = struct {
         // Unsupported coordinator modes must be rejected with their precise
         // diagnostic, never fall back to physical execution of logical names.
         if (self.source.vtable.system_catalog != null and query_req.req.graph_queries.len > 0) {
-            query_req.req.graph_table_read_authorizer = .{ .ctx = &graph_binding, .authorize_table = CatalogGraphReadContext.authorize };
+            query_req.req.graph_table_read_authorizer = .{ .ctx = &graph_binding, .authorize_table = CatalogGraphReadContext.authorize, .response_names = &resolver.graph_response_names };
         } else if (authenticated_identity) |*identity| {
             attachGraphTableReadAuthorizer(&query_req.req, identity);
         }
@@ -20021,6 +20021,9 @@ pub const ApiHttpServer = struct {
             const resolved = try self.server.resolveQueryCatalog(self.resolver, self.context, &.{target}, false);
             const table = resolved.tables[0] orelse return .{ .allowed = false };
             if (logical != null and !std.mem.eql(u8, table.name, name)) return error.CatalogGenerationChanged;
+            // Non-default graph qualifiers use the catalog key. A dotted
+            // display name would select a literal table in default.public.
+            try self.resolver.graph_response_names.put(a, table.name, if (target.isDefault()) try a.dupe(u8, target.table) else key);
             const physical = try alloc.dupe(u8, table.name);
             errdefer alloc.free(physical);
             return .{
@@ -27991,6 +27994,7 @@ pub const ApiHttpServer = struct {
         revision: ?u64 = null,
         tables: std.StringHashMapUnmanaged(?system_catalog.ResolvedTable) = .empty,
         logical_names: std.StringHashMapUnmanaged(?[]const u8) = .empty,
+        graph_response_names: std.StringHashMapUnmanaged([]const u8) = .empty,
         definitions: std.StringHashMapUnmanaged(system_catalog.QueryDefinition) = .empty,
     };
 
@@ -28161,6 +28165,9 @@ pub const ApiHttpServer = struct {
                 try a.dupe([]const u8, &.{ key, participant.table })
             else
                 try a.dupe([]const u8, &.{key});
+            if (graph_document != null) if (shared_resolver) |resolver| {
+                try resolver.graph_response_names.put(resolver.arena, try resolver.arena.dupe(u8, resolved.?.name), try resolver.arena.dupe(u8, if (participant.isDefault()) participant.table else key));
+            };
             try graph_bindings.append(a, .{ .names = names, .physical = resolved.?.name });
             if (identity.*) |*value| try projectCatalogIdentity(self.alloc, value, key, resolved.?.name);
         }
@@ -72094,6 +72101,7 @@ test "system catalog graph physical endpoints recheck logical grants and binding
     defer allowed.deinit(a);
     try std.testing.expect(allowed.allowed);
     try std.testing.expectEqualStrings("table:entities", allowed.physical_table_name.?);
+    try std.testing.expectEqualStrings(key, resolver.graph_response_names.get("table:entities").?);
     // A scoped table's basename never inherits its grant in default.public.
     var basename = try ApiHttpServer.CatalogGraphReadContext.authorize(&context, a, "entities");
     defer basename.deinit(a);

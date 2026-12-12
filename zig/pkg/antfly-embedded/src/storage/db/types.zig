@@ -3174,6 +3174,7 @@ pub const GraphTableReadAuthorization = struct {
 pub const GraphTableReadAuthorizer = struct {
     const NativeCallbacks = struct { authorize_table: @FieldType(GraphTableReadAuthorizer, "authorize_table") };
     const NativeBoundary = @import("../named_callback.zig").Boundary(NativeCallbacks);
+    response_names: ?*const std.StringHashMapUnmanaged([]const u8) = null,
     callback_dispatch: @import("../named_callback.zig").Dispatch = NativeBoundary.local_dispatch,
 
     ctx: ?*const anyopaque,

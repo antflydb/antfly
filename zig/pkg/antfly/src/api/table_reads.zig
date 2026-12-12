@@ -5522,7 +5522,6 @@ pub const ProvisionedTableReadSource = struct {
         var timing = RoutedQueryTimer.begin(req.profile);
         defer if (timing) |timer| timer.finish();
         try checkQueryDeadline(req);
-        try distributed_graph.validateIncomingStartIdentities(alloc, self.catalog, table_name, req);
         var routing_session = if (requiresAuthoritativeRoutingSession(req))
             try table_catalog.RoutingSession.init(alloc, self.catalog, queryRoutingDeadline(self.catalog, req))
         else
@@ -8384,7 +8383,6 @@ pub const HostedProvisionedTableReadSource = struct {
         var timing = RoutedQueryTimer.begin(req.profile);
         defer if (timing) |timer| timer.finish();
         try checkQueryDeadline(req);
-        try distributed_graph.validateIncomingStartIdentities(alloc, hosted.catalog, table_name, req);
         var routing_session = if (requiresAuthoritativeRoutingSession(req))
             try table_catalog.RoutingSession.init(alloc, hosted.catalog, queryRoutingDeadline(hosted.catalog, req))
         else

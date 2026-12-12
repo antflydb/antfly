@@ -273,7 +273,45 @@ def check_sync_publication_errors(binary):
                     )
 
 
+def check_discovery_summaries(binary):
+    # A single status cell normally exceeds the agent's 2 KiB cell budget.
+    large = "x" * 4096
+    table = {
+        "name": "docs",
+        "description": large,
+        "shards": {},
+        "indexes": {},
+        "storage_status": {"empty": True},
+    }
+    index = {
+        "config": {"name": "text", "type": "full_text"},
+        "status": {"index_type": "full_text", "error": large},
+        "shard_status": {},
+    }
+    for command, fixture, name in (
+        (["table", "list"], table, "docs"),
+        (["index", "list", "--table", "docs"], index, "text"),
+    ):
+        with server([fixture]) as (url, calls):
+            result, _ = invoke(
+                binary, ["--url", url, "--agent", *command], environment()
+            )
+            require(result.returncode == 0, str(result.stderr))
+            envelope = json.loads(result.stdout)
+            require(envelope["display"]["displayed_rows"] == 1, str(envelope))
+            require(envelope["data"][0]["name"] == name, str(envelope))
+            require(large.encode() not in result.stdout, "discovery leaked full status")
+            full, _ = invoke(
+                binary, ["--agent", *command, "--output", "json"], environment(url)
+            )
+            require(
+                full.returncode == 0 and large.encode() in full.stdout, str(full.stderr)
+            )
+            require(len(calls) == 2, "discovery replayed")
+
+
 def check_review_regressions(binary):
+    check_discovery_summaries(binary)
     # Failures after submission must not acquire certainty from an error name
     # or from a legacy fatal() call. Every direct catalog route uses HTTP facts.
     receipt = "0123456789abcdef0123456789abcdef"

@@ -305,6 +305,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "embedding validation failures share",
             "api http query parsing preserves operational embedding failures",
             "hierarchy validation body survives",
+            "graph validation names the operation",
             "serverless create index normalization resolves and persists",
             "serverless aggregation errors preserve invalid and unsupported classes",
             "serverless public table query adapter preserves structured error content type",
