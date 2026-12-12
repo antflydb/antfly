@@ -48,10 +48,16 @@ pub const Verification = struct {
     xchacha20_poly1305_records: u64,
 };
 
+pub const CipherCounts = struct {
+    aes256_gcm_records: u64 = 0,
+    xchacha20_poly1305_records: u64 = 0,
+};
+
+const Cancellation = @import("antfly_cancellation").CancellationToken;
 const Audit = struct {
-    hash: Sha256 = Sha256.init(.{}),
-    aes: u64 = 0,
-    xchacha: u64 = 0,
+    hash: ?Sha256 = Sha256.init(.{}),
+    counts: CipherCounts = .{},
+    cancellation: Cancellation = .none,
 };
 
 pub fn vectorScope(parent: *const cipher.Protection) cipher.Protection {
@@ -99,7 +105,21 @@ pub fn verifyScoped(a: Allocator, scope: *const cipher.Protection, file: std.Io.
     var audit: Audit = .{};
     const result = try readBacking(a, scope, .{ .file = file }, size, generation, .{ .exact = committed_bytes }, false, magic, &audit);
     defer a.free(result.bytes);
-    return .{ .sha256 = audit.hash.finalResult(), .aes256_gcm_records = audit.aes, .xchacha20_poly1305_records = audit.xchacha };
+    return .{
+        .sha256 = audit.hash.?.finalResult(),
+        .aes256_gcm_records = audit.counts.aes256_gcm_records,
+        .xchacha20_poly1305_records = audit.counts.xchacha20_poly1305_records,
+    };
+}
+
+/// The surrounding backup has already verified the file digest. Authenticate
+/// every frame and enforce the retained commit boundary without hashing twice.
+pub fn inspectScopedCiphers(a: Allocator, scope: *const cipher.Protection, file: std.Io.File, size: u64, generation: u64, committed_bytes: usize, comptime magic: *const [4]u8, cancellation: Cancellation) !CipherCounts {
+    try cancellation.check();
+    var audit: Audit = .{ .hash = null, .cancellation = cancellation };
+    const result = try readBacking(a, scope, .{ .file = file }, size, generation, .{ .exact = committed_bytes }, false, magic, &audit);
+    defer a.free(result.bytes);
+    return audit.counts;
 }
 
 fn readBacking(a: Allocator, scope: *const cipher.Protection, source: Backing, file_size: u64, generation: u64, mode: ReadMode, collect: bool, comptime magic: *const [4]u8, audit: ?*Audit) !ReadResult {
@@ -118,6 +138,7 @@ fn readBacking(a: Allocator, scope: *const cipher.Protection, source: Backing, f
     var logical: usize = 0;
     var physical: u64 = 0;
     while (physical < file_size and (mode == .recover or logical < limit)) {
+        if (audit) |report| try report.cancellation.check();
         const n: usize = @intCast(@min(cipher.header_len, file_size - physical));
         try source.readAt(scope.io, buffer[0..n], physical);
         const prefix = @min(n, magic.len);
@@ -132,11 +153,13 @@ fn readBacking(a: Allocator, scope: *const cipher.Protection, source: Backing, f
         used = @max(used, size);
         const tail = buffer[cipher.header_len..size];
         try source.readAt(scope.io, tail, physical + cipher.header_len);
-        if (audit) |report| report.hash.update(buffer[0..size]);
+        if (audit) |report| {
+            if (report.hash) |*hash| hash.update(buffer[0..size]);
+        }
         const frame = (try header.openBody(buffer[0..size])) orelse return error.EndOfStream;
         if (audit) |report| switch (header.suite()) {
-            .aes256_gcm => report.aes += 1,
-            .xchacha20_poly1305 => report.xchacha += 1,
+            .aes256_gcm => report.counts.aes256_gcm_records += 1,
+            .xchacha20_poly1305 => report.counts.xchacha20_poly1305_records += 1,
         };
         if (collect) try payload.appendSlice(a, frame.payload);
         logical += header.len;

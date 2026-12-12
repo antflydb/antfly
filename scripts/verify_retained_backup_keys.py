@@ -1622,9 +1622,9 @@ def verify_native_primary_archive(copy, args, source, verified_sources):
                     ciphers.add(suite)
             if "projection_ciphers" in primary:
                 projection = primary["projection_ciphers"]
-                if (
-                    not isinstance(projection, dict)
-                    or projection.keys() != PROJECTION_CIPHERS.keys()
+                if not isinstance(projection, dict) or projection.keys() not in (
+                    PROJECTION_CIPHERS.keys(),
+                    PROJECTION_CIPHERS.keys() | {"wal_extents", "wal_ciphers"},
                 ):
                     complete = False
                     continue
@@ -1634,6 +1634,29 @@ def verify_native_primary_archive(copy, args, source, verified_sources):
                         complete = False
                     elif count:
                         ciphers.add(suite)
+                if "wal_ciphers" in projection:
+                    extents, records = (
+                        projection["wal_extents"],
+                        projection["wal_ciphers"],
+                    )
+                    if (
+                        type(extents) is not int
+                        or extents < 0
+                        or not isinstance(records, dict)
+                        or records.keys() != WAL_CIPHERS.keys()
+                    ):
+                        complete = False
+                        continue
+                    for field, suite in WAL_CIPHERS.items():
+                        count = records[field]
+                        if (
+                            type(count) is not int
+                            or count < 0
+                            or (count and not extents)
+                        ):
+                            complete = False
+                        elif count:
+                            ciphers.add(suite)
         cipher_coverage = {
             "cipher_scope_complete": complete,
             "native_unclassified_artifacts": unclassified,

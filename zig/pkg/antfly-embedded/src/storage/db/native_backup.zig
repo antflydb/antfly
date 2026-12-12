@@ -1353,13 +1353,30 @@ fn findProjectionIndex(projections: []const Projection, name: []const u8) ?usize
     return null;
 }
 
+const WalFrames = @import("../protected_vector_wal.zig");
+
 pub const ProjectionCiphers = struct {
     aes256_gcm_artifacts: u64 = 0,
     chacha20_poly1305_artifacts: u64 = 0,
     xchacha20_poly1305_artifacts: u64 = 0,
+    wal_extents: u64 = 0,
+    wal_ciphers: WalFrames.CipherCounts = .{},
 
     pub fn total(self: ProjectionCiphers) u64 {
-        return self.aes256_gcm_artifacts + self.chacha20_poly1305_artifacts + self.xchacha20_poly1305_artifacts;
+        return self.aes256_gcm_artifacts + self.chacha20_poly1305_artifacts + self.xchacha20_poly1305_artifacts + self.wal_extents;
+    }
+
+    fn addControl(self: *ProjectionCiphers, control: WalFrames.VerifiedControl) void {
+        switch (control.suite) {
+            .aes256_gcm => self.aes256_gcm_artifacts += 1,
+            .xchacha20_poly1305 => self.xchacha20_poly1305_artifacts += 1,
+        }
+    }
+
+    fn addWal(self: *ProjectionCiphers, counts: WalFrames.CipherCounts) void {
+        self.wal_extents += 1;
+        self.wal_ciphers.aes256_gcm_records += counts.aes256_gcm_records;
+        self.wal_ciphers.xchacha20_poly1305_records += counts.xchacha20_poly1305_records;
     }
 
     fn addRun(self: *ProjectionCiphers, suite: @import("../lsm_backend/run_cipher.zig").Suite) void {
@@ -1443,6 +1460,89 @@ fn inspectVectorBlock(io: Io, root: std.Io.Dir, artifact: Artifact, parent: *con
     return try inspectArtifactRun(io, root, artifact, key, generation);
 }
 
+const ArchivedWalAudit = struct {
+    alloc: Allocator,
+    io: Io,
+    root: std.Io.Dir,
+    snapshot: *const Manifest,
+    cancellation: CancellationToken,
+    result: *ProjectionCiphers,
+
+    fn readControl(self: ArchivedWalAudit, artifact: Artifact, max_plain_bytes: usize) ![]u8 {
+        if (artifact.size_bytes > max_plain_bytes + WalFrames.manifest_overhead) return error.InvalidNativeBackupManifest;
+        const file = try self.root.openFile(self.io, artifact.path, .{ .follow_symlinks = false, .allow_directory = false });
+        defer file.close(self.io);
+        const stat = try file.stat(self.io);
+        if (stat.kind != .file or stat.size != artifact.size_bytes) return error.BackupArtifactIntegrityMismatch;
+        const bytes = try self.alloc.alloc(u8, @intCast(stat.size));
+        errdefer self.alloc.free(bytes);
+        if (try file.readPositionalAll(self.io, bytes, 0) != bytes.len) return error.SourceFileChanged;
+        return bytes;
+    }
+
+    fn verifyExtent(self: ArchivedWalAudit, directory: []const u8, scope: *const DirectoryProtection, generation: u64, bytes: u64, comptime suffix: []const u8, comptime magic: *const [4]u8) !void {
+        const path = try std.fmt.allocPrint(self.alloc, "{s}/wal-{d}" ++ suffix, .{ directory, generation });
+        defer self.alloc.free(path);
+        const artifact = findArtifact(self.snapshot, path) orelse {
+            if (bytes == 0) return;
+            return error.BackupArtifactMissing;
+        };
+        const file = try self.root.openFile(self.io, path, .{ .follow_symlinks = false, .allow_directory = false });
+        defer file.close(self.io);
+        const stat = try file.stat(self.io);
+        if (stat.kind != .file or stat.size != artifact.size_bytes) return error.BackupArtifactIntegrityMismatch;
+        const committed = std.math.cast(usize, bytes) orelse return error.BackupInputLimitExceeded;
+        self.result.addWal(try WalFrames.inspectScopedCiphers(
+            self.alloc,
+            scope,
+            file,
+            stat.size,
+            generation,
+            committed,
+            magic,
+            self.cancellation,
+        ));
+    }
+
+    fn verifyVector(self: ArchivedWalAudit, artifact: Artifact, owner: *const DirectoryProtection) !void {
+        const bytes = try self.readControl(artifact, WalFrames.max_vector_manifest_bytes);
+        defer self.alloc.free(bytes);
+        defer std.crypto.secureZero(u8, bytes);
+        const control = try WalFrames.inspectManifest(owner, bytes);
+        var decoded = try @import("antfly_vectorindex").vector_block_manifest.decodeAlloc(self.alloc, control.payload);
+        defer decoded.deinit(self.alloc);
+        const manifest = &decoded.manifest;
+        const directory = std.fs.path.dirnamePosix(artifact.path) orelse return error.InvalidNativeBackupManifest;
+        var wal = WalFrames.vectorScope(owner);
+        defer wal.deinit();
+        for (manifest.sealed_wals.slice()) |extent| {
+            try self.verifyExtent(directory, &wal, extent.generation, extent.committed_bytes, ".afvw", WalFrames.frame_magic);
+        }
+        const active = manifest.wal_committed_bytes - try manifest.sealed_wals.bytes();
+        try self.verifyExtent(directory, &wal, manifest.wal_generation, active, ".afvw", WalFrames.frame_magic);
+        self.result.addControl(control);
+    }
+
+    fn verifyPosting(self: ArchivedWalAudit, artifact: Artifact, wal: *const DirectoryProtection) !void {
+        const Checkpoint = @import("antfly_vectorindex").posting_wal.Checkpoint;
+        const bytes = try self.readControl(artifact, Checkpoint.encoded_len);
+        defer self.alloc.free(bytes);
+        defer std.crypto.secureZero(u8, bytes);
+        var key = WalFrames.postingControlScope(wal);
+        defer key.deinit();
+        const control = try WalFrames.inspectControl(&key, bytes, WalFrames.posting_manifest_magic);
+        const checkpoint = try Checkpoint.decode(control.payload);
+        if (checkpoint.wal_generation == 0) return error.InvalidNativeBackupManifest;
+        const directory = std.fs.path.dirnamePosix(artifact.path) orelse return error.InvalidNativeBackupManifest;
+        for (checkpoint.sealed_wals[0..checkpoint.sealed_wal_count]) |extent| {
+            try self.verifyExtent(directory, wal, extent.generation, extent.committed_bytes, ".afpw", WalFrames.posting_frame_magic);
+        }
+        const active = checkpoint.wal_committed_bytes - checkpoint.sealedWalBytes();
+        try self.verifyExtent(directory, wal, checkpoint.wal_generation, active, ".afpw", WalFrames.posting_frame_magic);
+        self.result.addControl(control);
+    }
+};
+
 /// The caller has verified the shard tree against the bundled table manifest.
 /// Use enrolled, per-index scopes to identify the actual archived cipher;
 /// unsupported formats stay outside the classified artifact count.
@@ -1450,8 +1550,30 @@ pub fn inspectMountedProjectionCiphers(alloc: Allocator, io: Io, root: []const u
     const directory = try std.Io.Dir.cwd().openDir(io, root, .{ .follow_symlinks = false });
     defer directory.close(io);
     var result: ProjectionCiphers = .{};
+    const wal_audit: ArchivedWalAudit = .{
+        .alloc = alloc,
+        .io = io,
+        .root = directory,
+        .snapshot = snapshot,
+        .cancellation = cancellation,
+        .result = &result,
+    };
     for (snapshot.artifacts) |artifact| {
         try ensureActive(cancellation);
+        if (artifact.role == .shared_acceleration and parent.index_format.includes(.vector_wal) and
+            std.mem.eql(u8, artifact.path, "indexes/vector-blocks/CURRENT"))
+        {
+            try wal_audit.verifyVector(artifact, parent);
+            continue;
+        }
+        if (artifact.role == .primary and std.mem.eql(u8, artifact.path, "source-vectors/CURRENT")) {
+            if (parent.deriveSourceVectors()) |derived| {
+                var scope = derived;
+                defer scope.deinit();
+                try wal_audit.verifyVector(artifact, &scope);
+            }
+            continue;
+        }
         if (artifact.role == .shared_acceleration and parent.index_format.includes(.vector_blocks)) {
             if (try inspectVectorBlock(io, directory, artifact, parent, "indexes/vector-blocks/block-")) |suite| result.addRun(suite);
             continue;
@@ -1492,6 +1614,14 @@ pub fn inspectMountedProjectionCiphers(alloc: Allocator, io: Io, root: []const u
             defer key.deinit();
             result.addRun(try inspectArtifactRun(io, directory, artifact, &key, id));
         } else if (std.mem.eql(u8, path.projection.kind, "dense_vector")) {
+            if (std.mem.eql(u8, path.rest, "posting-segments/CURRENT")) {
+                if (@import("../protected_posting_segment.zig").Scope.init(parent, index_name).walOwner()) |derived| {
+                    var scope = derived;
+                    defer scope.deinit();
+                    try wal_audit.verifyPosting(artifact, &scope);
+                }
+                continue;
+            }
             if (std.mem.eql(u8, path.rest, @import("../leann_store.zig").file_name) and parent.index_format.includes(.leann)) {
                 var key = @import("../leann_store.zig").directoryGraphProtection(parent, io, index_name);
                 defer key.deinit();
@@ -1558,6 +1688,10 @@ fn validateCompleteInventory(
 }
 
 fn manifestContainsArtifact(manifest: *const Manifest, path: []const u8) bool {
+    return findArtifact(manifest, path) != null;
+}
+
+fn findArtifact(manifest: *const Manifest, path: []const u8) ?Artifact {
     var low: usize = 0;
     var high = manifest.artifacts.len;
     while (low < high) {
@@ -1565,10 +1699,10 @@ fn manifestContainsArtifact(manifest: *const Manifest, path: []const u8) bool {
         switch (std.mem.order(u8, manifest.artifacts[mid].path, path)) {
             .lt => low = mid + 1,
             .gt => high = mid,
-            .eq => return true,
+            .eq => return manifest.artifacts[mid],
         }
     }
-    return false;
+    return null;
 }
 
 fn validateRelativePath(path: []const u8) !void {
@@ -2337,4 +2471,127 @@ test "native generated pin cleanup removes hardlinks despite pending cancellatio
     const original = try readFileAlloc(alloc, io, source, 64);
     defer alloc.free(original);
     try std.testing.expectEqualStrings("immutable", original);
+}
+
+test "backup preflight authenticates archived vector and posting WAL commit boundaries" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const wal_cipher = @import("../lsm_backend/wal_cipher.zig");
+    const vectorindex = @import("antfly_vectorindex");
+    const Fixture = struct {
+        fn write(dir: std.Io.Dir, path: []const u8, bytes: []const u8, role: ArtifactRole, projection: []const u8) !Artifact {
+            try dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+            return .{ .path = path, .role = role, .size_bytes = bytes.len, .sha256 = "", .projection_name = projection };
+        }
+
+        fn frame(scope: *const DirectoryProtection, generation: u64, offset: u64, comptime magic: *const [4]u8) ![wal_cipher.overhead + 3]u8 {
+            var encoded: [wal_cipher.overhead + 3]u8 = @splat(0);
+            encoded[wal_cipher.header_len..][0..3].* = "row".*;
+            try wal_cipher.seal(scope, .{ .lane = .main, .segment = generation, .offset = offset }, std.mem.readInt(u32, magic, .little), offset, &encoded);
+            return encoded;
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    for ([_][]const u8{ "indexes/hbc/posting-segments", "indexes/vector-blocks", "source-vectors" }) |dir| {
+        try tmp.dir.createDirPath(io, dir);
+    }
+    var parent = DirectoryProtection.initForDirectory(io, &@as([32]u8, @splat(8)), @splat(4));
+    defer parent.deinit();
+    parent.index_format = .source_vectors;
+    parent.setWriteSuite(.aes256_gcm);
+    var source = parent.deriveSourceVectors().?;
+    defer source.deinit();
+    var posting = @import("../protected_posting_segment.zig").Scope.init(&parent, "hbc").walOwner().?;
+    defer posting.deinit();
+    var posting_control_key = WalFrames.postingControlScope(&posting);
+    defer posting_control_key.deinit();
+
+    var manifest: vectorindex.vector_block_manifest.Manifest = .{
+        .base_generation = 1,
+        .latest_generation = 1,
+        .wal_generation = 2,
+        .wal_committed_bytes = 6,
+        .covered_source_sequence = 7,
+        .shard_count = 1,
+        .segments = &.{},
+        .score_precision = .authoritative_float32,
+    };
+    manifest.sealed_wals.count = 1;
+    manifest.sealed_wals.items[0] = .{ .generation = 1, .committed_bytes = 3, .covered_source_sequence = 6, .last_batch = 1, .min_mutation_sequence = 1 };
+    const vector_plain = try manifest.encodeAlloc(a);
+    defer a.free(vector_plain);
+    const vector_control = try WalFrames.sealManifest(a, &parent, vector_plain);
+    defer a.free(vector_control);
+    const source_control = try WalFrames.sealManifest(a, &source, vector_plain);
+    defer a.free(source_control);
+    const posting_checkpoint: vectorindex.posting_wal.Checkpoint = .{
+        .segment_generation = 1,
+        .segment_checksum = 0x12345678,
+        .wal_generation = 2,
+        .wal_committed_bytes = 6,
+        .covered_source_sequence = 7,
+    };
+    const posting_control = try WalFrames.sealControl(a, &posting_control_key, &posting_checkpoint.encode(), WalFrames.posting_manifest_magic);
+    defer a.free(posting_control);
+
+    var exact_wal = WalFrames.vectorScope(&parent);
+    defer exact_wal.deinit();
+    var source_wal = WalFrames.vectorScope(&source);
+    defer source_wal.deinit();
+    const sealed_exact = try Fixture.frame(&exact_wal, 1, 0, WalFrames.frame_magic);
+    const sealed_source = try Fixture.frame(&source_wal, 1, 0, WalFrames.frame_magic);
+    const active_source = try Fixture.frame(&source_wal, 2, 0, WalFrames.frame_magic);
+    exact_wal.setWriteSuite(.xchacha20_poly1305);
+    const active_exact = try Fixture.frame(&exact_wal, 2, 0, WalFrames.frame_magic);
+    const posting_first = try Fixture.frame(&posting, 2, 0, WalFrames.posting_frame_magic);
+    posting.setWriteSuite(.xchacha20_poly1305);
+    const posting_last = try Fixture.frame(&posting, 2, 3, WalFrames.posting_frame_magic);
+    const mixed_posting = posting_first ++ posting_last;
+
+    var artifacts = [_]Artifact{
+        try Fixture.write(tmp.dir, "indexes/hbc/posting-segments/CURRENT", posting_control, .projection, "hbc"),
+        try Fixture.write(tmp.dir, "indexes/hbc/posting-segments/wal-2.afpw", &mixed_posting, .projection, "hbc"),
+        try Fixture.write(tmp.dir, "indexes/hbc/posting-segments/wal-3.afpw", "unreferenced", .projection, "hbc"),
+        try Fixture.write(tmp.dir, "indexes/vector-blocks/CURRENT", vector_control, .shared_acceleration, ""),
+        try Fixture.write(tmp.dir, "indexes/vector-blocks/wal-1.afvw", &sealed_exact, .shared_acceleration, ""),
+        try Fixture.write(tmp.dir, "indexes/vector-blocks/wal-2.afvw", &active_exact, .shared_acceleration, ""),
+        try Fixture.write(tmp.dir, "source-vectors/CURRENT", source_control, .primary, ""),
+        try Fixture.write(tmp.dir, "source-vectors/wal-1.afvw", &sealed_source, .primary, ""),
+        try Fixture.write(tmp.dir, "source-vectors/wal-2.afvw", &active_source, .primary, ""),
+    };
+    const snapshot: Manifest = .{
+        .format_version = format_version,
+        .capture_target_sequence = 7,
+        .artifacts = &artifacts,
+        .primary = .{ .source_backend = "lsm", .artifact_format = "antfly-lsm-checkpoint", .artifact_version = 6 },
+        .projections = &.{.{
+            .name = "hbc",
+            .kind = "dense_vector",
+            .config_hash = 1,
+            .coverage_generation = 1,
+            .checkpoint_generation = 1,
+            .applied_sequence = 7,
+            .target_sequence = 7,
+            .artifact_format = "antfly-managed-index-tree",
+            .artifact_version = 1,
+            .backend_id = "hbc",
+            .codec_version = 1,
+            .artifact_state = .complete,
+            .repair_reason = "",
+        }},
+    };
+    const result = try inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none);
+    try std.testing.expectEqual(@as(u64, 3), result.aes256_gcm_artifacts);
+    try std.testing.expectEqual(@as(u64, 5), result.wal_extents);
+    try std.testing.expectEqual(@as(u64, 4), result.wal_ciphers.aes256_gcm_records);
+    try std.testing.expectEqual(@as(u64, 2), result.wal_ciphers.xchacha20_poly1305_records);
+    try std.testing.expectEqual(@as(u64, 8), result.total());
+
+    // The archive can authenticate a larger file than its CURRENT authorizes.
+    artifacts[1] = try Fixture.write(tmp.dir, artifacts[1].path, &(mixed_posting ++ posting_last), .projection, "hbc");
+    try std.testing.expectError(error.InvalidVectorWalExtent, inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none));
 }

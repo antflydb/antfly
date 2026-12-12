@@ -3802,9 +3802,13 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         + len(list((captured_text / directory / "runs").glob("*.tbl")))
                         for directory in ("index", "wal")
                     )
-                    assert sum(primary["projection_ciphers"].values()) == (
-                        len(segments) + catalog_files
-                    ), inspection
+                    projection_cipher_counts = primary["projection_ciphers"]
+                    assert sum(
+                        count
+                        for field, count in projection_cipher_counts.items()
+                        if field.endswith("_artifacts")
+                    ) == (len(segments) + catalog_files), inspection
+                    assert projection_cipher_counts["wal_extents"] == 0, inspection
 
                 inventory = cluster.root / "native-primary-retention.json"
                 inventory.write_text(

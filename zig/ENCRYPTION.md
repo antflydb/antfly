@@ -5919,7 +5919,10 @@ primary with its mounted recovery keyring. A retained native AFE audit
 authenticates the archive digest and checks both its outer wrapping key
 and its protected primary envelopes in one inspection. Cipher retirement
 uses the authenticated formats of each captured primary manifest and run
-and of the classified index artifacts. A native bundle with unclassified
+and of the classified index artifacts. Exact-vector, source-vector, and
+posting WAL auditing binds records to the generation and commit boundary
+from the retained authenticated `CURRENT` file. It reports mixed cipher
+records in one extent and leaves unreferenced files unclassified. A native bundle with unclassified
 files can still prove a known dependency. A scan with no matches leaves
 the copy unverified while those files remain unclassified.
 [Native primary retirement evidence](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)

@@ -133,9 +133,13 @@ envelope and manifest ciphers, the number of runs per cipher, and
 `projection_ciphers` counts for classified artifacts. Coverage includes
 enrolled text catalog and WAL checkpoints, text segments, sparse and
 dense compatibility LSM checkpoints, LEANN graphs, posting segments,
-and exact and source vector blocks. Antfly verifies the shard tree against
-the table bundle, then authenticates the file formats under their mounted
-directory and index scopes. For AFE input it also
+and exact and source vector blocks. It also authenticates the captured
+`CURRENT` controls for exact vectors, source vectors, and posting segments,
+then checks each active or sealed WAL extent through its recorded commit
+boundary. The report counts each extent once and lists its authenticated
+record formats under `projection_ciphers.wal_ciphers`. Antfly verifies the
+shard tree against the table bundle and authenticates file formats under
+their mounted directory and index scopes. For AFE input it also
 reports `source.archive_protection`, including the wrapping key, archive
 cipher, stream ID, and SHA-256 and size of the exact ciphertext. The existing
 `source.sha256` still identifies the inner source. Incomplete scans return
@@ -220,7 +224,8 @@ layer returns exit 1. An incomplete scan or mismatched digest returns exit 2.
 This entry covers wrapping keys for the archive and native primaries.
 For `--retiring-archive-cipher`, the audit also checks the archive payload,
 primary envelopes, each primary manifest and run, and the classified
-projection and vector artifacts. A listed cipher found in any of those
+projection and vector artifacts, including committed WAL records named
+by authenticated controls. A listed cipher found in any of those
 components blocks retirement even when other artifacts remain unclassified. If the checked
 components use none of the listed ciphers and some artifacts remain
 unclassified, the copy is unverified. The report includes

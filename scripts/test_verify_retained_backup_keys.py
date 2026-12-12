@@ -2653,6 +2653,8 @@ def test_ordinary_raft_retirement_checks_wal_apply_and_snapshots(
         ("incomplete_scan", 2, "unverified", "incomplete_scan"),
         ("cipher_run", 1, "uses_retiring_archive_cipher", None),
         ("cipher_projection", 1, "uses_retiring_archive_cipher", None),
+        ("cipher_wal", 1, "uses_retiring_archive_cipher", None),
+        ("cipher_invalid_wal", 2, "unverified", "archive_cipher_unverified"),
         ("cipher_invalid_projection", 2, "unverified", "archive_cipher_unverified"),
         ("cipher_complete", 0, "verified_other_key", None),
         ("cipher_unclassified", 2, "unverified", "archive_cipher_unverified"),
@@ -2727,6 +2729,11 @@ def test_native_primary_archive_checks_inner_keys(
             if receipt_change != "cipher_missing_run"
             else None,
         }
+        if receipt_change in ("cipher_wal", "cipher_invalid_wal"):
+            protection["projection_ciphers"].update(
+                wal_extents=int(receipt_change == "cipher_wal"),
+                wal_ciphers={"aes256_gcm_records": 1, "xchacha20_poly1305_records": 1},
+            )
         return {
             "completeness": {"scan_complete": receipt_change != "incomplete_scan"},
             "source": {
@@ -2782,7 +2789,12 @@ def test_native_primary_archive_checks_inner_keys(
         else "inner-old",
     ]
     if cipher_audit:
-        flags.extend(("--retiring-archive-cipher", "chacha20-poly1305"))
+        target = (
+            "xchacha20-poly1305"
+            if receipt_change in ("cipher_wal", "cipher_invalid_wal")
+            else "chacha20-poly1305"
+        )
+        flags.extend(("--retiring-archive-cipher", target))
     assert retention.main(flags) == exit_code
     (copy,) = json.loads(capsys.readouterr().out)["copies"]
     assert copy["status"] == status
@@ -2790,11 +2802,11 @@ def test_native_primary_archive_checks_inner_keys(
     assert len(calls) == 1
     if cipher_audit:
         assert copy["cipher_scope_complete"] is (
-            receipt_change in ("cipher_complete", "cipher_projection")
+            receipt_change in ("cipher_complete", "cipher_projection", "cipher_wal")
         )
         assert copy["matched_archive_ciphers"] == (
-            ["chacha20-poly1305"]
-            if receipt_change in ("cipher_run", "cipher_projection")
+            [target]
+            if receipt_change in ("cipher_run", "cipher_projection", "cipher_wal")
             else []
         )
     if status == "requires_key":
