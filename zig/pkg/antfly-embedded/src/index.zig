@@ -110,8 +110,11 @@ pub const SegmentData = union(enum) {
                     try segment_mod.SegmentReader.initMapped(allocator, self.bytes())
                 else
                     try segment_mod.SegmentReader.init(allocator, self.bytes());
-                if (builtin.is_test and builtin.os.tag == .linux)
-                    reader.benchmark_mapped_crc = @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_TEXT_CRC_HINTS");
+                if (builtin.os.tag == .linux) {
+                    const env = @import("antfly_platform").env;
+                    reader.mapped_crc_hints = env.getenvBool("ANTFLY_EXPERIMENT_MAPPED_TEXT_CRC") or
+                        (builtin.is_test and env.getenvBool("ANTFLY_BENCH_TEXT_CRC_HINTS"));
+                }
                 break :blk reader;
             },
             else => segment_mod.SegmentReader.init(allocator, self.bytes()),
