@@ -7331,7 +7331,10 @@ pub const AntflyApiHandler = struct {
             return ctx.text("not found");
         };
         self.api_server.bindCatalogTransaction(alloc, operationContext(ctx, authenticated_identity), commit_req, &authenticated_identity) catch |err| return textResponse(ctx, system_catalog.httpStatus(err), @errorName(err));
-        if (!(try self.api_server.transactionRequestAuthorized(authenticated_identity, commit_req.*))) {
+        const inspection_context = operationContext(ctx, authenticated_identity);
+        const authorized = self.api_server.transactionRequestAuthorizedControlled(authenticated_identity, commit_req.*, inspection_context) catch |err|
+            return self.transactionPreparationError(ctx, err);
+        if (!authorized) {
             _ = ctx.status(403);
             return ctx.text("forbidden");
         }
@@ -7354,9 +7357,11 @@ pub const AntflyApiHandler = struct {
             error.ResourceTemporarilyUnavailable, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired => return textResponse(ctx, 503, "catalog validation unavailable"),
             error.CatalogRoutingSnapshotTimeout, error.Timeout, error.DeadlineExceeded => return textResponse(ctx, 504, "request deadline exceeded"),
             error.Canceled, error.Cancelled => return textResponse(ctx, 408, "request canceled"),
-            else => return err,
+            else => return self.transactionPreparationError(ctx, err),
         };
-        if (try self.api_server.validateCommitReadSet(commit_req.*)) |conflict| {
+        const read_conflict = self.api_server.validateCommitReadSetControlled(commit_req.*, inspection_context) catch |err|
+            return self.transactionPreparationError(ctx, err);
+        if (read_conflict) |conflict| {
             var arena_impl = std.heap.ArenaAllocator.init(ctx.allocator);
             defer arena_impl.deinit();
             const response = try transactions_api.buildCommitResponse(
@@ -7998,6 +8003,7 @@ pub const AntflyApiHandler = struct {
         return switch (err) {
             error.SessionWriteOutcomeUnknown => textResponse(ctx, 503, "transaction outcome is unknown; reconcile this transaction id before retrying"),
             error.DeadlineExceeded, error.PreDecisionDeadlineExceeded => textResponse(ctx, 504, "transaction preparation deadline exceeded before commit"),
+            error.Canceled, error.Cancelled => textResponse(ctx, 408, "request canceled"),
             error.Forbidden, error.RowPolicyDenied, error.RowPolicyAuthenticationRequired => textResponse(ctx, 403, "forbidden"),
             error.TransactionTooLarge, error.SessionRecordTooLarge => textResponse(ctx, 413, "transaction exceeds preparation capacity"),
             error.ForeignKeyParentMissing,
@@ -8039,6 +8045,8 @@ pub const AntflyApiHandler = struct {
             error.ReadIndexUnavailable,
             error.StorageReadTemporarilyUnavailable,
             error.GenerationTransitionActive,
+            error.TopologyChanged,
+            error.ReadUnavailable,
             error.ConcurrencyUnavailable,
             error.NotLeader,
             error.LeaderUnavailable,
@@ -15659,16 +15667,18 @@ test "internal routed batch preserves typed validation across the HTTP forwardin
 test "public transaction preparation generation transition is retryable without outcome claims" {
     var request = try httpx.Request.init(std.testing.allocator, .POST, "http://127.0.0.1/transactions/commit");
     defer request.deinit();
-    var ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &request);
-    defer ctx.deinit();
     var handler: AntflyApiHandler = .{ .api_server = undefined };
-    var response = try handler.transactionPreparationError(&ctx, error.GenerationTransitionActive);
-    defer response.deinit();
-    try std.testing.expectEqual(@as(u16, 503), response.status.code);
-    try std.testing.expectEqualStrings("1", response.headers.get("Retry-After").?);
-    try std.testing.expectEqualStrings("transaction preparation temporarily unavailable", response.body.?);
-    try std.testing.expect(response.headers.get(distributed_txn_contract.pre_decision_outcome_header) == null);
-    try std.testing.expect(std.mem.indexOf(u8, response.body.?, "aborted") == null);
+    for ([_]anyerror{ error.GenerationTransitionActive, error.TopologyChanged, error.ReadUnavailable }) |failure| {
+        var ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.transactionPreparationError(&ctx, failure);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 503), response.status.code);
+        try std.testing.expectEqualStrings("1", response.headers.get("Retry-After").?);
+        try std.testing.expectEqualStrings("transaction preparation temporarily unavailable", response.body.?);
+        try std.testing.expect(response.headers.get(distributed_txn_contract.pre_decision_outcome_header) == null);
+        try std.testing.expect(std.mem.indexOf(u8, response.body.?, "aborted") == null);
+    }
 }
 
 test "internal transaction HTTP size rejection is actionable without claiming not proposed" {

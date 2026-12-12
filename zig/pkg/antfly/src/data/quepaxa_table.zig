@@ -541,7 +541,9 @@ pub const TableHost = struct {
     /// Submit an identified document batch through the mounted shard's normal
     /// admission. Callers scope the identity to their authenticated request.
     pub fn batchIdentified(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, id: u128) !void {
-        const entry = (try self.acquire(fence.route.group_id)) orelse return error.TableNotMounted;
+        // A retained voter can briefly have no mount during a cutover. No
+        // proposal was dispatched, so return the stable retryable error.
+        const entry = (try self.acquire(fence.route.group_id)) orelse return error.StorageReadTemporarilyUnavailable;
         defer self.release(entry);
         entry.identified_batch(entry.writes.ptr, a, fence, table, req, cancellation, id) catch |err| return switch (err) {
             error.UnsupportedTableCommand, error.UnsupportedRaftBatchProtocolVersion, error.UnsupportedWriteGuarantee => error.IdentifiedBatchUnsupported,
@@ -710,7 +712,10 @@ pub const TableHost = struct {
         try cancellation.check();
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.PreDispatchDecisionAdmissionUnavailable;
         defer self.release(entry);
-        try entry.writes.batchGroupRoutedWithCancellation(a, fence, table, req, cancellation);
+        entry.writes.batchGroupRoutedWithCancellation(a, fence, table, req, cancellation) catch |err| return switch (err) {
+            error.ConfigurationSealed => error.TopologyChanged,
+            else => err,
+        };
     }
 };
 

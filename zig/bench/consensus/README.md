@@ -672,12 +672,26 @@ endpoints with the former owner still offline. The test then verifies
 the original receipt and a fresh write on a cold data quorum.
 
 Use `--automatic-voter-replacement` to start metadata with
-`"repair_placements": true`. The fixture stops a data voter and records
-its drain using the shared node shutdown endpoint. The metadata work
-owner selects and reserves a successor at the catalog cut used for
-planning, then completes the cutover. The fixture sends no reserve,
-seal, stage, or activate requests and verifies the original receipt
-and a fresh write on a cold data quorum.
+`"repair_placements": true`. The fixture requests a drain through the
+shared node shutdown endpoint while the voter is serving. Four public
+clients send identified increments and read the resulting counters
+strongly from another voter during the drain. Each client must complete an
+update and strong read after activation. The fixture checks that the old
+placement cannot claim work, finalizes removal only after the drain is
+complete, and verifies the exact counter totals on both cold survivors.
+
+Use `--cross-shard-voter-replacement` to exercise the same drain on two
+shards. Each public transaction reads versions from both tables and writes a
+unique pair of documents. The fixture requires committed requests during
+the drain and a committed request after both shards activate their new
+rosters. It reconciles ambiguous responses through strong reads on both
+cold survivors and checks that every pair is either fully present or
+fully absent.
+
+Three runs with stripped production binaries on December 11, 2026 verified
+183 acknowledged commits and three explicit aborts across both shards. The
+cold survivors agreed on both rows for each of the 84 requests whose outcome
+was unconfirmed in the client response.
 
 Use `--outage-voter-replacement` to exercise
 `"repair_failed_stores": true`. The fixture kills a voter without

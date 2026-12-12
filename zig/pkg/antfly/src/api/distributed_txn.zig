@@ -3000,7 +3000,7 @@ fn executeMultiTableCommitOnce(
             if (err == error.TopologyChanged and rejected_table.len != 0 and (!options.retain_terminal or options.fresh_retained_id))
                 return .{ .conflict = .{ .table_name = rejected_table, .key = "", .message = "topology changed", .phase = .begin, .retryable = true } };
             if ((!options.retain_terminal or options.fresh_retained_id) and err == error.CatalogGenerationChanged) return error.PreDispatchCatalogGenerationChanged;
-            if (err == error.CatalogRouteFenceUnsupported or err == error.CatalogRoutingSnapshotTimeout) {
+            if (err == error.CatalogRouteFenceUnsupported or err == error.CatalogRoutingSnapshotTimeout or err == error.StorageReadTemporarilyUnavailable) {
                 if (!options.retain_terminal or options.fresh_retained_id) return error.PreDispatchDecisionAdmissionUnavailable;
                 return error.StorageReadTemporarilyUnavailable;
             }
@@ -3041,7 +3041,17 @@ fn executeMultiTableCommitOnce(
             .topology_epoch = participant.topology_epoch,
             .intent = participant.intentRequest(),
         };
-        if (try completion_coordinator.commit(alloc, txn_id, begin_timestamp, commit_version, inputs, sync_level, options.retain_terminal, options.completion_context)) |completed| {
+        const completion = completion_coordinator.commit(alloc, txn_id, begin_timestamp, commit_version, inputs, sync_level, options.retain_terminal, options.completion_context) catch |err| switch (err) {
+            // The completion coordinator reports uncertain mutation dispatch
+            // as CommitDecisionUnknown. These errors come from qualifying
+            // participants or reading the decision before it dispatches.
+            error.StorageReadTemporarilyUnavailable, error.ReadUnavailable, error.CatalogRoutingSnapshotTimeout => if (!options.retain_terminal or options.fresh_retained_id)
+                return error.PreDispatchDecisionAdmissionUnavailable
+            else
+                return err,
+            else => return err,
+        };
+        if (completion) |completed| {
             if (options.report_post_commit_failure) {
                 if (completed.propagation_pending) return error.CommitPropagationIncomplete;
                 if (completed.visibility_retry_pending) return error.CommitVisibilityNotSatisfied;
@@ -8742,13 +8752,15 @@ fn consumerTests() type {
                     try std.testing.expectEqual(db_mod.types.TxnStatus.aborted, recorder.resolves.items[recorder.resolves.items.len - 1].status);
                 }
             }
-            // Expiring the initial routing budget cannot dispatch BEGIN.
+            // Initial route admission failures cannot dispatch BEGIN.
             const before_timeout = recorder.begins.items.len;
             for ([_]bool{ true, false }) |fresh| {
-                compact.checks = 0;
-                compact.initial_failure = error.CatalogRoutingSnapshotTimeout;
-                const timed_out = executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, recorder.worker(), @splat(9), 70_000, 70_001, &recheck_tables, .write, null, .{ .retain_terminal = true, .fresh_retained_id = fresh });
-                try std.testing.expectError(if (fresh) error.PreDispatchDecisionAdmissionUnavailable else error.StorageReadTemporarilyUnavailable, timed_out);
+                for ([_]anyerror{ error.CatalogRoutingSnapshotTimeout, error.StorageReadTemporarilyUnavailable }) |failure| {
+                    compact.checks = 0;
+                    compact.initial_failure = failure;
+                    const unavailable = executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, recorder.worker(), @splat(9), 70_000, 70_001, &recheck_tables, .write, null, .{ .retain_terminal = true, .fresh_retained_id = fresh });
+                    try std.testing.expectError(if (fresh) error.PreDispatchDecisionAdmissionUnavailable else error.StorageReadTemporarilyUnavailable, unavailable);
+                }
             }
             try std.testing.expectEqual(before_timeout, recorder.begins.items.len);
             compact.initial_failure = null;

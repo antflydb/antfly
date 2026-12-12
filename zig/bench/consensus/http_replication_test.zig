@@ -54,6 +54,31 @@ test "QuePaxa HTTP decoder activation requires every protected voter" {
     try std.testing.expectError(error.ApplicationDecoderUnavailable, cluster.peers[0].requireDecoderVersion(45));
 }
 
+test "QuePaxa HTTP identified writes remain retryable while the shard remounts" {
+    var host: antfly.data.quepaxa_table.TableHost = .{
+        .alloc = a,
+        .io = std.testing.io,
+        .node = 1,
+        .metadata_group = 9,
+        .metadata_incarnation = @splat('1'),
+    };
+    defer host.deinit();
+    const fence: antfly.metadata_api.CatalogRouteFence = .{
+        .metadata_group_id = host.metadata_group,
+        .metadata_incarnation = host.metadata_incarnation,
+        .catalog_revision = 1,
+        .table_id = 41,
+        .topology_epoch = 0,
+        .route = .{ .group_id = group_id, .range_id = group_id, .identity_namespace = .{
+            .table_id = 41,
+            .shard_id = group_id,
+            .range_id = group_id,
+        } },
+    };
+    const request: antfly.db.types.BatchRequest = .{ .writes = &.{.{ .key = "row", .value = "{}" }} };
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, host.batchIdentified(a, fence, "rows", request, .none, 1));
+}
+
 test "QuePaxa HTTP parent retirement admits only isolated retire-only controls" {
     const mounted = antfly.data.quepaxa_table;
     var host: mounted.TableHost = .{
