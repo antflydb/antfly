@@ -23,6 +23,7 @@ lineage, so they honor the caller's table permissions and row policies.
 
 from __future__ import annotations
 
+import base64
 import json
 from urllib.parse import quote
 
@@ -136,6 +137,19 @@ def _artifact_row_manifest(owner_url: str, key: str, name: str) -> dict | None:
     return manifest if manifest["format"] in (3, 4) else None
 
 
+def _assert_artifact_highlight(result, key, artifact, expected):
+    identity = ":".join(
+        base64.urlsafe_b64encode(part.encode()).rstrip(b"=").decode()
+        for part in (key, artifact)
+    )
+    (hit,) = result["responses"][0]["hits"]["hits"]
+    assert hit["_id"] == f"af1:asset:{identity}", hit
+    assert any(
+        expected in fragment["text"].lower()
+        for fragment in hit["_highlights"]["statement"]
+    ), hit
+
+
 @pytest.mark.e2e_resource("antfly_process")
 def test_context_asset_point_projection_requires_source_access(
     stateful_auth_api: AuthApi, echo_generator
@@ -202,6 +216,7 @@ def test_context_asset_point_projection_requires_source_access(
     search = {
         "full_text_index": "brief_search",
         "full_text_search": {"field": "statement", "match": "updated"},
+        "highlight": {"fields": ["statement"]},
         "limit": 10,
     }
 
@@ -212,7 +227,9 @@ def test_context_asset_point_projection_requires_source_access(
         assert response.status_code == 200, response.text
         return response.json() if "out:1" in response.text else None
 
-    assert _wait_until(search_allowed, timeout=60)
+    allowed = _wait_until(search_allowed, timeout=60)
+    assert allowed is not None
+    _assert_artifact_highlight(allowed, "out:1", "brief", "protected source")
     counted = {**search, "count": True, "limit": 0}
     result = api.post(query_path, counted)
     assert result["responses"][0]["hits"]["total"]["value"] == 1, result
@@ -221,6 +238,8 @@ def test_context_asset_point_projection_requires_source_access(
         for query in (search, counted):
             response = api.request_raw("POST", query_path, json=query)
             assert response.status_code == 403, (query, response.text)
+            assert "protected source" not in response.text.lower()
+            assert "_highlights" not in response.text
 
     _as(api, "proof_output_reader", "proof_output_reader")
     verify_search_denied()
@@ -393,6 +412,7 @@ def test_context_asset_point_projection_requires_source_access(
     downstream_search = {
         "full_text_index": "digest_search",
         "full_text_search": {"field": "statement", "match": "publication"},
+        "highlight": {"fields": ["statement"]},
         "limit": 10,
     }
 
@@ -401,9 +421,11 @@ def test_context_asset_point_projection_requires_source_access(
         if response.status_code == 503:
             return None
         assert response.status_code == 200, response.text
-        return "consumer:1" in response.text
+        return response.json() if "consumer:1" in response.text else None
 
-    assert _wait_until(downstream_index_ready, timeout=30)
+    downstream_hits = _wait_until(downstream_index_ready, timeout=30)
+    assert downstream_hits is not None
+    _assert_artifact_highlight(downstream_hits, "consumer:1", "digest", "publication")
     _as(api, "proof_downstream_reader", "proof_downstream_reader")
     downstream_public = api.get(public_path)
     assert downstream_public["body"] == marker
@@ -411,6 +433,8 @@ def test_context_asset_point_projection_requires_source_access(
     for query in (downstream_search, {**downstream_search, "count": True, "limit": 0}):
         response = api.request_raw("POST", downstream_query, json=query)
         assert response.status_code == 403, response.text
+        assert "_highlights" not in response.text
+        assert "consumer publication" not in response.text.lower()
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
 
     api.create_table("proof_replacement", {"num_shards": NUM_SHARDS})
@@ -1089,6 +1113,13 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             },
         ),
     )
+    api.post(
+        "/tables/ranked_descendants/indexes/digest_search",
+        {
+            "type": "full_text",
+            "sources": [{"artifact": "digest", "field": "statement"}],
+        },
+    )
     api.batch_write(
         "ranked_descendants",
         {
@@ -1097,19 +1128,34 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         },
     )
     reader = "ranked_descendant_reader"
-    _create_user(
-        api,
-        reader,
-        [
-            (table, "read")
-            for table in ("ranked_inputs", "ranked_outputs", "ranked_descendants")
-        ],
-    )
+    unfiltered = "ranked_unfiltered_reader"
+    grants = [
+        (table, "read")
+        for table in ("ranked_inputs", "ranked_outputs", "ranked_descendants")
+    ]
+    _create_user(api, reader, grants)
+    _create_user(api, unfiltered, grants)
     api.put(
         f"/auth/v1/users/{reader}/row-filters/ranked_inputs",
         {"term": {"org": "one"}},
     )
     base = "/tables/ranked_descendants/documents/leaf"
+    query_path = "/tables/ranked_descendants/query"
+    search = {
+        "full_text_index": "digest_search",
+        "full_text_search": {"field": "statement", "match": "descendant"},
+        "highlight": {"fields": ["statement"]},
+        "limit": 1,
+    }
+
+    def ranked_index_ready():
+        response = api.request_raw("POST", query_path, json=search)
+        if response.status_code == 503:
+            return None
+        assert response.status_code == 200, response.text
+        result = response.json()
+        return result if result["responses"][0]["hits"]["hits"] else None
+
     for restart in (False, True):
         if restart:
             api._server.restart()
@@ -1122,7 +1168,16 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             timeout=30,
         ), api._server.debug_logs()
         assert api.get(base + "/artifacts/digest/dependencies")["versions"]
+        _as(api, unfiltered, unfiltered)
+        ranked = _wait_until(ranked_index_ready, timeout=30)
+        assert ranked is not None, api._server.debug_logs()
+        _assert_artifact_highlight(ranked, "leaf", "digest", "public descendant")
         _as(api, reader, reader)
+        for query in (search, {**search, "count": True, "limit": 0}):
+            response = api.request_raw("POST", query_path, json=query)
+            assert response.status_code == 403, response.text
+            assert "_highlights" not in response.text
+            assert "public descendant" not in response.text.lower()
         assert (
             api.get("/tables/ranked_inputs/documents/visible")["title"]
             == "horizon visible member"
