@@ -34,6 +34,17 @@ pub fn supportsMetadata(version: u16) bool {
 /// Reconstruct codec options on every build and reopen; rotation is required by
 /// multi-bit quantization and must agree with the persisted projection.
 pub fn applyQuantization(config: *local.storage_hbc_adapter.HBCConfig, value: std.json.Value) !void {
+    try applyQuantizationWithDefault(config, value, config.defaultBits());
+}
+
+fn applyQuantizationWithDefault(config: *local.storage_hbc_adapter.HBCConfig, value: std.json.Value, default_bits: u8) !void {
+    config.quantization_bits = default_bits;
+    config.use_random_ortho_trans = false;
+    config.quantization_refine = .near_cutoff;
+    try applyCodecFields(config, value);
+}
+
+fn applyCodecFields(config: *local.storage_hbc_adapter.HBCConfig, value: std.json.Value) !void {
     if (value != .object) return error.InvalidIndexConfig;
     if (value.object.get("quantization_bits")) |bits| {
         if (bits != .integer or bits.integer < 1 or bits.integer > 8) return error.InvalidIndexConfig;
@@ -48,6 +59,7 @@ pub fn applyQuantization(config: *local.storage_hbc_adapter.HBCConfig, value: st
         config.use_random_ortho_trans = rotation.bool;
     }
     config.use_random_ortho_trans = config.use_random_ortho_trans or config.quantization_bits > 1;
+    if (config.quantization_bits > 1 and config.dims < 2) return error.InvalidIndexConfig;
 }
 
 pub fn applyQuantizationJson(a: A, config: *local.storage_hbc_adapter.HBCConfig, json: []const u8) !void {
@@ -59,13 +71,38 @@ pub fn applyQuantizationJson(a: A, config: *local.storage_hbc_adapter.HBCConfig,
 // v4 lake writers ignored quantization recipe fields and emitted the default
 // one-bit, unrotated codec. Preserve that actual representation on reopen.
 pub fn applyStoredQuantization(a: A, config: *local.storage_hbc_adapter.HBCConfig, root: Root) !void {
-    if (root.version >= 5) return applyQuantizationJson(a, config, root.config_json);
     config.quantization_bits = 1;
     config.quantization_refine = .near_cutoff;
     config.use_random_ortho_trans = false;
+    // v5 writers before the four-bit default omitted the width for one bit.
+    // New writers record the resolved width even when the recipe omits it.
+    if (root.version >= 5) {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, root.config_json, .{});
+        defer parsed.deinit();
+        try applyCodecFields(config, parsed.value);
+    }
 }
-pub fn canReuseQuantization(version: u16, desired: local.storage_hbc_adapter.HBCConfig) bool {
-    return version >= 5 or (desired.quantization_bits == 1 and !desired.use_random_ortho_trans and desired.quantization_refine == .near_cutoff);
+
+pub fn reuseQuantization(a: A, root: Root, desired: local.storage_hbc_adapter.HBCConfig, normalized: std.json.Value) !?local.storage_hbc_adapter.HBCConfig {
+    var stored = desired;
+    try applyStoredQuantization(a, &stored, root);
+    // An omitted width is a creation default. Keep the codec of an otherwise
+    // compatible generation when carrying it forward to another snapshot.
+    var compatible = desired;
+    try applyQuantizationWithDefault(&compatible, normalized, stored.quantization_bits);
+    if (stored.quantization_bits != compatible.quantization_bits or
+        stored.use_random_ortho_trans != compatible.use_random_ortho_trans or
+        stored.quantization_refine != compatible.quantization_refine) return null;
+    return stored;
+}
+
+pub fn resumeQuantization(receipt_recipe: [32]u8, recipe: [32]u8, desired: local.storage_hbc_adapter.HBCConfig, normalized: std.json.Value) !?local.storage_hbc_adapter.HBCConfig {
+    if (std.mem.eql(u8, &receipt_recipe, &bulk_work.codecRecipe(recipe, desired.quantization_bits))) return desired;
+    if (!std.mem.eql(u8, &receipt_recipe, &recipe)) return null;
+    // Legacy receipts used the original recipe and a one-bit creation default.
+    var legacy = desired;
+    try applyQuantizationWithDefault(&legacy, normalized, 1);
+    return legacy;
 }
 
 pub const Root = struct {
@@ -206,7 +243,7 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
         const configuration = configs.object.get(wanted.name).?;
         const whole_row = @import("lake_enrichment_units.zig").configured(configuration, "template") != null or !@import("lake_row_input_recipes.zig").configurationReusable(configuration);
         const config = try local.api_table_index_config.parseIndexConfig(ca, wanted.name, public_config);
-        const normalized = try std.json.parseFromSliceLeaky(std.json.Value, ca, config.config_json, .{});
+        var normalized = try std.json.parseFromSliceLeaky(std.json.Value, ca, config.config_json, .{});
         const dims = std.math.cast(u32, normalized.object.get("dims").?.integer) orelse return error.InvalidVectorDimensions;
         const metric = normalized.object.get("metric").?.string;
         const hbc = local.storage_hbc_adapter;
@@ -222,7 +259,7 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
         } else null;
         if (prior) |declaration| {
             const root = try loadRoot(ca, store.*, declaration.artifact, cancellation, null);
-            if (canReuseQuantization(root.version, options) and std.mem.eql(u8, &root.recipe, &recipe)) {
+            if (std.mem.eql(u8, &root.recipe, &recipe) and (try reuseQuantization(ca, root, options, normalized)) != null) {
                 try result.append(out, declaration);
                 continue;
             }
@@ -234,7 +271,7 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
             if (!rebuild.bindingsEqual(binding, previous_binding)) continue;
             const root = try loadRoot(ca, store.*, declaration.artifact, cancellation, null);
             if (!std.mem.eql(u8, &root.recipe, &recipe) or !std.mem.eql(u8, &root.generation.domain, &store.upload_scope.?.domain)) continue;
-            if (!canReuseQuantization(root.version, options)) continue;
+            options = (try reuseQuantization(ca, root, options, normalized)) orelse continue;
             break root;
         } else null;
         if (provider.resume_work) |work| if (work.file != null and seed != null) {
@@ -279,6 +316,7 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
             tracker.directory_bytes = bulk_input_limit;
         }
         var source_work: ?bulk_work.Root = if (local_stage) |stage| stage.finished else null;
+        const desired_options = options;
         if (build_options != null) for (provider.construction) |work| {
             if (!std.mem.eql(u8, work.name, wanted.name)) continue;
             const root = bulk_work.load(ca, store.*, work.manifest, cancellation) catch |err| switch (err) {
@@ -286,9 +324,10 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
                 else => return err,
             };
             if (root.dims == dims and root.input_allowance == bulk_input_limit and std.mem.eql(u8, root.algorithm, @tagName(build_options.?.algorithm)) and
-                std.mem.eql(u8, &root.recipe, &recipe) and rebuild.bindingsEqual(root.binding, binding) and
+                rebuild.bindingsEqual(root.binding, binding) and
                 std.mem.eql(u8, &root.generation.domain, &store.upload_scope.?.domain))
             {
+                options = (try resumeQuantization(root.recipe, recipe, desired_options, normalized)) orelse continue;
                 source_work = root;
                 if (comptime @hasDecl(@import("root"), "lakeExecutionProbeFamily")) {
                     const report = try std.json.Stringify.valueAlloc(a, .{ .name = wanted.name, .manifest = work.manifest.artifact_id, .phase = if (root.index_complete) "tree" else "source", .rows = root.partition.count }, .{});
@@ -339,6 +378,7 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
         }
         var index = try hbc.HBCIndex.openWithLsmOptions(budget.allocator(), path, options, .{ .backend_options = projection_options, .storage = candidate_storage, .cache = cache });
         defer index.close();
+        if (index.config.quantization_bits != options.quantization_bits) return error.InvalidNativeLakeFiles;
         errdefer if (comptime @hasDecl(@import("root"), "lakeExecutionProbeFamily")) {
             const owned_indexes = switch (index.env_owner) {
                 .lsm => |handle| handle.backend.run_index_cache.items.len,
@@ -527,7 +567,7 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
                     const phase_budget: files.OutputBudget = .{ .generation = &phase_bytes };
                     var generation = try files.publishCheckpointPaged(a, &cut, .{ .version = 2, .domain = store.upload_scope.?.domain }, "vectors/", store, cancellation, phase_budget, null);
                     generation = try bulk_work.publishPartition(a, store, cut.storage, generation, spool_path, root, cancellation, phase_budget, true);
-                    source_work = .{ .spool_from_exact = true, .census_order = plan.selection != null, .binding = binding, .recipe = recipe, .dims = dims, .algorithm = @tagName(build_options.?.algorithm), .input_allowance = bulk_input_limit, .generation = generation, .partition = root, .file_directory = try plan.publishDirectory(a, store, generation.domain, cancellation), .rng_hi = index.rng.hi, .rng_lo = index.rng.lo };
+                    source_work = .{ .spool_from_exact = true, .census_order = plan.selection != null, .binding = binding, .recipe = bulk_work.codecRecipe(recipe, index.config.quantization_bits), .dims = dims, .algorithm = @tagName(build_options.?.algorithm), .input_allowance = bulk_input_limit, .generation = generation, .partition = root, .file_directory = try plan.publishDirectory(a, store, generation.domain, cancellation), .rng_hi = index.rng.hi, .rng_lo = index.rng.lo };
                     try bulk_work.save(a, provider, store, wanted.name, source_work.?, cancellation);
                 }
             }
@@ -637,7 +677,8 @@ pub fn buildIncremental(a: A, out: A, table: local.common_topology_records.Table
             break :full try files.publishCheckpointPaged(a, &vector_checkpoint, posting_root, "vectors/", store, cancellation, output_bytes, if (seed) |root| .{ .root = root.generation, .navigation = &navigation } else if (source_work) |root| .{ .root = root.generation, .navigation = &navigation } else null);
         };
         probe.finish("dense_upload", upload_started);
-        const root: Root = .{ .binding = binding, .config_json = config.config_json, .dims = dims, .metric = metric, .generation = generation, .recipe = recipe, .file_states = if (source_work == null and !plan.isPaged()) plan.files else &.{}, .file_directory = if (source_work) |root| root.file_directory else if (plan.isPaged()) try plan.publishDirectory(a, store, generation.domain, cancellation) else null };
+        try normalized.object.put(ca, "quantization_bits", .{ .integer = options.quantization_bits });
+        const root: Root = .{ .binding = binding, .config_json = try std.json.Stringify.valueAlloc(ca, normalized, .{}), .dims = dims, .metric = metric, .generation = generation, .recipe = recipe, .file_states = if (source_work == null and !plan.isPaged()) plan.files else &.{}, .file_directory = if (source_work) |root| root.file_directory else if (plan.isPaged()) try plan.publishDirectory(a, store, generation.domain, cancellation) else null };
         const bytes = try std.json.Stringify.valueAlloc(ca, root, .{});
         if (bytes.len > files.max_root_bytes) return error.NativeLakeFilesTooLarge;
         if (provider.resume_work) |work| try stores.chargeReadBudget(&work.native_output_left, bytes.len);
