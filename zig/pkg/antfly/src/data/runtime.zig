@@ -14714,8 +14714,35 @@ pub const DataServer = struct {
                 !std.meta.eql(record.online.?.scope, request.scope) or !std.mem.eql(u8, record.table_contract.table_name, table))
                 return error.OnlineSourceScopeChanged;
         }
+        const access: @import("quepaxa_table.zig").OnlineReadAccess = if (rewrite)
+            .rewrite_source
+        else if (assignment.placement.retained_merge != null)
+            .retained_merge
+        else
+            .live_merge;
         const reads_donor_status = request.operation == .revoke or (request.operation == .status and request.operation.status == .donor);
-        const cut = try mounted.observeOnlineMerge(alloc, table, token, context, reads_donor_status or request.operation == .admission, null, assignment.placement.retained_merge != null);
+        const cut = try mounted.observeOnlineMerge(alloc, table, token, context, reads_donor_status or request.operation == .admission, null, access);
+        if (rewrite) {
+            // A public child or replacement retains its bootstrap identity.
+            // Only a fresh serving route permits that replica to be a donor.
+            const catalog = antfly.public_api.table_catalog;
+            const metadata_source = self.write_source.catalog;
+            var budget = metadata_source.budget(context.deadline_ns);
+            budget.io = context.deadline_io;
+            budget.cancellation = context.cancellation;
+            var routing = (try catalog.captureTableRouting(alloc, metadata_source, table, budget, true)) orelse return error.OnlineSourceScopeChanged;
+            defer routing.deinit(alloc);
+            const identity = request.scope.fence.namespace;
+            if (routing.table_id != identity.table_id or routing.snapshot.value.metadata_group_id != assignment.placement.metadata_group or
+                !std.meta.eql(routing.snapshot.value.metadata_incarnation, @as(?[32]u8, assignment.placement.metadata_incarnation))) return error.OnlineSourceScopeChanged;
+            for (routing.ranges) |range| {
+                if (range.group_id != group) continue;
+                const route = routing.routeForRange(range);
+                if (route.execution != .raft or route.identity_namespace.table_id != identity.table_id or
+                    route.identity_namespace.shard_id != identity.shard_id or route.identity_namespace.range_id != identity.range_id) return error.OnlineSourceScopeChanged;
+                break;
+            } else return error.OnlineSourceScopeChanged;
+        }
         const native_request: contract.Request = if (request.operation == .revoke)
             .{ .scope = request.scope, .operation = .{ .status = .donor } }
         else
@@ -14724,7 +14751,7 @@ pub const DataServer = struct {
         errdefer alloc.free(result);
         // Rewrite source reads can assemble a retained frame or prepare a
         // local export. Recheck the committed work assignment after that I/O.
-        if (rewrite) _ = try mounted.observeOnlineMerge(alloc, table, token, context, false, null, false);
+        if (rewrite) _ = try mounted.observeOnlineMerge(alloc, table, token, context, false, null, access);
         if (host.workRoutingMount(group, assignment.placement, token) == null) return error.ShardWorkChanged;
         if (request.operation == .revoke) {
             const prepared: contract.Prepared = .{ .scope = request.scope, .request = onlineMergeRevokeBatch(request.scope, cut.ordinary_source) };
@@ -14752,7 +14779,7 @@ pub const DataServer = struct {
                     17...std.math.maxInt(u16) => versions.batch_execution_identity_protocol_version,
                     else => versions.batch_document_revisions_protocol_version,
                 };
-                _ = try mounted.observeOnlineMerge(alloc, table, token, context, false, minimum, false);
+                _ = try mounted.observeOnlineMerge(alloc, table, token, context, false, minimum, access);
             }
             // The persisted copy-attempt field is the ordered shard
             // configuration, independent of the worker's assignment.
@@ -16931,14 +16958,24 @@ pub const DataServer = struct {
     fn submitQuePaxaScopedRestore(self: *DataServer, mounted: *@import("quepaxa_table.zig").TableHost, alloc: std.mem.Allocator, group: u64, table: []const u8, batch: antfly.db.types.BatchRequest, context: antfly.public_api.operation.RequestContext) !void {
         const plan_id = batch.restore_staging_plan_id orelse return error.RestoreStagingScopeChanged;
         const scope = batch.restore_staging_scope orelse return error.RestoreStagingScopeChanged;
-        var progress: ?@import("../metadata/restore_staging.zig").Progress = null;
         const use = antfly.public_api.ProvisionedKernelOwnerSource.restoreDescriptorUseForBatch(batch);
-        var owner = try recoverRestoreDescriptorWithProgress(self, alloc, group, table, scope, plan_id, use, context, &progress);
-        defer owner.deinit(alloc);
-        if (batch.relational_topology != null and (progress == null or progress.?.state != .activating))
-            return error.RestoreStagingScopeChanged;
-        const prefix = try mounted.restore(alloc, group, table, null, owner.view(), context);
-        _ = try mounted.restore(alloc, group, table, .{ .predecessor = prefix, .batch = batch }, owner.view(), context);
+        // A phase-two decision releases prepared intents. If a concurrent
+        // activation page wins its slot, refresh both the Plan authority and
+        // the shard prefix before trying the same decision again.
+        const retries: usize = if (batch.transaction != null and batch.transaction.? == .resolve) 4 else 1;
+        for (0..retries) |attempt| {
+            var progress: ?@import("../metadata/restore_staging.zig").Progress = null;
+            var owner = try recoverRestoreDescriptorWithProgress(self, alloc, group, table, scope, plan_id, use, context, &progress);
+            defer owner.deinit(alloc);
+            if (batch.relational_topology != null and (progress == null or progress.?.state != .activating))
+                return error.RestoreStagingScopeChanged;
+            const prefix = try mounted.restore(alloc, group, table, null, owner.view(), context);
+            _ = mounted.restore(alloc, group, table, .{ .predecessor = prefix, .batch = batch }, owner.view(), context) catch |err| switch (err) {
+                error.RestoreStagingProgressChanged => if (attempt + 1 < retries) continue else return err,
+                else => return err,
+            };
+            return;
+        }
     }
 
     fn recoverRestoreDescriptor(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, scope: [32]u8, plan_id: [16]u8, use: antfly.public_api.ProvisionedKernelOwnerSource.RestoreDescriptorUse, context: antfly.public_api.operation.RequestContext) !antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor {

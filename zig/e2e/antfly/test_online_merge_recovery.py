@@ -335,6 +335,7 @@ class OwnerLinkFault:
                 (
                     "/restore-owner",
                     "/txn-prepare",
+                    "/txn-resolve",
                     "/batch-routed-v1",
                     "/online-merge-io",
                 )

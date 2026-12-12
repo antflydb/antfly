@@ -23726,7 +23726,10 @@ pub const ApiHttpServer = struct {
             var client = try self.rewriteDataClient(alloc);
             var cancellation = http_common.RequestCancellation.fromToken(context.cancellation);
             const remaining_ms = (try context.remainingTimeoutMs()) orelse 30_000;
-            const response = try client.fetchGroupOnlineMergeIoWithWork(route.uri, group, table, request, @min(remaining_ms, 30_000), &cancellation, route.work);
+            const response = client.fetchGroupOnlineMergeIoWithWork(route.uri, group, table, request, @min(remaining_ms, 30_000), &cancellation, route.work) catch |err| switch (err) {
+                error.OnlineMergeReceiptMismatch => return error.OnlineSourceScopeChanged,
+                else => return err,
+            };
             return response.body;
         }
         var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());

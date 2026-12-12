@@ -79,7 +79,11 @@ pub const ServiceAuth = struct {
         const path = ctx.request.uri.path;
         if (ctx.request.method == .GET and (std.mem.eql(u8, path, "/healthz") or std.mem.eql(u8, path, "/readyz"))) return next.call(ctx);
         if (self.restore) |restore| {
-            if (@import("../api/http_routes.zig").isRestoreWorkerPath(path)) {
+            const public_routes = @import("../api/http_routes.zig");
+            const schema_rewrite = (ctx.request.method == .PUT or ctx.request.method == .PATCH) and
+                public_routes.isPublicTableSchemaPath(path) and
+                std.mem.eql(u8, ctx.request.uri.query orelse "", "rewrite=true");
+            if (schema_rewrite or public_routes.isRestoreWorkerPath(path)) {
                 if (!restore.available(restore.ptr)) {
                     try ctx.setHeader("Retry-After", "1");
                     try ctx.setHeader("X-Antfly-Metadata-Not-Leader", "true");

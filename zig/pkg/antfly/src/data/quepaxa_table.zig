@@ -76,6 +76,8 @@ pub const SplitDeltaPage = struct {
     deltas: projection_wire.SplitDeltas,
 };
 
+pub const OnlineReadAccess = enum { live_merge, retained_merge, rewrite_source };
+
 pub const MergeReadCut = struct {
     configuration: u64,
     ordinary_source: ?projection_wire.AppliedMergeSourceState = null,
@@ -357,7 +359,7 @@ pub const TableHost = struct {
         claim: *const fn (*anyopaque, u64, types.CancellationToken) anyerror!WorkToken,
         batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, WorkToken, ?*types.OrderedApplyReceipt, ?*const merge_write.OrderedAdmission) anyerror!void,
         observe_split: *const fn (*anyopaque, std.mem.Allocator) anyerror!projection_wire.SplitControlObservation,
-        observe_merge: *const fn (*anyopaque, std.mem.Allocator, []const u8, WorkToken, operation.RequestContext, bool, ?u16, bool) anyerror!MergeReadCut,
+        observe_merge: *const fn (*anyopaque, std.mem.Allocator, []const u8, WorkToken, operation.RequestContext, bool, ?u16, OnlineReadAccess) anyerror!MergeReadCut,
         release_merge: *const fn (*anyopaque, std.mem.Allocator, []const u8, types.BatchRequest, WorkToken, merge_write.Admission, operation.RequestContext) anyerror!void,
         split_page: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, transition_state.SplitTransitionRecord, ?SplitSourceCursor, usize, operation.RequestContext, WorkToken) anyerror!SplitSourcePage,
         split_deltas: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, transition_state.SplitTransitionRecord, ?u64, operation.RequestContext, WorkToken) anyerror!SplitDeltaPage,
@@ -529,10 +531,10 @@ pub const TableHost = struct {
         return entry.work.claim(entry.work.ptr, expected_generation, cancellation);
     }
 
-    pub fn observeOnlineMerge(self: *TableHost, a: std.mem.Allocator, table_name: []const u8, token: WorkToken, context: operation.RequestContext, inspect_transitions: bool, required_decoder: ?u16, retained: bool) !MergeReadCut {
+    pub fn observeOnlineMerge(self: *TableHost, a: std.mem.Allocator, table_name: []const u8, token: WorkToken, context: operation.RequestContext, inspect_transitions: bool, required_decoder: ?u16, access: OnlineReadAccess) !MergeReadCut {
         const entry = (try self.acquire(token.group)) orelse return error.TableNotMounted;
         defer self.release(entry);
-        return entry.work.observe_merge(entry.work.ptr, a, table_name, token, context, inspect_transitions, required_decoder, retained);
+        return entry.work.observe_merge(entry.work.ptr, a, table_name, token, context, inspect_transitions, required_decoder, access);
     }
 
     pub fn releaseOnlineMerge(self: *TableHost, a: std.mem.Allocator, table_name: []const u8, req: types.BatchRequest, token: WorkToken, merge: merge_write.Admission, context: operation.RequestContext) !void {
@@ -990,11 +992,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return .{ .cut = capture.cut, .receipt = try split_cutover.Receipt.sign(scope, request.role, capture.cut, member, root) };
         }
 
-        fn observeMountedMerge(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8, token: WorkToken, context: operation.RequestContext, inspect_transitions: bool, required_decoder: ?u16, retained: bool) !MergeReadCut {
+        fn observeMountedMerge(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8, token: WorkToken, context: operation.RequestContext, inspect_transitions: bool, required_decoder: ?u16, access: OnlineReadAccess) !MergeReadCut {
             const self: *Self = @ptrCast(@alignCast(ptr));
             try context.ensureActive();
-            if ((!retained and !self.publicServing()) or self.binding.native_first or self.binding.fk_reservation != null or
-                self.binding.restore_binding != null or !std.mem.eql(u8, table_name, self.binding.table))
+            if ((access != .retained_merge and !self.publicServing()) or self.binding.native_first or
+                !std.mem.eql(u8, table_name, self.binding.table)) return error.OnlineSourceScopeChanged;
+            // Rewrite reads on generation-bound replicas require the live
+            // catalog route at the private receiver. The binding remains
+            // part of the replica identity even after publication.
+            if (access != .rewrite_source and (self.binding.fk_reservation != null or self.binding.restore_binding != null))
                 return error.OnlineSourceScopeChanged;
             var quorum = self.workWait(context.cancellation);
             quorum.clock.deadline_ns = @min(quorum.clock.deadline_ns.?, quorum.clock.deadlineFrom(.{
@@ -1739,12 +1745,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
                 !std.mem.eql(u8, self.binding.table, table)) return error.TopologyChanged;
             if (private_control) |private| {
-                if (self.binding.native_first or self.binding.fk_reservation != null or
-                    self.binding.restore_binding != null or work_token == null or proposal_receipt != null or identity != null or
+                if (self.binding.native_first or work_token == null or proposal_receipt != null or identity != null or
                     fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.UnsupportedTableCommand;
                 switch (private.*) {
                     .merge => |merge| {
-                        if (self.split_authority == null) return error.UnsupportedTableCommand;
+                        if (self.split_authority == null or self.binding.fk_reservation != null or self.binding.restore_binding != null)
+                            return error.UnsupportedTableCommand;
                         try merge_write.validate(req, merge.state, group);
                     },
                     .rewrite => |rewrite| {

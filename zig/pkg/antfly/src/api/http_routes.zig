@@ -36,7 +36,7 @@ pub fn publicPostBodyLimit(path: []const u8) ?usize {
 /// Metadata's ordinary listener cap is smaller than document admission. Keep
 /// privacy control parity with the public API without widening other routes.
 pub fn privacyMutationBodyLimit(raw_path: []const u8) ?usize {
-    if (!privacyPath(raw_path, "/privacy", true) and !privacyPath(raw_path, "/privacy/scans", true)) return null;
+    if (!tablePathWithSuffix(raw_path, "/privacy", true) and !tablePathWithSuffix(raw_path, "/privacy/scans", true)) return null;
     return @import("antfly_public_limits").max_request_body_bytes;
 }
 
@@ -154,12 +154,12 @@ pub fn isInternalDocumentReadPath(path: []const u8) bool {
 }
 
 pub fn isPrivacyFindingsPath(path: []const u8) bool {
-    return privacyPath(path, "/privacy/findings", false);
+    return tablePathWithSuffix(path, "/privacy/findings", false);
 }
 
 // Match both public table address forms without allocation or percent decoding.
 // Encoded slashes remain one name component; extra/empty segments never match.
-fn privacyPath(raw: []const u8, suffix: []const u8, internal: bool) bool {
+fn tablePathWithSuffix(raw: []const u8, suffix: []const u8, internal: bool) bool {
     const path = if (std.mem.startsWith(u8, raw, "/db/v1/")) raw[6..] else if (internal and std.mem.startsWith(u8, raw, "/internal/v1/")) raw[12..] else raw;
     if (!std.mem.endsWith(u8, path, suffix)) return false;
     var parts = std.mem.splitScalar(u8, path[0 .. path.len - suffix.len], '/');
@@ -208,6 +208,18 @@ pub fn isPublicRestorePath(path: []const u8) bool {
 /// SQL rewrite submission and its receipt endpoint run on the restore worker.
 pub fn isRestoreWorkerPath(path: []const u8) bool {
     return isPublicRestorePath(path) or std.mem.eql(u8, path, "/db/v1/sql") or std.mem.eql(u8, path, "/db/v1/sql/operations/status");
+}
+
+/// Used by the restore worker's route manifest and request gate.
+pub fn isPublicTableSchemaPath(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "/db/v1/") and tablePathWithSuffix(path, "/schema", false);
+}
+
+test "restore worker schema routing accepts both public table addresses" {
+    try std.testing.expect(isPublicTableSchemaPath("/db/v1/tables/:tableName/schema"));
+    try std.testing.expect(isPublicTableSchemaPath("/db/v1/databases/d/namespaces/n/tables/t%2F1/schema"));
+    try std.testing.expect(!isPublicTableSchemaPath("/db/v1/tables/t/extra/schema"));
+    try std.testing.expect(!isPublicTableSchemaPath("/internal/v1/tables/t/schema"));
 }
 
 pub const Routes = struct {

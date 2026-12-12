@@ -860,6 +860,7 @@ def test_fk_cascade_recovers_claims_references_and_rows(
             assert peer.execute("SELECT 1").fetchone() == (1,)
 
 
+@backups.both_replication_backends
 @pytest.mark.parametrize(
     "owner_link_fault,crash",
     [("publication", "coordinator"), ("publication", "reply_loss")],
@@ -870,8 +871,15 @@ def test_schema_rewrite_recovers_dependency_cohort(
 ):
     """Recover an admitted online rewrite, not a synthetic staging-only restore."""
     cluster, fault = integrity_cluster, owner_link_fault
-    timings = PhaseTimings(f"schema_rewrite:{crash}")
+    timings = PhaseTimings(f"schema_rewrite:{cluster.backend}:{crash}")
     fault.heal()
+
+    def coordinator_index():
+        if cluster.backend == "quepaxa":
+            return cluster.quepaxa_metadata_work_owner_once()
+        leader_id = cluster.metadata_leader_id_once(request_timeout_s=1)
+        return None if leader_id is None else leader_id - 1
+
     parent, child = (f"rewrite_{kind}_{time.time_ns()}" for kind in ("p", "c"))
     source = _schema()
     shape = source["document_schemas"]["row"]["schema"]
@@ -938,17 +946,31 @@ def test_schema_rewrite_recovers_dependency_cohort(
         with fault.lock:
             fault.healed = False
             fault.hits.clear()
-        leader_id = cluster.metadata_stable_leader_id(timeout_s=30)
-        assert leader_id is not None
-        timings.mark("rewrite.discover_metadata_leader")
-        admitted = session.patch(
-            f"{cluster.metadata_public_urls[leader_id - 1]}/tables/{parent}/schema",
-            params={"rewrite": "true"},
-            json={"generated_columns": generated("multiply", 3)},
-            headers={"Idempotency-Key": f"rewrite-{parent}"},
-            timeout=30,
-        )
-        assert admitted.status_code == 202, f"{admitted.text}\n{cluster.debug_logs()}"
+
+        def admit_rewrite():
+            coordinator = coordinator_index()
+            if coordinator is None:
+                return None
+            try:
+                response = session.patch(
+                    f"{cluster.metadata_public_urls[coordinator]}/tables/{parent}/schema",
+                    params={"rewrite": "true"},
+                    json={"generated_columns": generated("multiply", 3)},
+                    headers={"Idempotency-Key": f"rewrite-{parent}"},
+                    timeout=30,
+                )
+            except (requests.Timeout, requests.ConnectionError):
+                return None
+            if response.status_code in (503, 504):
+                return None
+            assert response.status_code == 202, (
+                f"{response.status_code} {response.text}\n"
+                f"owner_failures={fault.failed_responses()}\n{cluster.debug_logs()}"
+            )
+            return response
+
+        admitted = wait_until(admit_rewrite, timeout_s=45)
+        assert admitted is not None, cluster.debug_logs()
         timings.mark("rewrite.admission")
         job_id = admitted.json()["job_id"]
         assert wait_until(fault.observed, timeout_s=90), cluster.debug_logs()
@@ -972,28 +994,39 @@ def test_schema_rewrite_recovers_dependency_cohort(
             fault.heal_with_lost_reply()
             assert fault.reply_dropped.wait(30), "no accepted publication reply dropped"
         else:
-            cluster.metadata_procs[leader_id - 1].kill()
-            cluster.metadata_procs[leader_id - 1].wait(timeout=10)
+            coordinator = wait_until(
+                coordinator_index,
+                timeout_s=30,
+                ready_when=lambda index: index is not None,
+            )
+            assert coordinator is not None, cluster.debug_logs()
+            cluster.metadata_procs[coordinator].kill()
+            cluster.metadata_procs[coordinator].wait(timeout=10)
             try:
-                # A self-confirmed same-term quorum is already authoritative.
-                # Requiring three consecutive status polls after the kill can
-                # time out under CI load even while that quorum has elected.
-                successor = cluster.metadata_leader_id(timeout_s=30)
-                assert successor is not None and successor != leader_id, (
-                    cluster.debug_logs()
-                )
-                recovered = session.get(
-                    f"{cluster.metadata_public_urls[successor - 1]}/restore/jobs/{job_id}",
-                    timeout=10,
-                )
-                assert recovered.status_code == 200, recovered.text
+                # Wait until the successor can read the already admitted job
+                # while source publication is still blocked by the proxy.
+                def recovered_job():
+                    successor = coordinator_index()
+                    if successor is None or successor == coordinator:
+                        return None
+                    response = session.get(
+                        f"{cluster.metadata_public_urls[successor]}/restore/jobs/{job_id}",
+                        timeout=10,
+                    )
+                    if response.status_code == 503:
+                        return None
+                    assert response.status_code == 200, response.text
+                    return response
+
+                recovered = wait_until(recovered_job, timeout_s=45)
+                assert recovered is not None, cluster.debug_logs()
                 assert recovered.json()["phase"] not in (
                     "failed",
                     "cancelled",
                     "succeeded",
                 )
             finally:
-                cluster.restart_crashed_node(metadata=True, index=leader_id - 1)
+                cluster.restart_crashed_node(metadata=True, index=coordinator)
                 fault.heal()
 
         timings.mark("rewrite.inject_reply_loss_or_restart")
@@ -1036,29 +1069,27 @@ def test_schema_rewrite_recovers_dependency_cohort(
         )
         assert completed["result"]["committed_table_count"] == 2, completed
         timings.mark("rewrite.wait_cohort_published")
-        for base in cluster.data_api_urls:
-            for key, row in rows.items():
-                try:
-                    response = session.get(
-                        f"{base}/tables/{parent}/documents/{key}", timeout=5
+
+        def published_rows_visible():
+            for base in cluster.data_api_urls:
+                for key, row in rows.items():
+                    try:
+                        response = session.get(
+                            f"{base}/tables/{parent}/documents/{key}", timeout=5
+                        )
+                    except (requests.Timeout, requests.ConnectionError):
+                        return False
+                    if response.status_code in (503, 504):
+                        return False
+                    assert response.status_code == 200, (
+                        f"{base} {key}: {response.status_code} {response.text}"
                     )
-                except requests.RequestException as exc:
-                    snapshots = cluster.metadata_snapshots(request_timeout_s=1)
-                    pytest.fail(
-                        f"post-publication read failed base={base} table={parent} "
-                        f"key={key} job={completed}: {exc}\n"
-                        f"metadata_snapshots={json.dumps(snapshots, default=str)}\n"
-                        f"{cluster.debug_logs()}"
-                    )
-                if response.status_code != 200:
-                    snapshots = cluster.metadata_snapshots(request_timeout_s=1)
-                    pytest.fail(
-                        f"post-publication read returned {response.status_code} "
-                        f"base={base} table={parent} key={key} job={completed}: "
-                        f"{response.text}\nmetadata_snapshots="
-                        f"{json.dumps(snapshots, default=str)}\n{cluster.debug_logs()}"
-                    )
-                assert response.json()["g"] == row["x"] * 3, response.text
+                    assert response.json()["g"] == row["x"] * 3, response.text
+            return True
+
+        assert wait_until(published_rows_visible, timeout_s=60), (
+            f"replacement rows unavailable after job={completed}\n{cluster.debug_logs()}"
+        )
         timings.mark("verify.generated_rows_all_frontends")
         backups._assert_constraint_rejected(
             cluster,

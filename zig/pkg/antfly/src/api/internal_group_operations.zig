@@ -965,6 +965,7 @@ pub const Operations = struct {
             error.UnknownGroup, error.TxnNotFound => return error.NotFound,
             else => {
                 if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
+                std.log.debug("transaction resolution rejected group_id={} err={s}", .{ group_id, @errorName(err) });
                 return error.Internal;
             },
         }) orelse return error.NotFound;
