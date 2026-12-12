@@ -51,7 +51,12 @@ def prepare(manifest, questions, members, documents, files, packed):
             raise ValueError("unsupported tenant predicate")
         scopes.append((q["tenant"], filt))
         queries.append(
-            dict(ordinal=m["ordinal"], vector=VECTOR.unpack(raw), eligible=[])
+            dict(
+                ordinal=m["ordinal"],
+                arrival_offset_ns=m.get("arrival_offset_ns", 0),
+                vector=VECTOR.unpack(raw),
+                eligible=[],
+            )
         )
 
     seen = set()

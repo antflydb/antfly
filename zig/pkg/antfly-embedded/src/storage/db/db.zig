@@ -163634,7 +163634,7 @@ test "frozen passage RaBitQ rebuild compares scoped top 100" {
     const io = std.testing.io;
     var input = try std.Io.Dir.cwd().openDir(io, root, .{});
     defer input.close(io);
-    const Query = struct { ordinal: usize, vector: [768]f32, eligible: []u64, oracle: [100]u64 };
+    const Query = struct { ordinal: usize, arrival_offset_ns: u64 = 0, vector: [768]f32, eligible: []u64, oracle: [100]u64 };
     const Manifest = struct { members: [][2]u64, queries: []Query };
     const raw = try input.readFileAlloc(io, "fixture.json", a, .limited(128 << 20));
     defer a.free(raw);
@@ -163655,9 +163655,14 @@ test "frozen passage RaBitQ rebuild compares scoped top 100" {
     const policy = @import("query/search_exec.zig");
     const effort = policy.resolvedSearchEffort(null);
     var control: [8][100]u64 = undefined;
-    var changed: usize = 0;
-    var exercised = true;
-    for ([_]u8{ 1, 4 }) |bits| {
+    const scheduled = platform.env.getenvBool("ANTFLY_BENCH_RABITQ_COLD");
+    const arms: []const u8 = if (scheduled) &.{ 1, 4, 4, 1 } else &.{ 1, 4 };
+    const Measurement = struct { duration: u64, slowest: u64, overlap: usize, reads: u64 };
+    var measurements: [4]Measurement = undefined;
+    if (scheduled) for (plan.queries, 0..) |q, i| {
+        if (q.ordinal != i or q.arrival_offset_ns > 60 * std.time.ns_per_s or (if (i == 0) q.arrival_offset_ns != 0 else q.arrival_offset_ns <= plan.queries[i - 1].arrival_offset_ns)) return error.InvalidSchedule;
+    };
+    for (arms, 0..) |bits, arm| {
         var tmp = try @import("../../common/test_directory.zig").TestDirectory.init("passage-rabitq");
         defer tmp.cleanup();
         const start = platform_time.monotonicNs();
@@ -163678,6 +163683,8 @@ test "frozen passage RaBitQ rebuild compares scoped top 100" {
         // LSM transaction and retain one shared, immutable source for both arms.
         const SourceVectors = struct {
             rows: []const hbc_mod.BatchInsertItem,
+            base: [*]const u8,
+            cold: ?[]align(std.heap.page_size_min) u8 = null,
             fn load(ctx: *anyopaque, alloc: Allocator, id: u64, metadata: []const u8) ![]f32 {
                 if (!std.mem.eql(u8, metadata, std.mem.asBytes(&id))) return error.InvalidDenseVectorMetadata;
                 const source: *const @This() = @ptrCast(@alignCast(ctx));
@@ -163686,47 +163693,141 @@ test "frozen passage RaBitQ rebuild compares scoped top 100" {
                 while (lo < hi) {
                     const mid = lo + (hi - lo) / 2;
                     const row = source.rows[mid];
-                    if (row.vector_id == id) return alloc.dupe(f32, row.vector);
+                    if (row.vector_id == id) {
+                        const bytes = source.cold orelse return alloc.dupe(f32, row.vector);
+                        const off = @intFromPtr(row.vector.ptr) - @intFromPtr(source.base);
+                        return alloc.dupe(f32, std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(bytes[off..][0..3072]))));
+                    }
                     if (row.vector_id < id) lo = mid + 1 else hi = mid;
                 }
                 return error.UnknownMember;
             }
         };
-        var vectors = SourceVectors{ .rows = items };
+        var vectors = SourceVectors{ .rows = items, .base = payload.ptr };
+        defer if (vectors.cold) |mapped| std.posix.munmap(mapped);
         idx.setExternalVectorLoader(&vectors, SourceVectors.load);
         try idx.bulkBuildWithMetadataOptions(items, .{ .skip_vector_store = true });
         try idx.rebuildAllQuantizedForExperiment();
         try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(1, .{ .flatten = false });
         const width = policy.resolveSearchWidth(100, effort, idx.stats());
         std.debug.print("rabitq_build bits={d} rows={d} width={d} ns={d}\n", .{ bits, items.len, width, platform_time.monotonicNs() - start });
-        for (plan.queries, 0..) |*q, i| {
-            if (q.eligible.len < 100) return error.InvalidFixture;
-            for (q.eligible[1..], 0..) |id, j| if (id <= q.eligible[j]) return error.InvalidFixture;
-            const then = platform_time.monotonicNs();
-            var res = try idx.searchProfiledRequest(.{ .query = &q.vector, .filter_ids = q.eligible, .k = 100, .exact_result_scores = true, .load_metadata = false, .search_width = width, .search_effort = effort, .epsilon = policy.resolveSearchEpsilon(effort), .rerank_factor = policy.resolveRerankFactor(effort) });
-            defer res.results.deinit();
-            const elapsed = platform_time.monotonicNs() - then;
-            const stats = res.profile;
-            std.debug.print("rabitq_path bits={d} exact={d} missing={d} stale={d} candidates={d}\n", .{ bits, stats.exact_vectors_scored, stats.leaf_payload_missing, stats.leaf_payload_stale, stats.approx_candidate_count });
-            if (stats.approx_vectors_scored == 0 or stats.reranked_vectors == 0 or (bits == 4 and stats.ex_refined_vectors == 0)) exercised = false;
-            const hits = res.results.getHits();
-            if (hits.len != 100) return error.MissingHits;
-            var overlap: usize = 0;
-            var ordered: usize = 0;
-            var same: usize = 0;
-            for (hits, 0..) |h, j| {
-                const id = h.vector_id;
-                if (std.mem.indexOfScalar(u64, q.eligible, id) == null) return error.WrongScope;
-                for (hits[0..j]) |prev| if (prev.vector_id == id) return error.DuplicateHit;
-                if (bits == 1) control[i][j] = id;
-                same += @intFromBool(control[i][j] == id);
-                overlap += @intFromBool(std.mem.indexOfScalar(u64, &q.oracle, id) != null);
-                ordered += @intFromBool(q.oracle[j] == id);
+        const Probe = struct {
+            index: *hbc_mod.HBCIndex,
+            q: *const Query,
+            search_width: u32,
+            effort_value: f32,
+            launch: u64,
+            ids: [100]u64 = undefined,
+            elapsed: u64 = 0,
+            finish: u64 = 0,
+            scored: u64 = 0,
+            refined: u64 = 0,
+            reranked: u64 = 0,
+            err: ?anyerror = null,
+
+            fn run(r: *@This()) void {
+                r.check() catch |err| {
+                    r.err = err;
+                };
             }
-            changed += 100 - same;
-            std.debug.print("rabitq_query bits={d} ordinal={d} eligible={d} scored={d} refined={d} reranked={d} overlap={d} ordered={d} same_as_control={d} ns={d}\n", .{ bits, q.ordinal, q.eligible.len, res.profile.approx_vectors_scored, res.profile.ex_refined_vectors, res.profile.reranked_vectors, overlap, ordered, same, elapsed });
+            fn check(r: *@This()) !void {
+                const q = r.q;
+                if (q.eligible.len < 100) return error.InvalidFixture;
+                for (q.eligible[1..], 0..) |id, j| if (id <= q.eligible[j]) return error.InvalidFixture;
+                if (r.launch != 0) {
+                    const delay = r.launch + q.arrival_offset_ns -| platform_time.monotonicNs();
+                    if (delay > 0) try std.testing.io.sleep(.fromNanoseconds(delay), .awake);
+                }
+                const then = platform_time.monotonicNs();
+                var res = try r.index.searchProfiledRequest(.{ .query = &q.vector, .filter_ids = q.eligible, .k = 100, .exact_result_scores = true, .load_metadata = false, .search_width = r.search_width, .search_effort = r.effort_value, .epsilon = policy.resolveSearchEpsilon(r.effort_value), .rerank_factor = policy.resolveRerankFactor(r.effort_value) });
+                defer res.results.deinit();
+                r.finish = platform_time.monotonicNs();
+                r.elapsed = r.finish - then;
+                const stats = res.profile;
+                if (stats.approx_vectors_scored == 0 or stats.reranked_vectors == 0 or stats.leaf_payload_missing != 0 or stats.leaf_payload_stale != 0) return error.QuantizationNotExercised;
+                r.scored = stats.approx_vectors_scored;
+                r.refined = stats.ex_refined_vectors;
+                r.reranked = stats.reranked_vectors;
+                const hits = res.results.getHits();
+                if (hits.len != 100) return error.MissingHits;
+                for (hits, 0..) |h, j| {
+                    if (std.mem.indexOfScalar(u64, q.eligible, h.vector_id) == null) return error.WrongScope;
+                    if (std.mem.indexOfScalar(u64, r.ids[0..j], h.vector_id) != null) return error.DuplicateHit;
+                    r.ids[j] = h.vector_id;
+                }
+            }
+        };
+        const device_io = @import("../benchmark_device_io.zig");
+        var cold_ids: [8][100]u64 = undefined;
+        const rounds: usize = if (scheduled) 2 else 1;
+        for (0..rounds) |round| {
+            if (scheduled and round == 0) {
+                idx.clearAllCaches();
+                if (builtin.os.tag != .linux) return error.RequiresLinux;
+                const file = try input.openFile(io, "unique.f32", .{});
+                defer file.close(io);
+                if (std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.RANDOM) != 0) return error.AdviceFailed;
+                vectors.cold = try std.posix.mmap(null, payload.len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
+                _ = try device_io.evictMappedFile(a, file, vectors.cold.?);
+                if (std.os.linux.madvise(vectors.cold.?.ptr, vectors.cold.?.len, std.posix.MADV.RANDOM) != 0) return error.AdviceFailed;
+            }
+            var probes: [8]Probe = undefined;
+            const initial = try device_io.Device.baseline();
+            const launch = if (scheduled) platform_time.monotonicNs() + 100 * std.time.ns_per_ms else 0;
+            {
+                var threads: [8]std.Thread = undefined;
+                var spawned: usize = 0;
+                defer for (threads[0..spawned]) |thread| thread.join();
+                for (&probes, plan.queries) |*probe, *q| {
+                    probe.* = .{ .index = &idx, .q = q, .search_width = width, .effort_value = effort, .launch = launch };
+                    if (scheduled) {
+                        threads[spawned] = try std.Thread.spawn(.{ .stack_size = 32 << 20 }, Probe.run, .{probe});
+                        spawned += 1;
+                    } else probe.run();
+                }
+            }
+            const final = try device_io.Device.sample();
+            var elapsed: u64 = 0;
+            var slowest: u64 = 0;
+            var total: u64 = 0;
+            var overlap: usize = 0;
+            var same: usize = 0;
+            var ordered: usize = 0;
+            var reranks: u64 = 0;
+            for (&probes, 0..) |*probe, i| {
+                if (probe.err) |err| return err;
+                if (bits == 4 and probe.refined == 0) return error.RefinementNotExercised;
+                if (round == 0) cold_ids[i] = probe.ids else if (!std.mem.eql(u64, &cold_ids[i], &probe.ids)) return error.WarmRankingChanged;
+                if (arm == 0) control[i] = probe.ids;
+                for (probe.ids, 0..) |id, j| {
+                    same += @intFromBool(id == control[i][j]);
+                    overlap += @intFromBool(std.mem.indexOfScalar(u64, &probe.q.oracle, id) != null);
+                    ordered += @intFromBool(id == probe.q.oracle[j]);
+                }
+                elapsed = @max(elapsed, probe.finish - launch);
+                slowest = @max(slowest, probe.elapsed);
+                total += probe.elapsed;
+                reranks += probe.reranked;
+                std.debug.print("rabitq_query bits={d} ordinal={d} eligible={d} scored={d} refined={d} reranked={d} ns={d}\n", .{ bits, probe.q.ordinal, probe.q.eligible.len, probe.scored, probe.refined, probe.reranked, probe.elapsed });
+            }
+            const reads = if (initial) |before| (final orelse return error.MissingBenchmarkDevice).reads - before.reads else 0;
+            const bytes = if (initial) |before| (final orelse return error.MissingBenchmarkDevice).bytes - before.bytes else 0;
+            const duration = if (scheduled) elapsed else total;
+            std.debug.print("rabitq_wave arm={d} bits={d} warm={} scheduled={} overlap={d} ordered={d} same_as_control={d} reranked={d} duration_ns={d} max_ns={d} reads={d} bytes={d}\n", .{ arm, bits, round != 0, scheduled, overlap, ordered, same, reranks, duration, slowest, reads, bytes });
+            if (round == 0) {
+                if (scheduled and reads == 0) return error.MissingBenchmarkDevice;
+                measurements[arm] = .{ .duration = duration, .slowest = slowest, .overlap = overlap, .reads = reads };
+            }
         }
     }
-    if (!exercised) return error.QuantizationNotExercised;
-    if (changed != 0) return error.OrderedRankingChanged;
+    for (arms, 0..) |bits, i| {
+        if (bits != 4) continue;
+        for (arms, 0..) |base, j| {
+            if (base != 1) continue;
+            const candidate = measurements[i];
+            const baseline = measurements[j];
+            if (candidate.overlap < baseline.overlap) return error.RecallRegression;
+            if (candidate.duration >= baseline.duration or (scheduled and (candidate.slowest >= baseline.slowest or candidate.reads >= baseline.reads))) return error.NoRepeatableSpeedup;
+        }
+    }
 }
