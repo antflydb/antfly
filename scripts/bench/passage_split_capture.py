@@ -109,7 +109,15 @@ def muts(base, root, encoding, select):
                 yield key, (gen, seq, rev), data, str(path), off
     ex = [struct.unpack_from(">QQ", b, 72 + i * 48) for i in range(n)]
     gen, total = struct.unpack_from(">QQ", b, 28)
-    ex.append((gen, total - sum(k for _, k in ex)))
+    # CURRENT can lag complete commits in the active WAL. Only accept
+    # this stopped fixture when every frame verifies and the last frame
+    # commits. Refuse partial tails even if the server could repair them.
+    active = base / root / f"wal-{gen}.afvw"
+    floor = total - sum(k for _, k in ex)
+    length = active.stat().st_size if active.exists() else 0
+    if not 0 <= floor <= length <= 512 * 1024 * 1024:
+        raise ValueError("invalid active WAL length")
+    ex.append((gen, length))
     for gen, count in ex:
         if not count:
             continue

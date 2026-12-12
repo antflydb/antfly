@@ -3303,3 +3303,69 @@ issued 839 each. All transferred 5,918,720 bytes and verified all
 834 vectors. Warm repeats took 0.83–1.15 ms with zero device reads.
 The time difference was within control variation. Keep the wider
 policy experimental.
+
+#### Actual eight-load receipt on `16b96c54e3`
+
+The Linux ReleaseFast server (SHA-256
+`62c9e2fe464979c0aa98e7856eb823fab9d16b0790e5b58b7439ee5c36c264ca`)
+ran the compact HTTP arm once with member logging. Treat this as a
+capture. The extra log traffic prevents a clean timing comparison.
+All 1,024 writes acknowledged. The process advanced from 9078 to
+9110/9110 before restart. Targeted visibility, broad rank one and
+observed convergence took 12.15, 12.66 and 13.62 s after the final
+acknowledgement. The scheduler recorded 41 successes and one late
+skip on the last arrival. No issued read failed or violated scope.
+All 264 post-readiness checks passed. This misses both the zero-skip
+and freshness gates.
+
+All eight generation lookups succeeded with no fallback. The loads
+contained 167, 163, 168, 168, 168, 166, 166 and 168 vectors. Location
+resolution took 5.08 ms, payload loading 10.28 s. The independent
+reader found 160 reference keys in the committed active WAL beyond
+the manifest byte count. It checks the complete file, rejecting
+partial frames, bad CRCs or an uncommitted tail. The payload layer
+had 106 WAL and 1,228 mapped positions. These counts measure
+different layers. There were 581 distinct payload digests.
+
+On the 4-vCPU, 8-GiB VM the repeated in-process control verified
+932,254 guest pages nonresident before each cold arm. The host cache
+was uncontrolled. Without a device cap, the first and last controls
+took 65.8 and 17.5 ms for the same 1,331 reads. The following
+comparisons use a 300 read IOPS limit on the lower device. The
+baseline includes the production adaptive advice policy.
+
+| Mode | Device reads | Bytes | Cold payload pass s |
+| --- | ---: | ---: | ---: |
+| Control | 1,331 | 8,761,344 | 4.410 |
+| Wide | 1,280 | 8,761,344 | 4.217 |
+| Wide | 1,280 | 8,761,344 | 4.114 |
+| Control | 1,331 | 8,761,344 | 4.428 |
+
+The wider policy reduced reads by 3.8%. Warm passes took 2.2–3.0 ms
+and issued zero reads. The capped fixture reproduces multi-second
+payload delay. It does not explain the full 10.28 s server observation.
+
+Set `ANTFLY_BENCH_SPLIT_PREFETCH=share_series` for a second comparison
+using the production advice width throughout. Before eviction the
+fixture groups actual payloads by SHA-256 and compares all bytes with
+the representative. It prefers resident WAL values. Only the middle
+two trials use these slots. Every pass validates every decoded matrix
+destination against the independent plan. The representative map
+uses future requests from all eight loads and remains test-only.
+
+| Mode | Device reads | Bytes | Cold s | Warm ms | RSS after cold KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control | 1,331 | 8,761,344 | 4.364 | 2.92 | 26,516 |
+| Shared | 534 | 3,407,872 | 1.725 | 1.95 | 21,300 |
+| Shared | 534 | 3,407,872 | 1.621 | 2.06 | 21,248 |
+| Control | 1,331 | 8,761,344 | 4.427 | 2.99 | 26,484 |
+
+All warm passes issued zero reads. Grouping cost 21.45 ms with
+already resident payloads and zero device reads. The process peak
+including shard opening was 750,592 KiB. The measured 60% reduction
+in reads requires representatives to be available when the split
+starts. Building them on demand from cold vectors would incur
+the very reads the experiment avoids. A production trial should
+construct verified representatives on the write or checkpoint path,
+bind their lifetime to the data generation, and charge preparation
+and reopening separately. No production read policy changes here.
