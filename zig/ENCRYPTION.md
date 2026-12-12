@@ -5986,7 +5986,10 @@ The retained native AFE audit matched the exact ciphertext and reported
 the historical primary wrapping key alongside the independent outer key.
 Stripped package `595bd83bb47f` repeated both drills and found the inner
 XChaCha20-Poly1305 envelope in an AES-256-GCM export. Its run inventory
-matched the sealed primary files retained by each drill.
+matched the sealed primary files retained by each drill. Both drills
+also passed on stripped package `b1b7910b0b80`. In the document drill,
+the classified projection count matched the captured full-text segments
+and the sealed catalog and WAL checkpoint files.
 The stripped macOS arm64 ReleaseFast
 CLI `15677ad39407` also passed the native Raft recovery, QuePaxa
 relational data-key rotation, and pgcrypto interoperability drills.
