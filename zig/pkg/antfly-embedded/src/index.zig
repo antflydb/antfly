@@ -105,6 +105,12 @@ pub const SegmentData = union(enum) {
     pub fn initReader(self: SegmentData, allocator: Allocator) !segment_mod.SegmentReader {
         return switch (self) {
             .native => |value| segment_mod.SegmentReader.initSource(allocator, value),
+            .mmap, .artifact => blk: {
+                var reader = try segment_mod.SegmentReader.init(allocator, self.bytes());
+                if (builtin.is_test and builtin.os.tag == .linux)
+                    reader.benchmark_mapped_crc = @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_TEXT_CRC_HINTS");
+                break :blk reader;
+            },
             else => segment_mod.SegmentReader.init(allocator, self.bytes()),
         };
     }

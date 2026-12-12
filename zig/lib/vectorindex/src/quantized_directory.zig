@@ -1216,6 +1216,9 @@ pub const VerifiedReader = struct {
     projection_verification: []std.atomic.Value(u8),
     mapped_checksum_reads: bool = false,
     residency: if (@import("builtin").is_test) ?@import("passage_residency.zig").Budget else void = if (@import("builtin").is_test) null else {},
+    // Optional frozen-wave instrumentation. Never change production defaults.
+    benchmark_span: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
+    benchmark_groups: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     benchmark_hints: if (@import("builtin").is_test) WavePostingHints else void = if (@import("builtin").is_test) .{} else {},
 
     pub fn init(alloc: Allocator, data: []const u8) !VerifiedReader {
@@ -1395,8 +1398,14 @@ pub const VerifiedReader = struct {
         return span;
     }
 
+    fn adjacentLimit(self: *const VerifiedReader) usize {
+        if (@import("builtin").is_test and self.benchmark_span != 0)
+            return @min(self.benchmark_span, @import("mapped_checksum_read.zig").max_advice_bytes);
+        return 128 * 1024;
+    }
+
     fn adjacentWithin(self: *const VerifiedReader, index: usize, left: usize, right: usize, selected: ?*const std.DynamicBitSetUnmanaged) Span {
-        const cap = 128 * 1024;
+        const cap = self.adjacentLimit();
         const entry = self.reader.entryBytes(index) catch return .{};
         var start = @intFromPtr(entry.ptr);
         var end = start + entry.len;
@@ -1428,7 +1437,7 @@ pub const VerifiedReader = struct {
         const last = self.reader.entryBytes(index + span.after) catch return .{};
         const start = @intFromPtr(first.ptr) - @intFromPtr(self.reader.data.ptr);
         const end = @intFromPtr(last.ptr) - @intFromPtr(self.reader.data.ptr) + last.len;
-        if (start >= end or end - start > 128 * 1024) return .{};
+        if (start >= end or end - start > self.adjacentLimit()) return .{};
         return @import("mapped_checksum_read.zig").advise(self.reader.data[start..end]);
     }
 
@@ -2059,6 +2068,45 @@ test "L2 append after directory materialization publishes a valid larger checkpo
     const reader = try Reader.init(encoded);
     const view = (try reader.get(7)).?;
     try std.testing.expectEqual(@as(usize, 3), view.centroid_distances.len);
+}
+
+test "adjacent posting hints pair selected 4-bit leaves within the page budget" {
+    const alloc = std.testing.allocator;
+    const dims = 768;
+    const n = 168;
+    var prng = std.Random.DefaultPrng.init(3);
+    const rand = prng.random();
+    const vectors = try alloc.alloc(f32, n * dims);
+    defer alloc.free(vectors);
+    for (vectors) |*v| v.* = rand.floatNorm(f32);
+    var q = try @import("antfly_vector").quantizer.RaBitQuantizer.init(alloc, dims, 42, .cosine);
+    defer q.deinit();
+    q.ex_bits = 4;
+    var set = try q.quantize(&@as([dims]f32, @splat(0.1)), vectors, n);
+    defer set.deinit(alloc);
+    try std.testing.expect(set.hasEx());
+    var member_ids: [n]u64 = undefined;
+    for (&member_ids, 0..) |*id, i| id.* = 100 + i;
+
+    var buffered = try Writer.init(alloc, dims, 2);
+    defer buffered.deinit();
+    for (1..6) |id| try buffered.appendWithMemberBytes(id, &set, std.mem.sliceAsBytes(&member_ids));
+    const encoded = try buffered.build();
+    defer alloc.free(encoded);
+    var reader = try VerifiedReader.init(alloc, encoded);
+    defer reader.deinit();
+    var selected = try std.DynamicBitSetUnmanaged.initFull(alloc, 5);
+    defer selected.deinit(alloc);
+    selected.unset(3);
+    // The original ceiling cannot cover two typical extended leaves.
+    try std.testing.expectEqual(@as(u8, 0), reader.planAdjacentSpan(&selected, 0).after);
+    selected.set(0);
+    reader.benchmark_span = 256 * 1024;
+    try std.testing.expectEqual(@as(u8, 1), reader.planAdjacentSpan(&selected, 0).after);
+    try std.testing.expectEqual(@as(usize, 2), selected.count());
+    try std.testing.expectEqual(@as(u8, 0), reader.planAdjacentSpan(&selected, 2).after);
+    try std.testing.expect(selected.isSet(4));
+    for (0..5) |i| try std.testing.expectEqual(@as(u32, 4), (try reader.getAt(i, i + 1)).ex_bits);
 }
 
 test "quantized directory carries extended RaBitQ columns through both writers" {
