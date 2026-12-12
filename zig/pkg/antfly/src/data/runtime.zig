@@ -14683,9 +14683,11 @@ pub const DataServer = struct {
         if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
         try context.ensureActive();
         try request.validate();
-        if (request.scope.authority != .raft or request.scope.fence.role != .merge_source or
-            request.operation == .artifact or request.ownerGroup() != group or
-            assignment.placement.table_id != request.scope.fence.namespace.table_id)
+        const rewrite = request.scope.fence.role == .rewrite_source;
+        if (request.scope.authority != .raft or request.ownerGroup() != group or
+            assignment.placement.table_id != request.scope.fence.namespace.table_id or
+            (request.operation == .artifact and !rewrite) or
+            (rewrite and (assignment.placement.retained_merge != null or request.operation == .revoke)))
             return error.OnlineSourceScopeChanged;
         const host = self.quepaxa_shards orelse return error.GroupLeaderUnavailable;
         const token = @import("quepaxa_table.zig").WorkToken.decode(assignment.token);
@@ -14710,6 +14712,9 @@ pub const DataServer = struct {
             request;
         const result = try source.onlineMergeIoAfterBarrier(alloc, group, table, native_request, context);
         errdefer alloc.free(result);
+        // Rewrite source reads can assemble a retained frame or prepare a
+        // local export. Recheck the committed work assignment after that I/O.
+        if (rewrite) _ = try mounted.observeOnlineMerge(alloc, table, token, context, false, null, false);
         if (host.workRoutingMount(group, assignment.placement, token) == null) return error.ShardWorkChanged;
         if (request.operation == .revoke) {
             const prepared: contract.Prepared = .{ .scope = request.scope, .request = onlineMergeRevokeBatch(request.scope, cut.ordinary_source) };
@@ -14726,7 +14731,7 @@ pub const DataServer = struct {
                     parsed.value.eligible = false;
                 } else if (ordinary.phase != .rolled_back and ordinary.phase != .finalized) return error.TransitionOperationBusy;
             }
-            if (parsed.value.eligible) {
+            if (parsed.value.eligible and !rewrite) {
                 const versions = @import("../common/data_raft_protocol.zig");
                 const binding = parsed.value.artifact_catalog orelse return error.OnlineMergeReceiptMismatch;
                 // At first admission every applying voter must understand

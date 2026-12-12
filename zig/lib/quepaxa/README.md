@@ -556,8 +556,13 @@ performance under failover.
 Staged SQL schema rewrites such as column rename still require QuePaxa
 qualification. The Raft process baseline recovers the published rewrite
 and its original job after cold metadata and data restarts. QuePaxa data
-shards need a fenced rewrite donor path. The mixed deployment with
-QuePaxa metadata and Raft data also needs hidden rewrite shard placement.
+shards can read a rewrite donor's schema history and generation handoff
+summary through the signed shard work route. The process test checks
+that the donor refuses reads without a quorum and that a replacement
+worker recovers the same proof after a cold restart. Staged rewrites need
+ordered donor mutations and metadata worker routing through the signed
+donor API. The mixed deployment with QuePaxa metadata and Raft data also
+needs hidden rewrite shard placement.
 [Schema lifecycle tests](../../e2e/antfly/test_system_catalog.py)
 
 Changing an existing deployment between replication modes is outside

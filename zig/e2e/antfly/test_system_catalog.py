@@ -96,7 +96,7 @@ def _execute_distributed_sql(cluster, session, origin, statement):
     return result
 
 
-def _restart_cold_majority(cluster, *, metadata):
+def _restart_cold_majority(cluster, *, metadata, voters=(1, 2)):
     processes = cluster.metadata_procs if metadata else cluster.data_procs
     for process in processes:
         process.kill()
@@ -105,7 +105,7 @@ def _restart_cold_majority(cluster, *, metadata):
     with ThreadPoolExecutor(max_workers=2) as pool:
         restarts = [
             pool.submit(cluster.restart_crashed_node, metadata=metadata, index=index)
-            for index in (1, 2)
+            for index in voters
         ]
         for restart in restarts:
             restart.result()
@@ -898,6 +898,205 @@ def test_distributed_sql_schema_evolution_survives_cold_majority(
         assert cleared["epoch"] == postdrop["epoch"]
         assert cluster.metadata_procs[0].poll() is not None
         assert cluster.data_procs[0].poll() is not None
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
+)
+def test_distributed_sql_rewrite_donor_reads_require_current_work_and_quorum(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    origin = cluster.data_api_urls[0]
+    name = "rewrite_donor_rows"
+
+    with requests.Session() as session:
+        created = _execute_distributed_sql(
+            cluster,
+            session,
+            origin,
+            f"CREATE TABLE {name} (id BIGINT PRIMARY KEY, title TEXT)",
+        )
+        table_id = int(created["ddl_receipt"]["table_id"])
+        cluster.table_ids[name] = table_id
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(name, shard_count=1), timeout_s=90
+        )
+        assert topology, cluster.debug_logs()
+        group = next(iter(topology[1]))
+        _execute_distributed_sql(
+            cluster, session, origin, f"INSERT INTO {name} VALUES (1, 'retained')"
+        )
+
+        snapshot = cluster.metadata_snapshot(0)
+        status = snapshot["status"]
+        table = next(
+            row for row in snapshot["tables"] if int(row["table_id"]) == table_id
+        )
+        source_range = next(
+            row for row in snapshot["ranges"] if int(row["group_id"]) == group
+        )
+        placements = {
+            int(row["record"]["local_node_id"]): row["record"]
+            for row in snapshot["placement_intents"]
+            if int(row["record"]["group_id"]) == group
+        }
+        namespace = {
+            "table_id": table_id,
+            "shard_id": int(source_range.get("doc_identity_shard_id") or group),
+            "range_id": int(
+                source_range.get("doc_identity_range_id") or source_range["range_id"]
+            ),
+        }
+        target_group = 1 if group != 1 else 2
+        scope = {
+            "fence": {
+                "role": "rewrite_source",
+                "transition_id": 1,
+                "attempt": 0,
+                "admission_epoch": 0,
+                "owner_group_id": group,
+                "peer_group_id": target_group,
+                "namespace": namespace,
+                "catalog_digest": [0] * 32,
+            },
+            "receiver_namespace": {
+                "table_id": 1 if table_id != 1 else 2,
+                "shard_id": target_group,
+                "range_id": target_group,
+            },
+            "consumer_epoch": 0,
+            "copy_attempt": {"donor_term": 0, "sequence": 0},
+        }
+
+        def fetch(
+            index, placement, token, operation, source=scope, *, authenticate=True
+        ):
+            headers = internal_service_headers() if authenticate else {}
+            headers["X-Antfly-Online-Merge-Remaining-Ms"] = "5000"
+            if token is not None:
+                headers["X-Antfly-Shard-Work"] = json.dumps(
+                    {"placement": placement, "token": list(token)}
+                )
+            return session.post(
+                cluster.data_urls[index]
+                + f"/internal/v1/groups/{group}/tables/{quote(table['name'], safe='')}/online-merge-io",
+                headers=headers,
+                json={"scope": source, "operation": operation},
+                timeout=8,
+            )
+
+        def observe(voters):
+            def current():
+                for index in voters:
+                    node = cluster.data_node_ids[index]
+                    placement = {
+                        "metadata_group": int(status["metadata_group_id"]),
+                        "metadata_incarnation": status["metadata_incarnation"],
+                        "table_id": table_id,
+                        "node": node,
+                        "placement_version": int(placements[node]["metadata_version"]),
+                    }
+                    owner = session.post(
+                        cluster.data_urls[index]
+                        + f"/internal/v1/groups/{group}/quepaxa/work-owner",
+                        headers=internal_service_headers(),
+                        json=placement,
+                        timeout=5,
+                    )
+                    if owner.status_code in (503, 504):
+                        continue
+                    assert owner.ok, owner.text
+                    encoded = owner.json()
+                    token = (
+                        encoded.encode() if isinstance(encoded, str) else bytes(encoded)
+                    )
+                    assert len(token) == 104, token
+                    facts = fetch(index, placement, token, {"admission": "donor"})
+                    if facts.status_code in (503, 504):
+                        continue
+                    assert facts.ok, facts.text
+                    result = facts.json()
+                    if result["eligible"]:
+                        return index, placement, token, result
+                return None
+
+            result = wait_until(current, timeout_s=45)
+            assert result, cluster.debug_logs()
+            return result
+
+        owner_index, placement, token, facts = observe(range(3))
+        assert facts["namespace"] == namespace
+        assert facts["donor_term"] == int.from_bytes(token[48:56], "big")
+        assert facts["generation_handoff"]["namespace"] == namespace
+        assert any(
+            "title" in document["schema"]["properties"]
+            for schema in facts["source_schemas"]
+            for document in json.loads(schema)["document_schemas"].values()
+        )
+
+        bound = {
+            **scope,
+            "fence": {
+                **scope["fence"],
+                "attempt": 1,
+                "admission_epoch": facts["next_topology_epoch"],
+                "catalog_digest": facts["catalog_digest"],
+            },
+            "consumer_epoch": facts["next_consumer_epoch"],
+            "copy_attempt": {
+                "donor_term": facts["donor_term"],
+                "sequence": facts["next_copy_sequence"],
+            },
+        }
+        donor_status = {"status": "donor"}
+        unsigned = fetch(
+            owner_index, placement, token, donor_status, bound, authenticate=False
+        )
+        assert unsigned.status_code in (401, 403), unsigned.text
+        unassigned = fetch(owner_index, placement, None, donor_status, bound)
+        assert unassigned.status_code == 409, unassigned.text
+        forged = token[:-1] + bytes([token[-1] ^ 1])
+        invalid = fetch(owner_index, placement, forged, donor_status, bound)
+        assert invalid.status_code == 409, invalid.text
+
+        observed = fetch(owner_index, placement, token, donor_status, bound)
+        assert observed.ok, observed.text
+        assert observed.json().get("progress") is None, observed.text
+
+        survivors = tuple(index for index in range(3) if index != owner_index)
+        for index in survivors:
+            cluster.data_procs[index].kill()
+        for index in survivors:
+            cluster.data_procs[index].wait(timeout=10)
+        unavailable = fetch(owner_index, placement, token, donor_status, bound)
+        assert unavailable.status_code in (503, 504), unavailable.text
+
+        _restart_cold_majority(cluster, metadata=False, voters=survivors)
+        replacement, new_placement, new_token, recovered = observe(survivors)
+        assert int.from_bytes(new_token[64:72], "big") > int.from_bytes(
+            token[64:72], "big"
+        )
+        for field in (
+            "namespace",
+            "catalog_digest",
+            "source_schemas",
+            "generation_handoff",
+            "next_topology_epoch",
+            "next_consumer_epoch",
+            "next_copy_sequence",
+        ):
+            assert recovered[field] == facts[field], field
+        current = fetch(replacement, new_placement, new_token, donor_status, bound)
+        assert current.ok, current.text
+        assert current.json().get("progress") is None, current.text
+        stale_generation = token[:56] + new_token[56:64] + token[64:]
+        stale = fetch(replacement, new_placement, stale_generation, donor_status, bound)
+        assert stale.status_code == 409, stale.text
+
+        cluster.restart_crashed_node(metadata=False, index=owner_index)
+        stale = fetch(owner_index, placement, token, donor_status, bound)
+        assert stale.status_code == 409, stale.text
 
 
 # Staged rewrite coverage uses Raft while QuePaxa's donor and hidden-shard
