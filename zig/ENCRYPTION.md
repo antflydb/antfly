@@ -4820,6 +4820,22 @@ store. AFB and AFE archives from the previous writer were cold-restored
 into both protected directory and encrypted Lite destinations and retained
 equality lookup and uniqueness enforcement.
 
+After writing an embedded database AFE with the SDK's `backup_to_file`,
+restore it to a fresh path with a separate directory keyring:
+
+```sh
+antfly storage restore-encrypted-directory migration.afe /secure/new-directory \
+  /keys/archive.json recovery /keys/directory.json
+```
+
+The command writes an encrypted sibling generation, verifies the complete
+archive, rebuilds its indexes and publishes the new path with no replacement.
+On success it prints a JSON object with `format` and `path`. Use the directory
+keyring and the same owner ID to cold-open the result before routing traffic.
+Quiesce writes to the source before taking the final migration archive. For
+archives containing policy-managed tables, use the mounted SDK import with
+the destination's field authority.
+
 The physical backup qualification compared the installed full-text segment
 with the captured ciphertext before opening the restored database. After the
 source was deleted, the recovery owner served the original term using the

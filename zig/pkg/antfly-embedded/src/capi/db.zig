@@ -4518,22 +4518,10 @@ pub fn antfly_db_import_encrypted_file(handle_ptr: ?*anyopaque, path: ?[*:0]cons
     var thread_io = std.Io.Threaded.init(a, .{});
     defer thread_io.deinit();
     const io = thread_io.io();
-    const file = std.Io.Dir.cwd().openFile(io, input, .{ .lock = .shared }) catch |err| return encryptedArchiveError(err, @src().fn_name);
-    defer file.close(io);
-    const stat = file.stat(io) catch |err| return encryptedArchiveError(err, @src().fn_name);
-    if (stat.kind != .file) return encryptedArchiveError(error.InvalidBackupRequest, @src().fn_name);
-    if (stat.size > @import("../common/backup_files.zig").default_input_limit) return encryptedArchiveError(error.BackupInputLimitExceeded, @src().fn_name);
-    var raw_buf: [8192]u8 = undefined;
-    var file_reader = file.reader(io, &raw_buf);
-    var limit_buf: [8192]u8 = undefined;
-    var limited = file_reader.interface.limited(.limited64(stat.size), &limit_buf);
-    var ring: @import("../common/secret_keyring.zig").Keyring = .{ .alloc = a, .io = io, .path = key_path };
-    const max_bytes = @import("../storage/lite/portable_restore.zig").max_afb_file_bytes;
-    var source = @import("../storage/encrypted_backup.zig").Opener.init(a, ring.provider(), &limited.interface, max_bytes) catch |err| return encryptedArchiveError(err, @src().fn_name);
-    defer source.deinit(a);
-    var archive = @import("database_backup.zig").StreamArchive.init(a, &source, &limited, @min(stat.size, max_bytes)) catch |err| return encryptedArchiveError(err, @src().fn_name);
-    defer archive.deinit();
-    return importDatabaseImage(guard.handle, &archive);
+    var archive: @import("database_backup.zig").EncryptedInput = undefined;
+    archive.init(a, io, input, key_path) catch |err| return encryptedArchiveError(err, @src().fn_name);
+    defer archive.deinit(a, io);
+    return importDatabaseImage(guard.handle, &archive.archive);
 }
 
 pub fn antfly_db_import_backup(handle_ptr: ?*anyopaque, backup: capi.Slice) callconv(.c) capi.ErrorCode {
@@ -4955,7 +4943,8 @@ fn restoreDatabaseArchiveToDirectory(
         defer db.close();
         try @import("database_backup.zig").populate(alloc, &db, null, staged.path(), archive, directory_keys);
     }
-    switch (try staged.publish()) {
+    const outcome = if (mode == .create) try staged.publishNew() else try staged.publish();
+    switch (outcome) {
         .durable => {},
         .durability_uncertain => {
             std.log.err("directory restore published but crash durability could not be confirmed path={s}", .{live_path});
@@ -4981,6 +4970,31 @@ test "capi mounted directory import rechecks writer commits under its publicatio
         try writer.batch(.{ .writes = &.{.{ .key = "concurrent", .value = "{}" }}, .sync_level = .write });
     }
     try std.testing.expectError(error.LiteImportTargetNotEmpty, restoreDatabaseArchiveToDirectory(a, std.testing.io, dir.path(), invalid_archive, .import_into_empty, null));
+}
+
+/// Restore an ordinary embedded AFE image into a fresh protected directory.
+pub fn restoreEncryptedDatabasePathToDirectory(
+    alloc: Allocator,
+    io: std.Io,
+    dest_path: []const u8,
+    backup_path: []const u8,
+    archive_keyring: []const u8,
+    owner: []const u8,
+    directory_keyring: []const u8,
+) !void {
+    var input: @import("database_backup.zig").EncryptedInput = undefined;
+    try input.init(alloc, io, backup_path, archive_keyring);
+    defer input.deinit(alloc, io);
+    // Policy-managed archives also need a field authority. Those use the
+    // mounted restore path, which checks the destination authority epochs.
+    if (input.archive.has_managed) return error.Forbidden;
+    const keys = try @import("directory_keys.zig").Mount.init(alloc, .{
+        .owner = owner,
+        .keyring_path = directory_keyring,
+        .index_format = .paged_vector_metadata,
+    });
+    defer keys.deinit();
+    try restoreDatabaseArchiveToDirectory(alloc, io, dest_path, &input.archive, .create, keys);
 }
 
 pub fn restorePortableBackupPathToDirectory(

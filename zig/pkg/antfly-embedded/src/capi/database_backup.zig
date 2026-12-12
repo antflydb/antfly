@@ -324,6 +324,42 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) !Archive {
     return .{ .arena = arena, .next_id = next_id, .images = images };
 }
 
+/// Owns a locked AFE input and its streaming reader chain. Initialize at its
+/// final address and keep it alive until the archive is no longer in use.
+pub const EncryptedInput = struct {
+    const codec = @import("../storage/encrypted_backup.zig");
+
+    file: std.Io.File,
+    file_buffer: [8192]u8,
+    reader: std.Io.File.Reader,
+    limit_buffer: [8192]u8,
+    limited: std.Io.Reader.Limited,
+    source: codec.Opener,
+    archive: StreamArchive,
+
+    pub fn init(self: *EncryptedInput, alloc: std.mem.Allocator, io: std.Io, path: []const u8, keyring: []const u8) !void {
+        if (!std.mem.endsWith(u8, path, ".afe") or keyring.len == 0) return error.InvalidArgument;
+        self.file = try std.Io.Dir.cwd().openFile(io, path, .{ .lock = .shared });
+        errdefer self.file.close(io);
+        const stat = try self.file.stat(io);
+        if (stat.kind != .file) return error.InvalidBackupRequest;
+        if (stat.size > @import("../common/backup_files.zig").default_input_limit) return error.BackupInputLimitExceeded;
+        self.reader = self.file.reader(io, &self.file_buffer);
+        self.limited = self.reader.interface.limited(.limited64(stat.size), &self.limit_buffer);
+        var ring: @import("../common/secret_keyring.zig").Keyring = .{ .alloc = alloc, .io = io, .path = keyring };
+        const max_bytes = lite_restore.max_afb_file_bytes;
+        self.source = try codec.Opener.init(alloc, ring.provider(), &self.limited.interface, max_bytes);
+        errdefer self.source.deinit(alloc);
+        self.archive = try StreamArchive.init(alloc, &self.source, &self.limited, @min(stat.size, max_bytes));
+    }
+
+    pub fn deinit(self: *EncryptedInput, alloc: std.mem.Allocator, io: std.Io) void {
+        self.archive.deinit();
+        self.source.deinit(alloc);
+        self.file.close(io);
+    }
+};
+
 /// AFE frames authenticate before their plaintext enters the unpublished
 /// destination. The AFB digest and AFE terminator must both pass before the
 /// generation can be published. No archive-sized payload spans are retained.

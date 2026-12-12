@@ -413,6 +413,69 @@ def test_directory_relational_index_and_text_segment_at_rest(require_native, tmp
         assert not exposed, exposed
 
 
+def test_packaged_encrypted_directory_restore_publishes_only_verified_generation(require_native, tmp_path):
+    binary = Path(
+        os.environ.get(
+            "ANTFLY_BINARY",
+            str(Path(__file__).resolve().parents[4] / "zig/zig-out/bin/antfly"),
+        )
+    )
+    if not binary.is_file():
+        pytest.skip("set ANTFLY_BINARY to run packaged directory restore")
+    source, target = tmp_path / "source", tmp_path / "restored"
+    archive, damaged = tmp_path / "backup.afe", tmp_path / "damaged.afe"
+    archive_key = write_ring(tmp_path / "archive.json")
+    recovery_key = write_ring(tmp_path / "recovery.json")
+    marker = "private" + secrets.token_hex(25)
+    with af.open(source, storage=af.Storage.DIRECTORY) as db:
+        db.batch_json({"inserts": {"root-entry": {"code": marker}}})
+        db.sql("CREATE TABLE entries (id BIGINT PRIMARY KEY, code TEXT)")
+        db.sql(f"INSERT INTO entries (_id,id,code) VALUES ('entry',1,'{marker}')")
+        db.sql("CREATE UNIQUE INDEX by_code ON entries(code)")
+        db.backup_to_file(archive, keyring=archive_key)
+
+    damaged.write_bytes(archive.read_bytes()[:-1])
+    owner = "recovery"
+
+    def restore(path, input_key, target_key):
+        return subprocess.run(
+            [binary, "storage", "restore-encrypted-directory", path, target, input_key, owner, target_key],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    for path, input_key, target_key in (
+        (damaged, archive_key, recovery_key),
+        (archive, recovery_key, recovery_key),
+        (archive, archive_key, tmp_path / "missing.json"),
+    ):
+        failure = restore(path, input_key, target_key)
+        assert failure.returncode != 0
+        assert not target.exists()
+        assert not list(tmp_path.glob("restored.restore-stage-*"))
+        assert not failure.stdout
+    target.mkdir()
+    sentinel = target / "other-data"
+    sentinel.write_bytes(b"preserve the existing directory")
+    assert restore(archive, archive_key, recovery_key).returncode != 0
+    assert sentinel.read_bytes() == b"preserve the existing directory"
+    sentinel.unlink()
+    target.rmdir()
+
+    success = restore(archive, archive_key, recovery_key)
+    assert success.returncode == 0, success.stderr
+    assert json.loads(success.stdout) == {"format": "directory", "path": str(target)}
+    options = dict(storage=af.Storage.DIRECTORY, mode=af.OpenMode.READONLY, directory_owner=owner)
+    with pytest.raises(af.errors.AntflyError):
+        af.open(target, directory_keyring=archive_key, **options)
+    archive_key.unlink()
+    with af.open(target, directory_keyring=recovery_key, **options) as db:
+        assert db.lookup("root-entry")["code"] == marker
+        assert db.sql(f"SELECT code FROM entries WHERE code='{marker}'")["rows"] == [[marker]]
+    assert all(marker.encode() not in path.read_bytes() for path in target.rglob("*") if path.is_file())
+
+
 def test_directory_full_text_survives_background_merge_and_cold_reopen(require_native, tmp_path):
     root = tmp_path / "merged"
     options = dict(
