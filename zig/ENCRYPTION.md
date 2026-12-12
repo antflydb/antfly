@@ -286,7 +286,7 @@ and migration qualification.
 | Transparent tables | A Lite file key covers resident document and relational tables. Directory primaries protect the WAL, changefeed, runs and live manifests through flush, ingest, compaction and split. Fresh embedded directory keyring owners also encrypt their full-text WAL, catalog and immutable segments, their sparse WAL, manifests and sorted runs, each LEANN graph store, the shared exact-vector blocks, WAL, generation manifest and build spills, and bounded HBC posting segments. Earlier directory enrollments can expose indexed values or row IDs in secondary files. Root and named owners can have independent keys. Explicitly enrolled Raft peers have recovered encrypted consensus logs, apply state and transferred checkpoints. Three HTTP voters recovered a committed row after one voter was offline. The native public document path covers policy-selected CREATE, point lookup, single-range batch and DELETE in the default namespace. A six-process packaged test exercised cold recovery, voter outage during deletion, and background reclamation alongside a same-name successor. [Managed directory primaries](#managed-directory-primaries) | Repeat packaged cold recovery and reclamation across platforms and larger fleets. Qualify replacement voters, membership changes and all history, secondary index, artifact and temporary storage paths. |
 | Values and derivatives | PostgreSQL 18.7 and Antfly exchange encrypted text and binary values. Pgwire tests recovered ciphertext from a relational `bytea` column after restart. The embedded owner supports up to 16 document string leaves or 16 binary relational columns under one policy. The Python SDK was verified against the native library with multiple nested paths and a public patch after reopening without the field key. Six-process tests verified multi-path document enrollment after a rolling metadata upgrade and leader failover. Signed grants authorize reads, writes and decryption. Embedded and six-process tests verified independent decryption roles for nested document fields and binary columns. They exercised archive restore, prepared SQL reads after grant revocation, and mixed-version enrollment. A six-process cluster test commits a binary value through the managed Raft owner, then reads the public projection and protected `bytea` through pgwire. Granting and revoking the decrypt role changes access in the same session. The cluster also supports multiple protected relational columns under one shared policy. Tests verified selective writes and receipt recovery across data-leader failover after upgrading an older metadata voter and data replica. The tests scan each enrolled data replica for the raw and base64-encoded private values. [Managed relational enrollment](e2e/antfly/test_managed_enrollment.py) Named tables support atomic document batches and read-only SQL over public relational columns and equality indexes. An embedded public equality index can require its own read role. Whole or selected encrypted directory archives recover both kinds of managed table. [Named enrollments and recovery](#named-managed-tables-in-an-embedded-directory) · [Pgcrypto interoperability](e2e/antfly/test_pgcrypto.py) Packaged cluster tests checked source grants and row images on artifact projections, dependency reports and reverse impact. [Context source authorization](e2e/antfly/test_context_sources_auth.py) | Extend managed SQL beyond exact-key operations. Extend inherited row authorization qualification across graph traversal, ranked queries, derivative search, snippets and embeddings. |
 | Post-quantum migration | The strict TLS profile requires hybrid ML-KEM-1024 key establishment and ML-DSA-87 server authentication. Packaged-server tests cover HTTPS and PostgreSQL ingress, Raft traffic and checkpoint recovery for protected documents and relational rows, QuePaxa catalog, agent, and data peer traffic, and standby WAL replication across an ML-DSA-87 CA rollover. Signed backup recovery passed across a verifier rotation with independent ML-DSA-87 and SLH-DSA trust roots. S3 and KMS have explicit hybrid key-exchange policies and deployment evidence checks. [Post-quantum migration](#post-quantum-migration) | Qualify the deployed clients, proxies, storage and KMS connections. Finish migrating Ed25519 proof families. |
-| Key lifecycle | Lite files and archives accept independent offline or AWS KMS wrapping keys. A stopped directory primary supports in-place rewrap. The Lite CLI can rewrap a copy or rewrite its pages under a fresh file ID and data key. Named protected tables can rewrap their field key in one metadata write or switch their file wrapping key by publishing a verified successor generation. Named embedded tables can replace both data keys in resumable pages and recover the resulting encrypted backup with the successor keys. Retained archives preserve the historical envelopes they need for recovery. [Named table rotation](#rotating-a-named-tables-wrapping-keys) | Qualify live IAM recovery and fleet-wide rotation. Qualify large managed-field migrations, extend migration to clustered owners and reconcile retained copies before retiring a key. |
+| Key lifecycle | Lite files and archives accept independent offline or AWS KMS wrapping keys. A stopped directory primary supports in-place rewrap. The Lite CLI can rewrap a copy or rewrite its pages under a fresh file ID and data key. Named protected tables can rewrap their field key in one metadata write or switch their file wrapping key by publishing a verified successor generation. Named embedded tables can replace both data keys in resumable pages and recover the resulting encrypted backup with the successor keys. Retained archives preserve the historical envelopes they need for recovery. A QuePaxa native restore with overwrite replaces the primary and change-journal data keys on all three voters while retaining the table name. [Named table rotation](#rotating-a-named-tables-wrapping-keys) · [QuePaxa table rotation](#rotating-quepaxa-table-data-keys) | Qualify live IAM recovery and fleet-wide rotation. Qualify large managed-field migrations, extend migration to clustered owners and reconcile retained copies before retiring a key. |
 
 Three packaged cold-recovery cases passed with the complete-image
 validation reuse in `b08a904199` and with the borrowed batch payloads
@@ -4426,6 +4426,36 @@ available while the original coordinator was still offline. The drill
 then restarted the old coordinator and cold-restarted all data voters to
 verify the restored document search and relational index reads.
 [QuePaxa rotation and restore drill](e2e/antfly/test_backup_restore.py)
+
+#### Rotating QuePaxa table data keys
+
+For a table data-key replacement, quiesce writes for the final native
+backup and hold them through cutover. Follow the wrapping-key rollout
+above if the wrapping key is also changing. Keep the backup's historical
+key available for recovery and set the successor wrapping key active on
+the data voters. Request a cluster restore of the retained backup with
+`restore_mode: overwrite`. The restore validates fresh table groups
+before replacing the catalog binding. The original table can serve
+reads while the restore waits for the historical key.
+
+Verify the catalog now routes to the replacement groups. On each data
+voter, authenticate the replacement primary and change-journal
+envelopes with `antfly storage verify-directory-key`. Compare the
+authenticated store IDs with the originals, check that the replacement
+wrapping key opens each envelope, and verify reads after cold reopen.
+Resume writes after the new groups are healthy. Reconcile older groups,
+snapshots and retained backups before retiring their keys.
+
+The stripped macOS arm64 CLI `c2935ef189f2` passed document and indexed
+relational replacement drills. The original table remained readable
+while the job waited for the backup key. In the relational drill a new
+coordinator continued the same job after the previous owner crashed.
+Both drills authenticated six new store IDs across the successor
+primaries and change journals, verified that the original wrapping key
+could not open their envelopes, and served indexed reads after restarting
+all three data voters with only the successor key mounted. The retained
+native backup still required the historical key.
+[QuePaxa rotation drill](e2e/antfly/test_backup_restore.py)
 
 #### Migrating a plaintext Raft table to QuePaxa by backup and restore
 

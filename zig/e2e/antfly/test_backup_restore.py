@@ -3256,13 +3256,19 @@ def test_three_by_three_cluster_backup_restore_through_metadata_public_api(
 
 
 def _restore_fresh_tables(
-    cluster, session, repository, *, request_key, before_wait=None
+    cluster,
+    session,
+    repository,
+    *,
+    request_key,
+    before_wait=None,
+    restore_mode="fail_if_exists",
 ):
     def admit_restore():
         for index, base in enumerate(cluster.metadata_public_urls):
             response = session.post(
                 f"{base}/restore",
-                json={**repository, "restore_mode": "fail_if_exists"},
+                json={**repository, "restore_mode": restore_mode},
                 headers={"Idempotency-Key": request_key},
                 timeout=5,
             )
@@ -3328,16 +3334,18 @@ def _indexed_body_schema() -> dict:
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
 @pytest.mark.parametrize(
-    ("storage_mode", "fail_over_restore"),
+    ("storage_mode", "fail_over_restore", "replace_live"),
     [
-        pytest.param("document", False, id="document"),
-        pytest.param("relational", False, id="relational"),
-        pytest.param("document", True, id="document-restore-failover"),
-        pytest.param("relational", True, id="relational-restore-failover"),
+        pytest.param("document", False, False, id="document"),
+        pytest.param("relational", False, False, id="relational"),
+        pytest.param("document", True, False, id="document-restore-failover"),
+        pytest.param("relational", True, False, id="relational-restore-failover"),
+        pytest.param("document", False, True, id="document-data-key-rotation"),
+        pytest.param("relational", True, True, id="relational-data-key-rotation"),
     ],
 )
 def test_quepaxa_encrypted_replica_survives_cold_restart(
-    tmp_path, monkeypatch, storage_mode, fail_over_restore
+    tmp_path, monkeypatch, storage_mode, fail_over_restore, replace_live
 ):
     def write_keyring(name, key_id="journal"):
         path = tmp_path / name
@@ -3566,18 +3574,8 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 process.kill()
             for process in cluster.data_procs:
                 process.wait(timeout=10)
-            primary_stores = []
-            for node in range(4, 7):
-                root = cluster.root / f"data-{node}-replicas"
-                journal = root / f"group-{group}" / f"node-{node}" / "wal"
-                assert (journal / "directory.key").is_file()
-                assert (journal / "wal.protection").is_file()
-                projection = root / "data-apply-groups" / f"group-{group}"
-                identity = (root / "root_identity.checkpoint").read_bytes()
-                assert identity.startswith(b"AFROOTI1") and len(identity) == 32
-                owner = f"antfly/data-raft/apply/v1/{identity[12:28].hex()}"
-                verify_key(root / "data-apply-store", owner + "/root", data_ring)
-                verify_key(projection, f"{owner}/group-{group}", data_ring)
+
+            def table_stores(root, group, identity):
                 group_root = root / f"group-{group}"
                 primary = group_root / "table-db"
                 assert (group_root / "table-directory-key.enrolled").is_file()
@@ -3590,13 +3588,30 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 journal_owner = hashlib.sha256(
                     b"antfly/quepaxa/change-journal/v1\x00" + primary_owner.encode()
                 ).hexdigest()
-                stores = (
+                return (
                     (primary, primary_owner),
                     (primary / "change_journal", journal_owner),
                 )
+
+            primary_stores = []
+            original_store_ids = set()
+            for node in range(4, 7):
+                root = cluster.root / f"data-{node}-replicas"
+                journal = root / f"group-{group}" / f"node-{node}" / "wal"
+                assert (journal / "directory.key").is_file()
+                assert (journal / "wal.protection").is_file()
+                projection = root / "data-apply-groups" / f"group-{group}"
+                identity = (root / "root_identity.checkpoint").read_bytes()
+                assert identity.startswith(b"AFROOTI1") and len(identity) == 32
+                owner = f"antfly/data-raft/apply/v1/{identity[12:28].hex()}"
+                verify_key(root / "data-apply-store", owner + "/root", data_ring)
+                verify_key(projection, f"{owner}/group-{group}", data_ring)
+                stores = table_stores(root, group, identity)
+                primary = stores[0][0]
                 primary_stores.append(stores)
                 for path, directory_owner in stores:
-                    verify_key(path, directory_owner, primary_ring)
+                    receipt = verify_key(path, directory_owner, primary_ring)
+                    original_store_ids.add(receipt["store_id"])
                 if storage_mode == "document":
                     index_root = primary / "indexes" / "full_text_index_v0"
                     segments = set((index_root / "segments").glob("*.seg"))
@@ -3721,7 +3736,8 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             verify_key(archived, archive_owner, primary_ring)
             verify_key(archived, archive_owner, next_primary_ring, None)
 
-            _delete_cluster_table_and_observe(cluster, session, table, *topology)
+            if not replace_live:
+                _delete_cluster_table_and_observe(cluster, session, table, *topology)
             next_only = json.loads(next_primary_ring.read_text())
             recovery_ring = {
                 **next_only,
@@ -3738,10 +3754,15 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             waiting_job = None
             offline_metadata = None
 
-            def require_hidden_destination():
+            def verify_pending_publication():
                 for base in cluster.data_api_urls:
                     response = session.get(f"{base}/tables/{table}", timeout=5)
-                    assert response.status_code == 404, response.text
+                    if replace_live:
+                        current = _check_response(response)
+                        assert int(current["table_id"]) == topology[0], current
+                        assert read_retained(base)["body"] == marker
+                    else:
+                        assert response.status_code == 404, response.text
 
             def supply_historical_key_after_rejection(read_job, terminal, owner_index):
                 nonlocal waiting_job, offline_metadata
@@ -3767,7 +3788,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     return job
 
                 waiting_job = wait_for_key_rejection(0)
-                require_hidden_destination()
+                verify_pending_publication()
                 if fail_over_restore:
                     owner = cluster.metadata_procs[owner_index]
                     owner.kill()
@@ -3778,7 +3799,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         recovered_job
                     )
                     waiting_job = recovered_job
-                    require_hidden_destination()
+                    verify_pending_publication()
                 replace_keyring(recovery_ring)
 
             try:
@@ -3788,6 +3809,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     repository,
                     request_key="rewrapped-table-recovery",
                     before_wait=supply_historical_key_after_rejection,
+                    restore_mode="overwrite" if replace_live else "fail_if_exists",
                 )
                 assert waiting_job is not None
                 assert restored["attempt_id"] == waiting_job["attempt_id"], restored
@@ -3803,6 +3825,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     timeout_s=90,
                 )
                 assert restored_topology is not None, cluster.debug_logs()
+                assert restored_topology[0] != topology[0]
                 assert restored_topology[1].isdisjoint(topology[1])
             finally:
                 replace_keyring(next_only)
@@ -3811,6 +3834,21 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 process.kill()
             for process in cluster.data_procs:
                 process.wait(timeout=10)
+            (restored_group,) = restored_topology[1]
+            replacement_store_ids = set()
+            for node in range(4, 7):
+                root = cluster.root / f"data-{node}-replicas"
+                identity = (root / "root_identity.checkpoint").read_bytes()
+                for path, directory_owner in table_stores(
+                    root, restored_group, identity
+                ):
+                    receipt = verify_key(
+                        path, directory_owner, next_primary_ring, "table-next"
+                    )
+                    verify_key(path, directory_owner, primary_ring, None)
+                    replacement_store_ids.add(receipt["store_id"])
+            assert len(original_store_ids) == len(replacement_store_ids) == 6
+            assert original_store_ids.isdisjoint(replacement_store_ids)
             for index in range(3):
                 cluster.restart_crashed_node(metadata=False, index=index)
             for api_url in cluster.data_api_urls:
