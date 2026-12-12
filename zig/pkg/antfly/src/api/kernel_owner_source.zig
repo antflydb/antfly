@@ -918,8 +918,19 @@ test "startup reconciliation keeps an admitted busy owner for the next read and 
     var found = try next.owner().lookupJson("docs", "{\"key\":\"marker\",\"include_all_fields\":true}");
     defer found.deinit();
     try std.testing.expect(std.mem.indexOf(u8, found.bytes(), "persisted-page") != null);
-    next.requestTransientRetirement();
+    // A successful retry used to request physical close here. Leave
+    // the same owner available through the next foreground lookup.
+    try std.testing.expect(next.finishIdleInspection(true));
     next.deinit();
+    try std.testing.expectEqual(@as(usize, 1), source.ownerCountForTest());
+    var foreground = try source.acquireDescriptorOnce(1, "docs", path, descriptor, .shared, .transient, .forLookup(.{}));
+    defer foreground.deinit();
+    try std.testing.expect(foreground.entry == original);
+    var after = try foreground.owner().lookupJson("docs", "{\"key\":\"marker\",\"include_all_fields\":true}");
+    defer after.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, after.bytes(), "persisted-page") != null);
+    try std.testing.expect(!foreground.finishIdleInspection(true));
+    foreground.deinit();
     try std.testing.expectEqual(@as(usize, 0), source.ownerCountForTest());
     // Control: replay the former unpromoted-busy disposition against the
     // same root. Hold physical close where storage would drain workers.
@@ -1639,6 +1650,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         /// Status and maintenance leases only borrow it until their release.
         resident: bool = false,
         transient_retirement_pending: bool = false,
+        // A transient opened by recovery can need a second inspection
+        // immediately before its first foreground request arrives.
+        startup_handoff: enum { none, retry, waiting } = .none,
         /// Writer preference for structural reconciliation. Once an exclusive
         /// caller observes live readers, new observational/foreground readers
         /// must stop entering so the existing leases can drain.
@@ -1698,8 +1712,38 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .busy => self.exclusive,
                 .reader_conflict => true,
             };
+            if (opened_transient and keep) {
+                lock(&self.source.mutex.state);
+                defer self.source.mutex.unlock();
+                if (!self.entry.resident and !self.entry.retired and !self.entry.transient_retirement_pending)
+                    self.entry.startup_handoff = .retry;
+            }
             if (opened_transient and !keep) self.requestTransientRetirement();
             self.deinit();
+        }
+
+        // Give a successful startup retry one handoff to foreground
+        // admission. Bound idle retention to one owner per source. The next
+        // idle inspection retires it normally. A real foreground acquisition
+        // still goes through descriptor, generation and restore validation.
+        fn finishIdleInspection(self: *Lease, startup_retry: bool) bool {
+            lock(&self.source.mutex.state);
+            defer self.source.mutex.unlock();
+            const entry = self.entry;
+            if (entry.resident or entry.retired or entry.transient_retirement_pending) return false;
+            if (startup_retry and entry.startup_handoff == .retry and !entry.catalog_deferred and
+                !entry.opened_for_historical_apply and !entry.exclusive_pending)
+            {
+                for (self.source.entries.items) |other| {
+                    if (other.startup_handoff == .waiting and !other.resident and !other.retired) break;
+                } else {
+                    entry.startup_handoff = .waiting;
+                    return true;
+                }
+            }
+            entry.startup_handoff = .none;
+            entry.transient_retirement_pending = true;
+            return false;
         }
 
         fn requestTransientRetirement(self: *Lease) void {
@@ -4031,7 +4075,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         // strands durable work until an unrelated foreground request happens
         // to reopen the group. Keep only owners with observed background debt;
         // idle groups preserve the bounded transient-open contract.
-        if (retain_for_background_work) lease.retain() else lease.requestTransientRetirement();
+        if (retain_for_background_work) {
+            lease.retain();
+        } else if (lease.finishIdleInspection(staged_result != null and whole_configured)) {
+            report(trace_id, group_id, "startup_handoff");
+        }
         return .{
             .result = localStructuralReconcileResult(result),
             .runtime_status = observed,
