@@ -2272,8 +2272,12 @@ relational rows, catalogs, and indexes directly into encrypted pages under
 a fresh data key. It folds committed redo into the new checkpoint and
 preserves the source's redo capability. Antfly publishes the destination
 after the encrypted generation is durable. An existing output path
-blocks publication. If a legacy key exceeds the encrypted page capacity,
-the command fails before publishing an output.
+blocks publication. The migration keeps the original page size when the
+records fit. When a live record needs room for its legacy key and the
+authentication tag, Antfly retries the same pinned checkpoint using the
+next supported page size. If the file is already at the largest supported
+page size and the record still exceeds capacity, migration fails before
+publication.
 
 Open the verified file with the destination keyring, check indexed reads,
 then switch the service configuration to the new path. Keep the original
@@ -2291,6 +2295,17 @@ RSS). The fixture disabled full-text indexing. The measurement covers
 conversion and publication. File integrity and three sampled document
 digests passed after reopening.
 [Standalone migration drill](e2e/antfly/test_lite_schema_handoff.py)
+
+The stripped macOS arm64 CLI `a147af34608c5` migrated a 4,030-byte
+document ID by widening the file from 4 KiB to 8 KiB pages. The previous
+package `d97451129e97` opened and updated the converted file. Both
+packages recovered the update from a subsequent physical snapshot.
+Native tests covered maximum-length catalog keys and external values
+across the change in page size. The AFE export succeeded for the wide-key
+fixture. Restoring that archive to an encrypted Lite file failed before
+publication. Retain a physical encrypted snapshot for databases with these
+keys until portable restore is qualified.
+[Wide-key recovery drill](e2e/antfly/test_encrypted_volume_recovery.py)
 
 ### Use independent Lite database and backup keys
 

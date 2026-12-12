@@ -1289,6 +1289,7 @@ pub const sealed_redo_format_bit: u32 = 1 << 30;
 pub const sealed_tail_format_bit: u32 = 1 << 29;
 const redo_frontier_page_count = 2;
 pub const default_page_size: u32 = 4096;
+const max_native_page_size: u32 = 64 * 1024;
 
 /// §9.5/§9.7a: explicit, independently-encoded mode bits, read from/written
 /// to `feature_flags_offset`. Replaces the old magic-implied mode
@@ -19613,7 +19614,7 @@ pub const NativeFile = struct {
             .path = @constCast(""),
             .file = destination.file,
             .page_cipher = destination.page_cipher,
-            .header = .{ .page_size = self.header.page_size },
+            .header = .{ .page_size = destination.header.page_size },
             .no_sync = true,
             .page_cache_enabled = .init(false),
             .max_file_bytes = self.vacuum_workspace_limit,
@@ -19717,6 +19718,7 @@ pub const NativeFile = struct {
         self: *NativeFile,
         compact_file: std.Io.File,
         target_cipher: ?*redo_log.FileCipher,
+        output_header: Header,
         root: CatalogRoot,
         next_page_id: *u64,
         destination_root_page: *u64,
@@ -19727,8 +19729,7 @@ pub const NativeFile = struct {
         defer cursor.deinit();
 
         const io = self.runtimeIo();
-        var writer = NativeFile{ .allocator = self.allocator, .io_impl = undefined, .borrowed_io = io, .path = @constCast(""), .file = compact_file, .page_cipher = target_cipher, .header = self.header, .page_cache_enabled = .init(false), .max_file_bytes = self.vacuum_workspace_limit };
-        writer.header.indexed_reclamation = self.header.indexed_reclamation or self.vacuum_target_indexed;
+        var writer = NativeFile{ .allocator = self.allocator, .io_impl = undefined, .borrowed_io = io, .path = @constCast(""), .file = compact_file, .page_cipher = target_cipher, .header = output_header, .page_cache_enabled = .init(false), .max_file_bytes = self.vacuum_workspace_limit };
         // See `copyExternalValue`'s matching comment: `writer` never closes,
         // so its manifest tracking state must be freed explicitly.
         defer writer.manifest_builder.deinit(self.allocator);
@@ -19765,6 +19766,7 @@ pub const NativeFile = struct {
         self: *NativeFile,
         compact_file: std.Io.File,
         target_cipher: ?*redo_log.FileCipher,
+        output_header: Header,
         next_page_id: *u64,
         document_root_page: *u64,
         document_index_root_page: *u64,
@@ -19776,8 +19778,7 @@ pub const NativeFile = struct {
         defer cursor.deinit();
 
         const io = self.runtimeIo();
-        var writer = NativeFile{ .allocator = self.allocator, .io_impl = undefined, .borrowed_io = io, .path = @constCast(""), .file = compact_file, .page_cipher = target_cipher, .header = self.header, .page_cache_enabled = .init(false), .max_file_bytes = self.vacuum_workspace_limit };
-        writer.header.indexed_reclamation = self.header.indexed_reclamation or self.vacuum_target_indexed;
+        var writer = NativeFile{ .allocator = self.allocator, .io_impl = undefined, .borrowed_io = io, .path = @constCast(""), .file = compact_file, .page_cipher = target_cipher, .header = output_header, .page_cache_enabled = .init(false), .max_file_bytes = self.vacuum_workspace_limit };
         // See `copyExternalValue`'s matching comment: `writer` never closes,
         // so its manifest tracking state must be freed explicitly.
         defer writer.manifest_builder.deinit(self.allocator);
@@ -20114,10 +20115,10 @@ pub const NativeFile = struct {
     }
 
     pub fn prepareVacuum(self: *NativeFile, cancel: ?*const maintenance.CancelToken) !VacuumImage {
-        return self.prepareCompactImage(self.path, null, cancel, null);
+        return self.prepareCompactImage(self.path, null, cancel, null, self.header.page_size);
     }
 
-    fn prepareCompactImage(self: *NativeFile, destination: []const u8, snapshot_sequence: ?u64, cancel: ?*const maintenance.CancelToken, rotated_key: ?*GenerationKey) !VacuumImage {
+    fn prepareCompactImage(self: *NativeFile, destination: []const u8, snapshot_sequence: ?u64, cancel: ?*const maintenance.CancelToken, rotated_key: ?*GenerationKey, page_size: u32) !VacuumImage {
         if (cancel) |token| try token.check();
 
         const io = self.runtimeIo();
@@ -20147,7 +20148,9 @@ pub const NativeFile = struct {
         var redo_log_offset_bytes: u64 = 0;
         var redo_log_capacity_bytes: u64 = 0;
 
-        const page_size: usize = @intCast(self.header.page_size);
+        var output_header = self.header;
+        output_header.page_size = page_size;
+        output_header.indexed_reclamation = self.header.indexed_reclamation or self.vacuum_target_indexed;
         var random: [16]u8 = undefined;
         try io.randomSecure(&random);
         const basename = try std.fmt.allocPrint(self.allocator, ".aflite-compact-{x}", .{random});
@@ -20172,14 +20175,14 @@ pub const NativeFile = struct {
         var namespace_directory = NamespaceDirectory.empty;
         defer deinitNamespaceDirectory(self.allocator, &namespace_directory);
 
-        live_record_count += try self.copyVacuumCatalogRecords(compact_file, target_cipher, .metadata, &next_page_id, &catalog_root_page, &live_bytes, cancel);
-        live_record_count += try self.copyVacuumCatalogRecords(compact_file, target_cipher, .index, &next_page_id, &index_catalog_root_page, &live_bytes, cancel);
-        const document_count = try self.copyVacuumDocumentRecords(compact_file, target_cipher, &next_page_id, &document_root_page, &document_index_root_page, &namespace_directory, &live_bytes, cancel);
+        live_record_count += try self.copyVacuumCatalogRecords(compact_file, target_cipher, output_header, .metadata, &next_page_id, &catalog_root_page, &live_bytes, cancel);
+        live_record_count += try self.copyVacuumCatalogRecords(compact_file, target_cipher, output_header, .index, &next_page_id, &index_catalog_root_page, &live_bytes, cancel);
+        const document_count = try self.copyVacuumDocumentRecords(compact_file, target_cipher, output_header, &next_page_id, &document_root_page, &document_index_root_page, &namespace_directory, &live_bytes, cancel);
         live_record_count += document_count;
 
-        const indexed = self.header.indexed_reclamation or self.vacuum_target_indexed;
+        const indexed = output_header.indexed_reclamation;
         if (document_count > 0 and !indexed) {
-            var writer = NativeFile{ .allocator = self.allocator, .io_impl = undefined, .borrowed_io = io, .path = @constCast(""), .file = compact_file, .page_cipher = target_cipher, .header = self.header, .page_cache_enabled = .init(false), .max_file_bytes = self.vacuum_workspace_limit };
+            var writer = NativeFile{ .allocator = self.allocator, .io_impl = undefined, .borrowed_io = io, .path = @constCast(""), .file = compact_file, .page_cipher = target_cipher, .header = output_header, .page_cache_enabled = .init(false), .max_file_bytes = self.vacuum_workspace_limit };
             // See `copyExternalValue`'s matching comment: `writer` never
             // closes, so its manifest tracking state must be freed explicitly.
             defer writer.manifest_builder.deinit(self.allocator);
@@ -20191,7 +20194,7 @@ pub const NativeFile = struct {
         }
 
         if (self.vacuum_workspace_limit) |limit| {
-            if (next_page_id >= limit / self.header.page_size) return error.LiteStorageBudgetExceeded;
+            if (next_page_id >= limit / page_size) return error.LiteStorageBudgetExceeded;
         }
         if (!indexed) free_map_root_page = try appendFreeMapPageToFile(self.allocator, target_cipher, compact_file, io, page_size, &next_page_id, next_page_id + 1, &.{});
         if (reserve_redo_log and !indexed) {
@@ -20200,7 +20203,7 @@ pub const NativeFile = struct {
             // (a plain free map tolerates `page_count` running ahead of
             // its own last-written content -- that function's own doc
             // comment).
-            const page_size_u64: u64 = self.header.page_size;
+            const page_size_u64: u64 = page_size;
             const log_pages = std.math.divCeil(u64, @max(target_capacity, 1), page_size_u64) catch unreachable;
             redo_log_offset_bytes = (next_page_id + frontier_pages) * page_size_u64;
             redo_log_capacity_bytes = log_pages * page_size_u64;
@@ -20238,7 +20241,7 @@ pub const NativeFile = struct {
             // namespace). Left zeroed, same as every other new write path.
             .indexed_reclamation = indexed,
             .versioned_text_required = self.header.versioned_text_required,
-            .page_size = self.header.page_size,
+            .page_size = page_size,
             .active_checkpoint = 0,
             .checkpoints = .{ checkpoint, .{} },
         };
@@ -20270,7 +20273,7 @@ pub const NativeFile = struct {
                 // function uses, so the ledger's own coverage and the
                 // checkpoint's `page_count` (set by `persistAllocator`
                 // below, from `pages.next_page_id`) land in lockstep.
-                const page_size_u64: u64 = self.header.page_size;
+                const page_size_u64: u64 = page_size;
                 const log_pages = std.math.divCeil(u64, @max(target_capacity, 1), page_size_u64) catch unreachable;
                 redo_log_offset_bytes = (next_page_id + frontier_pages) * page_size_u64;
                 redo_log_capacity_bytes = log_pages * page_size_u64;
@@ -20357,7 +20360,7 @@ pub const NativeFile = struct {
             slot.manifest_page_count = 0;
             try writeSlotPageTo(target_cipher, compact_file, io, compact_header.page_size, index, slot);
         }
-        const after_size = next_page_id * @as(u64, self.header.page_size);
+        const after_size = next_page_id * @as(u64, page_size);
         // Unindexed images reserve redo by extending the file directly.
         // Apply the same workspace limit as the indexed page allocator.
         if (self.vacuum_workspace_limit) |limit| {
@@ -20631,8 +20634,8 @@ pub const NativeFile = struct {
                 }
             }
             try destination.writeSlotPage(0, snapshot_checkpoint);
-            var zeroed_slot: [default_page_size]u8 = @splat(0);
-            try out_file.writePositionalAll(io, &zeroed_slot, slotPhysicalPage(1) * @as(u64, destination.header.page_size));
+            const zeroed_slot: [max_native_page_size]u8 = @splat(0);
+            try out_file.writePositionalAll(io, zeroed_slot[0..destination.header.page_size], slotPhysicalPage(1) * @as(u64, destination.header.page_size));
             destination.header.checkpoints = .{ snapshot_checkpoint, .{ .page_count = 0 } };
             destination.header.active_checkpoint = 0;
             if (exported_frontier) |cut| try destination.sealSnapshotRedo(cut);
@@ -20670,7 +20673,17 @@ pub const NativeFile = struct {
         const previous_limit = self.vacuum_workspace_limit;
         defer self.vacuum_workspace_limit = previous_limit;
         if (limit != std.math.maxInt(u64)) self.vacuum_workspace_limit = @min(previous_limit orelse limit, limit);
-        var image = self.prepareCompactImage(dest_path, sequence, cancel, rotated_key) catch |err| {
+        const page_size = self.header.page_size;
+        const prepared = self.prepareCompactImage(dest_path, sequence, cancel, rotated_key, page_size) catch |err| retry: {
+            // Keep the source geometry for ordinary migrations. A record near
+            // the plaintext limit may need a wider page once it carries a tag.
+            // Retry only in the private image, still holding the same read view.
+            if (err == error.PageTooLarge and self.page_cipher == null and rotated_key != null and page_size < max_native_page_size) {
+                break :retry self.prepareCompactImage(dest_path, sequence, cancel, rotated_key, page_size * 2);
+            }
+            break :retry err;
+        };
+        var image = prepared catch |err| {
             if (err == error.LiteStorageBudgetExceeded and limit != std.math.maxInt(u64) and limit <= (previous_limit orelse std.math.maxInt(u64))) return error.QueryCandidateBudgetExceeded;
             return err;
         };
@@ -28199,7 +28212,7 @@ fn headerChecksum(raw: []const u8) u32 {
 }
 
 fn validPageSize(page_size: u32) bool {
-    return page_size >= 4096 and page_size <= 65536 and std.math.isPowerOfTwo(page_size);
+    return page_size >= 4096 and page_size <= max_native_page_size and std.math.isPowerOfTwo(page_size);
 }
 
 fn issueForDecodeError(err: anyerror) []const u8 {
@@ -46475,6 +46488,7 @@ test "lite plaintext snapshot encryption materializes catalog and document pages
             var destination = try NativeFile.openWithIo(a, io, output, .{ .file_key_provider = keyring.provider() });
             defer destination.close();
             try std.testing.expectEqual(suite, destination.page_cipher.?.suite);
+            try std.testing.expectEqual(source.header.page_size, destination.header.page_size);
             try std.testing.expectEqual(redo, destination.redo != null);
             try std.testing.expectEqual(indexed, destination.header.indexed_reclamation);
             try std.testing.expectEqual(pinned.committedSequence(), destination.committedSequence());
@@ -46496,6 +46510,89 @@ test "lite plaintext snapshot encryption materializes catalog and document pages
             try destination.putDocument("new record", "after migration");
             try destination.commitTransaction();
         }
+    }
+}
+
+test "lite plaintext snapshot encryption widens pages for legacy record keys" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source_path = try testPath(a, tmp, "legacy.aflite");
+    defer a.free(source_path);
+    const output = try testPath(a, tmp, "protected.aflite");
+    defer a.free(output);
+    const snapshot = try testPath(a, tmp, "snapshot.aflite");
+    defer a.free(snapshot);
+    const keyring_path = try testPath(a, tmp, "keys");
+    defer a.free(keyring_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys", .data = "{\"active\":\"migration\",\"keys\":[{\"id\":\"migration\",\"key\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}]}" });
+    var keyring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = keyring_path };
+    const opts: OpenOptions = .{ .file_key_provider = keyring.provider() };
+    const migration: SnapshotKeyOptions = .{ .rotation = .{ .mode = .encrypt, .cipher = .aes256_gcm, .provider = keyring.provider() } };
+    const large = try a.alloc(u8, 75 * 1024);
+    defer a.free(large);
+    try io.randomSecure(large);
+
+    for ([_]bool{ false, true }) |catalog_key| {
+        var source = try NativeFile.createWithRedoLog(a, io, source_path, .{ .exclusive = true, .indexed_reclamation = true }, 1024 * 1024);
+        defer tmp.dir.deleteFile(io, "legacy.aflite") catch {};
+        defer source.close();
+        var key: [default_page_size]u8 = @splat('k');
+        const legacy_key = if (catalog_key)
+            key[0 .. source.maxPagePayloadBytes() - 16]
+        else
+            key[0 .. source.maxPagePayloadBytes() - documentHeaderSize(true, &key) - "legacy".len];
+        try source.beginTransaction();
+        // Exercise a multi-page value that must be streamed across the change
+        // in page geometry, in addition to the key that triggers the retry.
+        try source.putCatalogRecord("large", large);
+        if (catalog_key) {
+            try source.putIndexCatalogRecord(legacy_key, "");
+        } else {
+            try source.putDocument(legacy_key, "legacy");
+        }
+        try source.commitTransaction();
+
+        _ = try source.copyStableSnapshotWithKeys(output, false, std.math.maxInt(u64), null, migration);
+        defer tmp.dir.deleteFile(io, "protected.aflite") catch {};
+        try std.testing.expectEqual(default_page_size, source.header.page_size);
+        try std.testing.expectError(error.LiteFileKeyRequired, NativeFile.openWithIo(a, io, output, .{ .read_only = true }));
+        var destination = try NativeFile.openWithIo(a, io, output, opts);
+        defer destination.close();
+        try std.testing.expectEqual(2 * default_page_size, destination.header.page_size);
+        try std.testing.expectEqual(source.committedSequence(), destination.committedSequence());
+        try std.testing.expect(destination.redo != null);
+        try std.testing.expect((try destination.check()).valid);
+        const recovered_large = (try destination.getCatalogRecordAlloc(a, "large")).?;
+        defer a.free(recovered_large);
+        try std.testing.expectEqualSlices(u8, large, recovered_large);
+        const recovered = (if (catalog_key)
+            try destination.getIndexCatalogRecordAlloc(a, legacy_key)
+        else
+            try destination.getDocumentAlloc(a, legacy_key)).?;
+        defer a.free(recovered);
+        try std.testing.expectEqualStrings(if (catalog_key) "" else "legacy", recovered);
+
+        try destination.beginTransaction();
+        if (catalog_key) {
+            try destination.putIndexCatalogRecord(legacy_key, "updated");
+        } else {
+            try destination.putDocument(legacy_key, "updated");
+        }
+        try destination.commitTransaction();
+        _ = try destination.copyStableSnapshotWithProvider(snapshot, false, std.math.maxInt(u64), null, keyring.provider());
+        defer tmp.dir.deleteFile(io, "snapshot.aflite") catch {};
+        var reopened = try NativeFile.openWithIo(a, io, snapshot, .{ .read_only = true, .file_key_provider = keyring.provider() });
+        defer reopened.close();
+        try std.testing.expectEqual(destination.header.page_size, reopened.header.page_size);
+        try std.testing.expect((try reopened.check()).valid);
+        const updated_record = (if (catalog_key)
+            try reopened.getIndexCatalogRecordAlloc(a, legacy_key)
+        else
+            try reopened.getDocumentAlloc(a, legacy_key)).?;
+        defer a.free(updated_record);
+        try std.testing.expectEqualStrings("updated", updated_record);
     }
 }
 

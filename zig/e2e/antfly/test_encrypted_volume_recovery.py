@@ -219,6 +219,55 @@ def test_lite_cli_cold_recovery_with_independent_keys(tmp_path):
     assert audit("recovery") == (2, ["requires_key", "unverified"])
 
 
+def test_lite_encrypt_preserves_legacy_wide_keys(tmp_path):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    source = tmp_path / "legacy.aflite"
+    protected = tmp_path / "protected.aflite"
+    snapshot = tmp_path / "snapshot.aflite"
+    destination_key = keyring(tmp_path / "file-key.json", "migration")
+    batch = tmp_path / "batch.json"
+    document_id = "k" * 4030
+    batch.write_text(json.dumps({"inserts": {document_id: {"note": "legacy"}}}))
+
+    def cli(*args, key=None, check=True):
+        return lite_cli(binary, tmp_path, *args, key=key, check=check)
+
+    cli("init", source)
+    cli("batch", source, "--file", batch)
+    plain = json.loads(cli("status", source).stdout)
+    assert plain["storage"]["page_size"] == 4096
+    source_digest = hashlib.sha256(source.read_bytes()).digest()
+    converted = cli(
+        "encrypt",
+        source,
+        "--out",
+        protected,
+        "--new-keyring",
+        destination_key,
+        "--cipher",
+        "aes256-gcm",
+        check=False,
+    )
+    assert converted.returncode == 0, converted.stderr.decode(errors="replace")
+    assert hashlib.sha256(source.read_bytes()).digest() == source_digest
+    source.unlink()
+
+    status = json.loads(cli("status", protected, key=destination_key).stdout)
+    assert status["storage"]["page_size"] == 8192
+    assert cli("status", protected, check=False).returncode != 0
+    cli("check", protected, key=destination_key)
+    cli("snapshot", protected, "--out", snapshot, key=destination_key)
+    protected.unlink()
+    recovered = json.loads(
+        cli(
+            "lookup", snapshot, "--key", document_id, "--readonly", key=destination_key
+        ).stdout
+    )
+    assert recovered["_id"] == document_id
+    assert recovered["_source"] == {"note": "legacy"}
+    cli("check", snapshot, key=destination_key)
+
+
 @pytest.mark.e2e_resource("antfly_process")
 def test_backup_cipher_policy_preserves_historical_recovery(tmp_path, monkeypatch):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
