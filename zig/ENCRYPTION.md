@@ -5961,8 +5961,13 @@ released physical and logical fixtures. The stripped macOS arm64 package
 `a0cf2210c5bb` counted three records in the retained multi-shard native
 Raft archive, passed native and portable recovery on encrypted APFS,
 and verified that an UNLOGGED export carries only the table definition.
-The native Raft drill timed out on post-restart reads in the combined run
-and passed an isolated retry.
+An earlier combined run timed out on post-restart public reads, and an
+isolated retry passed. The native drill now also reads each recovered
+shard directly on every replacement voter after removing the archive
+and its recovery key and restarting all data voters. It checks public
+reads separately. A failure identifies the voter and record, with the
+shard group for a local read. The strengthened native drill passed in
+isolation and alongside the portable drill on the same stripped package.
 
 The same package passed the QuePaxa document and relational data-key
 rotation drills. The inspector counted the captured record with its

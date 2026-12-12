@@ -26,6 +26,7 @@ import sys
 import tempfile
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 import requests
@@ -34,6 +35,7 @@ from conftest import (
     DEFAULT_ANTFLY_BIN,
     StandaloneAntflyServer,
     _bounded_failure_log_tail,
+    internal_service_headers,
     resolve_binary_path,
 )
 from encrypted_volumes import encrypted_disk, encrypted_image, volume_skip_reason
@@ -1423,22 +1425,80 @@ def test_distributed_recovery_with_offline_leader_volume(monkeypatch, backup_for
             finally:
                 cluster.stop()
 
-    def read_rows(cluster, session, name, expected, *, every_data_node=False):
-        def ready():
-            urls = (
-                cluster.data_api_urls
-                if every_data_node
-                else [cluster.metadata_leader_public_url()]
-            )
-            return all(
-                (backups._lookup_doc_from_url(session, url, name, k) or {}).get("title")
-                == v["title"]
-                for url in urls
-                for k, v in expected.items()
-            )
+    def require_rows(session, phase, probes, *, headers=None):
+        failures = {}
 
-        assert wait_until(ready, timeout_s=90), (
-            f"{name} did not serve the committed rows"
+        def ready():
+            failures.clear()
+            for label, url, expected in probes():
+                try:
+                    response = session.get(
+                        url, headers=headers, timeout=2, allow_redirects=False
+                    )
+                    if response.status_code != 200:
+                        failures[label] = f"HTTP {response.status_code}"
+                    elif response.json() != expected:
+                        failures[label] = "unexpected document"
+                except (requests.RequestException, ValueError) as err:
+                    failures[label] = type(err).__name__
+            return not failures
+
+        assert wait_until(ready, timeout_s=90), f"{phase} read failures: {failures}"
+
+    def read_rows(cluster, session, name, expected, *, every_data_node=False):
+        def probes():
+            urls = (
+                zip(range(4, 7), cluster.data_api_urls, strict=True)
+                if every_data_node
+                else [("metadata leader", cluster.metadata_leader_public_url())]
+            )
+            for node, url in urls:
+                for key, document in expected.items():
+                    yield (
+                        (node, key),
+                        f"{url}/tables/{name}/documents/{quote(key, safe='')}",
+                        document,
+                    )
+
+        require_rows(session, f"{name} public", probes)
+
+    def require_recovered_local_rows(cluster, session, topology):
+        table_id, groups = topology
+        snapshot = cluster.last_metadata_snapshots[0]
+        assert snapshot is not None
+        (physical_table,) = [
+            item["name"] for item in snapshot["tables"] if item["table_id"] == table_id
+        ]
+        ranges = [item for item in snapshot["ranges"] if item["table_id"] == table_id]
+        groups_by_key = {}
+        for key in rows:
+            (groups_by_key[key],) = [
+                item["group_id"]
+                for item in ranges
+                if item["start_key"] <= key
+                and (item["end_key"] is None or key < item["end_key"])
+            ]
+        assert set(groups_by_key.values()) == groups
+        encoded_table = quote(physical_table, safe="")
+
+        def probes():
+            for node, url in zip(range(4, 7), cluster.data_urls, strict=True):
+                for key, document in rows.items():
+                    group = groups_by_key[key]
+                    yield (
+                        (node, group, key),
+                        f"{url}/internal/v1/groups/{group}/tables/{encoded_table}"
+                        f"/documents/{quote(key, safe='')}?read_consistency=stale",
+                        document,
+                    )
+
+        # Stale group reads exercise the mounted primary on the addressed
+        # voter. The public reads separately exercise routing and ReadIndex.
+        require_rows(
+            session,
+            "recovered local primary",
+            probes,
+            headers=internal_service_headers(),
         )
 
     def endpoint(cluster):
@@ -1708,8 +1768,10 @@ def test_distributed_recovery_with_offline_leader_volume(monkeypatch, backup_for
                     replacement.restart_crashed_node(
                         index=index, metadata=False, startup_timeout_s=60
                     )
-                assert wait_until(
+                topology = wait_until(
                     lambda: replacement.fully_replicated_topology("recovered"),
                     timeout_s=90,
                 )
+                assert topology is not None
+                require_recovered_local_rows(replacement, session, topology)
                 read_rows(replacement, session, "recovered", rows, every_data_node=True)
