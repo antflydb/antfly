@@ -1244,6 +1244,13 @@ pub fn settingSnapshotJson(svc: anytype, alloc: std.mem.Allocator, context: oper
     return store.sqlSettingSnapshotJson(alloc, svc.metadata_group_id, scope);
 }
 
+pub fn policyDefinitionReadJson(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: domain.PolicyRead) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    try svc.ensureLinearizableReadWithContext(context);
+    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    return store.policyDefinitionRead(alloc, svc.metadata_group_id, request);
+}
+
 pub fn policySnapshotJson(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("antfly_local_sources").system_catalog_policies.SnapshotRequest) ![]u8 {
     try context.ensureActive();
     if (request.table_id == 0 or request.principal.len == 0 or request.database.len == 0) return error.InvalidRowPolicyRecord;
@@ -2996,12 +3003,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             break :blk alloc.dupe(u8, "{}");
         },
         .setting_snapshot => |scope| settingSnapshotJson(svc, alloc, context, scope),
-        .policy_definition_read => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.policyDefinitionRead(alloc, svc.metadata_group_id, request);
-        },
+        .policy_definition_read => |request| policyDefinitionReadJson(svc, alloc, context, request),
         .policy_snapshot => |request| policySnapshotJson(svc, alloc, context, request),
         .policy_install_snapshot => |request| policyInstallSnapshotJson(svc, alloc, context, request),
         .policy_publication_work => |after_table_id| policyPublicationWorkJson(svc, alloc, context, after_table_id),

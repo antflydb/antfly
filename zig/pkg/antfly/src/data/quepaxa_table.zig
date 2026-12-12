@@ -565,6 +565,15 @@ pub const TableHost = struct {
         try entry.writes.batchGroupRoutedWithCancellation(a, fence, table, req, cancellation);
     }
 
+    /// Install an immutable policy bundle fetched by the receiving voter.
+    pub fn installRowPolicy(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken) !void {
+        if (req.row_policy_publication == null) return error.InvalidBatchRequest;
+        try local.api_internal_batch.validateRowPolicyPublicationRequest(req);
+        const entry = (try self.acquire(fence.route.group_id)) orelse return error.StorageReadTemporarilyUnavailable;
+        defer self.release(entry);
+        try entry.writes.batchGroupRoutedWithCancellation(a, fence, table, req, cancellation);
+    }
+
     /// Only owner controls with a validated metadata decision call this.
     pub fn retireSqlDrop(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken) !void {
         try validateRetirementControl(req);
@@ -676,7 +685,7 @@ pub const TableHost = struct {
 
     fn forwarded(ptr: *anyopaque, a: std.mem.Allocator, authority: group_ops.RoutedBatchAuthority, group: u64, table: []const u8, req: types.BatchRequest, hop: forwarding.Context, request: operation.RequestContext) anyerror!?void {
         const self: *TableHost = @ptrCast(@alignCast(ptr));
-        if (req.sql_lock != null) return error.InvalidBatchRequest;
+        if (req.sql_lock != null or req.row_policy_publication != null or req.row_policy_install_bundle.len != 0) return error.InvalidBatchRequest;
         const context = try request.platformDeadline();
         var fence = switch (authority) {
             .catalog => |route| route,
@@ -705,7 +714,7 @@ pub const TableHost = struct {
 
     fn routed(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken) anyerror!void {
         const self: *TableHost = @ptrCast(@alignCast(ptr));
-        if (req.sql_lock != null) return error.UnsupportedTableCommand;
+        if (req.sql_lock != null or req.row_policy_publication != null or req.row_policy_install_bundle.len != 0) return error.UnsupportedTableCommand;
         if (req.relational_topology) |command| {
             if (command.fence.role != .backup_snapshot) return error.UnsupportedTableCommand;
         }
@@ -1669,6 +1678,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     work_token != null or identity != null or command.native_control != null) return error.UnsupportedTableCommand;
                 try sql_locks.validateBatch(req);
                 try validateSqlLockRoute(command, fence);
+            } else if (req.row_policy_publication) |install| {
+                if (self.binding.native_first or work_token != null or identity != null or
+                    fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.UnsupportedTableCommand;
+                try local.api_internal_batch.validateRowPolicyPublicationRequest(req);
+                if (install.table_id != fence.table_id or install.owner_group_id != group) return error.TopologyChanged;
             } else if (req.activate_range_tracking) {
                 if (self.binding.native_first or req.sync_level != .write) return error.UnsupportedTableCommand;
                 try local.storage_range_protection.validateRequest(req);
@@ -2041,7 +2055,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const source = &self.apply.write_source;
             const capabilities = source.catalog.vtable;
             const has_point = capabilities.linearizable_table_routing_snapshot != null or capabilities.table_routing_snapshot_with_budget != null;
-            if (!linked_storage or !has_point) {
+            if (req.row_policy_publication == null and (!linked_storage or !has_point)) {
                 try source.preflightDenseRepairWriteAdmission(fence.route.group_id, table);
                 if (req.writes.len != 0 or req.transforms.len != 0) try source.preflightGroupedSourceWriteAdmission(a, fence.route.group_id, table, req);
             }
@@ -2056,7 +2070,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (!observed.eql(.fromSnapshot(snapshot)) or owner.identity.table_id != fence.table_id or
                     owner.identity.shard_id != fence.route.identity_namespace.shard_id or owner.identity.range_id != fence.route.range_id or
                     owner.restore != null or owner.initial_child_bootstrap_json != null) return error.TopologyChanged;
-                if (has_point) try owner_source.preflightReplicatedWrite(a, fence.route.group_id, table, &owner, req, .{
+                if (has_point and req.row_policy_publication == null) try owner_source.preflightReplicatedWrite(a, fence.route.group_id, table, &owner, req, .{
                     .deadline_ns = deadline,
                     .deadline_io = source.catalog.budget(null).io,
                     .cancellation = cancellation,
@@ -2076,7 +2090,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     try cut.validate(command.admission);
                     if (command.operation != .close) try cut.requireExecuting(command.admission);
                 }
-            } else if (req.split_transition == null) proposal.document_version_scheme = req.admittedDocumentVersionScheme(true);
+            } else if (req.split_transition == null and req.row_policy_publication == null) {
+                proposal.document_version_scheme = req.admittedDocumentVersionScheme(true);
+            }
             return runtime.DataServer.encodeAdmittedTableBatch(a, self.binding.table, proposal, active, time, owner);
         }
 
@@ -2462,7 +2478,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const current = routing.fenceForRoute(fence.route);
             if (current.table_id != fence.table_id or current.metadata_group_id != fence.metadata_group_id or
                 !std.meta.eql(current.metadata_incarnation, fence.metadata_incarnation) or current.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
-            if (req.activate_range_tracking or artifactNamespace(req) != null or req.transaction != null or req.relational_topology != null or req.sql_lock != null) {
+            if (req.activate_range_tracking or artifactNamespace(req) != null or req.transaction != null or req.relational_topology != null or req.sql_lock != null or req.row_policy_publication != null) {
                 for (routing.ranges) |range| {
                     if (range.group_id == group and std.meta.eql(routing.routeForRange(range), fence.route)) break;
                 } else return error.TopologyChanged;
@@ -2618,6 +2634,7 @@ const QueuedRows = struct {
         const req = self.req;
         const fence = self.fence;
         if (self.identity != null or self.work_token != null or req.sql_lock != null or req.transaction != null or req.relational_topology != null or req.sync_level != .write or req.timestamp_ns != 0 or req.commit_requires != null or
+            req.row_policy_principal_proof.len != 0 or req.row_policy_database.len != 0 or req.row_policy_admitted_at_seconds != 0 or
             self.quorum.cancellation.check_fn != null or fence.admission_cancellation.check_fn != null or
             fence.native_participant != null or fence.admission_sql_relation_owner != null or
             fence.admission_relation_minter != null or fence.admission_relation_grant.len != 0 or
@@ -2920,6 +2937,7 @@ fn writeProtocol(req: types.BatchRequest) u16 {
     // Qualify cancellation before preparing a split so losing a voter after
     // preparation does not leave the surviving quorum unable to roll it back.
     if (req.split_transition != null or req.split_checkpoint != null) return protocol.batch_split_cancel_protocol_version;
+    if (req.row_policy_publication != null) return @max(row_protocol, forwarding.graphTransactionProtocol(req) orelse 0);
     if (forwarding.retirementControlProtocol(req)) |floor| return floor;
     if (req.relational_topology != null) return retirement_protocol;
     if (forwarding.externalTransactionProtocol(req)) |floor| return floor;
@@ -2937,7 +2955,9 @@ fn requireRows(req: types.BatchRequest) !void {
     inline for (@typeInfo(types.BatchRequest).@"struct".field_names) |field| {
         if (comptime std.mem.eql(u8, field, "writes") or std.mem.eql(u8, field, "transforms") or std.mem.eql(u8, field, "deletes") or
             std.mem.eql(u8, field, "source_producer") or std.mem.eql(u8, field, "sync_level") or std.mem.eql(u8, field, "timestamp_ns") or
-            std.mem.eql(u8, field, "document_version_scheme") or std.mem.eql(u8, field, "commit_requires")) continue;
+            std.mem.eql(u8, field, "document_version_scheme") or std.mem.eql(u8, field, "commit_requires") or
+            std.mem.eql(u8, field, "row_policy_principal_proof") or std.mem.eql(u8, field, "row_policy_database") or
+            std.mem.eql(u8, field, "row_policy_admitted_at_seconds")) continue;
         const v = @field(req, field);
         if (comptime @typeInfo(@TypeOf(v)) == .pointer and @typeInfo(@TypeOf(v)).pointer.size == .slice) {
             if (v.len != 0) return error.UnsupportedTableCommand;

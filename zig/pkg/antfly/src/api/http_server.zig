@@ -25185,8 +25185,7 @@ pub const ApiHttpServer = struct {
     }
 
     /// The coordinator names only the immutable metadata publication. The
-    /// current owner leader independently fetches it and commits its receipt
-    /// through Raft; a stale route cannot install policy on a replacement.
+    /// serving shard independently fetches it and commits its receipt.
     pub fn executeRowPolicyInstall(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: @import("row_policy_install.zig").Request, context: api_operation.RequestContext) !@import("row_policy_install.zig").Response {
         try context.ensureActive();
         try @import("row_policy_install.zig").validate(request, group_id);

@@ -175,13 +175,17 @@ ANTFLY_E2E_QUEPAXA=1 \
   uv run --project e2e/antfly pytest \
     e2e/antfly/test_backup_restore.py \
     e2e/antfly/test_online_merge_recovery.py \
-    -k 'mixed_relational_restore_survives or cold_donor_after_cutover'
+    e2e/antfly/test_relational_integrity_recovery.py \
+    -k 'mixed_relational_restore_survives or cold_donor_after_cutover or row_policy_publishes_to_every_shard'
 ```
 
 The mixed restore tests cover portable and native snapshots after coordinator
 and data-owner crashes. The online merge test restarts every data process after
 cutover and drops the first successful donor-release reply. The same checks run
-against both backends.
+against both backends. The row-policy test uses authenticated document reads and
+writes across three shards. It checks enforcement before and after a cold data
+restart, then disables the policy and verifies that the original rows become
+visible again.
 
 Roles without overrides use the executable selected by `ANTFLY_BIN`.
 

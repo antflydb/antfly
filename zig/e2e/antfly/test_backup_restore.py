@@ -1222,6 +1222,7 @@ class ThreeByThreeBackupCluster:
         metadata_binary: str | None = None,
         data_binary: str | None = None,
         cli_binary: str | None = None,
+        auth_enabled: bool | None = None,
     ):
         self.metadata_command_prefix = (
             (metadata_binary,) if metadata_binary else (binary, "metadata")
@@ -1229,7 +1230,13 @@ class ThreeByThreeBackupCluster:
         self.data_command_prefix = (data_binary,) if data_binary else (binary, "data")
         self.cli_binary = cli_binary or binary
         self.backend = backend
+        if auth_enabled is not None:
+            self.auth_enabled = auth_enabled
         self.process_env = dict(os.environ)
+        if self.auth_enabled:
+            self.process_env["ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"] = (
+                AUTH_BOOTSTRAP_PASSWORD
+            )
         if backend == "quepaxa":
             self.process_env["ANTFLY_QUEPAXA_PEER_KEY"] = secrets.token_hex(32)
             self.catalog_incarnation = secrets.token_hex(16)
@@ -1435,6 +1442,8 @@ class ThreeByThreeBackupCluster:
         ]
         for url in self.metadata_admin_urls:
             command.extend(["--metadata-api", url])
+        if self.auth_enabled:
+            command.extend(["--auth", "true"])
         if self.backend == "quepaxa":
             command.append("--quepaxa-data")
         return command
@@ -2189,14 +2198,13 @@ class PgwireBackupCluster(ThreeByThreeBackupCluster):
     def _data_command(self, index):
         command = super()._data_command(index)
         command[command.index("--config") + 1] = str(self.data_configs[index])
-        return [*command, "--auth", "true"]
+        return command
 
 
 @pytest.fixture
 @e2e_resource("antfly_process")
 def three_by_three_backup_cluster(
     request: pytest.FixtureRequest,
-    monkeypatch,
 ) -> ThreeByThreeBackupCluster:
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     binaries = {}
@@ -2219,7 +2227,6 @@ def three_by_three_backup_cluster(
 
     options = getattr(request, "param", None)
     if isinstance(options, dict) and "pgwire" in options:
-        monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
         cluster = PgwireBackupCluster(binary, options["pgwire"], **binaries)
     elif isinstance(options, dict) and "backend" in options:
         cluster = ThreeByThreeBackupCluster(binary, **binaries, **options)

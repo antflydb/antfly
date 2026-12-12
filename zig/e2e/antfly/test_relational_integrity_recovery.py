@@ -17,6 +17,7 @@
 
 import json
 import os
+import secrets
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -29,6 +30,124 @@ from helpers import PhaseTimings, wait_until
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 owner_link_fault = merge_faults.owner_link_fault
+
+
+@pytest.fixture
+def policy_credentials(monkeypatch):
+    secret = secrets.token_hex(32)
+    issuer = "antfly-policy-e2e"
+    monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_SECRET", secret)
+    monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_ISSUER", issuer)
+
+
+@backups._replication_backends(auth_enabled=True)
+@pytest.mark.usefixtures("policy_credentials")
+def test_row_policy_publishes_to_every_shard_and_survives_cold_restart(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    table = "published_policy"
+    schema = {
+        "storage_mode": "relational",
+        "default_type": "row",
+        "document_schemas": {
+            "row": {
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "tenant": {"type": "keyword", "x-antfly-sql-type": "text"}
+                    },
+                    "required": ["tenant"],
+                    "additionalProperties": False,
+                }
+            }
+        },
+    }
+    with requests.Session() as user:
+        user.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        backups._create_cluster_table_when_admitted(
+            cluster, user, table, {"num_shards": 3, "schema": schema}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table), timeout_s=90
+        ), cluster.debug_logs()
+        visible = {
+            f"{prefix}:visible": {"tenant": "visible"} for prefix in ("0", "8", "z")
+        }
+        hidden = {
+            f"{prefix}:hidden": {"tenant": "hidden"} for prefix in ("0", "8", "z")
+        }
+        backups._seed_cluster_docs_when_writable(cluster, user, table, visible | hidden)
+        base = cluster.data_api_urls[0]
+        for statement in (
+            f"CREATE POLICY visible ON {table} USING (tenant = 'visible') WITH CHECK (tenant = 'visible')",
+            f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY",
+        ):
+            response = user.post(
+                f"{base}/sql", json={"statement": statement}, timeout=30
+            )
+            assert response.status_code in (200, 202), (
+                statement,
+                response.text,
+                cluster.debug_logs(),
+            )
+
+        def observed_policy(*, enabled=True):
+            readable = visible if enabled else visible | hidden
+            for endpoint in cluster.data_api_urls:
+                for key in (*visible, *hidden, "z:denied"):
+                    response = user.get(
+                        f"{endpoint}/tables/{table}/documents/{key}",
+                        params={"consistency": "read_index"},
+                        timeout=5,
+                    )
+                    assert response.status_code in (200, 404, 409, 503, 504), (
+                        response.text
+                    )
+                    if key in readable:
+                        if (
+                            response.status_code != 200
+                            or response.json() != readable[key]
+                        ):
+                            return False
+                    elif response.status_code != 404:
+                        return False
+            return True
+
+        assert wait_until(observed_policy, timeout_s=60, interval_s=0.25), (
+            cluster.debug_logs()
+        )
+        created = user.post(
+            f"{base}/tables/{table}/batch",
+            json={"inserts": {"z:new": {"tenant": "visible"}}, "sync_level": "write"},
+            timeout=15,
+        )
+        assert created.status_code == 201, (created.text, cluster.debug_logs())
+        denied = user.post(
+            f"{base}/tables/{table}/batch",
+            json={"inserts": {"z:denied": {"tenant": "hidden"}}, "sync_level": "write"},
+            timeout=15,
+        )
+        assert denied.status_code == 403, (denied.text, cluster.debug_logs())
+        visible["z:new"] = {"tenant": "visible"}
+        for process in cluster.data_procs:
+            process.kill()
+        for process in cluster.data_procs:
+            process.wait(timeout=10)
+        for index in range(len(cluster.data_procs)):
+            cluster.restart_crashed_node(metadata=False, index=index)
+        assert wait_until(observed_policy, timeout_s=60, interval_s=0.25), (
+            cluster.debug_logs()
+        )
+        response = user.post(
+            f"{base}/sql",
+            json={"statement": f"ALTER TABLE {table} DISABLE ROW LEVEL SECURITY"},
+            timeout=30,
+        )
+        assert response.status_code in (200, 202), (response.text, cluster.debug_logs())
+        assert wait_until(
+            lambda: observed_policy(enabled=False), timeout_s=60, interval_s=0.25
+        ), cluster.debug_logs()
 
 
 @pytest.mark.parametrize(
