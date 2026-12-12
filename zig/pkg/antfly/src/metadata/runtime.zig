@@ -1554,6 +1554,7 @@ fn runCatalog(server: *catalog_runtime.Server, io: std.Io, supervisor: *antfly.c
                 else => return supervisor.fail("metadata", "quepaxa-catalog-activation", err),
             };
             try workers.concurrent(io, catalog_runtime.Server.runWorkOwnership, .{ server, io });
+            try workers.concurrent(io, catalog_runtime.Server.runChangefeedPressure, .{ server, io });
             if (server.host.profile.runsSuccessorWorker())
                 try workers.concurrent(io, catalog_runtime.Server.runSuccessorReconciliation, .{ server, io });
             if (server.host.profile.initial_placement_backend == .quepaxa) {

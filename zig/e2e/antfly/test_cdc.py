@@ -4242,63 +4242,74 @@ def test_public_changefeed_resets_stalled_lease_under_native_history_pressure():
             api = server.api_url
             name = "feed_history_pressure"
             table = f"{api}/tables/{name}"
-            feeds = f"{api}/changefeeds"
             _changefeed_call(
                 client, "POST", table, json={"num_shards": 1, "indexes": {}}
             )
-            stalled = _changefeed_call(
-                client,
-                "POST",
-                feeds,
-                headers={"Idempotency-Key": "stalled-pressure-probe"},
-                json={"tables": [name], "include": "keys_and_versions"},
-            ).json()
-            path = f"{feeds}/{stalled['id']}"
-            payload = "x" * (9 * 1024**2)
-
-            def write(index):
-                try:
-                    response = client.post(
-                        f"{table}/batch",
-                        json={"inserts": {f"row-{index}": {"payload": payload}}},
-                        timeout=60,
-                    )
-                except requests.RequestException as error:
-                    pytest.fail(f"Write {index} failed: {error}\n{server.debug_logs()}")
-                if response.status_code == 429:
-                    assert response.headers.get("Retry-After")
-                    return False
-                assert response.ok, (
-                    f"Write {index}: {response.text}\n{server.debug_logs()}"
-                )
-                return True
-
-            # Cross the soft 192 MiB watermark while staying below 256 MiB.
-            for index in range(22):
-                assert write(index)
-
-            def reset():
-                reply = client.get(path, timeout=15)
-                return (
-                    reply.status_code == 409
-                    and reply.json()["error"] == "changefeed_resynchronization_required"
-                )
-
-            assert wait_until(reset, timeout_s=60), "stalled feed remained active"
-            expired = client.get(
-                f"{path}/events", params={"after": stalled["cursor"]}, timeout=15
-            )
-            assert expired.status_code == 409
-            assert expired.json()["error"] == "changefeed_resynchronization_required"
-            # The public reset can precede physical retirement. The hard limit
-            # may backpressure these writes but must leave the server able to
-            # retire the lease and accept the same write.
-            for index in range(22, 31):
-                assert wait_until(lambda: write(index), timeout_s=60, interval_s=1), (
-                    f"Write {index} stayed backpressured\n{server.debug_logs()}"
-                )
+            _exercise_changefeed_pressure(client, api, name, server.debug_logs)
     finally:
         server.stop()
+
+
+def _exercise_changefeed_pressure(client, api, name, debug_logs, read_state=None):
+    table = f"{api}/tables/{name}"
+    feeds = f"{api}/changefeeds"
+    stalled = _changefeed_call(
+        client,
+        "POST",
+        feeds,
+        headers={"Idempotency-Key": f"{name}-pressure-probe"},
+        json={"tables": [name], "include": "keys_and_versions"},
+    ).json()
+    path = f"{feeds}/{stalled['id']}"
+    payload = "x" * (9 * 1024**2)
+
+    def write(index):
+        try:
+            response = client.post(
+                f"{table}/batch",
+                json={
+                    "inserts": {f"row-{index}": {"payload": payload}},
+                    "sync_level": "write",
+                },
+                timeout=60,
+            )
+        except requests.RequestException as error:
+            pytest.fail(f"Write {index} failed: {error}\n{debug_logs()}")
+        if response.status_code == 429:
+            assert response.headers.get("Retry-After")
+            return False
+        assert response.ok, f"Write {index}: {response.text}\n{debug_logs()}"
+        return True
+
+    # Cross the soft 192 MiB watermark while staying below 256 MiB.
+    for index in range(22):
+        assert write(index)
+
+    def reset():
+        if read_state is not None:
+            state = read_state(stalled["id"])
+            return (
+                state.get("phase") == "reset_required"
+                and state.get("reset_reason") == "quota"
+            )
+        reply = client.get(path, timeout=15)
+        return (
+            reply.status_code == 409
+            and reply.json()["error"] == "changefeed_resynchronization_required"
+        )
+
+    assert wait_until(reset, timeout_s=60), "stalled feed remained active"
+    expired = client.get(
+        f"{path}/events", params={"after": stalled["cursor"]}, timeout=15
+    )
+    assert expired.status_code == 409
+    assert expired.json()["error"] == "changefeed_resynchronization_required"
+    # Drive the workload past the hard 256 MiB limit. The public reset can
+    # precede physical retirement, so the same write may first be throttled.
+    for index in range(22, 29):
+        assert wait_until(lambda: write(index), timeout_s=60, interval_s=1), (
+            f"Write {index} stayed backpressured\n{debug_logs()}"
+        )
 
 
 def test_public_changefeed_oversized_update_requires_narrower_projection():

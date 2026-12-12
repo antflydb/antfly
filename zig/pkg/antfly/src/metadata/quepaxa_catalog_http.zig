@@ -262,6 +262,7 @@ fn AdapterFor(comptime Group: type) type {
             restore_control: bool = false,
             restore_worker: ?WorkToken = null,
             changefeed_worker: ?WorkToken = null,
+            pressure_observation_cut: ?Catalog.ReadCut = null,
 
             fn init(group: *Group, request: operation.RequestContext) @This() {
                 return .{ .group = group, .request = request, .alloc = group.peer.alloc, .metadata_group_id = group.peer.log.config.group };
@@ -309,10 +310,14 @@ fn AdapterFor(comptime Group: type) type {
                     runRequest(Catalog.ReadCut, self.group, request, Group.readWorkCut, .{ self.group, owner })
                 else
                     runRequest(Catalog.ReadCut, self.group, request, Group.readCut, .{self.group});
-                self.cut = read_cut catch |err| switch (err) {
+                const observed = read_cut catch |err| switch (err) {
                     error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ConfigurationSealed, error.CatalogGenerationChanged, error.CatalogPublicationProofPending => return error.MetadataSnapshotUnavailable,
                     else => return err,
                 };
+                if (self.pressure_observation_cut) |expected| {
+                    if (!std.meta.eql(expected, observed)) return error.MetadataMutationNotApplied;
+                }
+                self.cut = observed;
             }
 
             pub fn ensureTableDefinitionReadWithContext(self: *@This(), request: operation.RequestContext) !void {
@@ -727,6 +732,37 @@ fn AdapterFor(comptime Group: type) type {
         fn scanChangefeeds(raw: *anyopaque, a: std.mem.Allocator, query: changefeed_metadata.ScanRequest, request: operation.RequestContext) !changefeed_control.MaintenanceScan {
             var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
             return changefeed_metadata.ScanPort.fromService(&session).scan(a, query, request);
+        }
+
+        fn probePressureForFeed(session: *CatalogMutation, credentials: @import("../api/internal_service_auth.zig").Config, id: changefeed_control.Id, now: u64) !void {
+            const a = session.alloc;
+            const request = session.request;
+            const bytes = try session.group.store.getChangefeedControl(a, session.metadata_group_id, id);
+            defer a.free(bytes);
+            var parsed = try changefeed_control.parse(a, bytes);
+            defer parsed.deinit();
+            const state = parsed.value;
+            if (!state.needsPressureProbe(now)) return;
+            if (!std.mem.eql(u8, &id, &state.id)) return error.ChangefeedCorrupt;
+
+            const source = catalogSource(session.group);
+            var cut: ?Catalog.ReadCut = null;
+            var admin_view = try adminSnapshotAtCut(session.group, request, &cut);
+            defer source.freeAdminSnapshot(&admin_view);
+            var peers: PressurePeerSource = .{ .snapshot = &admin_view, .credentials = credentials, .transport = session.group.peer.transport };
+            if (!try @import("../api/changefeed_pressure.zig").probe(source, .{ .ptr = &peers, .read_fn = PressurePeerSource.read }, &peers, a, state, now, request)) return;
+            session.pressure_observation_cut = cut orelse return error.MetadataSnapshotUnavailable;
+            defer session.pressure_observation_cut = null;
+            const definition = state.definition.?;
+            try changefeed_control.mutateOnService(session, a, .{
+                .id = id,
+                .authority = state.authority,
+                .owner = definition.owner,
+                .authorization = definition.authorization,
+                .expected_revision = state.revision,
+                .expected_epoch = state.epoch,
+                .mutation = .{ .reset = .quota },
+            }, request);
         }
 
         fn systemCatalog(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, unbound: @import("../system_catalog/server_call.zig").Call) ![]u8 {
@@ -1375,6 +1411,88 @@ pub fn expireChangefeeds(group: anytype, owner: WorkToken, now: u64, after: ?cha
             error.ChangefeedConflict => continue,
             else => return err,
         };
+    }
+    return page.next;
+}
+
+const PressurePeerSource = struct {
+    const grant = @import("../api/history_grant_operations.zig");
+    const Observation = @import("antfly_local_sources").api_local_table_writes.table_write_source.history_consumer.GrantObservation;
+
+    snapshot: *const api.AdminSnapshot,
+    credentials: @import("../api/internal_service_auth.zig").Config,
+    transport: @import("../common/http/mod.zig").RequestExecutor,
+
+    pub fn probeGroup(self: *const @This(), group_id: u64) bool {
+        for (self.snapshot.placement_intents) |placement| {
+            if (servingPlacement(placement, group_id)) return true;
+        }
+        return false;
+    }
+
+    fn servingPlacement(intent: @import("../raft/reconciler.zig").PlacementIntent, group: u64) bool {
+        return intent.record.group_id == group and intent.record.bootstrap_mode == .quepaxa_genesis and
+            intent.serving_state == .serving and intent.record.metadata_version != 0;
+    }
+
+    fn read(raw: *anyopaque, a: std.mem.Allocator, fence: api.CatalogRouteFence, name: []const u8, input: grant.Request, request: operation.RequestContext) !Observation {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        var client = @import("../api/http_client.zig").ApiHttpClient.init(a, self.transport);
+        _ = client.withInternalServiceAuth(self.credentials.secret, self.credentials.issuer);
+        const group = fence.route.group_id;
+        for (self.snapshot.placement_intents) |placement| {
+            if (!servingPlacement(placement, group)) continue;
+            for (self.snapshot.stores) |store| {
+                if (store.store_id != placement.store_id or store.node_id != placement.record.local_node_id) continue;
+                if (!store.live or store.api_url.len == 0) break;
+                try request.ensureActive();
+                const attempt = try request.platformDeadline();
+                var bounded = attempt;
+                const now = @import("antfly_platform").time.monotonicNs();
+                bounded.deadline_ns = @min(attempt.deadline_ns orelse std.math.maxInt(u64), now +| 350 * std.time.ns_per_ms);
+                return client.fetchGroupHistoryGrant(store.api_url, group, name, input, fence, bounded) catch |err| switch (err) {
+                    error.ReadUnavailable, error.DeadlineExceeded => break,
+                    else => return err,
+                };
+            }
+        }
+        return error.NoPressureReadTarget;
+    }
+};
+
+/// Poll one page of candidates. A reset must advance the same catalog cut
+/// that was current before observing the shard's native retention floor.
+pub fn probeChangefeedPressure(
+    group: anytype,
+    owner: WorkToken,
+    credentials: @import("../api/internal_service_auth.zig").Config,
+    now: u64,
+    after: ?changefeed_control.Id,
+    request: operation.RequestContext,
+) !?changefeed_control.Id {
+    const Adapter = AdapterFor(@TypeOf(group.*));
+    var session = Adapter.CatalogMutation.init(group, request);
+    session.changefeed_worker = owner;
+    try session.ensureLinearizableReadWithContext(request);
+    const page = try group.store.scanChangefeedCandidates(session.alloc, session.metadata_group_id, now, after, true);
+    var visited = after;
+    for (page.items()) |id| {
+        request.ensureActive() catch |err| switch (err) {
+            error.DeadlineExceeded => return visited,
+            else => return err,
+        };
+        Adapter.probePressureForFeed(&session, credentials, id, now) catch |err| switch (err) {
+            error.ChangefeedConflict,
+            error.ChangefeedResynchronizationRequired,
+            error.HistoryResynchronizationRequired,
+            error.HistoryConsumerConflict,
+            error.MetadataMutationNotApplied,
+            error.TopologyChanged,
+            => {},
+            error.DeadlineExceeded => return visited,
+            else => return err,
+        };
+        visited = id;
     }
     return page.next;
 }

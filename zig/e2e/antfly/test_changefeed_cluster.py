@@ -22,7 +22,11 @@ import requests
 import test_backup_restore as backups
 from conftest import internal_service_headers
 from helpers import wait_until
-from test_cdc import _changefeed_call, _exercise_partitioned_changefeed
+from test_cdc import (
+    _changefeed_call,
+    _exercise_changefeed_pressure,
+    _exercise_partitioned_changefeed,
+)
 from test_standalone_trusted_principal import _token
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
@@ -105,32 +109,10 @@ def test_changefeed_expiry_survives_metadata_owner_loss(
             json={"tables": [table], "lease_seconds": 12},
         ).json()
 
-    headers = {**internal_service_headers(), "X-Antfly-Routing-Remaining-Ms": "1000"}
-    response = requests.get(f"{admin}/metadata/v1/head", headers=headers, timeout=2)
-    response.raise_for_status()
-    head = response.json()
-    feed_request = {
-        "action": "read",
-        "metadata_group_id": head["metadata_group_id"],
-        "metadata_incarnation": head["metadata_incarnation"],
-        "id": list(bytes.fromhex(admission["id"])),
-    }
+    read_state = _changefeed_state_reader(admin)
 
     def persisted_state():
-        # Inspect private state directly. A public request could itself drive expiry.
-        response = requests.post(
-            f"{admin}/internal/v1/catalog/changefeed-state-v1",
-            headers={
-                **internal_service_headers(),
-                "X-Antfly-Routing-Remaining-Ms": "1000",
-            },
-            json=feed_request,
-            timeout=2,
-        )
-        if response.status_code in (408, 503, 504):
-            return {}
-        response.raise_for_status()
-        return json.loads(response.json()["state"])["state"]
+        return read_state(admission["id"])
 
     assert persisted_state()["phase"] == "streaming"
     assert time.time() < admission["expires_at"] - 3
@@ -145,3 +127,57 @@ def test_changefeed_expiry_survives_metadata_owner_loss(
     assert state, cluster.debug_logs()
     assert state["reset_reason"] == "lease_expired"
     cluster.assert_processes_alive(offline_metadata=owner)
+
+
+def _changefeed_state_reader(admin):
+    headers = {**internal_service_headers(), "X-Antfly-Routing-Remaining-Ms": "1000"}
+    response = requests.get(f"{admin}/metadata/v1/head", headers=headers, timeout=2)
+    response.raise_for_status()
+    head = response.json()
+    feed_request = {
+        "action": "read",
+        "metadata_group_id": head["metadata_group_id"],
+        "metadata_incarnation": head["metadata_incarnation"],
+    }
+
+    def read(feed_id):
+        # Inspect private state directly. A public request could itself drive expiry.
+        response = requests.post(
+            f"{admin}/internal/v1/catalog/changefeed-state-v1",
+            headers={
+                **internal_service_headers(),
+                "X-Antfly-Routing-Remaining-Ms": "1000",
+            },
+            json={**feed_request, "id": list(bytes.fromhex(feed_id))},
+            timeout=2,
+        )
+        if response.status_code in (408, 503, 504):
+            return {}
+        response.raise_for_status()
+        return json.loads(response.json()["state"])["state"]
+
+    return read
+
+
+@backups.both_replication_backends
+def test_distributed_changefeed_releases_history_pressure(
+    distributed_feed_principal, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    table = f"history_pressure_{time.time_ns()}"
+    with requests.Session() as client:
+        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        backups._create_cluster_table_when_admitted(
+            cluster, client, table, {"num_shards": 1, "indexes": {}}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        _exercise_changefeed_pressure(
+            client,
+            cluster.data_api_urls[0],
+            table,
+            cluster.debug_logs,
+            _changefeed_state_reader(cluster.metadata_admin_urls[1]),
+        )

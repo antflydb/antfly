@@ -291,6 +291,41 @@ pub const Server = struct {
         }
     }
 
+    pub fn runChangefeedPressure(self: *Self, io: std.Io) void {
+        const catalog = &self.host.voter.catalog;
+        var after: ?@import("changefeed_control.zig").Id = null;
+        var generation: u64 = 0;
+        var last_error: ?anyerror = null;
+        while (true) {
+            if (catalog.acquireWork()) |owner| {
+                if (generation != owner.generation) {
+                    after = null;
+                    generation = owner.generation;
+                }
+                const request: @import("antfly_local_sources").api_operation.RequestContext = .{
+                    .deadline_ns = time.monotonicNs() +| 2 * std.time.ns_per_s,
+                    .principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
+                };
+                if (catalog_http.probeChangefeedPressure(catalog, owner, self.service_auth.primary, time.realtimeNs() / std.time.ns_per_s, after, request)) |next| {
+                    after = next;
+                    last_error = null;
+                } else |err| switch (err) {
+                    error.Canceled, error.Cancelled => return,
+                    error.DeadlineExceeded, error.MetadataMutationOutcomeUnknown, error.MetadataSnapshotUnavailable, error.NotLeader => {},
+                    else => {
+                        if (last_error == null or last_error.? != err)
+                            std.log.warn("QuePaxa changefeed pressure probe deferred err={s}", .{@errorName(err)});
+                        last_error = err;
+                    },
+                }
+            } else |err| switch (err) {
+                error.Canceled, error.Cancelled => return,
+                else => {},
+            }
+            std.Io.sleep(io, .fromSeconds(if (after == null) 5 else 1), .awake) catch return;
+        }
+    }
+
     pub fn runSplitReconciliation(self: *Self, io: std.Io, allocation: @import("reconciler.zig").Reconciler.Config) void {
         const splitting = @import("quepaxa_split_reconciliation.zig");
         var config = allocation;
