@@ -99,7 +99,8 @@ pub const transaction_protocol = protocol.batch_nonhistory_producer_protocol_ver
 pub const retirement_protocol = protocol.batch_sql_drop_control_protocol_version;
 // Online merge replays inherited source audiences with its row effects.
 // Advancing the durable floor still requires every voter to advertise it.
-pub const decoder_version = protocol.batch_merge_context_audience_tail_protocol_version;
+const public_write_decoder_version = protocol.batch_merge_context_audience_tail_protocol_version;
+pub const decoder_version = protocol.batch_restore_missing_audience_protocol_version;
 const restore_protocol = protocol.batch_document_retirement_protocol_version;
 const restore = local.storage_db_restore_staging_contract;
 
@@ -1440,19 +1441,31 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             quorum.clock.deadline_ns = @min(quorum.clock.deadline_ns.?, quorum.clock.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }) orelse std.math.maxInt(u64));
             const change = mutation orelse return quorum.run(.admission, Peer.readBarrier, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds });
             const admitted = try binding.requireBatch(change.batch);
-            if (try runtime.DataServer.requiredRaftBatchProtocolVersion(a, admitted) > restore_protocol)
-                return error.UnsupportedRaftBatchProtocolVersion;
+            const required = @max(restore_protocol, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, admitted));
+            if (required > decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
             const now: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.peer.io).nanoseconds));
-            const proposal = try runtime.DataServer.raftBatchRequestForActiveProtocol(admitted, restore_protocol, now);
-            const encoded = try runtime.DataServer.encodeAdmittedTableBatch(a, table, proposal, restore_protocol, now, owner);
+            const proposal = try runtime.DataServer.raftBatchRequestForActiveProtocol(admitted, required, now);
+            const encoded = try runtime.DataServer.encodeAdmittedTableBatch(a, table, proposal, required, now, owner);
             defer a.free(encoded);
             try self.peer.validateProposalSize(encoded.len);
 
             var predecessor = change.predecessor;
+            const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            const active = if (predecessor == 0) restore_protocol else try projection.raftBatchProtocolVersionForRequest(self.peer.log.config.group);
+            if (active > decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
             if (predecessor == 0) {
                 const activation = try self.binding.activation(a);
                 defer a.free(activation);
                 predecessor = quorum.run(.admission, Peer.submitAfter, .{ self.peer, @as(u64, 0), @as(u128, 0), activation, random, self.max_rounds }) catch |err| switch (err) {
+                    error.PrefixChanged => return error.RestoreStagingProgressChanged,
+                    else => return err,
+                };
+            }
+            if (required > active) {
+                try quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, required });
+                const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(a, table, required);
+                defer a.free(barrier);
+                predecessor = quorum.run(.admission, Peer.submitAfter, .{ self.peer, predecessor, random.int(u128) | 1, barrier, random, self.max_rounds }) catch |err| switch (err) {
                     error.PrefixChanged => return error.RestoreStagingProgressChanged,
                     else => return err,
                 };
@@ -1708,7 +1721,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             } else try requireRows(req);
             const minimum = try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req);
             const required_protocol = if (merge != null) @max(row_protocol, minimum) else writeProtocol(req);
-            if (required_protocol > decoder_version or minimum > required_protocol)
+            if (required_protocol > public_write_decoder_version or minimum > required_protocol)
                 return error.UnsupportedRaftBatchProtocolVersion;
             if (req.sync_level != .propose and !self.sink.supportsCommandResults()) return error.ApplicationResultsUnavailable;
 

@@ -80,7 +80,24 @@ marker before restarting them. Encrypted Raft replica rotation passed on
 the same CLI. Both portable and native mixed relational restore drills
 stalled at the catalog topology decoder gate with
 `TableTopologyProtocolUpgradeRequired` before staging restored ranges.
-[Cluster recovery cases](e2e/antfly/test_backup_restore.py)
+QuePaxa now activates the restore audience-binding decoder when every catalog
+voter advertises it. The existing startup floor lets ordinary restores proceed
+while catalog voters are still rolling forward. The data owner activates the
+restore-specific batch decoder at a committed position after every data
+voter confirms support. These gates cover the shared cohort audience
+bindings for portable archives and ordinary native-format cluster backups.
+Encrypted native-primary restore uses a separate proof gate.
+
+The stripped macOS arm64 CLI `5e5f0a1abf0f` passed the portable mixed
+restore with encrypted QuePaxa journals, catalog and data projections,
+snapshot transfer, and table primaries. The drill recovered both tables
+through coordinator loss and a data voter restart and checked the
+relational index results at every data endpoint. Ordinary document backup
+and restore passed on the same CLI. The native-format mixed restore now
+reaches import, where the staging reader reports `LsmDirectoryKeyRequired`
+for the archived primary. That reader needs recovery credentials for the
+source directory envelope before native checkpoint recovery can be qualified.
+[Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Mixed-version catalog test](bench/consensus/metadata_replication_test.zig)
 
 ## Implementation coverage
 

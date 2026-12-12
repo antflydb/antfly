@@ -293,7 +293,7 @@ fn AdapterFor(comptime Group: type) type {
             pub fn validateTableTopologyProtocolReadinessWithContext(self: *@This(), request: operation.RequestContext, ready: u16) !void {
                 try request.ensureActive();
                 if (ready <= Catalog.table_topology_version) return;
-                if (ready > Catalog.restore_topology_version) return error.TableTopologyProtocolUpgradeRequired;
+                if (Catalog.restoreTopologyDecoderVersion(ready) == null) return error.TableTopologyProtocolUpgradeRequired;
                 if (self.restore_control) return;
                 // Some ordinary operations inherit the stored decoder floor.
                 // They may retain it without enabling new catalog commands.
@@ -405,7 +405,7 @@ fn AdapterFor(comptime Group: type) type {
                 const cut = self.cut orelse return error.MetadataSnapshotUnavailable;
                 const current = try self.group.store.topologyActivation(cut.group);
                 const required = self.group.topologyActivation(if (current) |activation| @max(activation.version, required_version) else required_version);
-                if (required.version > Catalog.restore_topology_version) return error.TableTopologyProtocolUpgradeRequired;
+                if (Catalog.restoreTopologyDecoderVersion(required.version) == null) return error.TableTopologyProtocolUpgradeRequired;
                 if (current) |activation| if (activation.satisfies(required)) return activation.version;
                 const a = self.group.peer.alloc;
                 const bytes = try std.json.Stringify.valueAlloc(a, required, .{});
@@ -426,12 +426,13 @@ fn AdapterFor(comptime Group: type) type {
                 else
                     try service.transitionRequiredCoordinatedDecoderVersion(self.group.peer.alloc, command);
                 const activation = try self.group.store.topologyActivation(cut.group);
-                const limit = if (self.restore_control and command == .apply_restore_staging)
-                    Catalog.restore_topology_version
+                const supported = if (self.restore_control and command == .apply_restore_staging)
+                    Catalog.restoreTopologyDecoderVersion(required) != null
                 else
-                    Catalog.table_topology_version;
-                if (required > limit or
-                    (activation != null and activation.?.version > Catalog.restore_topology_version)) return error.TableTopologyProtocolUpgradeRequired;
+                    required <= Catalog.table_topology_version;
+                if (!supported) return error.TableTopologyProtocolUpgradeRequired;
+                if (activation) |active| if (Catalog.restoreTopologyDecoderVersion(active.version) == null)
+                    return error.TableTopologyProtocolUpgradeRequired;
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
                 const id = entropy.interface().int(u128) | 1;
                 return runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeAfter, .{ self.group, cut, id, command }) catch |err| switch (err) {
