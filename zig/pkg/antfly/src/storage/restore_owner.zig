@@ -1274,6 +1274,48 @@ test "restore owner verified decoder peer rewrite certificate chunks survive reo
     try std.testing.expectError(error.SourceSnapshotCorrupt, executeResident(alloc, &target, env, request, .{}));
     verifier_bytes[0] ^= 1;
     _ = try native_backup.writeFileDurable(std.testing.io, verifier_path, verifier_bytes);
+
+    const work_root = try std.fmt.allocPrint(a, "{s}.materializing", .{cache_path});
+    const index_path = try std.fs.path.join(a, &.{ work_root, "source.verify.index" });
+    const spool_mod = @import("../api/restore_spool.zig");
+    const cursor_domain = "antfly/restore/spool/peer-verifier/v1";
+    const blobs: u64 = downgraded: {
+        var cursor_owner: [64]u8 = undefined;
+        var spool = try spool_mod.Spool.open(a, env.io, work_root, descriptor.total_bytes, portableDecoderKey(&target, scope, &cursor_owner));
+        defer spool.deinit();
+        const cursor = try a.alloc(u8, verifier_bytes.len - spool_mod.overhead);
+        try spool.cipher.?.openAt(cursor_domain, 0, &scope.digest(), verifier_bytes, cursor);
+        const parsed_cursor = try std.json.parseFromSliceLeaky(std.json.Value, a, cursor, .{});
+        const version = std.mem.indexOf(u8, cursor, "\"version\":3") orelse return error.TestUnexpectedResult;
+        cursor[version + "\"version\":".len] = '2';
+        try spool.cipher.?.sealAt(env.io, cursor_domain, 0, &scope.digest(), cursor, verifier_bytes);
+        break :downgraded @intCast(parsed_cursor.object.get("blobs").?.integer);
+    };
+    _ = try native_backup.writeFileDurable(env.io, verifier_path, verifier_bytes);
+    _ = try native_backup.writeFileDurable(env.io, index_path, "old plaintext verifier index");
+    _ = try executeResident(alloc, &target, env, request, .{});
+    const rebuilt_cursor = try native_backup.readFileAlloc(a, env.io, verifier_path, 32 * 1024);
+
+    {
+        const index = try std.Io.Dir.cwd().openFile(env.io, index_path, .{ .mode = .read_write });
+        defer index.close(env.io);
+        var first: [1]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 1), try index.readPositionalAll(env.io, &first, 0));
+        try index.writePositionalAll(env.io, &.{first[0] ^ 1}, 0);
+        for (0..64) |_| {
+            _ = executeResident(alloc, &target, env, request, .{}) catch |err| {
+                try std.testing.expectEqual(error.SourceSnapshotCorrupt, err);
+                break;
+            };
+        } else return error.TestUnexpectedResult;
+        try index.writePositionalAll(env.io, &first, 0);
+        _ = try native_backup.writeFileDurable(env.io, verifier_path, rebuilt_cursor);
+
+        // Simulate an interrupted write before the footer cursor advances.
+        // The initialized blob records span 40 payload and 40 tag/nonce
+        // bytes each; the first unacknowledged locator follows them.
+        try index.writePositionalAll(env.io, &.{ 0x88, 0x42 }, blobs * (40 + spool_mod.overhead));
+    }
     test_fail_after_source_stage_rename = true;
     var saw_publication_crash = false;
     for (0..1000) |_| {

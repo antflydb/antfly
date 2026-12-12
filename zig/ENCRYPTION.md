@@ -121,15 +121,19 @@ primary also protect the temporary input archive. The restore worker writes
 authenticated 64 KiB frames with a separate wrapped file key and reads
 those frames directly during verification and decoding. It seals repository
 progress, including the checksum state and any unfinished frame, before
-acknowledging the new offset. It also seals the peer verifier's cursor
-and checksum state. The verifier's index of digests, sizes and offsets
-remains on the staging volume. Owner tests resumed a partial download
-across reopen and rejected damage to a peer archive frame or the saved
-verifier state. The stripped macOS arm64 CLI `24afd505f233` passed both
-mixed QuePaxa restore drills, ordinary cluster backup and restore, and Raft
-key rotation. Legacy single-pass archive staging still relies on encrypted
-volumes. Existing plaintext staging generations need rolling upgrade and
-migration qualification.
+acknowledging the new offset. It also seals the peer verifier's cursor,
+checksum state, and the index records for digests, sizes and offsets.
+The verifier reads fixed-size records by ordinal and syncs footer locators
+before advancing its cursor. An older protected cursor rebuilds its
+plaintext index from the same encrypted archive when verification resumes.
+Owner tests covered reopening a partial download, rebuilding an older
+index, replaying an interrupted locator write, and rejecting damage to an
+archive frame, a verifier cursor, or an encrypted index record. The
+stripped macOS arm64 CLI `fa58ff869b5b` passed both mixed QuePaxa restore
+drills, ordinary cluster backup and restore, and Raft key rotation. Legacy
+single-pass archive staging still relies on encrypted volumes. Plaintext
+staging generations beyond the peer
+verifier index still need upgrade and migration qualification.
 [Restore owner tests](pkg/antfly/src/storage/restore_owner.zig) · [Cluster recovery cases](e2e/antfly/test_backup_restore.py)
 
 ## Implementation coverage
