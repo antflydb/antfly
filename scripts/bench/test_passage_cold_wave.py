@@ -40,6 +40,33 @@ class ColdWaveTest(unittest.TestCase):
         warm = dict(wave, physical_reads=0)
         self.assertFalse(opening_control_signature(warm, 40)["matched"])
 
+    def test_db_precision_requires_its_own_scope_and_recall_receipts(self):
+        plan = [dict(ordinal=0, eligible=150, candidates=220)]
+        receipt = f"""passage_page_eviction pages=105
+passage_page_io reads=52 bytes=65536 warm=false
+passage_frozen_query ordinal=0 eligible=150 candidates=107 db_ns=80 from_release_ns=100 warm=false outcome=ok
+passage_db_recall bits=4 ordinal=0 overlap=97 digest={"c" * 64} warm=false
+passage_wave_memory process_peak_rss_kib=44 warm=false
+PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
+1 passed; 0 skipped; 0 failed; 0 leaked.
+"""
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "trial.log"
+            path.write_text(receipt)
+            self.assertEqual(db_wave(path, plan, 1, precision=4)[2]["overlap"], [97])
+            with self.assertRaises(ValueError):
+                db_wave(path, plan, 1)
+            for old, new in (
+                ("bits=4", "bits=1"),
+                ("overlap=97", "overlap=101"),
+                ("eligible=150", "eligible=151"),
+                ("passage_db_recall", "missing"),
+                ("candidates=107", "candidates=0"),
+            ):
+                path.write_text(receipt.replace(old, new))
+                with self.assertRaises(ValueError):
+                    db_wave(path, plan, 1, precision=4)
+
     def test_standalone_db_wave_checks_io_workload_and_elapsed_time(self):
         plan = [dict(ordinal=288, eligible=1000, candidates=200)]
         receipt = """passage_page_eviction pages=100

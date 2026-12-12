@@ -147447,6 +147447,133 @@ fn copyFrozenPassageShard(a: std.mem.Allocator, path: []const u8, scratch: []con
     };
 }
 
+fn passagePrecisionConfig(bits: u8) hbc_mod.HBCConfig {
+    return .{
+        .dims = 768,
+        .metric = .cosine,
+        .branching_factor = 168,
+        .leaf_size = 168,
+        .epsilon = 7,
+        .use_quantization = true,
+        .quantization_bits = bits,
+        .quantization_refine = .near_cutoff,
+        .use_random_ortho_trans = bits > 1,
+        .rerank_policy = .boundary,
+    };
+}
+const PassageSourceVectors = struct {
+    rows: []const hbc_mod.BatchInsertItem,
+    base: [*]const u8,
+    cold: ?[]align(std.heap.page_size_min) u8 = null,
+    fn load(ctx: *anyopaque, alloc: Allocator, id: u64, metadata: []const u8) ![]f32 {
+        const source: *const @This() = @ptrCast(@alignCast(ctx));
+        var lo: usize = 0;
+        var hi = source.rows.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const row = source.rows[mid];
+            if (row.vector_id == id) {
+                if (!std.mem.eql(u8, metadata, row.metadata)) return error.InvalidDenseVectorMetadata;
+                const bytes = source.cold orelse return alloc.dupe(f32, row.vector);
+                const off = @intFromPtr(row.vector.ptr) - @intFromPtr(source.base);
+                return alloc.dupe(f32, std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(bytes[off..][0..3072]))));
+            }
+            if (row.vector_id < id) lo = mid + 1 else hi = mid;
+        }
+        return error.UnknownMember;
+    }
+};
+
+const PassagePrecision = struct {
+    const Oracle = struct { ordinal: usize, vector: [768]f32, arrival_offset_ns: u64, eligible: []u64, oracle: [100]u64, tenant: []const u8 };
+    const Input = struct { members: [][2]u64, queries: []Oracle };
+    ids: std.StringHashMapUnmanaged(u64) = .empty,
+    queries: []Oracle,
+    bits: u8,
+
+    // Scratch generation only. Its metadata is the actual DB document key,
+    // and all measured vector reads use the retained store's normal loaders.
+    fn prepare(a: Allocator, root: []const u8, scratch: [*:0]const u8, plan: anytype) !@This() {
+        const io = std.testing.io;
+        const bits = try std.fmt.parseInt(u8, platform.env.getenv("ANTFLY_BENCH_DB_BITS") orelse return error.MissingPrecision, 10);
+        if (bits != 1 and bits != 4) return error.UnsupportedPrecision;
+        var input = try std.Io.Dir.cwd().openDir(io, root, .{});
+        defer input.close(io);
+        const raw = try input.readFileAlloc(io, "scoped.json", a, .limited(128 << 20));
+        const data = try std.json.parseFromSliceLeaky(Input, a, raw, .{});
+        const keys = try input.readFileAlloc(io, "docids", a, .limited(64 << 20));
+        if (keys.len != 64 * data.members.len or data.queries.len != 8) return error.InvalidFixture;
+        var fixture = @This(){ .queries = data.queries, .bits = bits };
+        for (plan) |q| {
+            if (q.ordinal >= 8) return error.InvalidFixture;
+            const ref = data.queries[q.ordinal];
+            if (ref.ordinal != q.ordinal or !std.mem.eql(f32, &q.vector, &ref.vector) or ref.eligible.len != q.eligible or (plan.len > 1 and q.arrival_offset_ns != ref.arrival_offset_ns)) return error.InvalidFixture;
+        }
+        const heap = std.heap.smp_allocator;
+        const payload = try input.readFileAlloc(io, "unique.f32", heap, .limited(1 << 30));
+        defer heap.free(payload);
+        if (builtin.cpu.arch.endian() != .little or payload.len % 3072 != 0) return error.InvalidFixture;
+        const items = try heap.alloc(hbc_mod.BatchInsertItem, data.members.len);
+        defer heap.free(items);
+        try fixture.ids.ensureTotalCapacity(a, @intCast(items.len));
+        for (data.members, items, 0..) |row, *item, n| {
+            const off: usize = @intCast(row[1]);
+            if (off % 3072 != 0 or off >= payload.len or (n > 0 and row[0] <= data.members[n - 1][0])) return error.InvalidFixture;
+            const key = keys[n * 64 ..][0..64];
+            if (fixture.ids.contains(key)) return error.DuplicateKey;
+            fixture.ids.putAssumeCapacity(key, row[0]);
+            item.* = .{ .vector_id = row[0], .metadata = key, .vector = std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(payload[off..][0..3072]))) };
+        }
+        const start = platform_time.monotonicNs();
+        var vectors = PassageSourceVectors{ .rows = items, .base = payload.ptr };
+        {
+            var idx = try hbc_mod.HBCIndex.open(heap, scratch, passagePrecisionConfig(bits));
+            defer idx.close();
+            idx.setExternalVectorLoader(&vectors, PassageSourceVectors.load);
+            try idx.bulkBuildWithMetadataOptions(items, .{ .skip_vector_store = true });
+            try idx.rebuildAllQuantizedForExperiment();
+            try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(1, .{ .flatten = false });
+        }
+        std.debug.print("passage_db_rebuild bits={d} rows={d} ns={d}\n", .{ bits, items.len, platform_time.monotonicNs() - start });
+        var dir = try std.Io.Dir.cwd().openDir(io, std.mem.span(scratch), .{ .iterate = true });
+        defer dir.close(io);
+        var walker = try dir.walk(heap);
+        defer walker.deinit();
+        var total: u64 = 0;
+        while (try walker.next(io)) |file_entry| {
+            if (file_entry.kind != .file) continue;
+            const file = try dir.openFile(io, file_entry.path, .{});
+            defer file.close(io);
+            try file.sync(io);
+            const size: usize = @intCast(try file.length(io));
+            if (size == 0) continue;
+            const map = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
+            defer std.posix.munmap(map);
+            _ = try @import("../benchmark_device_io.zig").evictMappedFile(heap, file, map);
+            total += size;
+        }
+        if (total == 0) return error.EmptyColdFixture;
+        std.debug.print("passage_db_rebuilt_bytes bytes={d}\n", .{total});
+        return fixture;
+    }
+    fn verify(self: *const @This(), ordinal: usize, pairs: *const [100][2][]const u8) !usize {
+        const q = self.queries[ordinal];
+        var seen: [100]u64 = undefined;
+        var overlap: usize = 0;
+        for (pairs, 0..) |pair, n| {
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            hash.update(q.tenant);
+            hash.update("\x00");
+            hash.update(pair[1]);
+            if (!std.mem.eql(u8, pair[0], &std.fmt.bytesToHex(hash.finalResult(), .lower))) return error.WrongTenantOrPage;
+            const id = self.ids.get(pair[0]) orelse return error.UnknownMember;
+            if (std.mem.indexOfScalar(u64, seen[0..n], id) != null or std.mem.indexOfScalar(u64, q.eligible, id) == null) return error.InvalidScopedHit;
+            seen[n] = id;
+            if (std.mem.indexOfScalar(u64, &q.oracle, id) != null) overlap += 1;
+        }
+        return overlap;
+    }
+};
 test "filtered passage page projects top 100 with bounded source reads" {
     const frozen = platform.env.getenv("ANTFLY_BENCH_FROZEN_SERVING_SHARD");
     const manifest = platform.env.getenv("ANTFLY_BENCH_FROZEN_SERVING_QUERIES");
@@ -147555,6 +147682,11 @@ test "filtered passage page projects top 100 with bounded source reads" {
     }
     // Evict only clean files belonging to this fixture. Database open may
     // subsequently warm metadata; other processes keep their page caches.
+    const precision: ?PassagePrecision = if (platform.env.getenv("ANTFLY_BENCH_DB_REBUILD")) |root| blk: {
+        if (frozen == null or owner_mode != null or builtin.os.tag != .linux) return error.RequiresReadOnlyFrozenLinuxFixture;
+        break :blk try PassagePrecision.prepare(plan_arena.allocator(), root, tmp.path().ptr, plan.?);
+    } else null;
+    if (precision == null and platform.env.getenv("ANTFLY_BENCH_DB_BITS") != null) return error.MissingPrecisionFixture;
     const evict_primary = platform.env.getenvBool("ANTFLY_BENCH_PASSAGE_EVICT_PRIMARY");
     if (evict_primary and (frozen == null or builtin.os.tag != .linux)) return error.RequiresFrozenLinuxFixture;
     if (builtin.os.tag == .linux) {
@@ -147606,6 +147738,23 @@ test "filtered passage page projects top 100 with bounded source reads" {
     const open_start = platform_time.monotonicNs();
     var db = try DB.open(a, path, opts);
     defer db.close();
+    var replacement: hbc_mod.HBCIndex = undefined;
+    var previous: ?*hbc_mod.HBCIndex = null;
+    // No workers or mutations on this private read-only owner. Restore its
+    // original pointer after both waves join, before releasing either owner.
+    defer if (previous) |old| {
+        db.core.denseIndex("vec").?.index = old;
+        replacement.close();
+    };
+    if (precision) |fixture| {
+        const entry = db.core.denseIndex("vec") orelse return error.IndexNotFound;
+        replacement = try hbc_mod.HBCIndex.open(a, tmp.path().ptr, passagePrecisionConfig(fixture.bits));
+        errdefer replacement.close();
+        if (replacement.config.quantization_bits != fixture.bits or replacement.stats().active_count != fixture.ids.count() or entry.index.stats().active_count != fixture.ids.count()) return error.InvalidRebuiltGeneration;
+        try index_manager_mod.IndexManager.bindPassageLoaders(entry, &replacement);
+        previous = entry.index;
+        entry.index = &replacement;
+    }
     const open_ns = platform_time.monotonicNs() - open_start;
     if (before_open) |first| {
         const last = try Device.baseline() orelse return error.MissingBenchmarkDevice;
@@ -147651,6 +147800,9 @@ test "filtered passage page projects top 100 with bounded source reads" {
         queued_ns: u64 = 0,
         target: usize,
         frozen_query: ?FrozenQuery,
+        rebuilt: ?*const PassagePrecision,
+        overlap: usize = 0,
+        order: [32]u8 = undefined,
         profiled: bool,
         phases: struct {
             db_access_wait_ns: u64 = 0,
@@ -147767,7 +147919,9 @@ test "filtered passage page projects top 100 with bounded source reads" {
                 r.inner = profile.total_ns;
                 r.projection = profile.load_projected_document_ns;
                 try std.testing.expectEqual(if (r.frozen_query) |q| q.eligible else @as(u64, 112), profile.native_filter_candidate_count);
-                if (r.frozen_query) |q| try std.testing.expectEqual(q.candidates, r.candidates);
+                if (r.rebuilt == null) {
+                    if (r.frozen_query) |q| try std.testing.expectEqual(q.candidates, r.candidates);
+                } else if (r.candidates == 0) return error.MissingRerank;
             } else if (r.profiled) return error.MissingDenseProfile;
             try std.testing.expectEqual(@as(usize, 100), result.result.hits.len);
             if (r.frozen_query) |q| {
@@ -147785,6 +147939,11 @@ test "filtered passage page projects top 100 with bounded source reads" {
                 const encoded = try std.json.Stringify.valueAlloc(alloc, pairs, .{ .escape_unicode = true });
                 var digest: [32]u8 = undefined;
                 std.crypto.hash.sha2.Sha256.hash(encoded, &digest, .{});
+                if (r.rebuilt) |fixture| {
+                    r.overlap = try fixture.verify(q.ordinal, &pairs);
+                    r.order = digest;
+                    return;
+                }
                 if (!std.mem.eql(u8, q.expected_digest, &std.fmt.bytesToHex(digest, .lower))) return error.OrderedSourceOracleMismatch;
                 return;
             }
@@ -147809,6 +147968,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
     const waves: usize = if (plan != null or configured_width != null) 2 else 1;
     const capture = platform.env.getenvBool("ANTFLY_BENCH_CAPTURE_SHORTLIST");
     if (capture and plan == null) return error.RequiresFrozenServingManifest;
+    var cold_orders: [8][32]u8 = undefined;
     for (0..waves) |repetition| {
         var wave: Wave = .{ .cover = if (cover.rows.count() != 0) &cover else null, .capture_shortlist = capture and repetition == 0, .width = width, .admission = if (limit < width) .{ .permits = limit } else null };
         var readers: [8]Reader = undefined;
@@ -147829,7 +147989,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
                 for (threads[0..spawned]) |t| t.join();
             }
             for (readers[0..width], threads[0..width], 0..) |*reader, *t, i| {
-                reader.* = .{ .profiled = !public_mix or (if (plan) |queries| queries[i].ordinal == 0 else i == 0), .db = &db, .wave = &wave, .target = if (i % 2 == 0) 0 else 254, .frozen_query = if (plan) |queries| queries[i] else null };
+                reader.* = .{ .rebuilt = if (precision) |*fixture| fixture else null, .profiled = !public_mix or (if (plan) |queries| queries[i].ordinal == 0 else i == 0), .db = &db, .wave = &wave, .target = if (i % 2 == 0) 0 else 254, .frozen_query = if (plan) |queries| queries[i] else null };
                 t.* = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Reader.run, .{reader});
                 spawned += 1;
             }
@@ -147867,6 +148027,11 @@ test "filtered passage page projects top 100 with bounded source reads" {
             std.debug.print("passage_alias_reads redirects={d} warm={}\n", .{ redirects, repetition != 0 });
             if (fixture.enabled and repetition == 0 and redirects == 0) return error.FrozenAliasPathNotExercised;
         }
+        if (precision) |fixture| for (readers[0..width], 0..) |r, n| {
+            if (r.err) |err| return err;
+            if (repetition == 0) cold_orders[n] = r.order else if (!std.mem.eql(u8, &cold_orders[n], &r.order)) return error.WarmRankingMismatch;
+            std.debug.print("passage_db_recall bits={d} ordinal={d} overlap={d} digest={s} warm={}\n", .{ fixture.bits, r.frozen_query.?.ordinal, r.overlap, std.fmt.bytesToHex(r.order, .lower), repetition != 0 });
+        };
         const tasks_after = resources.denseReadTaskStats();
         std.debug.print("passage_physical_order enabled={} batches={d} requests={d} warm={}\n", .{
             resources.dense_physical_rerank_order,
@@ -163666,46 +163831,13 @@ test "frozen passage RaBitQ rebuild compares scoped top 100" {
         var tmp = try @import("../../common/test_directory.zig").TestDirectory.init("passage-rabitq");
         defer tmp.cleanup();
         const start = platform_time.monotonicNs();
-        var idx = try hbc_mod.HBCIndex.open(a, tmp.path().ptr, .{
-            .dims = 768,
-            .metric = .cosine,
-            .branching_factor = 168,
-            .leaf_size = 168,
-            .epsilon = 7,
-            .use_quantization = true,
-            .quantization_bits = bits,
-            .quantization_refine = .near_cutoff,
-            .use_random_ortho_trans = bits > 1,
-            .rerank_policy = .boundary,
-        });
+        var idx = try hbc_mod.HBCIndex.open(a, tmp.path().ptr, passagePrecisionConfig(bits));
         defer idx.close();
         // Mirror the external index. Avoid a second, unrelated full-vector
         // LSM transaction and retain one shared, immutable source for both arms.
-        const SourceVectors = struct {
-            rows: []const hbc_mod.BatchInsertItem,
-            base: [*]const u8,
-            cold: ?[]align(std.heap.page_size_min) u8 = null,
-            fn load(ctx: *anyopaque, alloc: Allocator, id: u64, metadata: []const u8) ![]f32 {
-                if (!std.mem.eql(u8, metadata, std.mem.asBytes(&id))) return error.InvalidDenseVectorMetadata;
-                const source: *const @This() = @ptrCast(@alignCast(ctx));
-                var lo: usize = 0;
-                var hi = source.rows.len;
-                while (lo < hi) {
-                    const mid = lo + (hi - lo) / 2;
-                    const row = source.rows[mid];
-                    if (row.vector_id == id) {
-                        const bytes = source.cold orelse return alloc.dupe(f32, row.vector);
-                        const off = @intFromPtr(row.vector.ptr) - @intFromPtr(source.base);
-                        return alloc.dupe(f32, std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(bytes[off..][0..3072]))));
-                    }
-                    if (row.vector_id < id) lo = mid + 1 else hi = mid;
-                }
-                return error.UnknownMember;
-            }
-        };
-        var vectors = SourceVectors{ .rows = items, .base = payload.ptr };
+        var vectors = PassageSourceVectors{ .rows = items, .base = payload.ptr };
         defer if (vectors.cold) |mapped| std.posix.munmap(mapped);
-        idx.setExternalVectorLoader(&vectors, SourceVectors.load);
+        idx.setExternalVectorLoader(&vectors, PassageSourceVectors.load);
         try idx.bulkBuildWithMetadataOptions(items, .{ .skip_vector_store = true });
         try idx.rebuildAllQuantizedForExperiment();
         try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(1, .{ .flatten = false });

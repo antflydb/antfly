@@ -1896,3 +1896,50 @@ the controls and 6.14–7.14 ms with reuse. Device reads fell from 4,957–4,984
 to 4,866–4,883. Wave time fell from 16.61–16.63 s to 16.20–16.31 s.
 Overlapping I/O means a reduction in one stage's elapsed time need not
 translate to an equal reduction for the whole wave.
+
+#### Compare fresh precision settings through the DB
+
+Use the same private inputs as the isolated precision benchmark above.
+Add `--db-inputs "$scoped"` to the generator command and place an identical
+copy of `unique.f32` in the new private directory. Keep the source shard
+read-only. Run the filtered passage test with the same frozen manifest and
+device counters on each invocation. Set `ANTFLY_BENCH_DB_REBUILD="$scoped"`
+and `ANTFLY_BENCH_DB_BITS` to 1, 4, 4 and 1 in that order. Use a fresh
+process and scratch directory each time and pause the recovery companion.
+The harness refuses a writer and requires the DB's external vector loader.
+
+Preparation builds an HBC tree with the real document keys and the original
+external float32 vectors, closes the tree, and checks file eviction before
+reopening it. The test briefly substitutes the reopened tree in the private
+read-only owner before starting query threads. The normal DB path evaluates
+the filters, loads exact vectors from the retained shard and projects pages.
+The scratch tree uses its own cache. Report build time, scratch file bytes,
+DB open including the original tree and scratch reopen, and process peak RSS
+including preparation separately from cold and warm wave times. This design
+measures search configuration. It does not measure online index publication.
+
+Each returned page must hash with the requesting tenant to the returned
+document key. The key must map to a distinct eligible member of the frozen
+source. Compare the 100 hits with the scoped exhaustive oracle. Require the
+same ordered ID and page digest on cold and warm waves and across repeats
+of a given setting. Preserve the original fixed-digest check for storage
+changes. A precision change may alter the shortlist and order. Require
+nondecreasing mean recall and report all eight per-query differences.
+For example, score four ordered receipt paths from the repository root with
+
+```sh
+PYTHONPATH=scripts/bench python3 - "$manifest" "$inputs_receipt" "$a1" "$b1" "$b2" "$a2" <<'PY'
+import json, sys
+from pathlib import Path
+from passage_cold_wave import load_db_plan
+from passage_rabitq import compare_db
+manifest, receipt, *logs = map(Path, sys.argv[1:])
+print(json.dumps(compare_db(logs, load_db_plan(manifest, receipt)), indent=2))
+PY
+```
+
+Record the read count, bytes and slowest caller for each wave. Both 4-bit
+runs must beat both 1-bit runs on reads, slowest caller and completion time
+to claim a repeatable latency improvement. Report the five-second target
+separately. Only one query in the public profile mix provides a candidate
+count. Do not extrapolate that count to the wave.

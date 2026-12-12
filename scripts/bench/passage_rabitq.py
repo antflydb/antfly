@@ -21,6 +21,7 @@ import heapq
 import json
 import math
 import mmap
+import re
 import struct
 from pathlib import Path
 
@@ -109,6 +110,92 @@ def prepare(manifest, questions, members, documents, files, packed):
     return dict(members=sorted(members), queries=queries)
 
 
+def db_inputs(fixture, questions, documents, directory):
+    """Retain the original member order and compact, fixed-width DB keys."""
+    keys = {ident: doc for doc, ident in documents.items()}
+    if len(keys) != len(documents) or any(
+        not re.fullmatch("[0-9a-f]{64}", doc) for doc in keys.values()
+    ):
+        raise ValueError("invalid source keys")
+    scoped = [
+        dict(q, tenant=questions[q["ordinal"]]["tenant"]) for q in fixture["queries"]
+    ]
+    directory.mkdir(mode=0o700)
+    with (directory / "docids").open("xb") as out:
+        for member, _ in fixture["members"]:
+            out.write(keys[member].encode("ascii"))
+    with (directory / "scoped.json").open("x") as out:
+        json.dump(
+            dict(fixture, queries=scoped), out, allow_nan=False, separators=(",", ":")
+        )
+
+
+def gates(trials):
+    if [t["bits"] for t in trials] != [1, 4, 4, 1]:
+        raise ValueError("expected a balanced 1/4/4/1 comparison")
+    for t in trials:
+        if any(t["cold"][k] != t["warm"][k] for k in ("ordered", "overlap")):
+            raise ValueError("warm ranking changed")
+    for i, j in ((0, 3), (1, 2)):
+        if any(
+            trials[i]["cold"][key] != trials[j]["cold"][key]
+            for key in ("ordered", "overlap")
+        ):
+            raise ValueError("same-precision result changed between rebuilds")
+    control, candidate = trials[0]["cold"]["overlap"], trials[1]["cold"]["overlap"]
+
+    def wins(key):
+        return max(trials[i]["cold"][key] for i in (1, 2)) < min(
+            trials[i]["cold"][key] for i in (0, 3)
+        )
+
+    return dict(
+        recall_at_100=[sum(v) / (100 * len(v)) for v in (control, candidate)],
+        per_query_delta=[b - a for a, b in zip(control, candidate, strict=True)],
+        recall_preserved=sum(candidate) >= sum(control),
+        fewer_reads=wins("physical_reads"),
+        faster_wave=wins("wave_s"),
+        faster_slowest=wins("slowest_s"),
+        five_seconds=max(trials[i]["cold"]["wave_s"] for i in (1, 2)) < 5,
+    )
+
+
+def compare_db(paths, plan):
+    from passage_cold_wave import db_wave
+
+    trials = []
+    for path, bits in zip(paths, (1, 4, 4, 1), strict=True):
+        text = path.read_text()
+        builds = re.findall(r"passage_db_rebuild bits=(\d+) rows=(\d+) ns=(\d+)", text)
+        sizes = re.findall(r"passage_db_rebuilt_bytes bytes=(\d+)", text)
+        if (
+            len(builds) != 1
+            or int(builds[0][0]) != bits
+            or len(sizes) != 1
+            or min(int(sizes[0]), int(builds[0][1]), int(builds[0][2])) <= 0
+        ):
+            raise ValueError("invalid preparation receipt")
+        cold, warm = [
+            db_wave(path, plan, len(plan), warm=w, precision=bits)[2]
+            for w in (False, True)
+        ]
+        if cold["concurrent_recovery_io"] != {"reads": 0, "bytes": 0}:
+            raise ValueError("recovery was not paused")
+        trials.append(
+            dict(
+                bits=bits,
+                rows=int(builds[0][1]),
+                build_s=int(builds[0][2]) / 1e9,
+                index_bytes=int(sizes[0]),
+                cold=cold,
+                warm=warm,
+            )
+        )
+    if len({t["rows"] for t in trials}) != 1:
+        raise ValueError("population changed")
+    return dict(gates=gates(trials), trials=trials)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in (
@@ -121,6 +208,7 @@ if __name__ == "__main__":
         "output",
     ):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--db-inputs", type=Path)
     args = parser.parse_args()
     docs = {}
     with args.member_docs.open() as stream:
@@ -133,13 +221,14 @@ if __name__ == "__main__":
         args.packed.open("rb") as stream,
         mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as packed,
     ):
+        questions = [
+            q
+            for q in json.loads(args.questions.read_text())
+            if q["phase"] == "after-schema-change"
+        ]
         fixture = prepare(
             json.loads(args.manifest.read_text()),
-            [
-                q
-                for q in json.loads(args.questions.read_text())
-                if q["phase"] == "after-schema-change"
-            ],
+            questions,
             json.loads(args.members.read_text())["members"],
             docs,
             sorted(args.documents.glob("*.jsonl")),
@@ -147,3 +236,6 @@ if __name__ == "__main__":
         )
     with args.output.open("x") as out:
         json.dump(fixture, out, allow_nan=False, separators=(",", ":"))
+
+    if args.db_inputs:
+        db_inputs(fixture, questions, docs, args.db_inputs)

@@ -7437,16 +7437,7 @@ pub const IndexManager = struct {
             self.alloc.free(vector_loader_context.index_name);
             self.alloc.destroy(vector_loader_context);
         }
-        entry.index.setExternalVectorLoader(vector_loader_context, loadDenseVectorForHbc);
-        entry.index.setExternalVectorScratchLoader(vector_loader_context, loadDenseVectorForHbcIntoScratch);
-        entry.index.setExternalPreviousVectorScratchLoader(vector_loader_context, loadPreviousDenseVectorForHbcIntoScratch);
-        entry.index.setExternalVectorBatchScratchLoader(vector_loader_context, loadDenseVectorsForHbcBatch);
-        entry.index.setExternalVectorBatchTransformedMatrixLoader(vector_loader_context, loadDenseVectorsForHbcBatchIntoTransformedMatrix);
-        entry.index.setExternalVectorBatchDistanceLoader(vector_loader_context, scoreDenseVectorsForHbcBatch);
-        entry.index.setExternalVectorBatchBoundedDistanceLoader(vector_loader_context, scoreDenseVectorsForHbcBatchBounded);
-        entry.index.setExternalVectorBatchLocatedDistanceLoader(vector_loader_context, scoreDenseVectorsFromNativeLocations);
-        entry.index.external_vector_batch_resolved_distance_loader = scoreDenseVectorsUnified;
-        entry.index.setExternalVectorBoundedDistanceAvailable(vector_loader_context, denseVectorBoundedProjectionAvailable);
+        bindDenseLoaders(entry.index, vector_loader_context);
         configureDensePostingProjectionBuild(entry.index, vector_loader_context);
         self.attachVectorBlockResidencyPolicy(entry.index);
 
@@ -32324,6 +32315,22 @@ pub const IndexManager = struct {
         try txn.put(artifact_key, payload);
     }
 
+    pub fn bindPassageLoaders(entry: *DenseIndex, index: *hbc_mod.HBCIndex) !void {
+        if (!@import("builtin").is_test) @compileError("benchmark only");
+        bindDenseLoaders(index, entry.vector_loader_context orelse return error.MissingVectorLoader);
+    }
+    fn bindDenseLoaders(index: *hbc_mod.HBCIndex, vector_loader_context: *DenseVectorLoadContext) void {
+        index.setExternalVectorLoader(vector_loader_context, loadDenseVectorForHbc);
+        index.setExternalVectorScratchLoader(vector_loader_context, loadDenseVectorForHbcIntoScratch);
+        index.setExternalPreviousVectorScratchLoader(vector_loader_context, loadPreviousDenseVectorForHbcIntoScratch);
+        index.setExternalVectorBatchScratchLoader(vector_loader_context, loadDenseVectorsForHbcBatch);
+        index.setExternalVectorBatchTransformedMatrixLoader(vector_loader_context, loadDenseVectorsForHbcBatchIntoTransformedMatrix);
+        index.setExternalVectorBatchDistanceLoader(vector_loader_context, scoreDenseVectorsForHbcBatch);
+        index.setExternalVectorBatchBoundedDistanceLoader(vector_loader_context, scoreDenseVectorsForHbcBatchBounded);
+        index.setExternalVectorBatchLocatedDistanceLoader(vector_loader_context, scoreDenseVectorsFromNativeLocations);
+        index.external_vector_batch_resolved_distance_loader = scoreDenseVectorsUnified;
+        index.setExternalVectorBoundedDistanceAvailable(vector_loader_context, denseVectorBoundedProjectionAvailable);
+    }
     fn loadDenseVectorForHbc(ctx: *anyopaque, alloc: Allocator, vector_id: u64, metadata: []const u8) ![]f32 {
         const loader: *DenseVectorLoadContext = @ptrCast(@alignCast(ctx));
         const manager = loader.manager;
