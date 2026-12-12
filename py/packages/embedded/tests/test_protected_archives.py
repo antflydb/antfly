@@ -460,6 +460,7 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
                     {**copy, "ref": "mixed", "tables": ["reports", "vitals"], "ordinary_tables": ["ordinary"]},
                     {**copy, "ref": "omitted", "tables": ["reports", "vitals"]},
                     {**copy, "ref": "misclassified", "tables": ["reports"], "ordinary_tables": ["ordinary", "vitals"]},
+                    {**copy, "ref": "wrapper-only", "format": "afe"},
                 ],
             }
         )
@@ -487,7 +488,9 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
         timeout=60,
     )
     assert audit.returncode == 2, audit.stderr
-    mixed, omitted, misclassified = json.loads(audit.stdout)["copies"]
+    mixed, omitted, misclassified, wrapper_only = json.loads(audit.stdout)["copies"]
+    assert wrapper_only["status"] == "unverified"
+    assert wrapper_only["reason"] == "managed_inventory_required"
     assert mixed["status"] == "requires_key"
     assert mixed["ordinary_tables"] == ["ordinary"]
     assert {table["table"] for table in mixed["tables"]} == {"reports", "vitals"}

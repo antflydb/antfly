@@ -4878,6 +4878,9 @@ Register a retained mixed archive as `managed_afe`. Record the managed
 table names in `tables` and the ordinary named tables in
 `ordinary_tables`. The retirement audit recovers the exact table
 inventory and reports dependencies on historical file and field keys.
+`backup verify` reports the embedded payload format from authenticated
+frames. A managed payload listed as a plain AFE copy blocks retirement
+until the managed table inventory and authority are supplied.
 [Retirement audit runbook](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 
 The physical backup qualification compared the installed full-text segment

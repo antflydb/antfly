@@ -103,7 +103,10 @@ The command reads the ciphertext once, authenticates the key envelope,
 companion manifest, every data frame, the terminal frame and physical EOF.
 It writes no decrypted files. On success its JSON records the ciphertext
 SHA-256 and size, authenticated stream ID and wrapping key ID, and the
-manifest and payload byte counts. Rewrapping changes the ciphertext digest
+manifest and payload byte counts. The `payload_format` field recognizes
+embedded database payloads as `embedded`, `managed_embedded` or
+`unknown_embedded`. It reports `other` for payloads outside that format.
+Rewrapping changes the ciphertext digest
 and preserves the stream ID. Rekeying generates a new stream ID. Record the
 result with the storage object's version or immutable location when assessing
 which retained copies still require an old key. Use a restore drill to
@@ -222,7 +225,10 @@ Set `tables` to the complete list of managed table names and
 `ordinary_tables` to the complete list of ordinary named tables. Omit
 `ordinary_tables` for a managed-only export. The implicit `default` table
 does not need an inventory entry. A plain `afe` inventory entry covers
-the archive wrapper alone.
+the archive wrapper alone. Use a CLI that reports the authenticated
+`payload_format`. The plain AFE audit rejects managed payloads and fails
+closed on missing or unknown format evidence. Native repository blob audits
+also require authenticated non-managed payload evidence.
 
 Run with a compatible `antfly_embedded` SDK and native library,
 `--archive-keyring` for the outer archive, and `--managed-options` for the

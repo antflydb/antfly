@@ -284,6 +284,11 @@ only for a scope with no retained data versions. Keep writers, replication,
 policy changes, and lifecycle actions that affect the prefix paused while
 collecting evidence and until the retirement decision takes effect.
 [Amazon S3 version listing](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html)
+Use an Antfly CLI that reports the authenticated `payload_format`. This
+check covers the S3 and outer archive wrappers of non-managed archives.
+For an embedded archive containing managed tables, verify the pinned S3
+copy and audit its managed table wrappers using the `managed_afe`
+inventory on the recovered copy.
 
 The audit profile needs permission to inspect bucket encryption and
 versioning and list all versions under the prefix. Run the command in the

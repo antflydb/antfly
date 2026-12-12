@@ -29,6 +29,7 @@ from verify_aws_storage_encryption import (
     verify_kms_tls,
     verify_node,
     verify_object,
+    verify_recovery_archive,
     verify_restored_volume,
     verify_s3_recovery,
     verify_s3_tls,
@@ -946,6 +947,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 final=listing,
                 old_bytes=retained,
                 final_identity=identity,
+                payload_override=None,
             ):
                 inventory.write_text(
                     json.dumps(
@@ -1023,8 +1025,18 @@ class AwsEncryptionTest(unittest.TestCase):
                         self.assertEqual(operation, "head-object")
                     return transfer
 
+                def check_archive(*args):
+                    report = verify_recovery_archive(*args)
+                    if payload_override is not None:
+                        report["payload_format"] = payload_override
+                    return report
+
                 with (
                     patch("verify_aws_storage_encryption.aws", side_effect=fake_aws),
+                    patch(
+                        "verify_aws_storage_encryption.verify_recovery_archive",
+                        side_effect=check_archive,
+                    ),
                     patch("builtins.print") as output,
                 ):
                     status = main([*argv, *options])
@@ -1072,6 +1084,8 @@ class AwsEncryptionTest(unittest.TestCase):
                 {"initial": {**listing, "NextToken": "truncated"}},
                 {"initial": {**listing, "Versions": listing["Versions"] * 2}},
                 {"old_bytes": damaged},
+                {"payload_override": "managed_embedded"},
+                {"payload_override": "unknown_embedded"},
                 {"final_identity": {**identity, "UserId": f"{role_id}:other-session"}},
             ):
                 with self.subTest(options=tuple(options)):

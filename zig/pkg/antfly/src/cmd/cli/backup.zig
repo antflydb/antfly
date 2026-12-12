@@ -174,6 +174,7 @@ pub fn runVerify(allocator: std.mem.Allocator, io: std.Io, args: *std.process.Ar
         .wrapping_key_id = result.archive.wrapping_key_id,
         .manifest_bytes = result.archive.manifest_bytes,
         .payload_bytes = result.archive.payload_bytes,
+        .payload_format = @tagName(result.archive.payload_format),
     }, .{});
     defer allocator.free(json);
     try cli.output.writeJsonArtifact(allocator, io, json);

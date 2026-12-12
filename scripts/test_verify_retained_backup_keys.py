@@ -62,6 +62,7 @@ def native_inventory(tmp_path, monkeypatch):
         )
         reports[path] = dict(
             format="afe",
+            payload_format="other",
             cipher="aes256-gcm" if role == "catalog" else "xchacha20-poly1305",
             sha256=digest,
             size_bytes=len(wire),
@@ -215,6 +216,7 @@ def test_exhaustive_native_repository_audit_requires_every_retained_member(
         if scenario == "verified_orphan":
             reports[blob] = dict(
                 format="afe",
+                payload_format="other",
                 sha256=digest,
                 size_bytes=len(extra),
                 cipher="xchacha20-poly1305",
@@ -549,6 +551,60 @@ def test_native_audit_checks_payload_ciphers_across_all_signed_objects(
         ]
 
 
+@pytest.mark.parametrize(
+    ("payload_format", "reason"),
+    [
+        (None, "archive_payload_unverified"),
+        ("unknown_embedded", "archive_payload_unverified"),
+        ("managed_embedded", "managed_inventory_required"),
+    ],
+)
+def test_plain_archive_retirement_requires_non_managed_evidence(
+    tmp_path, monkeypatch, capsys, payload_format, reason
+):
+    archive = tmp_path / "test.afe"
+    archive.write_bytes(b"retained ciphertext")
+    keyring = tmp_path / "keys"
+    keyring.write_text("{}")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(
+        json.dumps(
+            dict(
+                version=1,
+                copies=[
+                    dict(ref="test", format="afe", path=archive.name, sha256=digest),
+                ],
+            )
+        )
+    )
+    report = dict(
+        format="afe", sha256=digest, stream_id="ab" * 16, wrapping_key_id="outer"
+    )
+    if payload_format is not None:
+        report["payload_format"] = payload_format
+    monkeypatch.setattr(
+        retention.subprocess,
+        "run",
+        lambda command, **kwargs: subprocess.CompletedProcess(
+            command, 0, stdout=json.dumps(report)
+        ),
+    )
+    assert (
+        retention.main(
+            [
+                str(inventory),
+                "--archive-keyring",
+                str(keyring),
+                "--retiring-key",
+                "inner",
+            ]
+        )
+        == 2
+    )
+    assert json.loads(capsys.readouterr().out)["copies"][0]["reason"] == reason
+
+
 def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_formats(
     tmp_path, monkeypatch, capsys
 ):
@@ -580,6 +636,7 @@ def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_forma
         else:
             report = dict(
                 format="afe",
+                payload_format="other",
                 sha256=digest,
                 stream_id="ab" * 16,
                 wrapping_key_id="active-key",
@@ -1729,7 +1786,7 @@ def test_per_copy_keyring_profile_checks_only_its_selected_keyring(
     identity = "aa" * 16
     evidence = {
         "directory_key": dict(format=fmt, store_id=identity, **common),
-        "afe": dict(format=fmt, stream_id=identity, **common),
+        "afe": dict(format=fmt, stream_id=identity, payload_format="other", **common),
         "aflite": dict(
             completeness=dict(scan_complete=True),
             source=dict(
@@ -1842,6 +1899,7 @@ def test_destruction_records_require_matching_stable_evidence(
         source.write_bytes(b"copy reappeared during verification")
         report = dict(
             format="afe",
+            payload_format="other",
             sha256=later_digest,
             stream_id="ab" * 16,
             wrapping_key_id="active",
@@ -1898,7 +1956,13 @@ def test_native_result_cannot_certify_replaced_inputs(
             "sha256": digest,
             **common,
         },
-        "afe": {"format": fmt, "stream_id": object_id, "sha256": digest, **common},
+        "afe": {
+            "format": fmt,
+            "stream_id": object_id,
+            "sha256": digest,
+            "payload_format": "other",
+            **common,
+        },
         "aflite": {
             "completeness": {"scan_complete": True},
             "source": {
@@ -1973,6 +2037,7 @@ def test_multiple_retiring_ids_are_checked_against_one_inventory(
             stdout=json.dumps(
                 {
                     "format": "afe",
+                    "payload_format": "other",
                     "sha256": digest,
                     "stream_id": "ab" * 16,
                     "wrapping_key_id": "alias-used-by-copy",
@@ -2050,6 +2115,7 @@ def test_inventory_rechecks_previous_copies_at_end(
             stdout=json.dumps(
                 {
                     "format": "afe",
+                    "payload_format": "other",
                     "sha256": digest,
                     "stream_id": "ab" * 16,
                     "wrapping_key_id": "other-key" if path == first else "retiring-key",

@@ -621,6 +621,10 @@ def verify_s3_retirement(audit, recover, args):
                 antfly, archive, keyring, size, copy["sha256"]
             )
             archive.unlink()
+            if protection.get("payload_format") not in ("embedded", "other"):
+                raise VerificationError(
+                    "S3 retirement requires an authenticated non-managed archive payload"
+                )
             wrapping_key = protection["wrapping_key_id"]
             cipher = protection["cipher"]
             if (

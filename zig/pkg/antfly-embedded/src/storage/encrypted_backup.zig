@@ -357,12 +357,43 @@ pub fn rekeyWithCipher(alloc: Allocator, io: std.Io, old: record.KeyProvider, ne
     try destination.finish();
 }
 
+const embedded_prefix = "ANTFLYDBAFB\x00";
+pub const embedded_magic = embedded_prefix ++ "\x01";
+pub const managed_embedded_magic = embedded_prefix ++ "\x02";
+
+pub const PayloadFormat = enum {
+    other,
+    embedded,
+    managed_embedded,
+    unknown_embedded,
+};
+
+const PayloadPrefix = struct {
+    bytes: [embedded_magic.len]u8 = undefined,
+    len: usize = 0,
+
+    fn capture(self: *PayloadPrefix, frame: []const u8) void {
+        const count = @min(frame.len, self.bytes.len - self.len);
+        @memcpy(self.bytes[self.len..][0..count], frame[0..count]);
+        self.len += count;
+    }
+
+    fn format(self: *const PayloadPrefix) PayloadFormat {
+        const bytes = self.bytes[0..self.len];
+        if (std.mem.eql(u8, bytes, embedded_magic)) return .embedded;
+        if (std.mem.eql(u8, bytes, managed_embedded_magic)) return .managed_embedded;
+        if (std.mem.startsWith(u8, bytes, embedded_prefix)) return .unknown_embedded;
+        return .other;
+    }
+};
+
 pub const Verification = struct {
     stream_id: [32]u8,
     cipher: Cipher,
     wrapping_key_id: []u8,
     manifest_bytes: u64,
     payload_bytes: u64,
+    payload_format: PayloadFormat,
 
     pub fn deinit(self: Verification, alloc: Allocator) void {
         alloc.free(self.wrapping_key_id);
@@ -384,17 +415,22 @@ pub fn verifyScoped(alloc: Allocator, provider: record.KeyProvider, input: *std.
         defer manifest.deinit(alloc);
         break :blk manifest.bytes.len;
     };
+    var prefix: PayloadPrefix = .{};
+    defer std.crypto.secureZero(u8, &prefix.bytes);
+    const payload_bytes = try transferFrames(alloc, &header, input, .{ .inspect = &prefix }, max_plaintext_bytes - manifest_len);
     return .{
         .stream_id = std.fmt.bytesToHex(header.prefix[magic.len + 2 ..].*, .lower),
         .cipher = header.cipher,
         .wrapping_key_id = key_id,
         .manifest_bytes = manifest_len,
-        .payload_bytes = try transferFrames(alloc, &header, input, .verify, max_plaintext_bytes - manifest_len),
+        .payload_bytes = payload_bytes,
+        .payload_format = prefix.format(),
     };
 }
 
 const Output = union(enum) {
     verify,
+    inspect: *PayloadPrefix,
     open: *std.Io.Writer,
     rewrap: *std.Io.Writer,
 
@@ -513,7 +549,11 @@ fn transferFrames(alloc: Allocator, header: *const Header, input: *std.Io.Reader
     var epoch: GcmEpoch = .{};
     defer epoch.clear();
     while (try cursor.next(header, &epoch, input, buffer, output)) |bytes| {
-        if (output == .open) try output.open.writeAll(bytes);
+        switch (output) {
+            .open => |writer| try writer.writeAll(bytes),
+            .inspect => |prefix| prefix.capture(bytes),
+            else => {},
+        }
     }
     return max_payload_bytes - cursor.remaining;
 }

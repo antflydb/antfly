@@ -351,3 +351,38 @@ test "encrypted backup stream supports bounded positional reads on the authentic
     try file.writePositionalAll(io, "x", bytes.len);
     try std.testing.expectError(error.InvalidEncryptedBackup, codec.IndexedFile.init(a, io, file, ring.provider(), bytes.len + 1, plain.len + 8));
 }
+
+test "encrypted backup stream classifies an embedded header split across frames" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const config = "{\"active\":\"offline\",\"keys\":[{\"id\":\"offline\",\"key\":\"abababababababababababababababababababababababababababababababab\"}]}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "recovery.json", .data = config });
+    const path = try tmp.dir.realPathFileAlloc(io, "recovery.json", alloc);
+    defer alloc.free(path);
+    var keyring: Keyring = .{ .alloc = alloc, .io = io, .path = path };
+
+    for ([_]struct { bytes: []const u8, expected: codec.PayloadFormat }{
+        .{ .bytes = "", .expected = .other },
+        .{ .bytes = "ordinary", .expected = .other },
+        .{ .bytes = codec.embedded_magic ++ "body", .expected = .embedded },
+        .{ .bytes = codec.managed_embedded_magic ++ "body", .expected = .managed_embedded },
+        .{ .bytes = "ANTFLYDBAFB\x00\x03", .expected = .unknown_embedded },
+    }) |case| {
+        var encrypted: std.Io.Writer.Allocating = .init(alloc);
+        defer encrypted.deinit();
+        var sealer = try codec.Sealer.init(alloc, io, keyring.provider(), "", &encrypted.writer);
+        defer sealer.deinit(alloc);
+        const split = @min(case.bytes.len, codec.embedded_magic.len - 1);
+        try sealer.interface.writeAll(case.bytes[0..split]);
+        try sealer.interface.flush();
+        try sealer.interface.writeAll(case.bytes[split..]);
+        try sealer.finish();
+
+        var input: std.Io.Reader = .fixed(encrypted.written());
+        const report = try codec.verify(alloc, keyring.provider(), &input, case.bytes.len);
+        defer report.deinit(alloc);
+        try std.testing.expectEqual(case.expected, report.payload_format);
+    }
+}

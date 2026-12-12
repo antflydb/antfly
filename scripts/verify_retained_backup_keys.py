@@ -89,6 +89,9 @@ RAFT_CAPTURE_FILES = (
 )
 
 
+PLAIN_AFE_PAYLOADS = frozenset({"embedded", "other"})
+
+
 def unique_fields(pairs):
     fields = dict(pairs)
     if len(fields) != len(pairs):
@@ -570,6 +573,11 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
                 or archive["size_bytes"] != info.st_size
             ):
                 return {"status": "unverified", "reason": "digest_mismatch"}
+            if archive.get("payload_format") not in PLAIN_AFE_PAYLOADS:
+                return {
+                    "status": "unverified",
+                    "reason": "native_archive_payload_unverified",
+                }
             key, stream = archive["wrapping_key_id"], archive["stream_id"]
             if (
                 not isinstance(key, str)
@@ -1560,6 +1568,14 @@ def verify(copy, args, verified_sources, blob_reports=None):
             cipher = source.get("cipher")
         if source["sha256"] != copy["sha256"]:
             return {"status": "unverified", "reason": "digest_mismatch"}
+        if fmt == "afe":
+            payload = report.get("payload_format")
+            if payload == "managed_embedded":
+                return {"status": "unverified", "reason": "managed_inventory_required"}
+            if payload not in PLAIN_AFE_PAYLOADS:
+                return {"status": "unverified", "reason": "archive_payload_unverified"}
+        elif managed and report.get("payload_format") not in (None, "managed_embedded"):
+            return {"status": "unverified", "reason": "unexpected_managed_payload"}
         if (
             not isinstance(key, str)
             or not key
