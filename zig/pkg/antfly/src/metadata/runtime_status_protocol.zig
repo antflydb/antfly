@@ -100,9 +100,23 @@ pub const dense_native_capability_record_version: u16 = framed_index_record_vers
 
 /// Facts carried only by framed index extensions. Keep admission and every
 /// enclosing StoreRecord encoder on the same profile when these facts appear.
+pub fn hasGraphRelationDrops(statuses: anytype) bool {
+    for (statuses) |status| for (status.indexes) |index| {
+        if (index.graph_relation_drops.any()) return true;
+    };
+    return false;
+}
+
+pub fn projectGraphRelationDrops(statuses: anytype, supported: bool, ready_version: u16) void {
+    if (supported and profileSatisfies(ready_version, framed_index_status_record_version)) return;
+    for (statuses) |*status| for (status.indexes) |*index| {
+        index.graph_relation_drops = .{};
+    };
+}
+
 pub fn requiresFramedIndexStatus(statuses: anytype) bool {
     for (statuses) |status| for (status.indexes) |index| {
-        if (index.graph_counts_pending or index.graph_relation_drops.any()) return true;
+        if (index.graph_counts_pending) return true;
         for (index.source_replay) |source| if (source.producer_complete) return true;
     };
     return false;

@@ -57584,6 +57584,7 @@ fn storeRuntimeStatusRecordVersion(record: metadata.StoreRecord) ?u16 {
         if (status.schema_epoch != 0) return runtime_status_protocol.schema_epoch_record_version;
     }
     if (record.relational_topology_protocol_version != 0 or record.schema_reader.known() or runtime_status_protocol.requiresFramedIndexStatus(record.runtime_statuses)) return runtime_status_protocol.framed_index_record_version;
+    if (runtime_status_protocol.hasGraphRelationDrops(record.runtime_statuses)) return runtime_status_protocol.framed_index_record_version;
     if (record.dense_native_storage_protocol_version != 0 or
         storeHasDenseNativeStorageStatus(record) or
         storeHasVectorProjectionStatus(record))
@@ -72054,6 +72055,32 @@ test "metadata runtime index status codec rejects unreleased profiles" {
         error.InvalidMetadataTransitionEncoding,
         readRuntimeIndexStatusRecord(alloc, encoded.items, &pos, 10),
     );
+}
+
+test "metadata runtime status graph drops select framed store transport on their own" {
+    const a = std.testing.allocator;
+    var indexes = [_]metadata.RuntimeIndexStatusReport{.{ .name = "graph", .kind = "graph", .graph_relation_drops = .{ .unresolved = 3 } }};
+    var statuses = [_]metadata.RuntimeGroupStatusReport{.{ .group_id = 2, .indexes = &indexes }};
+    const record: metadata.StoreRecord = .{ .store_id = 7, .node_id = 9, .runtime_statuses = &statuses };
+    const bytes = try encodeStoreRecord(a, record);
+    defer a.free(bytes);
+    var pos: usize = 0;
+    const decoded = try readStoreRecord(a, bytes, &pos);
+    defer metadata_table_manager.freeStore(a, decoded);
+    try std.testing.expectEqual(bytes.len, pos);
+    try std.testing.expectEqual(@as(u64, 3), decoded.runtime_statuses[0].indexes[0].graph_relation_drops.unresolved);
+
+    runtime_status_protocol.projectGraphRelationDrops(&statuses, true, runtime_status_protocol.framed_index_status_record_version);
+    const current_json = try std.json.Stringify.valueAlloc(a, indexes[0], .{});
+    defer a.free(current_json);
+    try std.testing.expect(std.mem.indexOf(u8, current_json, "\"graph_relation_drops\"") != null);
+
+    // An old leader has a strict JSON reader. A downgraded report must
+    // omit the field entirely so it can still refresh the store heartbeat.
+    runtime_status_protocol.projectGraphRelationDrops(&statuses, false, runtime_status_protocol.framed_index_status_record_version);
+    const legacy_json = try std.json.Stringify.valueAlloc(a, indexes[0], .{});
+    defer a.free(legacy_json);
+    try std.testing.expect(std.mem.indexOf(u8, legacy_json, "\"graph_relation_drops\"") == null);
 }
 
 test "metadata runtime index status graph count uncertainty survives framed persistence" {

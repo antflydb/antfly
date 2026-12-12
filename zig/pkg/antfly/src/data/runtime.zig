@@ -28609,6 +28609,11 @@ pub const DataServer = struct {
         // Metadata rechecks that barrier before proposing its first V19 report;
         // requiring prior activation here would prevent that first report.
         metadata_runtime_status_protocol.projectSourceAuthority(runtime_statuses, snapshot.status.runtime_status_protocol_ready_version);
+        metadata_runtime_status_protocol.projectGraphRelationDrops(
+            runtime_statuses,
+            snapshot.status.runtime_status_graph_relation_drops_supported,
+            snapshot.status.runtime_status_protocol_ready_version,
+        );
         overlayLiveRuntimeGroupFacts(group_statuses, runtime_statuses);
         try self.annotateLocalPlacementStatus(
             group_statuses,

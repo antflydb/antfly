@@ -1358,6 +1358,19 @@ pub const IndexLifecycleWorkClass = enum(u8) {
 };
 
 pub const RuntimeIndexStatusReport = struct {
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |name| {
+            // Released sparse-report JSON readers reject unknown fields.
+            const is_graph_drops = comptime std.mem.eql(u8, name, "graph_relation_drops");
+            if (!is_graph_drops or self.graph_relation_drops.any()) {
+                try writer.objectField(name);
+                try writer.write(@field(self, name));
+            }
+        }
+        try writer.endObject();
+    }
+
     name: []const u8 = "",
     kind: []const u8 = "",
     /// Stable error name for an index artifact that cannot be trusted or

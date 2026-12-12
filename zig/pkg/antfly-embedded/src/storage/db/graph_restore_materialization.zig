@@ -199,6 +199,7 @@ pub fn renderPage(
 }
 
 pub fn selectGraphArtifactPath(root: std.json.Value, path: []const u8) ?std.json.Value {
+    if (std.mem.eql(u8, path, "$")) return root;
     var trimmed = path;
     if (std.mem.startsWith(u8, trimmed, "$.")) trimmed = trimmed[2..];
     if (std.mem.endsWith(u8, trimmed, "[*]")) trimmed = trimmed[0 .. trimmed.len - 3];
@@ -296,6 +297,7 @@ fn appendRelationItem(
     const edge_id = mapped_id orelse "";
     if (mapped_id != null and edge_id.len == 0) return error.InvalidGraphEdges;
 
+    lookup.template_target_match = .{};
     const mapped_target = if (mapping.target_template.len > 0)
         try renderTemplate(alloc, mapping.target_template, doc_key, doc_value, item, item_index, artifact_name, artifact_content_type, artifact_value, lookup)
     else
@@ -304,7 +306,7 @@ fn appendRelationItem(
     var target_table: ?[]const u8 = null;
     const target_doc = if (mapped_target) |value| blk: {
         const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
-        if (trimmed.len == 0) return;
+        if (trimmed.len == 0) return lookup.template_target_match.drop(drops);
         break :blk trimmed;
     } else blk: {
         const target_value = item.object.get("target") orelse return EndpointMatch.drop(.{}, drops);
@@ -495,7 +497,12 @@ fn selectGraphItemDotPath(alloc: Allocator, item: std.json.Value, path: []const 
     if (std.mem.eql(u8, path, "target") or std.mem.startsWith(u8, path, "target.")) {
         if (item != .object) return null;
         const endpoint = item.object.get("target") orelse return null;
-        const selected = (try lookup.resolve(alloc, endpoint, artifact_value)).entity orelse endpoint;
+        const match = try lookup.resolve(alloc, endpoint, artifact_value);
+        lookup.template_target_match = if (match.entity) |entity|
+            if (canonicalEntityDocumentId(entity) == null) match else .{}
+        else
+            match;
+        const selected = match.entity orelse endpoint;
         if (std.mem.eql(u8, path, "target")) return selected;
         return selectJsonDotPath(selected, path["target.".len..]);
     }
@@ -678,6 +685,9 @@ pub const MentionLookup = struct {
     groups: std.StringHashMapUnmanaged(Group) = .empty,
     spans: std.AutoHashMapUnmanaged(Key, ?usize) = .empty,
     built: bool = false,
+    // The target template can deliberately provide a fallback. Only use
+    // this match to classify a skip when the final target is blank.
+    template_target_match: EndpointMatch = .{},
     // Restore keeps this lookup across page-local scratch allocators.
     owner: ?Allocator = null,
 
@@ -936,4 +946,64 @@ test "graph restore disambiguates repeated text by exact span and counts each sk
     try std.testing.expectEqualStrings("entity/ledger", page.writes[0].target);
     try std.testing.expectEqualStrings("entity/ledger", page.writes[1].source);
     try std.testing.expectEqual(types.GraphRelationDrops{ .ambiguous = 2, .unmatched = 1, .unresolved = 1 }, page.drops);
+}
+
+test "graph extraction graph root path renders relation arrays in ingestion and restore" {
+    const a = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, "[{\"type\":\"uses\",\"target\":\"external\"}]", .{});
+    defer parsed.deinit();
+    const source: index_manager_mod.GraphArtifactSource = .{
+        .artifact_name = @constCast("relations"),
+        .format = .extraction_graph,
+        .path = @constCast("$"),
+    };
+    var drops: types.GraphRelationDrops = .{};
+    const writes = try renderAll(a, "g", "doc", parsed.value, source, "application/json", null, 10, &drops);
+    defer {
+        for (writes) |write| freeGraphWriteFields(a, write);
+        a.free(writes);
+    }
+    const page = try graphWritesFromArtifactParsedPageAlloc(a, "g", "doc", parsed.value, source, "application/json", null, 0, 10, 4096, 10);
+    defer {
+        for (page.writes) |write| freeGraphWriteFields(a, write);
+        a.free(page.writes);
+    }
+    try std.testing.expectEqual(@as(usize, 1), writes.len);
+    try std.testing.expectEqual(@as(usize, 1), page.writes.len);
+    try std.testing.expectEqualStrings("external", writes[0].target);
+    try std.testing.expectEqualStrings(writes[0].target, page.writes[0].target);
+}
+
+test "graph mapped targets count failed endpoint lookups only when they skip an edge" {
+    const a = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"entities":[{"text":"duplicate"},{"text":"duplicate"},{"text":"local"}],
+        \\"relations":[
+        \\{"type":"uses","target":{"text":"duplicate"}},
+        \\{"type":"uses","target":{"text":"local"}},
+        \\{"type":"uses","target":{"text":"missing"}},
+        \\{"type":"uses","target":{"document_id":"external"}}]}
+    , .{});
+    defer parsed.deinit();
+    var source: index_manager_mod.GraphArtifactSource = .{
+        .artifact_name = @constCast("relations"),
+        .format = .extraction_graph,
+        .mapping = .{ .target_template = @constCast("{{ _item.target.document_id }}") },
+    };
+    var drops: types.GraphRelationDrops = .{};
+    const writes = try renderAll(a, "g", "doc", parsed.value, source, "application/json", null, 10, &drops);
+    defer {
+        for (writes) |write| freeGraphWriteFields(a, write);
+        a.free(writes);
+    }
+    try std.testing.expectEqual(@as(usize, 1), writes.len);
+    try std.testing.expectEqual(types.GraphRelationDrops{ .unmatched = 1, .ambiguous = 1, .unresolved = 1 }, drops);
+    source.mapping.target_template = @constCast("{{ default _item.target.document_id fallback }}");
+    const fallback_writes = try renderAll(a, "g", "doc", parsed.value, source, "application/json", null, 10, &drops);
+    defer {
+        for (fallback_writes) |write| freeGraphWriteFields(a, write);
+        a.free(fallback_writes);
+    }
+    try std.testing.expectEqual(@as(usize, 4), fallback_writes.len);
+    try std.testing.expect(!drops.any());
 }

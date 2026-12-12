@@ -383,6 +383,9 @@ const Builder = struct {
         try self.appendMarker(.sep_text);
         try self.addEnumPrefix(schema.structures);
         const prefix_count = self.words.items.len;
+        // Every window needs at least one body token, including the
+        // synthetic period for empty text. Shrinking cannot free prefix space.
+        if (window and self.ids.items.len == self.options.max_sequence_tokens) return error.BoundarySequenceLimitExceeded;
         const terminal_period = original_text.len == 0 or (original_text[original_text.len - 1] != '.' and original_text[original_text.len - 1] != '!' and original_text[original_text.len - 1] != '?');
         const effective_text = if (terminal_period) try std.mem.concat(self.allocator, u8, &.{ original_text, "." }) else original_text;
         var pos: usize = 0;

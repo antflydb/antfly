@@ -1931,6 +1931,36 @@ test "gliner span v2 window admission rejects oversized examples once and recove
     try std.testing.expectError(error.BoundarySequenceLimitExceeded, prepareItem(a, tokenizer.tokenizer(), item, .{ .max_sequence_tokens = 512 }, .{}));
 }
 
+test "gliner span v2 window retries can advance one source word" {
+    const a = std.testing.allocator;
+    var request = try wire.parseJson(a,
+        \\{"schema_version":2,"model":"decide","schema":{"classifications":[{"name":"kind","labels":["yes","no"]}]},"inputs":[{"content":"aaaaaaaa bbbbbbbb."}],"options":{"long_document":{"mode":"window"}}}
+    , .{});
+    defer request.deinit();
+    const item = &request.items[0];
+    item.options.word_splitter = .char;
+    item.options.long_document.window_words = 2;
+    item.options.long_document.overlap_words = 0;
+    var tokenizer: CountingTokenizer = .{};
+    const processor_options: processor.Options = .{ .word_splitter = .char };
+    var full = try prepareItem(a, tokenizer.tokenizer(), item, processor_options, .{});
+    defer full.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), full.batches.len);
+    const sample = full.batches[0].samples[0];
+    var bounded = processor_options;
+    bounded.max_sequence_tokens = sample.words[sample.prefix_word_count].input_start;
+    tokenizer.preparations = 0;
+    try std.testing.expectError(error.BoundarySequenceLimitExceeded, prepareItem(a, tokenizer.tokenizer(), item, bounded, .{}));
+    try std.testing.expectEqual(@as(usize, 1), tokenizer.preparations);
+
+    bounded.max_sequence_tokens = sample.input_ids.len - 1;
+    var split = try prepareItem(a, tokenizer.tokenizer(), item, bounded, .{});
+    defer split.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), split.batches.len);
+    try std.testing.expectEqualStrings("aaaaaaaa", try split.document.?.windowText(0));
+    try std.testing.expectEqualStrings("bbbbbbbb.", try split.document.?.windowText(1));
+}
+
 test "gliner span v2 disabled task splitting prepares only the composed prompt" {
     const a = std.testing.allocator;
     var request = try wire.parseJson(a,

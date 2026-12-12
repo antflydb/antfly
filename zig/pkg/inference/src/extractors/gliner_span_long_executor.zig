@@ -48,15 +48,20 @@ pub fn prepare(a: A, tokenizer: Tokenizer, item: *const wire.Item, preprocessing
     const selected = item.options.long_document;
     var body_words: usize = @min(selected.window_words, preprocessing.max_sequence_tokens);
     if (selected.overlap_words >= body_words) return error.InvalidExtractionOptions;
+    var retrying = false;
     while (true) {
         if (options.control) |control| try control.check();
         return prepareAttempt(a, tokenizer, item, preprocessing, options, body_words) catch |err| {
+            // At minimum stride, a separate synthetic period can leave
+            // no room for a new source word. Preserve the token limit error
+            // that led to trying this geometry.
+            if (retrying and err == error.InvalidLongDocumentLimits and body_words - selected.overlap_words == 1)
+                return error.BoundarySequenceLimitExceeded;
             if (err != error.WindowBodyTooLong) return err;
             const stride = body_words - selected.overlap_words;
-            // A window can need a synthetic terminal period as well as
-            // one new word. Keep both slots on the last retry.
-            if (stride <= 2) return error.BoundarySequenceLimitExceeded;
-            body_words = selected.overlap_words + @max(2, stride / 2);
+            if (stride == 1) return error.BoundarySequenceLimitExceeded;
+            body_words = selected.overlap_words + stride / 2;
+            retrying = true;
             continue;
         };
     }
