@@ -52,12 +52,8 @@ pub fn coordinates(a: std.mem.Allocator, value: planning.Coordinates) !WireCoord
     if (value.speaker) |id| result.speaker = speakerLabel(id.index);
     if (value.speakers) |set| {
         const labels = try a.alloc([]const u8, @popCount(set.bits));
-        var bits = set.bits;
-        var at: usize = 0;
-        while (bits != 0) : (bits &= bits - 1) {
-            labels[at] = speakerLabel(@ctz(bits));
-            at += 1;
-        }
+        const ids = set.indices();
+        for (labels, 0..) |*label, i| label.* = speakerLabel(ids[i]);
         result.speakers = labels;
     }
     if (value.picture_basis) |basis| result.picture_basis = @tagName(basis);

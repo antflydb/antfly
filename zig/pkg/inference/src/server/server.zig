@@ -4489,7 +4489,7 @@ test "specialty request tasks and routing never inherit Decide or other legacy h
 /// A cheap listing selects the V2 route; the consumed manifest closes the
 /// fallback if that listing changed before the model was acquired.
 fn requireLegacyClassification(manifest: manifest_mod.ModelManifest) !void {
-    if (requiresQualifiedSpanClassification(manifest)) return error.UnsupportedClassificationExtraction;
+    if (manifest.native_arch_hint == .nemotron3_diarization or requiresQualifiedSpanClassification(manifest)) return error.UnsupportedClassificationExtraction;
 }
 
 fn spanV2BackendSupported(config: span_v2_executor.EncoderConfig, backend: backends_mod.BackendType, qualified_variant: ?gliner_decide_qualification.QualifiedVariant) bool {
@@ -55064,11 +55064,11 @@ const MediaOutputExecution = struct {
     fn wantsSpeakerAnalysis(self: *const MediaOutputExecution, target: outputs.Target) bool {
         return target.hasDiarization() and ((self.speaker_outputs and target.execute) or (self.speaker_turns and std.mem.eql(u8, target.name, self.config.boundary_model)));
     }
-    fn speakerBoundary(raw: *anyopaque, start: i64, end: i64) !speakers.Span {
+    fn speakerBoundary(raw: *anyopaque, start: i64, end: i64) !chunks.SpeakerTurn {
         const self: *MediaOutputExecution = @ptrCast(@alignCast(raw));
         const state = self.speaker_states[try self.boundaryIndex()] orelse return error.SpeakerAnalysisUnavailable;
         const stop = state.timeline.turnEnd(start, end);
-        return .{ .start_ns = start, .end_ns = stop, .speakers = state.timeline.heard(start, stop).mask() };
+        return .{ .end_ns = stop, .heard = state.timeline.heard(start, stop) };
     }
     fn speakerAdmission(raw: *anyopaque, bytes: usize) !runtime.tier.memory.AdmissionLease {
         const node: *Node = @ptrCast(@alignCast(raw));
@@ -63653,4 +63653,11 @@ test "diarization session appends feed only new audio and release held finals" {
     live.trimTimeline(4000);
     try std.testing.expectEqual(1, live.live.timeline.len());
     try std.testing.expectEqual(@as(?u8, 1), events.items[0].speaker);
+}
+
+test "diarization frame classifiers cannot enter text classification without a tokenizer" {
+    var model: model_manager_mod.LoadedModel = undefined;
+    model.manifest = .{ .allocator = std.testing.allocator, .model_type = .classifier, .native_arch_hint = .nemotron3_diarization };
+    try std.testing.expect(!model.supportsClassification());
+    try std.testing.expectError(error.UnsupportedClassificationExtraction, requireLegacyClassification(model.manifest));
 }

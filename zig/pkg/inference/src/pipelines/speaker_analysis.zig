@@ -171,7 +171,7 @@ pub const Analyzer = struct {
             const mels: usize = self.config.num_mel_bins;
             const rows = try self.plan.rangeAlloc(self.allocator, pcm, pcm_start, total orelse std.math.maxInt(u64), self.pushed_frames, @intCast(frames));
             defer self.allocator.free(rows);
-            const padded_frames: usize = @intCast(std.mem.alignForward(u64, frames, factor));
+            const padded_frames: usize = @intCast((frames + factor - 1) / factor * factor);
             const stacked = try self.allocator.alloc(f32, padded_frames * mels);
             defer self.allocator.free(stacked);
             @memcpy(stacked[0..rows.len], rows);
@@ -505,6 +505,7 @@ pub fn maxEncodedBytes(config: model.Config, profile: model.Profile) usize {
 // recording's loud part, speaker 1 elsewhere when the group is not silent.
 
 const Stub = struct {
+    factor: usize = 2,
     hidden: usize,
     loud: f32,
     quiet: f32,
@@ -513,21 +514,21 @@ const Stub = struct {
     fn embed(raw: *anyopaque, allocator: std.mem.Allocator, features: []const f32, frames: usize) anyerror![]f32 {
         const self: *Stub = @ptrCast(@alignCast(raw));
         const mels = features.len / frames;
-        const groups = frames / 2;
+        const groups = frames / self.factor;
         const out = try allocator.alloc(f32, groups * self.hidden);
         for (0..groups) |g| {
             var level: f32 = 0;
-            for (0..2) |sub| level += features[(g * 2 + sub) * mels];
-            @memset(out[g * self.hidden ..][0..self.hidden], level / 2);
+            for (0..self.factor) |sub| level += features[(g * self.factor + sub) * mels];
+            @memset(out[g * self.hidden ..][0..self.hidden], level / @as(f32, @floatFromInt(self.factor)));
         }
         return out;
     }
 
     fn step(raw: *anyopaque, allocator: std.mem.Allocator, embeds: []const f32, rows: usize) anyerror![]f32 {
         const self: *Stub = @ptrCast(@alignCast(raw));
-        const out = try allocator.alloc(f32, rows * 2 * 8);
-        for (0..rows) |row| for (0..2) |sub| {
-            const frame = out[(row * 2 + sub) * 8 ..][0..8];
+        const out = try allocator.alloc(f32, rows * self.factor * 8);
+        for (0..rows) |row| for (0..self.factor) |sub| {
+            const frame = out[(row * self.factor + sub) * 8 ..][0..8];
             @memset(frame, -9);
             const level = embeds[row * 4];
             if (level > self.loud) frame[0] = 9 else if (level > self.quiet) frame[1] = 9;
@@ -731,4 +732,17 @@ test "live speakers advance on group-aligned packets before EOF" {
     try std.testing.expect(bulk.pending.capacity < pcm.len);
     try bulk.finish();
     try std.testing.expectEqualSlices(Region, live.timeline.spans.items, bulk.timeline.spans.items);
+}
+
+test "diarization pads a partial Nemotron stack with a non-power-of-two factor" {
+    const a = std.testing.allocator;
+    var config = testConfig();
+    config.subsampling_factor = 3;
+    try config.validate();
+    var stub = Stub{ .hidden = 4, .loud = 0, .quiet = -2, .factor = 3 };
+    const pcm = try testAudio(a, 10 * config.hop_length);
+    defer a.free(pcm);
+    var regions = try analyzeWith(a, config, stub.backend(), pcm, &.{ 6, 4 });
+    defer regions.deinit(a);
+    try std.testing.expectEqual(100 * std.time.ns_per_ms, regions.items[regions.items.len - 1].end_ns);
 }

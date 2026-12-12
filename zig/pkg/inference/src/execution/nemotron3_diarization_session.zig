@@ -49,6 +49,15 @@ pub fn supportsBackend(backend: backends.BackendType) bool {
     };
 }
 
+/// Compatibility checks and loading must select the same single-file route.
+pub fn checkpointPath(man: *const manifest.ModelManifest) ?[]const u8 {
+    return switch (man.nativeWeightArtifactKind() orelse return null) {
+        .safetensors => man.safetensors_path,
+        .gguf => man.gguf_path,
+        else => null,
+    };
+}
+
 pub fn open(a: Allocator, io: ?std.Io, artifacts: *PublishedArtifacts, man: *const manifest.ModelManifest, backend_type: backends.BackendType, control: Control) !Session {
     try control.check();
     const backend: native.Backend = switch (backend_type) {
@@ -57,12 +66,7 @@ pub fn open(a: Allocator, io: ?std.Io, artifacts: *PublishedArtifacts, man: *con
         .cuda => .cuda,
         .wasm, .pjrt => return error.UnsupportedBackend,
     };
-    // The transformers safetensors checkpoint, or NVIDIA's GGUF export.
-    const weights_path = switch (man.nativeWeightArtifactKind() orelse return error.UnsupportedNemotron3DiarizationWeights) {
-        .safetensors => man.safetensors_path.?,
-        .gguf => man.gguf_path orelse return error.UnsupportedNemotron3DiarizationWeights,
-        else => return error.UnsupportedNemotron3DiarizationWeights,
-    };
+    const weights_path = checkpointPath(man) orelse return error.UnsupportedNemotron3DiarizationWeights;
     // NVIDIA's Sortformer GGUF carries its configuration and may come alone.
     const parsed: ?model_config.Config = if (man.config_path) |config_path| parsed: {
         const config_bytes = try artifacts.readPath(config_path, 1 << 20);

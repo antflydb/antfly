@@ -190,11 +190,18 @@ pub const Config = struct {
             (self.encoder == .nemotron3 and self.headDim() % 2 != 0) or self.num_hidden_layers == 0 or self.intermediate_size == 0 or self.num_mel_bins == 0 or
             self.subsampling_factor == 0 or self.head_hidden_size == 0 or
             self.num_speakers == 0 or self.num_speakers > max_speakers or
-            self.speaker_cache_length < self.num_speakers * (self.silence_frames_per_speaker + 1) or
+            self.speaker_cache_length / self.num_speakers <= self.silence_frames_per_speaker or
             !std.math.isFinite(self.rope_theta) or self.rope_theta <= 0 or
             self.sampling_rate == 0 or self.n_fft == 0 or self.win_length < 2 or self.win_length > self.n_fft or
-            self.hop_length == 0 or self.frameMs() == 0 or !std.math.isFinite(self.preemphasis))
+            self.hop_length == 0 or self.hop_length > std.math.maxInt(u32) / 1000 or self.frameMs() == 0 or !std.math.isFinite(self.preemphasis))
             return error.InvalidNemotron3DiarizationConfig;
+        // CachePolicy converts these products to frame counts on both
+        // native and wasm32. Reject invalid metadata before conversion.
+        const budget: f32 = @floatFromInt(self.speaker_cache_length / self.num_speakers - self.silence_frames_per_speaker);
+        for ([_]f32{ self.min_positive_scores_rate, self.strong_boost_rate, self.weak_boost_rate }) |rate| {
+            if (!std.math.isFinite(rate) or rate < 0 or budget * rate >= 0x1p32) return error.InvalidNemotron3DiarizationConfig;
+        }
+        if (!std.math.isFinite(self.latest_frames_score_boost) or !std.math.isFinite(self.prediction_score_threshold)) return error.InvalidNemotron3DiarizationConfig;
         if (self.encoder == .sortformer) {
             const sf = self.sortformer;
             if (sf.conv_kernel_size % 2 == 0 or sf.subsampling_conv_channels == 0 or sf.transformer_layers == 0 or
@@ -268,6 +275,12 @@ pub fn sortformerSlots(lookup: anytype) !u8 {
     return @intCast(count);
 }
 
+fn samplesFromSeconds(seconds: f32, rate: u32) !u32 {
+    const count = @round(seconds * @as(f32, @floatFromInt(rate)));
+    if (!std.math.isFinite(count) or count < 1 or count >= 0x1p32) return error.InvalidNemotron3DiarizationConfig;
+    return @intFromFloat(count);
+}
+
 /// A Sortformer configuration from `sortformer.*` key/value metadata, as
 /// NVIDIA's GGUF export carries it. `lookup` answers `getU64(key)`,
 /// `getF32(key)`, `getBool(key)` and `getString(key)` with optionals, as
@@ -306,8 +319,8 @@ pub fn sortformerFromMetadata(lookup: anytype) !Config {
     if (lookup.getString("sortformer.encoder.att_context_style")) |style| if (!std.mem.eql(u8, style, "regular")) return error.UnsupportedNemotron3DiarizationModel;
     // Per-recording feature normalization (v1) cannot stream.
     if (lookup.getString("sortformer.preprocessor.normalize")) |norm| if (!std.mem.eql(u8, norm, "NA")) return error.UnsupportedNemotron3DiarizationModel;
-    if (lookup.getF32("sortformer.preprocessor.window_size")) |seconds| config.win_length = @intFromFloat(@round(seconds * @as(f32, @floatFromInt(config.sampling_rate))));
-    if (lookup.getF32("sortformer.preprocessor.window_stride")) |seconds| config.hop_length = @intFromFloat(@round(seconds * @as(f32, @floatFromInt(config.sampling_rate))));
+    if (lookup.getF32("sortformer.preprocessor.window_size")) |seconds| config.win_length = try samplesFromSeconds(seconds, config.sampling_rate);
+    if (lookup.getF32("sortformer.preprocessor.window_stride")) |seconds| config.hop_length = try samplesFromSeconds(seconds, config.sampling_rate);
     if (lookup.getF32("sortformer.preprocessor.preemph")) |v| config.preemphasis = v;
     if (lookup.getF32("sortformer.scoring.pred_score_threshold")) |v| config.prediction_score_threshold = v;
     if (lookup.getF32("sortformer.scoring.scores_boost_latest")) |v| config.latest_frames_score_boost = v;
@@ -583,5 +596,16 @@ test "sortformer config reads GGUF metadata" {
     ));
     try std.testing.expectError(error.UnsupportedNemotron3DiarizationModel, sortformerFromMetadataJson(a,
         \\{"general.architecture":"sortformer","sortformer.preprocessor.normalize":"per_feature"}
+    ));
+}
+
+test "diarization metadata rejects invalid sample and cache counts before conversion" {
+    const invalid = error.InvalidNemotron3DiarizationConfig;
+    try std.testing.expectError(invalid, (Config{ .silence_frames_per_speaker = std.math.maxInt(u32) }).validate());
+    try std.testing.expectError(invalid, (Config{ .hop_length = std.math.maxInt(u32) }).validate());
+    try std.testing.expectError(invalid, (Config{ .strong_boost_rate = -1 }).validate());
+    try std.testing.expectError(invalid, (Config{ .weak_boost_rate = 1e30 }).validate());
+    try std.testing.expectError(invalid, sortformerFromMetadataJson(std.testing.allocator,
+        \\{"general.architecture":"sortformer","sortformer.preprocessor.window_stride":-0.01}
     ));
 }
