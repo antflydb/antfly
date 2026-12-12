@@ -1729,12 +1729,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     .begin => |begin| if (begin.topology_epoch != fence.topology_epoch) return error.TopologyChanged,
                     .prepare => |prepare| if (prepare.topology_epoch != fence.topology_epoch) return error.TopologyChanged,
                     .resolve, .acknowledge, .acknowledge_many => {},
+                    .publish_completion => if (req.sync_level != .write or fence.protocol == metadata.CatalogRouteFence.decision_protocol)
+                        return error.UnsupportedTableCommand,
                     .cleanup => if (work_token == null or req.sync_level != .write) return error.ShardWorkChanged,
-                    else => return error.UnsupportedTableCommand,
                 }
             } else try requireRows(req);
-            const minimum = try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req);
-            const required_protocol = if (merge != null) @max(row_protocol, minimum) else writeProtocol(req);
+            const minimum = try requiredBatchProtocol(a, req);
+            const required_protocol = if (merge != null) @max(row_protocol, minimum) else writeProtocol(req, minimum);
             if (required_protocol > decoder_version or minimum > required_protocol)
                 return error.UnsupportedRaftBatchProtocolVersion;
             if (req.sync_level != .propose and !self.sink.supportsCommandResults()) return error.ApplicationResultsUnavailable;
@@ -1939,8 +1940,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         @max(row_protocol, history_entry.requiredProtocol(control.command))
                     else if (work.merge != null)
                         @max(row_protocol, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req))
+                    else if (local.api_internal_batch.requiresCompletionProtocol(req))
+                        writeProtocol(req, try requiredBatchProtocol(a, req))
                     else
-                        writeProtocol(req);
+                        writeProtocol(req, 0);
                     // Consult the local projection of the prefix that will
                     // authorize the slot. The receiver may copy into a wider
                     // physical range before metadata publishes it.
@@ -2987,13 +2990,22 @@ fn validateSqlLockRoute(command: sql_locks.Command, fence: metadata.CatalogRoute
         return error.TopologyChanged;
 }
 
-fn writeProtocol(req: types.BatchRequest) u16 {
+fn requiredBatchProtocol(a: std.mem.Allocator, req: types.BatchRequest) !u16 {
+    return protocol.withExactEnvelopeFloor(
+        try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req),
+        local.api_internal_batch.requiresExactPrepareProtocol(req),
+    ).?;
+}
+
+fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {
     // Qualify cancellation before preparing a split so losing a voter after
     // preparation does not leave the surviving quorum unable to roll it back.
     if (req.split_transition != null or req.split_checkpoint != null) return protocol.batch_split_cancel_protocol_version;
     if (req.row_policy_publication != null) return @max(row_protocol, forwarding.graphTransactionProtocol(req) orelse 0);
     if (forwarding.retirementControlProtocol(req)) |floor| return floor;
     if (req.relational_topology != null) return retirement_protocol;
+    if (local.api_internal_batch.requiresCompletionProtocol(req))
+        return @max(transaction_protocol, forwarding.externalTransactionProtocol(req) orelse 0, minimum);
     if (forwarding.externalTransactionProtocol(req)) |floor| return floor;
     if (req.transaction != null) return transaction_protocol;
     return row_protocol;

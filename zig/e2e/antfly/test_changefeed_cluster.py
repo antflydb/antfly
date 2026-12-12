@@ -41,6 +41,15 @@ def distributed_feed_principal(monkeypatch):
     return _token(secret, admin=True, issuer=issuer, subject="user:changefeed-reader")
 
 
+def _restart_data_voters(cluster):
+    for process in cluster.data_procs:
+        process.kill()
+    for process in cluster.data_procs:
+        process.wait(timeout=10)
+    for index in range(len(cluster.data_procs)):
+        cluster.restart_crashed_node(metadata=False, index=index)
+
+
 @backups.both_replication_backends
 def test_distributed_changefeed_replays_snapshot_after_cold_voters(
     distributed_feed_principal, three_by_three_backup_cluster
@@ -57,12 +66,7 @@ def test_distributed_changefeed_replays_snapshot_after_cold_voters(
         ), cluster.debug_logs()
 
         def cold_restart():
-            for process in cluster.data_procs:
-                process.kill()
-            for process in cluster.data_procs:
-                process.wait(timeout=10)
-            for index in range(len(cluster.data_procs)):
-                cluster.restart_crashed_node(metadata=False, index=index)
+            _restart_data_voters(cluster)
             return cluster.data_api_urls[1]
 
         _exercise_partitioned_changefeed(
@@ -181,3 +185,106 @@ def test_distributed_changefeed_releases_history_pressure(
             cluster.debug_logs,
             _changefeed_state_reader(cluster.metadata_admin_urls[1]),
         )
+
+
+@backups.both_replication_backends
+def test_changefeed_replays_one_cross_shard_transaction_after_cold_restart(
+    distributed_feed_principal, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    table = f"completion_feed_{time.time_ns()}"
+    with requests.Session() as client:
+        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        backups._create_cluster_table_when_admitted(
+            cluster, client, table, {"num_shards": 3}
+        )
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table), timeout_s=90
+        )
+        assert topology, cluster.debug_logs()
+        table_id, groups = topology
+        snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
+        ranges = {
+            int(item["group_id"]): item
+            for item in snapshot["ranges"]
+            if int(item["table_id"]) == table_id
+        }
+        assert set(ranges) == groups
+        documents = {}
+        for ordinal, shard in enumerate(ranges.values()):
+            start = shard["start_key"]
+            end = shard.get("end_key")
+            key = start or "0"
+            assert key >= start and (not end or key < end), shard
+            documents[key] = {"participant": ordinal}
+        assert len(documents) == 3
+
+        origin = cluster.data_api_urls[0]
+        created = _changefeed_call(
+            client,
+            "POST",
+            f"{origin}/changefeeds",
+            headers={"Idempotency-Key": table},
+            json={"tables": [table], "include": "rows"},
+        ).json()
+        response = client.post(
+            f"{origin}/tables/{table}/batch",
+            json={"inserts": documents, "sync_level": "write"},
+            timeout=20,
+        )
+        assert response.ok, f"{response.text}\n{cluster.debug_logs()}"
+
+        def fetch(base, cursor):
+            return _changefeed_call(
+                client,
+                "GET",
+                f"{base}/changefeeds/{created['id']}/events",
+                params={"after": cursor, "limit": 10},
+            )
+
+        def next_page(base, cursor):
+            reply = wait_until(
+                lambda: fetch(base, cursor),
+                timeout_s=25,
+                ready_when=lambda reply: bool(reply.json()["events"]),
+            )
+            assert reply, cluster.debug_logs()
+            return reply
+
+        cursor = created["cursor"]
+        page = next_page(origin, cursor)
+        transaction_id = page.json()["transaction"]["transaction_id"]
+        _restart_data_voters(cluster)
+
+        successor = cluster.data_api_urls[1]
+        replay = fetch(successor, cursor)
+        assert replay.content == page.content
+        assert (
+            replay.headers["Antfly-Changefeed-Cursor"]
+            == page.headers["Antfly-Changefeed-Cursor"]
+        )
+
+        seen = {}
+        for _ in range(len(documents)):
+            payload = replay.json()
+            transaction = payload["transaction"]
+            assert transaction["transaction_id"] == transaction_id
+            for event in payload["events"]:
+                assert event["kind"] == "document_committed"
+                assert event["transaction_id"] == transaction_id
+                key = event["key"]["value"]
+                assert key not in seen
+                seen[key] = event["after"]
+            cursor = replay.headers["Antfly-Changefeed-Cursor"]
+            _changefeed_call(
+                client,
+                "POST",
+                f"{successor}/changefeeds/{created['id']}/ack",
+                json={"cursor": cursor},
+            )
+            if transaction["complete"]:
+                break
+            replay = next_page(successor, cursor)
+        else:
+            pytest.fail(cluster.debug_logs())
+        assert seen == documents

@@ -3505,10 +3505,17 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
         try self.prepareRetainedScanRead(group, "", "", opts, .read_index);
         const proof = try capture(barrier.ptr, group);
-        if (proof.applied_index == 0) return error.ReadUnavailable;
+        if (proof.applied_index == 0) {
+            if (kind != .admission or proof.quepaxa == null) return error.ReadUnavailable;
+            // A quorum-confirmed empty QuePaxa prefix cannot contain a retained
+            // grant. A later grant activation still fences non-history BEGIN.
+            try validate(barrier.ptr, group, proof, context.deadline_ns, fence.admission_cancellation);
+            try self.validateRoutedRead(alloc, fence, group, table_name);
+            return error.ChangefeedCapabilityUnsupported;
+        }
         if (proof.quepaxa != null) {
             switch (kind) {
-                .page, .bootstrap, .outcome, .grant => {},
+                .page, .bootstrap, .outcome, .grant, .admission, .decision, .resolution, .publication => {},
                 else => return error.ChangefeedCapabilityUnsupported,
             }
         } else if (proof.incarnation == 0 or proof.term == 0) return error.ReadUnavailable;
