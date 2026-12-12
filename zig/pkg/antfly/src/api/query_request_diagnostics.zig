@@ -118,11 +118,57 @@ fn validationErrorBody(alloc: std.mem.Allocator, table_name: []const u8, diagnos
     }, .{});
 }
 
+fn pointerToken(a: std.mem.Allocator, name: []const u8) ![]const u8 {
+    const tilde = try std.mem.replaceOwned(u8, a, name, "~", "~0");
+    return std.mem.replaceOwned(u8, a, tilde, "/", "~1");
+}
+
+fn graphErrorBody(alloc: std.mem.Allocator, body: []const u8) !?[]u8 {
+    if (std.mem.indexOf(u8, body, "graph_queries") == null) return null;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Envelope = struct { graph_queries: ?std.json.ArrayHashMap(std.json.Value) = null };
+    const input = std.json.parseFromSliceLeaky(Envelope, a, body, .{ .ignore_unknown_fields = true }) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    const queries = input.graph_queries orelse return null;
+    for (queries.map.keys(), queries.map.values()) |name, value| {
+        const problem = query_contract.graphFieldError(value) orelse continue;
+        const pointer = try std.fmt.allocPrint(a, "/graph_queries/{s}{s}{s}{s}{s}", .{
+            try pointerToken(a, name),               if (problem.parent != null) "/" else "", problem.parent orelse "",
+            if (problem.field.len != 0) "/" else "", try pointerToken(a, problem.field),
+        });
+        return try std.json.Stringify.valueAlloc(alloc, .{
+            .@"error" = "invalid_query_request",
+            .operation = name,
+            .pointer = pointer,
+            .message = problem.message,
+            .retryable = false,
+        }, .{});
+    }
+    return null;
+}
+
+test "graph validation names the operation and escapes the JSON pointer" {
+    const a = std.testing.allocator;
+    const body = (try graphErrorBody(a,
+        \\{"graph_queries":{"a/b":{"index":"g","traverse":{"fields":["title"]}}}}
+    )).?;
+    defer a.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "/graph_queries/a~1b/traverse/fields") != null);
+    const extra = (try graphErrorBody(a,
+        \\{"graph_queries":{"m":{"index":"g","match":{},"limit":1}}}
+    )).?;
+    defer a.free(extra);
+    try std.testing.expect(std.mem.indexOf(u8, extra, "/graph_queries/m/limit") != null);
+}
+
 /// Catalog binding and generated envelopes can reject a query before canonical
 /// parsing runs. Recover its canonical field diagnostic only on that error path;
 /// successful queries incur no extra parse or allocation.
 pub fn validationErrorBodyForRequest(alloc: std.mem.Allocator, table_name: []const u8, body: []const u8) !?[]u8 {
     if (try takeValidationErrorBody(alloc, table_name)) |error_body| return error_body;
+    if (try graphErrorBody(alloc, body)) |detail| return detail;
     if (try missingGroupProjection(alloc, body, .group_or_match)) |diagnostic|
         return try validationErrorBody(alloc, table_name, diagnostic);
     var context: Context = .{};
@@ -141,6 +187,7 @@ pub fn validationErrorBodyForRequest(alloc: std.mem.Allocator, table_name: []con
 /// for unrelated inputs and publish execution diagnostics.
 pub fn globalEnvelopeErrorBody(alloc: std.mem.Allocator, body: []const u8, err: anyerror) !?[]u8 {
     if (err == error.OutOfMemory) return error.OutOfMemory;
+    if (try graphErrorBody(alloc, body)) |detail| return detail;
     if (err != error.MissingField) return null;
 
     const diagnostic = (try missingGroupProjection(alloc, body, .match_only)) orelse return null;

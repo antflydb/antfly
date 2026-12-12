@@ -25,6 +25,9 @@ if TYPE_CHECKING:
     from ..models.memory_relationship_proposal_request_assertion_evidence_item import (
         MemoryRelationshipProposalRequestAssertionEvidenceItem,
     )
+    from ..models.memory_relationship_proposal_request_assertion_metadata_type_0 import (
+        MemoryRelationshipProposalRequestAssertionMetadataType0,
+    )
     from ..models.memory_relationship_proposal_request_assertion_support_sets_item import (
         MemoryRelationshipProposalRequestAssertionSupportSetsItem,
     )
@@ -43,6 +46,8 @@ class MemoryRelationshipProposalRequestAssertion:
         value (str):
         statement (str):
         evidence (list[MemoryRelationshipProposalRequestAssertionEvidenceItem]):
+        metadata (MemoryRelationshipProposalRequestAssertionMetadataType0 | None | Unset): Application metadata. String,
+            number and boolean values only, up to 4096 encoded bytes per object.
         kind (MemoryRelationshipProposalRequestAssertionKind | Unset):  Default:
             MemoryRelationshipProposalRequestAssertionKind.SEMANTIC.
         scope (str | Unset):
@@ -78,6 +83,7 @@ class MemoryRelationshipProposalRequestAssertion:
     value: str
     statement: str
     evidence: list[MemoryRelationshipProposalRequestAssertionEvidenceItem]
+    metadata: MemoryRelationshipProposalRequestAssertionMetadataType0 | None | Unset = UNSET
     kind: MemoryRelationshipProposalRequestAssertionKind | Unset = (
         MemoryRelationshipProposalRequestAssertionKind.SEMANTIC
     )
@@ -115,6 +121,9 @@ class MemoryRelationshipProposalRequestAssertion:
         from ..models.memory_relationship_proposal_request_assertion_embedding_model_type_0 import (
             MemoryRelationshipProposalRequestAssertionEmbeddingModelType0,
         )
+        from ..models.memory_relationship_proposal_request_assertion_metadata_type_0 import (
+            MemoryRelationshipProposalRequestAssertionMetadataType0,
+        )
 
         id = self.id
 
@@ -130,6 +139,14 @@ class MemoryRelationshipProposalRequestAssertion:
         for evidence_item_data in self.evidence:
             evidence_item = evidence_item_data.to_dict()
             evidence.append(evidence_item)
+
+        metadata: dict[str, Any] | None | Unset
+        if isinstance(self.metadata, Unset):
+            metadata = UNSET
+        elif isinstance(self.metadata, MemoryRelationshipProposalRequestAssertionMetadataType0):
+            metadata = self.metadata.to_dict()
+        else:
+            metadata = self.metadata
 
         kind: str | Unset = UNSET
         if not isinstance(self.kind, Unset):
@@ -251,6 +268,8 @@ class MemoryRelationshipProposalRequestAssertion:
                 "evidence": evidence,
             }
         )
+        if metadata is not UNSET:
+            field_dict["metadata"] = metadata
         if kind is not UNSET:
             field_dict["kind"] = kind
         if scope is not UNSET:
@@ -306,6 +325,9 @@ class MemoryRelationshipProposalRequestAssertion:
         from ..models.memory_relationship_proposal_request_assertion_evidence_item import (
             MemoryRelationshipProposalRequestAssertionEvidenceItem,
         )
+        from ..models.memory_relationship_proposal_request_assertion_metadata_type_0 import (
+            MemoryRelationshipProposalRequestAssertionMetadataType0,
+        )
         from ..models.memory_relationship_proposal_request_assertion_support_sets_item import (
             MemoryRelationshipProposalRequestAssertionSupportSetsItem,
         )
@@ -327,6 +349,23 @@ class MemoryRelationshipProposalRequestAssertion:
             evidence_item = MemoryRelationshipProposalRequestAssertionEvidenceItem.from_dict(evidence_item_data)
 
             evidence.append(evidence_item)
+
+        def _parse_metadata(data: object) -> MemoryRelationshipProposalRequestAssertionMetadataType0 | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                metadata_type_0 = MemoryRelationshipProposalRequestAssertionMetadataType0.from_dict(data)
+
+                return metadata_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(MemoryRelationshipProposalRequestAssertionMetadataType0 | None | Unset, data)
+
+        metadata = _parse_metadata(d.pop("metadata", UNSET))
 
         _kind = d.pop("kind", UNSET)
         kind: MemoryRelationshipProposalRequestAssertionKind | Unset
@@ -487,6 +526,7 @@ class MemoryRelationshipProposalRequestAssertion:
             value=value,
             statement=statement,
             evidence=evidence,
+            metadata=metadata,
             kind=kind,
             scope=scope,
             task=task,

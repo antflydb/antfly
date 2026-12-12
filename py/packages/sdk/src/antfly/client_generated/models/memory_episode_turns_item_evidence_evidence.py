@@ -11,6 +11,9 @@ from ..models.memory_episode_turns_item_evidence_evidence_visibility import (
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
+    from ..models.memory_episode_turns_item_evidence_evidence_metadata_type_0 import (
+        MemoryEpisodeTurnsItemEvidenceEvidenceMetadataType0,
+    )
     from ..models.memory_episode_turns_item_evidence_evidence_resource_selector_type_0 import (
         MemoryEpisodeTurnsItemEvidenceEvidenceResourceSelectorType0,
     )
@@ -27,6 +30,8 @@ class MemoryEpisodeTurnsItemEvidenceEvidence:
     """
     Attributes:
         id (str):
+        metadata (MemoryEpisodeTurnsItemEvidenceEvidenceMetadataType0 | None | Unset): Application metadata. String,
+            number and boolean values only, up to 4096 encoded bytes per object.
         source_id (str | Unset):
         source_version (str | Unset):
         text (str | Unset):
@@ -47,6 +52,7 @@ class MemoryEpisodeTurnsItemEvidenceEvidence:
     """
 
     id: str
+    metadata: MemoryEpisodeTurnsItemEvidenceEvidenceMetadataType0 | None | Unset = UNSET
     source_id: str | Unset = UNSET
     source_version: str | Unset = UNSET
     text: str | Unset = UNSET
@@ -67,6 +73,9 @@ class MemoryEpisodeTurnsItemEvidenceEvidence:
     expires_at: int | None | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
+        from ..models.memory_episode_turns_item_evidence_evidence_metadata_type_0 import (
+            MemoryEpisodeTurnsItemEvidenceEvidenceMetadataType0,
+        )
         from ..models.memory_episode_turns_item_evidence_evidence_resource_selector_type_0 import (
             MemoryEpisodeTurnsItemEvidenceEvidenceResourceSelectorType0,
         )
@@ -75,6 +84,14 @@ class MemoryEpisodeTurnsItemEvidenceEvidence:
         )
 
         id = self.id
+
+        metadata: dict[str, Any] | None | Unset
+        if isinstance(self.metadata, Unset):
+            metadata = UNSET
+        elif isinstance(self.metadata, MemoryEpisodeTurnsItemEvidenceEvidenceMetadataType0):
+            metadata = self.metadata.to_dict()
+        else:
+            metadata = self.metadata
 
         source_id = self.source_id
 
@@ -161,6 +178,8 @@ class MemoryEpisodeTurnsItemEvidenceEvidence:
                 "id": id,
             }
         )
+        if metadata is not UNSET:
+            field_dict["metadata"] = metadata
         if source_id is not UNSET:
             field_dict["source_id"] = source_id
         if source_version is not UNSET:
@@ -198,6 +217,9 @@ class MemoryEpisodeTurnsItemEvidenceEvidence:
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
+        from ..models.memory_episode_turns_item_evidence_evidence_metadata_type_0 import (
+            MemoryEpisodeTurnsItemEvidenceEvidenceMetadataType0,
+        )
         from ..models.memory_episode_turns_item_evidence_evidence_resource_selector_type_0 import (
             MemoryEpisodeTurnsItemEvidenceEvidenceResourceSelectorType0,
         )
@@ -207,6 +229,23 @@ class MemoryEpisodeTurnsItemEvidenceEvidence:
 
         d = dict(src_dict)
         id = d.pop("id")
+
+        def _parse_metadata(data: object) -> MemoryEpisodeTurnsItemEvidenceEvidenceMetadataType0 | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                metadata_type_0 = MemoryEpisodeTurnsItemEvidenceEvidenceMetadataType0.from_dict(data)
+
+                return metadata_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(MemoryEpisodeTurnsItemEvidenceEvidenceMetadataType0 | None | Unset, data)
+
+        metadata = _parse_metadata(d.pop("metadata", UNSET))
 
         source_id = d.pop("source_id", UNSET)
 
@@ -335,6 +374,7 @@ class MemoryEpisodeTurnsItemEvidenceEvidence:
 
         memory_episode_turns_item_evidence_evidence = cls(
             id=id,
+            metadata=metadata,
             source_id=source_id,
             source_version=source_version,
             text=text,

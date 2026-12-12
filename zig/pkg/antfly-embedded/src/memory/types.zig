@@ -102,7 +102,7 @@ pub const RecallProjection = struct {
     embedding: ?[]const f32 = null,
 };
 pub const recall_index_version: u32 = 3;
-pub const RecallIndex = struct { version: u32 = recall_index_version, generation: u64 = 0, cursor: ?[]const u8 = null, backfill_complete: bool = false, complete: bool = false, next_retry_at: i64 = 0, yield_to_semantic: bool = false };
+pub const RecallIndex = struct { last_progress_at: ?i64 = null, version: u32 = recall_index_version, generation: u64 = 0, cursor: ?[]const u8 = null, backfill_complete: bool = false, complete: bool = false, next_retry_at: i64 = 0, yield_to_semantic: bool = false };
 pub const IntakeScreening = @import("secret_screening.zig").Config;
 pub const IntakeScreeningReport = @import("secret_screening.zig").Report;
 pub const Config = struct {
@@ -167,7 +167,29 @@ pub const Config = struct {
     }
 };
 pub const Span = struct { start: u32, end: u32 };
+// Preserve the serialized form used by pre-metadata assertion and evidence hashes.
+fn writeWithMetadata(value: anytype, stream: anytype) !void {
+    try stream.beginObject();
+    inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |name| {
+        if (comptime std.mem.eql(u8, name, "metadata")) {
+            if (value.metadata) |metadata| {
+                try stream.objectField(name);
+                try stream.write(metadata);
+            }
+        } else {
+            try stream.objectField(name);
+            try stream.write(@field(value, name));
+        }
+    }
+    try stream.endObject();
+}
+
 pub const Evidence = struct {
+    pub fn jsonStringify(self: @This(), stream: anytype) !void {
+        try writeWithMetadata(self, stream);
+    }
+
+    metadata: ?std.json.Value = null,
     id: []const u8,
     source_id: []const u8 = "",
     source_version: []const u8 = "",
@@ -189,6 +211,11 @@ pub const Evidence = struct {
 pub const EvidenceRef = struct { id: []const u8, span: ?Span = null };
 pub const Support = struct { evidence: []const EvidenceRef, depends_on: []const []const u8 = &.{} };
 pub const Assertion = struct {
+    pub fn jsonStringify(self: @This(), stream: anytype) !void {
+        try writeWithMetadata(self, stream);
+    }
+
+    metadata: ?std.json.Value = null,
     id: []const u8,
     subject: []const u8,
     predicate: []const u8,
@@ -556,7 +583,8 @@ pub const OperationStatus = struct {
     error_code: ?[]const u8,
     next_retry_at: ?i64,
 };
-pub const RecallHit = struct { memory: StoredAssertion, score: f64, historical: bool, citations: []const EvidenceRef };
+pub const EvidenceMetadata = struct { id: []const u8, metadata: std.json.Value };
+pub const RecallHit = struct { evidence_metadata: []const EvidenceMetadata = &.{}, memory: StoredAssertion, score: f64, historical: bool, citations: []const EvidenceRef };
 pub const RecallResult = struct {
     items: []const RecallHit,
     next_cursor: ?[]const u8,
@@ -577,7 +605,16 @@ pub const EntityRecord = struct { entity: Entity, owner: []const u8, revision: u
 pub const EntityPage = struct { items: []const EntityRecord, next_cursor: ?[]const u8, complete: bool };
 /// Canonical resolution of an entity id. Names and aliases are not identity.
 pub const ResolvedEntity = struct { entity: Entity, resource_ref: provenance.Resource, canonical_id: []const u8, requested_id: []const u8, revision: u64, identity: []const u8, uncertainty: []const u8 };
+pub const RecallProgress = struct {
+    ready: bool,
+    backfill_complete: bool,
+    pending_items: usize,
+    blocked_items: usize,
+    counts_truncated: bool,
+    last_progress_at: ?i64,
+};
 pub const SpaceInfo = struct {
+    recall_index: ?RecallProgress = null,
     table_id: u64 = 0,
     database: []const u8,
     namespace: []const u8,

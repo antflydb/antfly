@@ -10,6 +10,7 @@ from ..types import UNSET, Unset
 if TYPE_CHECKING:
     from ..models.memory_inspection_state_config import MemoryInspectionStateConfig
     from ..models.memory_inspection_state_pending_config_type_0 import MemoryInspectionStatePendingConfigType0
+    from ..models.memory_inspection_state_recall_index_type_0 import MemoryInspectionStateRecallIndexType0
 
 
 T = TypeVar("T", bound="MemoryInspectionState")
@@ -27,6 +28,7 @@ class MemoryInspectionState:
         revision (int):
         owner (str):
         created_at (int):
+        recall_index (MemoryInspectionStateRecallIndexType0 | None | Unset):
         table_id (int | Unset):  Default: 0.
     """
 
@@ -38,10 +40,12 @@ class MemoryInspectionState:
     revision: int
     owner: str
     created_at: int
+    recall_index: MemoryInspectionStateRecallIndexType0 | None | Unset = UNSET
     table_id: int | Unset = 0
 
     def to_dict(self) -> dict[str, Any]:
         from ..models.memory_inspection_state_pending_config_type_0 import MemoryInspectionStatePendingConfigType0
+        from ..models.memory_inspection_state_recall_index_type_0 import MemoryInspectionStateRecallIndexType0
 
         database = self.database
 
@@ -63,6 +67,14 @@ class MemoryInspectionState:
 
         created_at = self.created_at
 
+        recall_index: dict[str, Any] | None | Unset
+        if isinstance(self.recall_index, Unset):
+            recall_index = UNSET
+        elif isinstance(self.recall_index, MemoryInspectionStateRecallIndexType0):
+            recall_index = self.recall_index.to_dict()
+        else:
+            recall_index = self.recall_index
+
         table_id = self.table_id
 
         field_dict: dict[str, Any] = {}
@@ -79,6 +91,8 @@ class MemoryInspectionState:
                 "created_at": created_at,
             }
         )
+        if recall_index is not UNSET:
+            field_dict["recall_index"] = recall_index
         if table_id is not UNSET:
             field_dict["table_id"] = table_id
 
@@ -88,6 +102,7 @@ class MemoryInspectionState:
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.memory_inspection_state_config import MemoryInspectionStateConfig
         from ..models.memory_inspection_state_pending_config_type_0 import MemoryInspectionStatePendingConfigType0
+        from ..models.memory_inspection_state_recall_index_type_0 import MemoryInspectionStateRecallIndexType0
 
         d = dict(src_dict)
         database = d.pop("database")
@@ -119,6 +134,23 @@ class MemoryInspectionState:
 
         created_at = d.pop("created_at")
 
+        def _parse_recall_index(data: object) -> MemoryInspectionStateRecallIndexType0 | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                recall_index_type_0 = MemoryInspectionStateRecallIndexType0.from_dict(data)
+
+                return recall_index_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(MemoryInspectionStateRecallIndexType0 | None | Unset, data)
+
+        recall_index = _parse_recall_index(d.pop("recall_index", UNSET))
+
         table_id = d.pop("table_id", UNSET)
 
         memory_inspection_state = cls(
@@ -130,6 +162,7 @@ class MemoryInspectionState:
             revision=revision,
             owner=owner,
             created_at=created_at,
+            recall_index=recall_index,
             table_id=table_id,
         )
 

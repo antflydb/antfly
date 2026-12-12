@@ -388,3 +388,24 @@ def test_access_usage_statistics_and_review_proposals_share_scope() -> None:
     assert seen[2].url.params["cursor"] == "next"
     assert json.loads(seen[3].content)["cursor"] == "next-review"
     assert json.loads(seen[4].content)["cursor"] == "review"
+
+
+def test_wait_for_recall_index(monkeypatch):
+    client = AntflyClient("http://memory.test")
+    pending = {"ready": False, "pending_items": 1}
+    ready = {"ready": True, "pending_items": 0}
+    states = iter([pending, ready, pending, None])
+
+    def inspect(space, action, **kwargs):
+        assert (space, action) == ("notes", "inspect")
+        assert kwargs["database"] == "team"
+        return {"state": {"recall_index": next(states)}}
+
+    memory = client.memory
+    monkeypatch.setattr(memory, "execute", inspect)
+    monkeypatch.setattr("antfly.memory.time.sleep", lambda _: None)
+    assert memory.wait_for_recall_index("notes", database="team") == ready
+    with pytest.raises(TimeoutError):
+        memory.wait_for_recall_index("notes", database="team", timeout=0)
+    with pytest.raises(RuntimeError):
+        memory.wait_for_recall_index("notes", database="team")

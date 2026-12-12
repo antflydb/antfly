@@ -29576,6 +29576,13 @@ export interface components {
             config: components["schemas"]["MemorySpaceConfig"];
         };
         MemoryEvidence: {
+            /**
+             * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+             * @default null
+             */
+            metadata?: {
+                [key: string]: unknown;
+            } | null;
             id: string;
             source_id?: string;
             source_version?: string;
@@ -29649,6 +29656,13 @@ export interface components {
             expires_at?: number | null;
         };
         MemoryAssertion: {
+            /**
+             * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+             * @default null
+             */
+            metadata?: {
+                [key: string]: unknown;
+            } | null;
             id: string;
             subject: string;
             predicate: string;
@@ -30075,6 +30089,13 @@ export interface components {
         };
         MemoryRecord: {
             assertion: {
+                /**
+                 * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                 * @default null
+                 */
+                metadata?: {
+                    [key: string]: unknown;
+                } | null;
                 id: string;
                 subject: string;
                 predicate: string;
@@ -30788,6 +30809,13 @@ export interface components {
                     /** @default false */
                     context_only?: boolean;
                     evidence: {
+                        /**
+                         * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                         * @default null
+                         */
+                        metadata?: {
+                            [key: string]: unknown;
+                        } | null;
                         id: string;
                         source_id?: string;
                         source_version?: string;
@@ -30930,6 +30958,13 @@ export interface components {
                         /** @default false */
                         context_only?: boolean;
                         evidence: {
+                            /**
+                             * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                             * @default null
+                             */
+                            metadata?: {
+                                [key: string]: unknown;
+                            } | null;
                             id: string;
                             source_id?: string;
                             source_version?: string;
@@ -31031,6 +31066,13 @@ export interface components {
             /** Format: uint64 */
             expected_revision: number;
             assertion: {
+                /**
+                 * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                 * @default null
+                 */
+                metadata?: {
+                    [key: string]: unknown;
+                } | null;
                 id: string;
                 subject: string;
                 predicate: string;
@@ -31163,6 +31205,13 @@ export interface components {
             }[] | null;
             id: string;
             assertion: {
+                /**
+                 * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                 * @default null
+                 */
+                metadata?: {
+                    [key: string]: unknown;
+                } | null;
                 id: string;
                 subject: string;
                 predicate: string;
@@ -31319,8 +31368,22 @@ export interface components {
         };
         MemoryRecallResult: {
             items: {
+                evidence_metadata?: {
+                    id: string;
+                    /** @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object. */
+                    metadata: {
+                        [key: string]: unknown;
+                    };
+                }[];
                 memory: {
                     assertion: {
+                        /**
+                         * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                         * @default null
+                         */
+                        metadata?: {
+                            [key: string]: unknown;
+                        } | null;
                         id: string;
                         subject: string;
                         predicate: string;
@@ -31640,6 +31703,13 @@ export interface components {
                         /** @default false */
                         context_only?: boolean;
                         evidence: {
+                            /**
+                             * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                             * @default null
+                             */
+                            metadata?: {
+                                [key: string]: unknown;
+                            } | null;
                             id: string;
                             source_id?: string;
                             source_version?: string;
@@ -31744,6 +31814,13 @@ export interface components {
         MemoryRecordPage: {
             items: {
                 assertion: {
+                    /**
+                     * @description Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object.
+                     * @default null
+                     */
+                    metadata?: {
+                        [key: string]: unknown;
+                    } | null;
                     id: string;
                     subject: string;
                     predicate: string;
@@ -31965,6 +32042,18 @@ export interface components {
         MemoryInspection: {
             statistics?: components["schemas"]["MemoryStatistics"];
             state: {
+                /** @default null */
+                recall_index?: {
+                    ready: boolean;
+                    backfill_complete: boolean;
+                    /** Format: uint64 */
+                    pending_items: number;
+                    /** Format: uint64 */
+                    blocked_items: number;
+                    counts_truncated: boolean;
+                    /** Format: int64 */
+                    last_progress_at: number | null;
+                } | null;
                 /**
                  * Format: uint64
                  * @default 0

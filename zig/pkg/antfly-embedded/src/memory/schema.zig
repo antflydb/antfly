@@ -29,7 +29,14 @@ fn build(comptime T: type, a: std.mem.Allocator, comptime strict: bool) anyerror
             var properties: std.json.ObjectMap = .empty;
             var required: std.ArrayList(std.json.Value) = .empty;
             inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+                if (strict and comptime std.mem.eql(u8, name, "metadata") and Field == ?std.json.Value) continue;
                 var property = try build(Field, a, strict);
+                if (comptime std.mem.eql(u8, name, "metadata") and (Field == ?std.json.Value or Field == std.json.Value)) {
+                    const target = if (Field == ?std.json.Value) &property.object.getPtr("anyOf").?.array.items[0] else &property;
+                    try target.object.put(a, "type", .{ .string = "object" });
+                    try target.object.put(a, "additionalProperties", .{ .bool = true });
+                    try target.object.put(a, "description", .{ .string = "Application metadata. String, number and boolean values only, up to 4096 encoded bytes per object." });
+                }
                 // Wire defaults are part of the client contract. Strict model
                 // schemas still require every field and do not supply defaults.
                 if (!strict) if (attrs.defaultValue(Field)) |default| switch (@typeInfo(Field)) {

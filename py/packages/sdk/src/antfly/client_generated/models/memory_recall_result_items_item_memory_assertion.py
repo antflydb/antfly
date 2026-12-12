@@ -29,6 +29,9 @@ if TYPE_CHECKING:
     from ..models.memory_recall_result_items_item_memory_assertion_evidence_item import (
         MemoryRecallResultItemsItemMemoryAssertionEvidenceItem,
     )
+    from ..models.memory_recall_result_items_item_memory_assertion_metadata_type_0 import (
+        MemoryRecallResultItemsItemMemoryAssertionMetadataType0,
+    )
     from ..models.memory_recall_result_items_item_memory_assertion_support_sets_item import (
         MemoryRecallResultItemsItemMemoryAssertionSupportSetsItem,
     )
@@ -47,6 +50,8 @@ class MemoryRecallResultItemsItemMemoryAssertion:
         value (str):
         statement (str):
         evidence (list[MemoryRecallResultItemsItemMemoryAssertionEvidenceItem]):
+        metadata (MemoryRecallResultItemsItemMemoryAssertionMetadataType0 | None | Unset): Application metadata. String,
+            number and boolean values only, up to 4096 encoded bytes per object.
         kind (MemoryRecallResultItemsItemMemoryAssertionKind | Unset):  Default:
             MemoryRecallResultItemsItemMemoryAssertionKind.SEMANTIC.
         scope (str | Unset):
@@ -82,6 +87,7 @@ class MemoryRecallResultItemsItemMemoryAssertion:
     value: str
     statement: str
     evidence: list[MemoryRecallResultItemsItemMemoryAssertionEvidenceItem]
+    metadata: MemoryRecallResultItemsItemMemoryAssertionMetadataType0 | None | Unset = UNSET
     kind: MemoryRecallResultItemsItemMemoryAssertionKind | Unset = (
         MemoryRecallResultItemsItemMemoryAssertionKind.SEMANTIC
     )
@@ -119,6 +125,9 @@ class MemoryRecallResultItemsItemMemoryAssertion:
         from ..models.memory_recall_result_items_item_memory_assertion_embedding_model_type_0 import (
             MemoryRecallResultItemsItemMemoryAssertionEmbeddingModelType0,
         )
+        from ..models.memory_recall_result_items_item_memory_assertion_metadata_type_0 import (
+            MemoryRecallResultItemsItemMemoryAssertionMetadataType0,
+        )
 
         id = self.id
 
@@ -134,6 +143,14 @@ class MemoryRecallResultItemsItemMemoryAssertion:
         for evidence_item_data in self.evidence:
             evidence_item = evidence_item_data.to_dict()
             evidence.append(evidence_item)
+
+        metadata: dict[str, Any] | None | Unset
+        if isinstance(self.metadata, Unset):
+            metadata = UNSET
+        elif isinstance(self.metadata, MemoryRecallResultItemsItemMemoryAssertionMetadataType0):
+            metadata = self.metadata.to_dict()
+        else:
+            metadata = self.metadata
 
         kind: str | Unset = UNSET
         if not isinstance(self.kind, Unset):
@@ -255,6 +272,8 @@ class MemoryRecallResultItemsItemMemoryAssertion:
                 "evidence": evidence,
             }
         )
+        if metadata is not UNSET:
+            field_dict["metadata"] = metadata
         if kind is not UNSET:
             field_dict["kind"] = kind
         if scope is not UNSET:
@@ -310,6 +329,9 @@ class MemoryRecallResultItemsItemMemoryAssertion:
         from ..models.memory_recall_result_items_item_memory_assertion_evidence_item import (
             MemoryRecallResultItemsItemMemoryAssertionEvidenceItem,
         )
+        from ..models.memory_recall_result_items_item_memory_assertion_metadata_type_0 import (
+            MemoryRecallResultItemsItemMemoryAssertionMetadataType0,
+        )
         from ..models.memory_recall_result_items_item_memory_assertion_support_sets_item import (
             MemoryRecallResultItemsItemMemoryAssertionSupportSetsItem,
         )
@@ -331,6 +353,23 @@ class MemoryRecallResultItemsItemMemoryAssertion:
             evidence_item = MemoryRecallResultItemsItemMemoryAssertionEvidenceItem.from_dict(evidence_item_data)
 
             evidence.append(evidence_item)
+
+        def _parse_metadata(data: object) -> MemoryRecallResultItemsItemMemoryAssertionMetadataType0 | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                metadata_type_0 = MemoryRecallResultItemsItemMemoryAssertionMetadataType0.from_dict(data)
+
+                return metadata_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(MemoryRecallResultItemsItemMemoryAssertionMetadataType0 | None | Unset, data)
+
+        metadata = _parse_metadata(d.pop("metadata", UNSET))
 
         _kind = d.pop("kind", UNSET)
         kind: MemoryRecallResultItemsItemMemoryAssertionKind | Unset
@@ -491,6 +530,7 @@ class MemoryRecallResultItemsItemMemoryAssertion:
             value=value,
             statement=statement,
             evidence=evidence,
+            metadata=metadata,
             kind=kind,
             scope=scope,
             task=task,

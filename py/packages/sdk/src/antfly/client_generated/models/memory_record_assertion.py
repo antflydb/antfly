@@ -15,6 +15,7 @@ from ..types import UNSET, Unset
 if TYPE_CHECKING:
     from ..models.memory_record_assertion_embedding_model_type_0 import MemoryRecordAssertionEmbeddingModelType0
     from ..models.memory_record_assertion_evidence_item import MemoryRecordAssertionEvidenceItem
+    from ..models.memory_record_assertion_metadata_type_0 import MemoryRecordAssertionMetadataType0
     from ..models.memory_record_assertion_support_sets_item import MemoryRecordAssertionSupportSetsItem
 
 
@@ -31,6 +32,8 @@ class MemoryRecordAssertion:
         value (str):
         statement (str):
         evidence (list[MemoryRecordAssertionEvidenceItem]):
+        metadata (MemoryRecordAssertionMetadataType0 | None | Unset): Application metadata. String, number and boolean
+            values only, up to 4096 encoded bytes per object.
         kind (MemoryRecordAssertionKind | Unset):  Default: MemoryRecordAssertionKind.SEMANTIC.
         scope (str | Unset):
         task (None | str | Unset):
@@ -61,6 +64,7 @@ class MemoryRecordAssertion:
     value: str
     statement: str
     evidence: list[MemoryRecordAssertionEvidenceItem]
+    metadata: MemoryRecordAssertionMetadataType0 | None | Unset = UNSET
     kind: MemoryRecordAssertionKind | Unset = MemoryRecordAssertionKind.SEMANTIC
     scope: str | Unset = UNSET
     task: None | str | Unset = UNSET
@@ -86,6 +90,7 @@ class MemoryRecordAssertion:
 
     def to_dict(self) -> dict[str, Any]:
         from ..models.memory_record_assertion_embedding_model_type_0 import MemoryRecordAssertionEmbeddingModelType0
+        from ..models.memory_record_assertion_metadata_type_0 import MemoryRecordAssertionMetadataType0
 
         id = self.id
 
@@ -101,6 +106,14 @@ class MemoryRecordAssertion:
         for evidence_item_data in self.evidence:
             evidence_item = evidence_item_data.to_dict()
             evidence.append(evidence_item)
+
+        metadata: dict[str, Any] | None | Unset
+        if isinstance(self.metadata, Unset):
+            metadata = UNSET
+        elif isinstance(self.metadata, MemoryRecordAssertionMetadataType0):
+            metadata = self.metadata.to_dict()
+        else:
+            metadata = self.metadata
 
         kind: str | Unset = UNSET
         if not isinstance(self.kind, Unset):
@@ -222,6 +235,8 @@ class MemoryRecordAssertion:
                 "evidence": evidence,
             }
         )
+        if metadata is not UNSET:
+            field_dict["metadata"] = metadata
         if kind is not UNSET:
             field_dict["kind"] = kind
         if scope is not UNSET:
@@ -273,6 +288,7 @@ class MemoryRecordAssertion:
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.memory_record_assertion_embedding_model_type_0 import MemoryRecordAssertionEmbeddingModelType0
         from ..models.memory_record_assertion_evidence_item import MemoryRecordAssertionEvidenceItem
+        from ..models.memory_record_assertion_metadata_type_0 import MemoryRecordAssertionMetadataType0
         from ..models.memory_record_assertion_support_sets_item import MemoryRecordAssertionSupportSetsItem
 
         d = dict(src_dict)
@@ -292,6 +308,23 @@ class MemoryRecordAssertion:
             evidence_item = MemoryRecordAssertionEvidenceItem.from_dict(evidence_item_data)
 
             evidence.append(evidence_item)
+
+        def _parse_metadata(data: object) -> MemoryRecordAssertionMetadataType0 | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                metadata_type_0 = MemoryRecordAssertionMetadataType0.from_dict(data)
+
+                return metadata_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(MemoryRecordAssertionMetadataType0 | None | Unset, data)
+
+        metadata = _parse_metadata(d.pop("metadata", UNSET))
 
         _kind = d.pop("kind", UNSET)
         kind: MemoryRecordAssertionKind | Unset
@@ -448,6 +481,7 @@ class MemoryRecordAssertion:
             value=value,
             statement=statement,
             evidence=evidence,
+            metadata=metadata,
             kind=kind,
             scope=scope,
             task=task,

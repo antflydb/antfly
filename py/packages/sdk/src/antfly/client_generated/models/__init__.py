@@ -1461,6 +1461,7 @@ from .memory_assertion_embedding_model_type_0 import MemoryAssertionEmbeddingMod
 from .memory_assertion_evidence_item import MemoryAssertionEvidenceItem
 from .memory_assertion_evidence_item_span_type_0 import MemoryAssertionEvidenceItemSpanType0
 from .memory_assertion_kind import MemoryAssertionKind
+from .memory_assertion_metadata_type_0 import MemoryAssertionMetadataType0
 from .memory_assertion_modality import MemoryAssertionModality
 from .memory_assertion_request import MemoryAssertionRequest
 from .memory_assertion_request_append_support_type_0 import MemoryAssertionRequestAppendSupportType0
@@ -1597,6 +1598,9 @@ from .memory_episode_page_items_item_turns_item_evidence import MemoryEpisodePag
 from .memory_episode_page_items_item_turns_item_evidence_evidence import (
     MemoryEpisodePageItemsItemTurnsItemEvidenceEvidence,
 )
+from .memory_episode_page_items_item_turns_item_evidence_evidence_metadata_type_0 import (
+    MemoryEpisodePageItemsItemTurnsItemEvidenceEvidenceMetadataType0,
+)
 from .memory_episode_page_items_item_turns_item_evidence_evidence_resource_selector_type_0 import (
     MemoryEpisodePageItemsItemTurnsItemEvidenceEvidenceResourceSelectorType0,
 )
@@ -1622,6 +1626,9 @@ from .memory_episode_request import MemoryEpisodeRequest
 from .memory_episode_turns_item import MemoryEpisodeTurnsItem
 from .memory_episode_turns_item_evidence import MemoryEpisodeTurnsItemEvidence
 from .memory_episode_turns_item_evidence_evidence import MemoryEpisodeTurnsItemEvidenceEvidence
+from .memory_episode_turns_item_evidence_evidence_metadata_type_0 import (
+    MemoryEpisodeTurnsItemEvidenceEvidenceMetadataType0,
+)
 from .memory_episode_turns_item_evidence_evidence_resource_selector_type_0 import (
     MemoryEpisodeTurnsItemEvidenceEvidenceResourceSelectorType0,
 )
@@ -1684,6 +1691,7 @@ from .memory_evaluation_submit_model_type_0 import MemoryEvaluationSubmitModelTy
 from .memory_evaluation_task_page import MemoryEvaluationTaskPage
 from .memory_evaluation_verdict import MemoryEvaluationVerdict
 from .memory_evidence import MemoryEvidence
+from .memory_evidence_metadata_type_0 import MemoryEvidenceMetadataType0
 from .memory_evidence_resource_selector_type_0 import MemoryEvidenceResourceSelectorType0
 from .memory_evidence_resource_selector_type_0_kind import MemoryEvidenceResourceSelectorType0Kind
 from .memory_evidence_resource_type_0 import MemoryEvidenceResourceType0
@@ -1781,6 +1789,7 @@ from .memory_inspection_state_pending_config_type_0_semantic_discovery import (
 from .memory_inspection_state_pending_config_type_0_source_rules_item import (
     MemoryInspectionStatePendingConfigType0SourceRulesItem,
 )
+from .memory_inspection_state_recall_index_type_0 import MemoryInspectionStateRecallIndexType0
 from .memory_intake_materialization import MemoryIntakeMaterialization
 from .memory_intake_materialization_screening import MemoryIntakeMaterializationScreening
 from .memory_intake_screening import MemoryIntakeScreening
@@ -1871,6 +1880,9 @@ from .memory_recall_result_episodes_item_turns_item_evidence import MemoryRecall
 from .memory_recall_result_episodes_item_turns_item_evidence_evidence import (
     MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidence,
 )
+from .memory_recall_result_episodes_item_turns_item_evidence_evidence_metadata_type_0 import (
+    MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceMetadataType0,
+)
 from .memory_recall_result_episodes_item_turns_item_evidence_evidence_resource_selector_type_0 import (
     MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceResourceSelectorType0,
 )
@@ -1898,6 +1910,10 @@ from .memory_recall_result_items_item_citations_item import MemoryRecallResultIt
 from .memory_recall_result_items_item_citations_item_span_type_0 import (
     MemoryRecallResultItemsItemCitationsItemSpanType0,
 )
+from .memory_recall_result_items_item_evidence_metadata_item import MemoryRecallResultItemsItemEvidenceMetadataItem
+from .memory_recall_result_items_item_evidence_metadata_item_metadata import (
+    MemoryRecallResultItemsItemEvidenceMetadataItemMetadata,
+)
 from .memory_recall_result_items_item_memory import MemoryRecallResultItemsItemMemory
 from .memory_recall_result_items_item_memory_assertion import MemoryRecallResultItemsItemMemoryAssertion
 from .memory_recall_result_items_item_memory_assertion_embedding_model_type_0 import (
@@ -1910,6 +1926,9 @@ from .memory_recall_result_items_item_memory_assertion_evidence_item_span_type_0
     MemoryRecallResultItemsItemMemoryAssertionEvidenceItemSpanType0,
 )
 from .memory_recall_result_items_item_memory_assertion_kind import MemoryRecallResultItemsItemMemoryAssertionKind
+from .memory_recall_result_items_item_memory_assertion_metadata_type_0 import (
+    MemoryRecallResultItemsItemMemoryAssertionMetadataType0,
+)
 from .memory_recall_result_items_item_memory_assertion_modality import (
     MemoryRecallResultItemsItemMemoryAssertionModality,
 )
@@ -1952,6 +1971,7 @@ from .memory_record_assertion_embedding_model_type_0 import MemoryRecordAssertio
 from .memory_record_assertion_evidence_item import MemoryRecordAssertionEvidenceItem
 from .memory_record_assertion_evidence_item_span_type_0 import MemoryRecordAssertionEvidenceItemSpanType0
 from .memory_record_assertion_kind import MemoryRecordAssertionKind
+from .memory_record_assertion_metadata_type_0 import MemoryRecordAssertionMetadataType0
 from .memory_record_assertion_modality import MemoryRecordAssertionModality
 from .memory_record_assertion_role import MemoryRecordAssertionRole
 from .memory_record_assertion_stability import MemoryRecordAssertionStability
@@ -1984,6 +2004,7 @@ from .memory_record_page_items_item_assertion_evidence_item_span_type_0 import (
     MemoryRecordPageItemsItemAssertionEvidenceItemSpanType0,
 )
 from .memory_record_page_items_item_assertion_kind import MemoryRecordPageItemsItemAssertionKind
+from .memory_record_page_items_item_assertion_metadata_type_0 import MemoryRecordPageItemsItemAssertionMetadataType0
 from .memory_record_page_items_item_assertion_modality import MemoryRecordPageItemsItemAssertionModality
 from .memory_record_page_items_item_assertion_role import MemoryRecordPageItemsItemAssertionRole
 from .memory_record_page_items_item_assertion_stability import MemoryRecordPageItemsItemAssertionStability
@@ -2019,6 +2040,7 @@ from .memory_relationship_proposal_assertion_evidence_item_span_type_0 import (
     MemoryRelationshipProposalAssertionEvidenceItemSpanType0,
 )
 from .memory_relationship_proposal_assertion_kind import MemoryRelationshipProposalAssertionKind
+from .memory_relationship_proposal_assertion_metadata_type_0 import MemoryRelationshipProposalAssertionMetadataType0
 from .memory_relationship_proposal_assertion_modality import MemoryRelationshipProposalAssertionModality
 from .memory_relationship_proposal_assertion_role import MemoryRelationshipProposalAssertionRole
 from .memory_relationship_proposal_assertion_stability import MemoryRelationshipProposalAssertionStability
@@ -2043,6 +2065,9 @@ from .memory_relationship_proposal_request_assertion_evidence_item_span_type_0 i
     MemoryRelationshipProposalRequestAssertionEvidenceItemSpanType0,
 )
 from .memory_relationship_proposal_request_assertion_kind import MemoryRelationshipProposalRequestAssertionKind
+from .memory_relationship_proposal_request_assertion_metadata_type_0 import (
+    MemoryRelationshipProposalRequestAssertionMetadataType0,
+)
 from .memory_relationship_proposal_request_assertion_modality import MemoryRelationshipProposalRequestAssertionModality
 from .memory_relationship_proposal_request_assertion_role import MemoryRelationshipProposalRequestAssertionRole
 from .memory_relationship_proposal_request_assertion_stability import (
@@ -4354,6 +4379,7 @@ __all__ = (
     "MemoryAssertionEvidenceItem",
     "MemoryAssertionEvidenceItemSpanType0",
     "MemoryAssertionKind",
+    "MemoryAssertionMetadataType0",
     "MemoryAssertionModality",
     "MemoryAssertionRequest",
     "MemoryAssertionRequestAppendSupportType0",
@@ -4468,6 +4494,7 @@ __all__ = (
     "MemoryEpisodePageItemsItemTurnsItem",
     "MemoryEpisodePageItemsItemTurnsItemEvidence",
     "MemoryEpisodePageItemsItemTurnsItemEvidenceEvidence",
+    "MemoryEpisodePageItemsItemTurnsItemEvidenceEvidenceMetadataType0",
     "MemoryEpisodePageItemsItemTurnsItemEvidenceEvidenceResourceSelectorType0",
     "MemoryEpisodePageItemsItemTurnsItemEvidenceEvidenceResourceSelectorType0Kind",
     "MemoryEpisodePageItemsItemTurnsItemEvidenceEvidenceResourceType0",
@@ -4479,6 +4506,7 @@ __all__ = (
     "MemoryEpisodeTurnsItem",
     "MemoryEpisodeTurnsItemEvidence",
     "MemoryEpisodeTurnsItemEvidenceEvidence",
+    "MemoryEpisodeTurnsItemEvidenceEvidenceMetadataType0",
     "MemoryEpisodeTurnsItemEvidenceEvidenceResourceSelectorType0",
     "MemoryEpisodeTurnsItemEvidenceEvidenceResourceSelectorType0Kind",
     "MemoryEpisodeTurnsItemEvidenceEvidenceResourceType0",
@@ -4529,6 +4557,7 @@ __all__ = (
     "MemoryEvaluationTaskPage",
     "MemoryEvaluationVerdict",
     "MemoryEvidence",
+    "MemoryEvidenceMetadataType0",
     "MemoryEvidenceResourceSelectorType0",
     "MemoryEvidenceResourceSelectorType0Kind",
     "MemoryEvidenceResourceType0",
@@ -4590,6 +4619,7 @@ __all__ = (
     "MemoryInspectionStatePendingConfigType0Processing",
     "MemoryInspectionStatePendingConfigType0SemanticDiscovery",
     "MemoryInspectionStatePendingConfigType0SourceRulesItem",
+    "MemoryInspectionStateRecallIndexType0",
     "MemoryIntakeMaterialization",
     "MemoryIntakeMaterializationScreening",
     "MemoryIntakeScreening",
@@ -4654,6 +4684,7 @@ __all__ = (
     "MemoryRecallResultEpisodesItemTurnsItem",
     "MemoryRecallResultEpisodesItemTurnsItemEvidence",
     "MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidence",
+    "MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceMetadataType0",
     "MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceResourceSelectorType0",
     "MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceResourceSelectorType0Kind",
     "MemoryRecallResultEpisodesItemTurnsItemEvidenceEvidenceResourceType0",
@@ -4665,12 +4696,15 @@ __all__ = (
     "MemoryRecallResultItemsItem",
     "MemoryRecallResultItemsItemCitationsItem",
     "MemoryRecallResultItemsItemCitationsItemSpanType0",
+    "MemoryRecallResultItemsItemEvidenceMetadataItem",
+    "MemoryRecallResultItemsItemEvidenceMetadataItemMetadata",
     "MemoryRecallResultItemsItemMemory",
     "MemoryRecallResultItemsItemMemoryAssertion",
     "MemoryRecallResultItemsItemMemoryAssertionEmbeddingModelType0",
     "MemoryRecallResultItemsItemMemoryAssertionEvidenceItem",
     "MemoryRecallResultItemsItemMemoryAssertionEvidenceItemSpanType0",
     "MemoryRecallResultItemsItemMemoryAssertionKind",
+    "MemoryRecallResultItemsItemMemoryAssertionMetadataType0",
     "MemoryRecallResultItemsItemMemoryAssertionModality",
     "MemoryRecallResultItemsItemMemoryAssertionRole",
     "MemoryRecallResultItemsItemMemoryAssertionStability",
@@ -4691,6 +4725,7 @@ __all__ = (
     "MemoryRecordAssertionEvidenceItem",
     "MemoryRecordAssertionEvidenceItemSpanType0",
     "MemoryRecordAssertionKind",
+    "MemoryRecordAssertionMetadataType0",
     "MemoryRecordAssertionModality",
     "MemoryRecordAssertionRole",
     "MemoryRecordAssertionStability",
@@ -4711,6 +4746,7 @@ __all__ = (
     "MemoryRecordPageItemsItemAssertionEvidenceItem",
     "MemoryRecordPageItemsItemAssertionEvidenceItemSpanType0",
     "MemoryRecordPageItemsItemAssertionKind",
+    "MemoryRecordPageItemsItemAssertionMetadataType0",
     "MemoryRecordPageItemsItemAssertionModality",
     "MemoryRecordPageItemsItemAssertionRole",
     "MemoryRecordPageItemsItemAssertionStability",
@@ -4730,6 +4766,7 @@ __all__ = (
     "MemoryRelationshipProposalAssertionEvidenceItem",
     "MemoryRelationshipProposalAssertionEvidenceItemSpanType0",
     "MemoryRelationshipProposalAssertionKind",
+    "MemoryRelationshipProposalAssertionMetadataType0",
     "MemoryRelationshipProposalAssertionModality",
     "MemoryRelationshipProposalAssertionRole",
     "MemoryRelationshipProposalAssertionStability",
@@ -4744,6 +4781,7 @@ __all__ = (
     "MemoryRelationshipProposalRequestAssertionEvidenceItem",
     "MemoryRelationshipProposalRequestAssertionEvidenceItemSpanType0",
     "MemoryRelationshipProposalRequestAssertionKind",
+    "MemoryRelationshipProposalRequestAssertionMetadataType0",
     "MemoryRelationshipProposalRequestAssertionModality",
     "MemoryRelationshipProposalRequestAssertionRole",
     "MemoryRelationshipProposalRequestAssertionStability",

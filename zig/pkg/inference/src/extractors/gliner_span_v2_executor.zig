@@ -528,7 +528,10 @@ pub fn prepareItem(allocator: Allocator, tokenizer: Tokenizer, item: *const wire
     defer lengths.deinit(allocator);
     const ranges = try planTaskRanges(allocator, classifications.len, split_budget, &lengths, PromptLengths.measure);
     errdefer allocator.free(ranges);
-    if (ranges.len > options.max_sequences_per_item) return error.ExtractionSchemaLimitExceeded;
+    if (ranges.len > options.max_sequences_per_item) {
+        if (options.failure) |failure| failure.limit = .{ .name = "sequences_per_input", .used = ranges.len, .allowed = options.max_sequences_per_item };
+        return error.ExtractionSchemaLimitExceeded;
+    }
     const batches = try allocator.alloc(processor.PreparedBatch, ranges.len);
     var prepared: usize = 0;
     errdefer {
@@ -961,10 +964,23 @@ pub fn plan(allocator: Allocator, tokenizer: Tokenizer, request: *const wire.Req
         try progress(options, index, "tokenizing");
         var processor_options = item.options.preprocessing(options.processor);
         processor_options.control = options.control;
-        out.* = try prepareItem(allocator, tokenizer, item, processor_options, options);
+        var overflow: usize = 0;
+        processor_options.overflow_tokens = &overflow;
+        out.* = prepareItem(allocator, tokenizer, item, processor_options, options) catch |err| {
+            if (options.failure) |failure| {
+                if (err == error.BoundarySequenceLimitExceeded) {
+                    const allowed = if (options.specialty_profile != null) @min(512, processor_options.max_sequence_tokens) else processor_options.max_sequence_tokens;
+                    failure.limit = .{ .name = "sequence_tokens", .used = @max(overflow, allowed +| 1), .allowed = allowed, .lower_bound = true };
+                }
+            }
+            return err;
+        };
         prepared += 1;
         prompt_tokens = std.math.add(usize, prompt_tokens, out.prompt_tokens) catch return error.ExtractionRequestLimitExceeded;
-        if (prompt_tokens > options.max_request_tokens) return error.ExtractionRequestLimitExceeded;
+        if (prompt_tokens > options.max_request_tokens) {
+            if (options.failure) |failure| failure.limit = .{ .name = "request_tokens", .used = prompt_tokens, .allowed = options.max_request_tokens };
+            return error.ExtractionRequestLimitExceeded;
+        }
     }
     return .{ .items = items, .prompt_tokens = prompt_tokens };
 }
@@ -1782,7 +1798,12 @@ test "gliner span v2 GLiNER2.5-Decide execute serves the wire response and enfor
     defer lengths.deinit(a);
     const budget = @max(try lengths.measure(0, 1), try lengths.measure(1, 2));
     try std.testing.expect(try lengths.measure(0, 2) > budget);
-    try expectExecuteError(error.ExtractionSchemaLimitExceeded, execute(&managed.backend, a, config, tokenizer.tokenizer(), &request, .{ .max_prompt_tokens = budget, .max_sequences_per_item = 1 }));
+    var failure: wire.FailureContext = .{};
+    try expectExecuteError(error.ExtractionSchemaLimitExceeded, execute(&managed.backend, a, config, tokenizer.tokenizer(), &request, .{ .max_prompt_tokens = budget, .max_sequences_per_item = 1, .failure = &failure }));
+    try std.testing.expectEqualStrings("sequences_per_input", failure.limit.?.name);
+    try std.testing.expectEqual(2, failure.limit.?.used);
+    try std.testing.expectError(error.ExtractionRequestLimitExceeded, plan(a, tokenizer.tokenizer(), &request, .{ .max_request_tokens = 1, .failure = &failure }));
+    try std.testing.expectEqualStrings("request_tokens", failure.limit.?.name);
 }
 
 fn expectExecuteError(expected: anyerror, result: anyerror![]u8) !void {
@@ -1888,6 +1909,24 @@ const CountingTokenizer = struct {
     }
 };
 
+test "gliner span v2 diagnostics count split sequences and request tokens without model execution" {
+    const a = std.testing.allocator;
+    var tokenizer = CountingTokenizer{};
+    var request = try wire.parseJson(a,
+        \\{"schema_version":2,"model":"decide","schema":{"classifications":[{"name":"x","labels":["yes","no"]},{"name":"y","labels":["yes","no"]}]},"inputs":[{"content":"hello"}]}
+    , .{});
+    defer request.deinit();
+    var lengths = try PromptLengths.init(a, tokenizer.tokenizer(), &request.items[0], (Options{}).processor);
+    defer lengths.deinit(a);
+    const budget = @max(try lengths.measure(0, 1), try lengths.measure(1, 2));
+    var failure: wire.FailureContext = .{};
+    try std.testing.expectError(error.ExtractionSchemaLimitExceeded, plan(a, tokenizer.tokenizer(), &request, .{ .max_prompt_tokens = budget, .max_sequences_per_item = 1, .failure = &failure }));
+    try std.testing.expectEqualStrings("sequences_per_input", failure.limit.?.name);
+    try std.testing.expectEqual(2, failure.limit.?.used);
+    try std.testing.expectError(error.ExtractionRequestLimitExceeded, plan(a, tokenizer.tokenizer(), &request, .{ .max_request_tokens = 1, .failure = &failure }));
+    try std.testing.expectEqualStrings("request_tokens", failure.limit.?.name);
+}
+
 test "gliner span v2 window admission rejects oversized examples once and recovers" {
     const a = std.testing.allocator;
     var json: std.ArrayList(u8) = .empty;
@@ -1912,6 +1951,8 @@ test "gliner span v2 window admission rejects oversized examples once and recove
         try std.testing.expectError(error.BoundarySequenceLimitExceeded, plan(a, tokenizer.tokenizer(), &request, .{ .failure = &failure }));
         try std.testing.expectEqual(@as(usize, 1), tokenizer.preparations);
         try std.testing.expectEqualStrings("tokenizing", failure.stage);
+        try std.testing.expectEqualStrings("sequence_tokens", failure.limit.?.name);
+        try std.testing.expect(failure.limit.?.used > failure.limit.?.allowed);
         try std.testing.expectEqual(413, wire.errorDetails(error.BoundarySequenceLimitExceeded).?.status);
     }
     json.shrinkRetainingCapacity(examples_start);

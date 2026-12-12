@@ -10025,3 +10025,28 @@ test "memory configuration spans more than 256 independent subjects" {
     for (0..3) |page| _ = try store.service("alice", true, 3).execute(a, .assertions, "", try std.json.Stringify.valueAlloc(a, .{ .assertions = claims.items[page * 128 .. @min(claims.items.len, (page + 1) * 128)] }, .{}), try std.fmt.allocPrint(a, "page-{d}", .{page}));
     _ = try configureTestSpace(&store, sourceAuthorityConfig(), "authority", 6);
 }
+
+test "memory application metadata and recall index progress survive ingestion" {
+    var store = Store.init();
+    defer store.deinit();
+    const a = store.arena.allocator();
+    const svc = IndexedRecallFixture.service(&store, 10);
+    _ = try svc.execute(a, .create, "", "{}", "create");
+    _ = try svc.execute(a, .observe, "",
+        \\{"evidence":[{"id":"e1","source_id":"runbook","source_version":"v1","text":"Production uses Helm","metadata":{"run":"r1"}}]}
+    , "source");
+    _ = try svc.execute(a, .assertions, "",
+        \\{"assertions":[{"id":"helm","subject":"production","predicate":"deploys_with","value":"Helm","statement":"Production uses Helm","metadata":{"score":0.9},"evidence":[{"id":"e1"}]}]}
+    , "assert");
+    const before = try std.json.parseFromSliceLeaky(m.types.Inspection, a, try svc.execute(a, .inspect, "", "{}", ""), .{});
+    try std.testing.expect(!before.state.recall_index.?.ready);
+    try std.testing.expectEqual(1, before.state.recall_index.?.pending_items);
+    try IndexedRecallFixture.drain(svc, a, "lexical");
+    const after = try std.json.parseFromSliceLeaky(m.types.Inspection, a, try svc.execute(a, .inspect, "", "{}", ""), .{});
+    try std.testing.expect(after.state.recall_index.?.ready);
+    try std.testing.expect(after.state.recall_index.?.last_progress_at != null);
+    const result = try std.json.parseFromSliceLeaky(m.types.RecallResult, a, try svc.execute(a, .recall, "", "{\"query\":\"Production\",\"token_budget\":8192}", ""), .{});
+    try std.testing.expectEqual(1, result.items.len);
+    try std.testing.expectEqual(0.9, result.items[0].memory.assertion.metadata.?.object.get("score").?.float);
+    try std.testing.expectEqualStrings("r1", result.items[0].evidence_metadata[0].metadata.object.get("run").?.string);
+}

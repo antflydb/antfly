@@ -2541,8 +2541,25 @@ const Run = struct {
         for (claim.support_sets) |support| if (try self.supportVisibleTime(support.evidence, support.depends_on, known, valid, 0)) return support;
         return error.MemoryEvidenceRequired;
     }
+    fn recallProgress(self: *Run) !?t.RecallProgress {
+        if (self.service.backend.search_assertions == null) return null;
+        const index = (try self.read(t.RecallIndex, "assertion-recall-index")) orelse t.RecallIndex{};
+        const current = index.version == t.recall_index_version and index.generation == self.state.config.generation;
+        // Bound inspection even when ingestion outpaces the indexer.
+        const pending = try self.backendScan("assertion-recall-work/", null, t.max_items);
+        const blocked = try self.backendScan("assertion-recall-blocked/", null, t.max_items);
+        return .{
+            .ready = current and index.complete and pending.rows.len == 0,
+            .backfill_complete = current and index.backfill_complete,
+            .pending_items = pending.rows.len,
+            .blocked_items = blocked.rows.len,
+            .counts_truncated = pending.next != null or blocked.next != null,
+            .last_progress_at = if (current) index.last_progress_at else null,
+        };
+    }
+
     fn inspect(self: *Run, request: operations.Page) ![]const u8 {
-        return self.encode(t.Inspection{ .state = .{ .table_id = self.state.table_id, .database = self.state.database, .namespace = self.state.namespace, .space = self.state.space, .config = self.state.config, .pending_config = self.state.pending_config, .revision = self.state.revision, .owner = self.state.owner, .created_at = self.state.created_at }, .capabilities = .{ .native = true, .model_free = true, .generator_available = self.service.backend.generate != null, .embedder_available = self.service.backend.embed != null }, .statistics = try self.statistics(request) });
+        return self.encode(t.Inspection{ .state = .{ .recall_index = try self.recallProgress(), .table_id = self.state.table_id, .database = self.state.database, .namespace = self.state.namespace, .space = self.state.space, .config = self.state.config, .pending_config = self.state.pending_config, .revision = self.state.revision, .owner = self.state.owner, .created_at = self.state.created_at }, .capabilities = .{ .native = true, .model_free = true, .generator_available = self.service.backend.generate != null, .embedder_available = self.service.backend.embed != null }, .statistics = try self.statistics(request) });
     }
     fn addCount(self: *Run, map: *std.StringArrayHashMapUnmanaged(u32), name: []const u8) !void {
         const entry = try map.getOrPut(self.a, name);
@@ -2754,6 +2771,7 @@ const Run = struct {
             if (self.state.config.intake_screening.mode == .redact and source_index < self.original_evidence.len) {
                 materialization_report = (try screening.typed(t.Evidence, self.a, self.original_evidence[source_index], self.state.config.intake_screening)).report;
             }
+            try validateMetadata(original.metadata);
             var source = original;
             if (self.state.config.processing == .managed) source.managed = true;
             if (source.resource_selector) |selector| {
@@ -2966,6 +2984,7 @@ const Run = struct {
         }
     }
     fn validateAssertion(self: *Run, claim: t.Assertion, generated: bool) anyerror!void {
+        try validateMetadata(claim.metadata);
         try t.validateId(claim.id);
         try t.validateId(claim.subject);
         try t.validateId(claim.predicate);
@@ -6621,6 +6640,7 @@ const Run = struct {
         } else if (blocked) index.cursor = if (yielded) position else page.next;
         index.next_retry_at = self.service.context.now_ms +| (if (blocked and page.next != null) @as(i64, 0) else resource_check_interval_ms);
         index.yield_to_semantic = true;
+        if (progressed and !blocked) index.last_progress_at = self.service.context.now_ms;
         self.recall_ready_after_commit = index.backfill_complete and !yielded;
         try self.put("assertion-recall-index", index);
     }
@@ -8135,7 +8155,8 @@ const Run = struct {
         var selected: std.ArrayList(Hit) = .empty;
         var bytes: usize = 0;
         var omitted: usize = 0;
-        for (hits.items) |hit| {
+        for (hits.items) |candidate| {
+            var hit = candidate;
             var duplicate = false;
             if (!request.include_history and request.valid_at == null and request.known_at == null) for (selected.items) |present| {
                 const left = hit.memory.assertion;
@@ -8149,6 +8170,12 @@ const Run = struct {
                 omitted += 1;
                 continue;
             }
+            var metadata: std.ArrayList(t.EvidenceMetadata) = .empty;
+            for (hit.citations) |citation| {
+                const source = (try self.evidence(citation.id)) orelse continue;
+                if (source.evidence.metadata) |value| try metadata.append(self.a, .{ .id = citation.id, .metadata = value });
+            }
+            hit.evidence_metadata = metadata.items;
             // UTF-8 bytes are a conservative token upper bound. Include the
             // complete rendered object, including citations and metadata.
             const size = try encodedSize(hit);
@@ -9261,6 +9288,16 @@ fn cosine(left: []const f32, right: []const f32) !f64 {
     return if (ln == 0 or rn == 0) 0 else @max(0, dot / @sqrt(ln * rn));
 }
 
+fn validateMetadata(metadata: ?std.json.Value) !void {
+    const value = metadata orelse return;
+    if (value != .object) return error.InvalidMemoryRequest;
+    for (value.object.values()) |item| switch (item) {
+        .string, .bool, .integer, .float, .number_string => {},
+        else => return error.InvalidMemoryRequest,
+    };
+    if (try encodedSize(value) > 4096) return error.MemoryInputTooLarge;
+}
+
 fn encodedSize(value: anytype) !usize {
     var size: std.Io.Writer.Discarding = .init(&.{});
     try std.json.Stringify.value(value, .{}, &size.writer);
@@ -9860,4 +9897,18 @@ test "memory preparation proof cache owns compact metadata across scratch reuse 
     try std.testing.expectEqual(@as(usize, 0), hit.raw_policy.assertion.preconditions.len);
     try std.testing.expect(hit.raw_policy.assertion.expected_outcome == null);
     try std.testing.expect(try reader.preparationClaim("excess", &cache) == null);
+}
+
+test "application metadata is bounded and scalar and round trips" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const evidence = try parse(t.Evidence, a,
+        \\{"id":"e","metadata":{"score":0.9,"run":"one","reviewed":true}}
+    );
+    try validateMetadata(evidence.metadata);
+    const encoded = try std.json.Stringify.valueAlloc(a, evidence, .{});
+    try std.testing.expect(@import("value_equal.zig").equal(t.Evidence, evidence, try parse(t.Evidence, a, encoded)));
+    try std.testing.expectError(error.InvalidMemoryRequest, validateMetadata(try parse(std.json.Value, a, "{\"nested\":{}}")));
+    try std.testing.expectError(error.MemoryInputTooLarge, validateMetadata(try parse(std.json.Value, a, "{\"x\":\"" ++ @as([4096]u8, @splat(97)) ++ "\"}")));
 }

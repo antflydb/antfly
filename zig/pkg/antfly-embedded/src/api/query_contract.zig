@@ -6547,7 +6547,80 @@ fn toOpenApiGraphMetricStatusMap(
 
 // Borrow graph columns through serialization. Only one node's path/evidence
 // adapters are live at a time; the graph result outlives the response encoder.
+// Only relabel freshly allocated wire identities after all physical identity
+// comparisons and document lookups. Never rewrite arbitrary evidence or documents.
+const GraphNames = struct {
+    names: ?*const std.StringHashMapUnmanaged([]const u8) = null,
+
+    fn init(req: db_mod.types.SearchRequest) GraphNames {
+        return .{ .names = if (req.graph_table_read_authorizer) |auth| auth.response_names else null };
+    }
+    fn endpoint(self: GraphNames, value: anytype) void {
+        if (value.table) |name| value.table = self.names.?.get(name) orelse name;
+    }
+    fn path(self: GraphNames, nodes: []const indexes_openapi.GraphPathEndpoint, edges: []const indexes_openapi.GraphPathEdge) void {
+        for (@constCast(nodes)) |*item| self.endpoint(item);
+        for (@constCast(edges)) |*edge| {
+            self.endpoint(&edge.from);
+            self.endpoint(&edge.to);
+            if (edge.metadata) |*fields| self.translateMetadata(&fields.map);
+        }
+    }
+    fn translateMetadata(self: GraphNames, fields: anytype) void {
+        for ([_][]const u8{ "source_table", "target_table" }) |key| {
+            const value = fields.getPtr(key) orelse continue;
+            if (value.* == .string) value.string = self.names.?.get(value.string) orelse value.string;
+        }
+    }
+    fn node(self: GraphNames, item: *indexes_openapi.GraphResultNode) void {
+        if (self.names == null) return;
+        self.endpoint(item);
+        self.path(item.path orelse &.{}, item.path_edges orelse &.{});
+        const evidence = item.evidence orelse return;
+        const edges = evidence.map.get("path_edges") orelse return;
+        if (edges == .array) for (edges.array.items) |edge| {
+            if (edge != .object) continue;
+            const fields = edge.object.getPtr("metadata") orelse continue;
+            if (fields.* == .object) self.translateMetadata(&fields.object);
+        };
+    }
+    fn result(self: GraphNames, value: indexes_openapi.GraphResult) void {
+        if (self.names == null) return;
+        switch (value) {
+            .graph_nodes_result => |items| for (@constCast(items.nodes)) |*item| self.node(item),
+            .graph_paths_result => |items| for (items.paths) |item| self.path(item.path.nodes, item.path.edges),
+            .graph_bindings_result => |items| for (items.rows) |row| {
+                for (row.map.values()) |*binding| if (binding.*) |*item| self.endpoint(item);
+            },
+            .graph_aggregates_result => {},
+        }
+    }
+};
+
+test "api query contract relabels graph identities and reserved edge metadata only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var names: std.StringHashMapUnmanaged([]const u8) = .empty;
+    try names.put(a, "table:123", "entities");
+    var item = try std.json.parseFromSliceLeaky(indexes_openapi.GraphResultNode, a,
+        \\{"key":"e","depth":1,"table":"table:123","document":{"table":"table:123"},
+        \\"path":[{"key":"doc"},{"key":"e","table":"table:123"}],
+        \\"path_edges":[{"from":{"key":"doc"},"to":{"key":"e","table":"table:123"},"direction":"out","type":"mentions","weight":1,"metadata":{"target_table":"table:123"}}],
+        \\"evidence":{"path_edges":[{"metadata":{"target_table":"table:123"}}]}}
+    , .{});
+    const labels = GraphNames{ .names = &names };
+    labels.node(&item);
+    try std.testing.expectEqualStrings("entities", item.table.?);
+    try std.testing.expectEqualStrings("entities", item.path.?[1].table.?);
+    try std.testing.expectEqualStrings("entities", item.path_edges.?[0].to.table.?);
+    try std.testing.expectEqualStrings("entities", item.path_edges.?[0].metadata.?.map.get("target_table").?.string);
+    try std.testing.expectEqualStrings("entities", item.evidence.?.map.get("path_edges").?.array.items[0].object.get("metadata").?.object.get("target_table").?.string);
+    try std.testing.expectEqualStrings("table:123", item.document.?.map.get("table").?.string);
+}
+
 const BorrowedGraphNodes = struct {
+    names: GraphNames = .{},
     alloc: std.mem.Allocator,
     result: db_mod.types.GraphSearchResult,
     include_paths: bool,
@@ -6559,7 +6632,7 @@ const BorrowedGraphNodes = struct {
         try validateCanonicalGraphResultNode(node);
         try validateGraphNodeMetrics(node);
         if (self.include_paths and node.path == null) return error.InvalidRemoteResponse;
-        return .{
+        var item: indexes_openapi.GraphResultNode = .{
             .key = node.key,
             .table = node.table,
             .depth = @intCast(node.depth),
@@ -6570,6 +6643,8 @@ const BorrowedGraphNodes = struct {
             .metrics = null,
             .evidence = try graphNodeEvidenceObjectMap(a, node),
         };
+        self.names.node(&item);
+        return item;
     }
     pub fn jsonStringify(self: @This(), w: *std.json.Stringify) std.json.Stringify.Error!void {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
@@ -6639,11 +6714,12 @@ fn buildBorrowedGraphResults(alloc: std.mem.Allocator, backing: std.mem.Allocato
             if (graph.nodes.len > query.params.max_results or graph.nodes.len > public_limits.max_graph_result_items or graph.paths.len != 0) return error.InvalidRemoteResponse;
             const documents = try alloc.create(GraphDocumentLookup);
             documents.* = try GraphDocumentLookup.initBorrowed(alloc, graph.hits, query.include_documents, .{ .fields = query.fields, .include_all_fields = query.include_all_fields });
-            break :blk .{ .nodes = .{ .nodes = .{ .alloc = backing, .result = graph, .include_paths = query.params.include_paths, .documents = documents, .cancellation = req.cancellation, .failure = failure }, .metric_status = try toOpenApiGraphMetricStatusMap(alloc, graph.metric_status), .stats = .{ .returned_items = @intCast(graph.nodes.len), .truncated = graph.truncated } } };
+            break :blk .{ .nodes = .{ .nodes = .{ .names = .init(req), .alloc = backing, .result = graph, .include_paths = query.params.include_paths, .documents = documents, .cancellation = req.cancellation, .failure = failure }, .metric_status = try toOpenApiGraphMetricStatusMap(alloc, graph.metric_status), .stats = .{ .returned_items = @intCast(graph.nodes.len), .truncated = graph.truncated } } };
         } else .{ .converted = toOpenApiGraphQueryResult(alloc, query, meta, graph) catch |err| {
             if (graph_path_weight_diagnostic.isDomainError(err)) graph_path_weight_diagnostic.record(graph.name, query, err);
             return err;
         } };
+        if (value == .converted) GraphNames.init(req).result(value.converted);
         if (out.map.contains(graph.name)) return error.InvalidRemoteResponse;
         try out.map.put(alloc, graph.name, value);
     }
@@ -6687,6 +6763,7 @@ fn buildGraphQueryResults(
             }
             return err;
         };
+        GraphNames.init(req).result(converted);
         try out.map.put(alloc, graph_result.name, converted);
     }
     return out;
@@ -10506,6 +10583,47 @@ fn buildGraphQueries(
         }
     }
     return try items.toOwnedSlice(alloc);
+}
+
+fn unknownGraphField(comptime T: type, object: std.json.ObjectMap) ?[]const u8 {
+    for (object.keys()) |name| {
+        inline for (@typeInfo(T).@"struct".field_names) |field| {
+            if (std.mem.eql(u8, name, field)) break;
+        } else return name;
+    }
+    return null;
+}
+
+pub const GraphFieldError = struct {
+    parent: ?[]const u8 = null,
+    field: []const u8,
+    message: []const u8 = "Unknown graph query field",
+};
+
+/// Recover the offending member when generated union decoding fails before
+/// canonical parsing. Keep the accepted keys tied to the generated contract.
+pub fn graphFieldError(value: std.json.Value) ?GraphFieldError {
+    if (value != .object) return .{ .field = "", .message = "Expected a graph operation object" };
+    const op = value.object;
+    inline for (.{ "traverse", "match", "shortest_path", "k_shortest_paths" }, .{
+        indexes_openapi.GraphTraverseQuery,     indexes_openapi.GraphMatchQuery,
+        indexes_openapi.GraphShortestPathQuery, indexes_openapi.GraphKShortestPathsQuery,
+    }) |name, T| {
+        if (op.get(name)) |details| {
+            if (unknownGraphField(T, op)) |field| return .{ .field = field };
+            if (details != .object) return .{ .field = name, .message = "Expected a graph operation object" };
+            if (unknownGraphField(@FieldType(T, name), details.object)) |field|
+                return .{ .parent = name, .field = field };
+            if (comptime std.mem.eql(u8, name, "traverse")) {
+                if (details.object.contains("fields") and (details.object.get("fields").? != .null)) {
+                    const include = details.object.get("include_documents") orelse std.json.Value.null;
+                    if (include != .bool or !include.bool) return .{ .parent = name, .field = "fields", .message = "traverse.fields requires include_documents=true" };
+                }
+            }
+            return null;
+        }
+    }
+    return .{ .field = "", .message = "Expected traverse, match, shortest_path or k_shortest_paths" };
 }
 
 pub fn parseGraphQuery(

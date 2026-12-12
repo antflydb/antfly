@@ -19,6 +19,9 @@ if TYPE_CHECKING:
     from ..models.memory_record_page_items_item_assertion_evidence_item import (
         MemoryRecordPageItemsItemAssertionEvidenceItem,
     )
+    from ..models.memory_record_page_items_item_assertion_metadata_type_0 import (
+        MemoryRecordPageItemsItemAssertionMetadataType0,
+    )
     from ..models.memory_record_page_items_item_assertion_support_sets_item import (
         MemoryRecordPageItemsItemAssertionSupportSetsItem,
     )
@@ -37,6 +40,8 @@ class MemoryRecordPageItemsItemAssertion:
         value (str):
         statement (str):
         evidence (list[MemoryRecordPageItemsItemAssertionEvidenceItem]):
+        metadata (MemoryRecordPageItemsItemAssertionMetadataType0 | None | Unset): Application metadata. String, number
+            and boolean values only, up to 4096 encoded bytes per object.
         kind (MemoryRecordPageItemsItemAssertionKind | Unset):  Default:
             MemoryRecordPageItemsItemAssertionKind.SEMANTIC.
         scope (str | Unset):
@@ -72,6 +77,7 @@ class MemoryRecordPageItemsItemAssertion:
     value: str
     statement: str
     evidence: list[MemoryRecordPageItemsItemAssertionEvidenceItem]
+    metadata: MemoryRecordPageItemsItemAssertionMetadataType0 | None | Unset = UNSET
     kind: MemoryRecordPageItemsItemAssertionKind | Unset = MemoryRecordPageItemsItemAssertionKind.SEMANTIC
     scope: str | Unset = UNSET
     task: None | str | Unset = UNSET
@@ -101,6 +107,9 @@ class MemoryRecordPageItemsItemAssertion:
         from ..models.memory_record_page_items_item_assertion_embedding_model_type_0 import (
             MemoryRecordPageItemsItemAssertionEmbeddingModelType0,
         )
+        from ..models.memory_record_page_items_item_assertion_metadata_type_0 import (
+            MemoryRecordPageItemsItemAssertionMetadataType0,
+        )
 
         id = self.id
 
@@ -116,6 +125,14 @@ class MemoryRecordPageItemsItemAssertion:
         for evidence_item_data in self.evidence:
             evidence_item = evidence_item_data.to_dict()
             evidence.append(evidence_item)
+
+        metadata: dict[str, Any] | None | Unset
+        if isinstance(self.metadata, Unset):
+            metadata = UNSET
+        elif isinstance(self.metadata, MemoryRecordPageItemsItemAssertionMetadataType0):
+            metadata = self.metadata.to_dict()
+        else:
+            metadata = self.metadata
 
         kind: str | Unset = UNSET
         if not isinstance(self.kind, Unset):
@@ -237,6 +254,8 @@ class MemoryRecordPageItemsItemAssertion:
                 "evidence": evidence,
             }
         )
+        if metadata is not UNSET:
+            field_dict["metadata"] = metadata
         if kind is not UNSET:
             field_dict["kind"] = kind
         if scope is not UNSET:
@@ -292,6 +311,9 @@ class MemoryRecordPageItemsItemAssertion:
         from ..models.memory_record_page_items_item_assertion_evidence_item import (
             MemoryRecordPageItemsItemAssertionEvidenceItem,
         )
+        from ..models.memory_record_page_items_item_assertion_metadata_type_0 import (
+            MemoryRecordPageItemsItemAssertionMetadataType0,
+        )
         from ..models.memory_record_page_items_item_assertion_support_sets_item import (
             MemoryRecordPageItemsItemAssertionSupportSetsItem,
         )
@@ -313,6 +335,23 @@ class MemoryRecordPageItemsItemAssertion:
             evidence_item = MemoryRecordPageItemsItemAssertionEvidenceItem.from_dict(evidence_item_data)
 
             evidence.append(evidence_item)
+
+        def _parse_metadata(data: object) -> MemoryRecordPageItemsItemAssertionMetadataType0 | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                metadata_type_0 = MemoryRecordPageItemsItemAssertionMetadataType0.from_dict(data)
+
+                return metadata_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(MemoryRecordPageItemsItemAssertionMetadataType0 | None | Unset, data)
+
+        metadata = _parse_metadata(d.pop("metadata", UNSET))
 
         _kind = d.pop("kind", UNSET)
         kind: MemoryRecordPageItemsItemAssertionKind | Unset
@@ -471,6 +510,7 @@ class MemoryRecordPageItemsItemAssertion:
             value=value,
             statement=statement,
             evidence=evidence,
+            metadata=metadata,
             kind=kind,
             scope=scope,
             task=task,

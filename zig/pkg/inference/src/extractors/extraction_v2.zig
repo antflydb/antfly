@@ -25,7 +25,101 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const Object = std.json.ObjectMap;
 
-pub const FailureContext = struct { input_index: ?usize = null, stage: []const u8 = "request" };
+pub const FailureContext = struct {
+    input_index: ?usize = null,
+    stage: []const u8 = "request",
+    limit: ?Limit = null,
+    missing: @import("../models/gliner_boundary_qualification.zig").Features = .empty,
+    combination: bool = false,
+    pub const Limit = struct { name: []const u8, used: usize, allowed: usize, lower_bound: bool = false };
+};
+pub const FeatureDiagnostic = struct { feature: []const u8, pointer: ?[]const u8 };
+
+const FeatureErrors = struct {
+    a: Allocator,
+    err: anyerror,
+    failure: FailureContext,
+    items: std.ArrayList(FeatureDiagnostic) = .empty,
+
+    fn add(self: *@This(), name: []const u8, pointer: ?[]const u8) !void {
+        if (self.items.items.len < 64) try self.items.append(self.a, .{ .feature = name, .pointer = pointer });
+    }
+
+    // Traverse only schema containers. Examples, labels, text and arbitrary
+    // metadata are never included in diagnostics.
+    fn scan(self: *@This(), value: Value, path: []const u8, depth: usize) anyerror!void {
+        if (depth > 8 or self.items.items.len >= 64) return;
+        if (value == .array) {
+            for (value.array.items, 0..) |child, n| {
+                if (self.items.items.len >= 64) break;
+                try self.scan(child, try std.fmt.allocPrint(self.a, "{s}/{d}", .{ path, n }), depth + 1);
+            }
+            return;
+        }
+        if (value != .object) return;
+        const missing = self.failure.missing;
+        for (value.object.keys(), value.object.values()) |key, child| {
+            if (child == .null) continue;
+            const eq = std.mem.eql;
+            const text = if (child == .string) child.string else "";
+            const name: ?[]const u8 = blk: {
+                if (eq(u8, key, "type") or eq(u8, key, "dtype")) {
+                    if (self.err == error.UnsupportedEmbeddingDecisionKind and !eq(u8, text, "choice") and !eq(u8, text, "multi_choice")) break :blk "decision_kind";
+                    if (self.err == error.UnsupportedExtractionFieldType and !eq(u8, text, "str") and !eq(u8, text, "string") and !eq(u8, text, "list") and !eq(u8, text, "array")) break :blk "field_type";
+                }
+                if (eq(u8, key, "hypothesis_template") and (self.err == error.UnsupportedDecisionHypothesisTemplate or self.err == error.UnsupportedBoundaryHypothesisTemplate)) break :blk key;
+                if (missing.contains(.classification_context) and (eq(u8, key, "prompt") or eq(u8, key, "instruction") or eq(u8, key, "examples") or eq(u8, key, "hypothesis_template"))) break :blk "classification_context";
+                if (missing.contains(.classification_multi) and ((eq(u8, key, "mode") and eq(u8, text, "multi")) or (eq(u8, key, "multi_label") and child == .bool and child.bool))) break :blk "classification_multi";
+                if (eq(u8, key, "validators") and (missing.contains(.regex_validation) or self.err == error.UnsupportedExtractionValidator or self.err == error.RegexValidationUnavailable)) break :blk "regex_validation";
+                if (eq(u8, key, "overlap")) {
+                    inline for (.{ .overlap_allow, .overlap_nested, .overlap_longest, .overlap_flat }) |feature| {
+                        if (missing.contains(feature) and eq(u8, text, @tagName(feature)["overlap_".len..])) break :blk @tagName(feature);
+                    }
+                }
+                if (self.err == error.UnsupportedDecisionSchema or self.err == error.UnsupportedGlinerSpanV2Task) {
+                    if (eq(u8, key, "entities") or eq(u8, key, "structures") or eq(u8, key, "relations") or eq(u8, key, "joint_ie")) break :blk key;
+                }
+                if (self.err == error.UnsupportedExtractionFeature and (eq(u8, key, "reader") or eq(u8, key, "resolver"))) break :blk key;
+                break :blk null;
+            };
+            if (name) |feature| try self.add(feature, try std.fmt.allocPrint(self.a, "{s}/{s}", .{ path, key }));
+            for ([_][]const u8{ "inputs", "questions", "schema", "options", "entities", "structures", "fields", "classifications" }) |container| {
+                if (eq(u8, key, container)) try self.scan(child, try std.fmt.allocPrint(self.a, "{s}/{s}", .{ path, key }), depth + 1);
+            }
+        }
+    }
+};
+
+/// Called only for rejected requests, using the response's scratch arena.
+pub fn featureDiagnostics(a: Allocator, body: []const u8, err: anyerror, failure: FailureContext) ![]const FeatureDiagnostic {
+    var errors = FeatureErrors{ .a = a, .err = err, .failure = failure };
+    const root = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch |parse_err|
+        return if (parse_err == error.OutOfMemory) error.OutOfMemory else &.{};
+    try errors.scan(root, "", 0);
+    var iter = failure.missing.iterator();
+    while (iter.next()) |feature| {
+        for (errors.items.items) |entry| {
+            if (std.mem.eql(u8, entry.feature, @tagName(feature))) break;
+        } else try errors.add(@tagName(feature), null);
+    }
+    return errors.items.items;
+}
+
+test "extraction feature diagnostics identify options and schema paths without copying prompts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var failure: FailureContext = .{};
+    failure.missing.insert(.classification_context);
+    failure.missing.insert(.overlap_nested);
+    const items = try featureDiagnostics(arena.allocator(),
+        \\{"schema":{"classifications":[{"prompt":"private"}]},"inputs":[{"options":{"overlap":"nested"},"metadata":{"prompt":"ignore"}}]}
+    , error.UnsupportedGlinerBoundaryRuntime, failure);
+    try std.testing.expectEqual(2, items.len);
+    try std.testing.expectEqualStrings("classification_context", items[0].feature);
+    try std.testing.expectEqualStrings("/schema/classifications/0/prompt", items[0].pointer.?);
+    try std.testing.expectEqualStrings("/inputs/0/options/overlap", items[1].pointer.?);
+}
+
 pub const Limits = struct {
     max_request_bytes: usize = 16 * 1024 * 1024,
     max_json_depth: usize = 64,
