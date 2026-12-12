@@ -4666,6 +4666,11 @@ change journals across the three destination voters, and scanned their
 table files for plaintext row markers. After removing the recovery key
 and archive and cold-restarting all data voters, the drill verified
 ranked full-text search or relational index reads on every endpoint.
+Stripped package `510de5eb1b67` passed both cases after stopping all
+three catalog voters and all three data voters at the same time. The
+restart recovered the same table identity and three ranges. Direct
+group-local reads recovered the imported rows and a post-import write
+from every data voter before public index and search verification.
 [Packaged migration drill](e2e/antfly/test_backup_restore.py)
 
 #### Recovering an encrypted QuePaxa table into Raft

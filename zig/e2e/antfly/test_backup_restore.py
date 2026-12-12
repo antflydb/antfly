@@ -28,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
@@ -2004,38 +2005,50 @@ class ThreeByThreeBackupCluster:
         self, *, metadata: bool, index: int, startup_timeout_s: float = 30.0
     ) -> None:
         """Reopen one killed process from its existing Raft/owner directories."""
-        procs = self.metadata_procs if metadata else self.data_procs
-        assert 0 <= index < len(procs)
-        assert procs[index].poll() is not None, "restart requires a stopped node"
-        if metadata:
-            command = self._metadata_command(index + 1, recover=True)
-            ports = self._metadata_listener_ports(index)
-            log = self.metadata_log_files[index]
-            url, path = self.metadata_admin_urls[index], self.metadata_ready_path
-        else:
-            command = self._data_command(index)
-            ports = self._data_listener_ports(index)
-            log = self.data_log_files[index]
-            url, path = self.data_api_urls[index], "/status"
-        for port in ports:
-            self.port_reservations.reserve_requested(port)
-        procs[index] = self.port_reservations.handoff_to(
-            ports,
-            lambda: subprocess.Popen(
-                debuggable_command(command),
-                env=self.process_env,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                cwd=REPO_ROOT,
-            ),
+        self.restart_crashed_nodes(
+            metadata=metadata, indices=(index,), startup_timeout_s=startup_timeout_s
         )
-        assert wait_for_server(
-            url,
-            path=path,
-            timeout=startup_timeout_s,
-            allow_unauthorized=not metadata and self.data_status_requires_auth,
-            processes=[(f"restarted node {index}", procs[index])],
-        ), self.debug_logs()
+
+    def restart_crashed_nodes(
+        self, *, metadata: bool, indices: Iterable[int], startup_timeout_s: float = 30.0
+    ) -> None:
+        """Launch the requested recovery quorum before waiting for readiness."""
+        procs = self.metadata_procs if metadata else self.data_procs
+        probes = []
+        for index in indices:
+            assert 0 <= index < len(procs)
+            assert procs[index].poll() is not None, "restart requires a stopped node"
+            if metadata:
+                command = self._metadata_command(index + 1, recover=True)
+                ports = self._metadata_listener_ports(index)
+                log = self.metadata_log_files[index]
+                url, path = self.metadata_admin_urls[index], self.metadata_ready_path
+            else:
+                command = self._data_command(index)
+                ports = self._data_listener_ports(index)
+                log = self.data_log_files[index]
+                url, path = self.data_api_urls[index], "/status"
+            for port in ports:
+                self.port_reservations.reserve_requested(port)
+            procs[index] = self.port_reservations.handoff_to(
+                ports,
+                lambda: subprocess.Popen(
+                    debuggable_command(command),
+                    env=self.process_env,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    cwd=REPO_ROOT,
+                ),
+            )
+            probes.append((index, url, path))
+        for index, url, path in probes:
+            assert wait_for_server(
+                url,
+                path=path,
+                timeout=startup_timeout_s,
+                allow_unauthorized=not metadata and self.data_status_requires_auth,
+                processes=[(f"restarted node {index}", procs[index])],
+            ), self.debug_logs()
 
     def debug_logs(self) -> str:
         try:
@@ -3243,7 +3256,11 @@ def test_three_by_three_automatically_admits_online_document_merge(
 
     for index in range(len(cluster.data_procs)):
         cluster.restart_crashed_node(metadata=False, index=index)
-    table_id, groups = merged
+    _assert_group_local_rows(cluster, merged, documents)
+
+
+def _assert_group_local_rows(cluster, topology, documents):
+    table_id, groups = topology
     snapshot = cluster.last_metadata_snapshots[0]
     assert snapshot is not None
     (physical_name,) = [
@@ -5327,6 +5344,9 @@ def _cross_backend_table_recovery(
 
     table = "migration_fixture"
     encrypted_export = backup_format == "encrypted-portable"
+    plaintext_migration = (
+        source_backend == target_backend == "quepaxa" and not source_encrypted
+    )
     shard_count = 3 if encrypted_export else 1
     keys = ("0:first", "8:middle", "z:last") if encrypted_export else ("retained",)
     documents = {
@@ -5373,7 +5393,7 @@ def _cross_backend_table_recovery(
                 (path / "directory.key").is_file() == source_encrypted
                 for path in source_primaries
             )
-            if source_backend == target_backend and not source_encrypted:
+            if plaintext_migration:
                 markers = [row["body"].encode() for row in documents.values()]
                 assert any(
                     any(marker in data for marker in markers)
@@ -5535,7 +5555,7 @@ def _cross_backend_table_recovery(
             )
 
             stopping = target.data_procs.copy()
-            if volume_offline is not None:
+            if volume_offline is not None or plaintext_migration:
                 stopping.extend(target.metadata_procs)
             for proc in stopping:
                 proc.kill()
@@ -5594,8 +5614,12 @@ def _cross_backend_table_recovery(
                 for index in range(3):
                     target.restart_crashed_node(metadata=True, index=index)
 
-            for index in range(3):
-                target.restart_crashed_node(metadata=False, index=index)
+            if plaintext_migration:
+                target.restart_crashed_nodes(metadata=True, indices=range(3))
+                target.restart_crashed_nodes(metadata=False, indices=range(3))
+            else:
+                for index in range(3):
+                    target.restart_crashed_node(metadata=False, index=index)
             assert (
                 wait_until(
                     lambda: target.fully_replicated_topology(
@@ -5605,6 +5629,11 @@ def _cross_backend_table_recovery(
                 )
                 == topology
             ), target.debug_logs()
+
+            if plaintext_migration:
+                _assert_group_local_rows(
+                    target, topology, {**documents, "new": later_document}
+                )
 
             def read_row(base, key, body):
                 if storage_mode == "document":
