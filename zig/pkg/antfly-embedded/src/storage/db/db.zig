@@ -163592,3 +163592,79 @@ test "cached field observation yields to an active storage writer" {
         return error.ExpectedStorageReadTemporarilyUnavailable;
     } else |err| try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, err);
 }
+
+test "frozen passage RaBitQ rebuild compares scoped top 100" {
+    const root = platform.env.getenv("ANTFLY_BENCH_RABITQ_INPUT") orelse return error.SkipZigTest;
+    const a = std.heap.smp_allocator;
+    const io = std.testing.io;
+    var input = try std.Io.Dir.cwd().openDir(io, root, .{});
+    defer input.close(io);
+    const Query = struct { ordinal: usize, vector: [768]f32, eligible: []u64, oracle: [100]u64 };
+    const Manifest = struct { members: [][2]u64, queries: []Query };
+    const raw = try input.readFileAlloc(io, "fixture.json", a, .limited(128 << 20));
+    defer a.free(raw);
+    const parsed = try std.json.parseFromSlice(Manifest, a, raw, .{});
+    defer parsed.deinit();
+    const plan = parsed.value;
+    if (plan.queries.len != 8 or plan.members.len < 100) return error.InvalidFixture;
+    const payload = try input.readFileAlloc(io, "unique.f32", a, .limited(1 << 30));
+    defer a.free(payload);
+    if (builtin.cpu.arch.endian() != .little or payload.len % 3072 != 0) return error.InvalidFixture;
+    const items = try a.alloc(hbc_mod.BatchInsertItem, plan.members.len);
+    defer a.free(items);
+    for (plan.members, items, 0..) |row, *item, i| {
+        const off: usize = @intCast(row[1]);
+        if (off % 3072 != 0 or off >= payload.len or (i != 0 and row[0] <= plan.members[i - 1][0])) return error.InvalidFixture;
+        item.* = .{ .vector_id = row[0], .metadata = "", .vector = std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(payload[off..][0..3072]))) };
+    }
+    const policy = @import("query/search_exec.zig");
+    const effort = policy.resolvedSearchEffort(null);
+    var control: [8][100]u64 = undefined;
+    var changed: usize = 0;
+    for ([_]u8{ 1, 4 }) |bits| {
+        var tmp = try @import("../../common/test_directory.zig").TestDirectory.init("passage-rabitq");
+        defer tmp.cleanup();
+        const start = platform_time.monotonicNs();
+        var idx = try hbc_mod.HBCIndex.open(a, tmp.path().ptr, .{
+            .dims = 768,
+            .metric = .cosine,
+            .branching_factor = 168,
+            .leaf_size = 168,
+            .epsilon = 7,
+            .use_quantization = true,
+            .quantization_bits = bits,
+            .quantization_refine = .near_cutoff,
+            .use_random_ortho_trans = bits > 1,
+            .rerank_policy = .boundary,
+        });
+        defer idx.close();
+        try idx.bulkBuildWithMetadata(items);
+        const width = policy.resolveSearchWidth(100, effort, idx.stats());
+        std.debug.print("rabitq_build bits={d} rows={d} width={d} ns={d}\n", .{ bits, items.len, width, platform_time.monotonicNs() - start });
+        for (plan.queries, 0..) |*q, i| {
+            if (q.eligible.len < 100) return error.InvalidFixture;
+            for (q.eligible[1..], 0..) |id, j| if (id <= q.eligible[j]) return error.InvalidFixture;
+            const then = platform_time.monotonicNs();
+            var res = try idx.searchProfiledRequest(.{ .query = &q.vector, .filter_ids = q.eligible, .k = 100, .exact_result_scores = true, .load_metadata = false, .search_width = width, .search_effort = effort, .epsilon = policy.resolveSearchEpsilon(effort), .rerank_factor = policy.resolveRerankFactor(effort) });
+            defer res.results.deinit();
+            const elapsed = platform_time.monotonicNs() - then;
+            const hits = res.results.getHits();
+            if (hits.len != 100) return error.MissingHits;
+            var overlap: usize = 0;
+            var ordered: usize = 0;
+            var same: usize = 0;
+            for (hits, 0..) |h, j| {
+                const id = h.vector_id;
+                if (std.mem.indexOfScalar(u64, q.eligible, id) == null) return error.WrongScope;
+                for (hits[0..j]) |prev| if (prev.vector_id == id) return error.DuplicateHit;
+                if (bits == 1) control[i][j] = id;
+                same += @intFromBool(control[i][j] == id);
+                overlap += @intFromBool(std.mem.indexOfScalar(u64, &q.oracle, id) != null);
+                ordered += @intFromBool(q.oracle[j] == id);
+            }
+            changed += 100 - same;
+            std.debug.print("rabitq_query bits={d} ordinal={d} eligible={d} scored={d} refined={d} reranked={d} overlap={d} ordered={d} same_as_control={d} ns={d}\n", .{ bits, q.ordinal, q.eligible.len, res.profile.approx_vectors_scored, res.profile.ex_refined_vectors, res.profile.reranked_vectors, overlap, ordered, same, elapsed });
+        }
+    }
+    if (changed != 0) return error.OrderedRankingChanged;
+}

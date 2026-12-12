@@ -1766,3 +1766,35 @@ Generate the fixture on the timed Linux filesystem with `python3 scripts/bench/p
 Run the standalone `retained_payload.zig` binary at 300 read IOPS. For each of `broad` and `sparse`, use widths eight and one and arm order shared, packed, packed, shared. Pass `FIXTURE/shared-SHAPE.json native` or `FIXTURE/packed-SHAPE.json posting`, followed by `--opening-arrivals` for width eight or `0` for width one. Write stdout and stderr to `RECEIPTS/SHAPE-WIDTH-TRIAL-ARM.log` using zero-based trial numbers. Score all waves with `python3 scripts/bench/passage_packed_comparison.py RECEIPTS FIXTURE FIXTURE/packed.f32 --device MAJOR:MINOR`. The scorer verifies 144 cold/warm query observations against the original per-member file.
 
 On local Linux at 300 read IOPS, both broad eight-caller shared-address controls issued 2,987 physical reads for 21,426,176 bytes and finished in 9.908–9.909 s. Packed trials issued 2,964 and 2,965 reads for 18,182,144 bytes and finished in 9.804 and 9.811 s. The slowest shared callers took 7.470 and 7.477 s; the packed callers took 7.474 and 7.374 s. The packed layout passed the read-count and wave-time gates but missed the strict slowest-caller gate. Both sparse eight-caller arms issued eight reads. The single broad caller issued 521 shared or 520 packed reads. All 144 ordered observations matched the independent oracle and all warm waves issued zero reads. This uniformly scattered synthetic layout reduced bytes by 15% but read operations by less than 1%. The retained layout preserves actual input order and requires its own measurement.
+
+### Check RaBitQ precision before timing a new generation
+
+Build a fresh HBC tree for each precision. Reopening an existing tree retains
+its persisted bit width. Keep inputs private and use the same frozen source
+membership, original float32 payloads and scheduled query vectors for both.
+
+```sh
+umask 077
+mkdir "$fixture"
+cp "$packed" "$fixture/unique.f32"
+python3 scripts/bench/passage_rabitq.py "$manifest" "$questions" "$members" \
+  "$member_docs" "$documents" "$fixture/unique.f32" "$fixture/fixture.json"
+(cd zig && zig build install-passage-rabitq-bench -Doptimize=ReleaseFast)
+ANTFLY_BENCH_RABITQ_INPUT="$fixture" zig/zig-out/bin/passage-rabitq-bench
+```
+
+Use the array of eight frozen requests, source questions, posting member
+offset JSON, member-to-document TSV and source JSONL directory in that order.
+The generator checks every source vector and reconstructs each tenant filter.
+It computes an exhaustive float64 cosine top 100 over the eligible float32
+vectors, breaking ties by member ID.
+
+This diagnostic bulk-builds two temporary HBC trees in sorted member order
+with the balanced DB search policy, exact result scores, boundary reranking
+and near-cutoff refinement. Four bits also enables rotation as in the DB.
+Compare build time, scored, refined and exact counts, exhaustive overlap and
+position matches. Any returned ID outside scope or change in ordered IDs
+between arms fails the comparison. Identical approximate results can still
+miss exhaustive neighbors. This sequential search isolates candidate selection.
+It cannot establish device reads, projection correctness or scheduled latency.
+Require those separately with the retained DB fixture before changing defaults.
