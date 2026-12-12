@@ -1143,7 +1143,8 @@ fn AdapterFor(comptime Group: type) type {
             try planner.requestMerge(normalized);
             const desired = try planner.listDesiredMergeTransitions(a);
             defer planner.freeMergeTransitions(a, desired);
-            const queued = desired[0];
+            var queued = desired[0];
+            try @import("relational_topology_admission.zig").prepare(a, &queued.table_contract, admin_view.stores);
             try queued.table_contract.validateForMerge(queued.allow_doc_identity_reassignment);
             _ = try transition_commit.apply(session, session.request, .{ .upsert_merge_transition = queued });
             const stored = (try store.getMergeTransition(a, session.metadata_group_id, transition)) orelse

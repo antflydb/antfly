@@ -553,20 +553,21 @@ reconfiguration histories, snapshot compaction and rolling-upgrade
 qualification, model checking across later agreement rounds, disk
 exhaustion across deployment targets, power loss, and deployment-scale
 performance under failover.
-Staged SQL schema rewrites such as column rename still require QuePaxa
-qualification. The Raft process baseline recovers the published rewrite
-and its original job after cold metadata and data restarts. QuePaxa data
-shards can read a rewrite donor's schema history and generation handoff
-summary through the signed shard work route. The process test checks
-that the donor refuses reads without a quorum and that a replacement
-worker recovers the same proof after a cold restart. The metadata quorum
-checks the requested donor action against the exact rewrite scope, current
-restore worker, donor placement, and durable phase, including the import
-checkpoint. The staged workflow still needs to use that authority for
-ordered donor mutations and route through the signed donor API. The mixed
-deployment with QuePaxa metadata and Raft data also needs hidden rewrite
-shard placement.
-[Schema lifecycle tests](../../e2e/antfly/test_system_catalog.py)
+
+Both backends publish a staged column rename and recover its original job and
+replacement shard after cold metadata and data restarts. The shared
+six-shard test recovers from coordinator loss and a dropped publication reply.
+It checks that an acknowledged concurrent update is retained and that the
+replacement shards rebuild generated values and enforce uniqueness, foreign
+keys, and cascading deletes. QuePaxa orders donor mutations through the signed shard
+work route. The data shard checks the committed assignment, and the metadata
+quorum checks the requested action against the exact rewrite scope, current
+restore worker, donor placement, and durable phase. The donor refuses reads
+without a quorum and a replacement worker recovers the same proof after a cold
+restart. Hidden rewrite shard placement in a mixed deployment with QuePaxa
+metadata and Raft data still requires qualification.
+[Schema lifecycle tests](../../e2e/antfly/test_system_catalog.py) ·
+[Dependency cohort recovery tests](../../e2e/antfly/test_relational_integrity_recovery.py)
 
 Changing an existing deployment between replication modes is outside
 this release qualification.
