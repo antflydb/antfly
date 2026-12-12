@@ -128,13 +128,8 @@ test("a graph index is traversed from a sample and read as a graph and as tables
   await expect(nodes).toContainText("Snow melt and flow");
   await expect(content(page).getByRole("table", { name: "Edges" }).getByRole("row")).toHaveCount(3);
 
-  // The address holds the request and the view. Opening it fills the form in
-  // and sends nothing until the person runs the query.
+  // The address holds the request and the view, and opening it runs the query again.
   await page.reload();
-  await expect(content(page).getByLabel("Start key")).toHaveValue("paper-a");
-  await page.waitForTimeout(400);
-  expect(api.asked).toHaveLength(1);
-  await content(page).getByRole("button", { name: "Run query" }).click();
   await expect(content(page).getByRole("table", { name: "Nodes" })).toBeVisible();
   expect(api.asked).toHaveLength(2);
   expect(api.errors).toEqual([]);
@@ -143,7 +138,6 @@ test("a graph index is traversed from a sample and read as a graph and as tables
 test("running a graph again keeps the pan and zoom the person chose", async ({ page }) => {
   const api = await install(page);
   await page.goto("/tables/papers/graph-index?index=citations&start=paper-a");
-  await content(page).getByRole("button", { name: "Run query" }).click();
   const viewport = content(page).locator(".react-flow__viewport");
   await expect(content(page).locator(".react-flow__node")).toHaveCount(3);
   // The first graph is fitted to the frame once.
@@ -185,7 +179,6 @@ test("Graph index fits a phone in every view", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   for (const view of ["", "&view=table", "&view=raw"]) {
     await page.goto(`/tables/papers/graph-index?index=citations&start=paper-a${view}`);
-    await content(page).getByRole("button", { name: "Run query" }).click();
     await expect(content(page).getByRole("radio", { name: "Raw" })).toBeVisible();
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth - document.documentElement.clientWidth

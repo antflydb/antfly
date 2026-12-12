@@ -159,7 +159,8 @@ function BesideDemo() {
       }))}
       reset={{ label: "Reset request", onSelect: reset }}
       // The page runs once the person types, loads a sample or moves the size.
-      // Opening the page runs nothing, whatever the form holds.
+      // It sends the text a person entered to a chunker, so it declares no
+      // `onlyReadsServer`, and opening the page runs nothing.
       run={{
         on: "typing",
         request,

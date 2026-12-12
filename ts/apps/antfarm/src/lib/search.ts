@@ -759,6 +759,49 @@ export function withLiveIndexes(form: SearchForm, indexes: IndexStatus[]): Searc
 
 // Requests.
 
+/**
+ * The parts of a request that only read the table's own documents and
+ * indexes. A semantic or hybrid search embeds its query with the embedder its
+ * index is configured with.
+ */
+const READ_ONLY_PARTS = new Set([
+  "table",
+  "full_text_search",
+  "full_text_index",
+  "semantic_search",
+  "indexes",
+  "filter_prefix",
+  "filter_query",
+  "exclusion_query",
+  "aggregations",
+  "fields",
+  "hierarchy",
+  "highlight",
+  "limit",
+  "offset",
+  "order_by",
+  "search_effort",
+  "search_after",
+  "search_before",
+  "distance_under",
+  "distance_over",
+  "count",
+  "profile",
+  "timeout_ms",
+]);
+
+/**
+ * True when a request only reads the server's own tables and indexes, so it
+ * may run when the page opens from a link, a reload or the history. A request
+ * with any other part, such as a generator, an answer step, a reranker, an
+ * evaluation or a model or connection of its own, waits for the person.
+ */
+export function searchOnlyReadsServer(request: SearchRequest): boolean {
+  return Object.entries(request).every(
+    ([part, value]) => value === undefined || READ_ONLY_PARTS.has(part)
+  );
+}
+
 /** The key the result of one request is kept under in the query cache. */
 export function searchQueryKey(apiUrl: string, table: string, request: string) {
   return [...tableQueryKey(apiUrl, table), "search", request] as const;

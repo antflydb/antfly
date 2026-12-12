@@ -1286,6 +1286,42 @@ describe("WorkbenchPage that runs without the button", () => {
     expect(line).toHaveTextContent("Running.");
   });
 
+  it("runs the request it opens with when the request only reads the server", () => {
+    vi.useFakeTimers();
+    const onChange = vi.fn();
+    render(
+      page({ run: { on: "change", request: "size=200", onlyReadsServer: true }, onRun: onChange })
+    );
+    expect(onChange).toHaveBeenCalledTimes(1);
+    cleanup();
+
+    const onTyping = vi.fn();
+    const { rerender } = render(
+      page({ run: { on: "typing", request: "q=ant", onlyReadsServer: true }, onRun: onTyping })
+    );
+    expect(onTyping).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(500));
+    expect(onTyping).toHaveBeenCalledTimes(1);
+    // A change the page makes by itself runs it too, as a change of the request.
+    rerender(
+      page({ run: { on: "typing", request: "q=ants", onlyReadsServer: true }, onRun: onTyping })
+    );
+    act(() => vi.advanceTimersByTime(500));
+    expect(onTyping).toHaveBeenCalledTimes(2);
+  });
+
+  it("waits for the person when the request stops being one that only reads", () => {
+    vi.useFakeTimers();
+    const onRun = vi.fn();
+    const { rerender } = render(
+      page({ run: { on: "change", request: "a", onlyReadsServer: true }, onRun })
+    );
+    expect(onRun).toHaveBeenCalledTimes(1);
+    rerender(page({ run: { on: "change", request: "a&generator=1" }, onRun }));
+    act(() => vi.advanceTimersByTime(1000));
+    expect(onRun).toHaveBeenCalledTimes(1);
+  });
+
   it("never runs the request it opens with, from a link, a reload or the history", () => {
     vi.useFakeTimers();
     const onRun = vi.fn();

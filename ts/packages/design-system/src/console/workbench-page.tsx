@@ -1021,9 +1021,19 @@ export interface WorkbenchRun {
   /**
    * The request the form holds now, as text. A workbench that runs without
    * the button runs when this changes and nothing is needed, once the person
-   * has changed something on the page. The request it opens with is not run.
+   * has changed something on the page. The request it opens with is not run,
+   * unless `onlyReadsServer` is set.
    */
   request?: string;
+  /**
+   * True when the request only reads the server's own tables and indexes: it
+   * sends nothing a person entered to a model, a generator or an inference
+   * connection, names no model or connection of its own, and changes
+   * nothing. A workbench that runs without the button then also runs the
+   * request it opens with, from a link, a reload or the history. Left out,
+   * it waits until the person has changed something on the page.
+   */
+  onlyReadsServer?: boolean;
   /** True while the request runs. The button then reads "Cancel request". */
   running?: boolean;
   /**
@@ -1293,11 +1303,13 @@ export function WorkbenchPage({
   // A workbench that runs without the button runs when its request changes
   // and nothing is needed: at once for a field, after a pause for typing. It
   // runs only once the person has changed something on the page in this
-  // visit. The request it opens with, from a link, a reload or the history,
-  // is never sent by opening the page.
+  // visit, so the request it opens with, from a link, a reload or the
+  // history, is not sent by opening the page. A request that only reads the
+  // server's own tables and indexes runs as soon as the page opens.
   const automatic = on !== "button" && !replaced && !needs && !run.unavailableReason;
   const request = run.request;
-  const ran = useRef<string | undefined>(request);
+  const onlyReads = run.onlyReadsServer === true;
+  const ran = useRef<string | undefined>(onlyReads ? undefined : request);
   const changed = useRef(false);
   const [changes, setChanges] = useState(0);
   const personChanged = () => {
@@ -1317,7 +1329,8 @@ export function WorkbenchPage({
   }, [on]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: a first change by the person is a reason to look again
   useEffect(() => {
-    if (!automatic || !changed.current || request === undefined || ran.current === request) return;
+    if (!automatic || request === undefined || ran.current === request) return;
+    if (!changed.current && !onlyReads) return;
     const start = () => {
       ran.current = request;
       shortcut.current.onRun();
@@ -1328,7 +1341,7 @@ export function WorkbenchPage({
     }
     const timer = setTimeout(start, TYPING_PAUSE_MS);
     return () => clearTimeout(timer);
-  }, [automatic, on, request, changes]);
+  }, [automatic, on, request, changes, onlyReads]);
 
   // A double click on the run button starts one run and does not stop it:
   // the second click of a double click (its `detail` counts the clicks) is

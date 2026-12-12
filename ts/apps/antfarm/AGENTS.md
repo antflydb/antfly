@@ -70,6 +70,11 @@ is in `ANTFARM.md`; workspace conventions are in `ts/AGENTS.md`.
   workbench that runs a model at the inference address: `src/lib/explorers.ts`,
   `src/hooks/use-explorers.ts`, `src/pages/explorers/`, with `useAddressForm` for a form
   that follows the request in the address and sends it only when the person runs it.
+  A request that only reads the server's own tables and indexes runs when its address is
+  opened, as Search, Time series and Graph index do; a page that runs without the button
+  says so with `run.onlyReadsServer`. Anything that reaches a model, a generator or an
+  inference connection waits for the person, and so does a search that has a part other
+  than those `searchOnlyReadsServer` in `src/lib/search.ts` allows.
 - A request goes through `@antfly/sdk`, or through `apiRequest` in
   `src/lib/api-request.ts` where the SDK has no method (secrets) or its method throws a
   refusal without its HTTP status (users). A refusal carries its HTTP status. A request a

@@ -187,9 +187,11 @@ test("a search is filled in, run, read in every view and exported", async ({ pag
   // Changing the view asks the server nothing.
   expect(api.searches).toHaveLength(1);
 
-  // The page loaded again fills the request in from the address, and sends
-  // nothing until the person runs it.
+  // The page loaded again shows the request and its result from the address.
   await page.reload();
+  await expect(content(page).getByRole("group", { name: "Response" })).toContainText(
+    '"successful"'
+  );
   await expect(content(page).getByLabel("Query", { exact: true })).toHaveValue("river");
   await expect(
     content(page).getByRole("group", { name: "Must match" }).getByLabel("Text")
@@ -197,12 +199,6 @@ test("a search is filled in, run, read in every view and exported", async ({ pag
   await expect(
     content(page).getByRole("list", { name: "Aggregations" }).getByLabel("Name")
   ).toHaveValue("by_category");
-  await page.waitForTimeout(400);
-  expect(api.searches).toHaveLength(1);
-  await content(page).getByRole("button", { name: "Run search" }).click();
-  await expect(content(page).getByRole("group", { name: "Response" })).toContainText(
-    '"successful"'
-  );
   expect(api.searches).toHaveLength(2);
   expect(api.searches[1]).toEqual(api.searches[0]);
   expect(api.errors).toEqual([]);
@@ -211,10 +207,6 @@ test("a search is filled in, run, read in every view and exported", async ({ pag
 test("a request is edited as JSON and taken back into the form", async ({ page }) => {
   const api = await install(page);
   await page.goto("/tables/docs/search?q=river&limit=2");
-  await expect(content(page).getByLabel("Query", { exact: true })).toHaveValue("river");
-  await page.waitForTimeout(400);
-  expect(api.searches).toEqual([]);
-  await content(page).getByRole("button", { name: "Run search" }).click();
   await expect(results(page).getByRole("listitem")).toHaveCount(2);
   await content(page).getByRole("switch", { name: "Edit as JSON" }).click();
   const editor = content(page).getByLabel("Search request as JSON");
@@ -252,7 +244,6 @@ test("an older address that holds a request's JSON is opened, ignored and taken 
 test("a search with no results, a refused search and a canceled search", async ({ page }) => {
   const api = await install(page);
   await page.goto("/tables/docs/search?q=nothing");
-  await content(page).getByRole("button", { name: "Run search" }).click();
   await expect(content(page).getByText("No documents match this search.")).toBeVisible();
 
   api.state.refuse = true;
@@ -347,7 +338,6 @@ test("Search fits a phone", async ({ page }) => {
       JSON.stringify({ by_category: { type: "terms", field: "category", size: 10 } })
     )}`
   );
-  await content(page).getByRole("button", { name: "Run search" }).click();
   await expect(results(page).getByRole("listitem")).toHaveCount(3);
   const overflow = () =>
     page.evaluate(
@@ -398,21 +388,11 @@ test("a search component follows the form, is tried and copied as code", async (
   );
   await content(page).getByRole("radio", { name: "Code" }).click();
 
-  // The page loaded again fills the form in from the address, and builds
-  // nothing until the person changes something.
-  const asked = api.componentQueries.length;
   await page.reload();
-  await expect(content(page).getByLabel("Search fields", { exact: true })).toHaveValue("title");
-  await expect(content(page).getByLabel("Facet title")).toHaveValue("Category");
-  await page.waitForTimeout(600);
-  await expect(content(page).getByRole("group", { name: "React code" })).toHaveCount(0);
-  expect(api.componentQueries).toHaveLength(asked);
-  await content(page).getByLabel("Facet title").fill("Categories");
-  await expect(content(page).getByRole("group", { name: "React code" })).toContainText(
-    'placeholder={"Filter Categories..."}'
-  );
   await expect(content(page).getByRole("group", { name: "React code" })).toContainText(
     'fields={["title"]}'
   );
+  await expect(content(page).getByLabel("Search fields", { exact: true })).toHaveValue("title");
+  await expect(content(page).getByLabel("Facet title")).toHaveValue("Category");
   expect(api.errors).toEqual([]);
 });
