@@ -73,6 +73,7 @@ from .artifact_seed_source import ArtifactSeedSource
 from .artifact_sources_capability_state import ArtifactSourcesCapabilityState
 from .artifact_view import ArtifactView
 from .audio_chunk_options import AudioChunkOptions
+from .audio_diarization_options import AudioDiarizationOptions
 from .audio_read_options import AudioReadOptions
 from .auth_subject import AuthSubject
 from .auth_subject_kind import AuthSubjectKind
@@ -161,7 +162,6 @@ from .chunk_coordinates import ChunkCoordinates
 from .chunk_coordinates_kind import ChunkCoordinatesKind
 from .chunk_coordinates_picture_basis import ChunkCoordinatesPictureBasis
 from .chunk_descriptor import ChunkDescriptor
-from .chunk_diarization_config import ChunkDiarizationConfig
 from .chunk_embedding_context import ChunkEmbeddingContext
 from .chunk_embedding_error import ChunkEmbeddingError
 from .chunk_embedding_event import ChunkEmbeddingEvent
@@ -182,7 +182,6 @@ from .chunk_output_coverage import ChunkOutputCoverage
 from .chunk_output_label import ChunkOutputLabel
 from .chunk_output_result import ChunkOutputResult
 from .chunk_output_result_kind import ChunkOutputResultKind
-from .chunk_output_result_speaker_scope import ChunkOutputResultSpeakerScope
 from .chunk_output_result_status import ChunkOutputResultStatus
 from .chunk_output_target import ChunkOutputTarget
 from .chunk_output_target_kind import ChunkOutputTargetKind
@@ -381,6 +380,7 @@ from .derived_coverage_observation_incomplete_reason import DerivedCoverageObser
 from .derived_coverage_policy import DerivedCoveragePolicy
 from .derived_coverage_status import DerivedCoverageStatus
 from .derived_coverage_status_policy import DerivedCoverageStatusPolicy
+from .diarization_config import DiarizationConfig
 from .disjunction_query import DisjunctionQuery
 from .distance_metric import DistanceMetric
 from .distance_range import DistanceRange
@@ -2828,6 +2828,7 @@ from .transaction_stage_write_request import TransactionStageWriteRequest
 from .transaction_stage_write_request_document import TransactionStageWriteRequestDocument
 from .transaction_status_response import TransactionStatusResponse
 from .transaction_write_error import TransactionWriteError
+from .transcriber_diarization_config import TranscriberDiarizationConfig
 from .transcriber_enrichment_config import TranscriberEnrichmentConfig
 from .transcript_span_seed import TranscriptSpanSeed
 from .transform import Transform
@@ -2956,6 +2957,7 @@ __all__ = (
     "ArtifactSourcesCapabilityState",
     "ArtifactView",
     "AudioChunkOptions",
+    "AudioDiarizationOptions",
     "AudioReadOptions",
     "AuthSubject",
     "AuthSubjectKind",
@@ -3044,7 +3046,6 @@ __all__ = (
     "ChunkCoordinatesKind",
     "ChunkCoordinatesPictureBasis",
     "ChunkDescriptor",
-    "ChunkDiarizationConfig",
     "ChunkEmbeddingContext",
     "ChunkEmbeddingError",
     "ChunkEmbeddingEvent",
@@ -3068,7 +3069,6 @@ __all__ = (
     "ChunkOutputLabel",
     "ChunkOutputResult",
     "ChunkOutputResultKind",
-    "ChunkOutputResultSpeakerScope",
     "ChunkOutputResultStatus",
     "ChunkOutputs",
     "ChunkOutputTarget",
@@ -3264,6 +3264,7 @@ __all__ = (
     "DerivedCoveragePolicy",
     "DerivedCoverageStatus",
     "DerivedCoverageStatusPolicy",
+    "DiarizationConfig",
     "DisjunctionQuery",
     "DistanceMetric",
     "DistanceRange",
@@ -5481,6 +5482,7 @@ __all__ = (
     "TransactionStageWriteRequestDocument",
     "TransactionStatusResponse",
     "TransactionWriteError",
+    "TranscriberDiarizationConfig",
     "TranscriberEnrichmentConfig",
     "TranscriptSpanSeed",
     "Transform",

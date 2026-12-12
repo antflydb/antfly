@@ -29,6 +29,25 @@ function whisperReason(config) {
   if (config.d_model % config.encoder_attention_heads || config.d_model % config.decoder_attention_heads)
     return 'Unsupported Whisper config.json: d_model must be divisible by both attention head counts.';
 }
+function parakeetReason(config) {
+  const encoder = config.encoder_config;
+  if (!encoder || typeof encoder !== 'object' || Array.isArray(encoder))
+    return 'Parakeet requires a nested encoder_config in config.json.';
+  if (encoder.hidden_act !== undefined && !['silu', 'swish'].includes(encoder.hidden_act))
+    return 'Parakeet requires SiLU encoder activation.';
+  const hidden = encoder.hidden_size ?? 1024, heads = encoder.num_attention_heads ?? 8;
+  if (!Number.isSafeInteger(hidden) || hidden <= 0 || !Number.isSafeInteger(heads) || heads <= 0 || hidden % heads)
+    return 'Parakeet hidden_size must be divisible by a positive attention head count.';
+  if (encoder.num_key_value_heads !== undefined && encoder.num_key_value_heads !== heads)
+    return 'Grouped-query Parakeet attention is unsupported.';
+  if (config.model_type === 'parakeet_tdt') {
+    if (config.hidden_act !== undefined && config.hidden_act !== 'relu')
+      return 'Parakeet TDT requires ReLU joint activation.';
+    if (!Array.isArray(config.durations) || !config.durations.length || config.durations.length > 8 ||
+        config.durations.some(n => !Number.isSafeInteger(n) || n < 0 || n > 0xffffffff))
+      return 'Parakeet TDT requires one to eight unsigned frame durations.';
+  }
+}
 const adapters = [
   {
     id: 'glide', family: () => 'glide', architecture: 'modernbert',
@@ -68,6 +87,12 @@ const adapters = [
     matches: c => c.model_type === 'whisper',
     tasks: ['transcribe'], capabilities: ['transcription'], kinds: [],
     unavailable: whisperReason,
+  },
+  {
+    id: 'parakeet', family: () => 'parakeet', architecture: 'parakeet',
+    matches: c => ['parakeet_ctc', 'parakeet_tdt'].includes(c.model_type),
+    tasks: ['transcribe'], capabilities: ['transcription'], kinds: [],
+    unavailable: parakeetReason,
   },
   {
     id: 'embedding_similarity', family: () => 'embedding', architecture: 'embedding',
@@ -113,15 +138,18 @@ export function resolveAdapter(config, encoderConfig = config, manifest) {
   };
 }
 export async function inspectModel(input, precision, signal) {
-  const { normalizeFiles, readJson, readModelManifest, inspectWhisperBundle } = await import('./extraction-bundle.js');
+  const { normalizeFiles, readJson, readModelManifest, inspectWhisperBundle, inspectParakeetBundle } = await import('./extraction-bundle.js');
   const files = normalizeFiles(input);
   const upstreamLaya = !files.has('config.json') && files.has('rl_agent_config.json');
   let config = await readJson(files, upstreamLaya ? 'encoder/config.json' : 'config.json');
   if (upstreamLaya) config = { ...config, laya: await readJson(files, 'rl_agent_config.json') };
   if (files.has('decision_config.json')) config = { ...config, glideDecision: await readJson(files, 'decision_config.json') };
-  if (config.model_type === 'whisper') {
+  if (config.model_type === 'whisper' || ['parakeet_ctc', 'parakeet_tdt'].includes(config.model_type)) {
     const descriptor = resolveAdapter(config, config, await readModelManifest(files));
-    if (descriptor.availability.available) await inspectWhisperBundle(files, config, precision, signal, descriptor);
+    if (descriptor.availability.available) {
+      const inspect = config.model_type === 'whisper' ? inspectWhisperBundle : inspectParakeetBundle;
+      await inspect(files, config, precision, signal, descriptor);
+    }
     return descriptor;
   }
   const manifest = await readModelManifest(files);

@@ -505,20 +505,21 @@ fn metalConvGeneralHasResidentShape(query: CapabilityQuery) bool {
     if (attrs.transposed) return false;
     if (@as(usize, attrs.num_spatial) > attrs.dilations.len) return false;
     for (0..attrs.num_spatial) |axis| {
-        if (attrs.dilations[axis] != 1 or attrs.output_padding[axis] != 0) return false;
+        if (attrs.output_padding[axis] != 0) return false;
     }
 
     const input_shape = nodeInputShape(query, 0) orelse return false;
     const weight_shape = nodeInputShape(query, 1) orelse return false;
     if (input_shape.dtype != .f32 or weight_shape.dtype != .f32 or query.graph.node(query.node_id).output_shape.dtype != .f32) return false;
-    // Dilated kernels are expanded by the host interpreter only.
-    if (attrs.hasDilation()) return false;
-    if (attrs.num_spatial == 1 and attrs.groups == 1 and input_shape.rank() == 3 and weight_shape.rank() == 3 and attrs.padding[0][0] == attrs.padding[0][1]) {
-        if ((positiveShapeDim(input_shape, 1) orelse return false) != (positiveShapeDim(weight_shape, 1) orelse return false)) return false;
-        return conv1dOutputMatches(query.graph.node(query.node_id).output_shape, input_shape, weight_shape, attrs.strides[0], attrs.padding[0][0], null);
+    // Dilated kernels run on the Metal direct convolution kernels directly
+    // (see native_convolution.Direct); the host interpreter remains the
+    // correctness reference, not the only implementation.
+    const groups = std.math.cast(usize, attrs.groups) orelse return false;
+    if (attrs.num_spatial == 1 and input_shape.rank() == 3 and weight_shape.rank() == 3 and attrs.padding[0][0] == attrs.padding[0][1]) {
+        return conv1dOutputMatches(query.graph.node(query.node_id).output_shape, input_shape, weight_shape, attrs.strides[0], attrs.padding[0][0], attrs.dilations[0], groups, null);
     }
     if (attrs.num_spatial == 2 and input_shape.rank() == 4 and weight_shape.rank() == 4 and attrs.padding[0][0] == attrs.padding[0][1] and attrs.padding[1][0] == attrs.padding[1][1]) {
-        return conv2dOutputMatches(query.graph.node(query.node_id).output_shape, input_shape, weight_shape, attrs.strides[0], attrs.strides[1], attrs.padding[0][0], attrs.padding[1][0], std.math.cast(usize, attrs.groups) orelse return false);
+        return conv2dOutputMatches(query.graph.node(query.node_id).output_shape, input_shape, weight_shape, attrs.strides[0], attrs.strides[1], attrs.padding[0][0], attrs.padding[1][0], attrs.dilations[0], attrs.dilations[1], groups);
     }
     return false;
 }
@@ -538,7 +539,7 @@ fn metalFusedConv1dHasResidentShape(query: CapabilityQuery) bool {
     if ((positiveShapeDim(weight_shape, 1) orelse return false) != attrs.in_channels) return false;
     if ((positiveShapeDim(weight_shape, 2) orelse return false) != attrs.kernel_size) return false;
     if ((positiveShapeDim(bias_shape, 0) orelse return false) != attrs.out_channels) return false;
-    return conv1dOutputMatches(query.graph.node(query.node_id).output_shape, input_shape, weight_shape, @intCast(attrs.stride), @intCast(attrs.padding), attrs.out_channels);
+    return conv1dOutputMatches(query.graph.node(query.node_id).output_shape, input_shape, weight_shape, @intCast(attrs.stride), @intCast(attrs.padding), 1, 1, attrs.out_channels);
 }
 
 fn metalFusedConv2dHasResidentShape(query: CapabilityQuery) bool {
@@ -556,7 +557,7 @@ fn metalFusedConv2dHasResidentShape(query: CapabilityQuery) bool {
     if ((positiveShapeDim(weight_shape, 2) orelse return false) != attrs.kernel_h) return false;
     if ((positiveShapeDim(weight_shape, 3) orelse return false) != attrs.kernel_w) return false;
     if ((positiveShapeDim(bias_shape, 0) orelse return false) != attrs.out_channels) return false;
-    return conv2dOutputMatches(query.graph.node(query.node_id).output_shape, input_shape, weight_shape, @intCast(attrs.stride_h), @intCast(attrs.stride_w), @intCast(attrs.padding_h), @intCast(attrs.padding_w), attrs.groups);
+    return conv2dOutputMatches(query.graph.node(query.node_id).output_shape, input_shape, weight_shape, @intCast(attrs.stride_h), @intCast(attrs.stride_w), @intCast(attrs.padding_h), @intCast(attrs.padding_w), 1, 1, attrs.groups);
 }
 
 fn metalArgmaxHasResidentShape(query: CapabilityQuery) bool {
@@ -871,17 +872,24 @@ fn conv1dOutputMatches(
     weight_shape: ml.graph.Shape,
     stride_i64: i64,
     padding_i64: i64,
+    dilation_i64: i64,
+    groups: usize,
     out_channels_override: ?usize,
 ) bool {
-    if (output_shape.rank() != 3 or stride_i64 <= 0 or padding_i64 < 0) return false;
+    if (output_shape.rank() != 3 or stride_i64 <= 0 or padding_i64 < 0 or dilation_i64 <= 0 or groups == 0) return false;
     const batch = positiveShapeDim(input_shape, 0) orelse return false;
+    const in_channels = positiveShapeDim(input_shape, 1) orelse return false;
     const time_steps = positiveShapeDim(input_shape, 2) orelse return false;
     const out_channels = out_channels_override orelse (positiveShapeDim(weight_shape, 0) orelse return false);
+    const weight_in_channels = positiveShapeDim(weight_shape, 1) orelse return false;
     const kernel_size = positiveShapeDim(weight_shape, 2) orelse return false;
+    if (in_channels % groups != 0 or out_channels % groups != 0 or weight_in_channels != in_channels / groups) return false;
     const stride: usize = @intCast(stride_i64);
     const padding: usize = @intCast(padding_i64);
-    if (time_steps + 2 * padding < kernel_size) return false;
-    const out_time = (time_steps + 2 * padding - kernel_size) / stride + 1;
+    const dilation: usize = @intCast(dilation_i64);
+    const effective_kernel = (kernel_size - 1) * dilation + 1;
+    if (time_steps + 2 * padding < effective_kernel) return false;
+    const out_time = (time_steps + 2 * padding - effective_kernel) / stride + 1;
     return out_time > 0 and
         output_shape.dim(0) == @as(i64, @intCast(batch)) and
         output_shape.dim(1) == @as(i64, @intCast(out_channels)) and
@@ -896,9 +904,12 @@ fn conv2dOutputMatches(
     stride_w_i64: i64,
     padding_h_i64: i64,
     padding_w_i64: i64,
+    dilation_h_i64: i64,
+    dilation_w_i64: i64,
     groups: usize,
 ) bool {
-    if (output_shape.rank() != 4 or stride_h_i64 <= 0 or stride_w_i64 <= 0 or padding_h_i64 < 0 or padding_w_i64 < 0 or groups == 0) return false;
+    if (output_shape.rank() != 4 or stride_h_i64 <= 0 or stride_w_i64 <= 0 or padding_h_i64 < 0 or padding_w_i64 < 0 or
+        dilation_h_i64 <= 0 or dilation_w_i64 <= 0 or groups == 0) return false;
     const batch = positiveShapeDim(input_shape, 0) orelse return false;
     const in_channels = positiveShapeDim(input_shape, 1) orelse return false;
     const height = positiveShapeDim(input_shape, 2) orelse return false;
@@ -912,9 +923,13 @@ fn conv2dOutputMatches(
     const stride_w: usize = @intCast(stride_w_i64);
     const padding_h: usize = @intCast(padding_h_i64);
     const padding_w: usize = @intCast(padding_w_i64);
-    if (height + 2 * padding_h < kernel_h or width + 2 * padding_w < kernel_w) return false;
-    const out_h = (height + 2 * padding_h - kernel_h) / stride_h + 1;
-    const out_w = (width + 2 * padding_w - kernel_w) / stride_w + 1;
+    const dilation_h: usize = @intCast(dilation_h_i64);
+    const dilation_w: usize = @intCast(dilation_w_i64);
+    const effective_kh = (kernel_h - 1) * dilation_h + 1;
+    const effective_kw = (kernel_w - 1) * dilation_w + 1;
+    if (height + 2 * padding_h < effective_kh or width + 2 * padding_w < effective_kw) return false;
+    const out_h = (height + 2 * padding_h - effective_kh) / stride_h + 1;
+    const out_w = (width + 2 * padding_w - effective_kw) / stride_w + 1;
     return out_h > 0 and out_w > 0 and
         output_shape.dim(0) == @as(i64, @intCast(batch)) and
         output_shape.dim(1) == @as(i64, @intCast(out_channels)) and
@@ -1311,6 +1326,67 @@ test "metal rejects ConvTranspose instead of executing ordinary convolution" {
         .tensor_descs = seeds,
     });
     try std.testing.expect(!decision.can_execute);
+}
+
+test "metal capability check accepts dilated conv_general nodes" {
+    const allocator = std.testing.allocator;
+    var graph = Graph.init(allocator);
+    defer graph.deinit();
+    var builder = Builder.init(&graph);
+
+    // 1-D, dilation 2, groups 1: effective kernel = 2*(3-1)+1 = 5,
+    // out_time = (9-5)/1+1 = 5.
+    const input1 = try builder.parameter("input1", Shape.init(.f32, &.{ 1, 1, 9 }));
+    const weight1 = try builder.parameter("weight1", Shape.init(.f32, &.{ 1, 1, 3 }));
+    const dilated1 = try graph.addNode(.{
+        .op = .{ .conv_general = .{
+            .strides = .{ 1, 1, 1, 1 },
+            .padding = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } },
+            .dilations = .{ 2, 1, 1, 1 },
+            .num_spatial = 1,
+            .groups = 1,
+        } },
+        .output_shape = Shape.init(.f32, &.{ 1, 1, 5 }),
+        .inputs = .{ input1, weight1, null_node, null_node },
+        .num_inputs = 2,
+    });
+
+    // 2-D, dilation 2x2, groups 2 (grouped/depthwise-style): effective
+    // kernel = 5x5, out = (9-5)/1+1 = 5.
+    const input2 = try builder.parameter("input2", Shape.init(.f32, &.{ 1, 4, 9, 9 }));
+    const weight2 = try builder.parameter("weight2", Shape.init(.f32, &.{ 4, 2, 3, 3 }));
+    const dilated2 = try graph.addNode(.{
+        .op = .{ .conv_general = .{
+            .strides = .{ 1, 1, 1, 1 },
+            .padding = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } },
+            .dilations = .{ 2, 2, 1, 1 },
+            .num_spatial = 2,
+            .groups = 2,
+        } },
+        .output_shape = Shape.init(.f32, &.{ 1, 4, 5, 5 }),
+        .inputs = .{ input2, weight2, null_node, null_node },
+        .num_inputs = 2,
+    });
+
+    const seeds = try partition.allocTensorDescriptorSeeds(allocator, &graph);
+    defer allocator.free(seeds);
+    try partition.seedAllParameterResidency(seeds, &graph, .metal, 0);
+
+    const decision1 = decideMetalEagerGraph(.{
+        .graph = &graph,
+        .node_id = dilated1,
+        .op = graph.node(dilated1).op,
+        .tensor_descs = seeds,
+    });
+    try std.testing.expect(decision1.can_execute);
+
+    const decision2 = decideMetalEagerGraph(.{
+        .graph = &graph,
+        .node_id = dilated2,
+        .op = graph.node(dilated2).op,
+        .tensor_descs = seeds,
+    });
+    try std.testing.expect(decision2.can_execute);
 }
 
 test "metal planner keeps clipclap l2 normalize tail resident" {

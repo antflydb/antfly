@@ -93,9 +93,6 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_native_projection_owner;
     _ = @import("antfly_local_sources").storage_db_runtime_restart_owner;
     _ = @import("antfly_local_sources").storage_db_cleanup_job_owner;
-    _ = @import("antfly_local_sources").storage_backend_scan;
-    _ = @import("antfly_local_sources").storage_db_core;
-    _ = @import("antfly_local_sources").storage_sim_fixture;
     _ = @import("antfly_local_sources").storage_db_query_predicate;
     _ = @import("antfly_local_sources").storage_db_query_visibility;
 
@@ -720,6 +717,7 @@ test {
     _ = @import("antfly_local_sources").storage_row_heap_scope;
     _ = @import("antfly_local_sources").storage_transaction_decision_owner;
     _ = @import("antfly_local_sources").storage_db_enrichment_media_output;
+    _ = @import("antfly_local_sources").storage_db_enrichment_speaker_times;
 }
 
 test {

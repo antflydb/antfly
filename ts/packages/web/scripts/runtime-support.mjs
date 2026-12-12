@@ -51,5 +51,7 @@ export async function verifyWasm(path, expectedAbi) {
     throw new Error(`Extraction WASM ABI mismatch: ${path}`);
   if (instance.exports.whisper_abi_version?.() !== 3)
     throw new Error(`Whisper WASM ABI mismatch: ${path}`);
+  if (instance.exports.parakeet_abi_version?.() !== 2)
+    throw new Error(`Parakeet WASM ABI mismatch: ${path}`);
   return bytes;
 }

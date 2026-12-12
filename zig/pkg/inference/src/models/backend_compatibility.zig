@@ -483,6 +483,14 @@ pub fn compatibilitySummaryForBackend(
 
 fn compatibilitySummaryForBackendWithControl(allocator: std.mem.Allocator, model_dir: []const u8, man: *const manifest_mod.ModelManifest, backend: backends.BackendType, control: InferenceExecutionControl) !?CompatibilitySummary {
     try control.check();
+    if (man.native_arch_hint == .nemotron3_diarization) {
+        const diarizer = @import("../execution/nemotron3_diarization_session.zig");
+        const supported = diarizer.supportsBackend(backend);
+        return if (supported and diarizer.checkpointPath(man) != null)
+            .{ .level = .compatible, .code = .compatible, .message = "Nemotron 3 Diarization checkpoint route" }
+        else
+            .{ .level = .incompatible, .code = if (supported) .artifact_unreadable else .unsupported_backend, .message = "Diarization requires a supported backend and a single GGUF or safetensors checkpoint" };
+    }
     if (man.native_arch_hint == .parakeet) {
         const supported = @import("../execution/parakeet_session.zig").supportsBackend(backend);
         const artifact = man.nativeWeightArtifactKind();
@@ -1299,4 +1307,16 @@ pub fn ggufInspectionSupportsBackend(report: GgufInspectionReport, backend: Back
         .metal => metalGgufIncompatibleTensorType(report) == null,
         .native, .cuda, .wasm, .pjrt => true,
     };
+}
+
+test "diarization compatibility follows the session checkpoint route" {
+    const a = std.testing.allocator;
+    var man = manifest_mod.ModelManifest{ .allocator = a, .native_arch_hint = .nemotron3_diarization, .gguf_path = "model.gguf" };
+    try std.testing.expect((try compatibilitySummaryForBackend(a, ".", &man, .native)).?.level == .compatible);
+    try std.testing.expect((try compatibilitySummaryForBackend(a, ".", &man, .pjrt)).?.level == .incompatible);
+    man.gguf_path = null;
+    man.safetensors_index_path = "model.safetensors.index.json";
+    try std.testing.expect((try compatibilitySummaryForBackend(a, ".", &man, .native)).?.level == .incompatible);
+    man.safetensors_path = "model.safetensors";
+    try std.testing.expect((try compatibilitySummaryForBackend(a, ".", &man, .native)).?.level == .compatible);
 }

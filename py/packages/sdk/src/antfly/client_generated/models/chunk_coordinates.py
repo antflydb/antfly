@@ -19,8 +19,10 @@ class ChunkCoordinates:
 
     Attributes:
         kind (ChunkCoordinatesKind):
-        speaker_index (int | Unset): Source-scoped speaker of a chunk made with audio_speaker_turns; omitted for
-            unassigned intervals.
+        speaker (str | Unset): The one source-scoped speaker heard in a chunk made with audio_speaker_turns; omitted
+            when nobody or several people spoke.
+        speakers (list[str] | Unset): Every speaker heard in a chunk made with audio_speaker_turns, ordered by speaking
+            time.
         start_byte (int | Unset):
         end_byte (int | Unset):
         page (int | Unset):
@@ -49,7 +51,8 @@ class ChunkCoordinates:
     """
 
     kind: ChunkCoordinatesKind
-    speaker_index: int | Unset = UNSET
+    speaker: str | Unset = UNSET
+    speakers: list[str] | Unset = UNSET
     start_byte: int | Unset = UNSET
     end_byte: int | Unset = UNSET
     page: int | Unset = UNSET
@@ -75,7 +78,11 @@ class ChunkCoordinates:
     def to_dict(self) -> dict[str, Any]:
         kind = self.kind.value
 
-        speaker_index = self.speaker_index
+        speaker = self.speaker
+
+        speakers: list[str] | Unset = UNSET
+        if not isinstance(self.speakers, Unset):
+            speakers = self.speakers
 
         start_byte = self.start_byte
 
@@ -132,8 +139,10 @@ class ChunkCoordinates:
                 "kind": kind,
             }
         )
-        if speaker_index is not UNSET:
-            field_dict["speaker_index"] = speaker_index
+        if speaker is not UNSET:
+            field_dict["speaker"] = speaker
+        if speakers is not UNSET:
+            field_dict["speakers"] = speakers
         if start_byte is not UNSET:
             field_dict["start_byte"] = start_byte
         if end_byte is not UNSET:
@@ -182,7 +191,9 @@ class ChunkCoordinates:
         d = dict(src_dict)
         kind = ChunkCoordinatesKind(d.pop("kind"))
 
-        speaker_index = d.pop("speaker_index", UNSET)
+        speaker = d.pop("speaker", UNSET)
+
+        speakers = cast(list[str], d.pop("speakers", UNSET))
 
         start_byte = d.pop("start_byte", UNSET)
 
@@ -231,7 +242,8 @@ class ChunkCoordinates:
 
         chunk_coordinates = cls(
             kind=kind,
-            speaker_index=speaker_index,
+            speaker=speaker,
+            speakers=speakers,
             start_byte=start_byte,
             end_byte=end_byte,
             page=page,

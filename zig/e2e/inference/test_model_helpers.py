@@ -1073,7 +1073,7 @@ def test_diarization_missing_dependency_pulls_speaker_model(monkeypatch):
     payload = {
         "model": "openai/whisper-tiny",
         "audio": "AAAA",
-        "audio_options": {"diarization": True},
+        "audio_options": {"diarization": {}},
     }
     assert models.maybe_pull_missing_model("/ai/v1/read", payload, response)
     assert pulled == [models.SPEAKER_MODEL]

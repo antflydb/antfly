@@ -65175,7 +65175,14 @@ fn generatedTextSpansAlloc(alloc: Allocator, object: std.json.ObjectMap, text: [
                 words = words[0..word_count];
             }
         }
-        inputs[count] = .{ .text = segment_text, .start_ms = @intFromFloat(start_ms), .end_ms = @intFromFloat(end_ms), .words = words };
+        inputs[count] = .{
+            .text = segment_text,
+            .start_ms = @intFromFloat(start_ms),
+            .end_ms = @intFromFloat(end_ms),
+            .words = words,
+            .speaker = generatedTextJsonStringField(item.object, "speaker"),
+            .speakers = try generatedTextJsonStringArrayFieldAlloc(scratch, item.object, "speakers"),
+        };
         count += 1;
     }
     return try document_extraction_mod.transcriptSpansFromSegmentsAlloc(alloc, text, inputs[0..count]);
@@ -65184,6 +65191,20 @@ fn generatedTextSpansAlloc(alloc: Allocator, object: std.json.ObjectMap, text: [
 fn generatedTextJsonStringField(object: std.json.ObjectMap, field: []const u8) ?[]const u8 {
     const value = object.get(field) orelse return null;
     return if (value == .string) value.string else null;
+}
+
+/// Every speaker label of a `speakers` array field, for overlapping speech.
+fn generatedTextJsonStringArrayFieldAlloc(alloc: Allocator, object: std.json.ObjectMap, field: []const u8) ![]const []const u8 {
+    const value = object.get(field) orelse return &.{};
+    if (value != .array or value.array.items.len == 0) return &.{};
+    const out = try alloc.alloc([]const u8, value.array.items.len);
+    var count: usize = 0;
+    for (value.array.items) |item| {
+        if (item != .string) continue;
+        out[count] = item.string;
+        count += 1;
+    }
+    return out[0..count];
 }
 
 fn generatedTextJsonFloatField(object: std.json.ObjectMap, field: []const u8) ?f64 {
@@ -103299,7 +103320,7 @@ test "db document extraction keeps diarized speakers through reopen" {
             .kind = .asset,
             .field = "url",
             .content_type = "application/json",
-            .producer_json = "{\"type\":\"document_extraction\",\"config\":{\"source\":{\"filename_field\":\"filename\",\"content_type_field\":\"mime_type\"},\"transcription\":{\"transcriber\":{\"provider\":\"antfly\",\"model\":\"test-transcriber\",\"diarization\":true}}}}",
+            .producer_json = "{\"type\":\"document_extraction\",\"config\":{\"source\":{\"filename_field\":\"filename\",\"content_type_field\":\"mime_type\"},\"transcription\":{\"transcriber\":{\"provider\":\"antfly\",\"model\":\"test-transcriber\",\"diarization\":{}}}}}",
         });
         try db.addEnrichment(.{
             .name = "document_chunks_v1",
@@ -113924,7 +113945,7 @@ test "db artifact seeds accept extracted units with pages, transcripts and unit-
         try std.testing.expect(blocks[0].object.get("reading_order") == null);
         const spans = units[1].object.get("spans").?.array.items;
         try std.testing.expectEqual(@as(usize, 2), spans.len);
-        try std.testing.expectEqual(@as(i64, 1), spans[1].object.get("speaker").?.integer);
+        try std.testing.expectEqualStrings("SPEAKER_01", spans[1].object.get("speaker").?.string);
         const chunks = parsed.value.object.get("_chunks").?.object.get("passages").?.array.items;
         try std.testing.expectEqual(@as(usize, 4), chunks.len);
         var speakers: usize = 0;
@@ -160905,10 +160926,10 @@ test "prepared owner schema permits a durable vector write and rejects stale pub
         const write = @import("../write.zig");
         var fence = Publication{ .db = &db, .change_catalog = false };
         const gate = types.RepairActivationCheck{ .ptr = &fence, .is_current_owner = Publication.enter };
-        const first = try write.reconcileStorageKernelOwnerDbStaged(a, &db, "docs", initial, "", null, false, null, null, .{}, null, gate);
+        const first = try write.reconcileStorageKernelOwnerDbControlled(a, &db, "docs", initial, "", null, false, null, null, .{}, null, .{ .activation_check = gate }, true);
         try std.testing.expectEqual(.complete, first.state);
         fence.change_catalog = true;
-        const stale = try write.reconcileStorageKernelOwnerDbStaged(a, &db, "docs", initial, "", null, false, null, null, .{}, null, gate);
+        const stale = try write.reconcileStorageKernelOwnerDbControlled(a, &db, "docs", initial, "", null, false, null, null, .{}, null, .{ .activation_check = gate }, true);
         try std.testing.expectEqual(.busy, stale.state);
         try std.testing.expectEqual(@as(usize, 2), fence.calls);
         try std.testing.expectEqual(@as(u32, 2), db.core.schema.?.version);
