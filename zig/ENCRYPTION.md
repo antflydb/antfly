@@ -5912,6 +5912,10 @@ Colony's operator already resolves backup and restore storage through
 named server connections and selects each PVC's StorageClass. Wire the
 encryption policy into those existing reconciliation paths. Persist the
 Antfly restore job identity and the verified archive identity in status.
+Retain the captured directory owner for every protected shard alongside
+the immutable archive identity in the trusted recovery catalog. The
+operator supplies those bindings when verifying the retained native
+primary with its mounted recovery keyring.
 Use the provisioned volume and snapshot identities to check the effective
 KMS policy. A StorageClass change for an existing cluster requires
 replacement storage and a verified recovery.
@@ -5959,9 +5963,14 @@ authenticated all three shard trees and reported zero documents on
 that package. Inspection now opens the captured primary's document
 namespace and visits records directly, preserving the portable export
 admission rules for coordinated sources. Preflight verified the released
-physical and logical fixtures and counted the three documents in the
-retained multi-shard Raft archive. A native primary that requires a
-separate key produces an incomplete inspection report. The recovery drill
+physical and logical fixtures. The stripped macOS arm64 package
+`62b4280e8663` counted all three documents in the retained multi-shard
+Raft archive, passed native and portable recovery, and verified that an
+UNLOGGED export carries only the table definition.
+A managed native primary can also be
+inspected by supplying its recovery keyring and the expected directory
+owner for each protected shard. Missing keys or owner bindings produce
+an incomplete report. The recovery drill
 verified the expected rows on every replacement data voter after cold restart. The stripped macOS arm64 ReleaseFast
 CLI `15677ad39407` also passed the native Raft recovery, QuePaxa
 relational data-key rotation, and pgcrypto interoperability drills.

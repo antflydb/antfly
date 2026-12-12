@@ -90,12 +90,41 @@ the staging directory for leftover files. The inspector validates each shard
 tree and visits the primary records directly, including records in coordinated
 Raft checkpoints. This scan produces an inspection report and does not create a
 portable backup. Legacy logical shard images are decoded in a private directory
-on the staging volume. A separately protected native
-primary returns an incomplete report with `native_checkpoint_key_required`.
-The archive keyring authenticates the enclosing AFE stream. The inspector
+on the staging volume. The archive keyring authenticates the enclosing AFE stream. The inspector
 reports the authenticated inner source and companion identities. A missing keyring argument produces
 an incomplete report with `backup_key_required`. Damaged authenticated data
 or a wrong key produces `encrypted_input_invalid`.
+
+### Inspect managed native primaries
+
+Native checkpoints with a managed directory key require the primary recovery
+keyring and the expected directory owner for each protected shard. The archive
+keyring opens the surrounding AFE stream independently.
+
+```sh
+antfly backup inspect --input snapshot.afe --keyring /run/keys/backup.json \
+  --native-primary-keyring /run/keys/table-primary.json \
+  --native-primary-owners /run/recovery/native-primary-owners.json \
+  --staging-dir /secure/work
+```
+
+Supply the owner bindings from a trusted recovery catalog or the source
+deployment's recorded owner assignments. Each `group_id` identifies the
+original backup shard. Use the owner of the captured primary, which can vary
+between voters of a group.
+
+```json
+{"version":1,"shards":[{"group_id":9,"owner":"recorded-owner-for-shard-9"}]}
+```
+
+An incomplete report carries `native_checkpoint_key_required` if a protected
+shard needs its keyring or owner binding, `native_checkpoint_key_unavailable`
+if the provider cannot load the referenced key, or
+`native_checkpoint_key_invalid` if the expected owner or key cannot
+authenticate the checkpoint. The inspector rejects owner bindings that refer
+to absent or plaintext shards. It counts primary documents and relational
+rows in the inventory. Retained secondary indexes and artifacts still need
+restore verification before the recovered table serves traffic.
 
 ### Verify a retained encrypted archive
 

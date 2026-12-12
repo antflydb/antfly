@@ -207,6 +207,13 @@ pub const InspectContext = extern struct {
 };
 extern fn antfly_backup_preflight(context: *const InspectContext) callconv(.c) c_int;
 extern fn antfly_backup_preflight_archive(context: *const InspectContext, archive_keyring: [*]const u8, len: usize) callconv(.c) c_int;
+pub const InspectNativeKeys = extern struct {
+    keyring_ptr: [*]const u8,
+    keyring_len: usize,
+    owners_ptr: [*]const u8,
+    owners_len: usize,
+};
+extern fn antfly_backup_preflight_native(context: *const InspectContext, archive_keyring: ?[*]const u8, archive_len: usize, keys: *const InspectNativeKeys) callconv(.c) c_int;
 extern fn antfly_backup_preflight_free(ptr: [*]u8, len: usize) callconv(.c) void;
 
 pub fn inspectInputJsonAlloc(allocator: std.mem.Allocator, input: []const u8, destination: ?[]const u8, max_input_bytes: u64, max_expanded_bytes: u64) ![]u8 {
@@ -214,11 +221,30 @@ pub fn inspectInputJsonAlloc(allocator: std.mem.Allocator, input: []const u8, de
 }
 
 pub fn inspectInputWithKeysJsonAlloc(allocator: std.mem.Allocator, input: []const u8, destination: ?[]const u8, max_input_bytes: u64, max_expanded_bytes: u64, file_keyring: ?[]const u8, staging_dir: ?[]const u8) ![]u8 {
-    return inspectInputWithArchiveKeysJsonAlloc(allocator, input, destination, max_input_bytes, max_expanded_bytes, file_keyring, staging_dir, null);
+    return inspectInputWithOptionsJsonAlloc(allocator, input, destination, .{ .max_input_bytes = max_input_bytes, .max_expanded_bytes = max_expanded_bytes, .file_keyring = file_keyring, .staging_dir = staging_dir });
 }
 
-pub fn inspectInputWithArchiveKeysJsonAlloc(allocator: std.mem.Allocator, input: []const u8, destination: ?[]const u8, max_input_bytes: u64, max_expanded_bytes: u64, file_keyring: ?[]const u8, staging_dir: ?[]const u8, archive_keyring: ?[]const u8) ![]u8 {
-    if (comptime use_direct_implementation) return @import("backup_inspection.zig").inspectInputJsonAlloc(allocator, input, destination, .{ .max_input_bytes = max_input_bytes, .max_expanded_bytes = max_expanded_bytes, .file_keyring = file_keyring, .staging_dir = staging_dir, .archive_keyring = archive_keyring });
+pub const InspectionOptions = struct {
+    max_input_bytes: u64,
+    max_expanded_bytes: u64,
+    file_keyring: ?[]const u8 = null,
+    staging_dir: ?[]const u8 = null,
+    archive_keyring: ?[]const u8 = null,
+    native_primary_keys: ?struct { keyring: []const u8, owners_json: []const u8 } = null,
+};
+
+pub fn inspectInputWithOptionsJsonAlloc(allocator: std.mem.Allocator, input: []const u8, destination: ?[]const u8, options: InspectionOptions) ![]u8 {
+    if (comptime use_direct_implementation) return @import("backup_inspection.zig").inspectInputJsonAlloc(allocator, input, destination, .{
+        .max_input_bytes = options.max_input_bytes,
+        .max_expanded_bytes = options.max_expanded_bytes,
+        .file_keyring = options.file_keyring,
+        .staging_dir = options.staging_dir,
+        .archive_keyring = options.archive_keyring,
+        .native_primary_keys = if (options.native_primary_keys) |keys| .{ .keyring = keys.keyring, .owners_json = keys.owners_json } else null,
+    });
+    const file_keyring = options.file_keyring;
+    const staging_dir = options.staging_dir;
+    const archive_keyring = options.archive_keyring;
     var ptr: ?[*]u8 = null;
     var len: usize = 0;
     const context: InspectContext = .{
@@ -230,12 +256,22 @@ pub fn inspectInputWithArchiveKeysJsonAlloc(allocator: std.mem.Allocator, input:
         .file_keyring_len = if (file_keyring) |path| path.len else 0,
         .staging_dir_ptr = if (staging_dir) |path| path.ptr else null,
         .staging_dir_len = if (staging_dir) |path| path.len else 0,
-        .max_input_bytes = max_input_bytes,
-        .max_expanded_bytes = max_expanded_bytes,
+        .max_input_bytes = options.max_input_bytes,
+        .max_expanded_bytes = options.max_expanded_bytes,
         .result_ptr = &ptr,
         .result_len = &len,
     };
-    const status = if (archive_keyring) |key| antfly_backup_preflight_archive(&context, key.ptr, key.len) else antfly_backup_preflight(&context);
+    const status = if (options.native_primary_keys) |keys|
+        antfly_backup_preflight_native(&context, if (archive_keyring) |key| key.ptr else null, if (archive_keyring) |key| key.len else 0, &.{
+            .keyring_ptr = keys.keyring.ptr,
+            .keyring_len = keys.keyring.len,
+            .owners_ptr = keys.owners_json.ptr,
+            .owners_len = keys.owners_json.len,
+        })
+    else if (archive_keyring) |key|
+        antfly_backup_preflight_archive(&context, key.ptr, key.len)
+    else
+        antfly_backup_preflight(&context);
     if (status != Status.ok) return if (status == Status.out_of_memory) error.OutOfMemory else error.InvalidPreflightRequest;
     const bytes = (ptr orelse return error.InvalidPreflightResponse)[0..len];
     defer antfly_backup_preflight_free(bytes.ptr, bytes.len);

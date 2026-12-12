@@ -79,19 +79,27 @@ pub fn destroy(handle: *anyopaque) callconv(.c) void {
 }
 
 pub fn inspect(context: *const bridge.InspectContext) callconv(.c) c_int {
-    return inspectWithKey(context, null);
+    return inspectWithKeys(context, null, null);
 }
 
 pub fn inspectArchive(context: *const bridge.InspectContext, path: [*]const u8, len: usize) callconv(.c) c_int {
-    return inspectWithKey(context, path[0..len]);
+    return inspectWithKeys(context, path[0..len], null);
 }
 
-fn inspectWithKey(context: *const bridge.InspectContext, archive_keyring: ?[]const u8) c_int {
+pub fn inspectNative(context: *const bridge.InspectContext, archive_keyring: ?[*]const u8, len: usize, keys: *const bridge.InspectNativeKeys) callconv(.c) c_int {
+    return inspectWithKeys(context, if (archive_keyring) |path| path[0..len] else null, keys);
+}
+
+fn inspectWithKeys(context: *const bridge.InspectContext, archive_keyring: ?[]const u8, native: ?*const bridge.InspectNativeKeys) c_int {
     context.result_ptr.* = null;
     context.result_len.* = 0;
     const destination = if (context.destination_ptr) |ptr| ptr[0..context.destination_len] else null;
     const json = @import("backup_inspection.zig").inspectInputJsonAlloc(std.heap.c_allocator, context.input_ptr[0..context.input_len], destination, .{
         .archive_keyring = archive_keyring,
+        .native_primary_keys = if (native) |keys| .{
+            .keyring = keys.keyring_ptr[0..keys.keyring_len],
+            .owners_json = keys.owners_ptr[0..keys.owners_len],
+        } else null,
         .max_input_bytes = context.max_input_bytes,
         .max_expanded_bytes = context.max_expanded_bytes,
         .file_keyring = if (context.file_keyring_ptr) |ptr| ptr[0..context.file_keyring_len] else null,

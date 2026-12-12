@@ -35,7 +35,14 @@ pub const inspector_version = "antfly-backup-preflight/1";
 pub const Digest = [64]u8;
 pub const Verdict = enum { compatible, blocked, unknown };
 pub const Kind = enum { embedded, source_local, source_external, source_expiring, archive_retrieval, page_retrieval, connection, replication_source, model, producer_model, dynamic_loader, source_unresolved };
+pub const NativePrimaryKeys = struct {
+    keyring: []const u8,
+    /// Versioned shard-to-owner bindings from the caller's trusted recovery catalog.
+    owners_json: []const u8,
+};
+
 pub const Options = struct {
+    native_primary_keys: ?NativePrimaryKeys = null,
     archive_keyring: ?[]const u8 = null,
     file_keyring: ?[]const u8 = null,
     staging_dir: ?[]const u8 = null,

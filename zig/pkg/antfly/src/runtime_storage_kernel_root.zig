@@ -76,6 +76,7 @@ comptime {
     exportInternal(&storageEntry, "antfly_runtime_storage");
     exportInternal(&restore_staging_exports.inspect, "antfly_backup_preflight");
     exportInternal(&restore_staging_exports.inspectArchive, "antfly_backup_preflight_archive");
+    exportInternal(&restore_staging_exports.inspectNative, "antfly_backup_preflight_native");
     exportInternal(&restore_staging_exports.syncData, "antfly_data_sync");
     exportInternal(&restore_staging_exports.freeInspection, "antfly_backup_preflight_free");
     exportInternal(&restore_staging_exports.create, "antfly_restore_staging_create");

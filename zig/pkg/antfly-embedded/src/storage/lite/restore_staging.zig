@@ -130,6 +130,10 @@ pub fn inspectInputJsonAllocWithLiteInspector(allocator: Allocator, input_path: 
             error.BackupBaseRequired => "base_required",
             error.BackupArtifactIntegrityMismatch => "artifact_integrity_mismatch",
             error.NativeCheckpointKeyRequired => "native_checkpoint_key_required",
+            error.NativeCheckpointKeyUnavailable => "native_checkpoint_key_unavailable",
+            error.NativeCheckpointKeyInvalid => "native_checkpoint_key_invalid",
+            error.InvalidNativePrimaryOwners => "invalid_native_primary_owners",
+            error.UnexpectedNativePrimaryKeys => "unexpected_native_primary_keys",
             error.UnsupportedLiteInspectionLayout, error.StandaloneLiteCatalogRequiresApi => "unsupported_lite_layout",
             error.UnsupportedReplicationInspection => "unsupported_replication_source",
             else => "input_uninspectable",
@@ -205,6 +209,7 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
     var protection: ?preflight.FileProtection = null;
     const digest = try preflightFileDigest(io, source, initial.size, options, if (protected) &raw_header else "");
     if (protected or std.mem.startsWith(u8, &magic, "AFLITE")) {
+        if (options.native_primary_keys != null) return error.UnexpectedNativePrimaryKeys;
         report.format = "lite";
         const Keyring = @import("../../common/secret_keyring.zig").Keyring;
         // The same header bytes contribute to the digest and authenticate the
@@ -257,12 +262,49 @@ fn finishInspection(io: std.Io, input_path: []const u8, initial: std.Io.File.Sta
     report.counts_complete = report.analysis_complete;
 }
 
+const NativePrimaryOwners = struct {
+    const Wire = struct {
+        version: u32,
+        shards: []const struct { group_id: u64, owner: []const u8 },
+    };
+    const Map = std.AutoHashMap(u64, []const u8);
+
+    parsed: std.json.Parsed(Wire),
+    remaining: Map,
+
+    fn init(a: Allocator, json: []const u8) !NativePrimaryOwners {
+        var parsed = std.json.parseFromSlice(Wire, a, json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidNativePrimaryOwners,
+        };
+        errdefer parsed.deinit();
+        if (parsed.value.version != 1 or parsed.value.shards.len == 0) return error.InvalidNativePrimaryOwners;
+        var remaining = Map.init(a);
+        errdefer remaining.deinit();
+        for (parsed.value.shards) |shard| {
+            if (shard.group_id == 0) return error.InvalidNativePrimaryOwners;
+            @import("../../common/secret_contract.zig").validateName(shard.owner) catch return error.InvalidNativePrimaryOwners;
+            const slot = try remaining.getOrPut(shard.group_id);
+            if (slot.found_existing) return error.InvalidNativePrimaryOwners;
+            slot.value_ptr.* = shard.owner;
+        }
+        return .{ .parsed = parsed, .remaining = remaining };
+    }
+
+    fn deinit(self: *NativePrimaryOwners) void {
+        self.remaining.deinit();
+        self.parsed.deinit();
+    }
+};
+
 fn inspectAfb(allocator: Allocator, io: std.Io, input_path: []const u8, archive: backup_codec.FileReader, digest: preflight.Digest, options: preflight.Options, stores: *StoreInspection, report: *preflight.Report) !void {
     var framing = archive;
     const header = try framing.readHeader();
     if (header.table_count != 1) return error.InvalidBackupRequest;
     report.format_version = header.format_version;
     var file_bundle = false;
+    var native_owners: ?NativePrimaryOwners = null;
+    defer if (native_owners) |*owners| owners.deinit();
     if (header.format_version == backup_codec.format_version) {
         const max_block_bytes = std.math.cast(usize, options.max_expanded_bytes) orelse std.math.maxInt(usize);
         var root = try backup_bundle_io.readManifestFromReaderLimited(allocator, archive, max_block_bytes);
@@ -272,6 +314,10 @@ fn inspectAfb(allocator: Allocator, io: std.Io, input_path: []const u8, archive:
         // File bundles materialize logical objects alongside included blobs.
         file_bundle = root.value.representation != .portable;
         try backup_bundle.validatePreparationSizeLimit(root.value, options.max_expanded_bytes);
+        if (options.native_primary_keys) |keys| {
+            if (root.value.representation != .native) return error.UnexpectedNativePrimaryKeys;
+            native_owners = try NativePrimaryOwners.init(allocator, keys.owners_json);
+        }
         if (file_bundle) {
             report.format = if (root.value.representation == .native) "native" else "portable";
             const positional = root.value.representation == .portable_shards and archive.encrypted != null;
@@ -325,11 +371,22 @@ fn inspectAfb(allocator: Allocator, io: std.Io, input_path: []const u8, archive:
                     continue;
                 }
                 try backups_api.verifyShardArtifactIntegrityWithCancellation(allocator, io, .native, path, &shard, options.cancellation);
-                try stores.inspectNativeShard(path, .{ .indexes_json = manifest.indexes_json });
+                const expected_owner = if (native_owners) |*owners|
+                    if (owners.remaining.fetchRemove(shard.group_id)) |pair| pair.value else null
+                else
+                    null;
+                try stores.inspectNativeShard(path, .{
+                    .indexes_json = manifest.indexes_json,
+                    .native_primary_owner = expected_owner,
+                });
+            }
+            if (native_owners) |*owners| {
+                if (owners.remaining.count() != 0) return error.UnexpectedNativePrimaryKeys;
             }
         }
     }
     if (!file_bundle) {
+        if (options.native_primary_keys != null) return error.UnexpectedNativePrimaryKeys;
         report.format = "portable";
         var catalog_digest: ?preflight.Digest = null;
         var companion: ?backups_api.TableBackupManifest = if (archive.encrypted) |encrypted| block: {
@@ -374,6 +431,7 @@ fn preflightFileDigest(io: std.Io, source: std.Io.File, size: u64, options: pref
 /// One budget for the entire source, including every table/shard. Each store
 /// gets its own selector/model scope so names cannot leak between tables.
 pub const InspectionCatalogs = struct {
+    native_primary_owner: ?[]const u8 = null,
     indexes_json: []const u8 = "",
     replication_sources_json: []const u8 = "",
 };
@@ -460,12 +518,29 @@ pub const StoreInspection = struct {
         if (declared_version) |expected| {
             if (version != expected) return error.InvalidNativeBackupManifest;
         }
-        if (version != 1) return error.NativeCheckpointKeyRequired;
+        const managed = checkpoint.isManagedVersion(version);
+        if (version != 1 and !managed) return error.NativeCheckpointKeyRequired;
+        if (!managed and catalogs.native_primary_owner != null) return error.UnexpectedNativePrimaryKeys;
+        var ring: @import("../../common/secret_keyring.zig").Keyring = undefined;
+        const directory_key: ?@import("../../common/directory_key.zig").Managed = if (managed) key: {
+            const keys = self.options.native_primary_keys orelse return error.NativeCheckpointKeyRequired;
+            const owner = catalogs.native_primary_owner orelse return error.NativeCheckpointKeyRequired;
+            ring = .{ .alloc = a, .io = io, .path = keys.keyring };
+            break :key .{ .io = io, .provider = ring.provider(), .owner = owner };
+        } else null;
         const lsm = @import("../lsm_backend.zig");
-        var backend = try lsm.BackendHandle.open(a, path, .{
+        var backend = lsm.BackendHandle.open(a, path, .{
             .backend = .{ .read_only = true, .create_if_missing = false },
-            .wal_enabled = false,
-        });
+            .wal_enabled = managed,
+            .directory_key = directory_key,
+        }) catch |err| {
+            if (!managed) return err;
+            return switch (err) {
+                error.Unavailable => error.NativeCheckpointKeyUnavailable,
+                error.AuthenticationFailed, error.CorruptInput, error.LsmDirectoryKeyMissing => error.NativeCheckpointKeyInvalid,
+                else => err,
+            };
+        };
         defer backend.close();
         // A manifested server primary opens the DB owner's named document store.
         // Keep the historical bare-root reader for images without a manifest.
@@ -488,6 +563,7 @@ pub const StoreInspection = struct {
             else => return err,
         };
         defer file.close(io);
+        if (catalogs.native_primary_owner != null) return error.UnexpectedNativePrimaryKeys;
         const size = (try file.stat(io)).size;
         // Account for the decoded primary and its write journal before importing.
         const decoded_budget = std.math.mul(u64, size, 2) catch return error.BackupExpansionLimitExceeded;
@@ -2231,24 +2307,75 @@ test "backup preflight counts released physical and logical native records" {
     }
 }
 
-test "backup preflight reports a separately protected native primary" {
+test "backup preflight requires the trusted owner and key for a managed native primary" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "manifest.bin",
-        .data = @import("../lsm_backend/wal_checkpoint.zig").managed_directory_magic,
-    });
-    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(path);
-    const root = try a.dupeSentinel(u8, path, 0);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(root);
+
+    const ring_path = try std.fs.path.join(a, &.{ root, "keyring.json" });
+    defer a.free(ring_path);
+    const key_json =
+        \\{"active":"primary","keys":[{"id":"primary","key":"0101010101010101010101010101010101010101010101010101010101010101"}]}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring.json", .data = key_json });
+    var ring: @import("../../common/secret_keyring.zig").Keyring = .{ .alloc = a, .io = io, .path = ring_path };
+    const owner = "fixture/shard-9/voter-1";
+    const source_path = try std.fs.path.join(a, &.{ root, "source-db" });
+    defer a.free(source_path);
+    const snapshot = try std.fmt.allocPrintSentinel(a, "{s}.snapshots/managed", .{source_path}, 0);
+    defer a.free(snapshot);
+    {
+        var primary = @import("../db/config.zig").primary_lsm_options_default;
+        primary.directory_key = .{ .io = io, .provider = ring.provider(), .owner = owner, .wal_cipher = .aes256_gcm };
+        var db = try db_mod.DB.open(a, source_path, .{
+            .primary_backend = .{ .lsm = primary },
+            .start_index_workers = false,
+            .start_optional_runtimes = false,
+        });
+        defer db.close();
+        try db.batch(.{ .writes = &.{.{ .key = "one", .value = "{\"title\":\"protected\"}" }} });
+        _ = try db.snapshotNative("managed");
+    }
+
+    const owners_json =
+        \\{"version":1,"shards":[{"group_id":9,"owner":"fixture/shard-9/voter-1"}]}
+    ;
+    var owners = try NativePrimaryOwners.init(a, owners_json);
+    defer owners.deinit();
+    const expected = owners.remaining.get(9).?;
+    try std.testing.expectEqualStrings(owner, expected);
+
     var report: preflight.Report = .{ .allocator = a };
     defer report.deinit();
     var stores = StoreInspection.init(a, io, .{}, &report);
-    try std.testing.expectError(error.NativeCheckpointKeyRequired, stores.inspectNativeShard(root, .{}));
-    try std.testing.expect(!report.counts_complete);
+    try std.testing.expectError(error.NativeCheckpointKeyRequired, stores.inspectNativeShard(snapshot, .{}));
+    stores.options.native_primary_keys = .{ .keyring = ring_path, .owners_json = owners_json };
+    try std.testing.expectError(error.NativeCheckpointKeyRequired, stores.inspectNativeShard(snapshot, .{}));
+    try std.testing.expectError(error.NativeCheckpointKeyInvalid, stores.inspectNativeShard(snapshot, .{ .native_primary_owner = "wrong-owner" }));
+    try tmp.dir.deleteFile(io, "keyring.json");
+    try std.testing.expectError(error.NativeCheckpointKeyUnavailable, stores.inspectNativeShard(snapshot, .{ .native_primary_owner = expected }));
+    try std.testing.expectEqual(@as(u64, 0), report.documents);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring.json", .data = key_json });
+    try stores.inspectNativeShard(snapshot, .{ .native_primary_owner = expected });
+    try std.testing.expectEqual(@as(u64, 1), report.shards);
+    try std.testing.expectEqual(@as(u64, 1), report.documents);
+}
+
+test "backup preflight rejects conflicting native primary owner bindings" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        \\{"version":2,"shards":[{"group_id":9,"owner":"one"}]}
+        ,
+        \\{"version":1,"shards":[{"group_id":0,"owner":"one"}]}
+        ,
+        \\{"version":1,"shards":[{"group_id":9,"owner":""}]}
+        ,
+        \\{"version":1,"shards":[{"group_id":9,"owner":"one"},{"group_id":9,"owner":"two"}]}
+        ,
+    }) |json| try std.testing.expectError(error.InvalidNativePrimaryOwners, NativePrimaryOwners.init(a, json));
 }
 
 test "lite restore staging expands a self-contained native AFB2 bundle" {

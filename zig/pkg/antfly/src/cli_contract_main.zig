@@ -46,6 +46,9 @@ export fn antfly_backup_preflight(_: *const anyopaque) callconv(.c) c_int {
 export fn antfly_backup_preflight_archive(_: *const anyopaque, _: [*]const u8, _: usize) callconv(.c) c_int {
     return 3;
 }
+export fn antfly_backup_preflight_native(_: *const anyopaque, _: ?[*]const u8, _: usize, _: *const anyopaque) callconv(.c) c_int {
+    return 3;
+}
 export fn antfly_backup_preflight_free(_: [*]u8, _: usize) callconv(.c) void {}
 export fn antfly_data_sync(context: *const @import("standalone/restore_staging_bridge.zig").DataSyncContext) callconv(.c) c_int {
     const bridge = @import("standalone/restore_staging_bridge.zig");

@@ -3678,6 +3678,11 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             (shard,) = manifest["shards"]
             archived = backup_root / shard["snapshot_path"] / "primary-lsm"
             archived_envelope = (archived / "directory.key").read_bytes()
+            (archive_owner,) = [
+                owner
+                for (primary, owner), _ in primary_stores
+                if (primary / "directory.key").read_bytes() == archived_envelope
+            ]
             if replace_live:
                 exported = cluster.root / "protected-native.afe"
                 transport_key = write_keyring("inspection-transport.json", "inspection")
@@ -3700,35 +3705,69 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     check=True,
                     timeout=30,
                 )
-                inspection = json.loads(
-                    subprocess.check_output(
-                        [
-                            binary,
-                            "backup",
-                            "inspect",
-                            "--input",
-                            exported,
-                            "--keyring",
-                            transport_key,
-                            "--staging-dir",
-                            cluster.root,
-                        ],
-                        cwd=cluster.root,
-                        timeout=30,
+
+                def inspect_native(*args):
+                    return json.loads(
+                        subprocess.check_output(
+                            [
+                                binary,
+                                "backup",
+                                "inspect",
+                                "--input",
+                                exported,
+                                "--keyring",
+                                transport_key,
+                                "--staging-dir",
+                                cluster.root,
+                                *args,
+                            ],
+                            cwd=cluster.root,
+                            timeout=30,
+                        )
                     )
-                )
+
+                inspection = inspect_native()
                 assert inspection["source"]["format"] == "native", inspection
                 completeness = inspection["completeness"]
                 assert not completeness["scan_complete"], inspection
                 assert not completeness["counts_complete"], inspection
-                assert (
-                    completeness["failure_code"] == "native_checkpoint_key_required"
-                ), inspection
-            (archive_owner,) = [
-                owner
-                for (primary, owner), _ in primary_stores
-                if (primary / "directory.key").read_bytes() == archived_envelope
-            ]
+                assert completeness["failure_code"] == "native_checkpoint_key_required"
+
+                owners = cluster.root / "native-primary-owners.json"
+
+                def inspect_as(owner, ring):
+                    owners.write_text(
+                        json.dumps(
+                            {
+                                "version": 1,
+                                "shards": [
+                                    {"group_id": shard["group_id"], "owner": owner}
+                                ],
+                            }
+                        )
+                    )
+                    return inspect_native(
+                        "--native-primary-owners",
+                        owners,
+                        "--native-primary-keyring",
+                        ring,
+                    )
+
+                for owner, ring in [
+                    (archive_owner + "/other", primary_ring),
+                    (archive_owner, wrong_ring),
+                ]:
+                    rejected = inspect_as(owner, ring)
+                    assert not rejected["completeness"]["scan_complete"], rejected
+                    assert not rejected["completeness"]["counts_complete"], rejected
+                    assert rejected["completeness"]["failure_code"] == (
+                        "native_checkpoint_key_invalid"
+                    ), rejected
+                inspection = inspect_as(archive_owner, primary_ring)
+                assert inspection["completeness"]["scan_complete"], inspection
+                assert inspection["completeness"]["counts_complete"], inspection
+                assert inspection["inventory"]["shards"] == 1, inspection
+                assert inspection["inventory"]["documents"] == 1, inspection
 
             for index, stores in enumerate(primary_stores):
                 process = cluster.data_procs[index]

@@ -90,6 +90,8 @@ const BackupArgs = struct {
 
 const InspectArgs = struct {
     file_keyring: ?[]const u8 = null,
+    native_primary_keyring: ?[]const u8 = null,
+    native_primary_owners: ?[]const u8 = null,
     help: bool = false,
     input_path: ?[]const u8 = null,
     keyring: ?[]const u8 = null,
@@ -141,13 +143,22 @@ pub fn runArchiveEncryption(command: EncryptionCommand, allocator: std.mem.Alloc
 pub fn runInspect(allocator: std.mem.Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const opts = parseInspectArgs(args) catch cli.argumentError("invalid backup inspect arguments; use antfly backup inspect --help", .{});
     if (opts.help) {
-        cli.output.notice("usage: antfly backup inspect --input FILE [--file-keyring FILE] [--keyring FILE] [--staging-dir DIR] [--destination-capabilities FILE] [--max-input-bytes N] [--max-expanded-bytes N]\nEmits a JSON report; command success does not imply restore compatibility.\n", .{});
+        cli.output.notice("usage: antfly backup inspect --input FILE [--file-keyring FILE] [--keyring FILE] [--native-primary-keyring FILE --native-primary-owners FILE] [--staging-dir DIR] [--destination-capabilities FILE] [--max-input-bytes N] [--max-expanded-bytes N]\nEmits a JSON report; command success does not imply restore compatibility.\n", .{});
         return;
     }
-    validateInspectArgs(opts) catch cli.argumentError("backup inspect requires --input FILE and positive size limits", .{});
+    validateInspectArgs(opts) catch cli.argumentError("backup inspect requires --input FILE, positive size limits, and both native-primary arguments if either is supplied", .{});
     const capabilities = if (opts.destination_capabilities) |path| try cli.readFileAlloc(io, allocator, path, 1024 * 1024) else null;
     defer if (capabilities) |bytes| allocator.free(bytes);
-    const json = try lite_restore_staging.inspectInputWithArchiveKeysJsonAlloc(allocator, opts.input_path.?, capabilities, opts.max_input_bytes, opts.max_expanded_bytes, opts.file_keyring, opts.staging_dir, opts.keyring);
+    const native_owners = if (opts.native_primary_owners) |path| try cli.readFileAlloc(io, allocator, path, 1024 * 1024) else null;
+    defer if (native_owners) |bytes| allocator.free(bytes);
+    const json = try lite_restore_staging.inspectInputWithOptionsJsonAlloc(allocator, opts.input_path.?, capabilities, .{
+        .max_input_bytes = opts.max_input_bytes,
+        .max_expanded_bytes = opts.max_expanded_bytes,
+        .file_keyring = opts.file_keyring,
+        .staging_dir = opts.staging_dir,
+        .archive_keyring = opts.keyring,
+        .native_primary_keys = if (native_owners) |bytes| .{ .keyring = opts.native_primary_keyring.?, .owners_json = bytes } else null,
+    });
     defer allocator.free(json);
     // The inspection report is a portable JSON artifact. Presentation policy
     // must not summarize, envelope, fingerprint or truncate its inventory.
@@ -161,7 +172,8 @@ pub fn runVerify(allocator: std.mem.Allocator, io: std.Io, args: *std.process.Ar
         return;
     }
     if (opts.input_path == null or opts.keyring == null or opts.max_input_bytes == 0 or opts.max_expanded_bytes == 0 or
-        opts.staging_dir != null or opts.destination_capabilities != null or opts.file_keyring != null)
+        opts.staging_dir != null or opts.destination_capabilities != null or opts.file_keyring != null or
+        opts.native_primary_keyring != null or opts.native_primary_owners != null)
         cli.argumentError("backup verify requires an encrypted archive, its keyring and positive size limits; use antfly backup verify --help", .{});
     const result = try encrypted.verify(allocator, io, opts.input_path.?, opts.keyring.?, opts.max_input_bytes, opts.max_expanded_bytes);
     defer result.archive.deinit(allocator);
@@ -333,6 +345,12 @@ fn parseInspectArgs(args: *std.process.Args.Iterator) !InspectArgs {
         } else if (std.mem.eql(u8, arg, "--file-keyring")) {
             if (out.file_keyring != null) return error.DuplicateArgument;
             out.file_keyring = try nextRequired(args);
+        } else if (std.mem.eql(u8, arg, "--native-primary-keyring")) {
+            if (out.native_primary_keyring != null) return error.DuplicateArgument;
+            out.native_primary_keyring = try nextRequired(args);
+        } else if (std.mem.eql(u8, arg, "--native-primary-owners")) {
+            if (out.native_primary_owners != null) return error.DuplicateArgument;
+            out.native_primary_owners = try nextRequired(args);
         } else if (std.mem.eql(u8, arg, "--keyring")) {
             if (out.keyring != null) return error.DuplicateArgument;
             out.keyring = try nextRequired(args);
@@ -355,7 +373,9 @@ fn parseInspectArgs(args: *std.process.Args.Iterator) !InspectArgs {
 }
 
 fn validateInspectArgs(opts: InspectArgs) !void {
-    if (opts.input_path == null or opts.input_path.?.len == 0 or opts.max_input_bytes == 0 or opts.max_expanded_bytes == 0) return error.InvalidInspectArguments;
+    if (opts.input_path == null or opts.input_path.?.len == 0 or opts.max_input_bytes == 0 or opts.max_expanded_bytes == 0 or
+        (opts.native_primary_keyring == null) != (opts.native_primary_owners == null) or
+        (opts.native_primary_keyring != null and opts.file_keyring != null)) return error.InvalidInspectArguments;
 }
 
 const RestoreArgs = struct {
@@ -979,7 +999,7 @@ pub const usage =
     \\  antfly backup verify --input FILE.afe --keyring FILE [--max-input-bytes N] [--max-expanded-bytes N]
     \\  antfly backup rewrap --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW
     \\  antfly backup rekey --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW [--cipher CIPHER]
-    \\  antfly backup inspect --input FILE [--file-keyring FILE] [--keyring FILE] [--staging-dir DIR] [--destination-capabilities FILE] [--max-input-bytes N] [--max-expanded-bytes N]
+    \\  antfly backup inspect --input FILE [--file-keyring FILE] [--keyring FILE] [--native-primary-keyring FILE --native-primary-owners FILE] [--staging-dir DIR] [--destination-capabilities FILE] [--max-input-bytes N] [--max-expanded-bytes N]
     \\
     \\notes:
     \\  Network backups are written by the server through the named connection.
