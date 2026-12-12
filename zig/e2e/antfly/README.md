@@ -161,16 +161,27 @@ ANTFLY_E2E_QUEPAXA=1 uv run --project e2e/antfly pytest \
 ```
 
 The same three-by-three fixture can launch dedicated server executables and
-use the focused CLI to enroll store roots. For example, from the Zig directory:
+use the focused CLI to enroll store roots. From the Zig directory:
 
 ```bash
+zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=metadata
+zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=data
+zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=cli
+
 ANTFLY_E2E_QUEPAXA=1 \
   ANTFLY_E2E_METADATA_BIN=zig-out/bin/antfly-metadata \
   ANTFLY_E2E_DATA_BIN=zig-out/bin/antfly-data \
   ANTFLY_CLI_BIN=zig-out/bin/antfly-cli \
   uv run --project e2e/antfly pytest \
-    e2e/antfly/test_backup_restore.py -k automatically_splits_oversized_shard
+    e2e/antfly/test_backup_restore.py \
+    e2e/antfly/test_online_merge_recovery.py \
+    -k 'mixed_relational_restore_survives or cold_donor_after_cutover'
 ```
+
+The mixed restore tests cover portable and native snapshots after coordinator
+and data-owner crashes. The online merge test restarts every data process after
+cutover and drops the first successful donor-release reply. The same checks run
+against both backends.
 
 Roles without overrides use the executable selected by `ANTFLY_BIN`.
 

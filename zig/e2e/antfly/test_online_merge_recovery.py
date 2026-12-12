@@ -1573,6 +1573,14 @@ def test_online_merge_recovers_cold_donor_after_cutover(
             assert wait_until(fault.observed, timeout_s=60, interval_s=0.1), (
                 f"cold donor never resumed release\n{cluster.debug_logs()}"
             )
+            # The restarted donor must make release durable. Withhold its
+            # successful reply so the controller has to recover that outcome
+            # before retiring the donor and completing the merge.
+            fault.heal_with_lost_reply()
+            assert fault.reply_dropped.wait(30), (
+                f"cold donor release never returned success: {fault.failed_responses()}\n"
+                f"{cluster.debug_logs()}"
+            )
         finally:
             fault.heal()
         return online
